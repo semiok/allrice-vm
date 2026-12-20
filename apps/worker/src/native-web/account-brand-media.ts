@@ -63,6 +63,12 @@ export function accountBrandMediaUnavailable(
     );
   return Error(unavailable);
 }
+export class BrandMediaAuthorityUnconfirmed extends Error {
+  constructor() {
+    super('暂时无法复核品牌自媒体权限，请重试本次请求。');
+  }
+}
+
 export type AccountBrandMediaDescriptor = Readonly<{
   readTool: Pick<ToolDefinition, 'name' | 'description' | 'parameters'>;
   writeTool?: Pick<ToolDefinition, 'name' | 'description' | 'parameters'>;
@@ -768,8 +774,9 @@ export function createAccountBrandMedia(
               if (parsed && requested.has(brandMediaHistoryKey(parsed)))
                 live.add(brandMediaHistoryKey(parsed));
             }
-        } catch {
+        } catch (error) {
           signal.throwIfAborted();
+          if (error instanceof BrandMediaAuthorityUnconfirmed) throw error;
           logAccountBrandMediaUnavailable('history-current-source');
         }
       }

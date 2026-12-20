@@ -63,6 +63,19 @@ function scienceCitationHttpPath(method, path) {
   );
 }
 
+function brandMediaPanelHttpPath(method, path) {
+  const panel = /^\/api\/v1\/d-entry\/panels\/[^/]+\/brand-media/u;
+  if (!panel.test(path)) return false;
+  const target = path.replace(panel, '');
+  return (
+    (method === 'GET' &&
+      ['', '/workspace', '/workspace/context', '/workspace/ai'].includes(
+        target,
+      )) ||
+    (method === 'POST' && target === '/workspace/ai')
+  );
+}
+
 function accountHttpPath(request) {
   try {
     const url = new URL(request.url, 'http://localhost');
@@ -75,6 +88,7 @@ function accountHttpPath(request) {
       (path === '/api/v1/d-entry/native-rpc' &&
         url.searchParams.get('carrier') === 'page') ||
       scienceCitationHttpPath(request.method, path) ||
+      brandMediaPanelHttpPath(request.method, path) ||
       (request.method === 'PATCH' &&
         /^\/api\/v1\/sessions\/[^/]+$/u.test(path) &&
         url.searchParams.get('entry') === '4.0' &&
@@ -116,6 +130,7 @@ export function handleDEntryBrowserHttp(
   const accountRenewal =
     request.method === 'POST' && path === '/api/v1/d-entry/account/renew';
   const citationRecheck = scienceCitationHttpPath(request.method, path);
+  const brandMediaPanel = brandMediaPanelHttpPath(request.method, path);
   const openingAccount = [
     '/chatflow/4.0/account',
     '/api/v1/d-entry/account/prepare',
@@ -260,7 +275,8 @@ export function handleDEntryBrowserHttp(
           if (
             !scope ||
             !token ||
-            citationRecheck !== Boolean(scope.scienceCitation)
+            citationRecheck !== Boolean(scope.scienceCitation) ||
+            brandMediaPanel !== Boolean(scope.brandMediaPanel)
           )
             throw Error('D_ENTRY_PUBLICATION_SCOPE');
           if (response.writableNeedDrain)
@@ -270,18 +286,25 @@ export function handleDEntryBrowserHttp(
             : undefined;
           let ready = false;
           try {
-            await publish(scope, token, stop.signal, (modelVisibility) => {
-              stop.signal.throwIfAborted();
-              navigation?.assert();
-              if (response.destroyed || response.writableEnded)
-                throw Error('D_ENTRY_PUBLICATION_CLOSED');
-              try {
-                ready = writeNative(() => write(modelVisibility));
-                handedOff = true;
-              } finally {
-                navigation?.release();
-              }
-            });
+            await publish(
+              scope,
+              token,
+              stop.signal,
+              (modelVisibility, brandMediaBody) => {
+                stop.signal.throwIfAborted();
+                navigation?.assert();
+                if (response.destroyed || response.writableEnded)
+                  throw Error('D_ENTRY_PUBLICATION_CLOSED');
+                try {
+                  ready = writeNative(() =>
+                    write(modelVisibility, brandMediaBody),
+                  );
+                  handedOff = true;
+                } finally {
+                  navigation?.release();
+                }
+              },
+            );
           } finally {
             navigation?.release();
           }
@@ -324,6 +347,11 @@ export function handleDEntryBrowserHttp(
     response.write = (chunk, ...args) => {
       if (!protectedReply()) return nativeWrite(chunk, ...args);
       const scope = current();
+      if (scope?.brandMediaPanel) {
+        const callback = args.find((arg) => typeof arg === 'function');
+        if (callback) globalThis.queueMicrotask(callback);
+        return true;
+      }
       if (scope?.modelDisclosure) {
         try {
           appendHistoryBytes(chunk, args[0]);
@@ -344,6 +372,19 @@ export function handleDEntryBrowserHttp(
       if (ending) return response;
       ending = true;
       const scope = current();
+      if (scope?.brandMediaPanel) {
+        const callback = [chunk, ...args].find(
+          (arg) => typeof arg === 'function',
+        );
+        queue((_modelVisibility, body) => {
+          if (typeof body !== 'string')
+            throw Error('D_ENTRY_PUBLICATION_SCOPE');
+          response.removeHeader('content-encoding');
+          response.setHeader('content-length', Buffer.byteLength(body));
+          nativeEnd(body, callback);
+        }, false);
+        return response;
+      }
       if (scope?.modelDisclosure) {
         try {
           if (chunk != null && typeof chunk !== 'function')

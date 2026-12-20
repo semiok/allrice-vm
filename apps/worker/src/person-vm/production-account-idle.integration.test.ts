@@ -44,6 +44,7 @@ import {
   assertDEntryCutoverAdmission,
   assertDEntryCutoverOpen,
   authenticateSession,
+  claimDEntryEmployeeSessionRoot,
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
@@ -52,6 +53,8 @@ import {
   finishDEntryA2Write,
   createSession,
   dEntryReleasePolicyKey,
+  pinDEntryEmployeeSession,
+  requireEmployeePanelsAccess,
   readAccountBrandMediaGrant,
   revokeSession,
   setEmployeeInstanceModuleEnabled,
@@ -120,6 +123,7 @@ import {
   createAccountGuestBrandMedia,
   createAccountGuestTurnReader,
 } from '../native-web/account-capabilities/guest-control.js';
+import { createGuestTurnContext } from '../native-web/account-capabilities/turn-context.js';
 import { accountBrandMediaDescriptor } from '../native-web/account-brand-media-descriptor.js';
 import {
   installAccountEmployeeToolGuard,
@@ -187,10 +191,8 @@ suite('production account idle ownership', () => {
     return running;
   }, 120_000);
 
-  // The same account and native target drive all twelve cells. Only the model
-  // reply and the externally triggered Team/Schedule input are fixtures.
-  // SQL is captured at the real driver, and Prompt/tools at the model HTTP
-  // receiver, after Worker preparation and the native ToolStep projection.
+  // Use an isolated Guest model provider, but keep the SQL-backed account,
+  // queue and current Host turn protocol for every measurement.
   async function checkBrandNonInterference(
     db: ReturnType<typeof database.getDatabase>,
     entry: Entry,
@@ -208,13 +210,60 @@ suite('production account idle ownership', () => {
     };
     const comparableRequest = (request: GatewayModelInput) => ({
       ...request,
-      // The native loop creates a new system message ID for each request.
-      // All source identifiers, schema definitions and message bodies remain.
+      // The native loop creates new IDs for system prompts at each opening.
       messages: request.messages.map((message) =>
         message.role === 'system'
           ? { ...message, id: 'request-system-message' }
           : message,
       ),
+    });
+    const issuerEmployee = await createEmployeeInstance(caller, {
+      workspaceId: binding.workspaceId,
+      expectedOwnerId: binding.personId,
+      requestId: randomUUID(),
+      profile: { name: '差分验证委派员工' },
+    });
+    const issuerThread = await createChatSession(
+      caller,
+      {
+        workspaceId: binding.workspaceId,
+        employeeInstanceId: issuerEmployee.id,
+        title: '差分验证团队任务',
+      },
+      { executionGeneration: '4.0' },
+    );
+    const issuerIdentity = await requireEmployeePanelsAccess(
+      caller,
+      {
+        workspaceId: binding.workspaceId,
+        employeeInstanceId: issuerEmployee.id,
+        threadId: issuerThread.id,
+      },
+      db,
+    );
+    const issuer: DEntryEmployeeSessionBinding = {
+      ...binding,
+      employeeInstanceId: issuerEmployee.id,
+      threadId: issuerThread.id,
+      nativeWorkspaceId: randomUUID(),
+      nativeSessionId: randomUUID(),
+      cwd: '/work/employees/' + issuerEmployee.id,
+      preset: {
+        agentPreset: dEntryEmployeeAgentPresetId(
+          issuerEmployee.id,
+          issuerIdentity.employeeRevision,
+          issuerIdentity.employeeVersionId,
+        ),
+        employeeRevision: issuerIdentity.employeeRevision,
+        employeeVersionId: issuerIdentity.employeeVersionId,
+      },
+    };
+    await db.begin(async (tx) => {
+      await claimDEntryEmployeeSessionRoot(tx, issuer, {
+        ...issuer.preset,
+        instructions: '差分验证委派员工',
+      });
+      await pinDEntryEmployeeSession(tx, issuer);
     });
     let recording: Capture | undefined;
     const traced = database.createDedicatedDatabase({
@@ -298,7 +347,7 @@ suite('production account idle ownership', () => {
                 text: {
                   chat: '这周有什么值得优先做的？',
                   memory: '记住我每周一整理上周的会议记录。',
-                  team: '团队任务已经完成，请汇总回递结果。',
+                  team: '受理同事委派的整理任务，请汇总当日结果。',
                   schedule: renderRecurringReminderBatchFraming([
                     { record: reminder, occurrenceAt: reminder.scheduledAt },
                   ]),
@@ -308,6 +357,105 @@ suite('production account idle ownership', () => {
           }),
         ]),
       );
+      // Reuse one identity and source payload. The queue gives every run its
+      // own request, claim and acceptance while we compare their wire shape.
+      const tasks = createDEntryTaskQueue(
+        traced,
+        createDEntryAccountHostStore(traced, undefined, {
+          requireCutover: true,
+        }),
+        { requireCutover: true },
+      );
+      await tasks.configureAccount(entry.host.personId, 2);
+
+      function commandFor(root: DEntryEmployeeSessionBinding, text: string) {
+        const requestId = randomUUID();
+        return {
+          requestId,
+          input: {
+            request: {
+              sessionId: root.nativeSessionId,
+              requestId,
+              mode: 'queue',
+              content: [{ type: 'text', text }],
+            },
+          },
+        };
+      }
+
+      async function accept(id: string, messageId: string) {
+        const held = await tasks.reserve(entry.host);
+        if (!held || held.id !== id)
+          throw Error('Missing current A4 reservation');
+        const armed = await tasks.arm(entry.host, held, 'dispatch');
+        if (!armed?.attempt) throw Error('Missing A4 dispatch occurrence');
+        const receipt = { receiptId: messageId, messageId, cursor: 1 };
+        expect(await tasks.accepted(entry.host, armed, receipt)).toBe(true);
+        return { armed, receipt };
+      }
+
+      async function startTask(path: Path, notice: UserMessage) {
+        const content = notice.content[0];
+        if (content?.type !== 'text') throw Error('Missing DSH prompt text');
+        const command = commandFor(binding, content.text);
+        if (path === 'schedule') {
+          return {
+            task: await tasks.enqueueSchedule(
+              binding,
+              command,
+              async (tx, root) => {
+                // This matrix supplies the native reminder trigger. Use the
+                // same scoped employee and Host check as an ordinary dispatch.
+                await verifyHost(signal, tx);
+                expect(root).toEqual(binding);
+              },
+              signal,
+            ),
+          };
+        }
+        if (path === 'team') {
+          const lead = await tasks.enqueuePrompt(
+            caller,
+            issuer,
+            commandFor(issuer, '请委派同事整理今日交付。'),
+            signal,
+          );
+          const leading = await accept(lead.id, randomUUID());
+          await traced`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+            values (${lead.id},${entry.host.organizationId},${issuer.workspaceId},${issuer.personId},'running','{}')`;
+          await traced`insert into allrice_d_entry_business_run_origins (run_id,origin)
+            values (${lead.id},${traced.json({
+              employee: {
+                session: issuer,
+                rootNativeSessionId: issuer.nativeSessionId,
+              },
+              source: { kind: 'human', loginSessionId: caller.sessionId! },
+            })})`;
+          return {
+            task: await tasks.enqueueDelegation(
+              entry.host,
+              binding,
+              {
+                ...command,
+                input: {
+                  ...command.input,
+                  delegation: {
+                    runId: lead.id,
+                    nativeSessionId: issuer.nativeSessionId,
+                    callId: randomUUID(),
+                  },
+                },
+              },
+              signal,
+            ),
+            leading,
+          };
+        }
+        return {
+          task: await tasks.enqueuePrompt(caller, binding, command, signal),
+        };
+      }
+
       const toolDefinitions = productionNativeMemoryToolDefinitions();
       const toolModules = await loadAccountEmployeeToolModules(
         import.meta.filename,
@@ -327,7 +475,28 @@ suite('production account idle ownership', () => {
           await loadFixtureToolRuntime(native);
           await native.plugin(LlmRuntime).await();
           await native.plugin(AgentLoop, {}).await();
-          let prep: Awaited<ReturnType<typeof guest.readPrep>> | undefined;
+          const turn = createGuestTurnContext({
+            lifetime: signal,
+            eligible: () => path === 'chat' || path === 'memory',
+            assertBinding(agent, root) {
+              expect(agent.session.id).toBe(root.nativeSessionId);
+              expect(root).toEqual(binding);
+            },
+            readPrep: guest.readPrep,
+            readDispatch: guest.readDispatch,
+            async readLegacyBinding() {
+              throw Error('Unexpected legacy Guest prep');
+            },
+            async readClaimBinding() {
+              throw Error('Unexpected managed Guest claim');
+            },
+          });
+          native.on(
+            'system-prompt/assemble',
+            (_assembly, scope, next) =>
+              turn.withPrep(scope, next, signal, false),
+            { global: true, prepend: true },
+          );
           if (registered)
             await createAccountGuestBrandMedia(
               native,
@@ -335,10 +504,11 @@ suite('production account idle ownership', () => {
               signal,
               () => undefined,
               z,
-              () =>
-                prep && typeof prep === 'object' && 'brandMediaGrant' in prep
-                  ? (prep.brandMediaGrant ?? undefined)
-                  : undefined,
+              (context) => {
+                const prep = turn.prepFor(context);
+                if (prep && !('status' in prep))
+                  return prep.brandMediaGrant ?? undefined;
+              },
             );
           const tool = toolModules.tools.get('@deepseek-ai/dsh-tool-todo');
           if (!tool) throw Error('Missing installed DSH Todo plugin');
@@ -357,8 +527,6 @@ suite('production account idle ownership', () => {
                 : path === 'team'
                   ? 'other'
                   : 'human',
-            teamReturnHistory: () =>
-              path === 'team' ? { notice, claims: {} } : undefined,
             readCurrent: async () => ({ binding, revoked: signal }),
             joinContextSections,
             current: new AsyncLocalStorage(),
@@ -413,20 +581,36 @@ suite('production account idle ownership', () => {
           });
 
           recording = sample;
-          if (path === 'chat' || path === 'memory') {
-            prep = await guest.readPrep(
-              binding.nativeSessionId,
-              signal,
-              false,
-              false,
-            );
-          } else {
+          const { task, leading } = await startTask(path, notice);
+          const accepted = await accept(task.id, notice.id);
+          if (path === 'team' || path === 'schedule') {
             await guest.readDispatch(binding.nativeSessionId, signal, false);
           }
           if (path === 'schedule') agent.followup(notice);
           else agent.send(notice, 'next-turn', true);
           await agent.whenIdle();
           await serving;
+          expect(
+            await tasks.terminal(
+              entry.host,
+              accepted.armed,
+              'succeeded',
+              accepted.receipt.receiptId,
+              accepted.receipt,
+            ),
+          ).toBe(true);
+          if (leading) {
+            await traced`update allrice_runs set state='succeeded' where id=${leading.armed.id}`;
+            expect(
+              await tasks.terminal(
+                entry.host,
+                leading.armed,
+                'succeeded',
+                leading.receipt.receiptId,
+                leading.receipt,
+              ),
+            ).toBe(true);
+          }
           expect(failures).toEqual([]);
           expect(agent.session.snapshotEvents().at(-1)).toMatchObject({
             type: 'turn/end',

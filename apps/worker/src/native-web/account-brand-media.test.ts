@@ -16,6 +16,7 @@ import {
   encodeEmployeeFileMention,
   encodeReferenceShortId,
   PersonalSkillDefinitionSchema,
+  projectDEntryModelHistory,
   type BrandMediaHistoryProof,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
@@ -182,15 +183,33 @@ it('carries BrandMedia source proof through the sealed journal and withholds leg
       { surfaceOp: 'append' },
     );
     const events = await session.readEvents();
-    const page = await publication.read(
-      session.id,
-      {
-        cursor: derived.seq,
-        hasMore: false,
-        records: events.map((event) => ({ type: 'event', event })),
+    const rawPage = {
+      cursor: derived.seq,
+      hasMore: false,
+      records: events.map((event) => ({ type: 'event', event })),
+    };
+    const page = await publication.read(session.id, rawPage, signal);
+    expect(page).toBeDefined();
+    const internal = events.find(
+      (event) => String(event.type) === 'plugin:allrice/model-disclosure',
+    )!;
+    const visibility = page!.proofs.map(({ unconfirmed }) => !unconfirmed);
+    const projected = projectDEntryModelHistory(rawPage, page!, visibility);
+    expect(JSON.stringify(projected)).not.toContain(grant);
+    expect(JSON.stringify(projected)).not.toContain(sources[0]!.id);
+    const frame = { type: 'event', event: internal };
+    const disclosure = await publication.read(session.id, frame, signal);
+    expect(disclosure?.proofs).toEqual([{ unconfirmed: true }]);
+    expect(projectDEntryModelHistory(frame, disclosure!, [false])).toEqual({
+      type: 'event',
+      event: {
+        seq: internal.seq,
+        type: 'plugin:allrice/history-unavailable',
+        time: 0,
+        ignorable: true,
+        data: null,
       },
-      signal,
-    );
+    });
     expect(page?.sourceNativeSessionId).toBe(session.id);
     const bySequence = new Map(page?.records);
     for (const { seq } of [current, summary, checkpoint])

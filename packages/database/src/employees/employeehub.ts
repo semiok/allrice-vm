@@ -4,6 +4,7 @@ import {
 } from './native-roster-notification.ts';
 import {
   brandMediaPluginPublished,
+  requestsBrandMedia,
   brandMediaTools,
   type BrandMediaInvocation,
 } from '@allrice/contracts';
@@ -1676,7 +1677,11 @@ export async function prepareEmployeeRunBinding(
       : undefined,
   );
   const module =
-    brandMediaPluginPublished && instance
+    brandMediaPluginPublished &&
+    instance &&
+    (input.moduleInvocation ||
+      (!input.taskPersona &&
+        requestsBrandMedia(input.promptSnapshot.userRequest)))
       ? await (
           await import('../brand-media/server-wiring.ts')
         ).freezeBrandMediaModule(

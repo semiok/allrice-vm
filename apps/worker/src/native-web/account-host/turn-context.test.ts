@@ -27,11 +27,19 @@ vi.mock('./sessions.js', () => ({
 }));
 
 it.each([
-  { source: {}, brandReads: 0, catalogReads: 1 },
-  { source: { brandMediaAi: {} }, brandReads: 1, catalogReads: 0 },
+  { source: {}, brandReads: 0, catalogReads: 1, ai: false },
+  {
+    source: {
+      request: { content: [{ type: 'text', text: '请读取品牌选题' }] },
+    },
+    brandReads: 1,
+    catalogReads: 1,
+    ai: false,
+  },
+  { source: { brandMediaAi: {} }, brandReads: 1, catalogReads: 0, ai: true },
 ])(
-  'reads BrandMedia grants only for a current page action ($brandReads reads)',
-  async ({ source, brandReads, catalogReads }) => {
+  'reads BrandMedia grants only for a current nominated source ($brandReads reads)',
+  async ({ source, brandReads, catalogReads, ai }) => {
     const host = {
       organizationId: randomUUID(),
       personId: randomUUID(),
@@ -74,7 +82,7 @@ it.each([
     vi.mocked(readAccountGuestVocational).mockResolvedValue([]);
     vi.mocked(readGuestBrandMediaGrant)
       .mockClear()
-      .mockResolvedValue({ grant: null, aiRoot: true });
+      .mockResolvedValue({ grant: null, ...(ai && { aiRoot: true }) });
     vi.mocked(prepareAccountGuestVocationalRead).mockClear();
     const adapter: NativeWebModelAdapter = {
       origin: 'http://fixture.invalid',
@@ -108,7 +116,9 @@ it.each([
     try {
       await expect(result).resolves.toMatchObject({
         sessionBinding: { vocational: [] },
-        brandMediaGrant: brandReads ? { grant: null, aiRoot: true } : null,
+        brandMediaGrant: brandReads
+          ? { grant: null, ...(ai && { aiRoot: true }) }
+          : null,
       });
       expect(readGuestBrandMediaGrant).toHaveBeenCalledTimes(brandReads);
       expect(prepareAccountGuestVocationalRead).toHaveBeenCalledTimes(

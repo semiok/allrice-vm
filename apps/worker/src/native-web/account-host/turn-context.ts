@@ -35,6 +35,7 @@ import {
   readAccountModelForRoot,
   readAccountModelChoiceForGuest,
 } from '../account-model-selection.js';
+import { brandMediaTurnSource } from '../account-capabilities/brand-media-wire.js';
 import type { ManagedCarrierOffer } from '../account-capabilities/managed-carrier-wire.js';
 import {
   accountTurnBindingPending,
@@ -267,6 +268,12 @@ export async function pushAccountTurnPreparation(input: {
           context,
         );
         const input = armed.input ?? {};
+        const brandMediaGrant =
+          brandMediaPluginPublished && brandMediaTurnSource(input) === 'read'
+            ? await (
+                await import('./brand-media-grant.js')
+              ).readGuestBrandMediaGrant(tx, binding, { ordinaryRoot: true })
+            : null;
         const teamIntent =
           readBuiltInDelegationEvidence(input, binding, {
             id: task.id,
@@ -280,7 +287,7 @@ export async function pushAccountTurnPreparation(input: {
             peerEmployeeIds: [],
             vocational,
           },
-          brandMediaGrant: null,
+          brandMediaGrant,
         };
         const candidate: AccountTurnCandidate = carrier
           ? {
@@ -521,7 +528,7 @@ export function readAccountTurnContext(
               if (conflicting) throw denied();
               return {
                 sessionBinding,
-                brandPageAction: task?.input.brandMediaAi !== undefined,
+                brandSource: brandMediaTurnSource(task?.input),
                 teamIntent:
                   task &&
                   (readBuiltInDelegationEvidence(task.input, binding, task) ??
@@ -539,7 +546,7 @@ export function readAccountTurnContext(
       );
       if (observed === accountTurnBindingBlocked)
         return accountTurnBindingPending;
-      const { sessionBinding, teamIntent, brandPageAction } = observed;
+      const { sessionBinding, teamIntent, brandSource } = observed;
       if (claim) return { sessionBinding, modelRoute: null };
 
       const verifyBeforeModelRetry = async (
@@ -578,29 +585,41 @@ export function readAccountTurnContext(
 
       const optionalUntil = receivedAt + optionalTurnProjectionMs;
       const brand =
-        brandMediaPluginPublished && brandPageAction
+        brandMediaPluginPublished && brandSource
           ? optionalProjection(active, optionalUntil, async (checking) => {
               const { readGuestBrandMediaGrant } =
                 await import('./brand-media-grant.js');
               return withDatabaseShortRead(
                 checking,
-                (tx) => readGuestBrandMediaGrant(tx, binding, { aiRoot: true }),
+                (tx) =>
+                  readGuestBrandMediaGrant(
+                    tx,
+                    binding,
+                    brandSource === 'page-action'
+                      ? { aiRoot: true }
+                      : { ordinaryRoot: true },
+                  ),
                 getDatabase(),
               );
             })
           : null;
-      const vocation = brand
-        ? []
-        : optionalProjection(active, optionalUntil, (checking) =>
-            readPreparedVocational(binding, adapter, requestId, checking),
-          );
+      const vocation =
+        brand && brandSource === 'page-action'
+          ? []
+          : optionalProjection(active, optionalUntil, (checking) =>
+              readPreparedVocational(binding, adapter, requestId, checking),
+            );
       const reads = [vocation, model, brand] as const;
       try {
         const [vocationalTools, selected, grant] = await Promise.all(reads);
         active.throwIfAborted();
         const brandMediaGrant =
           grant === projectionUnavailable
-            ? { aiRoot: true as const, grant: null }
+            ? {
+                ...(brandSource === 'page-action' && { aiRoot: true as const }),
+                grant: null,
+                unconfirmed: true as const,
+              }
             : grant;
         return {
           sessionBinding: {

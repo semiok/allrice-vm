@@ -1017,13 +1017,6 @@ export function createProductionAccountModel(
         sql: BusinessTransaction,
         active: AbortSignal,
       ) => {
-        const assertCapability = await capability?.assertCurrent(
-          sql,
-          active,
-          tx !== undefined,
-          readLockedPrincipal,
-        );
-        if (assertCapability) checks.push(assertCapability);
         if (sources?.length)
           checks.push(
             await assertMaterialModelHistory(
@@ -1036,6 +1029,13 @@ export function createProductionAccountModel(
               readLockedPrincipal,
             ),
           );
+        const assertCapability = await capability?.assertCurrent(
+          sql,
+          active,
+          tx !== undefined,
+          readLockedPrincipal,
+        );
+        if (assertCapability) checks.push(assertCapability);
         if (wanted.subagentGrantEpoch)
           await assertSubagentGrant(
             sql,
@@ -1272,11 +1272,6 @@ export function createProductionAccountModel(
               active.throwIfAborted();
               deadline ??= await readDEntryLoginDispatchDeadline(tx, context);
               if (sourcesProtected && !teamReturnTask && !protectTeamHistory) {
-                const assertCapability = await capability?.assertCurrent(
-                  tx,
-                  active,
-                  true,
-                );
                 const assertMaterial = sources?.length
                   ? await assertMaterialModelHistory(
                       tx,
@@ -1287,9 +1282,14 @@ export function createProductionAccountModel(
                       true,
                     )
                   : undefined;
+                const assertCapability = await capability?.assertCurrent(
+                  tx,
+                  active,
+                  true,
+                );
                 assertCurrent = () => {
-                  assertCapability?.();
                   assertMaterial?.();
+                  assertCapability?.();
                 };
               }
               await assertSkillContext(active, tx);

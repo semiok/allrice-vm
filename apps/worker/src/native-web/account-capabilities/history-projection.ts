@@ -454,7 +454,7 @@ function hasBrandRecord(event: SessionEvent) {
   return hasHistoricalBrandProof(record.data.brandMediaGrant);
 }
 
-export function hasRecordedBrandHistory(events: readonly SessionEvent[]) {
+function hasRecordedBrandHistory(events: readonly SessionEvent[]) {
   return events.some(
     (event) =>
       hasBrandRecord(event) ||

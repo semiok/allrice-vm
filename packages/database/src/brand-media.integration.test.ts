@@ -10,6 +10,7 @@ import {
   transitionBrandMediaPublication,
   type BrandMediaArticle,
   type BrandMediaPublicationChange,
+  type BrandMediaTopic,
   type DEntryIdentity,
 } from '@allrice/contracts';
 import { DataAccessError } from './data.ts';
@@ -25,6 +26,7 @@ import { createChatSession } from './workspace/service.ts';
 import { requireDEntryNativeIdentity } from './d-entry.ts';
 import {
   addEmployeeInstanceModule,
+  assertPinnedBrandMediaSources,
   commandBrandMediaUser,
   exportBrandMediaArticle,
   renderBrandMediaExportMarkdown,
@@ -526,6 +528,94 @@ suite('MET-224 s1.3 business storage contract', () => {
         values(${objectId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},${key},'uploads','image/png',${bytes.byteLength},${checksum},'private','ready',true)`;
       return { objectId, checksum };
     }
+
+    it('pins 0, 1, 8 and 50 immutable AI inputs without a per-file query or connection', async () => {
+      const useDatabase = vi
+        .spyOn(dbClient, 'getDatabase')
+        .mockReturnValue(f.db);
+      try {
+        const actor = await setupWorkspaceActor();
+        const { context, scope } = actor;
+        const target = {
+          ...scope,
+          organizationId: context.organizationId,
+          ownerId: context.actor.id,
+        };
+        const files: BrandMediaTopic['references'] = [];
+        for (let index = 0; index < 50; index++)
+          files.push({
+            origin: 'upload',
+            file: await seedUploadedImage(actor),
+          });
+        let fingerprints: string[] = [];
+        let connections = new Set<number>();
+        const traced = dbClient.createDedicatedDatabase({
+          options: {
+            ...f.db.options,
+            debug(connection, sql) {
+              connections.add(connection);
+              fingerprints.push(sql);
+            },
+          },
+        });
+        try {
+          let baseline: string[] | undefined;
+          for (const size of [0, 1, 8, 50]) {
+            fingerprints = [];
+            connections = new Set();
+            const started = performance.now();
+            const locks = await traced.begin(async (tx) => {
+              await assertPinnedBrandMediaSources(
+                tx,
+                context,
+                target,
+                files.slice(0, size),
+              );
+              const [locks] = await tx<{ depth: number; waiting: number }[]>`
+              select count(*) filter(where granted)::int depth,
+                count(*) filter(where not granted)::int waiting
+              from pg_locks where pid=pg_backend_pid()`;
+              return locks!;
+            });
+            expect(connections.size).toBe(1);
+            expect(locks.waiting).toBe(0);
+            if (size === 0) {
+              expect(fingerprints).not.toContainEqual(
+                expect.stringContaining('allrice_storage_objects'),
+              );
+            } else {
+              expect(fingerprints).toContainEqual(
+                expect.stringContaining('o.id=any('),
+              );
+              baseline ??= fingerprints;
+              expect(fingerprints).toEqual(baseline);
+            }
+            console.info('[U5-C] AI source pin budget', {
+              size,
+              sqlCount: fingerprints.length,
+              connections: connections.size,
+              lockDepth: locks.depth,
+              elapsedMs: Math.round(performance.now() - started),
+            });
+          }
+          const revoked = files.at(-1)!;
+          if (revoked.origin !== 'upload')
+            throw Error('Missing uploaded input');
+          await f.db`update allrice_storage_objects
+          set state='deleted',deleted_at=clock_timestamp()
+          where id=${revoked.file.objectId}`;
+          await expect(
+            traced.begin((tx) =>
+              assertPinnedBrandMediaSources(tx, context, target, files),
+            ),
+          ).rejects.toMatchObject({ code: 'source_unavailable' });
+        } finally {
+          await traced.end();
+        }
+      } finally {
+        useDatabase.mockRestore();
+      }
+    });
 
     it('sanitizes filenames cleanly and renders deterministic Markdown', () => {
       expect(

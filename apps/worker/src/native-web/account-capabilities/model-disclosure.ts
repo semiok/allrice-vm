@@ -757,7 +757,19 @@ function historyIndex(
         return;
       }
       if (record?.type === modelDisclosureRecord) {
-        const parsed = recordedProof.safeParse(record.data);
+        const raw = record.data;
+        // Proofs authorize downstream output; their payloads are private
+        // journal data even while the output is authorized.
+        if (
+          raw &&
+          typeof raw === 'object' &&
+          'proof' in raw &&
+          raw.proof &&
+          typeof raw.proof === 'object' &&
+          'brandMedia' in raw.proof
+        )
+          remember(event.seq, unconfirmed);
+        const parsed = recordedProof.safeParse(raw);
         if (!parsed.success) return;
         const {
           anchor,
@@ -846,6 +858,14 @@ function historyIndex(
         }
         return;
       }
+      if (
+        record?.type === accountHistoryRecord &&
+        record.data &&
+        typeof record.data === 'object' &&
+        'brandMediaGrant' in record.data &&
+        hasHistoricalBrandProof(record.data.brandMediaGrant)
+      )
+        remember(event.seq, unconfirmed);
       const earlier = readAccountHistoryRecord(event);
       if (earlier) {
         const { anchor, claims, phase } = earlier;

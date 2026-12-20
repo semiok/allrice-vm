@@ -6,6 +6,7 @@ import {
   brandMediaRelease,
   type BrandMediaArticle,
   type BrandMediaReadResult,
+  type BrandMediaWorkspaceReadResult,
 } from '@allrice/contracts';
 import {
   BrandMediaError,
@@ -18,12 +19,15 @@ import {
   listEmployeeSceneSkills,
   listPersonalSceneSkills,
   readBrandMedia,
+  readDEntryBrandMediaForPublication,
+  hasDEntryAccountHttpPublication,
   sameEmployeeModuleRelease,
 } from '@allrice/database';
 import { brandMediaErrorResponse } from '../brand-media/responses';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import { requireEmployeePanelsContext } from './employee-panels-context';
 import type { PanelRoute } from './employee-panels-http';
+import { readBrandMediaPanelJson } from './employee-brand-media-http';
 
 type Scope = Awaited<ReturnType<typeof requireEmployeePanelsContext>>;
 
@@ -228,7 +232,9 @@ function savedArticle({
   };
 }
 
-function projectBrandRecords(result: BrandMediaReadResult) {
+function projectBrandRecords(
+  result: BrandMediaReadResult | BrandMediaWorkspaceReadResult,
+) {
   // Preserve saved record identities, titles and calendar facts. Bodies,
   // provenance and asset pins stay with the source reader.
   if (result.view === 'topics')
@@ -257,7 +263,7 @@ function projectBrandRecords(result: BrandMediaReadResult) {
   };
 }
 
-async function readSavedBrandRecords(scope: Scope, request: Request) {
+function brandRecordInput(scope: Scope, request: Request) {
   if (!brandMediaPluginPublished)
     throw new EmployeeModuleError('module_unavailable');
   const query = new URL(request.url).searchParams;
@@ -266,12 +272,15 @@ async function readSavedBrandRecords(scope: Scope, request: Request) {
   if (query.has('instanceId'))
     throw new DataAccessError('authorization_denied');
   const { cursor, ...fields } = Object.fromEntries(query);
-  const input = BrandMediaReadInputSchema.parse({
+  return BrandMediaReadInputSchema.parse({
     ...moduleTarget(scope),
     ...fields,
     ...(cursor === undefined ? {} : { cursor: JSON.parse(cursor) }),
   });
+}
 
+async function readSavedBrandRecords(scope: Scope, request: Request) {
+  const input = brandRecordInput(scope, request);
   const binding = await currentBrandBinding(scope);
   if (!binding) throw new EmployeeModuleError('module_unavailable');
   const data = projectBrandRecords(await readBrandMedia(scope.context, input));
@@ -293,8 +302,57 @@ async function recheckBrandRecords(
   await requireSameBrandBinding(current, binding);
 }
 
-export const readCapabilityBrandMedia = guardedRead(
+const readBrandMediaDirect = guardedRead(
   readSavedBrandRecords,
   recheckBrandRecords,
   brandMediaErrorResponse,
 );
+
+export async function readCapabilityBrandMedia(
+  request: Request,
+  route: PanelRoute,
+) {
+  if (!hasDEntryAccountHttpPublication())
+    return readBrandMediaDirect(request, route);
+  try {
+    const { panelEmployeeInstanceId } = await route.params;
+    const scope = await requireEmployeePanelsContext(
+      request,
+      panelEmployeeInstanceId,
+      false,
+    );
+    if (
+      !scope.selection.threadId ||
+      !request.headers.get('x-allrice-expected-viewer-id')
+    )
+      throw new DataAccessError('authorization_denied');
+    const input = brandRecordInput(scope, request);
+    const { context, identity } = await scope.current();
+    const binding = await currentBrandBinding({ ...scope, context });
+    if (!binding) throw new EmployeeModuleError('module_unavailable');
+    return await readBrandMediaPanelJson(
+      request,
+      context,
+      { identity, bindingRevision: binding.revision, signal: request.signal },
+      async (tx, access) => {
+        const view = await readDEntryBrandMediaForPublication(
+          tx,
+          context,
+          input,
+          access,
+          true,
+        );
+        return { ...view, data: projectBrandRecords(view.data) };
+      },
+      async () => projectBrandRecords(await readBrandMedia(context, input)),
+    );
+  } catch (error) {
+    const response =
+      error instanceof ReferenceLibraryError
+        ? workbenchFileError(error)
+        : brandMediaErrorResponse(error);
+    for (const [header, value] of Object.entries(workbenchFileHeaders))
+      response.headers.set(header, value);
+    return response;
+  }
+}

@@ -17,11 +17,13 @@ import {
   SetEmployeeModuleEnabledInputSchema,
   UuidSchema,
   WorkbenchFileUploadSchema,
+  type RequestContext,
 } from '@allrice/contracts';
 import {
   accountInjectedRelayHeader,
   accountPublicationStatusHeader,
   BrandContentError,
+  bindDEntryAccountHttpPublication,
   addEmployeeInstanceModule,
   cancelBrandMediaAiRun,
   commandBrandMediaUser,
@@ -38,6 +40,10 @@ import {
   projectBrandMediaWorkspaceContext,
   readBrandMedia,
   readBrandMediaAiRuns,
+  readBrandMediaAiForPublication,
+  readDEntryBrandMediaContextForPublication,
+  readDEntryBrandMediaForPublication,
+  type DEntryBrandMediaAccess,
   ReferenceLibraryError,
   requireDEntryBrandMediaReadAccess,
   requireDEntryBrandMediaWriteAccess,
@@ -145,6 +151,53 @@ async function brandMediaRequest(
   return { scope, target, current, assertBinding, expectedLogin };
 }
 
+/** The custom HTTP writer calls the reader in its publication transaction.
+ * The placeholder body carries no private data. */
+export async function readBrandMediaPanelJson(
+  request: Request,
+  context: RequestContext,
+  access: DEntryBrandMediaAccess,
+  readCurrent: (
+    tx: Parameters<typeof readDEntryBrandMediaForPublication>[0],
+    current: DEntryBrandMediaAccess,
+  ) => Promise<{ data: unknown; assertCurrent?: () => void }>,
+  readDirect: () => Promise<unknown>,
+) {
+  if (!hasDEntryAccountHttpPublication()) {
+    const data = await readDirect();
+    access.signal.throwIfAborted();
+    return Response.json(data, { headers: workbenchFileHeaders });
+  }
+  if (!context.sessionId) throw new DataAccessError('authentication_required');
+  const { workspaceId, organizationId, personId } = access.identity;
+  const { portalExpiresAt } = browserAccountPublication(
+    request,
+    context,
+    workspaceId,
+  );
+  bindDEntryAccountHttpPublication({
+    workspaceId,
+    organizationId,
+    personId,
+    loginSessionId: context.sessionId,
+    portalExpiresAt,
+    sources: [],
+    async brandMediaPanel(tx, signal) {
+      const result = await readCurrent(tx, { ...access, signal });
+      return {
+        body: JSON.stringify(result.data),
+        assertCurrent: result.assertCurrent,
+      };
+    },
+  });
+  return Response.json(null, {
+    headers: {
+      ...workbenchFileHeaders,
+      'cache-control': 'private, no-store, no-transform',
+    },
+  });
+}
+
 function requirePublishedBrandMedia() {
   if (!brandMediaPluginPublished)
     throw new EmployeeModuleError('module_unavailable');
@@ -191,21 +244,35 @@ export async function employeeBrandMediaAi(
             receipts: query.get('receipt') === 'article',
           }
         : undefined;
-      return Response.json(
-        await readBrandMediaAiRuns(context, access, history),
-        {
-          headers: workbenchFileHeaders,
-        },
+      return await readBrandMediaPanelJson(
+        request,
+        context,
+        access,
+        (tx, current) =>
+          readBrandMediaAiForPublication(tx, context, current, history),
+        () => readBrandMediaAiRuns(context, access, history),
       );
     }
     if (!expectedLogin || expectedLogin !== context.sessionId)
       throw new DataAccessError('authorization_denied');
     const action = BrandMediaAiActionSchema.parse(await request.json());
-    if (action.action === 'cancel')
-      return Response.json(
-        await cancelBrandMediaAiRun(context, access, action.id),
-        { headers: workbenchFileHeaders },
+    if (action.action === 'cancel') {
+      const result = await cancelBrandMediaAiRun(context, access, action.id);
+      return await readBrandMediaPanelJson(
+        request,
+        context,
+        access,
+        (tx, current) =>
+          readBrandMediaAiForPublication(
+            tx,
+            context,
+            current,
+            undefined,
+            action.id,
+          ),
+        async () => result,
       );
+    }
     requirePublishedBrandMedia();
     const token = new NextRequest(request.url, {
       headers: request.headers,
@@ -228,7 +295,20 @@ export async function employeeBrandMediaAi(
     await current();
     await assertBinding(request.signal);
     request.signal.throwIfAborted();
-    return Response.json(run, { headers: workbenchFileHeaders });
+    return await readBrandMediaPanelJson(
+      request,
+      context,
+      access,
+      (tx, selected) =>
+        readBrandMediaAiForPublication(
+          tx,
+          context,
+          selected,
+          undefined,
+          run.id,
+        ),
+      async () => run,
+    );
   } catch (error) {
     if (error instanceof DEntryWorkerProblem) return workerProblem(error);
     return errorResponse(error);
@@ -326,11 +406,14 @@ export async function readEmployeeBrandMedia(
       ),
     );
     const { context, access } = await current();
-    // This final PG read checks the binding, live thread and every source
-    // from one snapshot. Deliver that snapshot immediately.
-    const data = await readBrandMedia(context, input, undefined, access);
-    request.signal.throwIfAborted();
-    return Response.json(data, { headers: workbenchFileHeaders });
+    return await readBrandMediaPanelJson(
+      request,
+      context,
+      access,
+      (tx, current) =>
+        readDEntryBrandMediaForPublication(tx, context, input, current),
+      () => readBrandMedia(context, input, undefined, access),
+    );
   } catch (error) {
     return errorResponse(error);
   }
@@ -343,14 +426,20 @@ export async function readEmployeeBrandMediaContext(
   try {
     const { target, current } = await brandMediaRequest(request, route, false);
     const { context, access } = await current();
-    const brands = await listBrandContentBrands(context, target, {
-      requireSnapshotAccess: (tx) =>
-        requireDEntryBrandMediaReadAccess(context, target, access, tx),
-    });
-    request.signal.throwIfAborted();
-    return Response.json(projectBrandMediaWorkspaceContext(brands), {
-      headers: workbenchFileHeaders,
-    });
+    return await readBrandMediaPanelJson(
+      request,
+      context,
+      access,
+      (tx, current) =>
+        readDEntryBrandMediaContextForPublication(tx, context, current),
+      async () =>
+        projectBrandMediaWorkspaceContext(
+          await listBrandContentBrands(context, target, {
+            requireSnapshotAccess: (tx) =>
+              requireDEntryBrandMediaReadAccess(context, target, access, tx),
+          }),
+        ),
+    );
   } catch (error) {
     return errorResponse(error);
   }

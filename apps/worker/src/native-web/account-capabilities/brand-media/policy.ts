@@ -5,7 +5,6 @@ import type {
   CapabilityPolicy,
   CapabilityToolContext,
 } from '../capability-policy.js';
-import { hasRecordedBrandHistory } from '../history-projection.js';
 
 export function createBrandMediaPolicy(
   brand: ReturnType<typeof createAccountBrandMedia>,
@@ -13,16 +12,11 @@ export function createBrandMediaPolicy(
     context: CapabilityToolContext,
   ) => AccountBrandMediaGrantReceipt | undefined,
 ): CapabilityPolicy {
-  const usesBrand = (agent: Agent) =>
-    agent.session.header.parentSession === undefined &&
-    (brand.isAiRoot(agent) ||
-      hasRecordedBrandHistory(agent.session.snapshotEvents()));
-
   return {
     isolates: brand.isAiRoot,
     async observeTools({ agent, context, readSignal, human, retain }) {
       const receipt = prepared?.(context);
-      if (prepared && !receipt?.aiRoot && !usesBrand(agent)) return false;
+      if (prepared && !receipt && !brand.isAiRoot(agent)) return false;
       return brand.observe(
         agent,
         context.signal,

@@ -708,6 +708,7 @@ export async function createAccountGuestBrandMedia(
 ) {
   const {
     accountBrandMediaUnavailable,
+    BrandMediaAuthorityUnconfirmed,
     createAccountBrandMedia,
     logAccountBrandMediaUnavailable,
   } = await import('../account-brand-media.js');
@@ -760,16 +761,22 @@ export async function createAccountGuestBrandMedia(
         const active = AbortSignal.any([signal, claimed ?? signal, lifetime]);
         try {
           let value = prepared;
-          if (!value) {
+          if (prepared?.aiRoot) rootKinds.set(agent, 'brand-media');
+          if (!value || value.unconfirmed) {
+            const checking = prepared?.unconfirmed
+              ? AbortSignal.any([active, AbortSignal.timeout(1_200)])
+              : active;
             const response = await postAccountGuestControl(
               config,
               'read-brand-media-grant',
               { id: agent.id },
-              active,
+              checking,
             );
             if (!response.ok) {
               await response.body?.cancel();
               logAccountBrandMediaUnavailable('grant-http', response.status);
+              if (prepared?.unconfirmed && response.status >= 500)
+                throw new BrandMediaAuthorityUnconfirmed();
               return null;
             }
             value = grantReceipt.parse(await response.json());
@@ -780,6 +787,7 @@ export async function createAccountGuestBrandMedia(
           return claimed ? grant : null;
         } catch (error) {
           active.throwIfAborted();
+          if (prepared?.unconfirmed) throw new BrandMediaAuthorityUnconfirmed();
           if (!(error instanceof TypeError || error instanceof SyntaxError))
             throw error;
           logAccountBrandMediaUnavailable('grant-http');
@@ -806,25 +814,50 @@ export async function createAccountGuestBrandMedia(
         const source = requestOrigin(agent.id);
         if (!source) throw accountBrandMediaUnavailable('read-origin');
         const active = AbortSignal.any([signal, source.signal, lifetime]);
-        const response = await postAccountGuestControl(
-          config,
-          'brand-media',
-          {
-            id: agent.id,
-            requestId: source.requestId,
-            messageId: source.messageId,
-            cursor: source.cursor,
-            read: { ...(grant && { grant }), input },
-          },
-          active,
-        );
-        if (!response.ok) {
-          await response.body?.cancel();
-          throw accountBrandMediaUnavailable('read-http', response.status);
+        async function read(checking: AbortSignal) {
+          const response = await postAccountGuestControl(
+            config,
+            'brand-media',
+            {
+              id: agent.id,
+              requestId: source!.requestId,
+              messageId: source!.messageId,
+              cursor: source!.cursor,
+              read: { ...(grant && { grant }), input },
+            },
+            checking,
+          );
+          if (!response.ok) {
+            await response.body?.cancel();
+            if (response.status >= 500)
+              throw new BrandMediaAuthorityUnconfirmed();
+            throw accountBrandMediaUnavailable('read-http', response.status);
+          }
+          const value = readReceipt.parse(await response.json());
+          checking.throwIfAborted();
+          return value.result;
         }
-        const value = readReceipt.parse(await response.json());
-        active.throwIfAborted();
-        return value.result;
+        if (!input || typeof input !== 'object' || !('history' in input))
+          return read(active);
+        const unresolved = (error: unknown) =>
+          error instanceof BrandMediaAuthorityUnconfirmed ||
+          error instanceof TypeError ||
+          (error instanceof DOMException && error.name === 'TimeoutError');
+        const attempt = () =>
+          read(AbortSignal.any([active, AbortSignal.timeout(750)]));
+        try {
+          return await attempt();
+        } catch (error) {
+          active.throwIfAborted();
+          if (!unresolved(error)) throw error;
+        }
+        try {
+          return await attempt();
+        } catch (error) {
+          active.throwIfAborted();
+          if (unresolved(error)) throw new BrandMediaAuthorityUnconfirmed();
+          throw error;
+        }
       },
     },
     lifetime,
