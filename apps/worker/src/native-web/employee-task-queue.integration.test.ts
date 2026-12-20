@@ -641,13 +641,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     historicalEmployee = false,
     thirdEmployee,
     crossWorkspaceColleague = false,
-    localEmployeeRoot,
   }: {
     productionFence?: boolean;
     historicalEmployee?: boolean;
     thirdEmployee?: string;
     crossWorkspaceColleague?: boolean;
-    localEmployeeRoot?: string;
   } = {}) {
     const { db } = isolated;
     const f = await createRunAuthorityFixture(db, { configure: false });
@@ -737,10 +735,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           })
         ).id;
       const workspace = randomUUID();
-      const cwd = localEmployeeRoot
-        ? join(localEmployeeRoot, employeeId)
-        : '/work/employees/' + employeeId;
-      if (localEmployeeRoot) await mkdir(cwd, { recursive: true });
+      const cwd = '/work/employees/' + employeeId;
       paths.set(workspace, cwd);
       return async () => {
         const thread = await createChatSession(
@@ -15494,10 +15489,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(humanResults.every(({ isError }) => !isError)).toBe(true);
         const [scheduled] = await native.readScheduleCatalog(verify, active);
         expect(scheduled).toMatchObject({
-          kind: 'every',
-          everySeconds: 60,
+          kind: 'rrule',
+          rrule: expect.stringContaining('RRULE:FREQ=MINUTELY'),
           status: 'active',
-          sessionId: session.nativeSessionId,
+          target: { kind: 'session', sessionId: session.nativeSessionId },
         });
         expect(scheduled?.lastDelivery).toBeUndefined();
         let delivered = scheduled!;
@@ -25478,10 +25473,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       join(tmpdir(), 'allrice-team-return-vocational-e2e-'),
     );
     test.onTestFinished(() => rm(sessionDir, { recursive: true, force: true }));
-    const f = await setup({
-      crossWorkspaceColleague: true,
-      localEmployeeRoot: join(sessionDir, 'employees'),
-    });
+    const f = await setup({ crossWorkspaceColleague: true });
     await openModelGate(test);
     const active = AbortSignal.any([test.signal, AbortSignal.timeout(45_000)]);
     const db = isolated.db;
@@ -25943,7 +25935,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await ctx.plugin(NativeTools).await();
       await ctx.plugin(LlmRuntime);
       await ctx.plugin(AgentLoop, {});
-      await ctx.plugin(LocalFileSystem, { cwd: sessionDir }).await();
+      const workspaceDir = join(sessionDir, 'employee-workspace');
+      await mkdir(workspaceDir);
+      // Use the local equivalent of the Guest mount while keeping the exact
+      // VM workspace address in the native Session and the PostgreSQL pin.
+      class GuestFileSystem extends LocalFileSystem {
+        override resolve(
+          path: string,
+          opts?: { cwd?: string; signal?: AbortSignal },
+        ) {
+          return super.resolve(path === f.a.cwd ? workspaceDir : path, opts);
+        }
+      }
+      await ctx.plugin(GuestFileSystem, { cwd: workspaceDir }).await();
       await ctx
         .plugin(WorkingDirectory, { defaultDirectory: sessionDir })
         .await();
