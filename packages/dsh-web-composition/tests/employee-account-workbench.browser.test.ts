@@ -11388,6 +11388,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await file.waitFor();
             await selectedModel.waitFor();
             expect(invocations).toEqual([requestId, lateId]);
+            await expect(
+              readDEntryAccountModelSelection(retirement),
+            ).resolves.toMatchObject({
+              connectionId: ACCOUNT_OPENAI_SOL_HIGH.connectionId,
+              selected: { provider: 'openai', reasoningEffort: 'high' },
+            });
+            // Restore this employee's model before the reload assertions.
+            await openModelChoices();
+            await codexChoice.click();
+            await codexHigh.waitFor();
           } finally {
             releaseLateLookup.resolve();
             await page.unroute(teamRpcUrl, unrecorded);
