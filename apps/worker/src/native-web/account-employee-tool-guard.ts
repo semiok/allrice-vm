@@ -225,6 +225,10 @@ export function installAccountEmployeeToolGuard(
     waitForToolLease?(agent: Agent, signal: AbortSignal): Promise<void>;
     readReturnToolLease?: ReadAccountToolLease;
     waitForReturnToolLease?(agent: Agent, signal: AbortSignal): Promise<void>;
+    readReturnTeamEpoch?(
+      agent: Agent,
+      signal: AbortSignal,
+    ): Promise<string | null>;
     appendAccountHistory?: AppendAccountHistory;
     readRelayModelDisclosure?: ReadRelayModelDisclosure;
     appendSkillHistory?: AppendSkillHistory;
@@ -1313,24 +1317,53 @@ export function installAccountEmployeeToolGuard(
       const returnDefinitions = new Map<string, ToolDefinition>();
       if (canRetainReturnProtected) {
         const headerTools = agent.session?.requestHeader?.()?.tools ?? [];
+        const headerProtected = hasHeaderProtectedTools(agent);
         const returnTeamMount = options.antCollab?.mountGrant(agent);
         const returnTeamLease = options.readReturnToolLease?.(agent, 'team');
+        const confirmedTeamLease =
+          returnTeamLease && !returnTeamLease.signal.aborted
+            ? returnTeamLease
+            : undefined;
+        const boundedReturnRead = () =>
+          AbortSignal.any([active, AbortSignal.timeout(1_500)]);
         let returnTeamSignal: AbortSignal | undefined;
-        if (returnTeamMount && !returnTeamMount.signal.aborted) {
+        if (confirmedTeamLease && !confirmedTeamLease.mounting?.()) {
           if (
-            returnTeamLease &&
-            !returnTeamLease.signal.aborted &&
-            !returnTeamLease.mounting?.()
-          ) {
-            // The return lease blocks execution but reports the live epoch
-            // so the native transcript can keep its matching declaration.
-            if (returnTeamLease.epoch === returnTeamMount.epoch)
-              returnTeamSignal = returnTeamLease.signal;
-          } else if (options.antCollab?.returnGrant) {
-            const bounded = AbortSignal.any([
-              active,
-              AbortSignal.timeout(1_500),
+            returnTeamMount &&
+            confirmedTeamLease.epoch === returnTeamMount.epoch
+          )
+            returnTeamSignal = AbortSignal.any([
+              confirmedTeamLease.signal,
+              returnTeamMount.signal,
             ]);
+          else if (
+            confirmedTeamLease.epoch &&
+            !returnTeamMount &&
+            headerProtected.team
+          )
+            throw new AccountToolLeaseUnconfirmedError();
+        } else if (headerProtected.team && options.readReturnTeamEpoch) {
+          // A projection receipt distinguishes confirmed revocation from a
+          // short read even while the return lease blocks tool execution.
+          const bounded = boundedReturnRead();
+          const epoch = await options
+            .readReturnTeamEpoch(agent, bounded)
+            .catch(() => {
+              active.throwIfAborted();
+              throw new AccountToolLeaseUnconfirmedError();
+            });
+          if (epoch) {
+            if (
+              returnTeamMount?.epoch !== epoch ||
+              returnTeamMount.signal.aborted
+            )
+              throw new AccountToolLeaseUnconfirmedError();
+            bounded.throwIfAborted();
+            returnTeamSignal = returnTeamMount.signal;
+          }
+        } else if (returnTeamMount && !returnTeamMount.signal.aborted) {
+          if (options.antCollab?.returnGrant) {
+            const bounded = boundedReturnRead();
             const liveReturnTeam = await options.antCollab
               .returnGrant(agent, bounded)
               .catch(() => {
@@ -1339,9 +1372,17 @@ export function installAccountEmployeeToolGuard(
               });
             if (liveReturnTeam?.epoch === returnTeamMount.epoch)
               returnTeamSignal = liveReturnTeam.signal;
+            else if (headerProtected.team && !returnTeamMount.signal.aborted)
+              throw new AccountToolLeaseUnconfirmedError();
           } else if (!options.readReturnToolLease && !readToolLease) {
             returnTeamSignal = returnTeamMount.signal;
           }
+        } else if (
+          headerProtected.team &&
+          options.readReturnToolLease &&
+          confirmedTeamLease?.epoch !== null
+        ) {
+          throw new AccountToolLeaseUnconfirmedError();
         }
         let returnSubagentSignal: AbortSignal | undefined;
         if (subagents) {
@@ -1353,20 +1394,28 @@ export function installAccountEmployeeToolGuard(
             if (returnSubagentLease.epoch !== null)
               returnSubagentSignal = returnSubagentLease.signal;
           } else if (signal) {
-            const bounded = AbortSignal.any([
-              signal,
-              AbortSignal.timeout(1_500),
-            ]);
+            const bounded = boundedReturnRead();
             const grantEpoch = await subagents
               .readGrant(agent.id, bounded, undefined, true)
               .catch(() => {
                 signal.throwIfAborted();
-                return null;
+                return undefined;
               });
+            if (grantEpoch === undefined && headerProtected.subagent)
+              throw new AccountToolLeaseUnconfirmedError();
             if (grantEpoch) returnSubagentSignal = signal;
           }
         }
         active.throwIfAborted();
+        if (
+          (headerProtected.team &&
+            returnTeamSignal?.aborted &&
+            options.readReturnToolLease?.(agent, 'team')?.epoch !== null) ||
+          (headerProtected.subagent &&
+            returnSubagentSignal?.aborted &&
+            options.readReturnToolLease?.(agent, 'subagent')?.epoch !== null)
+        )
+          throw new AccountToolLeaseUnconfirmedError();
         for (const schema of headerTools) {
           const { name } = schema;
           const definition =
@@ -3299,6 +3348,10 @@ export async function installAccountEmployeeTools(
     waitForToolLease?(agent: Agent, signal: AbortSignal): Promise<void>;
     readReturnToolLease?: ReadAccountToolLease;
     waitForReturnToolLease?(agent: Agent, signal: AbortSignal): Promise<void>;
+    readReturnTeamEpoch?(
+      agent: Agent,
+      signal: AbortSignal,
+    ): Promise<string | null>;
     appendAccountHistory?: AppendAccountHistory;
     readRelayModelDisclosure?: ReadRelayModelDisclosure;
     readTeamReturnNotices?: ReadTeamReturnNotices;
@@ -3361,6 +3414,7 @@ export async function installAccountEmployeeTools(
     waitForToolLease: input.waitForToolLease,
     readReturnToolLease: input.readReturnToolLease,
     waitForReturnToolLease: input.waitForReturnToolLease,
+    readReturnTeamEpoch: input.readReturnTeamEpoch,
     appendAccountHistory: input.appendAccountHistory,
     readRelayModelDisclosure: input.readRelayModelDisclosure,
     appendSkillHistory: input.appendSkillHistory,

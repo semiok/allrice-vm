@@ -981,7 +981,10 @@ export function runAccountTeamDelegation(
         operationId,
         signal,
         async (tx) => {
-          // Acquire Host before Queue so thread open follows canonical VM -> Host -> Queue order.
+          // The thread writer already pins the user. Bound every subsequent
+          // lock, including capability checks and the recipient thread write.
+          await tx`set local lock_timeout = '500ms'`;
+          await tx`set local statement_timeout = '1500ms'`;
           await assertDEntryAccountHostWriter(tx, host, true);
           await lockSender(tx, signal);
         },

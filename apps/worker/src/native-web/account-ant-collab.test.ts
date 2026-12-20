@@ -72,6 +72,7 @@ import {
   accountTurnProtocolHeader,
 } from './account-capabilities/turn-context-wire.js';
 import { installModelDisclosureHistory } from './account-capabilities/model-disclosure.js';
+import { readAccountGuestTeamGrantReceipt } from './account-capabilities/guest-control.js';
 import {
   AccountToolLeaseUnconfirmedError,
   createAccountDelegationToolFence,
@@ -6616,6 +6617,13 @@ async function checkAccountReturnInventory({ cold }: { cold: boolean }) {
     const capture = deferred<boolean>();
     let waitingForColdReturn = false;
     let preparingColdReturn = false;
+    let shortRead:
+      | {
+          status: 503 | 'timeout';
+          entered: ReturnType<typeof deferred<void>>;
+          reply: ReturnType<typeof deferred<void>>;
+        }
+      | undefined;
     const toolLeases = createAccountToolLeases({
       generation: leaseGeneration,
       z,
@@ -6729,8 +6737,32 @@ async function checkAccountReturnInventory({ cold }: { cold: boolean }) {
         return toolLeases.read(agent, kind);
       },
       waitForReturnToolLease: async (agent, signal) => {
-        if (delegationFence.returnHistory(agent))
+        if (delegationFence.returnHistory(agent)) {
+          if (shortRead) throw new AccountToolLeaseUnconfirmedError();
           await toolLeases.ready(agent, signal);
+        }
+      },
+      async readReturnTeamEpoch(agent, signal) {
+        const receipt = await readAccountGuestTeamGrantReceipt(
+          {
+            host: {
+              personId: binding.personId,
+              organizationId: binding.organizationId,
+              vmId: binding.vmId,
+              generation: leaseGeneration,
+              instanceId: randomUUID(),
+              leaseEpoch: 1,
+            },
+            reverseOrigin: 'http://fixture.invalid',
+            egressCapability: 'test',
+            secret: 'test',
+          },
+          lifetime.signal,
+          agent.id,
+          signal,
+          z,
+        );
+        return receipt?.epoch ?? null;
       },
       subagents: {
         authority: subagentAuthority,
@@ -6769,7 +6801,28 @@ async function checkAccountReturnInventory({ cold }: { cold: boolean }) {
     const outboundRequests: GatewayModelInput[] = [];
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (_url: unknown, init?: RequestInit) => {
+      vi.fn(async (url: unknown, init?: RequestInit) => {
+        if (String(url).endsWith('/v1/account-control')) {
+          if (!shortRead) throw Error('Unexpected short return grant read');
+          expect(JSON.parse(String(init?.body))).toMatchObject({
+            command: 'read-ant-collab-grant',
+            args: { id },
+          });
+          shortRead.entered.resolve();
+          if (shortRead.status === 503) {
+            await shortRead.reply.promise;
+            return new Response(null, { status: 503 });
+          }
+          const signal = init?.signal;
+          if (!signal) throw Error('Missing active grant read deadline');
+          return new Promise<Response>((_resolve, reject) => {
+            if (signal.aborted) reject(signal.reason);
+            else
+              signal.addEventListener('abort', () => reject(signal.reason), {
+                once: true,
+              });
+          });
+        }
         outboundRequests.push(
           JSON.parse(String(init?.body)) as GatewayModelInput,
         );
@@ -6878,6 +6931,28 @@ async function checkAccountReturnInventory({ cold }: { cold: boolean }) {
         (owner.agent.session.requestHeader()?.tools ?? []).map(
           ({ name }) => name,
         );
+      function sendReturn() {
+        const returnScope = randomUUID();
+        const returnReqId = randomUUID() as SessionRequestId;
+        delegationFence.prepare(id, returnScope, returnReqId, {
+          teamEpoch,
+          runId: randomUUID(),
+          preferenceRevision: ant.read(id).revision,
+          memberIds: [randomUUID()],
+        });
+        owner.agent.send(
+          createUserMessage({
+            content: [{ type: 'text', text: teamReturnInstruction }],
+            source: {
+              kind: 'user',
+              rpcId: returnReqId,
+              principal: { kind: 'allrice-d-entry', scopeId: returnScope },
+            } as never,
+          }),
+          'next-turn',
+          true,
+        );
+      }
       const turn1HeaderNames = headerNames();
       expect([...turn1HeaderNames].sort()).toEqual(
         [DEntryDelegationToolName, subagentTool.name, memoryTool.name].sort(),
@@ -6903,6 +6978,47 @@ async function checkAccountReturnInventory({ cold }: { cold: boolean }) {
         toolLeases.watch(owner.agent);
         await leaseOpened.promise;
         preparingColdReturn = true;
+        for (const status of [503, 'timeout'] as const) {
+          const outbound = outboundRequests.length;
+          const seq = owner.agent.session.seq;
+          shortRead = {
+            status,
+            entered: deferred<void>(),
+            reply: deferred<void>(),
+          };
+          sendReturn();
+          await shortRead.entered.promise;
+          expect(outboundRequests).toHaveLength(outbound);
+          expect(ant.mountGrant(owner.agent)).toBeUndefined();
+          shortRead.reply.resolve();
+          await owner.agent.whenIdle();
+          expect(
+            owner.agent.session
+              .snapshotEvents()
+              .findLast(({ type }) => type === 'turn/end')?.data,
+          ).toMatchObject({
+            reason: {
+              kind: 'error',
+              error: {
+                message: new AccountToolLeaseUnconfirmedError().message,
+              },
+            },
+          });
+          expect(outboundRequests).toHaveLength(outbound);
+          expect(headerNames()).toEqual(turn1HeaderNames);
+          expect(
+            owner.agent.session
+              .snapshotEvents()
+              .filter(
+                (event) =>
+                  event.seq >= seq &&
+                  (event.type === 'request/header' ||
+                    (event.type === 'developer/message' &&
+                      event.data.message.source.kind === 'tool-registry')),
+              ),
+          ).toEqual([]);
+        }
+        shortRead = undefined;
         waitingForColdReturn = true;
       }
       const returnLease = {
@@ -6913,14 +7029,6 @@ async function checkAccountReturnInventory({ cold }: { cold: boolean }) {
       };
       if (!cold) await pushLease(owner.agent, returnLease);
       const beforeReturnRequests = outboundRequests.length;
-      const returnScope = randomUUID();
-      const returnReqId = randomUUID() as SessionRequestId;
-      delegationFence.prepare(id, returnScope, returnReqId, {
-        teamEpoch,
-        runId: randomUUID(),
-        preferenceRevision: ant.read(id).revision,
-        memberIds: [randomUUID()],
-      });
       const teamCallId = ToolCallId(randomUUID());
       const subagentCallId = ToolCallId(randomUUID());
       const memoryCallId = ToolCallId(randomUUID());
@@ -6929,18 +7037,7 @@ async function checkAccountReturnInventory({ cold }: { cold: boolean }) {
         { id: subagentCallId, name: subagentTool.name, arguments: '{}' },
         { id: memoryCallId, name: memoryTool.name, arguments: '{}' },
       ];
-      owner.agent.send(
-        createUserMessage({
-          content: [{ type: 'text', text: teamReturnInstruction }],
-          source: {
-            kind: 'user',
-            rpcId: returnReqId,
-            principal: { kind: 'allrice-d-entry', scopeId: returnScope },
-          } as never,
-        }),
-        'next-turn',
-        true,
-      );
+      sendReturn();
       if (cold) {
         expect(await capture.promise).toBe(false);
         expect(outboundRequests).toHaveLength(beforeReturnRequests);

@@ -19129,7 +19129,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     // on Host via pg_blocking_pids, and assert ZERO locks on allrice_d_entry_task_queue
     // (both via pg_locks and via Queue FOR UPDATE NOWAIT). Reverting either line 740 or
     // line 811 causes Tx #2 to lock Queue FOR SHARE before blocking on Host and fails!
-    async function proveTx2LocksHostBeforeQueue(runOp: () => Promise<unknown>) {
+    async function pauseAfterIssuer(runOp: () => Promise<unknown>) {
       const admitted = deferred();
       const continueIssue = deferred();
       const begin = db.begin.bind(db);
@@ -19151,6 +19151,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           );
         }),
       ]);
+      return { pending, continueIssue };
+    }
+    async function proveTx2LocksHostBeforeQueue(runOp: () => Promise<unknown>) {
+      const { pending, continueIssue } = await pauseAfterIssuer(runOp);
       const hostLockHeld = gatewayDeferred<number>();
       const releaseHostLock = deferred();
       const hostWriter = db.begin(async (tx) => {
@@ -19395,7 +19399,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         );
       },
     };
-    const delegatedViaOpenThread = await proveTx2LocksHostBeforeQueue(() =>
+    const delegateToColleague = (instructions: string) =>
       runAccountTeamDelegation(
         {
           host,
@@ -19407,7 +19411,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           request: {
             operation: 'delegate',
             employeeInstanceId: f.c!.employeeInstanceId,
-            instructions: '核对开放线程锁序',
+            instructions,
           },
         },
         active,
@@ -19419,12 +19423,84 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             opening: new Set(),
           },
         },
-      ),
+      );
+    const delegatedViaOpenThread = await proveTx2LocksHostBeforeQueue(() =>
+      delegateToColleague('核对开放线程锁序'),
     );
     expect(delegatedViaOpenThread).toEqual({
       delegationId: expect.any(String),
       state: 'queued',
     });
+
+    const contested = '核对发起员工写入与开放线程的锁等待';
+    const { pending: opening, continueIssue } = await pauseAfterIssuer(() =>
+      delegateToColleague(contested),
+    );
+    const outcome = opening.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    const employeeLocked = gatewayDeferred<number>();
+    const releaseEmployee = deferred();
+    const employeeWriter = db.begin(async (tx) => {
+      await tx`update allrice_employee_instances set updated_at=clock_timestamp() where id=${f.a.employeeInstanceId}`;
+      const [me] = await tx<{ pid: number }[]>`select pg_backend_pid() as pid`;
+      employeeLocked.resolve(me!.pid);
+      await releaseEmployee.promise;
+    });
+    let userWriter: Promise<unknown> | undefined;
+    try {
+      const writer = await employeeLocked.promise;
+      continueIssue.resolve();
+      let openingPid = 0;
+      await vi.waitFor(
+        async () => {
+          const [waiting] = await db<{ pid: number }[]>`
+          select pid from pg_stat_activity where datname=current_database()
+            and ${writer} = any(pg_blocking_pids(pid))`;
+          expect(waiting?.pid).toBeTypeOf('number');
+          openingPid = waiting!.pid;
+        },
+        { timeout: 350, interval: 10 },
+      );
+      // The employee writer stays open while this user writer waits for the
+      // bounded thread opening to release its NO KEY UPDATE lock.
+      const userWriting = gatewayDeferred<number>();
+      userWriter = db.begin(async (tx) => {
+        await tx`set local lock_timeout='1500ms'`;
+        const [me] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        userWriting.resolve(me!.pid);
+        const [updated] =
+          await tx`update allrice_users set updated_at=clock_timestamp()
+          where id=${host.personId} returning id`;
+        expect(updated?.id).toBe(host.personId);
+      });
+      const userPid = await userWriting.promise;
+      await vi.waitFor(
+        async () => {
+          const [waiting] = await db`
+          select ${openingPid} = any(pg_blocking_pids(${userPid})) as blocked`;
+          expect(waiting?.blocked).toBe(true);
+        },
+        { timeout: 350, interval: 10 },
+      );
+      const [failure] = await Promise.all([outcome, userWriter]);
+      expect(failure).toMatchObject({ code: '55P03' });
+      const { operationId: incompleteThread } = dEntryDelegationDeliveryIds(
+        leadPrompt.id,
+        f.c!.employeeInstanceId,
+        contested,
+      );
+      expect(
+        await db`select id from allrice_chat_sessions where id=${incompleteThread}`,
+      ).toEqual([]);
+    } finally {
+      releaseEmployee.resolve();
+      continueIssue.resolve();
+      await Promise.allSettled([employeeWriter, outcome, userWriter]);
+    }
     await db`update allrice_d_entry_task_queue set input=input - ${dEntryAdmittedTeamIntentKey}::text
       where id=${leadPrompt.id}`;
     await expect(prep()).resolves.not.toHaveProperty('teamIntent');

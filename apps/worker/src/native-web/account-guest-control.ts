@@ -1239,6 +1239,16 @@ export async function apply(ctx: Context, config: Configuration) {
       if (delegationFence.returnHistory(agent))
         await toolLeases.ready(agent, signal);
     },
+    async readReturnTeamEpoch(agent, signal) {
+      const receipt = await readAccountGuestTeamGrantReceipt(
+        config,
+        closing.signal,
+        agent.id,
+        signal,
+        z,
+      );
+      return receipt?.epoch ?? null;
+    },
     appendAccountHistory: (session, record) =>
       appendPluginRecord(session, accountHistoryRecord, record),
     readRelayModelDisclosure: modelDisclosure.relay,

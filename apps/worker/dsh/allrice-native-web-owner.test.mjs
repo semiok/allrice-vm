@@ -6,9 +6,10 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { execPath } from 'node:process';
-import { URL } from 'node:url';
+import { URL, pathToFileURL } from 'node:url';
 import { promisify, TextDecoder } from 'node:util';
 import {
   createModelGateway,
@@ -16,6 +17,8 @@ import {
   selectScopedModel,
 } from '@allrice/model-gateway';
 import { Context } from '@deepseek-ai/cordis';
+import Loader from '@deepseek-ai/cordis-plugin-loader';
+import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry';
 import { employeeMemoryPersonaGuidance } from '@allrice/contracts/native-runtime';
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import {
@@ -2653,6 +2656,8 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
   async function runScenario({
     name,
     largeRuntimeContext = false,
+    isolatedPreset = false,
+    switchTarget,
     sendAutomation,
     onCompactionCall,
     afterRun,
@@ -2664,6 +2669,7 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
     const ctx = new Context();
     const calls = [];
     const compactionOrigins = [];
+    const usage = { inputTokens: 31, outputTokens: 7, totalTokens: 38 };
     let currentSession;
     let delegations;
     let compactionOpenings;
@@ -2673,7 +2679,7 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
           provider,
           id: model,
           name: model,
-          context: { contextWindow: 1200 },
+          context: { contextWindow: model === 'selected' ? 1700 : 1200 },
           defaultMaxTokens: 200,
         };
       }
@@ -2716,6 +2722,7 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
             index: 0,
             block: { type: 'text', text: summary },
           };
+          yield { type: 'usage', usage };
           yield { type: 'finish', reason: { kind: 'stop' } };
           return;
         }
@@ -2733,15 +2740,43 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
     try {
       await installNativeSessionRuntime(ctx, dir);
       await ctx.plugin(TokenMeter).await();
-      await ctx
-        .plugin(accountCompactionEngine(BasicCompaction), {
-          auto: true,
-          thresholdRatio: 0.45,
-          headroomTokens: 100,
-          retainTokens: 100,
-        })
-        .await();
       await ctx.plugin(AgentLoop, {}).await();
+      const pressure = {
+        auto: true,
+        thresholdRatio: 0.45,
+        headroomTokens: 100,
+        retainTokens: 100,
+      };
+      if (isolatedPreset) {
+        await ctx.plugin(Loader, { baseUrl: import.meta.url }).await();
+        await ctx.plugin(AgentPresetRegistry, {}).await();
+        const plugin = pathToFileURL(join(dir, 'account-compaction.mjs'));
+        const native = pathToFileURL(
+          createRequire(import.meta.url).resolve(
+            '@deepseek-ai/dsh-compaction-basic',
+          ),
+        );
+        await writeFile(
+          plugin,
+          `import Basic from ${JSON.stringify(native.href)};
+import { accountCompactionEngine } from ${JSON.stringify(new URL('./native-compaction.mjs', import.meta.url).href)};
+export default accountCompactionEngine(Basic);`,
+        );
+        await ctx.agentPresets.register({
+          id: name,
+          name,
+          plugins: [
+            {
+              name: plugin.href,
+              isolate: { compaction: true },
+              config: pressure,
+            },
+          ],
+        });
+      } else
+        await ctx
+          .plugin(accountCompactionEngine(BasicCompaction), pressure)
+          .await();
       ctx.provide('sessionQuery', {
         async observeSession(id) {
           const live = ctx.sessions.get(id);
@@ -2755,7 +2790,10 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
           };
         },
       });
-      ctx.llm.registerAdapter(['fixture'], new FixtureAdapter());
+      ctx.llm.registerAdapter(
+        ['fixture', 'openai', 'openai-codex'],
+        new FixtureAdapter(),
+      );
       delegations = observeDelegatedInputs(ctx);
       compactionOpenings = new WeakMap();
       ctx.on(
@@ -2785,8 +2823,17 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
       let runtimeContextOn = false;
       const handle = await ctx.agents.create({
         sessionId,
-        agentOptions: { provider: 'fixture', model: 'fixture-model' },
+        agentOptions: {
+          provider:
+            switchTarget?.provider === 'openai'
+              ? 'openai-codex'
+              : switchTarget
+                ? 'openai'
+                : 'fixture',
+          model: switchTarget ? 'historical' : 'fixture-model',
+        },
         async setup(agentCtx) {
+          if (isolatedPreset) await ctx.agentPresets.mount(agentCtx, name);
           await applyAccountPrompt(agentCtx, {
             employeePersonaGuidance: employeeMemoryPersonaGuidance,
           });
@@ -2803,6 +2850,12 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
       const { agent } = handle;
       currentSession = agent.session;
       try {
+        if (isolatedPreset) {
+          expect(ctx.get('compaction')).toBeUndefined();
+          expect(
+            ctx.agentPresets.serviceFor(agent, 'compaction'),
+          ).toBeDefined();
+        }
         // Seed 2 turns so Turn 2 pre-step stays below the 450-token pressure
         // threshold while Turn 3 (our automation turn) starts strictly above it.
         agent.send(
@@ -2821,6 +2874,7 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
         calls.length = 0;
         compactionOrigins.length = 0;
         runtimeContextOn = largeRuntimeContext;
+        if (switchTarget) agent.model.select(switchTarget);
         const sent = await sendAutomation(agent);
         for (const { options, purpose } of calls) {
           if (purpose === 'assistant')
@@ -2837,6 +2891,7 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
           calls,
           compactionOrigins,
           sent,
+          usage,
         });
       } finally {
         stopDeferred();
@@ -2853,6 +2908,7 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
   await runScenario({
     name: 'pure-schedule',
     largeRuntimeContext: true,
+    isolatedPreset: true,
     async sendAutomation(agent) {
       const msg = scheduleMessage('sched-1', 'Daily digest');
       agent.send(msg, 'next-turn', true);
@@ -3023,6 +3079,66 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
       expect(runTerminal).toMatchObject({ turn, reason: 'completed' });
     },
   });
+
+  for (const kind of ['schedule', 'mixed', 'goal']) {
+    const selected = {
+      provider: kind === 'goal' ? 'openai' : 'openai-codex',
+      model: 'selected',
+    };
+    await runScenario({
+      name: 'model-switch-' + kind,
+      isolatedPreset: true,
+      switchTarget: selected,
+      async sendAutomation(agent) {
+        const automation =
+          kind === 'goal'
+            ? goalMessage('switch-goal')
+            : scheduleMessage('switch-schedule');
+        const human =
+          kind === 'mixed'
+            ? humanMessage('switch-human', 'Check status')
+            : null;
+        agent.send(automation, human ? 'next-step' : 'next-turn', !human);
+        if (human) agent.send(human, 'next-turn', true);
+        await agent.whenIdle();
+        return { automation, human };
+      },
+      async afterRun({ session, calls, compactionOrigins, sent, usage }) {
+        const events = session.snapshotEvents();
+        const end = events.findLast(({ type }) => type === 'turn/end');
+        expect(end.data.reason).toEqual({ kind: 'completed' });
+        expect(
+          calls.map(({ options, purpose }) => ({
+            provider: options.provider,
+            model: options.model,
+            purpose,
+          })),
+        ).toEqual([
+          { ...selected, purpose: 'compaction' },
+          { ...selected, purpose: 'assistant' },
+        ]);
+        const summary = events.findLast(
+          ({ type }) => type === 'compaction/summary',
+        );
+        expect(summary.data).toMatchObject({
+          ...selected,
+          usage,
+          llmStreamCall: true,
+        });
+        expect(
+          events.findLast(({ type }) => type === 'assistant/message').data
+            .message.source,
+        ).toMatchObject(selected);
+        for (const input of [sent.automation, sent.human].filter(Boolean)) {
+          const event = events.find(
+            ({ type, data }) => type === 'user/message' && data.id === input.id,
+          );
+          expect(event.seq).toBeLessThan(compactionOrigins[0].cursor);
+          expect(session.surface.nodes).toContain(event.seq);
+        }
+      },
+    });
+  }
 
   // Case 4 (P0 #3 proof): Cancellation mid-compaction on Pure Schedule converges
   // BOTH real nativeInboxFacts (A4 -> 'failed') AND findDEntryNativeRunTerminal (A5 -> 'aborted').
