@@ -1893,7 +1893,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         sessions: {} as NonNullable<Ports['receiver']>['sessions'],
         opening: new Set(),
       };
-      let loseNext = false;
+      let commitWithoutReceipt: (() => Promise<unknown>) | undefined;
+      let issuerLocked = false;
       let delegateAttempts = 0;
       const input = {
         store: f.hostStore,
@@ -1914,10 +1915,27 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           signal,
         ) => {
           delegateAttempts++;
-          if (loseNext) {
-            loseNext = false;
+          if (commitWithoutReceipt) {
+            const commit = commitWithoutReceipt;
+            commitWithoutReceipt = undefined;
+            await commit();
             throw Error('Fixture unavailable receipt');
           }
+          const run = () =>
+            runAccountTeamDelegation(
+              {
+                host: f.host,
+                id,
+                callId,
+                messageId,
+                grantEpoch,
+                preferenceRevision,
+                request: args,
+              },
+              signal,
+              { receiver, enqueue, jobId: f.jobId },
+            );
+          if (issuerLocked) return run();
           const begin = f.db.begin.bind(f.db);
           const writerLocked = deferred<void>();
           const releaseWriter = deferred<void>();
@@ -1939,23 +1957,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ]);
             return admitted;
           }) as typeof f.db.begin);
-          const attempt = runAccountTeamDelegation(
-            {
-              host: f.host,
-              id,
-              callId,
-              messageId,
-              grantEpoch,
-              preferenceRevision,
-              request: args,
-            },
-            signal,
-            {
-              receiver,
-              enqueue,
-              jobId: f.jobId,
-            },
-          );
+          const attempt = run();
           pause.mockRestore();
           try {
             return await attempt;
@@ -2011,17 +2013,34 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const invocation = { agent, callId, signal: active } as Parameters<
           typeof tool.execute
         >[1];
-        await expect(tool.execute(request, invocation)).resolves.toMatchObject({
-          state: 'retryable',
-        });
+        await expect(tool.execute(request, invocation)).rejects.toThrow(
+          'D_ENTRY_DELEGATION_RETRYABLE',
+        );
         expect(delegateAttempts).toBe(1);
-        loseNext = true;
-        await expect(tool.execute(request, invocation)).resolves.toMatchObject({
-          state: 'uncertain',
+        const queueLocked = deferred<void>();
+        const releaseQueue = deferred<void>();
+        const queueWriter = f.db.begin(async (tx) => {
+          await tx`select id from allrice_d_entry_task_queue where id=${lead.id} for update`;
+          queueLocked.resolve();
+          await releaseQueue.promise;
         });
-        expect(delegateAttempts).toBe(3);
-        expect(enrollEmployee).not.toHaveBeenCalled();
-        expect(enqueue).not.toHaveBeenCalled();
+        try {
+          await Promise.race([
+            queueLocked.promise,
+            queueWriter.then(() => {
+              throw Error('Issuer writer ended before acquiring its lock');
+            }),
+          ]);
+          issuerLocked = true;
+          await expect(tool.execute(request, invocation)).rejects.toThrow(
+            'D_ENTRY_DELEGATION_RETRYABLE',
+          );
+          expect(delegateAttempts).toBe(2);
+        } finally {
+          releaseQueue.resolve();
+          issuerLocked = false;
+          await queueWriter;
+        }
         const { requestId: member, operationId: thread } =
           dEntryDelegationDeliveryIds(
             lead.id,
@@ -2033,6 +2052,84 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           exists(select from allrice_chat_sessions where id=${thread}) as thread,
           exists(select from allrice_d_entry_task_queue where person_id=${f.host.personId} and request_id=${member}) as queued`,
         ).toEqual([{ thread: false, queued: false }]);
+
+        const colleague = f.colleague!;
+        const target = {
+          personId: f.host.personId,
+          organizationId: f.host.organizationId,
+          workspaceId: f.root.workspaceId,
+          vmId: f.host.vmId,
+          employeeInstanceId,
+          threadId: thread,
+          nativeWorkspaceId: randomUUID(),
+          cwd: '/work/employees/' + employeeInstanceId,
+        };
+        await createChatSession(
+          f.context,
+          {
+            workspaceId: target.workspaceId,
+            employeeInstanceId,
+            title: 'Delegated briefing',
+          },
+          { executionGeneration: '4.0', sessionId: thread },
+        );
+        const preset = {
+          agentPreset: dEntryEmployeeAgentPresetId(
+            employeeInstanceId,
+            colleague.revision,
+            colleague.source.employeeVersionId,
+          ),
+          employeeRevision: colleague.revision,
+          employeeVersionId: colleague.source.employeeVersionId,
+        };
+        const memberRoot = await f.db.begin(async (tx) => {
+          await claimDEntryEmployeeSessionRoot(tx, target, {
+            ...preset,
+            instructions: 'fixture',
+          });
+          return pinDEntryEmployeeSession(tx, {
+            ...target,
+            nativeSessionId: randomUUID(),
+            parentNativeSessionId: null,
+            preset,
+          });
+        });
+        commitWithoutReceipt = () =>
+          queue.enqueueDelegation(
+            f.host,
+            memberRoot,
+            {
+              requestId: member,
+              input: {
+                delegation: {
+                  runId: lead.id,
+                  nativeSessionId: address,
+                  callId,
+                },
+                teamReturnAuthorization: {
+                  grantEpoch: f.epoch,
+                  preferenceRevision: 1,
+                },
+                request: {
+                  sessionId: memberRoot.nativeSessionId,
+                  requestId: member,
+                  mode: 'queue',
+                  content: [{ type: 'text', text: request.instructions }],
+                },
+              },
+            },
+            active,
+          );
+        await expect(tool.execute(request, invocation)).resolves.toMatchObject({
+          state: 'uncertain',
+        });
+        expect(delegateAttempts).toBe(4);
+        expect(enrollEmployee).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+        expect(
+          await f.db`select count(*)::int as n from allrice_d_entry_task_queue
+          where person_id=${f.host.personId} and request_id=${member}`,
+        ).toEqual([{ n: 1 }]);
       } finally {
         await Promise.all([ctx.fiber.dispose(), reverse.close()]);
       }

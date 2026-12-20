@@ -65,7 +65,7 @@ import { accountDelegationRolledBack } from '../account-capabilities/guest-contr
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 
 import {
-  AccountDelegationThreadRetry,
+  AccountDelegationAdmissionRetry,
   type AccountHostDelegate,
 } from './delegation.js';
 import type { AccountHostNative } from './native.js';
@@ -1312,7 +1312,7 @@ export function createAccountHostCapabilityHandler(
         if (request.operation !== 'list') publish(receipt);
       } catch (error) {
         if (
-          error instanceof AccountDelegationThreadRetry &&
+          error instanceof AccountDelegationAdmissionRetry &&
           !response.headersSent
         ) {
           active.throwIfAborted();

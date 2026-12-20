@@ -60,7 +60,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
 import { employeeMemoryPersonaGuidance } from '@allrice/contracts/native-runtime';
 import { apply as applyAccountPrompt } from './account-system-prompt.js';
-import { createAccountGuestTurnReader } from './account-capabilities/guest-control.js';
+import {
+  accountDelegationRolledBack,
+  createAccountGuestDelegationTool,
+  createAccountGuestTurnReader,
+  readAccountGuestTeamGrantReceipt,
+} from './account-capabilities/guest-control.js';
+import { installAccountToolFailureBudget } from './account-tool-failure-budget.js';
 import { accountModelReadFailureHeader } from './account-capabilities/model-wire.js';
 import {
   createGuestTurnContext,
@@ -72,7 +78,6 @@ import {
   accountTurnProtocolHeader,
 } from './account-capabilities/turn-context-wire.js';
 import { installModelDisclosureHistory } from './account-capabilities/model-disclosure.js';
-import { readAccountGuestTeamGrantReceipt } from './account-capabilities/guest-control.js';
 import {
   AccountToolLeaseUnconfirmedError,
   createAccountDelegationToolFence,
@@ -250,6 +255,186 @@ async function loadAccountTeamLoop(ctx: Context, path: string) {
   await ctx.plugin(LlmRuntime).await();
   await ctx.plugin(AgentLoop, {}).await();
 }
+
+it.each([
+  { fault: 'repeated rollback', successAt: 0, unknown: false, steps: 12 },
+  {
+    fault: 'one success between rollback streaks',
+    successAt: 12,
+    unknown: false,
+    steps: 24,
+  },
+  { fault: 'unknown outcome', successAt: 0, unknown: true, steps: 1 },
+])(
+  'enforces the native Team failure budget for $fault',
+  async ({ successAt, unknown, steps }) => {
+    const path = await mkdtemp(join(tmpdir(), 'allrice-delegate-failure-'));
+    const ctx = new Context();
+    const lifetime = new AbortController();
+    const id = SessionId(randomUUID());
+    const epoch = randomUUID();
+    const rpcId = randomUUID() as SessionRequestId;
+    const human = createUserMessage({
+      source: { kind: 'user', rpcId },
+      content: [{ type: 'text', text: 'Delegate this briefing' }],
+    });
+    let modelRequests = 0;
+    let delegationRequests = 0;
+    try {
+      await loadAccountTeamLoop(ctx, path);
+      provideFixtureSessionQuery(ctx);
+      const budget = installAccountToolFailureBudget(ctx);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_url: unknown, init?: RequestInit) => {
+          const { command } = JSON.parse(String(init?.body));
+          if (command === 'read-session')
+            return Response.json({
+              binding: { nativeSessionId: id, parentNativeSessionId: null },
+              peerEmployeeIds: [],
+            });
+          expect(command).toBe('delegate');
+          delegationRequests++;
+          if (unknown) return new Response(null, { status: 502 });
+          if (delegationRequests === successAt)
+            return Response.json({
+              delegationId: randomUUID(),
+              state: 'queued',
+            });
+          return new Response(null, {
+            status: 503,
+            headers: { 'x-allrice-account-retry': accountDelegationRolledBack },
+          });
+        }),
+      );
+      const tool = createAccountGuestDelegationTool(
+        ctx,
+        {
+          host: {
+            personId: randomUUID(),
+            organizationId: randomUUID(),
+            vmId: randomUUID(),
+            instanceId: randomUUID(),
+            leaseEpoch: 1,
+            generation: randomUUID(),
+          },
+          reverseOrigin: 'http://fixture.invalid',
+          secret: 'fixture',
+          egressCapability: 'fixture',
+        },
+        lifetime.signal,
+        z,
+        {
+          readOrigin: (root) =>
+            root === id
+              ? {
+                  signal: lifetime.signal,
+                  rootSessionId: id,
+                  requestId: rpcId,
+                  messageId: human.id,
+                  cursor: 0,
+                }
+              : null,
+          assertAgent(agent, binding) {
+            expect(agent.id).toBe(binding.nativeSessionId);
+          },
+        },
+      )(epoch, 1);
+      ctx.tools.register(tool);
+      const args = JSON.stringify({
+        operation: 'delegate',
+        employeeInstanceId: randomUUID(),
+        instructions: 'Prepare a short briefing',
+      });
+      class RepeatingDelegate extends LlmAdapter {
+        async resolveModel(provider: string, model: string) {
+          return { provider, id: model, name: model };
+        }
+        async *stream(request: Parameters<LlmAdapter['stream']>[0]) {
+          expect(++modelRequests).toBeLessThanOrEqual(steps);
+          const agent = ctx.agents.get(id)!;
+          const outbound = budget.projectRequest(agent, request, [epoch]);
+          if (modelRequests > 1)
+            expect(outbound.messages.some(({ role }) => role === 'tool')).toBe(
+              true,
+            );
+          const call = ToolCallId(randomUUID());
+          yield {
+            type: 'block-start' as const,
+            index: 0,
+            blockType: 'tool-call' as const,
+          };
+          yield {
+            type: 'tool-call-delta' as const,
+            index: 0,
+            id: call,
+            name: tool.name,
+            argumentsDelta: args,
+          };
+          yield {
+            type: 'block-end' as const,
+            index: 0,
+            block: {
+              type: 'tool-call' as const,
+              id: call,
+              name: tool.name,
+              arguments: args,
+            },
+          };
+          yield {
+            type: 'finish' as const,
+            reason: { kind: 'tool-calls' as const },
+          };
+        }
+      }
+      ctx.llm.registerAdapter(['fixture'], new RepeatingDelegate());
+      const owner = await ctx.agents.create({
+        sessionId: id,
+        agentOptions: { provider: 'fixture', model: 'model' },
+      });
+      try {
+        owner.agent.send(human, 'next-turn', true);
+        await owner.agent.whenIdle();
+        const events = owner.agent.session.snapshotEvents();
+        expect(modelRequests).toBe(steps);
+        expect(delegationRequests).toBe(unknown ? 2 : steps);
+        expect(events.filter(({ type }) => type === 'step/end')).toHaveLength(
+          steps,
+        );
+        expect(
+          events
+            .filter(({ type }) => type === 'tool/result')
+            .map(({ data }) => data.message.isError),
+        ).toEqual(
+          Array.from(
+            { length: steps },
+            (_, index) => !unknown && index + 1 !== successAt,
+          ),
+        );
+        expect(events.at(-1)).toMatchObject({
+          type: 'turn/end',
+          data: {
+            reason: {
+              kind: 'aborted',
+              reason: {
+                reason: unknown
+                  ? 'TOOL_OUTCOME_UNKNOWN'
+                  : 'ACCOUNT_STEP_NO_PROGRESS',
+              },
+            },
+          },
+        });
+      } finally {
+        await owner.dispose();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      lifetime.abort();
+      await ctx.fiber.dispose();
+      await rm(path, { recursive: true, force: true });
+    }
+  },
+);
 
 function fixture(admittedTurns?: true) {
   const { ctx, control } = teamFixture(admittedTurns);

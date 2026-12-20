@@ -415,7 +415,7 @@ import {
   runAccountTeamDelegation,
   withAccountTeamDelegationAuthority,
 } from './production-account-control.js';
-import { AccountDelegationThreadRetry } from './account-host/delegation.js';
+import { AccountDelegationAdmissionRetry } from './account-host/delegation.js';
 import {
   createPostgresShortReadPool,
   PersonVmError,
@@ -19494,7 +19494,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           { timeout: 350, interval: 10 },
         );
         const [failure] = await Promise.all([outcome, userWriter]);
-        expect(failure).toBeInstanceOf(AccountDelegationThreadRetry);
+        expect(failure).toBeInstanceOf(AccountDelegationAdmissionRetry);
         expect(failure).toMatchObject({ cause: { code: '55P03' } });
         const { operationId: incompleteThread } = dEntryDelegationDeliveryIds(
           leadPrompt.id,

@@ -893,7 +893,7 @@ export async function readAccountGuestVocationalTools(
   return session.tools;
 }
 
-export const accountDelegationRolledBack = 'delegation-thread-rolled-back';
+export const accountDelegationRolledBack = 'delegation-admission-rolled-back';
 
 export function createAccountGuestDelegationTool(
   ctx: Context,
@@ -950,12 +950,13 @@ export function createAccountGuestDelegationTool(
       },
     },
     async execute(args, { agent, callId, parent, signal }) {
-      const refuse = (reason: string) => {
+      const refuse = (reason: string, guidance?: string) => {
         ctx.logger.warn('Account delegation refused', {
           stage: 'guest-tool',
           reason,
         });
-        return Error('D_ENTRY_DELEGATION_' + reason);
+        const code = 'D_ENTRY_DELEGATION_' + reason;
+        return Error(guidance ? code + '. ' + guidance : code);
       };
       const preferenceRevision =
         typeof revision === 'function' ? revision() : revision;
@@ -1050,11 +1051,10 @@ export function createAccountGuestDelegationTool(
             accountDelegationRolledBack
         ) {
           if (attempt > 0) break;
-          return {
-            state: 'retryable',
-            message:
-              'This attempt did not enqueue the delegation. Retry the same request once the conversation is available.',
-          };
+          throw refuse(
+            'RETRYABLE',
+            'This attempt did not enqueue the delegation. Retry the same request once the conversation is available.',
+          );
         }
         if (response && response.status < 500) {
           if (attempt === 0) throw refuse('AUTHORITY_DENIED');

@@ -65,15 +65,15 @@ import { denied, unavailable, type Entry } from './state.js';
 import { noteAccountTeamRosterVerified } from './team-lease.js';
 import { accountDelegationBatchLimit } from './wire.js';
 
-export class AccountDelegationThreadRetry extends Error {
+export class AccountDelegationAdmissionRetry extends Error {
   constructor(cause: unknown) {
-    super('Delegation thread preparation rolled back before enqueue', {
+    super('Delegation admission rolled back before enqueue', {
       cause,
     });
   }
 }
 
-function threadLockRolledBack(error: unknown): boolean {
+function admissionLockRolledBack(error: unknown): boolean {
   const seen = new Set<object>();
   while (error && typeof error === 'object' && !seen.has(error)) {
     if (
@@ -89,6 +89,16 @@ function threadLockRolledBack(error: unknown): boolean {
     error = 'cause' in error ? error.cause : undefined;
   }
   return false;
+}
+
+function rethrowDelegationAdmission(
+  error: unknown,
+  signal: AbortSignal,
+): never {
+  signal.throwIfAborted();
+  if (admissionLockRolledBack(error))
+    throw new AccountDelegationAdmissionRetry(error);
+  throw error;
 }
 
 export function lockAccountTeamDelegationSender(
@@ -255,6 +265,7 @@ export function withAccountTeamDelegationAuthority<T>(
       });
       return { ...current, proof, issuerLoginId, intent, builtIn };
     })
+    .catch((error: unknown) => rethrowDelegationAdmission(error, signal))
     .then(async (issuer) => {
       if (issuer.builtIn || issuer.intent)
         return issue(issuer, (tx, binding, pinnedHost) =>
@@ -1011,12 +1022,7 @@ export function runAccountTeamDelegation(
           await assertDEntryAccountHostWriter(tx, host, true);
           await lockSender(tx, signal);
         },
-      ).catch((error: unknown) => {
-        signal.throwIfAborted();
-        if (threadLockRolledBack(error))
-          throw new AccountDelegationThreadRetry(error);
-        throw error;
-      });
+      ).catch((error: unknown) => rethrowDelegationAdmission(error, signal));
       const identity = await requireDEntryNativeIdentity(context, selection);
       const nativeWorkspaceId = await receiver.enrollEmployee(
         context,
