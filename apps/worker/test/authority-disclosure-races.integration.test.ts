@@ -1000,14 +1000,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 running.nativeHistory
               ) {
                 const { value, proof } = running.nativeHistory.follow;
-                await socket.send(
-                  JSON.stringify({ type: 'item', streamId, value }),
-                  undefined,
-                  socket.signal,
-                  undefined,
+                await socket.sendPinned!(
                   [source],
+                  socket.signal,
+                  async (active) => {
+                    active.throwIfAborted();
+                    return {
+                      deadline: performance.now() + 750,
+                      observedMs: 0,
+                      validForMs: 750,
+                      frame: JSON.stringify({ type: 'item', streamId, value }),
+                      modelDisclosure: proof,
+                    };
+                  },
                   streamId,
-                  proof,
                 );
                 await socket.sendBatch!(
                   [JSON.stringify({ type: 'end', streamId })],

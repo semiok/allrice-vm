@@ -750,6 +750,13 @@ function historyIndex(
         return;
       }
 
+      // Private envelopes never reach the browser. Keep this marker
+      // separate from the lineage used to authorize their derived output.
+      if (
+        event.type === modelDisclosureRecord ||
+        event.type === accountHistoryRecord
+      )
+        internalProofSequences.add(event.seq);
       const record = readPluginRecord(event);
       if (record?.type === reminderDisclosureRecord) {
         const parsed = reminderDisclosure.safeParse(record.data);
@@ -762,9 +769,6 @@ function historyIndex(
         return;
       }
       if (record?.type === modelDisclosureRecord) {
-        // Internal proof events are never a client payload. Their sequence
-        // remains available even if the source they describe is publishable.
-        internalProofSequences.add(event.seq);
         const parsed = recordedProof.safeParse(record.data);
         if (!parsed.success) return;
         const {
@@ -854,8 +858,6 @@ function historyIndex(
         }
         return;
       }
-      if (record?.type === accountHistoryRecord)
-        internalProofSequences.add(event.seq);
       const earlier = readAccountHistoryRecord(event);
       if (earlier) {
         const { anchor, claims, phase } = earlier;
