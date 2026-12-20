@@ -68,7 +68,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           patch: [
             {
               id: 'composition-test-fixture',
-              config: { keepaliveHistoryCount: 15 },
+              config: { keepaliveHistoryCount: 51 },
             },
             {
               id: 'agent-default-model',
@@ -89,8 +89,13 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           const rows = JSON.parse(
             await readFile(join(fixture, 'keepalive.json'), 'utf8'),
           ) as Seed[];
-          expect(rows).toHaveLength(17);
-          return rows;
+          expect(rows).toHaveLength(53);
+          // Preserve the indices of the two separately seeded native fixtures.
+          return [
+            ...rows.slice(0, 15),
+            ...rows.slice(51),
+            ...rows.slice(15, 51),
+          ];
         },
         { timeout: 15000 },
       );
@@ -380,6 +385,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         });
         const followOpens: string[] = [];
         const followCancels: string[] = [];
+        let connectionIds = new Map<string, string>();
         const referenceErrors: string[] = [];
         const browserErrors: string[] = [];
         let delaySession: string | undefined;
@@ -393,6 +399,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await page.routeWebSocket(/\/api\/remote\.mux/, (socket) => {
           const upstream = socket.connectToServer();
           const streams = new Map<string, string>();
+          connectionIds = streams;
           const delayed = new Set<string>();
           socket.onMessage((data) => {
             const frame =
@@ -511,7 +518,9 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         }
         const background = () =>
           page.evaluate(() => window.__sessionKeepalive.background());
+        const bootStarted = performance.now();
         await history(0);
+        const initialFrameMs = performance.now() - bootStarted;
         const localFailure = page.locator(
           '[data-allrice-first-prompt="failed"] [role="alert"]',
         );
@@ -541,7 +550,10 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           rounded: true,
           colored: true,
         });
-        await page.getByRole('button', { name: '展开其余 12 个会话' }).click();
+        const overflow = page.getByRole('button', {
+          name: `展开其余 ${seeds.length - 5} 个会话`,
+        });
+        await overflow.click();
         await show(1);
         const nativeHeader = page
           .locator('header[data-window-drag="true"]')
@@ -1184,8 +1196,81 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(followOpens.filter((id) => id === withdrawnParent)).toHaveLength(
           priorFollows + 1,
         );
-        await show(8);
-        await history(8);
+        // Measure the installed controller on a clean document at each size.
+        // These counters describe the loopback native Host, whose model is a fixture.
+        const journalReads: string[] = [];
+        page.on('request', (request) => {
+          const path = new URL(request.url()).pathname;
+          if (/\/api\/session\/(?:events|page|projections|list)$/.test(path))
+            journalReads.push(path);
+        });
+        const indexes = seeds.flatMap((_, i) =>
+          i === 14 || i === 15 || i === 16 ? [] : [i],
+        );
+        const samples = [];
+        for (const count of [1, 8, 13, 50]) {
+          if (await overflow.isVisible()) await overflow.click();
+          await show(0);
+          await history(0);
+          const before = performance.now();
+          const opens = followOpens.length;
+          const rpc = journalReads.length;
+          const closes = followCancels.length;
+          await page.reload();
+          await history(0);
+          const reloadFrameMs = performance.now() - before;
+          if (count > 1 && (await overflow.isVisible())) await overflow.click();
+          await page.evaluate(() =>
+            window.__sessionKeepaliveFixture.setSeats(12),
+          );
+          for (const index of indexes.slice(1, count)) {
+            await show(index);
+            await history(index);
+            expect(connectionIds.size).toBeLessThanOrEqual(13);
+          }
+          const coldOpens = followOpens.length - opens;
+          const coldRpc = journalReads.length - rpc;
+          const backgroundLeases = (await background()).length;
+          const last = indexes[count - 1]!;
+          const warmIndex = indexes[Math.max(0, count - 2)]!;
+          const warmStart = performance.now();
+          const warmOpens = followOpens.length;
+          const warmRpc = journalReads.length;
+          if (warmIndex !== last) {
+            await show(warmIndex);
+            await history(warmIndex);
+          }
+          expect(followOpens.length - warmOpens).toBe(0);
+          const warmFrameMs =
+            count > 1 ? performance.now() - warmStart : undefined;
+          const warmHistoryRpc =
+            count > 1 ? journalReads.length - warmRpc : undefined;
+          let evictedReopenMs: number | undefined;
+          if (count === 50) {
+            expect(backgroundLeases).toBe(12);
+            const coldStart = performance.now();
+            const evictedOpens = followOpens.length;
+            await show(0);
+            await history(0);
+            evictedReopenMs = performance.now() - coldStart;
+            expect(followOpens.length - evictedOpens).toBe(1);
+          }
+          samples.push({
+            count,
+            initialFrameMs,
+            reloadFrameMs,
+            coldOpens,
+            coldRpc,
+            warmFollowOpens: count > 1 ? 0 : undefined,
+            warmRpc: warmHistoryRpc,
+            warmFrameMs,
+            connections: connectionIds.size,
+            backgroundLeases,
+            evictedReopenMs,
+            followCancels: followCancels.length - closes,
+          });
+        }
+        console.info('MET-309 U5-A native history', JSON.stringify(samples));
         await show(9);
         await history(9);
 

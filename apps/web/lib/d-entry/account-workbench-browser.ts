@@ -97,6 +97,7 @@ import {
 import {
   accountHistoryPageRequest,
   createAccountSessionHistoryCache,
+  holdAccountHistoryResponse,
   inspectAccountHistoryReply,
   type AccountSessionHistoryScope,
 } from './account-session-history-cache';
@@ -865,6 +866,11 @@ type HistoryFollow = {
   readonly cut: number;
   terminalTurn: number | undefined;
 };
+type HistoryReads = {
+  readonly root: AccountWorkbenchRoot;
+  readonly pending: Set<AbortController>;
+};
+
 const followSnapshot = z.object({
   type: z.literal('snapshot'),
   header: z.object({ id: z.string() }),
@@ -921,6 +927,7 @@ function createNavigationPeer() {
     connectionId: undefined as string | undefined,
     hostGeneration: undefined as string | undefined,
     history: new Map<string, HistoryFollow>(),
+    historyReads: new Map<string, HistoryReads>(),
     sequence: 0,
     taskRecoveryRevision: -1,
     recoveringTaskDirectory: false,
@@ -3159,6 +3166,8 @@ export function createAccountWorkbenchBrowser(
     )
       invalidateDelegationReads();
     delegationWritable = writable;
+    for (const [id, follow] of navigationPeer.history)
+      if (follow.root.signal.aborted) dropHistoryFollow(navigationPeer, id);
     historyCache.removeWhere((scope) => {
       const root = knownRoot(scope);
       return (
@@ -3481,14 +3490,22 @@ export function createAccountWorkbenchBrowser(
     };
   }
 
+  function cancelHistoryReads(peer: typeof navigationPeer, id: string) {
+    const reads = peer.historyReads.get(id);
+    peer.historyReads.delete(id);
+    for (const read of reads?.pending ?? []) read.abort();
+  }
+
   function dropHistoryFollow(
     peer: typeof navigationPeer,
     id: string,
     streamId?: string,
   ) {
     const follow = peer.history.get(id);
-    if (streamId !== undefined && follow?.streamId !== streamId) return;
+    if (streamId !== undefined && follow && follow.streamId !== streamId)
+      return;
     peer.history.delete(id);
+    cancelHistoryReads(peer, id);
     historyCache.removeWhere(({ nativeSessionId }) => nativeSessionId === id);
   }
 
@@ -3498,10 +3515,18 @@ export function createAccountWorkbenchBrowser(
   ) {
     caller?.throwIfAborted();
     const peer = navigationPeer;
-    const root = hostRoot;
     const native = parseAccountHistoryEnvelope(fields.envelope);
     const id = native && historySessionId(native);
-    const follow = id ? peer.history.get(id) : undefined;
+    if (!native || !id) return request('rpc', fields, caller);
+    const follow = peer.history.get(id);
+    const root =
+      follow?.root ??
+      (id === hostRoot?.target.nativeSessionId
+        ? hostRoot
+        : directory
+            .getDirectory()
+            ?.roots.find(({ target }) => target.nativeSessionId === id));
+    if (!root) return request('rpc', fields, caller);
     const parsedPage =
       native?.method === 'session/events'
         ? accountHistoryPageRequest.safeParse(native.payload.args.request)
@@ -3511,25 +3536,25 @@ export function createAccountWorkbenchBrowser(
       root &&
       follow &&
       page &&
-      id === root.target.nativeSessionId &&
+      root === hostRoot &&
       page.throughSeq === follow.cut &&
-      page.beforeSeq <= follow.cut &&
+      page.beforeSeq <= follow.cut + 1 &&
       historyScope(root, peer, follow.authGen);
-    if (!native || !id || !follow || !root)
-      return request('rpc', fields, caller);
-
+    const inFlight = new AbortController();
     const active = AbortSignal.any([
       signal,
       businessReads.signal,
       root.signal,
       peer.controller.signal,
+      inFlight.signal,
       ...(caller ? [caller] : []),
     ]);
     const epoch = historyEpoch;
-    const terminal = follow.terminalTurn;
+    const terminal = follow?.terminalTurn;
     const currentFollow = () =>
       peer === navigationPeer && peer.history.get(id) === follow;
     const admitted = () =>
+      follow !== undefined &&
       !active.aborted &&
       !openingThread &&
       !inFlightMutatingWrites &&
@@ -3539,10 +3564,28 @@ export function createAccountWorkbenchBrowser(
       follow.terminalTurn === terminal &&
       historyScope(root, peer, follow.authGen) !== undefined;
     const pageKey = page && JSON.stringify(page);
-    if (scope && pageKey && admitted()) {
-      const saved = historyCache.get(scope, pageKey);
-      if (saved)
-        return new Response(
+    const saved =
+      scope && pageKey && admitted()
+        ? historyCache.get(scope, pageKey)
+        : undefined;
+    const previousReads = peer.historyReads.get(id);
+    const reads =
+      previousReads?.root === root
+        ? previousReads
+        : { root, pending: new Set<AbortController>() };
+    if (reads !== previousReads) {
+      cancelHistoryReads(peer, id);
+      peer.historyReads.set(id, reads);
+    }
+    reads.pending.add(inFlight);
+    const release = () => {
+      reads.pending.delete(inFlight);
+      if (!reads.pending.size && peer.historyReads.get(id) === reads)
+        peer.historyReads.delete(id);
+    };
+    try {
+      if (saved) {
+        const reply = new Response(
           '{"type":"server-response","rpcId":' +
             JSON.stringify(native.rpcId) +
             ',"result":' +
@@ -3555,21 +3598,29 @@ export function createAccountWorkbenchBrowser(
             },
           },
         );
+        return holdAccountHistoryResponse(reply, active, release);
+      }
+      const reply = await request('rpc', fields, active);
+      const proof = await inspectAccountHistoryReply(
+        reply,
+        native.rpcId,
+        active,
+        scope && page && admitted() ? { request: page, scope } : undefined,
+      );
+      active.throwIfAborted();
+      if (proof?.kind === 'denied') {
+        // Its own authoritative denial still belongs to this caller.
+        reads.pending.delete(inFlight);
+        if (peer.historyReads.get(id) === reads) dropHistoryFollow(peer, id);
+        return reply;
+      }
+      if (proof?.kind === 'page' && scope && pageKey && admitted())
+        historyCache.put(scope, pageKey, proof.result);
+      return holdAccountHistoryResponse(reply, active, release);
+    } catch (error) {
+      release();
+      throw error;
     }
-    const reply = await request('rpc', fields, caller);
-    const proof = currentFollow()
-      ? await inspectAccountHistoryReply(
-          reply,
-          native.rpcId,
-          active,
-          scope && admitted() ? page : undefined,
-        )
-      : undefined;
-    if (proof?.kind === 'denied' && currentFollow())
-      dropHistoryFollow(peer, id);
-    if (proof?.kind === 'page' && scope && pageKey && admitted())
-      historyCache.put(scope, pageKey, proof.result);
-    return reply;
   }
   const streamOpen = z
     .object({

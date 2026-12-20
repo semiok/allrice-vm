@@ -13,6 +13,7 @@ import Llm, {
   createAssistantMessage,
   createToolResultMessage,
   ReasoningEffortId,
+  type ReplayEnvelope,
 } from '@deepseek-ai/dsh-llm';
 import {
   AttachmentId,
@@ -662,6 +663,247 @@ it('reuses the real Codex SSE connection across turns and replaces it when the s
     ]);
   }
 }, 15_000);
+
+it('keeps native replay within one Codex grant and preserves tool pairs across grant and slot changes', async () => {
+  const syntheticAccess = (account: string, refreshedAt = 0) =>
+    'fixture.' +
+    Buffer.from(
+      JSON.stringify({
+        sub: 'user:' + account,
+        iat: refreshedAt,
+        'https://api.openai.com/auth': { chatgpt_account_id: account },
+      }),
+    ).toString('base64url') +
+    '.fixture-signature';
+  await saveSyntheticGrant(undefined, syntheticAccess('slot-one'));
+  const requests: {
+    account: string | undefined;
+    input: { type: string; id?: string; call_id?: string; content?: unknown }[];
+  }[] = [];
+  const server = createServer(async (request, response) => {
+    const parts: Buffer[] = [];
+    for await (const part of request) parts.push(part);
+    const bytes = Buffer.concat(parts);
+    const body = JSON.parse(
+      (request.headers['content-encoding'] === 'zstd'
+        ? zstdDecompressSync(bytes)
+        : bytes
+      ).toString('utf8'),
+    );
+    requests.push({
+      account: String(request.headers['chatgpt-account-id']),
+      input: body.input,
+    });
+    const reasoning = {
+      type: 'reasoning',
+      id: 'rs_slot_one',
+      summary: [{ type: 'summary_text', text: 'fixture reasoning' }],
+      encrypted_content: 'synthetic-credential-scoped-replay',
+    };
+    const message = {
+      type: 'message',
+      id: 'msg_durable_answer',
+      role: 'assistant',
+      content: [
+        { type: 'output_text', text: 'durable answer', annotations: [] },
+      ],
+    };
+    const tool = {
+      type: 'function_call',
+      id: 'fc_durable_tool',
+      call_id: 'call_durable_tool',
+      name: 'lookup',
+      arguments: '{"q":"rice"}',
+    };
+    const output =
+      requests.length === 1 ? [reasoning, message, tool] : [message];
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    const event = (type: string, value: object) => {
+      response.write(
+        `event: ${type}\ndata: ${JSON.stringify({ type, ...value })}\n\n`,
+      );
+    };
+    event('response.created', {
+      response: { id: 'resp_fixture', status: 'in_progress' },
+    });
+    for (const [output_index, item] of output.entries()) {
+      event('response.output_item.added', { output_index, item });
+      event('response.output_item.done', { output_index, item });
+    }
+    event('response.done', {
+      response: {
+        id: 'resp_fixture',
+        status: 'completed',
+        output,
+        usage: { input_tokens: 12, output_tokens: 3, total_tokens: 15 },
+      },
+    });
+    response.end();
+  });
+  const url = await listen(server);
+  const nativeFetch = globalThis.fetch;
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+    input instanceof Request &&
+    input.url === 'https://chatgpt.com/backend-api/codex/responses'
+      ? nativeFetch(url, {
+          ...init,
+          method: input.method,
+          headers: input.headers,
+        })
+      : nativeFetch(input, init),
+  );
+  const host = await createProductionCodexRuntime(
+    controller().signal,
+    'codex-replay-fixture',
+  );
+  const gateway = await gatewayFixture({
+    binding: {
+      ...modelBinding(),
+      provider: host.route.provider,
+      model: host.route.model,
+    },
+    provider: createDshGatewayProvider(
+      host.llm,
+      host.route,
+      host.transport.fetchOwned,
+      host.transport.beforeDispatch,
+      host.scopeStream,
+      host.transport.confirmClosed,
+    ),
+  });
+  const reads = vi.spyOn(LocalCredentials.prototype, 'readRecord');
+  try {
+    const prompt = gateway.input();
+    const initial = await gateway.collect(prompt);
+    const finish = initial.at(-1);
+    expect(finish).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'tool-calls' },
+    });
+    const history = createAssistantMessage({
+      content: initial.flatMap((chunk) =>
+        chunk.type === 'block-end' ? [chunk.block] : [],
+      ),
+      source: {
+        provider: host.route.provider,
+        model: host.route.model,
+        replayState: finish?.type === 'finish' ? finish.replayState : undefined,
+      },
+    });
+    const call = history.content.find((block) => block.type === 'tool-call');
+    if (!call) throw Error('Native tool call missing');
+    const input = {
+      ...prompt,
+      messages: [
+        ...prompt.messages,
+        history,
+        createToolResultMessage({
+          callId: call.id,
+          content: [{ type: 'text', text: 'rice result' }],
+          isError: false,
+        }),
+      ],
+    };
+    const replay = async (options = input) => {
+      const chunks = await gateway.collect(options);
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'stop' },
+      });
+      return requests.at(-1)!;
+    };
+    function expectNeutral(request: (typeof requests)[number]) {
+      expect(
+        request.input.some(
+          ({ type, id }) => type === 'reasoning' || id === 'msg_durable_answer',
+        ),
+      ).toBe(false);
+      const toolCall = request.input.find(
+        ({ type }) => type === 'function_call',
+      );
+      expect(toolCall?.call_id).toBeTruthy();
+      expect(request.input).toContainEqual(
+        expect.objectContaining({
+          type: 'function_call_output',
+          call_id: toolCall?.call_id,
+          output: 'rice result',
+        }),
+      );
+      expect(request.input).toContainEqual(
+        expect.objectContaining({
+          type: 'message',
+          content: [expect.objectContaining({ text: 'durable answer' })],
+        }),
+      );
+    }
+    const wrapped = history.source.replayState as ReplayEnvelope;
+    expect(wrapped.response).toMatchObject({ kind: 'allrice-codex-replay-v1' });
+    const legacy = createAssistantMessage({
+      content: history.content,
+      source: {
+        provider: history.source.provider,
+        model: history.source.model,
+        replayState: {
+          ...wrapped,
+          response: (wrapped.response as { native: unknown }).native,
+        },
+      },
+    });
+    expectNeutral(
+      await replay({
+        ...input,
+        messages: [...prompt.messages, legacy, input.messages.at(-1)!],
+      }),
+    );
+    const same = await replay();
+    expect(same.input).toContainEqual(
+      expect.objectContaining({ type: 'reasoning', id: 'rs_slot_one' }),
+    );
+    const [key] = reads.mock.calls[0]!;
+    const replaceGrant = async (access: string) => {
+      const store = reads.mock.contexts.at(-1) as LocalCredentials;
+      await saveSyntheticGrant(undefined, access);
+      await vi.waitFor(async () =>
+        expect(await store.readRecord(key)).toMatchObject({
+          kind: 'grant',
+          payload: { access },
+        }),
+      );
+    };
+    await replaceGrant(syntheticAccess('slot-one', 1));
+    expect((await replay()).input).toContainEqual(
+      expect.objectContaining({ type: 'reasoning', id: 'rs_slot_one' }),
+    );
+    for (const { account, ...selection } of [
+      { account: 'reauthorized', slot: 1 as const, revision: '1' },
+      { account: 'slot-one', slot: 1 as const, revision: '2' },
+      { account: 'slot-two', slot: 2 as const, revision: '3' },
+    ]) {
+      await replaceGrant(syntheticAccess(account));
+      state.subscription.mockResolvedValue([selection]);
+      if (selection.revision !== '1')
+        await expect(host.assertCurrent()).rejects.toMatchObject({
+          code: 'AUTHORIZATION_DENIED',
+        });
+      const changed = await replay();
+      expect(changed.account).toBe(account);
+      expectNeutral(changed);
+    }
+    expect(requests).toHaveLength(7);
+    expect([...gateway.store.rows.values()]).toEqual(
+      Array.from({ length: 7 }, () =>
+        expect.objectContaining({
+          outcome: 'closed',
+          terminal: 'completed',
+          usage: expect.objectContaining({ totalTokens: 15 }),
+        }),
+      ),
+    );
+  } finally {
+    reads.mockRestore();
+    await Promise.all([gateway.close(), host.close(), closeServer(server)]);
+  }
+});
 
 it('reads the subscription in the caller snapshot after reading the live credential', async () => {
   await saveSyntheticGrant();

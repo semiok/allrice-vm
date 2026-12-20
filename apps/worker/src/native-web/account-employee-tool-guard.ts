@@ -2254,8 +2254,9 @@ export function installAccountEmployeeToolGuard(
     }
     const signal = request.signal ?? options.lifetime;
     const session = agent?.session;
+    const liveEvents = session?.snapshotEvents?.();
     const events =
-      session?.snapshotEvents?.() ??
+      liveEvents ??
       (request.sessionId &&
       request.messages.some(
         ({ role, source }) =>
@@ -2339,6 +2340,7 @@ export function installAccountEmployeeToolGuard(
             toolFeedback = text;
           },
         },
+        liveEvents ? session : undefined,
       );
     const filterDerivedHistory = Boolean(
       special || turn === 'mixed' || vocationalReturn,
@@ -2362,6 +2364,7 @@ export function installAccountEmployeeToolGuard(
               protectGoalHistory ? 'goal' : 'human-tools',
               undefined,
               vocationalReturn ? 'Error: ' + unavailable : undefined,
+              liveEvents ? session : undefined,
             )
           : undefined,
         allowsVocational,

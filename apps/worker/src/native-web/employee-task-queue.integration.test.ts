@@ -187,6 +187,7 @@ import type {
   SessionControlFrame,
   SessionFollowFrame,
   SessionRequestId,
+  SessionWireEvent,
 } from '@deepseek-ai/dsh-api-session-controller/types';
 import LlmRuntime, {
   HarnessError,
@@ -16963,7 +16964,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       );
       active.throwIfAborted();
       getDatabase.mockReturnValue(pool);
-      async function provePoolFree() {
+      async function provePoolFree(checking: AbortSignal) {
+        checking.throwIfAborted();
         const entered = deferred();
         const release = deferred();
         const backends = new Set<number>();
@@ -16980,7 +16982,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         try {
           await waitForPromptFact(
             Promise.race([entered.promise, Promise.all(readers)]),
-            AbortSignal.timeout(1_800),
+            checking,
           );
           expect(backends.size).toBe(poolSize);
         } finally {
@@ -17015,7 +17017,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             );
           },
           async (checking) => {
-            await provePoolFree();
+            await provePoolFree(checking);
             await write(checking);
           },
         ),
@@ -17025,8 +17027,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
       // MET-304 real-PG quantification: remote Guest schedule/catalog, inspect-session,
       // and begin-first-write I/O ALL run completely outside PG transactions and locks.
-      async function assertZeroPgLocksAndIdleTx() {
-        await provePoolFree();
+      async function assertZeroPgLocksAndIdleTx(checking: AbortSignal) {
+        await provePoolFree(checking);
         const appNames = [
           String(db.options.connection.application_name),
           String(pool.options.connection.application_name),
@@ -17075,7 +17077,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             );
           },
           async (checking) => {
-            await assertZeroPgLocksAndIdleTx();
+            await assertZeroPgLocksAndIdleTx(checking);
             await write(checking);
           },
         ),
@@ -17107,7 +17109,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             });
           },
           async (checking) => {
-            await assertZeroPgLocksAndIdleTx();
+            await assertZeroPgLocksAndIdleTx(checking);
             await write(checking);
           },
         ),
@@ -17140,7 +17142,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             );
           },
           async (checking) => {
-            await assertZeroPgLocksAndIdleTx();
+            await assertZeroPgLocksAndIdleTx(checking);
             await write(checking);
           },
         ),
@@ -17451,7 +17453,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               );
             },
             async (checking) => {
-              await assertZeroPgLocksAndIdleTx();
+              await assertZeroPgLocksAndIdleTx(checking);
               await write(checking);
             },
           ),
@@ -17732,7 +17734,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               );
             },
             async (checking) => {
-              await assertZeroPgLocksAndIdleTx();
+              await assertZeroPgLocksAndIdleTx(checking);
               // All 8 schedule advisory locks remain completely uncontested while
               // Guest schedule/catalog I/O is slow outside PG.
               await db.begin(async (tx) => {
@@ -17786,7 +17788,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       cancelCatalog.abort(cancelReason);
       await expect(cancelledDispatch).rejects.toBe(cancelReason);
       slow.waitForCatalog(undefined);
-      await provePoolFree();
+      await provePoolFree(active);
 
       // P1-17 real-PG scheduled compaction check: pre-step compaction resolves
       // /v1/reference/compaction under live schedule authority and fails closed on deletion.
@@ -21845,6 +21847,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       });
       child.append('user/message', initial, { surfaceOp: 'append' });
       const childPage = {
+        cursor: child.seq - 1,
+        hasMore: false,
         records: child
           .snapshotEvents()
           .map((event) => ({ type: 'event', event })),
@@ -23204,7 +23208,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const name = 'ordinary_lookup';
       const callId = ToolCallId(randomUUID());
       const args = '{}';
-      parent.session.append(
+      const ordinaryReply = parent.session.append(
         'assistant/message',
         {
           turn: 2,
@@ -23244,7 +23248,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await history.read(
           id,
           {
-            records: [{ event: allowedCall }, { event: allowedResult }],
+            cursor: allowedResult.seq,
+            hasMore: ordinaryReply.seq > 0,
+            records: [ordinaryReply, allowedCall, allowedResult].map(
+              (event) => ({
+                type: 'event',
+                event,
+              }),
+            ),
           },
           signal,
         ),
@@ -24069,6 +24080,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             ): Promise<void>;
           };
           const page = {
+            cursor: session.seq - 1,
             records: session
               .snapshotEvents()
               .map((event) => ({ type: 'event', event })),
@@ -28165,18 +28177,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
       if (cut?.kind !== 'sequenced')
         throw Error('Missing the steered projection');
-      const page = NativeSession.methods['session/events'].result
-        .create()
-        .parse({
-          records: (await session.readEvents()).map((event) => ({
-            type: 'event',
-            event,
-          })),
-          cursor: todo.seq,
-          hasMore: false,
-        });
       const baseline = {
-        records: page.records,
+        // Keep the native journal references until the Host encodes the page.
+        records: (await session.readEvents()).map((event) => ({
+          type: 'event' as const,
+          event: event as unknown as SessionWireEvent,
+        })),
         projections: { asOfSeq: cut.asOfSeq, values: cut.values },
       };
       for (const endpoint of [

@@ -1,3 +1,4 @@
+import { DEntryIdentitySchema, UuidSchema } from '@allrice/contracts';
 import { z } from 'zod';
 
 const sessionLimit = 20;
@@ -40,27 +41,16 @@ const userMessage = z.strictObject({
     kind: z.literal('user'),
     rpcId: z.string().optional(),
     clientTimeZone: z.string().optional(),
-  }),
-});
-const assistantMessage = z.strictObject({
-  id: z.string(),
-  role: z.literal('assistant'),
-  content: z.array(textBlock),
-  source: z.strictObject({
-    kind: z.literal('model'),
-    provider: z.string(),
-    model: z.string(),
+    principal: z.strictObject({
+      kind: z.literal('allrice-d-entry'),
+      scopeId: UuidSchema,
+      identity: DEntryIdentitySchema,
+      managedTurn: z.literal(2).optional(),
+    }),
   }),
 });
 const turn = z.strictObject({ turn: seq });
 const step = turn.extend({ step: seq });
-const textChunks = z.strictObject({
-  type: z.literal('text-chunks'),
-  time0: z.number(),
-  index: seq,
-  dt: z.array(z.number()),
-  texts: z.array(z.string()),
-});
 const event = z.strictObject({ seq, time: z.number() });
 const pageEvent = z.discriminatedUnion('type', [
   event.extend({ type: z.literal('turn/start'), data: turn }),
@@ -86,26 +76,9 @@ const pageEvent = z.discriminatedUnion('type', [
     surfaceOp: z.literal('append'),
     data: userMessage,
   }),
-  event.extend({
-    type: z.literal('assistant/message'),
-    surfaceOp: z.literal('append'),
-    data: step.extend({
-      message: assistantMessage,
-      stream: z.array(textChunks),
-      usage: z
-        .strictObject({
-          inputTokens: z.number(),
-          outputTokens: z.number(),
-          totalTokens: z.number().optional(),
-          cacheReadTokens: z.number().optional(),
-          cacheWriteTokens: z.number().optional(),
-          reasoningTokens: z.number().optional(),
-        })
-        .optional(),
-    }),
-  }),
 ]);
 const readOnlyPage = z.strictObject({
+  cursor: seq,
   records: z.array(
     z.strictObject({ type: z.literal('event'), event: pageEvent }),
   ),
@@ -131,13 +104,16 @@ const deniedReply = z.object({
   }),
 });
 
-/** Native pages with tool data, control objects, replay state or attachments
- * stay on the authorized RPC path. Bound the copy even for a large response. */
+/** Only direct user text and safe journal boundaries can be reused locally.
+ * Model output can depend on grants that are absent from the page itself. */
 export async function inspectAccountHistoryReply(
   response: Response,
   rpcId: string,
   signal: AbortSignal,
-  request?: z.infer<typeof accountHistoryPageRequest>,
+  cache?: {
+    request: z.infer<typeof accountHistoryPageRequest>;
+    scope: AccountSessionHistoryScope;
+  },
 ) {
   if (response.status === 403 || response.status === 404)
     return { kind: 'denied' } as const;
@@ -152,7 +128,7 @@ export async function inspectAccountHistoryReply(
   const cancel = () => void reader.cancel().catch(() => {});
   signal.addEventListener('abort', cancel, { once: true });
   try {
-    const bytes = new Uint8Array(request ? responseLimit : denialLimit);
+    const bytes = new Uint8Array(cache ? responseLimit : denialLimit);
     let used = 0;
     for (;;) {
       const { value, done } = await reader.read();
@@ -171,11 +147,32 @@ export async function inspectAccountHistoryReply(
     const denied = deniedReply.safeParse(decoded);
     if (denied.success && denied.data.rpcId === rpcId)
       return { kind: 'denied' } as const;
-    if (!request) return;
+    if (!cache) return;
+    const { request, scope } = cache;
     const parsed = pageReply.safeParse(decoded);
     if (!parsed.success || parsed.data.rpcId !== rpcId) return;
     const { value } = parsed.data.result;
-    if (value.records.some(({ event }) => event.seq >= request.beforeSeq))
+    const end = Math.min(value.cursor + 1, request.beforeSeq);
+    const start = end - value.records.length;
+    if (
+      value.cursor !== request.throughSeq ||
+      start < 0 ||
+      (end > 0 && !value.records.length) ||
+      value.hasMore !== start > 0 ||
+      value.records.some(({ event }, index) => {
+        if (event.seq !== start + index) return true;
+        if (event.type !== 'user/message') return false;
+        const writer = event.data.source.principal.identity;
+        return (
+          writer.organizationId !== scope.organizationId ||
+          writer.personId !== scope.personId ||
+          writer.workspaceId !== scope.workspaceId ||
+          writer.employeeInstanceId !== scope.employeeInstanceId ||
+          writer.employeeVersionId !== scope.sessionVersion ||
+          writer.threadId !== scope.threadId
+        );
+      })
+    )
       return;
     return {
       kind: 'page',
@@ -187,6 +184,70 @@ export async function inspectAccountHistoryReply(
     signal.removeEventListener('abort', cancel);
     reader.releaseLock();
   }
+}
+
+/** Retain cancellation until the caller has consumed or cancelled the body. */
+export function holdAccountHistoryResponse(
+  response: Response,
+  signal: AbortSignal,
+  release: () => void,
+) {
+  if (!response.ok || !response.body) {
+    release();
+    return response;
+  }
+  const reader = response.body.getReader();
+  let onAbort: (() => void) | undefined;
+  let closed = false;
+  const finish = () => {
+    closed = true;
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+    release();
+  };
+  const cancel = async (reason: unknown) => {
+    if (closed) return;
+    finish();
+    try {
+      await reader.cancel(reason);
+    } finally {
+      reader.releaseLock();
+    }
+  };
+  const body = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        onAbort = () => {
+          controller.error(signal.reason);
+          void cancel(signal.reason).catch(() => {});
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      },
+      async pull(controller) {
+        try {
+          const chunk = await reader.read();
+          if (closed) return;
+          if (chunk.done) {
+            finish();
+            reader.releaseLock();
+            controller.close();
+          } else controller.enqueue(chunk.value);
+        } catch (error) {
+          if (closed) return;
+          finish();
+          reader.releaseLock();
+          controller.error(error);
+        }
+      },
+      cancel,
+    },
+    { highWaterMark: 0 },
+  );
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
 }
 
 export function createAccountSessionHistoryCache() {

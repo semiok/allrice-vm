@@ -155,6 +155,7 @@ export function useSessionArchive({
   >(null);
   const listRequest = useRef<{
     controller: AbortController;
+    refresh: object;
     done: Promise<void>;
   } | null>(null);
   const employeeRequests = useRef(
@@ -202,13 +203,38 @@ export function useSessionArchive({
     acceptSessionChangeReply,
   };
   const refreshKey = canRead
-    ? workspace?.sessions
-        .map(
-          (s) =>
-            `${s.id}/${s.archivedAt}/${s.pinnedAt}/${s.updatedAt}/${s.running}/${s.activeRunIds?.join()}/${s.pendingInteraction}`,
+    ? filter === 'only'
+      ? JSON.stringify(
+          workspace?.sessions
+            .map(
+              (row) =>
+                [
+                  row.id,
+                  [
+                    sessionEmployeeKey(row),
+                    row.employeeVersionId,
+                    row.ownerId,
+                    row.visibility,
+                    row.archivedAt,
+                    row.title,
+                    row.pinnedAt,
+                    row.archivedAt ? row.updatedAt : undefined,
+                  ],
+                ] as const,
+            )
+            .sort(([left], [right]) => left.localeCompare(right)),
         )
-        .join(',')
+      : workspace?.sessions
+          .map(
+            (s) =>
+              `${s.id}/${s.archivedAt}/${s.pinnedAt}/${s.updatedAt}/${s.running}/${s.activeRunIds?.join()}/${s.pendingInteraction}`,
+          )
+          .join(',')
     : undefined;
+  const listRefreshKey = filter === 'only' ? refreshKey : undefined;
+  const listRefresh = useRef({ key: listRefreshKey });
+  if (listRefresh.current.key !== listRefreshKey)
+    listRefresh.current = { key: listRefreshKey };
 
   const cancelReads = useCallback(() => {
     listRequest.current?.controller.abort();
@@ -385,13 +411,17 @@ export function useSessionArchive({
       !isCurrentDocument()
     )
       return;
-    if (listRequest.current) return listRequest.current.done;
+    const refresh = listRefresh.current;
+    const previous = listRequest.current;
+    if (previous?.refresh === refresh) return previous.done;
+    previous?.controller.abort();
 
     const controller = new AbortController();
     const current = () =>
       !controller.signal.aborted &&
       isCurrentDocument() &&
-      activeRead.current === readKey;
+      activeRead.current === readKey &&
+      listRefresh.current === refresh;
     setLoading(true);
     setError('');
     const done = (async () => {
@@ -447,7 +477,7 @@ export function useSessionArchive({
         }
       }
     })();
-    listRequest.current = { controller, done };
+    listRequest.current = { controller, refresh, done };
     return done;
   }, [
     canRead,

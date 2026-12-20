@@ -27,7 +27,7 @@ import type {
   ToolCallId,
   UserMessage,
 } from '@deepseek-ai/dsh-llm';
-import type { SessionSeq } from '@deepseek-ai/dsh-session';
+import type { Session, SessionSeq } from '@deepseek-ai/dsh-session';
 import type {
   PluginRecord,
   SessionEvent,
@@ -78,14 +78,26 @@ type DeniedHistory = {
   confirmed: Map<string, Set<ToolCallId>>;
   feedback: Map<string, string[]>;
 };
-const denialSnapshots = new WeakMap<readonly SessionEvent[], DeniedHistory>();
+const cordisOriginal = Symbol.for('cordis.original');
+const denialSnapshots = new WeakMap<
+  Session | readonly SessionEvent[],
+  { seq: number; legacyDenial: string; history: DeniedHistory }
+>();
 
 function readDeniedHistory(
   events: readonly SessionEvent[],
   legacyDenial: string,
+  session?: Session,
 ): DeniedHistory {
-  const cached = denialSnapshots.get(events);
-  if (cached) return cached;
+  // Live snapshots are fresh arrays. The Session instance separates
+  // generations that reuse the same id and cursor.
+  const key = session
+    ? ((Reflect.get(session, cordisOriginal) as Session | undefined) ?? session)
+    : events;
+  const seq = session?.seq ?? events.length;
+  const cached = denialSnapshots.get(key);
+  if (cached?.seq === seq && cached.legacyDenial === legacyDenial)
+    return cached.history;
   const history: DeniedHistory = {
     calls: new Map(),
     withheld: new Set(),
@@ -217,7 +229,7 @@ function readDeniedHistory(
         break;
     }
   }
-  denialSnapshots.set(events, history);
+  denialSnapshots.set(key, { seq, legacyDenial, history });
   return history;
 }
 
@@ -231,8 +243,13 @@ export function redactAccountToolDenials(
     replies: ReadonlySet<string>;
     accept(text: readonly string[]): void;
   },
+  session?: Session,
 ): GenerateOptions {
-  const { calls, withheld, feedback } = readDeniedHistory(events, legacyDenial);
+  const { calls, withheld, feedback } = readDeniedHistory(
+    events,
+    legacyDenial,
+    session,
+  );
   const latest = request.messages.findLast(
     (message) => message.role === 'assistant',
   );
@@ -322,11 +339,12 @@ export function readAccountToolDisclosure(
     protectedInput?(message: UserMessage): boolean;
   },
   teamReturnDenial?: string,
+  session?: Session,
 ): AccountToolDisclosure {
   const deniedCalls =
     teamReturnDenial === undefined
       ? undefined
-      : readDeniedHistory(events, teamReturnDenial).confirmed;
+      : readDeniedHistory(events, teamReturnDenial, session).confirmed;
   const boundaries = new Set<string>();
   const hidden = new Set<string>();
   const projectedReplies = new Set<string>();

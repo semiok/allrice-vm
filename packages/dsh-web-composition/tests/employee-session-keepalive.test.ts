@@ -16,9 +16,9 @@ function source<T>(initial: T) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    publish(next: T) {
+    publish(next: T, notify = true) {
       value = next;
-      for (const listener of listeners) listener();
+      if (notify) for (const listener of listeners) listener();
     },
   };
 }
@@ -232,6 +232,26 @@ it('yields the earliest idle leases before running work as mux pressure changes'
   f.states[0]!.publish({ openState: 'open', running: false });
   f.limit(0);
   expect([...f.background]).toEqual([]);
+});
+
+it('rechecks mux capacity when a background run settles before the budget notification', () => {
+  const f = fixture();
+  f.states[0]!.publish({ openState: 'open', running: true });
+  f.states[1]!.publish({ openState: 'open', running: true });
+  f.switch(1, 0);
+  f.switch(2, 1);
+
+  f.limit(1, false);
+  f.states[1]!.publish({ openState: 'open', running: false });
+
+  expect(f.releases).toEqual([1]);
+  expect(f.has(0)).toBe(true);
+  expect(f.main.has(2)).toBe(true);
+  expect(f.retain).toHaveBeenCalledWith(f.ids[0], {
+    source: 'allriceAccountBackground',
+    connection: true,
+  });
+  f.lifetime.abort();
 });
 
 it('keeps metadata refreshes and releases on archive, read withdrawal, Host change and logout', () => {

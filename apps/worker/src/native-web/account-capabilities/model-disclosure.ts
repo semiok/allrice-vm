@@ -1361,9 +1361,27 @@ export function installModelDisclosureHistory(
   const reminderDisclosure = reminderDisclosureSchema(z);
   const sideEffect = sideEffectSchema(z);
   const followPart = followPartSchema(z);
+  const nativePage = z.object({
+    cursor: z.int().min(-1),
+    hasMore: z.boolean(),
+    records: z.array(z.object({ event: z.unknown() })),
+  });
   const object = z.looseObject({});
   const entries = z.array(object);
   const indexes = new WeakMap<Session, ReturnType<typeof historyIndex>>();
+  const livePageIndexes = new WeakMap<
+    Session,
+    { cursor: number; index: ReturnType<typeof historyIndex> }
+  >();
+  // Prepared cuts share their immutable event array within one persistence
+  // revision. Cache journal evidence only. Publication still checks current grants.
+  const preparedIndexes = new WeakMap<
+    readonly SessionEvent[],
+    {
+      full?: ReturnType<typeof historyIndex>;
+      page?: { cursor: number; index: ReturnType<typeof historyIndex> };
+    }
+  >();
   ctx.on(
     'session/event',
     (session, event) => indexes.get(original(session))?.accept(event),
@@ -1525,20 +1543,99 @@ export function installModelDisclosureHistory(
       signal: AbortSignal,
       cursorState?: DEntryModelFollowCursor,
     ): Promise<DEntryModelDisclosure | undefined> {
+      signal.throwIfAborted();
       const frame = followPart.parse(raw);
+      // History pages have no frame type. The Host passes the native result
+      // before encoding so the event references still identify their source.
+      const page =
+        frame.type === undefined && frame.records !== undefined
+          ? nativePage.parse(raw)
+          : undefined;
+      if (page?.records.length === 0) return;
+
+      const firstSeq = frame.records?.[0]?.event.seq ?? 0;
+      function assertPageSource(
+        events: readonly SessionEvent[],
+        cursor: number,
+        offset: number,
+      ) {
+        // A native prepared revision owns its immutable events. Matching IDs,
+        // cursors or serialized records cannot establish that identity.
+        if (
+          page &&
+          (page.cursor > cursor ||
+            page.records.some(({ event }, i) => event !== events[offset + i]))
+        )
+          throw Error(
+            'Native Session history source changed during disclosure',
+          );
+      }
+
       const loaded = ctx.sessions.get(id);
-      const index = loaded
-        ? liveIndex(loaded)
-        : await (async () => {
-            const snapshot = await inspectNativeSession(ctx, id, signal);
-            signal.throwIfAborted();
-            return buildIndex(
-              snapshot.events,
-              snapshot.inheritedEventCount,
-              snapshot.meta.origin,
-              id,
+      let index: ReturnType<typeof historyIndex>;
+      if (loaded) {
+        const session = original(loaded);
+        let pageIndex: ReturnType<typeof historyIndex> | undefined;
+        if (page) {
+          const events = await session.readEvents();
+          signal.throwIfAborted();
+          const current = ctx.sessions.get(id);
+          if (!current || original(current) !== session)
+            throw Error(
+              'Native Session history source changed during disclosure',
             );
-          })();
+          assertPageSource(events, events.length - 1, firstSeq);
+          if (page.cursor < session.seq - 1) {
+            // A later journal entry can update evidence for an older event.
+            const retained = livePageIndexes.get(session);
+            pageIndex =
+              retained?.cursor === page.cursor
+                ? retained.index
+                : buildIndex(
+                    events.slice(0, page.cursor + 1),
+                    session.inheritedEventCount,
+                    session.header.origin,
+                    id,
+                  );
+            livePageIndexes.set(session, {
+              cursor: page.cursor,
+              index: pageIndex,
+            });
+          }
+        }
+        index = pageIndex ?? liveIndex(session);
+      } else {
+        const snapshot = await inspectNativeSession(ctx, id, signal);
+        assertPageSource(snapshot.events, snapshot.cursor, firstSeq);
+        const prepared = snapshot.source === 'prepared';
+        const cut =
+          page && page.cursor < snapshot.cursor ? page.cursor : undefined;
+        const retained = prepared
+          ? (preparedIndexes.get(snapshot.events) ?? {})
+          : undefined;
+        const cached =
+          cut === undefined
+            ? retained?.full
+            : retained?.page && retained.page.cursor === cut
+              ? retained.page.index
+              : undefined;
+        index =
+          cached ??
+          buildIndex(
+            cut === undefined
+              ? snapshot.events
+              : snapshot.events.slice(0, cut + 1),
+            snapshot.inheritedEventCount,
+            snapshot.meta.origin,
+            id,
+          );
+        if (retained && !cached) {
+          if (cut === undefined) retained.full = index;
+          else retained.page = { cursor: cut, index };
+          preparedIndexes.set(snapshot.events, retained);
+        }
+      }
+      signal.throwIfAborted();
       const proofs: DEntryModelDisclosureProof[] = [];
       const positions = new Map<string, number>();
       function position(

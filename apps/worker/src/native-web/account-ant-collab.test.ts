@@ -5,7 +5,7 @@ import {
 } from '../../test/native-tool-call.fixture.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -43,6 +43,7 @@ import {
   type SessionSeq,
 } from '@deepseek-ai/dsh-session';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
+import SessionQuery from '@deepseek-ai/dsh-session-query';
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import { SubagentRunId } from '@deepseek-ai/dsh-subagent';
 import {
@@ -255,6 +256,228 @@ async function loadAccountTeamLoop(ctx: Context, path: string) {
   await ctx.plugin(LlmRuntime).await();
   await ctx.plugin(AgentLoop, {}).await();
 }
+
+it('reuses a prepared disclosure index and rejects a page from a replaced JSONL revision', async () => {
+  const path = await mkdtemp(join(tmpdir(), 'allrice-prepared-disclosure-'));
+  const ctx = new Context();
+  const id = SessionId(randomUUID());
+  const active = new AbortController().signal;
+  try {
+    await loadAccountTeamLoop(ctx, path);
+    await ctx.plugin(SessionQuery, []).await();
+    const readRecord = vi.fn(pluginRecordOf) as typeof pluginRecordOf;
+    const disclosure = installModelDisclosureHistory(ctx, z, {
+      appendPluginRecord,
+      pluginRecordOf: readRecord,
+    });
+    const proofs = [randomUUID(), randomUUID()] as const;
+    const teamGrantEpoch = randomUUID();
+    const source = { provider: 'deepseek', model: 'fixture' };
+    async function appendReply(turn: number) {
+      const data =
+        turn === 1
+          ? await ctx.sessionData.create(id)
+          : await ctx.sessionData.open(id, { mode: 'write' });
+      const session = ctx.sessions.prepare(data, {
+        mode: turn === 1 ? 'create' : 'restore',
+      });
+      await data.flush();
+      const leave = ctx.sessions.enter(session);
+      try {
+        ctx.sessions.announce(session);
+        session.append('turn/start', { turn });
+        const start = session.append('step/start', { turn, step: 1 });
+        disclosure.record(
+          id,
+          { teamGrantEpoch, teamHistorySubjects: [proofs[turn - 1]] },
+          'assistant',
+          { id: randomUUID(), cursor: start.seq },
+        );
+        const reply = session.append(
+          'assistant/message',
+          {
+            turn,
+            step: 1,
+            message: createAssistantMessage({
+              source,
+              content: [{ type: 'text', text: 'authorized reply ' + turn }],
+            }),
+            stream: [],
+          },
+          { surfaceOp: 'append' },
+        );
+        const page = {
+          cursor: reply.seq,
+          hasMore: reply.seq > 0,
+          records: [{ type: 'event', event: reply }],
+        };
+        session.append('step/end', { turn, step: 1 });
+        session.append('turn/end', { turn, reason: { kind: 'completed' } });
+        const liveHistory = await disclosure.read(id, page, active);
+        expect(JSON.stringify(liveHistory)).toContain(proofs[turn - 1]);
+        const liveCalls = vi.mocked(readRecord).mock.calls.length;
+        expect(await disclosure.read(id, page, active)).toEqual(liveHistory);
+        expect(readRecord).toHaveBeenCalledTimes(liveCalls);
+        expect(await ctx.sessions.flush(session)).toBe(true);
+        return reply.seq;
+      } finally {
+        leave();
+        await data.close();
+      }
+    }
+    const first = await appendReply(1);
+    expect(ctx.sessions.get(id)).toBeUndefined();
+    async function nativePage(seq: number) {
+      using cut = await ctx.sessionQuery.observeSession(id, {
+        projectionMode: 'none',
+      });
+      expect(cut.source).toBe('prepared');
+      return {
+        cursor: cut.cursor,
+        hasMore: seq > 0,
+        records: [{ type: 'event', event: cut.events[seq] }] as const,
+      };
+    }
+    const readPage = (page: Awaited<ReturnType<typeof nativePage>>) =>
+      disclosure.read(id, page, active);
+    const firstPage = await nativePage(first);
+    const original = await readPage(firstPage);
+    expect(JSON.stringify(original)).toContain(proofs[0]);
+    expect(readRecord).toHaveBeenCalled();
+    const calls = vi.mocked(readRecord).mock.calls.length;
+    expect(await readPage(await nativePage(first))).toEqual(original);
+    expect(readRecord).toHaveBeenCalledTimes(calls);
+
+    const second = await appendReply(2);
+    expect(JSON.stringify(await readPage(await nativePage(second)))).toContain(
+      proofs[1],
+    );
+    const oldPage = await nativePage(first);
+    expect(await readPage(oldPage)).toEqual(original);
+    const callsAfterAppend = vi.mocked(readRecord).mock.calls.length;
+    expect(callsAfterAppend).toBeGreaterThan(calls);
+
+    // Replace only the proof outside this page, keeping its body and cursor
+    // byte-for-byte equal. Rename changes the persistence revision atomically.
+    const stored = await ctx.sessionPersistence.stat(id);
+    const location = stored?.location;
+    if (location?.kind !== 'jsonl') throw Error('Missing native Session log');
+    const replacementProof = randomUUID();
+    const log = await readFile(location.path, 'utf8');
+    expect(log).toContain(proofs[0]);
+    const replacement = location.path + '.replacement';
+    await writeFile(replacement, log.replace(proofs[0], replacementProof));
+    await rename(replacement, location.path);
+    expect((await ctx.sessionPersistence.stat(id))?.revision).not.toBe(
+      stored?.revision,
+    );
+    const currentPage = await nativePage(first);
+    expect(currentPage).toEqual(oldPage);
+    expect(currentPage.records[0].event).not.toBe(oldPage.records[0].event);
+    await expect(readPage(oldPage)).rejects.toThrow(
+      'Native Session history source changed during disclosure',
+    );
+    expect(readRecord).toHaveBeenCalledTimes(callsAfterAppend);
+    const current = JSON.stringify(await readPage(currentPage));
+    expect(current).toContain(replacementProof);
+    expect(current).not.toContain(proofs[0]);
+  } finally {
+    await ctx.fiber.dispose();
+    await rm(path, { recursive: true, force: true });
+  }
+});
+
+it('uses the same disclosure cut before and after the Session becomes cold', async () => {
+  const path = await mkdtemp(join(tmpdir(), 'allrice-page-disclosure-cut-'));
+  const ctx = new Context();
+  const id = SessionId(randomUUID());
+  const active = new AbortController().signal;
+  try {
+    await loadAccountTeamLoop(ctx, path);
+    await ctx.plugin(SessionQuery, []).await();
+    const readRecord = vi.fn(pluginRecordOf) as typeof pluginRecordOf;
+    const disclosure = installModelDisclosureHistory(ctx, z, {
+      appendPluginRecord,
+      pluginRecordOf: readRecord,
+    });
+    const data = await ctx.sessionData.create(id);
+    const session = ctx.sessions.prepare(data, { mode: 'create' });
+    const leave = ctx.sessions.enter(session);
+    const teamEpoch = randomUUID();
+    const teamSubject = randomUUID();
+    const relay = createUserMessage({
+      source: {
+        kind: 'agent-message',
+        form: 'relay',
+        senderSessionId: SessionId(randomUUID()),
+      },
+      content: [{ type: 'text', text: 'Protected relay' }],
+    });
+    const page = (
+      cursor: number,
+      event: Awaited<ReturnType<typeof session.readEvents>>[number],
+    ) => ({
+      cursor,
+      hasMore: event.seq > 0,
+      records: [{ type: 'event', event }],
+    });
+    let original: Awaited<ReturnType<typeof disclosure.read>>;
+    let firstSeq: number;
+    try {
+      await data.flush();
+      ctx.sessions.announce(session);
+      const queued = session.append('agent/inbox/spliced', {
+        target: 'next-turn',
+        start: 0,
+        removedCount: 0,
+        inserted: [relay],
+      });
+      firstSeq = queued.seq;
+      appendPluginRecord(session, accountHistoryRecord, {
+        phase: 'relay',
+        anchor: queued.seq,
+        messageId: relay.id,
+        claims: { teamEpoch, teamSubjects: [teamSubject] },
+        modelDisclosure: null,
+      });
+      original = await disclosure.read(id, page(queued.seq, queued), active);
+      expect(original?.proofs).toMatchObject([{ unconfirmed: true }]);
+      expect(
+        (await disclosure.read(id, page(session.seq - 1, queued), active))
+          ?.proofs,
+      ).toMatchObject([
+        { teamGrantEpoch: teamEpoch, teamHistorySubjects: [teamSubject] },
+      ]);
+      expect(await ctx.sessions.flush(session)).toBe(true);
+    } finally {
+      leave();
+      await data.close();
+    }
+    expect(ctx.sessions.get(id)).toBeUndefined();
+    using cut = await ctx.sessionQuery.observeSession(id, {
+      projectionMode: 'none',
+    });
+    expect(cut.source).toBe('prepared');
+    const current = cut.events[firstSeq];
+    if (!current) throw Error('Missing persisted relay');
+    expect(
+      (await disclosure.read(id, page(cut.cursor, current), active))?.proofs,
+    ).toMatchObject([
+      { teamGrantEpoch: teamEpoch, teamHistorySubjects: [teamSubject] },
+    ]);
+    expect(await disclosure.read(id, page(firstSeq, current), active)).toEqual(
+      original,
+    );
+    const calls = vi.mocked(readRecord).mock.calls.length;
+    expect(await disclosure.read(id, page(firstSeq, current), active)).toEqual(
+      original,
+    );
+    expect(readRecord).toHaveBeenCalledTimes(calls);
+  } finally {
+    await ctx.fiber.dispose();
+    await rm(path, { recursive: true, force: true });
+  }
+});
 
 it.each([
   { fault: 'repeated rollback', successAt: 0, unknown: false, steps: 12 },
