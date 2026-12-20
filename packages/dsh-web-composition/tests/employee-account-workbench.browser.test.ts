@@ -13346,17 +13346,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
           };
           page.on('response', observeDraftReads);
-          // Exercise the local draft from several idle historical roots.
           const measureDistribution =
             process.env.ALLRICE_RUN_IDLE_OPEN_SAMPLES === '1';
           const warmRoots = [...cohortRoots.values()];
+          // Start with the foreground Session already focused by the cohort.
+          // The optional benchmark still selects every historical Session.
+          const foreground = warmRoots.findLast(
+            ({ nativeSessionId }) => !burstIds.has(nativeSessionId),
+          )!;
           const durations: number[] = [];
-          for (const prior of measureDistribution
-            ? warmRoots
-            : warmRoots.slice(0, 1)) {
-            const address = new URL(createdUrl);
-            address.searchParams.set('threadId', prior.threadId);
-            await navigateTo(address.href);
+          for (const prior of measureDistribution ? warmRoots : [foreground]) {
+            if (measureDistribution) {
+              const address = new URL(createdUrl);
+              address.searchParams.set('threadId', prior.threadId);
+              await navigateTo(address.href);
+            }
             await waitForFocusedRoot(prior);
             await editor(prior).waitFor();
             const createdBeforeClick = explicitCreates.length;

@@ -877,6 +877,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           catalogRequested,
           12_000,
         );
+        await page.waitForFunction(
+          () => typeof window.__f0?.catalogHas === 'function',
+          undefined,
+          { timeout: 7_000 },
+        );
         const startupAddress = page.url();
         expect(
           await page.evaluate(
