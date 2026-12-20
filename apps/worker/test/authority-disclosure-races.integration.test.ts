@@ -3238,14 +3238,32 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         return protectedBytes;
       }
       async function readFollow() {
-        const peer = await openNavigation(historyLogin);
+        const previous = { scope, owner };
+        scope = { ...scope, accountId: randomUUID() };
+        owner = document(historyContext);
+        trial = queueTrial('ws-mux', historyLogin, false);
+        trial.nativeHistory = observedNative;
+        const peer = new WsClient(
+          origin.replace('http:', 'ws:') +
+            '/api/v1/d-entry/account-mux?' +
+            new URLSearchParams({ ...scope, displaySnapshots: '1' }),
+          {
+            headers: {
+              origin,
+              cookie: 'allrice_session=' + historyLogin.token,
+            },
+          },
+        );
+        peers.add(peer);
         try {
-          trial = queueTrial('ws-mux', historyLogin, false);
-          trial.nativeHistory = observedNative;
-          const opened = once(peer.socket, 'message', {
+          const [directoryFrame] = await once(peer, 'message', {
             signal: AbortSignal.timeout(5_000),
           });
-          peer.socket.send(
+          expect(directoryFrame.toString()).toContain('"type":"directory"');
+          const opened = once(peer, 'message', {
+            signal: AbortSignal.timeout(5_000),
+          });
+          peer.send(
             JSON.stringify({
               type: 'open',
               streamId: 'brand-follow',
@@ -3271,7 +3289,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           return frame.value as RawRecords;
         } finally {
-          peer.socket.close();
+          peer.close();
+          ({ scope, owner } = previous);
         }
       }
       expect(observedNative.proof.proofs).toContainEqual(
