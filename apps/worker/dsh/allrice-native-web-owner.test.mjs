@@ -2821,8 +2821,7 @@ export default accountCompactionEngine(Basic);`,
       );
       const sessionId = SessionId(randomUUID());
       let runtimeContextOn = false;
-      const handle = await ctx.agents.create({
-        sessionId,
+      const composition = {
         agentOptions: {
           provider:
             switchTarget?.provider === 'openai'
@@ -2846,7 +2845,8 @@ export default accountCompactionEngine(Basic);`,
             });
           }
         },
-      });
+      };
+      let handle = await ctx.agents.create({ sessionId, ...composition });
       const { agent } = handle;
       currentSession = agent.session;
       try {
@@ -2892,6 +2892,18 @@ export default accountCompactionEngine(Basic);`,
           compactionOrigins,
           sent,
           usage,
+          async reopen() {
+            const previous = handle;
+            await ctx.sessions.flush(previous.agent.session);
+            await previous.dispose();
+            handle = await ctx.agents.resume({
+              resumeSessionId: sessionId,
+              ...composition,
+            });
+            currentSession = handle.agent.session;
+            expect(currentSession).not.toBe(previous.agent.session);
+            return handle.agent;
+          },
         });
       } finally {
         stopDeferred();
@@ -3139,6 +3151,85 @@ export default accountCompactionEngine(Basic);`,
       },
     });
   }
+
+  let summaryRefused = true;
+  const selectedAfterFailure = { provider: 'openai-codex', model: 'selected' };
+  await runScenario({
+    name: 'incomplete-model-switch-after-cold-reopen',
+    isolatedPreset: true,
+    switchTarget: selectedAfterFailure,
+    async onCompactionCall() {
+      if (summaryRefused) throw Error('Fixture rejected the summary');
+    },
+    async sendAutomation(agent) {
+      agent.send(scheduleMessage('switch-failure'), 'next-turn', true);
+      await agent.whenIdle();
+    },
+    async afterRun({ agent, calls, reopen }) {
+      expect(agent.session.requestHeader().config).toMatchObject(
+        selectedAfterFailure,
+      );
+      expect(calls.map(({ purpose }) => purpose)).toEqual(['compaction']);
+      expect(
+        agent.session
+          .snapshotEvents()
+          .findLast(({ type }) => type === 'turn/end')?.data.reason.kind,
+      ).toBe('error');
+      // An ordinary human prompt on the still-unanswered route also hits
+      // the strict gate before dispatch, even when DSH ran soft pressure.
+      agent.send(
+        humanMessage('retry-while-warm', 'Continue'),
+        'next-turn',
+        true,
+      );
+      await agent.whenIdle();
+      expect(calls.map(({ purpose }) => purpose)).toEqual([
+        'compaction',
+        'compaction',
+      ]);
+      const cold = await reopen();
+      cold.model.select(selectedAfterFailure);
+      cold.send(scheduleMessage('retry-after-reopen'), 'next-turn', true);
+      await cold.whenIdle();
+      expect(calls.map(({ purpose }) => purpose)).toEqual([
+        'compaction',
+        'compaction',
+        'compaction',
+      ]);
+      expect(
+        cold.session
+          .snapshotEvents()
+          .findLast(({ type }) => type === 'turn/end')?.data.reason.kind,
+      ).toBe('error');
+
+      summaryRefused = false;
+      cold.send(
+        scheduleMessage('retry-after-provider-recovery'),
+        'next-turn',
+        true,
+      );
+      await cold.whenIdle();
+      expect(calls.map(({ purpose }) => purpose)).toEqual([
+        'compaction',
+        'compaction',
+        'compaction',
+        'compaction',
+        'assistant',
+      ]);
+      expect(
+        cold.session
+          .snapshotEvents()
+          .findLast(({ type }) => type === 'turn/end')?.data.reason,
+      ).toEqual({ kind: 'completed' });
+      expect(
+        calls.every(
+          ({ options }) =>
+            options.provider === selectedAfterFailure.provider &&
+            options.model === selectedAfterFailure.model,
+        ),
+      ).toBe(true);
+    },
+  });
 
   // Case 4 (P0 #3 proof): Cancellation mid-compaction on Pure Schedule converges
   // BOTH real nativeInboxFacts (A4 -> 'failed') AND findDEntryNativeRunTerminal (A5 -> 'aborted').

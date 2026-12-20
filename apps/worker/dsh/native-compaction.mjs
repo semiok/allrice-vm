@@ -218,6 +218,23 @@ function resolveDeferredCompactionSpan(session, pending, turn) {
   return { start: surfaceNodes[startIdx], end: surfaceNodes[endIdx] };
 }
 
+function uncompletedSwitch(session, selection) {
+  const matches = (route) =>
+    route.provider === selection.provider && route.model === selection.model;
+  const routed = session.requestHeader()?.config;
+  if (!routed || !matches(routed)) return false;
+  // An RC.4 request header outlives abort, stream failure and cold reopen.
+  // It records the proposal. Look for a same-route answer or a prior route.
+  for (let seq = session.seq - 1; seq >= 0; seq--) {
+    const event = session.eventAt(seq);
+    if (event?.type === 'assistant/message' && !event.data.interrupted)
+      return !matches(event.data.message.source);
+    if (event?.type === 'request/header' && !matches(event.data.header.config))
+      return true;
+  }
+  return false;
+}
+
 /** Defer pre-step pressure compaction for Goal and Schedule (including mixed
  * human+schedule) turns until after DSH appends the durable turn user/message,
  * then execute compaction via DSH's public agent/request-error retry loop so
@@ -232,6 +249,33 @@ export function installDeferredAutomationCompaction(
 ) {
   const deferred = new WeakMap();
   const activeAssistantTurn = new WeakMap();
+  function compactionFor(agent) {
+    const compaction =
+      scope.get('agentPresets')?.serviceFor(agent, 'compaction') ??
+      scope.get('compaction');
+    if (!compaction) throw Error('The active agent has no compaction service');
+    return compaction;
+  }
+  const stopPreStep = scope.on(
+    'agent/pre-step',
+    async ({ agent, modelSelection, signal, turn }, next) => {
+      const session = original(agent.session);
+      const retryingSwitch = uncompletedSwitch(session, modelSelection);
+      const decision = await next();
+      if (!retryingSwitch || decision.kind === 'reject') return decision;
+      signal.throwIfAborted();
+      const pending = deferred.get(session);
+      if (pending?.turn === turn) pending.switched = true;
+      else
+        await compactionFor(agent).assertDeferredSwitchPressure(
+          agent,
+          session.seq - 1,
+          signal,
+        );
+      return decision;
+    },
+    { global: true, prepend: true },
+  );
   const stopAssistantStream = scope.on(
     'agent/assistant-stream',
     ({ agent, frame }) => {
@@ -332,11 +376,7 @@ export function installDeferredAutomationCompaction(
         ? globalThis.AbortSignal.any([reqSignal, lifetime])
         : lifetime;
       if (active.aborted) return undefined;
-      const compaction =
-        scope.get('agentPresets')?.serviceFor(agent, 'compaction') ??
-        scope.get('compaction');
-      if (!compaction)
-        throw Error('The active agent has no compaction service');
+      const compaction = compactionFor(agent);
       const origin = await observePromptOrigins(
         scope,
         session,
@@ -377,6 +417,7 @@ export function installDeferredAutomationCompaction(
     { global: true, prepend: true },
   );
   return () => {
+    stopPreStep();
     stopAssistantStream();
     stopEvents();
     stopDisposed();
