@@ -10926,7 +10926,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           // Use a real tool result and Turn tail before testing catalog edits.
           const turnRoot = pendingB;
           const turnTitle = '会话定时任务验收';
-          const beforeTurnCard = page.url();
           expect(
             await guestRpc('session/prompt', {
               request: {
@@ -10974,6 +10973,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             emitScheduleChange();
             await expandComposerSidebar();
             await clickSidebarSession(/数据分析.*个工作/, turnRoot.threadId);
+            await waitForThreadAddress(turnRoot.threadId);
             await waitForFocusedRoot(turnRoot);
             // The journal card can arrive before the independently authorized
             // Schedule catalog. Wait for this exact task and root to be published.
@@ -11004,8 +11004,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('heading', { name: turnTitle, exact: true })
               .waitFor();
             // A blank conversation leaves the sidebar when focus moves away.
-            // Return through its existing address with the task pane still open.
-            await navigateTo(beforeTurnCard);
+            // Go back through its existing history entry with the pane still open.
+            await page.evaluate(() => history.back());
+            await waitForThreadAddress(created.threadId);
             await waitForFocusedRoot(created);
             await card.waitFor({ state: 'hidden' });
             expect(await taskPane.count()).toBe(0);
@@ -11167,7 +11168,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           // The mounted blank Session exposes the same exact retirement as
           // the local draft. Use a native blank that never received the sidebar
           // test's synthetic status events, and lose the first write pre-intake.
-          const beforeUnrecorded = page.url();
           const retirement = await addFixtureRoot(
             created,
             async () =>
@@ -11191,7 +11191,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ?.roots.some(({ target }) => target.threadId === id),
             retirement.threadId,
           );
-          const retirementUrl = new URL(beforeUnrecorded);
+          const retirementUrl = new URL(page.url());
           retirementUrl.searchParams.set('threadId', retirement.threadId);
           const unrecordedStarted = Promise.withResolvers<string>();
           let unrecordedRequest: string | undefined;
@@ -11282,7 +11282,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           } finally {
             await page.unroute(teamRpcUrl, unrecorded);
           }
-          await navigateTo(beforeUnrecorded);
+          await page.evaluate(() => history.back());
+          await waitForThreadAddress(created.threadId);
           await waitForFocusedRoot(created);
 
           const rejectedQuestion = '请保留这条明确未接收的首问。';
