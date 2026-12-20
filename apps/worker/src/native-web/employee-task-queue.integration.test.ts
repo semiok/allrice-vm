@@ -15805,9 +15805,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
         // Cross the deleted record's actual next deadline inside the Guest.
         await advanceScheduleClock(delivered.scheduledAt);
-        // The second delete serializes behind any native delivery that woke.
-        await expect(deleteReminder()).resolves.toMatchObject({
-          value: { deleted: false },
+        // A repeat mutation requires a currently owned target.
+        await expect(deleteReminder()).rejects.toMatchObject({
+          code: 'AUTHORIZATION_DENIED',
         });
         await delay(500, undefined, { signal: active });
         await expect(
