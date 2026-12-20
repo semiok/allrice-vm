@@ -313,6 +313,7 @@ export function handleDEntryBrowserHttp(
             response.emit('drain');
         })
         .catch(async (error) => {
+          if (response.destroyed || response.writableEnded) return;
           const panelProblem =
             scope?.brandMediaPanel &&
             !(error instanceof DEntryAccountBrowserRevoked) &&
