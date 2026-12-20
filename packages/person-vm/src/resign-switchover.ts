@@ -188,8 +188,7 @@ async function hasStaging(...paths: string[]) {
   return found.some(Boolean);
 }
 
-/** Called after a verified boot. The previous Worker contract must already
- * be below the durable high-water before its private disk backup can go. */
+/** Reclaim a verified boot's obsolete rollback files after journal activation. */
 export async function finalizePersonVmResignSystemDisk(
   home: string,
   nativeName: string,
@@ -217,11 +216,12 @@ export async function finalizePersonVmResignSystemDisk(
   );
   if (!activeSeal) return;
   const digest = sha(activeSeal);
-  for (const name of await readdir(systemDirectory)) {
-    const operation = /^\.allrice-system-disk-(.*)\.raw$/.exec(name)?.[1];
+  for (const name of await readdir(home)) {
+    const operation = /^\.allrice-dsh-resign-(.*)\.json$/.exec(name)?.[1];
     if (!operation || !resignOperationId.test(operation)) continue;
+    const receiptPath = join(home, name);
     const bytes = await privateBytes(
-      join(home, '.allrice-dsh-resign-' + operation + '.json'),
+      receiptPath,
       maxReceipt,
       device,
       signal,
@@ -247,17 +247,34 @@ export async function finalizePersonVmResignSystemDisk(
       previous >= highWater
     )
       continue;
-    const backup = join(systemDirectory, name);
-    const stat = await lstat(backup, { bigint: true });
-    requireResign(
-      stat.isFile() &&
-        stat.dev === device &&
-        stat.nlink === 1n &&
-        stat.uid === BigInt(process.getuid?.() ?? -1) &&
-        (stat.mode & 0o022n) === 0n &&
-        stat.size === BigInt(receipt.systemDisk!.original.bytes),
-      'backup_identity',
+    const backup = join(
+      systemDirectory,
+      '.allrice-system-disk-' + operation + '.raw',
     );
+    if (
+      await hasStaging(
+        backup + '.tmp',
+        receiptPath + '.tmp',
+        receiptPath + '.seal.tmp',
+      )
+    )
+      continue;
+    const stat = await lstat(backup, { bigint: true }).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      },
+    );
+    if (stat)
+      requireResign(
+        stat.isFile() &&
+          stat.dev === device &&
+          stat.nlink === 1n &&
+          stat.uid === BigInt(process.getuid?.() ?? -1) &&
+          (stat.mode & 0o022n) === 0n &&
+          stat.size === BigInt(receipt.systemDisk!.original.bytes),
+        'backup_identity',
+      );
     signal.throwIfAborted();
     if (
       (await hasStaging(pending)) ||
@@ -266,12 +283,17 @@ export async function finalizePersonVmResignSystemDisk(
       )
     )
       return;
-    await personVmResignSystemDisk(
-      systemDisk,
-      operation,
-      device,
-      signal,
-    ).discardBackup();
+    if (stat)
+      await personVmResignSystemDisk(
+        systemDisk,
+        operation,
+        device,
+        signal,
+      ).discardBackup();
+    // Keep the journal until the backup unlink is durable. A later start
+    // can finish cleaning an operation whose backup is already absent.
+    await rm(receiptPath, { force: true });
+    await syncDiskPoolDirectory(home);
   }
 }
 

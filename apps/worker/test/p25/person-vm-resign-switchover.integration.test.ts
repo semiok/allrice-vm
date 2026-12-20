@@ -1661,6 +1661,9 @@ for (const lane of ['legacy', 'account'] as const) {
             expect(await inspectSeal()).toEqual(beforeRefusal);
             expect(await inspectLateSeal()).toEqual(lateBeforeRefusal);
             await bootAndRead(next, 2);
+            await expect(rollbackPersonVmReleaseResign(fence)).rejects.toThrow(
+              'DSH_NATIVE_JOURNAL_CONTRACT_AHEAD',
+            );
             expect(await inspectSeal()).toEqual(beforeRefusal);
             expect(await readBirth()).toEqual(storedBirth);
             expect(await readLateBirth()).toEqual(storedLateBirth);

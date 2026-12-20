@@ -34,7 +34,7 @@ const newImage =
   'sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
 const ref = (image: string) => 'docker.io/library/node@' + image;
 
-async function setup(rotateBase = false) {
+async function setup(rotateBase = false, anotherOperation?: string) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'resign-unit-')));
   roots.push(root);
   const scope = {
@@ -196,7 +196,8 @@ async function setup(rotateBase = false) {
   let writableMounts = 0;
   const runner = createPersonVmResignSwitchover({
     async withResignMount(disk, id, write, _signal, work) {
-      expect([disk.vmId, id]).toEqual([scope.vmId, operationId]);
+      expect(disk.vmId).toBe(scope.vmId);
+      expect([operationId, anotherOperation]).toContain(id);
       if (mounted) throw Error('occupied mount');
       if (write) writableMounts++;
       mounted = true;
@@ -454,16 +455,51 @@ it('keeps the system disk backup until the new seal is active and the old journa
     );
   await finalize(1);
   expect(await readFile(f.systemBackup)).toEqual(f.originalSystem);
+  expect(await readFile(f.backup)).toBeDefined();
   await writeFile(f.pending, f.request.operationId, { mode: 0o600 });
   await finalize(2);
   expect(await readFile(f.systemBackup)).toEqual(f.originalSystem);
+  expect(await readFile(f.backup)).toBeDefined();
   await rm(f.pending);
   await finalize(2);
   await expect(readFile(f.systemBackup)).rejects.toMatchObject({
     code: 'ENOENT',
   });
   expect(await readFile(f.path)).toEqual(current);
-  expect(await readFile(f.backup)).toBeDefined();
+  await expect(readFile(f.backup)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('retires the journals of earlier rolled-back attempts after the same sealed generation boots', async () => {
+  const operationId = randomUUID();
+  const f = await setup(true, operationId);
+  await f.runner.apply(f.request);
+  await f.runner.rollback(f.request);
+  await expect(readFile(f.systemBackup)).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+  const rolledBack = await readFile(f.backup);
+  const finalize = () =>
+    finalizePersonVmResignSystemDisk(
+      dirname(f.path),
+      f.nativeName,
+      f.request.scope,
+      f.systemPath,
+      2,
+      f.request.signal,
+    );
+  await finalize();
+  expect(await readFile(f.backup)).toEqual(rolledBack);
+  await f.runner.apply({ ...f.request, operationId });
+  const current = await readFile(f.path);
+  await finalize();
+  await finalize();
+  await expect(readFile(f.backup)).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(
+    readFile(
+      join(dirname(f.path), '.allrice-dsh-resign-' + operationId + '.json'),
+    ),
+  ).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(f.path)).toEqual(current);
 });
 
 it('recovers after the catalog commits and the seal rename is interrupted', async () => {
