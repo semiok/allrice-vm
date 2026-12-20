@@ -1148,7 +1148,7 @@ async function readAuthorizedBrandMedia(
   scope: BrandMediaScope,
   input: BrandMediaReadInput,
   workspace: boolean,
-  publishing = false,
+  publicationTopics?: Map<string, number>,
 ) {
   const topics = pageAiTopic(tx, scope);
   const articles = pageAiArticle(tx, scope);
@@ -1182,16 +1182,24 @@ async function readAuthorizedBrandMedia(
   };
   // The raw page supplies its topic IDs before resource checks. Initial
   // filtering is a snapshot read. The writer pins only the visible result.
-  if (publishing && input.view !== 'topics') {
+  if (publicationTopics && input.view !== 'topics') {
     const raw = (selection: typeof input) =>
       readBrandMediaRecords(tx, scope, selection, workspace, options);
-    const topicPins = (items: readonly BrandMediaArticle[]) =>
-      readBrandMediaTopicPins(
+    const topicPins = async (items: readonly BrandMediaArticle[]) => {
+      const found = await readBrandMediaTopicPins(
         tx,
         scope,
         items.map(({ topicId }) => topicId),
         false,
       );
+      for (const [id, { revision }] of found) {
+        const previous = publicationTopics.get(id);
+        if (previous !== undefined && previous !== revision)
+          fail('version_conflict');
+        publicationTopics.set(id, revision);
+      }
+      return found;
+    };
     const eligible = (
       article: BrandMediaArticle,
       found: Awaited<ReturnType<typeof topicPins>>,
@@ -1295,7 +1303,7 @@ async function readBrandMediaSnapshot(
   context: BrandContentIdentity,
   input: BrandMediaReadInput,
   access: DEntryBrandMediaAccess | undefined,
-  publishing = false,
+  publicationTopics?: Map<string, number>,
   saved = false,
 ) {
   const scope = await requireBrandContentScope(
@@ -1312,7 +1320,7 @@ async function readBrandMediaSnapshot(
       scope,
       access,
       tx,
-      publishing,
+      Boolean(publicationTopics),
     );
   else
     await requireEmployeeModuleBinding(
@@ -1333,7 +1341,7 @@ async function readBrandMediaSnapshot(
       scope,
       input,
       workspace,
-      publishing,
+      publicationTopics,
     ),
   );
   if (
@@ -1360,12 +1368,13 @@ export async function readDEntryBrandMediaForPublication(
   saved = false,
 ) {
   const input = BrandMediaReadInputSchema.parse(raw);
+  const topicVersions = new Map<string, number>();
   const result = await readBrandMediaSnapshot(
     tx,
     context,
     input,
     access,
-    true,
+    topicVersions,
     saved,
   );
   const scope = accountBrandMediaScope(access.identity);
@@ -1408,7 +1417,9 @@ export async function readDEntryBrandMediaForPublication(
       ({ id, revision }) => pinnedTopics.get(id)?.revision !== revision,
     ) ||
     visibleArticles.some(
-      ({ id, revision }) => articleVersions.get(id) !== revision,
+      ({ id, revision, topicId }) =>
+        articleVersions.get(id) !== revision ||
+        pinnedTopics.get(topicId)?.revision !== topicVersions.get(topicId),
     )
   )
     fail('version_conflict');
