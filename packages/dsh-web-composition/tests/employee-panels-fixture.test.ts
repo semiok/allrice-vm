@@ -181,10 +181,8 @@ it('builds a separate synthetic owner that requests the installed public binder 
       /src\/employee-panels\.tsx$|chatflow-client\.tsx$/.test(input),
     ),
   ).toBe(false);
-  const stylesheet = (artifact: string) => {
-    const literal = artifact.match(
-      /style\.textContent\s*=\s*("(?:\\.|[^"\\])*");/,
-    );
+  const stylesheet = (artifact: string, assignment: RegExp) => {
+    const literal = artifact.match(assignment);
     expect(literal).not.toBeNull();
     return JSON.parse(literal![1]!) as string;
   };
@@ -199,9 +197,15 @@ it('builds a separate synthetic owner that requests the installed public binder 
   const productClasses = classes(
     stylesheet(
       await readFile(new URL('../dist/client.js', import.meta.url), 'utf8'),
+      /const css\s*=\s*("(?:\\.|[^"\\])*");/,
     ),
   );
-  const fixtureClasses = classes(stylesheet(await readFile(file, 'utf8')));
+  const fixtureClasses = classes(
+    stylesheet(
+      await readFile(file, 'utf8'),
+      /style\.textContent\s*=\s*("(?:\\.|[^"\\])*");/,
+    ),
+  );
   expect(fixtureClasses.size).toBeGreaterThan(0);
   expect(
     [...fixtureClasses].filter((name) => productClasses.has(name)),

@@ -178,7 +178,7 @@ suite('R3 preintegration through the installed workbench', () => {
               await readFile(new URL('../dist/client.js', import.meta.url)),
             )
             .digest('hex'),
-          nativeVersion: '0.2.1-rc.2',
+          nativeVersion: host.dshVersion,
           data: 'synthetic BFF replies, actual installed production owners',
           views: [1440, 390],
         },
@@ -563,7 +563,7 @@ suite('R3 preintegration through the installed workbench', () => {
             .click();
         await automationsTrigger.click();
         await page
-          .getByText('还没有自动化任务，在会话中创建的任务会显示在这里', {
+          .getByText('没有已开启的自动化任务', {
             exact: true,
           })
           .waitFor();
@@ -591,7 +591,7 @@ suite('R3 preintegration through the installed workbench', () => {
         await page.keyboard.press('Escape');
         await settings.waitFor({ state: 'hidden' });
         await page
-          .getByText('还没有自动化任务，在会话中创建的任务会显示在这里', {
+          .getByText('没有已开启的自动化任务', {
             exact: true,
           })
           .waitFor();

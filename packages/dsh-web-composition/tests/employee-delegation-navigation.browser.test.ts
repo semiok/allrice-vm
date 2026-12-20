@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build } from './esbuild-browser-fixture';
 import {
   chromium,
   type Locator,
@@ -341,10 +341,9 @@ async function assertTeamSidebar(
   await leadEditor.fill(draft);
   const main = page.url();
   const trigger = page.getByRole('button', { name: '智能体团队', exact: true });
-  const subagents = page.getByRole('button', {
-    name: '1 个子智能体',
-    exact: true,
-  });
+  const subagents = page.locator(
+    'header[data-window-drag] [data-session-panel-toggle]',
+  );
   await subagents.waitFor();
   expect((await trigger.boundingBox())!.x).toBeLessThan(
     (await subagents.boundingBox())!.x,
@@ -1334,7 +1333,7 @@ async function conversationStatus(
             style.justifyContent === 'center' &&
             style.alignItems === 'center' &&
             Math.abs(bounds.height + toolbarHeight - panel.height) < 1,
-          spinner: state.querySelector('svg') !== null,
+          spinner: state.querySelector('[data-state="ongoing"]') !== null,
         };
       } finally {
         native.remove();

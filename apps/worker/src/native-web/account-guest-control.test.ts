@@ -1,3 +1,9 @@
+import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
+import {
+  createDetachedFixtureSession,
+  createFixtureSession,
+} from '../../test/native-session.fixture.js';
+import { mountFixtureSessionController } from '../../test/native-session-controller.fixture.js';
 import { nativeDispatchInboxOutcome } from './account-capabilities/native-proof.js';
 import { getEventListeners, once } from 'node:events';
 import { randomUUID } from 'node:crypto';
@@ -15,27 +21,35 @@ import {
 } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
-import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
+import {
+  agentPresetProjectionDefinition,
+  type PresetDefinition,
+} from '@deepseek-ai/dsh-agent-preset-registry';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import SessionController from '@deepseek-ai/dsh-api-session-controller';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
-import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import { GatewayLlmAdapter } from '@allrice/model-gateway';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import { SessionQueryError } from '@deepseek-ai/dsh-session-query';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
+import Subagents from '@deepseek-ai/dsh-subagent';
+import * as SpawnSubagents from '@deepseek-ai/dsh-subagent-spawn-in-process';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime, { type ToolExecutionInput } from '@deepseek-ai/dsh-tools';
+import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import LlmRuntime, {
   createAssistantMessage,
   createUserMessage,
+  ReasoningEffortId,
   type GenerateOptions,
 } from '@deepseek-ai/dsh-llm';
+import { SessionStore } from '@deepseek-ai/dsh-session-store';
 import {
+  buildSessionHeader,
   SessionId,
   SessionLogOffset,
   SessionSeq,
-  SessionStore,
 } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -68,6 +82,12 @@ import {
   accountTurnProtocolHeader,
   accountTurnProtocolUnconfirmed,
 } from './account-capabilities/turn-context-wire.js';
+import {
+  accountToolLeaseClock,
+  accountToolLeaseContent,
+  accountToolLeaseMs,
+  type AccountToolLeaseFrame,
+} from './account-capabilities/team-lease-wire.js';
 import type { createGuestTurnContext } from './account-capabilities/turn-context.js';
 import type { createAccountVocationalTools } from './account-capabilities/registry.js';
 import type { NativeWebModelAdapter } from './launch.js';
@@ -80,6 +100,7 @@ import { deferredPromptFact } from './prompt-observation.js';
 import { joinAccountModelSync } from './account-host/tasks.js';
 import type * as ProductionGuest from './account-guest-control.js';
 import type * as AccountTerminalProvider from './account-terminal-provider.js';
+import type * as AccountSystemPrompt from './account-system-prompt.js';
 
 async function stageAccountGuest(directory: string) {
   const files = await readStageAAccountGuestFiles(directory);
@@ -89,6 +110,11 @@ async function stageAccountGuest(directory: string) {
       await writeFile(path, contents, { mode });
     }),
   );
+}
+
+async function mountFixtureSubagents(ctx: Context) {
+  await ctx.plugin(Subagents, {}).await();
+  await ctx.plugin(SpawnSubagents, { providerName: 'spawn' }).await();
 }
 
 it('loads the sealed account Guest with the staged files and no Worker packages', async () => {
@@ -275,9 +301,11 @@ it.for(modelSyncOutcomes)('joins a lost %s model ACK', async (expected) => {
   try {
     await ctx.plugin(AgentRegistry);
     await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
     let guarded!: ReturnType<typeof installAccountModelWriteFence>;
@@ -317,7 +345,7 @@ it.for(modelSyncOutcomes)('joins a lost %s model ACK', async (expected) => {
     const selected = {
       provider: 'openai-codex',
       model: 'fixture',
-      reasoningEffort: 'high',
+      reasoningEffort: ReasoningEffortId('high'),
     } as const;
     receipts.prepare(agent, binding, operation);
     const siblingFinished = vi.fn();
@@ -447,7 +475,7 @@ it.each([false, true])(
     const selection = {
       provider: 'openai-codex',
       model: 'gpt-6.2-sol',
-      reasoningEffort: 'high',
+      reasoningEffort: ReasoningEffortId('high'),
     } as const;
     const expired = Error('login expired');
     let loginCurrent = true;
@@ -462,9 +490,11 @@ it.each([false, true])(
     try {
       await ctx.plugin(AgentRegistry);
       await ctx.plugin(SessionStore);
-      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SessionData).await();
+      await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(ToolRuntime, {}).await();
+      await ctx.plugin(NativeTools).await();
       await ctx.plugin(LlmRuntime);
       await ctx.plugin(AgentLoop, {});
       const sessions = ctx.sessions;
@@ -489,7 +519,7 @@ it.each([false, true])(
       const response = guarded(agent, selection, assertLogin, append);
       const observed = shutdown
         ? expect(response).rejects.toBeDefined()
-        : expect(response).rejects.toBe(expired);
+        : expect(response).rejects.toMatchObject({ errors: [expired] });
       const secondWrite = vi.fn(async () => {});
       await expect(
         guarded(agent, selection, assertLogin, secondWrite),
@@ -553,11 +583,12 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
   const agent = {
     id: binding.nativeSessionId,
     options: {},
-    session: {
-      id: binding.nativeSessionId,
-      header: { id: binding.nativeSessionId, cwd: binding.cwd },
-    },
-  } as Agent;
+    session: await createDetachedFixtureSession(
+      buildSessionHeader(SessionId(binding.nativeSessionId), {
+        cwd: binding.cwd,
+      }),
+    ),
+  } as unknown as Agent;
   const commands = z.discriminatedUnion('command', [
     ...accountTurnContextCommands(z),
     AccountGuestReadSessionRequestSchema,
@@ -638,10 +669,19 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
 
     // Supply native services at the Cordis boundary. The staged Guest and
     // its terminal guard, tool plugins and HTTP readers run unmodified.
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
+    const accountPrompt = require(
+      join(directory, 'account-system-prompt.js'),
+    ) as typeof AccountSystemPrompt;
+    await ctx
+      .plugin(accountPrompt, {
+        cliPath: installedGuestCli,
+        prompt: {},
+      })
+      .await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(NativeTools).await();
     vi.spyOn(ctx.sessionProjections, 'stateOf').mockReturnValue(
       binding.preset.agentPreset,
     );
@@ -659,18 +699,12 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
           return { table: () => new Map(), async close() {} };
         },
       },
-      subagents: {
-        getProvider: () => ({
-          name: 'spawn',
-          capabilities: { depthLimit: true },
-        }),
-        resolveMaxDepth: () => 1,
-      },
     };
     for (const name of control.inject) {
-      if (name !== 'subprocess' && !ctx.get(name))
+      if (name !== 'subprocess' && name !== 'subagents' && !ctx.get(name))
         ctx.provide(name, services[name as keyof typeof services] ?? {});
     }
+    await mountFixtureSubagents(ctx);
     const cliPath = installedGuestCli;
     await ctx.plugin(terminal, { cliPath });
     await ctx.plugin(control, {
@@ -780,7 +814,9 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
   }
 });
 
-it('withholds ask_user_question and exit_plan_mode in the staged production Guest even when preset plugins include them', async () => {
+it('withholds ask_user_question and exit_plan_mode in the staged production Guest even when preset plugins include them', async ({
+  signal,
+}) => {
   const directory = await mkdtemp(join(tmpdir(), 'allrice-account-ask-gate-'));
   const ctx = new Context();
   const host = {
@@ -808,28 +844,53 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
       agentPreset: 'fixture-preset',
     },
   } satisfies DEntryEmployeeSessionBinding;
-  const agent = {
-    id: binding.nativeSessionId,
-    options: {},
-    session: {
-      id: binding.nativeSessionId,
-      header: { id: binding.nativeSessionId, cwd: binding.cwd },
-    },
-  } as Agent;
-  const childId = randomUUID();
-  const child = {
-    id: childId,
-    options: { subagentDepth: 1 },
-    session: {
-      id: childId,
-      header: {
-        id: childId,
-        cwd: binding.cwd,
-        parentSession: binding.nativeSessionId,
-      },
-    },
-  } as Agent;
   const secret = 'b'.repeat(64);
+  const leaseRoots: string[] = [];
+  // The staged Guest now opens its authority stream on the first root
+  // preview. Answer it through the same HTTP contract as the Host.
+  const reverse = createServer((request, reply) => {
+    let body = '';
+    request.setEncoding('utf8');
+    request.on('data', (chunk: string) => {
+      body += chunk;
+    });
+    request.once('end', () => {
+      try {
+        const { command, args, generation } = JSON.parse(body);
+        if (
+          request.method !== 'POST' ||
+          request.url !== '/v1/account-control' ||
+          request.headers.authorization !== 'Bearer fixture' ||
+          request.headers['x-allrice-account-control'] !== secret ||
+          command !== 'watch-tool-grants' ||
+          generation !== host.generation ||
+          args.id !== binding.nativeSessionId
+        ) {
+          reply.writeHead(403).end();
+          return;
+        }
+        leaseRoots.push(args.id);
+        const clock = performance.now();
+        const { nativeSessionId, parentNativeSessionId, cwd, preset } = binding;
+        const snapshot = {
+          type: 'snapshot',
+          generation,
+          binding: { nativeSessionId, parentNativeSessionId, cwd, preset },
+          expiresAt: clock + accountToolLeaseMs,
+          team: null,
+          subagent: null,
+          delegationActive: false,
+        } satisfies AccountToolLeaseFrame;
+        reply.writeHead(200, {
+          'content-type': accountToolLeaseContent,
+          [accountToolLeaseClock]: String(clock),
+        });
+        reply.write(JSON.stringify(snapshot) + '\n');
+      } catch {
+        reply.writeHead(400).end();
+      }
+    });
+  });
   const askUserQuestion = vi.fn();
   const registeredPresets: PresetDefinition[] = [];
   const routes = new Map<string, (request: Request) => Promise<Response>>();
@@ -846,6 +907,10 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
         : []),
     ]);
   try {
+    reverse.listen(0, '127.0.0.1');
+    await once(reverse, 'listening');
+    const address = reverse.address();
+    if (!address || typeof address === 'string') throw Error('Missing port');
     await stageAccountGuest(directory);
     const require = createRequire(import.meta.url);
     const terminal = require(
@@ -855,10 +920,42 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
       join(directory, 'account-guest-control.js'),
     ) as typeof ProductionGuest;
 
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionStore).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
+    await ctx.sessionProjections.register(agentPresetProjectionDefinition);
+    const rootId = SessionId(binding.nativeSessionId);
+    const agent = {
+      id: rootId,
+      options: {},
+      session: await createFixtureSession(ctx, rootId, {
+        meta: { cwd: binding.cwd, agentPreset: binding.preset.agentPreset },
+      }),
+    } as unknown as Agent;
+    const childId = SessionId(randomUUID());
+    const child = {
+      id: childId,
+      options: { subagentDepth: 1 },
+      session: await createFixtureSession(ctx, childId, {
+        meta: {
+          cwd: binding.cwd,
+          parentSession: rootId,
+          origin: 'subagent',
+          delegationDepth: 1,
+        },
+      }),
+    } as unknown as Agent;
+    const accountPrompt = require(
+      join(directory, 'account-system-prompt.js'),
+    ) as typeof AccountSystemPrompt;
+    await ctx
+      .plugin(accountPrompt, {
+        cliPath: installedGuestCli,
+        prompt: {},
+      })
+      .await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(NativeTools).await();
     const services = {
       workspaceRegistry: { list: () => [] },
       agentPresets: {
@@ -892,22 +989,16 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
           return { table: () => new Map(), async close() {} };
         },
       },
-      subagents: {
-        getProvider: () => ({
-          name: 'spawn',
-          capabilities: { depthLimit: true },
-        }),
-        resolveMaxDepth: () => 1,
-      },
       userQuestions: {
         ask: askUserQuestion,
         askTimed: askUserQuestion,
       },
     };
     for (const name of control.inject) {
-      if (name !== 'subprocess' && !ctx.get(name))
+      if (name !== 'subprocess' && name !== 'subagents' && !ctx.get(name))
         ctx.provide(name, services[name as keyof typeof services] ?? {});
     }
+    await mountFixtureSubagents(ctx);
     const cliPath = installedGuestCli;
     await ctx.plugin(terminal, { cliPath });
     await ctx.plugin(control, {
@@ -944,7 +1035,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
         { name: '@deepseek-ai/dsh-tool-skill' },
       ],
       cliPath,
-      reverseOrigin: 'http://127.0.0.1:1',
+      reverseOrigin: 'http://127.0.0.1:' + address.port,
       secret,
       egressCapability: 'fixture',
       attachmentUploadMaxBytes: 1024,
@@ -963,7 +1054,6 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     expect(ctx.tools.get('exit_plan_mode')).toBeUndefined();
 
     // Root and child subagent model tool catalogs omit both and stay stably ordered.
-    const signal = new AbortController().signal;
     const rootFirst = (
       await ctx.systemPrompt.assemble({ scope: agent, agent, signal })
     ).tools.map(({ name }) => name);
@@ -972,6 +1062,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     ).tools.map(({ name }) => name);
     expect(rootFirst).toEqual(rootSecond);
     expect(rootFirst).toEqual(['bash', 'skill', 'todo_write']);
+    expect(leaseRoots).toEqual([binding.nativeSessionId]);
 
     const childFirst = (
       await ctx.systemPrompt.assemble({ scope: child, agent: child, signal })
@@ -985,7 +1076,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     // Forced direct invocation is denied on both root and child without touching userQuestions.
     for (const target of [agent, child]) {
       expect(
-        await ctx.tools.execute({
+        await executeNativeTool(ctx.tools, {
           name: 'ask_user_question',
           arguments: { questions: [{ id: 'q1', question: 'Proceed?' }] },
           callId: 'direct-ask' as ToolExecutionInput['callId'],
@@ -997,7 +1088,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
         error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
       });
       expect(
-        await ctx.tools.execute({
+        await executeNativeTool(ctx.tools, {
           name: 'exit_plan_mode',
           arguments: { plan: '# Plan\n- step 1' },
           callId: 'direct-plan' as ToolExecutionInput['callId'],
@@ -1028,11 +1119,20 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     );
     expect(proveResponse.status).toBe(200);
     await expect(proveResponse.json()).resolves.toMatchObject({
-      value: { toolPrompt: 'account-employee-tool-prompt-v23' },
+      value: { toolPrompt: 'account-employee-tool-prompt-v24' },
     });
   } finally {
-    await ctx.fiber.dispose();
-    await rm(directory, { recursive: true, force: true });
+    try {
+      await ctx.fiber.dispose();
+    } finally {
+      if (reverse.listening) {
+        const closed = once(reverse, 'close');
+        reverse.close();
+        reverse.closeAllConnections();
+        await closed;
+      }
+      await rm(directory, { recursive: true, force: true });
+    }
   }
 });
 
@@ -1849,9 +1949,11 @@ async function verifyNativeRemoval(source: 'prompt' | 'delegation') {
     await ctx.plugin(AgentRegistry);
     await ctx.plugin(JsonlPersistence, { root: path, compression: 'none' });
     await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
     ctx.llm.registerAdapter(
@@ -1897,15 +1999,7 @@ async function verifyNativeRemoval(source: 'prompt' | 'delegation') {
       agentOptions: { provider: 'fixture', model: 'model' },
     });
     const { agent } = current;
-    await successor.plugin(TypertRegistry);
-    successor.provide('fileUploads', {
-      registerAgentResolver: () => () => {},
-      retirePrompt() {},
-    } as unknown as Context['fileUploads']);
-    const controller = new SessionController(successor, {
-      nativeOpen: false,
-      listWorkSliceMs: 16,
-    });
+    const controller = await mountFixtureSessionController(successor, root);
     expect(agent.inbox.nextTurn.map(({ id }) => id)).toEqual([retained.id]);
     const target = {
       nativeSessionId,
@@ -2737,9 +2831,11 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
       { ...completed, seq: SessionSeq(4) },
     ];
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     const services = {
       workspaceRegistry: { list: () => [] },
       agentPresets: { composedPreset: () => 'fixture' },
@@ -2755,14 +2851,19 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
           },
         },
       },
-      sessionController: {
-        async inspect(id: SessionId) {
-          if (id === missingSession) {
-            const err = Error('Missing session');
-            err.name = 'ApiSessionNotFound';
-            throw err;
-          }
-          return log(sampleEvents);
+      sessionQuery: {
+        async observeSession(id: SessionId) {
+          if (id === missingSession)
+            throw new SessionQueryError(
+              'Missing session',
+              'SESSION_QUERY_SESSION_NOT_FOUND',
+            );
+          expect(id).toBe(allowedSession);
+          return {
+            ...log(sampleEvents),
+            header: { id },
+            [Symbol.dispose]() {},
+          };
         },
       },
       shellEnv: { collect: () => ({}) },
@@ -2959,20 +3060,22 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
     version: 'sha256:' + 'c'.repeat(64),
   };
   let headerTools: GenerateOptions['tools'];
-  let mockSeq = 1;
+  const session = await createDetachedFixtureSession(
+    buildSessionHeader(SessionId(binding.nativeSessionId), {
+      cwd: binding.cwd,
+    }),
+  );
+  session.append('turn/start', { turn: 1 });
+  vi.spyOn(session, 'requestHeader').mockImplementation(
+    () =>
+      (headerTools ? { tools: headerTools } : undefined) as ReturnType<
+        typeof session.requestHeader
+      >,
+  );
   const agent = {
     id: SessionId(binding.nativeSessionId),
     options: {},
-    session: {
-      id: SessionId(binding.nativeSessionId),
-      get seq() {
-        return SessionSeq(mockSeq);
-      },
-      inheritedEventCount: 0,
-      header: { id: SessionId(binding.nativeSessionId), cwd: binding.cwd },
-      requestHeader: () => (headerTools ? { tools: headerTools } : undefined),
-      snapshotEvents: () => [],
-    },
+    session,
   } as unknown as Agent;
   const secret = 'd'.repeat(64);
   let skillEnabled = true;
@@ -3044,10 +3147,19 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
       join(directory, 'account-guest-control.js'),
     ) as typeof ProductionGuest;
 
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
+    const accountPrompt = require(
+      join(directory, 'account-system-prompt.js'),
+    ) as typeof AccountSystemPrompt;
+    await ctx
+      .plugin(accountPrompt, {
+        cliPath: installedGuestCli,
+        prompt: {},
+      })
+      .await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(NativeTools).await();
     vi.spyOn(ctx.sessionProjections, 'stateOf').mockReturnValue(
       binding.preset.agentPreset,
     );
@@ -3081,13 +3193,6 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
           return { table: () => new Map(), async close() {} };
         },
       },
-      subagents: {
-        getProvider: () => ({
-          name: 'spawn',
-          capabilities: { depthLimit: true },
-        }),
-        resolveMaxDepth: () => 1,
-      },
       sessionController: {
         async inspect() {
           return { meta: {}, inheritedEventCount: 0, events: [] };
@@ -3095,9 +3200,10 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
       },
     };
     for (const name of control.inject) {
-      if (name !== 'subprocess' && !ctx.get(name))
+      if (name !== 'subprocess' && name !== 'subagents' && !ctx.get(name))
         ctx.provide(name, services[name as keyof typeof services] ?? {});
     }
+    await mountFixtureSubagents(ctx);
     const cliPath = installedGuestCli;
     await ctx.plugin(terminal, { cliPath });
     await ctx.plugin(control, {
@@ -3266,7 +3372,7 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
 
       // Execution guard still blocks vocational tool execution during teamReturnToLead.
       expect(
-        await ctx.tools.execute({
+        await executeNativeTool(ctx.tools, {
           name: vocationalToolName,
           arguments: { symbol: 'AAPL' },
           callId: 'blocked-return-vocational' as ToolExecutionInput['callId'],
@@ -3279,12 +3385,11 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
       });
 
       // Turn 3: turn/end releases delegationFence; normal human revocation check is strict again.
-      ctx.emit('session/event', agent.session, {
-        type: 'turn/end',
-        seq: SessionSeq(1),
-        time: Date.now(),
-        data: { turn: 2, reason: { kind: 'completed' } },
-      } as never);
+      ctx.emit(
+        'session/event',
+        agent.session,
+        session.append('turn/end', { turn: 2, reason: { kind: 'completed' } }),
+      );
       activeTeamReturnDelegation = false;
       // Non-human tool turns (schedule/goal/mixed) and child subagents also fence vocational claims.
       for (const nonHuman of ['schedule', 'goal', 'mixed', 'other'] as const) {
@@ -3360,13 +3465,11 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
         vocationalToolName,
       );
       expect(ctx.tools.get(vocationalToolName, agent)).toBeUndefined();
-      mockSeq = 2;
-      ctx.emit('session/event', agent.session, {
-        type: 'turn/end',
-        seq: SessionSeq(2),
-        time: Date.now(),
-        data: { turn: 3, reason: { kind: 'completed' } },
-      } as never);
+      ctx.emit(
+        'session/event',
+        agent.session,
+        session.append('turn/end', { turn: 3, reason: { kind: 'completed' } }),
+      );
       activeTeamReturnDelegation = false;
       skillEnabled = true;
       headerTools = (
@@ -3447,6 +3550,11 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
   let steerFallsIntoNextTurn = false;
   let imageSupported = true;
   let stagedReceipts = new Set<string>(['receipt-ok']);
+  const fileRef = {
+    attachmentId: 'sha256:' + 'a'.repeat(64),
+    name: 'doc.pdf',
+    bytes: 128,
+  };
   const nextStep: Array<{ id: string; source: unknown }> = [];
   const nextTurn: Array<{ id: string; source: unknown }> = [];
   const events: SessionEvent[] = [
@@ -3483,6 +3591,7 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
       return currentStatus;
     },
     options: { preset: binding.preset.agentPreset },
+    model: { current: () => ({ provider: 'openai-codex', model: 'gpt-5' }) },
     session,
     inbox: {
       nextStep,
@@ -3553,20 +3662,11 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
     ) as typeof ProductionGuest;
 
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
-    vi.spyOn(ctx.sessionProjections, 'snapshot').mockImplementation(
-      () =>
-        ({
-          values: {
-            modelSelection: {
-              next: { provider: 'openai-codex', model: 'gpt-5' },
-              lastUsed: { provider: 'openai-codex', model: 'gpt-5' },
-            },
-          },
-        }) as never,
-    );
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     vi.spyOn(ctx.sessionProjections, 'stateOf').mockImplementation(((
       _session: unknown,
       key: string,
@@ -3595,12 +3695,13 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
       workspaceRegistry: { archivedSessionIds: [], list: () => [] },
       attachments: {
         publish() {},
+        imageLimits: { mediaTypes: ['image/png'] },
         admitPromptContent: async (parts: unknown[]) => parts,
       },
       fileUploads: {
         resolve: (_agent: unknown, receipt: string) =>
           stagedReceipts.has(receipt)
-            ? { attachmentId: `att-${receipt}`, name: 'doc.pdf', bytes: 128 }
+            ? { type: 'file', attachment: fileRef }
             : undefined,
         bindPrompt: () => ({
           commit() {},
@@ -3681,6 +3782,10 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
     });
     expect(nextStep).toHaveLength(1);
     expect(nextStep[0]).toMatchObject({
+      content: [
+        { type: 'text', text: '先跳过第二章' },
+        { type: 'file', attachment: fileRef },
+      ],
       source: {
         principal: { scopeId: scope1, steerTargetMessageId: rootOccurrence.id },
       },

@@ -18,23 +18,53 @@ export interface ModelReply {
   usage?: Record<string, unknown> | null;
 }
 
+const runtimeContextSnapshot = [
+  'Current runtime context. This snapshot supersedes earlier runtime-context snapshots.',
+  '<system-reminder>\nThe following information describes your current session',
+];
+const runtimeContextClear =
+  '<system-reminder>\nCurrent runtime context: none. Earlier runtime-context snapshots no longer apply.';
+
+function hasOnlyRuntimeContext(
+  message: ModelRequest['messages'][number],
+  prefixes: readonly string[],
+) {
+  if (message.role !== 'user') return false;
+  const isRuntimeContext = (text: unknown) =>
+    typeof text === 'string' &&
+    prefixes.some((prefix) => text.startsWith(prefix));
+  const { content } = message;
+  if (typeof content === 'string') return isRuntimeContext(content);
+  return (
+    Array.isArray(content) &&
+    content.length > 0 &&
+    content.every(
+      (part) => part?.type === 'text' && isRuntimeContext(part.text),
+    )
+  );
+}
+
+export function latestRuntimeContextSnapshot(
+  messages: ModelRequest['messages'],
+) {
+  return messages.findLast((message) =>
+    hasOnlyRuntimeContext(message, runtimeContextSnapshot),
+  );
+}
+
 // Real provider requests stay untouched in `requests`. Synthetic responders
 // choose their task before the native trailing runtime-context metadata, while
 // retaining real tool replies and settled parent notifications in order.
 export function latestTaskMessage(request: ModelRequest) {
-  return request.messages
-    .filter(
-      (message) =>
-        !(
-          message.role === 'user' &&
-          typeof message.content === 'string' &&
-          message.content.startsWith(
-            'Current runtime context. This snapshot supersedes earlier runtime-context snapshots.',
-          )
-        ),
-    )
-    .at(-1);
+  return request.messages.findLast(
+    (message) =>
+      !hasOnlyRuntimeContext(message, [
+        ...runtimeContextSnapshot,
+        runtimeContextClear,
+      ]),
+  );
 }
+
 export interface NativeSnapshot {
   live: boolean;
   status?: string;

@@ -10,8 +10,8 @@ const suite =
     : describe.skip;
 suite('repository merge browser durable request recovery', () => {
   it('never starts or retries a merge, recovers historical requests, stops their Run and reconciles a lost read-only reply across reload', async () => {
-    const require = createRequire(import.meta.url),
-      { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const built = await build({
       entryPoints: ['apps/web/test/platform-repository-merges-page.tsx'],
       bundle: true,

@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build } from '../esbuild-browser-fixture';
 import { retainedBrandPublication } from './retained-brand-publication';
 
 export async function buildF0BrowserFixture(retainedBrandFixture = false) {

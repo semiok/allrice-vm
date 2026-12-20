@@ -50,6 +50,10 @@ def run_cli(home, cfg):
         path = release/entry
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
+    (release/'package.json').write_text(json.dumps(dict(engines=dict(node='>=24.22.3'))))
+    node = home/'.local/opt/node-24.22.3/bin/node'
+    node.parent.mkdir(parents=True)
+    node.symlink_to(os.environ['ALLRICE_MONITOR_TEST_NODE'])
     sha = 'a'*40
     (release/'.local/dev-build-identity.json').write_text(json.dumps(dict(
         repository='semiok/allrice-vm', repositoryId=1469490636, environment='dev',
@@ -63,7 +67,7 @@ def run_cli(home, cfg):
     worker.parent.mkdir(parents=True)
     worker.write_bytes(plistlib.dumps({
         'Label': label, 'WorkingDirectory': str(release),
-        'ProgramArguments': ['/fixture/bin/node', str(release/'apps/worker/dist/index.js')],
+        'ProgramArguments': [str(node), str(release/'apps/worker/dist/index.js')],
         'EnvironmentVariables': dict(DATABASE_URL=worker_dsn, ALLRICE_WORKER_PORT='3312', ALLRICE_RELEASE_SHA=sha,
             ALLRICE_STORAGE_ROOT=str(state/'storage'), ALLRICE_EXECUTION_ROOT=str(state/'executions'),
             ALLRICE_DSH_RUNTIME_ROOT=str(state/'dsh-runtime-m1'), ALLRICE_DSH_PLATFORM_HOME=str(state/'dsh-platform')),
@@ -184,6 +188,7 @@ suite('MET-222 online human waits through real monitor SQL', () => {
           ALLRICE_MONITOR_TEST_MODULE: monitorPath,
           ALLRICE_MONITOR_TEST_SCHEMA: schema,
           ALLRICE_MONITOR_TEST_PSQL: psql,
+          ALLRICE_MONITOR_TEST_NODE: process.execPath,
           ALLRICE_MONITOR_TEST_MODE: mode,
           ALLRICE_MONITOR_TEST_INPUT: JSON.stringify(input),
         },

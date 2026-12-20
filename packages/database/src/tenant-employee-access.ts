@@ -1,3 +1,4 @@
+import { nativeSessionVersionCompatible } from './conversation/current-execution-binding.ts';
 import {
   captureNativeWebRosterChange,
   isNativeWebRosterAdmissionError,
@@ -199,7 +200,7 @@ export async function synchronizeTenantEmployeeAccess(
       and s.organization_id=${organizationId} and s.workspace_id=${workspaceId} and a.active
       ${selectedAssignments(tx, selection)}
       and s.employee_version_id<>a.employee_version_id
-      and allrice_native_session_version_compatible(s.native_root_origin,v.manifest)
+      and ${nativeSessionVersionCompatible(tx, tx`s.native_root_origin`, tx`v.manifest`)}
       and exists(select 1 from allrice_platform_employee_tenant_assignments d where d.tenant_employee_id=a.employee_id
         and d.organization_id=a.organization_id and d.workspace_id=a.workspace_id and d.active)`;
   if (!selection.skipCloudGrants)

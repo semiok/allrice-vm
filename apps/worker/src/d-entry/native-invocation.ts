@@ -28,7 +28,7 @@ type Authorize<T extends Resource = Resource> = (
 // proven thread resource here and remain unavailable, including $events/result.
 const effects = {
   'session/attachment': 'read',
-  'session/page': 'read',
+  'session/events': 'read',
   'session/follow': 'read',
   'session/projections': 'read',
   'skills/list': 'read',
@@ -86,7 +86,7 @@ export function parseDEntryNativeInvocation(
   const args = descriptor.input({ strict: true }).create().parse(envelope.args);
   const request = z.object({ request: z.unknown() }).parse(args).request;
   const address =
-    key === 'session/page' || key === 'session/follow'
+    key === 'session/events' || key === 'session/follow'
       ? addressSchema.parse(request).address
       : null;
   const nativeSessionId = address

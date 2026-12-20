@@ -27,13 +27,28 @@ export const visibleNativeText = (text) => {
     : value;
 };
 
+/** Read the first own input only. RC.4 puts the exact parent's attribution
+ * before the task text. Existing journals can begin with a plain user input. */
+export function readNativeChildTask(ownEvents, parentId) {
+  const event = ownEvents.find(({ type }) => type === 'user/message');
+  const source = event?.data.source;
+  const block =
+    source?.kind === 'agent-message' &&
+    source.form === 'relay' &&
+    parentId !== undefined &&
+    source.senderSessionId === parentId
+      ? event.data.content[1]
+      : source?.kind === 'user' && source.rpcId === undefined
+        ? event.data.content[0]
+        : undefined;
+  if (block?.type === 'text') return { seq: event.seq, text: block.text };
+}
+
 /** A bounded display window over the exact own suffix, never a transcript owner. */
 export function projectNativeChildCut(cut) {
   const own = cut.events.slice(cut.inheritedEventCount),
     window = own.slice(-limits.events);
-  const task = own.find(
-    (e) => e.type === 'user/message' && e.data.source.kind === 'user',
-  );
+  const task = readNativeChildTask(own, cut.header?.parentSession);
   const rows = [],
     tools = new Map();
   let omittedRows = 0;
@@ -108,10 +123,7 @@ export function projectNativeChildCut(cut) {
       omittedEvents: own.length - window.length,
       omittedRows,
     },
-    task:
-      task?.data.content[0]?.type === 'text'
-        ? { seq: task.seq, ...bounded(task.data.content[0].text) }
-        : null,
+    task: task ? { seq: task.seq, ...bounded(task.text) } : null,
     rows,
   };
 }

@@ -32,6 +32,7 @@ import {
   revokeSession,
   getSessionNativeSubagentTarget,
 } from '@allrice/database';
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
@@ -50,6 +51,7 @@ import {
   gate,
   hold,
   host,
+  seedSessionEventWithoutAgent,
   text,
 } from '../../../worker/test/native-subagent/fixture.mjs';
 const cookie = vi.hoisted(() => ({ token: '' }));
@@ -114,8 +116,8 @@ suite(
       // checkout; the reader module and all its public DSH services are real.
       vi.mocked(artifact.currentDshNativeLaunch).mockReturnValue({
         artifactId: 'sha256:' + 'b'.repeat(64),
-        generation: 'dsh-0.2.1-rc.2-687f282',
-        version: '0.2.1-rc.2',
+        generation: DSH_INSTALLED_DISTRIBUTION.generation,
+        version: DSH_INSTALLED_DISTRIBUTION.version,
         command: process.execPath,
         args: [
           resolve(
@@ -1247,7 +1249,7 @@ suite(
         const spies = ['acquire', 'lease', 'touch'].map((key) =>
           vi.spyOn(pool, key),
         );
-        const create = vi.spyOn(f.h.ctx.sessions, 'create'),
+        const create = vi.spyOn(f.h.ctx.sessionData, 'create'),
           activity = runtime.lastActivityAt,
           sql = await writes(f);
         const expectedA = {
@@ -1559,11 +1561,10 @@ suite(
         observation: { source: 'live' },
       });
       f.h.inject(child, '下个 step 再处理');
-      await f.h.ctx.subagents.interruptByParent(
-        child.id,
-        f.h.root.id,
-        'continuable',
-      );
+      f.h.ctx.subagents.interrupt(child.id, {
+        kind: 'ancestor',
+        agent: f.h.root,
+      });
       await child.whenIdle();
       await f.h.wait();
       for (const session of f.h.ctx.sessions.list())
@@ -1813,17 +1814,12 @@ suite(
       });
       // Malformed fixture through the public Session append/flush API, without
       // an Agent for that root, JSONL paths or changes to the native parser.
-      const root = h.ctx.sessions.create(f.descriptor.nativeSessionId, {
-        meta: { createdAt: 1, cwd: h.directory },
-      });
-      root.append('subagent/catalog', { bad: true });
-      const writer = await h.ctx.sessionPersistence.create(root.header);
-      try {
-        await writer.append(root.snapshotEvents());
-        await writer.flush();
-      } finally {
-        await writer.close();
-      }
+      await seedSessionEventWithoutAgent(
+        h.ctx,
+        f.descriptor.nativeSessionId,
+        { createdAt: 1, cwd: h.directory },
+        ['subagent/catalog', { bad: true }],
+      );
       const before = await files(f.descriptor.storageNamespace),
         api = await start(f);
       const response = await api.request();

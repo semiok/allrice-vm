@@ -14,12 +14,10 @@ import {
   createUserMessage,
   type GenerateOptions,
 } from '@deepseek-ai/dsh-llm';
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand';
-import {
-  appendPluginRecord,
-  Session,
-  SessionId,
-} from '@deepseek-ai/dsh-session';
+import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { createDetachedFixtureSession } from '../../../test/native-session.fixture.js';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import * as NativeSkillTool from '@deepseek-ai/dsh-tool-skill';
 import { GoalId } from '@deepseek-ai/dsh-goal';
@@ -32,13 +30,16 @@ import {
   skillContentDigest,
   skillHistoryRecord,
   skillHistorySource,
+  skillScheduleCatalogDigest,
 } from './skill-history.js';
 import { installSkillLoadGuard } from './skill-load.js';
 import { accountEmployeeToolUnavailable } from './native-proof.js';
 import { redactAccountToolDenials } from './tool-disclosure.js';
 
-it('redacts confirmed Team return arguments and their detailed repeat reminders', () => {
-  const session = Session.create(SessionId('return-denial-history'));
+it('redacts confirmed Team return arguments and their detailed repeat reminders', async () => {
+  const session = await createDetachedFixtureSession(
+    SessionId('return-denial-history'),
+  );
   const model = { provider: 'fixture', model: 'local' };
   const tool = 'mcp__allrice__vocational_workspace_document_read';
   const callId = ToolCallId('return-denied-read');
@@ -107,8 +108,10 @@ it('redacts confirmed Team return arguments and their detailed repeat reminders'
   );
 });
 
-it('crops a withdrawn return document, its call and downstream history while the skill stays enabled', () => {
-  const session = Session.create(SessionId('return-document-history'));
+it('crops a withdrawn return document, its call and downstream history while the skill stays enabled', async () => {
+  const session = await createDetachedFixtureSession(
+    SessionId('return-document-history'),
+  );
   const model = { provider: 'fixture', model: 'local' };
   const notice = createUserMessage({
     source: { kind: 'user' },
@@ -242,8 +245,10 @@ it('crops a withdrawn return document, its call and downstream history while the
 
 it.each([false, true])(
   'reuses snapshot lineage but rechecks projection and file locator visibility (%s)',
-  (withLocator) => {
-    const session = Session.create(SessionId('snapshot-reuse-fixture'));
+  async (withLocator) => {
+    const session = await createDetachedFixtureSession(
+      SessionId('snapshot-reuse-fixture'),
+    );
     const model = { provider: 'fixture', model: 'local' };
     const name = 'verified-skill';
     const revision = 'sha256:' + 'a'.repeat(64);
@@ -384,8 +389,10 @@ Private instructions ${locator}`,
   },
 );
 
-it('preserves native catalog denials and sanitizes exact argument errors', () => {
-  const session = Session.create(SessionId('catalog-denial-fixture'));
+it('preserves native catalog denials and sanitizes exact argument errors', async () => {
+  const session = await createDetachedFixtureSession(
+    SessionId('catalog-denial-fixture'),
+  );
   const model = { provider: 'fixture', model: 'local' };
   const denial = 'Error: ' + accountEmployeeToolUnavailable;
   const messages = [
@@ -475,15 +482,17 @@ it('preserves native catalog denials and sanitizes exact argument errors', () =>
       content: [
         {
           type: 'text',
-          text: '参数无效（INVALID_ARGS）。scope 只能是 children 或 descendants，也可以省略。',
+          text: '参数无效（INVALID_ARGS）。list_agents 不接受参数。请使用空对象。',
         },
       ],
     },
   ]);
 });
 
-it('replays only a verified context-free schedule list when the older call context is no longer authorized', () => {
-  const session = Session.create(SessionId('independent-schedule-list'));
+it('replays only a verified context-free schedule list when the older call context is no longer authorized', async () => {
+  const session = await createDetachedFixtureSession(
+    SessionId('independent-schedule-list'),
+  );
   const model = { provider: 'fixture', model: 'local' };
   const callId = ToolCallId('historical-schedule-list');
   const call = createAssistantMessage({
@@ -595,8 +604,10 @@ it('replays only a verified context-free schedule list when the older call conte
   ).toEqual([]);
 });
 
-it('preserves same-version Skill lineage through native pruning, reminders, questions and compaction', () => {
-  const session = Session.create(SessionId('native-skill-history-fixture'));
+it('preserves same-version Skill lineage through native pruning, reminders, questions and compaction', async () => {
+  const session = await createDetachedFixtureSession(
+    SessionId('native-skill-history-fixture'),
+  );
   const model = { provider: 'fixture', model: 'local' };
   const name = 'weekly-records';
   const revision = 'sha256:' + '1'.repeat(64);
@@ -792,7 +803,9 @@ it('preserves same-version Skill lineage through native pruning, reminders, ques
 });
 
 it('checks catalog disclosures and standalone resources without discarding native entries', async () => {
-  const session = Session.create(SessionId('catalog-and-resource-fixture'));
+  const session = await createDetachedFixtureSession(
+    SessionId('catalog-and-resource-fixture'),
+  );
   const model = { provider: 'fixture', model: 'local' };
   const revision = 'sha256:' + '3'.repeat(64);
   const name = 'managed-weekly';
@@ -972,16 +985,24 @@ it('checks catalog disclosures and standalone resources without discarding nativ
       isError: false,
       content: [{ type: 'text', text: 'Current schedule details.' }],
     });
+    const dispatch = session.append('tool/call', {
+      turn: 2,
+      step: 1,
+      callId: scheduleListCall,
+      name: 'schedule_list',
+      arguments: '{}',
+    });
     appendPluginRecord(session, skillHistoryRecord, {
       version: 1,
       phase: 'catalog',
       callId: scheduleListCall,
-      digest: skillContentDigest(scheduleResult.content),
+      digest: skillScheduleCatalogDigest(session.id, scheduleResult.content),
+      replaySession: session.id,
     });
     session.append(
       'tool/result',
       { message: scheduleResult, turn: 2, step: 1 },
-      { surfaceOp: 'append' },
+      { surfaceOp: 'append', sourceEventSeqs: [dispatch.seq] },
     );
     session.append('step/end', { turn: 2, step: 1 });
     session.append('step/start', { turn: 2, step: 2 });
@@ -1100,8 +1121,10 @@ it('checks catalog disclosures and standalone resources without discarding nativ
   }
 });
 
-it('projects a resource correction only while its exact skill revision remains available', () => {
-  const session = Session.create(SessionId('resource-correction'));
+it('projects a resource correction only while its exact skill revision remains available', async () => {
+  const session = await createDetachedFixtureSession(
+    SessionId('resource-correction'),
+  );
   const model = { provider: 'fixture', model: 'local' };
   const name = 'current-skill';
   const revision = 'sha256:' + '4'.repeat(64);
@@ -1157,8 +1180,10 @@ it('projects a resource correction only while its exact skill revision remains a
   ).toEqual([]);
 });
 
-it('keeps an admitted reminder and a live Skill separately authorized through mixed-turn compaction', () => {
-  const session = Session.create(SessionId('mixed-reminder-compaction'));
+it('keeps an admitted reminder and a live Skill separately authorized through mixed-turn compaction', async () => {
+  const session = await createDetachedFixtureSession(
+    SessionId('mixed-reminder-compaction'),
+  );
   const model = { provider: 'fixture', model: 'local' };
   const skill = (name: string, digit: string) => {
     const revision = 'sha256:' + digit.repeat(64);
@@ -1304,7 +1329,9 @@ it('keeps an admitted reminder and a live Skill separately authorized through mi
 
 it('keeps the live source for an admitted steer and fails closed when its original occurrence differs', async () => {
   const ctx = new Context();
-  const session = Session.create(SessionId('native-scoped-steer'));
+  const session = await createDetachedFixtureSession(
+    SessionId('native-scoped-steer'),
+  );
   const agent = { id: session.id, session } as unknown as Agent;
   const abort = new AbortController();
   const scopeId = 'scope-original';
@@ -1403,6 +1430,7 @@ it('keeps the live source for an admitted steer and fails closed when its origin
           turn: 1,
           step,
           signal: abort.signal,
+          modelSelection: { provider: 'fixture', model: 'local' },
         },
         enter,
       );
@@ -1458,7 +1486,9 @@ it('keeps the live source for an admitted steer and fails closed when its origin
 
 it('aborts the request if the native digest reuses a visible catalog and a later Skill body is rediscovered', async () => {
   const ctx = new Context();
-  const session = Session.create(SessionId('native-catalog-observation'));
+  const session = await createDetachedFixtureSession(
+    SessionId('native-catalog-observation'),
+  );
   const agent = { id: session.id, session } as unknown as Agent;
   const abort = new AbortController();
   const scopeId = 'catalog-race-scope';
@@ -1534,7 +1564,14 @@ it('aborts the request if the native digest reuses a visible catalog and a later
     });
     return ctx.waterfall(
       'agent/pre-step',
-      { agent, messages: [message], turn: 1, step, signal: abort.signal },
+      {
+        agent,
+        messages: [message],
+        turn: 1,
+        step,
+        signal: abort.signal,
+        modelSelection: { provider: 'fixture', model: 'local' },
+      },
       async () => ({ kind: 'enter' as const, messages: [message] }),
     );
   };
@@ -1548,6 +1585,7 @@ it('aborts the request if the native digest reuses a visible catalog and a later
     } as unknown as Context['tools']);
     ctx.provide('workingDirectory', {
       ensure: async () => process.cwd(),
+      host: () => undefined,
     } as unknown as Context['workingDirectory']);
     await ctx.plugin(NativeSkillTool, {});
     const principal = installPrincipalSkillProvider(

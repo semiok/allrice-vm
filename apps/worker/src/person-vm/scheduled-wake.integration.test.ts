@@ -23,7 +23,7 @@ import {
   ScheduleId,
   type ScheduleCatalogEntry,
 } from '@deepseek-ai/dsh-schedule';
-import { MessageId } from '@deepseek-ai/dsh-llm/brand';
+import { MessageId } from '@deepseek-ai/dsh-llm';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { EgressError } from '@allrice/egress-gateway';
 import {
@@ -142,7 +142,8 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
         kind: 'at',
         status: 'active',
         scheduledAt: target,
-        sessionId: SessionId('session'),
+        target: { kind: 'session', sessionId: SessionId('session') },
+        involvedSessionIds: [SessionId('session')],
         prompt: 'synthetic',
         title: 'synthetic',
       },
@@ -492,9 +493,11 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           'Fixture',
         ),
         status: 'active',
-        sessionId,
+        target: { kind: 'session', sessionId },
+        involvedSessionIds: [sessionId],
         lastDelivery: {
           messageId,
+          targetSessionId: sessionId,
           scheduledAt: occurrenceAt,
           deliveredAt: occurrenceAt,
         },
@@ -555,6 +558,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           return catalog;
         },
         readScheduleDelivery: async () => undefined,
+        readScheduleDeliveries: async () => new Map(),
       };
       const endpoint = {
         workspaceId,
@@ -875,7 +879,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
               : [
                   {
                     ...schedule,
-                    status: denial === 'inactive' ? 'inactive' : 'active',
+                    status: denial === 'inactive' ? 'paused' : 'active',
                   },
                 ];
           if (denial === 'archived')
@@ -1539,7 +1543,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
     const later = f.addProfile([
       { ...first!, scheduledAt: '2035-11-03T07:00:00.000Z' },
     ]);
-    const inactive = f.addProfile([{ ...first!, status: 'inactive' }]);
+    const inactive = f.addProfile([{ ...first!, status: 'paused' }]);
     const empty = f.addProfile([]);
     const owners = [f.origin, later, inactive, empty];
     await publishFixtureAuthority(f, [later, inactive, empty]);
@@ -2451,7 +2455,12 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
     );
     expect(native.scheduledAt).toBe('2026-11-01T05:30:00.000Z');
     f.setRows([
-      { ...native, status: 'active', sessionId: SessionId('session') },
+      {
+        ...native,
+        status: 'active',
+        target: { kind: 'session', sessionId: SessionId('session') },
+        involvedSessionIds: [SessionId('session')],
+      },
     ]);
     await expect(
       f.module().prepareStopWithWake(f.binding, randomUUID(), signal),

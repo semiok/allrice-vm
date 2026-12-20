@@ -17,5 +17,10 @@ export function isModelConnectionFailure(code: unknown, message: unknown) {
   )
     return false;
   const text = typeof message === 'string' ? message.trim().toLowerCase() : '';
-  return text === 'terminated' || text === 'connection_closed';
+  return (
+    text === 'terminated' ||
+    text === 'connection_closed' ||
+    text === 'terminated: other side closed (und_err_socket)' ||
+    text === 'fetch failed: other side closed (und_err_socket)'
+  );
 }

@@ -27,6 +27,7 @@ import {
 import { nativeEntryFixture } from '../../../worker/src/d-entry/native-entry.fixture.ts';
 import { createDEntryPageRpc } from '../../../worker/src/d-entry/principal-page-rpc.ts';
 import { createDEntryScheduleReader } from '../../../worker/src/d-entry/schedules.ts';
+import { projectNativeScheduleSnapshot } from '../../../worker/src/d-entry/schedule-snapshot.ts';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createEmployeeAdministrationFixture } from '../../../../packages/database/src/employee-administration.fixture.ts';
 import { ensureGeneralEmployeeInstance } from '../../../../packages/database/src/employees/employee-instances.ts';
@@ -64,14 +65,37 @@ suite('browser Schedule publication with real workspace authority', () => {
   const targetEmployee = randomUUID();
   const nativeTarget = 'fixture-target-root';
   const marker = `schedule-private-${randomUUID()}`;
-  const record = {
+  const schedule = {
     id: 'scoped-schedule',
     title: 'Private target workspace schedule',
     prompt: marker,
     kind: 'every',
     everySeconds: 60,
     scheduledAt: '2090-01-01T00:00:00.000Z',
+    target: { kind: 'session', sessionId: nativeTarget },
+    involvedSessionIds: [nativeTarget],
+    updatedAt: '2089-12-31T00:00:00.000Z',
+    status: 'active',
   };
+
+  const { target, involvedSessionIds, updatedAt, status, ...attributes } =
+    schedule;
+  const [record] = projectNativeScheduleSnapshot({
+    unit: { name: 'schedule', version: 2 },
+    global: null,
+    tables: {
+      tasks: {
+        [schedule.id]: {
+          record: attributes,
+          target,
+          involvedSessionIds,
+          updatedAt,
+          status,
+        },
+      },
+    },
+  });
+  if (!record) throw Error('Missing fixture schedule');
 
   beforeAll(async () => {
     vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', '0');
@@ -209,22 +233,33 @@ suite('browser Schedule publication with real workspace authority', () => {
               receipt: { ...source.owner.receipt, endpoints: [targetEndpoint] },
               assertCurrent: (scope) =>
                 requireCurrentWorkspaceWriteAuthority(scope, targetWorkspace),
+              async readScheduleTask(id) {
+                expect(id).toBe(record.id);
+                return record;
+              },
               async runSchedule(method, args) {
                 if (method === 'schedule/catalog')
                   return {
                     ok: true,
-                    value: [
-                      { ...record, sessionId: nativeTarget, status: 'active' },
-                    ],
+                    value: [record],
                   };
                 expect(args).toMatchObject({
-                  request: { id: record.id, sessionId: nativeTarget },
+                  request: { id: record.id },
+                  boundSessionId: nativeTarget,
                 });
-                if (method === 'schedule/update') {
-                  expect(args).toMatchObject({ request: { expected: record } });
+                if (
+                  method === 'schedule/edit' &&
+                  (args.request as { action?: string }).action === 'update'
+                ) {
+                  expect(args).toMatchObject({
+                    request: {
+                      expectedUpdatedAt: record.updatedAt,
+                      patch: { title: 'Authorized update' },
+                    },
+                  });
                   return {
                     ok: true,
-                    value: { id: record.id, updated: true, record },
+                    value: { ...record, title: 'Authorized update' },
                   };
                 }
                 if (method === 'schedule/history')
@@ -238,6 +273,7 @@ suite('browser Schedule publication with real workspace authority', () => {
                           scheduledAt: record.scheduledAt,
                           deliveredAt: record.scheduledAt,
                           messageId: 'fixture-receipt',
+                          targetSessionId: nativeTarget,
                         },
                       ],
                       earlierRecordsUnavailable: false,
@@ -245,7 +281,13 @@ suite('browser Schedule publication with real workspace authority', () => {
                       retention: { days: 30, records: 100 },
                     },
                   };
-                expect(method).toBe('schedule/delete');
+                expect(method).toBe('schedule/edit');
+                expect(args).toMatchObject({
+                  request: {
+                    action: 'delete',
+                    expectedUpdatedAt: record.updatedAt,
+                  },
+                });
                 return { ok: true, value: { id: record.id, deleted: true } };
               },
             };
@@ -333,19 +375,25 @@ suite('browser Schedule publication with real workspace authority', () => {
       const origin = 'https://allrice.test';
       const rpcId = randomUUID();
       const id = `allrice-schedule:${targetEmployee}:${record.id}`;
-      const sessionId = `allrice-schedule:${targetEmployee}:${nativeTarget}`;
+      const endpoint =
+        method === 'catalog' || method === 'history'
+          ? `schedule/${method}`
+          : 'schedule/edit';
       const args =
         method === 'catalog'
           ? {}
           : {
               request: {
                 id,
-                sessionId,
-                ...(method === 'history' && { limit: 10 }),
-                ...(method === 'update' && {
-                  expected: { ...record, id },
-                  title: 'Authorized update',
-                }),
+                ...(method === 'history'
+                  ? { limit: 10 }
+                  : {
+                      action: method,
+                      expectedUpdatedAt: record.updatedAt,
+                      ...(method === 'update' && {
+                        patch: { title: 'Authorized update' },
+                      }),
+                    }),
               },
             };
       const revoke = async () =>
@@ -425,7 +473,7 @@ suite('browser Schedule publication with real workspace authority', () => {
                 selection,
                 scopeId,
                 rpcId,
-                endpoint: `schedule/${method}`,
+                endpoint,
                 payload: { args },
               }),
             }),

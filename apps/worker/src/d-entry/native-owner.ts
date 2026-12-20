@@ -26,6 +26,7 @@ import { nativeSessionRoot } from '@allrice/d-entry-principal/policy';
 import type { NativeScheduleAction } from './schedules.js';
 import type { ConnectionRpcResult } from '@deepseek-ai/dsh-client-connection';
 import type { projectNativeScheduleSnapshot } from './schedule-snapshot.js';
+import type { ScheduleCatalogEntry } from '@deepseek-ai/dsh-schedule';
 
 const endpointSchema = z
   .object({
@@ -83,6 +84,10 @@ export type ResolvedDEntryNativeOwner = Readonly<{
     employeeId: string,
     signal: AbortSignal,
   ): Promise<ReturnType<typeof projectNativeScheduleSnapshot>>;
+  readScheduleTask?(
+    id: string,
+    signal: AbortSignal,
+  ): Promise<ScheduleCatalogEntry | undefined>;
   runSchedule?(
     endpoint: NativeScheduleAction,
     args: Record<string, unknown>,
@@ -108,6 +113,17 @@ export interface DEntryNativeOwnerPort {
     identity: DEntryIdentity,
     signal: AbortSignal,
   ): Promise<ResolvedDEntryNativeOwner>;
+  resolveScheduleCatalogs?(
+    context: RequestContext,
+    binding: OwnerView['receipt']['binding'],
+    local: DEntryIdentity,
+    identities: readonly DEntryIdentity[],
+    includeUnopened: boolean,
+    signal: AbortSignal,
+  ): Promise<{
+    read(identity: DEntryIdentity): Promise<readonly ScheduleCatalogEntry[]>;
+    assertCurrent(signal: AbortSignal): Promise<void>;
+  }>;
 }
 export class DEntryNativeUnavailable extends Error {
   constructor(readonly graphRule?: string) {
@@ -144,6 +160,11 @@ export const dEntryNativeOwnerPort: DEntryNativeOwnerPort = {
     signal.throwIfAborted();
     if (!installed) throw new DEntryNativeUnavailable();
     return installed.resolve(context, identity, signal);
+  },
+  resolveScheduleCatalogs(...args) {
+    if (!installed?.resolveScheduleCatalogs)
+      throw new DEntryNativeUnavailable();
+    return installed.resolveScheduleCatalogs(...args);
   },
 };
 const deny = (): never => {

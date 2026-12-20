@@ -13,6 +13,10 @@ import { dirname, join } from 'node:path';
 import { pathToFileURL, URL } from 'node:url';
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const deniedProfileModule =
+  /(?:^|[/:-])(?:cua|computer-use|app-cast|frame-forwarding|action-cards|plugin-recommendations|creation-recommendations|entry-customization|plugin-package-inventory-deepseek|upstream-skills|skill-office|account-notifications)(?:$|[-/:])/;
+const deniedProfileTool =
+  /^(?:cua(?:_|$)|computer_(?:use|screenshot|click|type)(?:_|$))/;
 
 /** Run only inside the isolated build child, using the released launcher's
  * real application-readiness lifecycle. Never a SaaS Host or identity source. */
@@ -36,6 +40,7 @@ export async function collectProfileArtifacts({
   const { bootInjections } = await fromNative(
     '@deepseek-ai/dsh-client-modules',
   );
+  const { Peer } = await fromNative('@deepseek-ai/dsh-client-connection');
   const profileDir = join(dshHome, 'profiles/allrice-web');
   await mkdir(join(profileDir, 'node_modules/@allrice'), { recursive: true });
   const contribution = join(
@@ -118,7 +123,7 @@ export async function collectProfileArtifacts({
         '/node_modules/@deepseek-ai/dsh-client-ui-layout/lib/client.js',
       ) ||
       sha256(await readFile(layoutEntry)) !==
-        '686fb83c91c8ff8d03c365bb666ef34dacc3dd110eb768deacbc7998b885c8c1'
+        'd6648aaaf9cca96387c3b835c7fbd1d9eddcfe4751336b50b59597756023b9ec'
     )
       throw new Error('Profile did not select the pinned native layout');
     if (web.host !== host)
@@ -144,6 +149,28 @@ export async function collectProfileArtifacts({
       throw new Error('Employee profile enables an unadmitted Goal mutation');
     }
     const graph = modules.graph();
+    const deniedTools = root.tools
+      .getAll()
+      .map(({ name }) => name)
+      .filter((name) => deniedProfileTool.test(name));
+    const deniedModules = graph.entries
+      .map(({ id }) => id)
+      .filter((id) => deniedProfileModule.test(id));
+    const deniedEntries = [...root.loader.entries()]
+      .filter(
+        ({ disabled, options }) =>
+          (deniedProfileModule.test(options.id) ||
+            deniedProfileModule.test(options.name)) &&
+          // Cordis reports group containers as enabled even when every leaf
+          // inherits the group's disabled flag. Require the explicit pin too.
+          (options.group === true ? options.disabled !== true : !disabled),
+      )
+      .map(({ options }) => options.id);
+    if (deniedTools.length || deniedModules.length || deniedEntries.length)
+      throw new Error(
+        'Managed employee profile exposes prohibited capabilities ' +
+          JSON.stringify({ deniedTools, deniedModules, deniedEntries }),
+      );
     const terminalUi = graph.entries.some(
       ({ id }) => id === '@deepseek-ai/dsh-client-ui-sidebar-terminal',
     );
@@ -160,7 +187,18 @@ export async function collectProfileArtifacts({
       picker[0].id !== '@deepseek-ai/dsh-client-ui-directory-picker-browse'
     )
       throw new Error('Unexpected employee directory picker');
-    const rows = web.collectIndexInjections();
+    // RC.4 computes index contributions per Peer. The isolated build only
+    // classifies them. Runtime authority is supplied at launch.
+    const buildPeer = new Peer(root, {
+      principal: { kind: 'owner' },
+      interactions: 'none',
+    });
+    let rows;
+    try {
+      rows = web.collectIndexInjections(buildPeer);
+    } finally {
+      await buildPeer.dispose();
+    }
     const moduleRows = new Set(
       bootInjections(graph).map((row) => JSON.stringify(row)),
     );

@@ -1,3 +1,4 @@
+import { inspectNativeSession } from './native-session-observation.js';
 import { projectAccountBrandMediaRequest } from './account-capabilities/history-projection.js';
 import {
   hasSkillName,
@@ -298,7 +299,7 @@ export function createAccountBrandMedia(
   }
 
   function mountWriter(agent: Agent) {
-    if (!writeTool || !isAiRoot(agent) || writers.has(agent)) return false;
+    if (!writeTool || writers.has(agent)) return false;
     const tools = agent.ctx.get('tools');
     if (!tools || ctx.tools.get(writeTool.name, agent))
       throw accountBrandMediaUnavailable('tool-registration');
@@ -328,8 +329,29 @@ export function createAccountBrandMedia(
     return true;
   }
 
+  // The native loop freezes tool identities immediately after claiming an
+  // input. Stage definitions for the root; only a checked grant selects a
+  // declaration, skill listing, or executable capability for this step.
+  ctx.on(
+    'agent/inbox/claimed',
+    ({ agent, message }) => {
+      if (
+        agent.session.header.parentSession !== undefined ||
+        message.source?.kind !== 'user'
+      )
+        return;
+      const kind = authority.rootKind?.(agent);
+      if (kind !== 'brand-media') mount(agent);
+      if (kind === 'brand-media' || kind === 'unconfirmed') mountWriter(agent);
+    },
+    { global: true },
+  );
+
   return {
     isAiRoot,
+    isOrdinaryRoot(agent: Agent) {
+      return (authority.rootKind?.(agent) ?? 'ordinary') === 'ordinary';
+    },
     noteTeamProjection(input: GenerateOptions, projected: GenerateOptions) {
       if (input.messages !== projected.messages)
         beforeTeam.set(projected, input.messages);
@@ -372,7 +394,8 @@ export function createAccountBrandMedia(
       active.throwIfAborted();
       const previous = listening.get(agent)?.grant;
       listening.delete(agent);
-      const aiRoot = isAiRoot(agent);
+      const initialKind = authority.rootKind?.(agent);
+      const aiRoot = initialKind === 'brand-media';
       const rootMemory =
         memory && agent.session?.header?.parentSession === undefined;
       if (signal && rootMemory && !aiRoot && (!readGrant || !human))
@@ -393,25 +416,27 @@ export function createAccountBrandMedia(
         readerPublished.set(agent, Boolean(retained));
         return retained ? mount(agent) : false;
       }
-      if (!human && !aiRoot) {
+      if (!human && !aiRoot && initialKind !== 'unconfirmed') {
         if (previous) catalog.get(agent)?.invalidate();
         readerPublished.set(agent, false);
         return false;
       }
       const grant = await authority.grant(agent, active, 'assembly', prepared);
       active.throwIfAborted();
-      if (previous !== grant) catalog.get(agent)?.invalidate();
+      const currentAiRoot = isAiRoot(agent);
+      const currentGrant = human || currentAiRoot ? grant : null;
+      if (previous !== currentGrant) catalog.get(agent)?.invalidate();
       if (signal)
         assembled.set(signal, {
           agent,
-          grant,
+          grant: currentGrant,
           human,
-          memory: rootMemory && !isAiRoot(agent),
+          memory: rootMemory && !currentAiRoot,
         });
-      readerPublished.set(agent, Boolean(grant && !aiRoot));
-      if (!grant) return false;
-      const changed = aiRoot ? mountWriter(agent) : mount(agent);
-      listening.set(agent, { grant, signal });
+      readerPublished.set(agent, Boolean(currentGrant && !currentAiRoot));
+      if (!currentGrant) return false;
+      const changed = currentAiRoot ? mountWriter(agent) : mount(agent);
+      listening.set(agent, { grant: currentGrant, signal });
       return changed;
     },
     requiresGrant(name: string, args: unknown) {
@@ -637,10 +662,9 @@ export function createAccountBrandMedia(
         ((assembly && assembly.agent.id === request.sessionId
           ? assembly.agent.session?.snapshotEvents?.()
           : undefined) ??
-          (
-            await ctx
-              .get('sessionController')
-              ?.inspect(request.sessionId, signal)
+          (ctx.get('sessionQuery')
+            ? await inspectNativeSession(ctx, request.sessionId, signal)
+            : undefined
           )?.events);
       signal.throwIfAborted();
       const disclosure = history

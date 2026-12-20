@@ -36,7 +36,7 @@ import {
 } from './readonly-artifact.ts';
 
 const image =
-  'docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+  'docker.io/library/node@sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
 const bins =
   'anthropic-ai-sdk cordis crc32 dsh dsoffice is-docker is-inside-container js-yaml node-which pi-ai playwright playwright-core semver which-command xlsx yaml'.split(
     ' ',
@@ -88,8 +88,8 @@ async function fixture(archive = 'small synthetic archive') {
     baseImage: image,
     archiveBytes: 512,
     manifestBytes: 100,
-    dshVersion: '0.2.1-rc.2',
-    nodeVersion: '22.23.2',
+    dshVersion: '0.3.0-rc.4',
+    nodeVersion: '24.22.3',
     publisherSha256: sha('synthetic publisher'),
     gateSha256: sha('synthetic gate'),
     treeSha256,
@@ -116,6 +116,26 @@ async function fixture(archive = 'small synthetic archive') {
   return { root, c, changeSeal };
 }
 const signal = () => new AbortController().signal;
+it('reads the old Guest seal only with the old DSH and Node image', async () => {
+  const { c, changeSeal } = await fixture();
+  const legacyImage =
+    'docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+  await changeSeal(
+    {
+      baseImage: legacyImage,
+      dshVersion: '0.2.1-rc.2',
+      nodeVersion: '22.23.2',
+    },
+    true,
+  );
+  await expect(
+    verifyReadonlyDshDirectory(c, legacyImage, signal(), '0.2.1-rc.2'),
+  ).resolves.toMatchObject({ dshVersion: '0.2.1-rc.2' });
+  await expect(
+    verifyReadonlyDshDirectory(c, legacyImage, signal()),
+  ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+});
+
 it('verifies the launch-sealed Guest and rejects a different artifact with the same DSH version', async () => {
   const running = await fixture();
   const home = join(running.root, 'existing-vm');
@@ -145,7 +165,7 @@ it('verifies the launch-sealed Guest and rejects a different artifact with the s
       signal(),
     ),
   ).resolves.toMatchObject({
-    dshVersion: '0.2.1-rc.2',
+    dshVersion: '0.3.0-rc.4',
     descriptorSha256: running.c.sealedManifestSha256,
   });
   const next = await fixture('different published Guest bytes');
@@ -254,7 +274,7 @@ it('verifies the original account launch against the candidate probe, tenant pro
   };
   await expect(
     verify(probeSha256)(reference, binding, signal(), storage),
-  ).resolves.toMatchObject({ dshVersion: '0.2.1-rc.2' });
+  ).resolves.toMatchObject({ dshVersion: '0.3.0-rc.4' });
   for (const candidate of [
     verify(otherProbe),
     verify(probeSha256, { ...profile, readOnlyVolumes: [] }),
@@ -381,7 +401,7 @@ it('trusted release pins sealed bytes and tree version; config is frozen and all
     verifyReadonlyDshDirectory(config, image, signal()),
   ).resolves.toEqual({
     descriptorSha256: c.sealedManifestSha256,
-    dshVersion: '0.2.1-rc.2',
+    dshVersion: '0.3.0-rc.4',
   });
   expect(Object.isFrozen(config)).toBe(true);
   c.hostDirectory = '/different';
@@ -400,7 +420,7 @@ it('runtime hashes only sealed manifest; trusted published payload and original 
     verifyReadonlyDshDirectory(f.c, image, signal()),
   ).resolves.toEqual({
     descriptorSha256: f.c.sealedManifestSha256,
-    dshVersion: '0.2.1-rc.2',
+    dshVersion: '0.3.0-rc.4',
   });
 });
 it('separates a verified manifest mismatch from a failed read', async () => {
@@ -449,7 +469,7 @@ it('accepts only the sealed, exclusively occupied read-only sandbox directory an
   ).resolves.toEqual({
     descriptorSha256: f.c.sealedManifestSha256,
     sandboxSha256: sandboxBackend.sha256,
-    dshVersion: '0.2.1-rc.2',
+    dshVersion: '0.3.0-rc.4',
   });
   await f.changeSeal(
     { sandboxBackend: { ...sandboxBackend, path: 'node_modules/bwrap' } },
@@ -715,8 +735,8 @@ async function diskFixture(root: string, c: ReadonlyDshDirectory) {
     platform: 'linux/arm64',
     source: {
       baseImage: image,
-      nodeVersion: '22.23.2',
-      dshVersion: '0.2.1-rc.2',
+      nodeVersion: '24.22.3',
+      dshVersion: '0.3.0-rc.4',
       artifactSha256: c.artifactSha256,
       manifestSha256: c.manifestSha256,
       treeSha256: c.treeSha256,
@@ -791,7 +811,7 @@ it('validates the exact disk receipt, OCI base and bytes, and detects changes af
   const check = () => verify(disk, f.c, image, signal());
   await expect(check()).resolves.toEqual({
     descriptorSha256: f.c.sealedManifestSha256,
-    dshVersion: '0.2.1-rc.2',
+    dshVersion: '0.3.0-rc.4',
     sandboxSha256: receipt.source.bubblewrapElfSha256,
     cliSha256: receipt.cliSha256,
   });

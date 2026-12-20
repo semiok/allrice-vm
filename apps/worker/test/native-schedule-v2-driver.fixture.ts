@@ -215,7 +215,7 @@ export async function openIsolatedScheduleV2({
             return restored.has(id) ? { header: { id } } : undefined;
           },
         });
-        ctx.on('schedule/resolve-agent', (id: string) => {
+        ctx.on('schedule/resolve-agent', async (id) => {
           if (!restored.has(id)) throw Error('unknown control Session');
           return {
             id,
@@ -226,7 +226,7 @@ export async function openIsolatedScheduleV2({
             followup(message: { id: string }) {
               deliveries.push({ sessionId: id, messageId: message.id });
             },
-          };
+          } as unknown as NonNullable<ReturnType<typeof ctx.agents.get>>;
         });
         return {
           async boot() {},

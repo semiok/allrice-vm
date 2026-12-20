@@ -20,6 +20,7 @@ import {
   listen,
   modelBinding,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
+import { responseFixtureTools } from '../../../../packages/model-gateway/src/revision.fixture.js';
 import { createProductionOpenAiRuntime } from './production-openai-runtime.js';
 
 const key = 'synthetic-api-fixture';
@@ -232,11 +233,14 @@ it.each([model, 'gpt-6.2-sol'])(
     expect(requests[0]?.body).toMatchObject({
       model: selected,
       store: false,
-      tools: [{ type: 'function', name: 'lookup' }, { type: 'web_search' }],
       ...(selected === ACCOUNT_OPENAI_SOL_HIGH.model && {
         reasoning: { effort: 'high' },
       }),
     });
+    expect(responseFixtureTools(requests[0]!.body)).toMatchObject([
+      { type: 'function', name: 'lookup' },
+      { type: 'web_search' },
+    ]);
     expect([...f.store.rows.values()]).toMatchObject([
       {
         kind: 'model',
@@ -256,10 +260,10 @@ it.each(['compaction', 'session-title'] as const)(
     const { f, requests } = await fixture(purpose);
     const chunks = await f.collect({ ...f.input(), purpose });
     expect(JSON.stringify(chunks)).not.toContain('weather.example');
-    expect(requests[0]?.body.tools).toMatchObject([
+    expect(responseFixtureTools(requests[0]!.body)).toMatchObject([
       { type: 'function', name: 'lookup' },
     ]);
-    expect(requests[0]?.body.tools).toHaveLength(1);
+    expect(responseFixtureTools(requests[0]!.body)).toHaveLength(1);
   },
 );
 
@@ -282,7 +286,7 @@ it.each(['compaction', 'session-title'] as const)(
         },
       ],
     });
-    expect(requests[0]?.body.tools).toEqual([
+    expect(responseFixtureTools(requests[0]!.body)).toEqual([
       expect.objectContaining({ type: 'function', name: 'lookup' }),
     ]);
     expect(requests).toHaveLength(1);
@@ -297,7 +301,7 @@ it('leaves native requests unmodified when the host has not approved search for 
   vi.stubEnv('ALLRICE_DSH_OPENAI_WEB_SEARCH_MODEL', undefined);
   const { f, requests } = await fixture();
   expect(JSON.stringify(await f.collect())).not.toContain('weather.example');
-  expect(requests[0]?.body.tools).toHaveLength(1);
+  expect(responseFixtureTools(requests[0]!.body)).toHaveLength(1);
 });
 
 it('joins the actual upstream body on VM revocation without delivering a pending citation', async () => {

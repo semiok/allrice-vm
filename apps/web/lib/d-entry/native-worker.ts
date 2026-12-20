@@ -3,6 +3,7 @@ import {
   ApiErrorSchema,
   accountAttachmentBinary,
   accountPortalDeadlineHeader,
+  type AccountAttachmentQuery,
   type DEntrySelectionInput,
   type RequestContext,
 } from '@allrice/contracts';
@@ -297,7 +298,7 @@ export function requestAccountWorkbench(
 
 export function requestAccountAttachment(
   input: AccountWorkerRequest,
-  fields: { accountId: string; sessionId: string; name?: string | undefined },
+  fields: AccountAttachmentQuery & { accountId: string },
   body: ReadableStream<Uint8Array>,
 ) {
   const url = new URL('/internal/d-entry/account/attachment', workerBase());
@@ -306,6 +307,7 @@ export function requestAccountAttachment(
     accountId: fields.accountId,
     sessionId: fields.sessionId,
     ...(fields.name !== undefined && { name: fields.name }),
+    ...(fields.mediaType !== undefined && { mediaType: fields.mediaType }),
   }).toString();
   const init: RequestInit & { duplex: 'half' } = {
     method: 'POST',

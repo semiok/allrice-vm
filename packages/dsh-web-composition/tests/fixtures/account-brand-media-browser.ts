@@ -661,7 +661,7 @@ export async function exerciseAccountBrandMedia({
     if (
       request.method() === 'POST' &&
       new URL(request.url()).pathname === '/api/v1/d-entry/account/rpc' &&
-      request.postDataJSON().endpoint === 'session/modelCatalog'
+      request.postDataJSON().endpoint === 'models/catalog'
     )
       modelRequests++;
   };
@@ -727,7 +727,7 @@ export async function exerciseAccountBrandMedia({
     expect(modelRequests).toBe(0);
     await shell.getByRole('button', { name: '返回聊天' }).click();
     await shell.waitFor({ state: 'hidden' });
-    expect(await readModels).toBe(true);
+    await expect(readModels).resolves.toBe(true);
     // The native composer can resume its own queued catalog reads too.
     expect(modelRequests).toBeGreaterThan(0);
     await expect

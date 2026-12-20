@@ -113,7 +113,7 @@ it('用户查看两个子任务各自在做什么：真实 Host 中途打开、f
     const agents = [a, b].map((x) => h.ctx.agents.get(x.childId));
     const events = agents.map((agent) => agent.session.snapshotEvents());
     const calls = h.calls.length,
-      create = vi.spyOn(h.ctx.sessions, 'create'),
+      create = vi.spyOn(h.ctx.sessionData, 'create'),
       ensure = vi.spyOn(h.server, 'ensureRoot'),
       open = vi.spyOn(h.ctx.sessionPersistence, 'open');
     const snapshots = await Promise.all([
@@ -384,7 +384,7 @@ it('never observes or wakes a cold child and removes disposed instances from the
   expect(h.server.childDisplay.agents.has(child)).toBe(false);
   const observe = vi.spyOn(h.ctx.sessionQuery, 'observeSession'),
     ensure = vi.spyOn(h.server, 'ensureRoot'),
-    create = vi.spyOn(h.ctx.sessions, 'create'),
+    create = vi.spyOn(h.ctx.sessionData, 'create'),
     calls = h.calls.length;
   await expect(query(h, activation.childId)).rejects.toThrow(
     'NATIVE_QUERY_CHILD_NOT_LIVE',
@@ -950,7 +950,7 @@ it.each([
       expect(consumer.active.text).toBe(expected ?? '');
       const calls = h.calls.length,
         seq = h.root.session.seq;
-      const create = vi.spyOn(h.ctx.sessions, 'create'),
+      const create = vi.spyOn(h.ctx.sessionData, 'create'),
         ensure = vi.spyOn(h.server, 'ensureRoot');
       finish.resolve();
       await child.result;

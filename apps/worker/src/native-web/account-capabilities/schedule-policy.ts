@@ -1,13 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type * as NativeSchedule from '@deepseek-ai/dsh-schedule';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type {} from '@deepseek-ai/dsh-goal';
 import type {} from '@deepseek-ai/dsh-subagent';
+import type {
+  ScheduleCatalogEntry,
+  ScheduleListRequest,
+} from '@deepseek-ai/dsh-schedule';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { accountEmployeeToolUnavailable as unavailable } from './native-proof.js';
 import type { AccountScheduleWrite } from '../account-host/wire.js';
 
+import { isFixedSessionSchedule } from './schedule-wire.js';
 import { type AccountToolTurn } from './turn-facts.js';
 
 export type AccountEmployeeWriteObservation = Readonly<{
@@ -26,12 +32,78 @@ export type AccountEmployeeWriteObservation = Readonly<{
   finish(nativeSessionId: string, operationId: string): Promise<void>;
 }>;
 
-const scheduleMutations = [
-  'schedule_create',
-  'schedule_update',
-  'schedule_delete',
-] as const;
+const scheduleMutations = ['schedule_create', 'schedule_edit'] as const;
 type ScheduleMutation = (typeof scheduleMutations)[number];
+const scheduleTools = [...scheduleMutations, 'schedule_list'] as const;
+export type ScheduleListFormat = Pick<
+  typeof NativeSchedule,
+  'DEFAULT_LIST_LIMIT' | 'MAX_LIST_LIMIT' | 'formatScheduleLocalTime'
+>;
+
+export function usesAccountScheduleDefinition(
+  name: string,
+  listFormat: ScheduleListFormat | undefined,
+) {
+  return (
+    isScheduleMutation(name) ||
+    (name === 'schedule_list' && listFormat !== undefined)
+  );
+}
+
+function isOwnSchedule(entry: ScheduleCatalogEntry, sessionId: string) {
+  return (
+    isFixedSessionSchedule(entry) &&
+    entry.target.sessionId === sessionId &&
+    (!entry.lastDelivery || entry.lastDelivery.targetSessionId === sessionId)
+  );
+}
+
+async function ownSchedulePage(
+  service: Context['schedule'],
+  format: ScheduleListFormat,
+  sessionId: string,
+  args: ScheduleListRequest,
+) {
+  const { active, limit = format.DEFAULT_LIST_LIMIT, offset = 0 } = args;
+  if (
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > format.MAX_LIST_LIMIT ||
+    !Number.isSafeInteger(offset) ||
+    offset < 0
+  )
+    return {
+      code: 'invalid_rule',
+      message: `limit must be 1-${format.MAX_LIST_LIMIT} and offset must be a non-negative integer.`,
+    };
+  const owned = (await service.catalog()).filter(
+    (row) =>
+      isOwnSchedule(row, sessionId) &&
+      (active === undefined || active === (row.status === 'active')),
+  );
+  const items = owned.slice(offset, offset + limit).map((row) => {
+    const { lastDelivery, ...record } = row;
+    for (const field of [
+      'involvedSessionIds',
+      'createdAt',
+      'executionActive',
+      'deliveryFloorEndsAt',
+    ])
+      Reflect.deleteProperty(record, field);
+    return {
+      ...record,
+      scheduledAtLocal: format.formatScheduleLocalTime(row, row.scheduledAt),
+      ...(lastDelivery && {
+        lastDelivery: {
+          scheduledAt: lastDelivery.scheduledAt,
+          deliveredAt: lastDelivery.deliveredAt,
+          targetSessionId: lastDelivery.targetSessionId,
+        },
+      }),
+    };
+  });
+  return { items, shown: items.length, total: owned.length, limit, offset };
+}
 
 export function isScheduleMutation(name: string): name is ScheduleMutation {
   return scheduleMutations.some((mutation) => mutation === name);
@@ -46,6 +118,8 @@ const nativeScheduleRejections = new Set([
   'time_out_of_range',
   'frequency_too_high',
   'subagent_session',
+  'schedule_not_found',
+  'schedule_conflict',
 ]);
 
 export function committedScheduleId(
@@ -56,12 +130,24 @@ export function committedScheduleId(
   if (
     value &&
     typeof value === 'object' &&
+    !('code' in value) &&
     'id' in value &&
     typeof value.id === 'string' &&
     value.id.length &&
     (name === 'schedule_create' || value.id === expected)
   )
     return value.id;
+}
+
+export function keepsAccountScheduleTarget(
+  name: ScheduleMutation,
+  args: unknown,
+): boolean {
+  if (!args || typeof args !== 'object') return false;
+  const target = 'target' in args ? args.target : undefined;
+  return name === 'schedule_create'
+    ? target === 'this_session'
+    : target === undefined;
 }
 
 /** The stock scheduler calls the supplied signal at its persistence boundary,
@@ -165,6 +251,7 @@ export function installAccountScheduleToolAuthority(
     >
   >,
   readToolTurn: ((sessionId: string) => AccountToolTurn) | undefined,
+  listFormat?: ScheduleListFormat,
 ) {
   const enqueueScheduleMutation = createAccountScheduleMutationQueue();
   const definitions = new WeakMap<Agent, Map<string, ToolDefinition>>();
@@ -261,12 +348,28 @@ export function installAccountScheduleToolAuthority(
       if (agent.session.header.parentSession !== undefined) return undefined;
       const scoped = new Map<string, ToolDefinition>();
       definitions.set(agent, scoped);
-      for (const name of scheduleMutations) {
+      for (const name of scheduleTools) {
+        if (!usesAccountScheduleDefinition(name, listFormat)) continue;
         const native = admitted().get(name);
         if (!native || ctx.tools.get(name, agent) !== native) continue;
         const definition: ToolDefinition = {
           ...native,
-          execute(args, exec) {
+          async execute(args, exec) {
+            if (name === 'schedule_list') {
+              if (
+                !listFormat ||
+                !ctx.get('schedule') ||
+                exec.agent !== agent ||
+                exec.parent !== undefined
+              )
+                throw Error(unavailable);
+              return ownSchedulePage(
+                ctx.schedule,
+                listFormat,
+                agent.id,
+                args as ScheduleListRequest,
+              );
+            }
             const turn = turns.get(agent.session);
             const source = turn?.source;
             const callCursor = turn?.calls.get(exec.callId);
@@ -285,6 +388,27 @@ export function installAccountScheduleToolAuthority(
               typeof args.id === 'string'
                 ? args.id
                 : undefined;
+            let nativeArgs = args;
+            if (name === 'schedule_edit') {
+              if (!wanted || !ctx.get('schedule')) throw Error(unavailable);
+              const row = await ctx.schedule.view({
+                id: wanted as ScheduleCatalogEntry['id'],
+              });
+              exec.signal.throwIfAborted();
+              if ('code' in row || !isOwnSchedule(row, agent.id))
+                return { id: wanted, code: 'schedule_not_found' };
+              const edit = args as { expectedUpdatedAt?: string };
+              if (
+                edit.expectedUpdatedAt !== undefined &&
+                edit.expectedUpdatedAt !== row.updatedAt
+              )
+                return { id: wanted, code: 'schedule_conflict' };
+              // The native FIFO compares this revision before any durable edit.
+              nativeArgs = {
+                ...edit,
+                expectedUpdatedAt: row.updatedAt ?? null,
+              };
+            }
             return enqueueScheduleMutation({
               name,
               nativeSessionId: agent.id,
@@ -315,7 +439,8 @@ export function installAccountScheduleToolAuthority(
                     throw Error(unavailable);
                 }
               },
-              execute: (signal) => native.execute(args, { ...exec, signal }),
+              execute: (signal) =>
+                native.execute(nativeArgs, { ...exec, signal }),
             });
           },
         };

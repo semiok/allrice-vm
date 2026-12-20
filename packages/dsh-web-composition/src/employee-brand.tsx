@@ -113,6 +113,11 @@ function bindAccent(ctx: Context) {
 /** Presentation for the sealed employee Web profile. The native shell
  * retains its composer, session ownership, settings and accessibility. */
 export function apply(ctx: Context) {
+  ctx.effect(() => {
+    const root = document.documentElement;
+    root.classList.add('allrice-employee-profile');
+    return () => root.classList.remove('allrice-employee-profile');
+  });
   const hero = 'conversation.hero.brand.mark';
   ctx.slots.inject(hero, () =>
     ctx.slots.register({ name: hero, priority: -100 }, EmployeeHero),
@@ -123,13 +128,13 @@ export function apply(ctx: Context) {
       <span hidden data-allrice-managed-workspace />
     )),
   );
-  const general = 'settings.general.item';
-  ctx.slots.inject(general, () => {
-    const remove = ['language', 'current-version'].map((id) =>
-      ctx.slots.register({ name: general, id, priority: -100 }, () => null),
+  for (const [name, id] of [
+    ['settings.general.item', 'language'],
+    ['settings.general.group.updates.item', 'current-version'],
+  ] as const)
+    ctx.slots.inject(name, () =>
+      ctx.slots.register({ name, id, priority: -100 }, () => null),
     );
-    return () => remove.reverse().forEach((dispose) => dispose());
-  });
 
   ctx.inject(['locale', 'configForms'], (scope) => {
     scope.effect(() => {

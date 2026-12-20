@@ -30,8 +30,8 @@ const paths: Record<View, string> = {
 suite('local command and MCP cards read in both themes', () => {
   let browser: Browser, server: Server, origin: string;
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const result = await build({
       entryPoints: ['apps/web/test/local-command-theme-page.tsx'],
       bundle: true,

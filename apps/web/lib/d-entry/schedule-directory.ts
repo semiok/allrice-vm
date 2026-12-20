@@ -23,7 +23,11 @@ const schema = z.object({
 
 type ScheduleDirectory = z.infer<typeof schema>;
 const catalogRecords = z.array(
-  z.looseObject({ id: z.string(), sessionId: z.string(), status: z.string() }),
+  z.looseObject({
+    id: z.string(),
+    target: z.object({ kind: z.literal('session'), sessionId: z.string() }),
+    status: z.string(),
+  }),
 );
 type ScheduleSnapshot = {
   directory: ScheduleDirectory;
@@ -114,7 +118,7 @@ export function createAccountScheduleDirectory(workspaceId: string) {
         tasks.size !== directory.data.tasks.length ||
         tasks.size !== ids.size ||
         records.data.some(
-          (row) => tasks.get(row.id)?.sessionId !== row.sessionId,
+          (row) => tasks.get(row.id)?.sessionId !== row.target.sessionId,
         )
       )
         return;

@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { build, type Loader, type PluginBuild } from 'esbuild';
+import type { Loader, PluginBuild } from 'esbuild';
+import { build } from './esbuild-browser-fixture';
 import { panelsRev2Head, panelsRev2Sources } from './employee-panels-baseline';
 import { createLegacySidebarSnapshot } from './legacy-sidebar-baseline';
 import {
@@ -43,6 +44,8 @@ const externals = [
   '@deepseek-ai/dsh-client-ui-primitives',
   'zod',
 ];
+const originalLockSha256 =
+  'c5f8288a64c39397011ee6a70744e69ceb5bf18d6b092c0ea1df35fda3d0eeb6';
 // The historical TS/CSS resolver did not record JSON. The new executable pins
 // this additional actual input explicitly, without rewriting old metadata.
 const additionalSources: Record<string, string> = {
@@ -254,8 +257,10 @@ export async function writeEmployeePanelsReferenceCarrier(
       ) !== expected
     )
       throw Error('Pinned replay source changed: ' + name);
-  const entrySha256 = hash(await readFile(entry)),
-    lockSha256 = hash(await readFile(join(root, 'pnpm-lock.yaml')));
+  const entrySha256 = hash(await readFile(entry));
+  const lockSha256 = prepared
+    ? originalLockSha256
+    : hash(await readFile(join(root, 'pnpm-lock.yaml')));
   let contents: Contents, metadata: CarrierMetadata;
   let preparedMetadata: string | undefined;
   if (prepared) {

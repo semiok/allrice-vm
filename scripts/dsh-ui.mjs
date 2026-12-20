@@ -1,3 +1,4 @@
+import { dshClientSourceAliases } from '../apps/web/dsh-client-source-entries.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -288,6 +289,23 @@ try {
     platform: 'browser',
     format: 'esm',
     loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
+    plugins: [
+      {
+        name: 'published-ui-source-entries',
+        setup(build) {
+          build.onResolve(
+            {
+              filter:
+                /^@deepseek-ai\/dsh-client-ui-(primitives|dockkit)(\/client)?$/,
+            },
+            ({ path }) => {
+              const target = dshClientSourceAliases[path];
+              if (target) return { path: require.resolve(target) };
+            },
+          );
+        },
+      },
+    ],
     logLevel: 'error',
   });
   // All patches, source symbols and installed package checks pass before any write.

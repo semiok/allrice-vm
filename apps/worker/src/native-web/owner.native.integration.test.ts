@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { scheduleFixtureRrule } from '../../test/native-tool-call.fixture.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -15,6 +16,8 @@ import { brandMediaTools } from '@allrice/contracts';
 import { afterEach, expect, it, vi, type MockInstance } from 'vitest';
 import { serverResponseSchema } from '@deepseek-ai/dsh-client-connection';
 import * as Database from '@allrice/database';
+import { TYPERT_REMOTE as ModelsRemote } from '@deepseek-ai/dsh-api-settings-controller/remote';
+import { isFixedSessionSchedule } from '../d-entry/schedule-snapshot.js';
 import { TYPERT_REMOTE as NATIVE_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { TYPERT_REMOTE as SUBAGENTS_REMOTE } from '@deepseek-ai/dsh-subagent/remote';
 import type { SessionAddress } from '@deepseek-ai/dsh-api-session-controller/types';
@@ -23,7 +26,10 @@ import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import { z } from 'zod';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
-import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
+import type {
+  ImageAttachmentRef,
+  ImageRequestTarget,
+} from '@deepseek-ai/dsh-attachment';
 import type WebSocket from 'ws';
 import { hostFixture } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { bootstrapMicrosandbox } from '../../../../packages/person-vm/src/microsandbox-bootstrap.ts';
@@ -228,6 +234,130 @@ function observeSinglePrompt(signal: AbortSignal) {
   };
   return { beforePrompt, observed: observed.promise };
 }
+
+it.skipIf(!cli)(
+  'keeps an Account session reference from copying a different native session into the model request',
+  { tags: [tag], timeout: 60_000 },
+  async () => {
+    const signal = AbortSignal.timeout(55_000);
+    const capability = randomBytes(32).toString('base64url');
+    const priorText = 'ACCOUNT_UNRELATED_HISTORY_' + randomUUID();
+    const requestBodies: string[] = [];
+    const failures: unknown[] = [];
+    const server = createServer((request, response) => {
+      void (async () => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        expect(request.headers.authorization).toBe('Bearer ' + capability);
+        if (request.url?.startsWith('/v1/reference')) {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(
+            JSON.stringify({
+              reference: randomBytes(32).toString('base64url'),
+            }),
+          );
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        requestBodies.push(Buffer.concat(chunks).toString('utf8'));
+        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        response.end(
+          [
+            {
+              type: 'text-delta',
+              index: 0,
+              text: 'Received the fixture prompt.',
+            },
+            { type: 'finish', reason: { kind: 'stop' } },
+          ]
+            .map((event) => JSON.stringify(event))
+            .join('\n') + '\n',
+        );
+      })().catch((error) => {
+        failures.push(error);
+        response.destroy();
+      });
+    });
+    const origin = await listen(server);
+    cleanup.push(() => closeServer(server));
+    const f = await setupNativeWebFixture(
+      cli,
+      roots,
+      cleanup,
+      undefined,
+      { accountHost: true },
+      {
+        origin,
+        capability,
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+        },
+      },
+    );
+    async function send(content: string) {
+      const root = await f.owner.createRootFor(f.context, {}, signal);
+      if (!root.ok) throw Error('Native account root unavailable');
+      const { sessionId } = root.value;
+      const principal = await openPromptScope(f, sessionId, signal);
+      const requestId = randomUUID();
+      const observation = f.owner.observeAccountPrompt(
+        {
+          adapterId: f.owner.modelAdapterId!,
+          sessionId,
+          requestId,
+          scopeId: principal.issue.scopeId,
+        },
+        f.owner.revoked,
+      );
+      try {
+        await waitForPromptFact(observation.ready, signal);
+        expect(
+          await principal.scope.invoke(
+            {
+              endpoint: 'session/prompt',
+              scopeId: principal.issue.scopeId,
+              args: NATIVE_REMOTE.methods['session/prompt']
+                .input({ strict: true })
+                .create()
+                .parse({
+                  request: {
+                    sessionId,
+                    requestId,
+                    content: [{ type: 'text', text: content }],
+                    mode: 'queue',
+                  },
+                }),
+            },
+            signal,
+          ),
+        ).toMatchObject({ value: { accepted: true } });
+        expect(await observation.readInsertedMessageId(signal)).toBeTruthy();
+        await expect(
+          waitForPromptFact(observation.settled, signal),
+        ).resolves.toBe('ended');
+        return sessionId;
+      } finally {
+        await observation.close();
+        await principal.activity.close();
+      }
+    }
+    const original = await send(priorText);
+    expect(requestBodies.some((body) => body.includes(priorText))).toBe(true);
+    requestBodies.length = 0;
+    const uri =
+      'dsh-session:' +
+      Buffer.from(JSON.stringify(original)).toString('base64url');
+    await send('Account session reference fixture ' + uri);
+    const referenced = requestBodies.filter((body) => body.includes(uri));
+    expect(failures).toEqual([]);
+    expect(referenced.length).toBeGreaterThan(0);
+    expect(referenced.join('\n')).not.toContain(priorText);
+  },
+);
 
 it.skipIf(!cli)(
   'runs the managed web_search definition in a genuine rc.2 account Host',
@@ -483,6 +613,28 @@ it.skipIf(!cli)(
     ]);
     let expectFiles = false;
     let readFiles = false;
+    const skillSource = {
+      name: 'scientific-analysis',
+      revision: 'sha256:' + '7'.repeat(64),
+    };
+    vi.spyOn(SkillSource, 'nativeWebSkillSource').mockReturnValue({
+      read: async (request) =>
+        request.kind === 'list'
+          ? {
+              kind: 'catalog',
+              fence: 'sha256:' + '8'.repeat(64),
+              entries: [
+                {
+                  ...skillSource,
+                  description: 'Read the verified analysis workflow.',
+                  userInvocable: true,
+                  modelInvocable: true,
+                },
+              ],
+            }
+          : { kind: 'unavailable' },
+      watch: async () => ({ close: () => true, throughCommit: async () => {} }),
+    });
 
     const failure = deferred<never>();
     void failure.promise.catch(() => {});
@@ -536,7 +688,10 @@ it.skipIf(!cli)(
       callId: string;
       args: unknown;
     };
-    const wire = new Map<string, { offers: Offer[]; tools: string[] }>();
+    const wire = new Map<
+      string,
+      { assistant: boolean; offers: Offer[]; tools: string[] }
+    >();
     const selected = { sessionId: '', refs: [] as string[], offered: false };
     const witnesses = new Map<string, string>();
     const arrived = new Set<string>();
@@ -557,11 +712,12 @@ it.skipIf(!cli)(
         }
         expect(request.headers.authorization).toBe('Bearer ' + capability);
         if (request.url?.startsWith('/v1/reference')) {
-          const expected =
+          const assistant =
             request.url === '/v1/reference' &&
-            body.sessionId === selected.sessionId
-              ? vocationalTools.filter(({ ref }) => selected.refs.includes(ref))
-              : [];
+            body.sessionId === selected.sessionId;
+          const expected = assistant
+            ? vocationalTools.filter(({ ref }) => selected.refs.includes(ref))
+            : [];
           const offers =
             expected.length && !selected.offered
               ? expected.map(({ name, ref, version }) => ({
@@ -655,7 +811,13 @@ it.skipIf(!cli)(
                 expect(data?.value).toEqual(offer.args);
                 expect(witnesses.has(offer.callId)).toBe(false);
                 witnesses.set(offer.callId, offer.ref);
-                return { outcome: 'result', text: 'voc-qa:' + offer.callId };
+                const result = {
+                  outcome: 'result' as const,
+                  text: 'voc-qa:' + offer.callId,
+                };
+                return offer.ref === 'workspace.skill.read'
+                  ? { ...result, skillSource }
+                  : result;
               } catch (error) {
                 failure.reject(error);
                 throw error;
@@ -664,6 +826,7 @@ it.skipIf(!cli)(
           }
           const reference = randomBytes(32).toString('base64url');
           wire.set(reference, {
+            assistant,
             offers,
             tools: expected.map(({ name }) => name).sort(),
           });
@@ -677,17 +840,27 @@ it.skipIf(!cli)(
         );
         const entry = wire.get(reference);
         wire.delete(reference);
-        expect(entry).toBeDefined();
-        const tools = (body.tools ?? [])
-          .map(({ name }: { name: string }) => name)
-          .filter((name: string) =>
-            name.startsWith('mcp__allrice__vocational_'),
-          )
+        if (!entry) throw Error('Missing issued model reference');
+        const toolNames = z.array(z.object({ name: z.string() }));
+        const active = toolNames
+          .parse(body.tools ?? [])
+          .map(({ name }) => name);
+        const retained = toolNames
+          .parse(body.toolHistory?.tools ?? [])
+          .map(({ name }) => name);
+        if (entry.assistant) expect(active.length).toBeGreaterThan(0);
+        expect(
+          [...active, ...retained].filter((name) =>
+            /^(?:cua|computer(?:_use)?)(?:_|$)/.test(name),
+          ),
+        ).toEqual([]);
+        const tools = active
+          .filter((name) => name.startsWith('mcp__allrice__vocational_'))
           .sort();
-        expect(tools).toEqual(entry!.tools);
+        expect(tools).toEqual(entry.tools);
         for (const id of witnesses.keys())
           if (payload.includes('voc-qa:' + id)) arrived.add(id);
-        const { offers } = entry!;
+        const { offers } = entry;
         response.writeHead(200, { 'content-type': 'application/x-ndjson' });
         response.end(
           [
@@ -738,7 +911,7 @@ it.skipIf(!cli)(
     const root = await f.owner.createRootFor(f.context, {}, signal);
     if (!root.ok) throw Error('Native account root unavailable');
     selected.sessionId = root.value.sessionId;
-    async function invoke(id: string, receipts: string[] = [], image?: string) {
+    async function invoke(id: string, receipts: string[] = []) {
       const sessionId = selected.sessionId;
       const issue = promptIssue(f, sessionId);
       const dispatch = new AbortController();
@@ -771,15 +944,6 @@ it.skipIf(!cli)(
                         type: 'file',
                         receiptId,
                       })),
-                      ...(image
-                        ? [
-                            {
-                              type: 'image',
-                              mediaType: 'image/png',
-                              data: image,
-                            },
-                          ]
-                        : []),
                     ],
                     mode: 'queue',
                   },
@@ -802,7 +966,7 @@ it.skipIf(!cli)(
       const previous = witnesses.size;
       await invoke(randomUUID());
       expect(witnesses.size - previous).toBe(requiredToolRefs.length);
-      expect(arrived.size).toBe(witnesses.size);
+      expect([...witnesses].filter(([id]) => !arrived.has(id))).toEqual([]);
     }
     expect(new Set(witnesses.values())).toEqual(new Set(testArguments.keys()));
     const transport = captured.at(-1)!;
@@ -822,16 +986,32 @@ it.skipIf(!cli)(
       );
       receipts.push(uploaded.value.receiptId);
     }
+    const stagedImage = await transport.uploadAccountAttachment(
+      '3'.repeat(64),
+      {
+        name: 'native-first.png',
+        mediaType: 'image/png',
+        sessionId: selected.sessionId,
+        operationId: randomUUID(),
+      },
+      async function* () {
+        yield Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+          'base64',
+        );
+      },
+      signal,
+    );
+    expect(stagedImage.value).toMatchObject({
+      image: { mediaType: 'image/png', width: 1, height: 1 },
+    });
+    receipts.push(stagedImage.value.receiptId);
     selected.refs = catalog.skills.find(
       ({ name }) => name === 'business-reconciliation',
     )!.requiredToolRefs;
     selected.offered = false;
     expectFiles = true;
-    await invoke(
-      randomUUID(),
-      receipts,
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
-    );
+    await invoke(randomUUID(), receipts);
     expect(readFiles).toBe(true);
     expectFiles = false;
 
@@ -887,13 +1067,17 @@ it
         const unary = transport.readUnaryReply.bind(transport);
         vi.spyOn(transport, 'readUnaryReply').mockImplementation(
           async (...args) => {
-            if (args[0] === 'schedule/update') scheduleUpdates++;
+            const action =
+              args[0] === 'schedule/edit'
+                ? JSON.parse(args[1]).request.action
+                : undefined;
+            if (action === 'update') scheduleUpdates++;
             const reply = await unary(...args);
-            if (args[0] === 'schedule/update' && holdScheduleUpdate) {
+            if (action === 'update' && holdScheduleUpdate) {
               updateReturned.resolve();
               await releaseUpdate.promise;
             }
-            if (dropScheduleReceipt && args[0] === 'schedule/delete') {
+            if (dropScheduleReceipt && action === 'delete') {
               expect(
                 serverResponseSchema.parse(JSON.parse(reply)).result,
               ).toMatchObject({ ok: true, value: { deleted: true } });
@@ -990,7 +1174,8 @@ it
                 argumentsDelta: JSON.stringify({
                   title: 'Original schedule for a lost receipt',
                   prompt: 'Synthetic reminder',
-                  after_seconds: 600,
+                  rrule: scheduleFixtureRrule(Date.now() + 600_000),
+                  target: 'this_session',
                 }),
               }
             : { type: 'text-delta', index: 0, text: 'Fixture reply.' },
@@ -1202,7 +1387,9 @@ it
                 signal,
               );
               const row = catalog.find(
-                ({ sessionId: owner }) => owner === sessionId,
+                (row) =>
+                  isFixedSessionSchedule(row) &&
+                  row.target.sessionId === sessionId,
               );
               if (row?.kind !== 'after')
                 throw Error(
@@ -1212,28 +1399,15 @@ it
             },
             { timeout: 5_000 },
           );
-          const {
-            id: schedule,
-            kind,
-            title,
-            prompt,
-            afterSeconds,
-            scheduledAt,
-          } = previous;
+          const { id: schedule, updatedAt } = previous;
           const guard = () => f.owner.scheduleWriteGuard(sessionId, [schedule]);
           const updateArgs = {
+            boundSessionId: sessionId,
             request: {
               id: schedule,
-              sessionId,
-              expected: {
-                id: schedule,
-                kind,
-                title,
-                prompt,
-                afterSeconds,
-                scheduledAt,
-              },
-              title: 'Updated native reminder',
+              action: 'update',
+              expectedUpdatedAt: updatedAt ?? null,
+              patch: { title: 'Updated native reminder' },
             },
           };
           const assertCurrent = async (active: AbortSignal) =>
@@ -1242,7 +1416,7 @@ it
           cancelScheduleBeforeOffer = canceled;
           await expect(
             f.owner.runSchedule(
-              'schedule/update',
+              'schedule/edit',
               updateArgs,
               assertCurrent,
               canceled.signal,
@@ -1255,7 +1429,7 @@ it
           const rejected = new Error('Current schedule admission was revoked');
           await expect(
             f.owner.runSchedule(
-              'schedule/update',
+              'schedule/edit',
               updateArgs,
               assertCurrent,
               signal,
@@ -1273,7 +1447,7 @@ it
           expect(beforeUpdate()).toBe(true);
           holdScheduleUpdate = true;
           const updated = f.owner.runSchedule(
-            'schedule/update',
+            'schedule/edit',
             updateArgs,
             assertCurrent,
             signal,
@@ -1298,7 +1472,7 @@ it
           }
           await expect(updated).resolves.toMatchObject({
             ok: true,
-            value: { updated: true },
+            value: { id: schedule, title: 'Updated native reminder' },
           });
           expect(beforeUpdate()).toBe(false);
           expect(pendingUpdate()).toBe(false);
@@ -1306,8 +1480,11 @@ it
           const beforeWrite = guard();
           expect(beforeWrite()).toBe(true);
           const edited = f.owner.runSchedule(
-            'schedule/delete',
-            { request: { id: schedule, sessionId } },
+            'schedule/edit',
+            {
+              boundSessionId: sessionId,
+              request: { id: schedule, action: 'delete' },
+            },
             async (active) => active.throwIfAborted(),
             signal,
           );
@@ -2014,7 +2191,7 @@ it.skipIf(!cli)(
 );
 
 it.skipIf(!cli)(
-  'keeps the real rc.2 session controller at Ready under account profile restrictions',
+  'keeps the real RC.4 session controller at Ready under account profile restrictions',
   { tags: [tag], timeout: 30000 },
   async () => {
     const f = await setupNativeWebFixture(cli, roots, cleanup, undefined, {
@@ -2045,6 +2222,13 @@ it.skipIf(!cli)(
     expect(plugins).not.toContain(
       '@deepseek-ai/dsh-client-ui-settings-session-log',
     );
+    expect(
+      plugins.filter((id) =>
+        /(?:^|[/:-])(?:cua|computer-use|app-cast|frame-forwarding|action-cards|plugin-recommendations|creation-recommendations|entry-customization|plugin-package-inventory-deepseek)(?:$|[-/:])/.test(
+          id,
+        ),
+      ),
+    ).toEqual([]);
     const root = await f.owner.createRootFor(f.context, {}, signal);
     const sessions = await f.owner.readSessions(signal);
     if (!sessions.ok) throw Error('Account profile did not expose sessions');
@@ -3855,7 +4039,7 @@ it.skipIf(!cli)(
     readImage.resolve(async (requested, ref) => {
       const read = (
         reference: ImageAttachmentRef,
-        target: { width: number; height: number; maxBytes: number } | null,
+        target: ImageRequestTarget | null,
       ) =>
         f.owner.readManagedModelImageFor(
           f.context,
@@ -3873,7 +4057,12 @@ it.skipIf(!cli)(
       ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
       const original = await read(ref, null);
       expect(original.data.byteLength).toBe(ref.bytes);
-      const variant = await read(ref, { width: 1, height: 1, maxBytes: 4096 });
+      const variant = await read(ref, {
+        width: 1,
+        height: 1,
+        maxImageBytes: 4096,
+        imageTargetBytes: 2048,
+      });
       expect(variant).toMatchObject({
         attachment: ref,
         width: 1,
@@ -4807,7 +4996,7 @@ it.skipIf(!cli)(
     expect(result.ok).toBe(true);
     if (!result.ok) throw Error('actual native model catalog was unavailable');
     expect(
-      NATIVE_REMOTE.methods['session/modelCatalog'].result
+      ModelsRemote.methods['models/catalog'].result
         .create()
         .parse(result.value),
     ).toEqual(result.value);
@@ -4867,8 +5056,7 @@ it.skipIf(!cli).each(['caller-cancel', 'owner-close'] as const)(
             const response = await transport.fetch(...request);
             if (
               first &&
-              new URL(request[0], args[0]).pathname ===
-                '/api/session/modelCatalog'
+              new URL(request[0], args[0]).pathname === '/api/models/catalog'
             ) {
               first = false;
               if (typeof request[1].body !== 'string')
@@ -4902,7 +5090,7 @@ it.skipIf(!cli).each(['caller-cancel', 'owner-close'] as const)(
     expect(actual.body).toEqual({
       type: 'client-request',
       rpcId: expect.any(String),
-      method: 'session/modelCatalog',
+      method: 'models/catalog',
       payload: { args: {} },
     });
     const cancelled = Error('fixture-only single raw read cancelled');
@@ -5021,7 +5209,7 @@ it.skipIf(!cli).each(['normal', 'lost-then-exact-stop'] as const)(
       await secondScope.invoke(
         {
           scopeId: secondIssue.scopeId,
-          endpoint: 'session/page',
+          endpoint: 'session/events',
           args: {
             request: {
               address: { kind: 'session', sessionId: created.sessionId },
@@ -5031,7 +5219,7 @@ it.skipIf(!cli).each(['normal', 'lost-then-exact-stop'] as const)(
         },
         new AbortController().signal,
       ),
-    ).toMatchObject({ endpoint: 'session/page' });
+    ).toMatchObject({ endpoint: 'session/events' });
     if (mode === 'normal') {
       const entered = latch();
       f.current.mockImplementationOnce(async (_context, _binding, checking) => {

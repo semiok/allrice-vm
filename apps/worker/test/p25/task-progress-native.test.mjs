@@ -13,13 +13,20 @@ import {
 
 function fixture() {
   const hooks = new Map();
-  const root = { id: 'root', steer: vi.fn() },
-    child = { id: 'child', session: { header: { parentSession: 'root' } } };
+  const root = {
+      id: 'root',
+      session: { header: { origin: 'root' }, requestHeader: () => undefined },
+      steer: vi.fn(),
+    },
+    child = {
+      id: 'child',
+      session: { header: { origin: 'subagent', parentSession: 'root' } },
+    };
   const ctx = {
     on: (name, fn) => hooks.set(name, fn),
     agents: {
       get: (id) => (id === 'root' ? root : id === 'child' ? child : null),
-      roots: () => [root],
+      list: () => [root, child],
     },
     userQuestions: {
       ask: vi.fn(async () => ({

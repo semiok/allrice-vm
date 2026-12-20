@@ -1,5 +1,6 @@
 import {
   DEntryNativeRpcRequestSchema,
+  DEntryPageHistoryPublicationSchema,
   DEntryPageRpcRequestSchema,
   UuidSchema,
   decodeDEntryRegisteredThread,
@@ -8,7 +9,9 @@ import {
 import {
   DataAccessError,
   activeAssignmentPredicate,
+  bindDEntryAccountHttpPublication,
   getDatabase,
+  hasDEntryAccountHttpPublication,
 } from '@allrice/database';
 import { z } from 'zod';
 import { apiProblem } from '../../../../../lib/api-error-response';
@@ -25,9 +28,106 @@ export const dynamic = 'force-dynamic';
 const scheduleMethods = new Set([
   'schedule/catalog',
   'schedule/history',
-  'schedule/update',
-  'schedule/delete',
+  'schedule/edit',
 ]);
+const historyReply = z.strictObject({
+  publication: DEntryPageHistoryPublicationSchema,
+  frame: z.strictObject({
+    type: z.literal('server-response'),
+    rpcId: z.string(),
+    result: z.strictObject({ ok: z.literal(true), value: z.json() }),
+  }),
+});
+const historyFailure = z.object({
+  type: z.literal('server-response'),
+  rpcId: z.string(),
+  result: z.object({
+    ok: z.literal(false),
+    error: z.object({
+      code: z.string(),
+      message: z.literal('无法读取会话历史'),
+      details: z.strictObject({}),
+    }),
+  }),
+});
+const historySession = z.object({ sessionId: z.string().min(1) });
+const historyAddress = z.discriminatedUnion('kind', [
+  historySession.extend({ kind: z.literal('session') }),
+  z.object({
+    kind: z.literal('subagent'),
+    childSessionId: z.string().min(1),
+    parentSessionId: z.string().min(1),
+  }),
+]);
+
+async function claimHistoryPublication(
+  response: Response,
+  input: Awaited<ReturnType<typeof currentNativeRequest>>,
+  fields: {
+    endpoint: string;
+    payload: unknown;
+    rpcId?: string;
+  },
+) {
+  const raw: unknown = await response.json();
+  const result = historyReply.safeParse(raw);
+  if (!result.success) {
+    const failure = historyFailure.parse(raw);
+    if (failure.rpcId !== fields.rpcId)
+      throw new DataAccessError('authorization_denied');
+    return JSON.stringify(failure);
+  }
+  const { publication, frame } = result.data;
+  const { identity } = input;
+  const { sessionId } = input.context;
+  const { args } = DEntryPageRpcRequestSchema.shape.payload.parse(
+    fields.payload,
+  );
+  const address =
+    fields.endpoint === 'session/events'
+      ? z.object({ address: historyAddress }).parse(args.request).address
+      : {
+          kind: 'session' as const,
+          ...historySession.parse(args.request),
+        };
+  const target =
+    address.kind === 'session' ? address.sessionId : address.childSessionId;
+  if (
+    !hasDEntryAccountHttpPublication() ||
+    !sessionId ||
+    frame.rpcId !== fields.rpcId ||
+    publication.endpoint !== fields.endpoint ||
+    publication.nativeSessionId !== target ||
+    (fields.endpoint === 'session/events' &&
+      publication.parentNativeSessionId !==
+        (address.kind === 'subagent' ? address.parentSessionId : null)) ||
+    publication.identity.organizationId !== identity.organizationId ||
+    publication.identity.workspaceId !== identity.workspaceId ||
+    publication.identity.personId !== identity.personId ||
+    publication.identity.employeeInstanceId !== identity.employeeInstanceId ||
+    publication.identity.employeeVersionId !== identity.employeeVersionId ||
+    publication.identity.employeeRevision !== identity.employeeRevision
+  )
+    throw new DataAccessError('authorization_denied');
+  input.signal.throwIfAborted();
+  bindDEntryAccountHttpPublication({
+    organizationId: identity.organizationId,
+    personId: identity.personId,
+    workspaceId: identity.workspaceId,
+    loginSessionId: sessionId,
+    sources: [
+      {
+        employeeInstanceId: identity.employeeInstanceId,
+        employeeVersionId: identity.employeeVersionId,
+        employeeRevision: identity.employeeRevision,
+        threadId: publication.identity.threadId,
+      },
+    ],
+    pageHistory: publication,
+    modelDisclosure: publication.modelDisclosure,
+  });
+  return JSON.stringify(frame);
+}
 const directoryEmployee = z.object({ id: UuidSchema, workspaceId: UuidSchema });
 const catalogReply = z.object({
   type: z.literal('server-response'),
@@ -39,8 +139,16 @@ const catalogReply = z.object({
 });
 const scheduleActionTarget = z.object({
   args: z.object({
-    request: z.object({ id: z.string().min(1), sessionId: z.string().min(1) }),
+    request: z.object({ id: z.string().min(1) }),
   }),
+});
+const scheduleActionReply = z.object({
+  type: z.literal('server-response'),
+  rpcId: z.string(),
+  result: z.discriminatedUnion('ok', [
+    z.object({ ok: z.literal(false) }),
+    z.object({ ok: z.literal(true), value: z.object({ id: z.string() }) }),
+  ]),
 });
 
 function scheduleEmployeeId(id: string, local: string) {
@@ -85,9 +193,18 @@ async function authorizeSchedulePublication(
     }
   } else {
     const { request } = scheduleActionTarget.parse(fields.payload).args;
-    const employee = scheduleEmployeeId(request.id, local);
-    if (employee !== scheduleEmployeeId(request.sessionId, local))
+    const reply = scheduleActionReply.safeParse(
+      JSON.parse(new TextDecoder().decode(bytes)),
+    );
+    // V2 requests name the task alone. Worker proves its fixed Session before
+    // dispatch. Bind the returned task to the request before checking its owner.
+    if (
+      !reply.success ||
+      reply.data.rpcId !== fields.rpcId ||
+      (reply.data.result.ok && reply.data.result.value.id !== request.id)
+    )
       throw new DataAccessError('authorization_denied');
+    const employee = scheduleEmployeeId(request.id, local);
     if (employee !== local) required.set(employee, undefined);
   }
   const { actor, organizationId, sessionId } = input.context;
@@ -160,10 +277,15 @@ export async function POST(request: Request) {
       ['session/create', 'session/fork'].includes(fields.endpoint) &&
       registeredThread &&
       decodeDEntryRegisteredThread(registeredThread);
+    const history =
+      fields.endpoint === 'session/events' ||
+      fields.endpoint === 'session/projections';
     const body =
-      page && response.ok && scheduleMethods.has(fields.endpoint)
-        ? await authorizeSchedulePublication(response, input, fields)
-        : response.body;
+      page && response.ok && history
+        ? await claimHistoryPublication(response, input, fields)
+        : page && response.ok && scheduleMethods.has(fields.endpoint)
+          ? await authorizeSchedulePublication(response, input, fields)
+          : response.body;
     return new Response(body, {
       status: response.status,
       headers: {

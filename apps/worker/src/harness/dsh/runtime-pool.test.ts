@@ -19,7 +19,10 @@ import * as CodexSubscription from '../../codex-subscription-home.js';
 import * as NativeArtifact from '../dsh-native-artifact.js';
 import * as NativeStorage from '../dsh-native-storage.js';
 import * as CloseObserver from '../dsh-close-observer.js';
-import { PlatformEmployeeDefinitionSchema } from '@allrice/contracts';
+import {
+  DSH_INSTALLED_DISTRIBUTION,
+  PlatformEmployeeDefinitionSchema,
+} from '@allrice/contracts';
 import type * as ContractExports from '@allrice/contracts';
 import {
   employeeManifest,
@@ -654,7 +657,7 @@ it.each(['definition', 'current'] as const)(
       ),
     ).toMatchObject({
       artifactId: launch.artifactId,
-      distributionGeneration: 'dsh-0.2.1-rc.2-687f282',
+      distributionGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
       profileId: 'restricted',
     });
     expect(value.input.kernel).toEqual(before);

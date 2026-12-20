@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { getEventListeners } from 'node:events';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import { MessageId } from '@deepseek-ai/dsh-llm/brand';
+import { MessageId } from '@deepseek-ai/dsh-llm';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';

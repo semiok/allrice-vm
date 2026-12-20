@@ -137,11 +137,15 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
     }
   }, 45_000);
 
-  it('distinguishes single-turn interrupt from child-first tree drain, closes admission and does not wake on late replies', async () => {
+  it('distinguishes single-turn interrupt from complete tree drain, closes admission and does not wake on late replies', async () => {
     const hold = gate();
-    const f = await p24Fixture(async () => {
+    const f = await p24Fixture(async (request) => {
       await hold.promise;
-      return { text: 'LATE_REPLY' };
+      return {
+        text: JSON.stringify(request).includes('hold unrelated')
+          ? 'UNRELATED_LATE_REPLY'
+          : 'DRAINED_LATE_REPLY',
+      };
     });
     const c = f.launch();
     const root = randomUUID(),
@@ -193,10 +197,9 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
       expect((await c.snapshot(sibling)).live).toBe(false);
       expect((await c.snapshot(unrelated)).status).toBe('running');
       const events = (await c.snapshot(root)).observations
-        .filter((e) => e.event === 'end')
+        .filter((e) => e.event === 'dispose')
         .map((e) => e.id);
-      expect(events.indexOf(grandchild)).toBeGreaterThanOrEqual(0);
-      expect(events.indexOf(grandchild)).toBeLessThan(events.indexOf(child));
+      expect(events.sort()).toEqual([child, grandchild, sibling].sort());
       await expect(
         c.call('followup', {
           parentId: root,
@@ -204,22 +207,27 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
           text: 'late followup',
         }),
       ).rejects.toThrow();
+      const requestsAtDrain = f.requests.length;
       hold.release();
-      // The unrelated tree must still settle and wake its own parent normally.
-      // No model request may come from the drained root or its descendants.
-      await expect
-        .poll(
-          () =>
-            f.requests
-              .slice(4)
-              .filter((r) => JSON.stringify(r).includes(unrelated)).length,
-        )
-        .toBe(1);
+      // RC.4 can notify the root when its child is interrupted, before the
+      // complete drain. After the drain, only the unrelated tree may wake.
+      await expect.poll(() => f.requests.length).toBe(requestsAtDrain + 1);
       await c.call('idle', { id: other });
-      expect(f.requests.slice(4)).toHaveLength(1);
-      expect(JSON.stringify(f.requests.slice(4))).toContain(unrelated);
+      const afterDrain = f.requests.slice(requestsAtDrain);
+      expect(afterDrain).toHaveLength(1);
+      const wokenRequest = JSON.stringify(afterDrain[0]);
+      expect(wokenRequest).toContain('UNRELATED_LATE_REPLY');
+      expect(wokenRequest).not.toContain('DRAINED_LATE_REPLY');
+      expect((await c.snapshot(other)).events).toContainEqual(
+        expect.objectContaining({ type: 'assistant/message' }),
+      );
+      expect(
+        (await c.snapshot(root)).events.filter(
+          ({ type }) => type === 'assistant/message',
+        ),
+      ).toEqual([]);
       for (const id of [child, grandchild, sibling])
-        expect(JSON.stringify(f.requests.slice(4))).not.toContain(id);
+        expect(wokenRequest).not.toContain(id);
       expect((await c.snapshot(root)).status).toBe('idle');
       await c.close();
       expect(await f.logs()).not.toContain('late followup');
@@ -252,6 +260,7 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
         id: child,
         text: 'DURABLE_FIRST_PROMPT',
       });
+      await c.call('flush', { id: root });
       await expect.poll(() => f.requests.length).toBe(2);
       const accepted = await c.call('followup', {
         parentId: root,
@@ -274,7 +283,7 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
       await c.call('ready');
       await c.call('resume', { id: root });
       expect(f.requests).toHaveLength(2);
-      await c.call('followup', {
+      const recovery = await c.call('followup', {
         parentId: root,
         id: child,
         text: 'EXPLICIT_RECOVERY_PROMPT',
@@ -285,15 +294,17 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
         );
       await expect
         .poll(() => childRequests().length, { timeout: 15_000 })
-        .toBe(3);
-      expect(JSON.stringify(childRequests()[1])).toContain(
-        'CHECKPOINTED_QUEUED_INPUT',
+        .toBe(2);
+      const recoveredRequest = JSON.stringify(childRequests()[1]);
+      const earlier = recoveredRequest.indexOf('CHECKPOINTED_QUEUED_INPUT');
+      const later = recoveredRequest.indexOf('EXPLICIT_RECOVERY_PROMPT');
+      expect(earlier).toBeGreaterThanOrEqual(0);
+      expect(later).toBeGreaterThan(earlier);
+      expect(recoveredRequest.match(/CHECKPOINTED_QUEUED_INPUT/g)).toHaveLength(
+        1,
       );
-      expect(JSON.stringify(childRequests()[1])).not.toContain(
-        'EXPLICIT_RECOVERY_PROMPT',
-      );
-      expect(JSON.stringify(childRequests()[2])).toContain(
-        'EXPLICIT_RECOVERY_PROMPT',
+      expect(recoveredRequest.match(/EXPLICIT_RECOVERY_PROMPT/g)).toHaveLength(
+        1,
       );
       await c.close();
       const adopted = (await f.logs())
@@ -304,6 +315,15 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
             line.includes(String(accepted.messageId)),
         );
       expect(adopted).toHaveLength(1);
+      expect(
+        (await f.logs())
+          .split('\n')
+          .filter(
+            (line) =>
+              line.includes('"type":"user/message"') &&
+              line.includes(String(recovery.messageId)),
+          ),
+      ).toHaveLength(1);
       expect(await f.logs()).toContain('"policy":"never"');
     } finally {
       hold.release();
@@ -332,6 +352,7 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
         id: child,
         text: 'Persisted first prompt.',
       });
+      await c.call('flush', { id: root });
       await expect.poll(() => f.requests.length).toBe(2);
       await c.call('flush', { id: child });
       const accepted = await c.call('followup', {

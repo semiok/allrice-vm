@@ -20,6 +20,7 @@ export type AccountNativeModelGuest = Pick<
   | 'readNativeAttemptFor'
   | 'readScheduleCatalog'
   | 'readScheduleDelivery'
+  | 'readScheduleDeliveries'
   | 'readManagedModelImageFor'
 > & {
   readonly revoked: AbortSignal;

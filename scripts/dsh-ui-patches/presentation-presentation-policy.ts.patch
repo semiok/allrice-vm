@@ -1,14 +1,63 @@
 --- a/packages/client/ui-chat/src/client/presentation-policy.ts
 +++ b/packages/client/ui-chat/src/client/presentation-policy.ts
-@@ -1,8 +1,9 @@
- /** Chat presentation derived from Host-backed detail and collapse timing. */
- 
+@@ -2,6 +2,7 @@
+
  import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 -import type { CollapseTiming, TranscriptViewMode } from '../chat-settings.ts'
 -export { COLLAPSE_TIMINGS, type CollapseTiming } from '../chat-settings.ts'
 +import type { TranscriptViewMode } from '@deepseek-ai/dsh-client-ui-chat/client'
 +export const COLLAPSE_TIMINGS = ['completion', 'next-input'] as const
 +export type CollapseTiming = typeof COLLAPSE_TIMINGS[number]
- 
+
  /** Presentation capabilities that one work-details mode enables. */
- export interface ChatPresentationPolicy {
+@@ -11,4 +12,6 @@
+   /** Saved collapse timing; completion retains the default immediate folding and scrolling. */
+   readonly collapseTiming: CollapseTiming
++  readonly foldedReplies: 'all'
++  readonly programCallsOpen: boolean
+   /** Whether a normally completed Turn folds its process rows behind the whole-Turn control. */
+   readonly foldCompletedTurns: boolean
+@@ -21,5 +24,5 @@
+ }
+
+-const POLICIES: Readonly<Record<TranscriptViewMode, Omit<ChatPresentationPolicy, 'collapseTiming'>>> = {
++const POLICIES: Readonly<Record<TranscriptViewMode, Omit<ChatPresentationPolicy, 'collapseTiming' | 'foldedReplies'>>> = {
+   compact: {
+     mode: 'compact',
+@@ -28,4 +31,5 @@
+     liveProcessDetail: false,
+     settledReasoningPreview: false,
++    programCallsOpen: false,
+   },
+   standard: {
+@@ -35,4 +39,5 @@
+     liveProcessDetail: true,
+     settledReasoningPreview: true,
++    programCallsOpen: false,
+   },
+   detailed: {
+@@ -42,4 +47,5 @@
+     liveProcessDetail: true,
+     settledReasoningPreview: true,
++    programCallsOpen: false,
+   },
+   verbose: {
+@@ -49,4 +55,5 @@
+     liveProcessDetail: false,
+     settledReasoningPreview: true,
++    programCallsOpen: true,
+   },
+ }
+@@ -54,8 +61,8 @@
+ function withTiming(collapseTiming: CollapseTiming): Readonly<Record<TranscriptViewMode, ChatPresentationPolicy>> {
+   return {
+-    compact: { ...POLICIES.compact, collapseTiming },
+-    standard: { ...POLICIES.standard, collapseTiming },
+-    detailed: { ...POLICIES.detailed, collapseTiming },
+-    verbose: { ...POLICIES.verbose, collapseTiming },
++    compact: { ...POLICIES.compact, collapseTiming, foldedReplies: 'all' },
++    standard: { ...POLICIES.standard, collapseTiming, foldedReplies: 'all' },
++    detailed: { ...POLICIES.detailed, collapseTiming, foldedReplies: 'all' },
++    verbose: { ...POLICIES.verbose, collapseTiming, foldedReplies: 'all' },
+   }
+ }

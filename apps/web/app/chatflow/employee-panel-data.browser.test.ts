@@ -100,7 +100,8 @@ suite(
     beforeAll(async () => {
       await mkdir(output, { recursive: true });
       const require = createRequire(import.meta.url);
-      const { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const { build } =
+        await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
       const built = await build({
         absWorkingDir: process.cwd(),
         entryPoints: [
@@ -441,7 +442,9 @@ suite(
           const metrics = await loading.evaluate((node) => {
             const rect = node.getBoundingClientRect();
             const label = node.lastElementChild!.getBoundingClientRect();
-            const spinner = node.querySelector('svg')!.getBoundingClientRect();
+            const spinner = node
+              .querySelector('[data-state="ongoing"]')!
+              .getBoundingClientRect();
             const style = getComputedStyle(node);
             return {
               height: rect.height,
@@ -2037,8 +2040,8 @@ suite(
       }, 120_000);
 
     it('enforces Section 4.2 cache-revocation convergence across mounted files, preview, deep-link, download, hidden materials, and denied scopes', async () => {
-      const require = createRequire(import.meta.url);
-      const { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const { build } =
+        await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
       const built = await build({
         absWorkingDir: process.cwd(),
         entryPoints: [

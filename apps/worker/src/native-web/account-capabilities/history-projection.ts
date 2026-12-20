@@ -313,7 +313,11 @@ export function projectAccountBrandMediaRequest(
             ({ name }) => name !== brandMediaContextName,
           );
           if (sections.length === snapshot.length) return [message];
-          const projection = { ...message.source, sections };
+          const projection = {
+            kind: 'runtime-context',
+            form: 'snapshot',
+            sections,
+          } as const;
           return sections.length
             ? [
                 {

@@ -1022,8 +1022,8 @@ integration(
       );
       dshCss = cssParts.join('\n');
 
-      const require = createRequire(import.meta.url);
-      const { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const { build } =
+        await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
       const fixtureEntry = resolve(
         'apps/web/test/science-review-board-e2e-page.tsx',
       );
@@ -1076,7 +1076,7 @@ integration(
       });
       const js = built.outputFiles.find((f: { path: string }) =>
         f.path.endsWith('/science-review-board-e2e-page.js'),
-      ).contents;
+      )!.contents;
       const bundleCss =
         built.outputFiles.find((f: { path: string }) =>
           f.path.endsWith('/science-review-board-e2e-page.css'),

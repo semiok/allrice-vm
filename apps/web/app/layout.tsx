@@ -10,6 +10,7 @@ import './styles/auth.css';
 import './styles/focus.css';
 
 import { ThemeController } from '../components/theme/theme-controller';
+import { DshIconSprite } from '../components/theme/dsh-icon-sprite';
 import { FocusController } from '../components/theme/focus-controller';
 import { readFrameworkRolloutPolicy } from '../lib/framework/rollout';
 import { themeScript } from '../lib/theme/theme-script';
@@ -75,6 +76,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       </head>
       <body suppressHydrationWarning>
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
+        <DshIconSprite />
         <ThemeController />
         <FocusController />
         {children}

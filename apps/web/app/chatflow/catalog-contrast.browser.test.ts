@@ -21,8 +21,8 @@ const root = fileURLToPath(new URL('../../../../', import.meta.url));
 suite('muted words stay readable in both themes', { timeout: 60_000 }, () => {
   let browser: Browser, server: Server, origin: string;
   beforeAll(async () => {
-    const require = createRequire(resolve(root, 'package.json'));
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const result = await build({
       entryPoints: [resolve(root, 'apps/web/test/catalog-contrast-page.tsx')],
       bundle: true,
@@ -359,9 +359,9 @@ suite('muted words stay readable in both themes', { timeout: 60_000 }, () => {
         const panel = page.locator(`[role="tabpanel"][id="${controls}"]`);
         expect(await panel.count()).toBe(1);
         expect(await panel.getAttribute('aria-labelledby')).toBe(tabId);
-        expect(
-          await panel.evaluate((node) => node.hasAttribute('hidden')),
-        ).toBe(name !== selected);
+        await expect
+          .poll(() => panel.evaluate((node) => node.hasAttribute('hidden')))
+          .toBe(name !== selected);
       }
     };
     await verifyFileTabs('全部');

@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { UuidSchema } from './common.ts';
+import { DEntryIdentitySchema } from './d-entry.ts';
 import {
   dEntryModelDisclosureProofSchema,
   type modelSourceHistoryProofSchema,
@@ -50,6 +52,36 @@ export const DEntryModelDisclosureSchema = z
   );
 
 export type DEntryModelDisclosure = z.infer<typeof DEntryModelDisclosureSchema>;
+
+/** Custody for one decoded Page history response, forwarded internally only. */
+export const DEntryPageHistoryPublicationSchema = z
+  .strictObject({
+    endpoint: z.enum(['session/events', 'session/projections']),
+    identity: DEntryIdentitySchema.extend({ threadId: UuidSchema }),
+    vmId: UuidSchema,
+    instanceId: UuidSchema,
+    leaseEpoch: z.int().nonnegative(),
+    rootNativeSessionId: z.string().min(1),
+    rootOriginDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
+    rootBindingRef: UuidSchema,
+    nativeSessionId: z.string().min(1),
+    parentNativeSessionId: z.string().min(1).nullable(),
+    modelDisclosure: DEntryModelDisclosureSchema.optional(),
+  })
+  .refine(
+    ({
+      rootNativeSessionId,
+      nativeSessionId,
+      parentNativeSessionId,
+      modelDisclosure,
+    }) =>
+      (nativeSessionId === rootNativeSessionId
+        ? parentNativeSessionId === null
+        : parentNativeSessionId !== null &&
+          parentNativeSessionId !== nativeSessionId) &&
+      (modelDisclosure === undefined ||
+        modelDisclosure.sourceNativeSessionId === nativeSessionId),
+  );
 export type DEntryModelLiveOpening = {
   attemptId: string;
   startedAfterSeq: number;
@@ -65,8 +97,15 @@ const wireAttempt = z.looseObject({
   attemptId: z.string(),
   stream: z.array(z.json()),
 });
+export const dEntryProjectionChanges = z
+  .array(z.strictObject({ key: z.string().min(1), val: z.json() }))
+  .min(1)
+  .refine(
+    (changes) => new Set(changes.map(({ key }) => key)).size === changes.length,
+  );
 const wireHistory = z.looseObject({
   records: z.array(wireRecord).optional(),
+  changes: dEntryProjectionChanges.optional(),
   assistantStream: z
     .looseObject({ activeAttempt: wireAttempt.optional() })
     .optional(),
@@ -181,6 +220,24 @@ export function projectDEntryModelHistory(
   )
     throw Error('Missing native history positions');
   if (page.type === 'projection' && projections.size) {
+    if (page.changes) {
+      if (
+        [...projections.keys()].some(
+          (key) => !page.changes!.some((change) => change.key === key),
+        )
+      )
+        throw Error('Missing native projection target');
+      return {
+        ...page,
+        changes: page.changes.map(({ key, val }) => {
+          const entries = projections.get(key as DEntryModelProjectionPath[0]);
+          return {
+            key,
+            val: entries ? omitProjectionEntries(val, entries) : val,
+          };
+        }),
+      };
+    }
     const [key, entries] = projections.entries().next().value!;
     if (projections.size !== 1 || key !== page.key)
       throw Error('Missing native projection target');

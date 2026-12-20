@@ -82,9 +82,15 @@ type ConversationSendServiceLike = {
     attachmentIds: readonly string[],
     mode: 'queue' | 'steer',
     signal?: AbortSignal,
+    accept?: () => void,
   ): Promise<{ kind: 'success' | 'error'; text?: string }>;
   resolveDraftAttachments?(ids: readonly string[]): readonly unknown[];
   releaseDraftAttachments?(attachments: readonly unknown[]): void;
+};
+
+type SubmissionObserver = {
+  begin(id: string): void;
+  prompt?(settled: Promise<unknown>): void;
 };
 
 export type SessionTaskQueueRefreshHandle = Readonly<{
@@ -114,7 +120,7 @@ export function bindCancelledQueuedPromptConvergence(
     selection: EmployeeAccountSelection;
     queueReady?: WeakSet<AccountWorkbenchRoot>;
   },
-  submissionObservers?: WeakMap<AbortSignal, (requestId: string) => void>,
+  submissionObservers?: WeakMap<AbortSignal, SubmissionObserver>,
 ) {
   ctx.inject(['conversation', 'remote.session'], (scope) => {
     const conversation = scope.get('conversation') as
@@ -184,6 +190,7 @@ export function bindCancelledQueuedPromptConvergence(
       attachmentIds,
       mode,
       signal,
+      accept,
     ) {
       const sessionId =
         typeof session.sessionId === 'string' ? session.sessionId : undefined;
@@ -206,6 +213,8 @@ export function bindCancelledQueuedPromptConvergence(
       if (track && root && first?.queueReady && !first.queueReady.has(root))
         return { kind: 'error', text: '正在核对首条消息，请稍候。' };
       let submissionHandle: SubmissionHandleLike | undefined;
+      let promptStarted = false;
+      const observer = signal && submissionObservers?.get(signal);
       let burstRequestId: string | undefined;
       let shouldBurst = true;
       const trackedSession = new Proxy(session, {
@@ -218,7 +227,7 @@ export function bindCancelledQueuedPromptConvergence(
                 handle.abandon();
                 throw Error('正在核对首条消息，请稍候。');
               }
-              if (signal) submissionObservers?.get(signal)?.(handle.requestId);
+              observer?.begin(handle.requestId);
               activeSendRequests.add(handle.requestId);
               const snapshot =
                 typeof target.getSnapshot === 'function'
@@ -235,7 +244,8 @@ export function bindCancelledQueuedPromptConvergence(
               return {
                 requestId: handle.requestId,
                 abandon() {
-                  activeSendRequests.delete(handle.requestId);
+                  if (!promptStarted)
+                    activeSendRequests.delete(handle.requestId);
                   if (sessionId) {
                     refreshers
                       ?.get(sessionId)
@@ -256,8 +266,11 @@ export function bindCancelledQueuedPromptConvergence(
                 burstRequestId = requestId;
                 refreshers?.get(sessionId)?.scheduleEnqueueBurst(requestId);
               }
+              promptStarted = true;
               try {
-                return await target.prompt(...promptArgs);
+                const dispatched = target.prompt(...promptArgs);
+                observer?.prompt?.(dispatched);
+                return await dispatched;
               } catch (error) {
                 if (error instanceof CancelledQueuedPromptError) {
                   submissionHandle?.abandon();
@@ -282,6 +295,7 @@ export function bindCancelledQueuedPromptConvergence(
           attachmentIds,
           mode,
           signal,
+          accept,
         );
         if (
           track &&
@@ -313,7 +327,7 @@ export function bindCancelledQueuedPromptConvergence(
           return { kind: 'success' };
         throw error;
       } finally {
-        if (submissionHandle)
+        if (submissionHandle && !promptStarted)
           activeSendRequests.delete(submissionHandle.requestId);
         if (sessionId) {
           const handle = refreshers?.get(sessionId);
@@ -382,7 +396,7 @@ export function bindEmployeeAccountTaskQueue(
   const refreshers = new Map<string, SessionTaskQueueRefreshHandle>();
   const queueReady = new WeakSet<AccountWorkbenchRoot>();
   const queueReadyListeners = new Set<() => void>();
-  const submissionObservers = new WeakMap<AbortSignal, (id: string) => void>();
+  const submissionObservers = new WeakMap<AbortSignal, SubmissionObserver>();
   bindCancelledQueuedPromptConvergence(
     ctx,
     refreshers,
@@ -708,6 +722,22 @@ export function bindEmployeeAccountTaskQueue(
                 >
                   核对状态
                 </Button>
+                {active && firstPrompt && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      void firstPrompt.reconcile(
+                        active.root,
+                        active.signal,
+                        true,
+                      )
+                    }
+                  >
+                    撤销尚未受理的提交
+                  </Button>
+                )}
               </StatusNotice>
             )}
           </FirstPromptDisplay>
@@ -777,8 +807,12 @@ export function bindEmployeeAccountTaskQueue(
     ),
   );
   return {
-    observeSubmission(signal: AbortSignal, report: (id: string) => void) {
-      submissionObservers.set(signal, report);
+    observeSubmission(
+      signal: AbortSignal,
+      begin: SubmissionObserver['begin'],
+      prompt: SubmissionObserver['prompt'],
+    ) {
+      submissionObservers.set(signal, { begin, prompt });
     },
     ready(root: AccountWorkbenchRoot) {
       return !firstPrompt || queueReady.has(root);

@@ -38,6 +38,8 @@ import { dEntrySessionTitleChannel } from './d-entry-authority-channel.ts';
 import { nativePromptAccepted } from './d-entry-first-prompt.ts';
 import {
   accountThreadOnPurgedPriorDisk,
+  accountThreadRootOnDisk,
+  accountThreadRootRecorded,
   requireDEntryNativeIdentity,
   resolveDEntryIdentity,
 } from './d-entry.ts';
@@ -48,6 +50,7 @@ import {
   readCurrentEmployeeBindingTargets,
   resolveEmployeeSessionInstance,
 } from './employees/employee-instances.ts';
+import { readPersonAutomationRosterInTransaction } from './employees/native-web-roster.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { readPersonVmWakeRoster } from './capabilities/person-vm-scheduled-wake.ts';
 import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
@@ -1813,6 +1816,98 @@ async function findPageRoot(
       ...(includeTitle &&
         typeof row.title === 'string' && { sessionTitle: row.title }),
     }
+  );
+}
+
+/** Schedule catalog discovery intersects one batched set of native addresses
+ * with current login, release, employee, business root and disk authority. */
+export async function readDEntryPageScheduleRoster(
+  context: RequestContext,
+  signal: AbortSignal,
+  options?: {
+    vmId: string;
+    sessions: readonly { employeeId: string; nativeSessionId: string }[];
+  },
+) {
+  if (!context.sessionId || context.actor.type !== 'user') return deny();
+  const owner = {
+    personId: context.actor.id,
+    organizationId: context.organizationId,
+  };
+  return withDatabaseShortRead(
+    signal,
+    async (tx) => {
+      if (!(await readDEntryOrganizationRelease(owner, tx)).released)
+        return deny();
+      const roster = await readPersonAutomationRosterInTransaction(
+        context,
+        signal,
+        tx,
+      );
+      const byEmployee = new Map(
+        roster.map(({ identity }) => [identity.employeeInstanceId, identity]),
+      );
+      const roots = new Map<
+        string,
+        ReturnType<typeof projectPin> & { sessionTitle: string }
+      >();
+      if (!options?.sessions.length) return { roster, roots };
+      const rows = await tx<
+        {
+          id: string;
+          title: string;
+          workspace_id: string;
+          employee_id: string;
+          native_id: string;
+          root: unknown;
+        }[]
+      >`
+      select s.id,s.title,s.d_entry_native_root as root,
+        s.workspace_id,wanted.employee_id,wanted.native_id
+      from jsonb_to_recordset(${tx.json(
+        options.sessions.map(({ employeeId, nativeSessionId }) => ({
+          employee_id: employeeId,
+          native_id: nativeSessionId,
+        })),
+      )}::jsonb) wanted(employee_id uuid,native_id text)
+      join allrice_chat_sessions s on coalesce(s.employee_instance_id,s.employee_assignment_id)=wanted.employee_id
+        and s.d_entry_native_root->>'nativeSessionId'=wanted.native_id
+      join person_virtual_machines v on v.person_id=s.owner_id
+        and v.organization_id=s.organization_id and v.vm_id=${options.vmId}
+        and v.disk_retained and v.phase<>'deleted'
+      where s.organization_id=${owner.organizationId} and s.owner_id=${owner.personId}
+        and s.visibility='private' and s.execution_generation='4.0' and s.archived_at is null
+        and s.d_entry_native_root#>>'{host,binding,vmId}'=v.vm_id::text
+        and (${accountThreadRootOnDisk(tx)} or not ${accountThreadRootRecorded(tx)})`;
+      for (const {
+        id,
+        title,
+        workspace_id,
+        employee_id,
+        native_id,
+        root,
+      } of rows) {
+        const identity = byEmployee.get(employee_id);
+        if (!identity || identity.workspaceId !== workspace_id) continue;
+        const pin = projectPin(root, { ...identity, threadId: id });
+        if (pin.rootNativeSessionId !== native_id || pin.vmId !== options.vmId)
+          return deny();
+        assertDEntryBirthGeneration(
+          resolveDEntryNativeBirthDigest(
+            { ...pin.identity, vmId: pin.vmId },
+            pin.rootOriginDigest,
+            pinSchema.parse(root).birthArtifact,
+          )?.birthGeneration,
+        );
+        const key = JSON.stringify([employee_id, native_id]);
+        if (roots.has(key)) return deny();
+        roots.set(key, { ...pin, sessionTitle: title });
+      }
+      signal.throwIfAborted();
+      return { roster, roots };
+    },
+    getDatabase(),
+    { repeatableRead: true },
   );
 }
 

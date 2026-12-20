@@ -100,7 +100,11 @@ suite('outbound approval migration through the global CLI (PostgreSQL)', () => {
       ],
       {
         cwd: repository,
-        env: { ...process.env, APPLIED_FIXTURE: appliedFile },
+        env: {
+          ...process.env,
+          HOME: join(temporary, 'deploy-home'),
+          APPLIED_FIXTURE: appliedFile,
+        },
         timeout: 15_000,
       },
     );
@@ -121,6 +125,12 @@ suite('outbound approval migration through the global CLI (PostgreSQL)', () => {
     );
     previousRelease = join(temporary, 'previous');
     currentGateRelease = join(temporary, 'current-gate');
+    const releaseNode = join(
+      temporary,
+      'deploy-home/.local/opt/node-24.22.3/bin',
+    );
+    await mkdir(releaseNode, { recursive: true });
+    await symlink(process.execPath, join(releaseNode, 'node'));
     // The current runner builds the old ledger from a pre-0252 migration
     // directory without inserting synthetic applied rows.
     const previousDatabase = join(previousRelease, 'packages/database');
@@ -153,7 +163,10 @@ suite('outbound approval migration through the global CLI (PostgreSQL)', () => {
       await mkdir(join(release, 'packages/database/dist'), {
         recursive: true,
       });
-      await writeFile(join(release, 'package.json'), '{"type":"module"}\n');
+      await writeFile(
+        join(release, 'package.json'),
+        '{"type":"module","engines":{"node":">=24.22.3"}}\n',
+      );
       // The compatibility module's archived-name contract is unchanged. Supply
       // its actual list in the built layout the deployment function imports.
       await writeFile(

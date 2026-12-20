@@ -30,11 +30,16 @@ it('scopes in-memory references to their model stream and honors the native targ
     await context.plugin(images.plugin).await();
     const store = context.attachments;
     async function* operation(): AsyncIterable<StreamChunk> {
-      const target = { width: 320, height: 320, maxBytes: 8192 };
+      const target = {
+        width: 320,
+        height: 320,
+        maxImageBytes: 8192,
+        imageTargetBytes: 4096,
+      };
       const result = await store.readImageRequest(raster.ref, target, signal);
       expect(result.width).toBeLessThanOrEqual(target.width);
       expect(result.height).toBeLessThanOrEqual(target.height);
-      expect(result.data.byteLength).toBeLessThanOrEqual(target.maxBytes);
+      expect(result.data.byteLength).toBeLessThanOrEqual(target.maxImageBytes);
       expect(await sharp(result.data).metadata()).toMatchObject({
         width: result.width,
         height: result.height,

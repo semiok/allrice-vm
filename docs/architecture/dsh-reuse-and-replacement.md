@@ -8,6 +8,8 @@
 
 宿主多路由沿用同一适配条目。普通会话通过原生 `agent/request`，维护任务通过原生标题和压缩预设在准备请求前选路。宿主按组织、人和已核原生调用决定获批 provider/model，继续使用统一计量及撤权。宿主按模型能力启用 OpenAI 或 DeepSeek Responses 的托管 Search，公开 DSH 预设关闭独立 Search 并保留 Fetch。没有新增 Guest 帧或模型任务状态机。
 
+MET-309 在账号 profile 通过公开的 `SystemPrompt` 与 `ToolsService` 适配 RC.4 的工具声明和执行。原生 Loop 在异步检查前捕获 `ToolStep`。若租约检查期间，Team 或职业工具发生已授权的恢复或轮换，公开的 `ToolStep.capture()` 创建新的声明快照。公开的 `ToolsService.execute()` 用同一个快照运行对应批次。原生批次继续检查对象身份，AllRice 在模型发送和工具执行前复核当时的授权。上游提供捕获前异步核权的公开接缝后，删除这一适配。
+
 DSH 不拥有 SaaS 当前本人/企业、受管VM instance/epoch、员工release、原生根/子会话与Run/call归属，也不证明每次HTTP retry/授权刷新或跨gateway的每人8路。AllRice在host-only上下文参数位置核现权；消息/header不能选择owner。宿主逐fetch记录实际响应及独立usage；redirect不跟随，缺usage为null；provider最终合成0不能成为计费。账本只单向输出既有RuntimeRunUsage，不添加价格、套餐、余额或第二个扣费权威。
 
 模型路由首批沿用此同一接缝。Worker 默认继续走 `openai-codex`。宿主显式配置 `ALLRICE_DSH_MODEL_PROVIDER=openai` 及 `ALLRICE_DSH_OPENAI_MODEL` 才用 OpenAI API Responses，`ALLRICE_OPENAI_API_KEY` 仅注入宿主私有进程环境，变更路由以重新装配宿主生效。仅 `ALLRICE_DSH_OPENAI_WEB_SEARCH_MODEL` 与该模型完全相同时，真人对话尝试在已授权的精确 Responses POST 追加托管 `web_search`。标题和压缩仍用当前路由的原生适配器，跳过搜索。Codex 沿用原路径。
@@ -354,9 +356,15 @@ Allrice 的公开事件不含原生推理正文，因此不伪造 ReasoningRow �
 
 `patch-ledger.json` 的 `patches` 只记录当前一代 DSH 的协议扩展；每项都必须是 `protocol-extension`、指向 AllRice 自己的文件并在本页有入口。DSH 包本身不打补丁；Next 等非 DSH 补丁另行治理。
 
+MET-309 U4 统一复用 RC.4 primitives 和 dockkit 的 npm 公开 `./src/*` 导出。Next、Vitest、浏览器夹具和 UI 门禁从同一份映射读取这两个 React 入口。发行门禁核对已安装包的精确版本、公开导出和解析路径。运行中的 DSH 浏览器仍加载上游 `./client` 模块。
+
 `pnpm dsh:verify` 同时检查单代规则与本清单，并输出 `dshPackages` 和 `dshVersion`。回放场景列表仅表示已配置，不代表本命令执行过这些测试；真实回放继续由已有 CI/验收入口执行。
 
 以下条目的复核日期/版本统一继承“本轮复核”。测试路径以仓库根目录为起点。退役必须在同一 PR 删除相应旧实现、更新机器清单并留下验证结果；一项适配中的少量机制可退役，不代表它承担的整项治理责任可以删除。
+
+### `employee-preset-plugin-management-boundary`
+
+MET-309 U4 Neon R1 P0-1 和 P0-8。RC.4 会在已安装的 Web 预设内单独注册 `plugin_manager`，根级 `tool-plugin-manager` 开关只影响根级注册。员工 Profile 在公开的 `AgentPresetRegistry.register` 入口移除该工具的插件定义，再由原生服务完成加载、选择和会话生命周期。本地插件盘存保留在现有页面授权内。
 
 ### `allrice-d-entry-native-root-v1`
 

@@ -432,29 +432,29 @@ describe('Node control uses the real generated issuer over the same native Peer 
     const page = await scope.invoke(
       {
         scopeId: fixture.selected.scopeId,
-        endpoint: 'session/page',
+        endpoint: 'session/events',
         args: {
           request: {
             address: { kind: 'session', sessionId: SessionId('root') },
-            throughSeq: 0,
+            throughSeq: -1,
           },
         },
       },
       new AbortController().signal,
     );
     expect(page).toEqual({
-      endpoint: 'session/page',
-      value: { records: [], hasMore: false },
+      endpoint: 'session/events',
+      value: { cursor: -1, records: [], hasMore: false },
     });
     await expect(
       scope.invoke(
         {
           scopeId: fixture.selected.scopeId,
-          endpoint: 'session/page',
+          endpoint: 'session/events',
           args: {
             request: {
               address: { kind: 'session', sessionId: SessionId('other') },
-              throughSeq: 0,
+              throughSeq: -1,
             },
           },
         },
@@ -492,11 +492,11 @@ describe('Node control uses the real generated issuer over the same native Peer 
         scope.invoke(
           {
             scopeId: fixture.selected.scopeId,
-            endpoint: 'session/page',
+            endpoint: 'session/events',
             args: {
               request: {
                 address: { kind: 'session', sessionId: SessionId('root') },
-                throughSeq: 0,
+                throughSeq: -1,
               },
             },
           },
@@ -558,8 +558,8 @@ describe('Node control uses the real generated issuer over the same native Peer 
         holding = false;
         for (const read of reads) read.resolve();
       }
-      expect(await first).toMatchObject({ endpoint: 'session/page' });
-      expect(await second).toMatchObject({ endpoint: 'session/page' });
+      expect(await first).toMatchObject({ endpoint: 'session/events' });
+      expect(await second).toMatchObject({ endpoint: 'session/events' });
       expect(await followed).toMatchObject({
         value: {
           type: 'item',
@@ -612,11 +612,11 @@ describe('Node control uses the real generated issuer over the same native Peer 
       };
       const call = {
         scopeId: fixture.selected.scopeId,
-        endpoint: 'session/page' as const,
+        endpoint: 'session/events' as const,
         args: {
           request: {
             address: { kind: 'session' as const, sessionId: SessionId('root') },
-            throughSeq: 0,
+            throughSeq: -1,
           },
         },
       };
@@ -674,7 +674,7 @@ describe('Node control uses the real generated issuer over the same native Peer 
           { ...call, scopeId: otherIssue.scopeId },
           new AbortController().signal,
         ),
-      ).toMatchObject({ endpoint: 'session/page' });
+      ).toMatchObject({ endpoint: 'session/events' });
       await other.close();
       await fixture.control.close();
     },
@@ -751,17 +751,17 @@ describe('Node control uses the real generated issuer over the same native Peer 
       await secondScope.invoke(
         {
           scopeId: nextIssue.scopeId,
-          endpoint: 'session/page',
+          endpoint: 'session/events',
           args: {
             request: {
               address: { kind: 'session', sessionId: SessionId('root') },
-              throughSeq: 0,
+              throughSeq: -1,
             },
           },
         },
         new AbortController().signal,
       ),
-    ).toMatchObject({ endpoint: 'session/page' });
+    ).toMatchObject({ endpoint: 'session/events' });
     await second.close();
     await fixture.control.close();
   });
@@ -897,17 +897,17 @@ describe('Node control uses the real generated issuer over the same native Peer 
         await second.invoke(
           {
             scopeId: otherIssue.scopeId,
-            endpoint: 'session/page',
+            endpoint: 'session/events',
             args: {
               request: {
                 address: { kind: 'session', sessionId: SessionId('other') },
-                throughSeq: 0,
+                throughSeq: -1,
               },
             },
           },
           new AbortController().signal,
         ),
-      ).toMatchObject({ endpoint: 'session/page' });
+      ).toMatchObject({ endpoint: 'session/events' });
       await other.close();
       if (terminal === 'guest withdrawal') await fixture.control.close();
       else await fixture.control.drainLocal();
@@ -958,17 +958,17 @@ describe('Node control uses the real generated issuer over the same native Peer 
           await scope.invoke(
             {
               scopeId: fixture.selected.scopeId,
-              endpoint: 'session/page',
+              endpoint: 'session/events',
               args: {
                 request: {
                   address: { kind: 'session', sessionId: SessionId('root') },
-                  throughSeq: 0,
+                  throughSeq: -1,
                 },
               },
             },
             new AbortController().signal,
           ),
-        ).toMatchObject({ endpoint: 'session/page' });
+        ).toMatchObject({ endpoint: 'session/events' });
       }
       await activity.close();
       await observed.returned.promise;
@@ -980,17 +980,17 @@ describe('Node control uses the real generated issuer over the same native Peer 
         await otherScope.invoke(
           {
             scopeId: otherIssue.scopeId,
-            endpoint: 'session/page',
+            endpoint: 'session/events',
             args: {
               request: {
                 address: { kind: 'session', sessionId: SessionId('root') },
-                throughSeq: 0,
+                throughSeq: -1,
               },
             },
           },
           new AbortController().signal,
         ),
-      ).toMatchObject({ endpoint: 'session/page' });
+      ).toMatchObject({ endpoint: 'session/events' });
       await other.close();
       await fixture.control.close();
     },
@@ -1148,17 +1148,17 @@ describe('Node control uses the real generated issuer over the same native Peer 
         await otherScope.invoke(
           {
             scopeId: otherIssue.scopeId,
-            endpoint: 'session/page',
+            endpoint: 'session/events',
             args: {
               request: {
                 address: { kind: 'session', sessionId: SessionId('root') },
-                throughSeq: 0,
+                throughSeq: -1,
               },
             },
           },
           new AbortController().signal,
         ),
-      ).toMatchObject({ endpoint: 'session/page' });
+      ).toMatchObject({ endpoint: 'session/events' });
       await other.close();
       await fixture.control.close();
     },
@@ -1379,11 +1379,11 @@ describe('Node control uses the real generated issuer over the same native Peer 
     const request = scope.invoke(
       {
         scopeId: fixture.selected.scopeId,
-        endpoint: 'session/page',
+        endpoint: 'session/events',
         args: {
           request: {
             address: { kind: 'session', sessionId: SessionId('root') },
-            throughSeq: 0,
+            throughSeq: -1,
           },
         },
       },

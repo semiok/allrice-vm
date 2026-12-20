@@ -168,7 +168,12 @@ import {
   beginCheckedFinalDeliveryExecution,
   readCheckedFinalDeliveryForExecution,
 } from '../../src/final-delivery/checked-delivery.ts';
-import { p24Fixture, gate, type ModelRequest } from '../p24/fixture.ts';
+import {
+  p24Fixture,
+  gate,
+  latestRuntimeContextSnapshot,
+  type ModelRequest,
+} from '../p24/fixture.ts';
 import {
   assistantReplies,
   assistantStreamText,
@@ -913,15 +918,7 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
         details: f.memories[0]!.details,
       };
       const current = JSON.stringify(
-        request.messages
-          .filter(
-            (message) =>
-              message.role === 'user' &&
-              JSON.stringify(message.content).includes(
-                'Current runtime context.',
-              ),
-          )
-          .at(-1),
+        latestRuntimeContextSnapshot(request.messages),
       );
       expect(current).toContain(
         `[${pin.number}] ${pair.summary}\\n  说明: ${pair.details}`,
@@ -1790,16 +1787,11 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
         ).toEqual([]);
         await assertManualFrozen?.();
         const memory = '';
-        const contexts = requests
-          .flatMap((request) => request.messages)
-          .filter(
-            (message) =>
-              message.role === 'user' &&
-              JSON.stringify(message.content).includes(
-                'Current runtime context.',
-              ),
-          );
-        const current = JSON.stringify(contexts.at(-1));
+        const current = JSON.stringify(
+          latestRuntimeContextSnapshot(
+            requests.flatMap((request) => request.messages),
+          ),
+        );
         for (const literal of [frozenDocs.persona!, frozenDocs.user, memory])
           expect(current).toContain(JSON.stringify(literal).slice(1, -1));
         expect(current).not.toContain('TASK_MEMORY_KEEP');
@@ -2934,15 +2926,7 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
             request.messages.filter((message) => message.role === 'system'),
           ).toEqual(system);
           const current = JSON.stringify(
-            request.messages
-              .filter(
-                (message) =>
-                  message.role === 'user' &&
-                  JSON.stringify(message.content).includes(
-                    'Current runtime context.',
-                  ),
-              )
-              .at(-1),
+            latestRuntimeContextSnapshot(request.messages),
           );
           for (const document of Object.values(documents))
             expect(current).toContain(JSON.stringify(document).slice(1, -1));

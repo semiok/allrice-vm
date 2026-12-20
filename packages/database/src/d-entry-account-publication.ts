@@ -1,11 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import {
   BrandMediaWorkspaceBootstrapInputSchema,
   BrandMediaWorkspaceBootstrapResultSchema,
   DEntryAccountWorkbenchRootSchema,
   DEntryModelDisclosureSchema,
+  DEntryPageHistoryPublicationSchema,
   hasDEntryPersonRelease,
   selectDEntryGeneration,
   type DEntryAccountDirectory,
@@ -42,6 +44,7 @@ import {
   readDEntryAccountModelSelection,
 } from './d-entry-account-model-selection.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import { readLockedDEntryNativeRootPin } from './d-entry-native-root.ts';
 import {
   matchesSkillDispatchFence,
   SkillAuthorityError,
@@ -143,6 +146,7 @@ export const DEntryAccountPublicationSchema = z.strictObject({
 // Worker header or native socket frame.
 const DEntryAccountHttpPublicationSchema =
   DEntryAccountPublicationSchema.extend({
+    pageHistory: DEntryPageHistoryPublicationSchema.optional(),
     scienceCitation: z
       .strictObject({
         employeeInstanceId: UuidSchema,
@@ -715,6 +719,7 @@ export async function authorizeDEntryAccountPreviewTransaction(
 async function lockSources(
   tx: TransactionSql,
   scope: DEntryAccountPublication,
+  pageHistory = false,
 ) {
   const { organizationId, workspaceId, personId, sources, owner } = scope;
   if (!sources.length) return;
@@ -808,11 +813,14 @@ async function lockSources(
       select (select bool_and(status='active') from catalog) is true
         and (select coalesce(bool_and(active),true) from deployments) as eligible
     ), bindings as materialized (
-      select s.id,s.employee_instance_id,s.archived_at from allrice_chat_sessions s
+      select s.id,
+        ${pageHistory ? tx`coalesce(s.employee_instance_id,s.employee_assignment_id)` : tx`s.employee_instance_id`}
+          as employee_instance_id,s.archived_at
+      from allrice_chat_sessions s
       where (select eligible from admission)
         and s.id=any(${threadIds}::uuid[]) and s.organization_id=${organizationId}
         and s.workspace_id=${workspaceId} and s.owner_id=${personId}
-        and s.visibility='private' and s.execution_generation='4.0'
+        and (${pageHistory} or s.visibility='private') and s.execution_generation='4.0'
       order by s.id for share of s
     )
     select admission.eligible,bindings.id,bindings.employee_instance_id,bindings.archived_at
@@ -988,7 +996,24 @@ export async function publishDEntryAccountOutput(
     scope.portalExpiresAt !== undefined && Date.now() >= scope.portalExpiresAt;
   const { organizationId, workspaceId, personId, owner, brandMedia } = scope;
   const { delegation, delegationTeam, sources } = scope;
+  const pageHistory = scope.pageHistory;
   const citation = scope.scienceCitation;
+  if (
+    pageHistory &&
+    (owner ||
+      citation ||
+      delegation ||
+      brandMedia ||
+      sources.length !== 1 ||
+      pageHistory.identity.organizationId !== organizationId ||
+      pageHistory.identity.personId !== personId ||
+      pageHistory.identity.workspaceId !== workspaceId ||
+      pageHistory.identity.threadId !== sources[0]?.threadId ||
+      pageHistory.identity.employeeInstanceId !==
+        sources[0]?.employeeInstanceId ||
+      !isDeepStrictEqual(scope.modelDisclosure, pageHistory.modelDisclosure))
+  )
+    return deny();
   if (
     citation &&
     (owner ||
@@ -1092,6 +1117,13 @@ export async function publishDEntryAccountOutput(
               timing.hostPinMs =
                 (timing.hostPinMs ?? 0) + performance.now() - pinStarted;
           });
+      } else if (pageHistory) {
+        const [vm] = await tx`select vm_id from person_virtual_machines
+          where organization_id=${organizationId} and person_id=${personId}
+            and vm_id=${pageHistory.vmId} and instance_id=${pageHistory.instanceId}
+            and lease_epoch=${pageHistory.leaseEpoch} and phase='running'
+            and lease_owner is null for share nowait`;
+        if (!vm) return deny();
       } else if (!citation) {
         await assertDEntryCutoverAdmission(tx, 'account', active);
       }
@@ -1325,7 +1357,7 @@ export async function publishDEntryAccountOutput(
               workspaceIds,
               checkFreeze,
             )
-          : lockSources(tx, scope);
+          : lockSources(tx, scope, pageHistory !== undefined);
       const issue = await pins.catch((error: unknown) => {
         if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
         throw error;
@@ -1376,7 +1408,55 @@ export async function publishDEntryAccountOutput(
           throw new DEntryAccountPublicationSourceDenied();
       }
       let checkModelDisclosure: (() => boolean[]) | undefined;
-      if (scope.modelDisclosure) {
+      if (pageHistory) {
+        const pin = await readLockedDEntryNativeRootPin(
+          tx,
+          pageHistory.identity,
+        );
+        if (
+          !pin ||
+          pin.vmId !== pageHistory.vmId ||
+          pin.rootNativeSessionId !== pageHistory.rootNativeSessionId ||
+          pin.rootOriginDigest !== pageHistory.rootOriginDigest ||
+          pin.rootBindingRef !== pageHistory.rootBindingRef
+        )
+          return deny();
+        if (pageHistory.modelDisclosure) {
+          if (
+            pageHistory.modelDisclosure.sourceNativeSessionId !==
+            pageHistory.nativeSessionId
+          )
+            return deny();
+          const [host] = await tx<{ generation: string }[]>`
+            select generation from allrice_d_entry_account_hosts
+            where organization_id=${organizationId} and person_id=${personId}
+              and vm_id=${pageHistory.vmId} and instance_id=${pageHistory.instanceId}
+              and lease_epoch=${pageHistory.leaseEpoch} and phase='running'
+              and job_id is not null for share nowait`;
+          if (!host) return deny();
+          checkModelDisclosure = await lockDEntryModelDisclosure(
+            tx,
+            {
+              organizationId,
+              personId,
+              vmId: pageHistory.vmId,
+              instanceId: pageHistory.instanceId,
+              leaseEpoch: pageHistory.leaseEpoch,
+              generation: host.generation,
+            },
+            scope.loginSessionId,
+            {
+              employeeInstanceId: pageHistory.identity.employeeInstanceId,
+              workspaceId,
+              threadId: pageHistory.identity.threadId,
+              nativeSessionId: pageHistory.rootNativeSessionId,
+            },
+            pageHistory.modelDisclosure,
+            active,
+            login.publishBefore,
+          );
+        }
+      } else if (scope.modelDisclosure) {
         const { sourceNativeSessionId } = scope.modelDisclosure;
         const source = targets.find(
           ({ nativeSessionId, directSubagentIds }) =>

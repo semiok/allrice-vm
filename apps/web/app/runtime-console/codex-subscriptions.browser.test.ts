@@ -8,8 +8,8 @@ const suite =
     : describe.skip;
 suite('Codex subscription account controls', () => {
   it('labels both slots, explicitly activates one or neither, and keeps authorization separate', async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const built = await build({
       entryPoints: ['apps/web/test/codex-subscriptions-page.tsx'],
       bundle: true,
@@ -32,7 +32,7 @@ suite('Codex subscription account controls', () => {
         js || css
           ? built.outputFiles.find((f: { path: string }) =>
               f.path.endsWith(css ? '.css' : '.js'),
-            ).contents
+            )!.contents
           : '<html><head><meta charset="utf-8"><link rel="stylesheet" href="/app.css"></head><body style="padding:24px;font-family:system-ui;background:#181b20;color:white"><div id="root"></div><script src="/app.js"></script></body></html>',
       );
     });

@@ -54,6 +54,25 @@ function withManagedSearchLimits(schema) {
   };
 }
 
+export function limitManagedSearchRequest(request) {
+  if (!request.tools && !request.toolHistory) return request;
+  const history = request.toolHistory;
+  return {
+    ...request,
+    ...(request.tools && { tools: request.tools.map(withManagedSearchLimits) }),
+    ...(history && {
+      toolHistory: {
+        ...history,
+        tools: history.tools.map(withManagedSearchLimits),
+        updates: history.updates.map((update) => ({
+          ...update,
+          additions: update.additions.map(withManagedSearchLimits),
+        })),
+      },
+    }),
+  };
+}
+
 /** One proof per invocation of the native provider, owned by its tool body. */
 export function observeManagedSearchCalls(
   scope,
@@ -63,17 +82,6 @@ export function observeManagedSearchCalls(
   readBrandMediaGrant,
 ) {
   const pending = new Map();
-  scope.on(
-    'system-prompt/assemble',
-    async (_assembly, _context, next) => {
-      const assembled = await next();
-      return {
-        ...assembled,
-        tools: assembled.tools.map(withManagedSearchLimits),
-      };
-    },
-    { global: true, prepend: true },
-  );
   scope.on(
     'tools/execute',
     async (exec, next) => {

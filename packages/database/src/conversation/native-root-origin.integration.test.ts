@@ -14,6 +14,7 @@ import {
 import { acquireConversationRuntime } from './conversation-runtime.ts';
 import { nativeBindingDescriptor } from '../native-session-binding.fixture.ts';
 import {
+  DSH_INSTALLED_DISTRIBUTION,
   EmployeeExecutionSnapshotSchema,
   type EmployeeRuntimePackage,
 } from '@allrice/contracts';
@@ -190,7 +191,7 @@ suite(
         contextKind: 'platform_employee_test',
         contextId: p.test.id,
         rootSeed: p.test.id,
-        distributionGeneration: 'dsh-0.2.1-rc.2-687f282',
+        distributionGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
         artifactId: 'sha256:' + 'a'.repeat(64),
         schemaVersion: 2,
         birthSource: {
@@ -334,7 +335,7 @@ suite(
         workspaceId: f.workspace,
         ownerId: f.user,
         contextKey: s.id,
-        distributionGeneration: 'dsh-0.2.1-rc.2-687f282',
+        distributionGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
       });
       descriptor.artifactId = descriptor.artifactManifestDigest =
         'sha256:' + 'a'.repeat(64);

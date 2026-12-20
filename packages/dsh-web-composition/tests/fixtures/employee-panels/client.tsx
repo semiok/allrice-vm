@@ -401,7 +401,7 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
       events: [...events],
       oldOwnerAborted: oldOwnerSignal?.aborted ?? false,
       headerEntries: ctx.slots
-        .entries('conversation.session.header.actions')
+        .entries('conversation.session.header.utilities')
         .map((entry) => entry.options.id),
       panelEntries: ctx.slots
         .entries('sidebar.right.pane.tab')

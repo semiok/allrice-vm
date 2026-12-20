@@ -87,6 +87,7 @@ import {
 } from './employee-account-navigation-panels';
 import { bindEmployeeAutomations } from './employee-automations';
 import {
+  getSchedulePresentation,
   getScheduleSnapshot,
   hasAccountScheduleDirectory,
   subscribeScheduleDirectory,
@@ -285,6 +286,7 @@ export interface EmployeeAccountWorkbenchPort {
     selection: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
     signal: AbortSignal,
     threadId?: string,
+    retireUnrecorded?: boolean,
   ): Promise<
     | {
         threadId: string;
@@ -432,9 +434,11 @@ export function bindEmployeeAccountWorkbench(
       'workspaces',
       'uiWorkspace',
       'uiSession',
+      'uiSession.sessionStatus',
       'conversation',
       'remote',
       'remote.session',
+      'remote.models',
       'sidebarRight',
       'sidebarRightTabs',
       'layout',
@@ -467,6 +471,7 @@ export function bindEmployeeAccountWorkbench(
         releasePending?: () => void;
       };
       let draft: DraftOwner | undefined;
+      let draftClosingForSelection: DraftOwner | undefined;
       const retainedDrafts = new Map<string, DraftOwner>();
       const draftKey = (owner: DraftOwner) => {
         const { workspaceId, employeeInstanceId } = owner.view.scope;
@@ -522,13 +527,23 @@ export function bindEmployeeAccountWorkbench(
         );
       const nativeSelection = trackEmployeePluginSelection(native);
       const observedDrafts = new WeakMap<AccountWorkbenchRoot, boolean>();
-      const scheduleSeat = 'sidebar.session.row.leading';
       type ScheduleSource = HostObservable<{
         settled: boolean;
         status: 'loading' | 'ready' | 'error';
-        records: readonly { sessionId: string; status: string }[];
+        readRequest: number;
+        records: readonly {
+          status: string;
+          target:
+            | { kind: 'new' }
+            | {
+                kind: 'session' | 'new_once';
+                sessionId: string;
+              };
+        }[];
       }>;
       let scheduleSource: ScheduleSource | undefined;
+      let retrySchedule: ((since: number) => Promise<void>) | undefined;
+      let hadAuthorizedSchedule = false;
       let scheduleReady = !hasAccountScheduleDirectory();
       let sidebarScheduleKnown = scheduleReady;
       let scheduled = new Set<string>();
@@ -633,7 +648,7 @@ export function bindEmployeeAccountWorkbench(
                   ...(creatingThreadId && {
                     pendingThreadId: creatingThreadId,
                   }),
-                  onSelectSession(threadId) {
+                  onSelectSession(threadId, keepMobileSidebarOpen) {
                     if (threadId === creatingThreadId)
                       return Promise.resolve(false);
                     const thread = sessions.find(
@@ -644,6 +659,7 @@ export function bindEmployeeAccountWorkbench(
                         sessionEmployeeKey(thread),
                         threadId,
                         false,
+                        keepMobileSidebarOpen,
                       )?.then(Boolean);
                   },
                   onEmployeeNavigate(employeeInstanceId) {
@@ -669,6 +685,7 @@ export function bindEmployeeAccountWorkbench(
           employeeInstanceId: string,
           threadId: string | undefined,
           create: boolean,
+          keepMobileSidebarOpen?: () => boolean,
         ) {
           if (!workspace || port.getDirectory()?.workspace !== workspace)
             return;
@@ -680,6 +697,9 @@ export function bindEmployeeAccountWorkbench(
               threadId,
             },
             create,
+            'user',
+            undefined,
+            { keepMobileSidebarOpen },
           );
         }
       }
@@ -688,6 +708,16 @@ export function bindEmployeeAccountWorkbench(
       const pendingWelcome = 'allrice-new-session-pending' as MainPanelId;
       const draftPanel = 'allrice-new-session-draft' as MainPanelId;
       const retryPanel = 'allrice-session-history-retry' as MainPanelId;
+      function reconcileDraft(owner: DraftOwner, retireUnrecorded = false) {
+        if (!owner.view.snapshot().checkingReceipt) return;
+        if (owner.releasePending && owner.opening)
+          void port.firstPrompt?.reconcile(
+            owner.opening,
+            owner.view.signal,
+            retireUnrecorded,
+          );
+        else void recoverDraftReceipt(owner, retireUnrecorded);
+      }
       function DraftPanel() {
         const owner = useSyncExternalStore(subscribe, () => draft);
         const binding = useSyncExternalStore(
@@ -700,15 +730,8 @@ export function bindEmployeeAccountWorkbench(
           draft: owner.view,
           renderGuide: (input) => binding?.renderDraft(input),
           send: () => void sendDraft(owner),
-          checkReceipt: () => {
-            if (owner.view.snapshot().checkingReceipt && !owner.releasePending)
-              void recoverDraftReceipt(owner);
-            else if (owner.opening)
-              void port.firstPrompt?.reconcile(
-                owner.opening,
-                owner.view.signal,
-              );
-          },
+          checkReceipt: () => reconcileDraft(owner),
+          retireUnrecorded: () => reconcileDraft(owner, true),
         });
       }
       native.slots.inject('main', () =>
@@ -731,8 +754,8 @@ export function bindEmployeeAccountWorkbench(
                 draft: owner.view,
                 renderGuide: () => null,
                 send: () => {},
-                checkReceipt: () =>
-                  void port.firstPrompt?.reconcile(root, owner.view.signal),
+                checkReceipt: () => reconcileDraft(owner),
+                retireUnrecorded: () => reconcileDraft(owner, true),
                 overlay: true,
               }),
           );
@@ -778,7 +801,7 @@ export function bindEmployeeAccountWorkbench(
         publish();
       }
 
-      function startDraft(employeeInstanceId: string) {
+      function startDraft(employeeInstanceId: string, prompt?: string) {
         const workspace = port.getDirectory()?.workspace;
         const { organizationId, personId } = port.principal;
         if (
@@ -795,6 +818,16 @@ export function bindEmployeeAccountWorkbench(
         const owner =
           draft && draftKey(draft) === key ? draft : retainedDrafts.get(key);
         if (owner && !owner.view.signal.aborted) {
+          const input = owner.view.snapshot();
+          if (prompt && !input.busy && !owner.receivedCreation) {
+            const text = [input.text, prompt].filter(Boolean).join('\n\n');
+            owner.view.patch({ text });
+            owner.view.selection = {
+              start: text.length,
+              end: text.length,
+              direction: 'none',
+            };
+          }
           if (draft !== owner) {
             suspendDraft();
             draft = owner;
@@ -837,6 +870,7 @@ export function bindEmployeeAccountWorkbench(
           signal,
         );
         const next = { view, stop, authority };
+        if (prompt) view.patch({ text: prompt });
         draft = next;
         authority.addEventListener('abort', () => closeDraft(next), {
           once: true,
@@ -848,12 +882,26 @@ export function bindEmployeeAccountWorkbench(
         void recoverDraftReceipt(next);
       }
 
-      function recoverDraftReceipt(owner: DraftOwner) {
+      function recoverDraftReceipt(
+        owner: DraftOwner,
+        retireUnrecorded = false,
+      ): Promise<void> | undefined {
         if (!port.readDraftReceipt || owner.view.signal.aborted) return;
-        if (owner.recovery) return owner.recovery;
+        if (owner.recovery)
+          return retireUnrecorded
+            ? owner.recovery.then(() => {
+                if (owner.view.snapshot().checkingReceipt)
+                  return recoverDraftReceipt(owner, true);
+              })
+            : owner.recovery;
         const { view } = owner;
         owner.recovery = port
-          .readDraftReceipt(view.scope, view.signal, owner.threadId)
+          .readDraftReceipt(
+            view.scope,
+            view.signal,
+            owner.threadId,
+            retireUnrecorded,
+          )
           .then((receipt) => {
             if (view.signal.aborted || !receipt) return;
             if (receipt.state === 'withdrawn') {
@@ -960,22 +1008,6 @@ export function bindEmployeeAccountWorkbench(
         return JSON.stringify([provider, model]);
       }
 
-      async function readDraftModels(signal: AbortSignal) {
-        signal.throwIfAborted();
-        const result = await native.remote.session.modelCatalog();
-        if (!result.ok || signal.aborted) return;
-        const options: DraftModel[] = result.value.groups.flatMap((group) =>
-          group.models.map((model) => ({
-            key: draftModelKey(group.id, model.id),
-            label: model.name,
-            provider: group.id,
-            model: model.id,
-            reasoningEffort: model.reasoning?.defaultEffort,
-          })),
-        );
-        return options;
-      }
-
       function firstMessageTitle(text: string) {
         const characters = Array.from(text.trim().replace(/\s+/g, ' '));
         return characters.length > 36
@@ -1021,6 +1053,8 @@ export function bindEmployeeAccountWorkbench(
         let submission:
           ReturnType<ConversationController['sendSession']> | undefined;
         let submittedRoot: AccountWorkbenchRoot | undefined;
+        let promptSettled: Promise<unknown> | undefined;
+        let nativeOwnsAttachments = false;
         let attachments: ReturnType<ConversationController['createDrafts']> =
           [];
         const create = !owner.threadId;
@@ -1088,9 +1122,9 @@ export function bindEmployeeAccountWorkbench(
           ]);
           const queue = taskQueue;
           if (!queue) throw Error('Draft queue unavailable');
-          attachments = conversation.createDrafts(id, input.files);
-          const files = attachments.filter(({ kind }) => kind === 'file');
-          const [, , catalog] = await Promise.all([
+          attachments = conversation.createDrafts(id, input.files, true);
+          const files = attachments;
+          await Promise.all([
             waitForDraftSnapshot(
               () => (queue.ready(root) ? true : undefined),
               queue.subscribe,
@@ -1110,24 +1144,26 @@ export function bindEmployeeAccountWorkbench(
               ).then((ok) => {
                 if (!ok) throw Error('Draft attachment upload failed');
               }),
-            input.model && readDraftModels(signal),
           ]);
           const intendedModel = input.model;
           let draftModel: DEntryDraftModel | undefined;
           if (intendedModel) {
-            const wanted = catalog?.find((option) =>
-              sameDraftModel(option, intendedModel),
-            );
-            if (!wanted || port.isHostSelectionCurrent?.(root.target) === false)
+            if (port.isHostSelectionCurrent?.(root.target) === false)
               throw Error('Draft model unavailable');
             signal.throwIfAborted();
             try {
-              draftModel = await port.selectDraftModel?.(root, wanted, signal);
-              if (!draftModel || !sameDraftModel(draftModel, wanted))
+              // The root-scoped write rechecks the current provider grant and
+              // returns the revision required by admission of the first prompt.
+              draftModel = await port.selectDraftModel?.(
+                root,
+                intendedModel,
+                signal,
+              );
+              if (!draftModel || !sameDraftModel(draftModel, intendedModel))
                 throw Error('Draft model unavailable');
               view.patch({
                 currentModel: {
-                  ...wanted,
+                  ...intendedModel,
                   reasoningEffort: draftModel.reasoningEffort,
                 },
               });
@@ -1158,27 +1194,33 @@ export function bindEmployeeAccountWorkbench(
             receiptUnavailable = reject;
           });
           let submittedId: string | undefined;
-          queue.observeSubmission(submitting, (requestId) => {
-            submittedId = requestId;
-            port.prepareDraftPrompt?.(root, requestId, draftModel);
-            firstMessageTitles.set(root, firstMessageTitle(text));
-            stagingThreads.delete(root.target.threadId);
-            publish();
-            if (tracker)
-              void waitForDraftSnapshot(
-                () => {
-                  const result = tracker.draftReceipt(root, requestId);
-                  if (result) return result;
-                  if (
-                    tracker.read(root)?.phase === 'checking' &&
-                    !view.snapshot().checkingReceipt
-                  )
-                    view.patch({ checkingReceipt: true });
-                },
-                tracker.subscribe,
-                submitting,
-              ).then(receiptArrived, receiptUnavailable);
-          });
+          queue.observeSubmission(
+            submitting,
+            (requestId) => {
+              submittedId = requestId;
+              port.prepareDraftPrompt?.(root, requestId, draftModel);
+              firstMessageTitles.set(root, firstMessageTitle(text));
+              stagingThreads.delete(root.target.threadId);
+              publish();
+              if (tracker)
+                void waitForDraftSnapshot(
+                  () => {
+                    const result = tracker.draftReceipt(root, requestId);
+                    if (result) return result;
+                    if (
+                      tracker.read(root)?.phase === 'checking' &&
+                      !view.snapshot().checkingReceipt
+                    )
+                      view.patch({ checkingReceipt: true });
+                  },
+                  tracker.subscribe,
+                  submitting,
+                ).then(receiptArrived, receiptUnavailable);
+            },
+            (settled) => {
+              promptSettled = settled;
+            },
+          );
           owner.preparation = undefined;
           // The RPC and its attachment leases can outlive the visible draft.
           // Only evidence for this request decides when to reveal the session.
@@ -1188,6 +1230,9 @@ export function bindEmployeeAccountWorkbench(
             ids,
             'queue',
             submitting,
+            () => {
+              nativeOwnsAttachments = true;
+            },
           );
           const onReturned = (accepted: boolean) => {
             if (!submittedId) throw Error('Draft prompt unavailable');
@@ -1202,6 +1247,7 @@ export function bindEmployeeAccountWorkbench(
             ),
           ]);
           if (result !== 'accepted') throw Error('Draft prompt not accepted');
+          nativeOwnsAttachments = true;
           const focused = draft === owner && getSelected() === rootView;
           closeDraft(owner);
           if (focused)
@@ -1269,11 +1315,17 @@ export function bindEmployeeAccountWorkbench(
           owner.releasePending = undefined;
           const release = () => {
             attempt.abort();
-            if (attachments.length)
+            if (!nativeOwnsAttachments && attachments.length)
               conversation.releaseDraftAttachments(attachments);
           };
           if (submission)
-            void submission.then(release, release).catch(() => {});
+            void submission
+              .then(
+                () => promptSettled,
+                () => promptSettled,
+              )
+              .then(release, release)
+              .catch(() => {});
           else release();
         }
       }
@@ -1341,32 +1393,133 @@ export function bindEmployeeAccountWorkbench(
           PendingWelcomePanel,
         ),
       );
+      type NativeId = SessionReference['sessionId'];
+      const withdrawnRoots = new Map<NativeId, AccountWorkbenchRoot>();
+      const nativeReferences = new Map<NativeId, Set<SessionReference>>();
+      function belongsTo(id: NativeId, root: NativeId) {
+        const visited = new Set<NativeId>();
+        let current: NativeId | undefined = id;
+        while (current && !visited.has(current)) {
+          if (current === root) return true;
+          visited.add(current);
+          current = native.sessions.subagentAddress(current)?.parentSessionId;
+        }
+        return false;
+      }
+
+      // Native main and recent views share the same authorization boundary.
+      // Keep withdrawn trees closed until the Host confirms a new root grant.
+      const sessions = native.sessions;
+      const originalRetain = Object.getOwnPropertyDescriptor(
+        sessions,
+        'retain',
+      );
+      const retain = sessions.retain;
+      function assertRetainAuthority(id: NativeId) {
+        for (const root of withdrawnRoots.keys())
+          if (belongsTo(id, root))
+            throw new DOMException(
+              'Session history withdrawn',
+              'NotAllowedError',
+            );
+      }
+      const guardedRetain: typeof retain = (target, options) => {
+        assertRetainAuthority(
+          typeof target === 'string' ? target : target.parentSessionId,
+        );
+        // Account keepalive owns the background mux budget. RC.4's recent
+        // view hold may keep the binding, but does not open another stream.
+        const reference = retain.call(
+          sessions,
+          target,
+          options?.source === 'recentViews'
+            ? { ...options, connection: false }
+            : options,
+        );
+        const id = reference.sessionId;
+        try {
+          // Native retain publishes the catalog synchronously. A withdrawal
+          // raised by one of those subscribers also closes this reference.
+          assertRetainAuthority(id);
+        } catch (reason) {
+          reference.release();
+          throw reason;
+        }
+        const held = nativeReferences.get(id) ?? new Set<SessionReference>();
+        nativeReferences.set(id, held);
+        held.add(reference);
+        const release = reference.release.bind(reference);
+        reference.release = () => {
+          held.delete(reference);
+          if (!held.size && nativeReferences.get(id) === held)
+            nativeReferences.delete(id);
+          release();
+        };
+        return reference;
+      };
+      Object.defineProperty(sessions, 'retain', {
+        configurable: true,
+        writable: true,
+        value: guardedRetain,
+      });
+      native.effect(() => () => {
+        if (
+          Object.getOwnPropertyDescriptor(sessions, 'retain')?.value !==
+          guardedRetain
+        )
+          return;
+        if (originalRetain)
+          Object.defineProperty(sessions, 'retain', originalRetain);
+        else Reflect.deleteProperty(sessions, 'retain');
+      });
+      function retireNativeTree(id: NativeId, root: AccountWorkbenchRoot) {
+        // A background withdrawal also requires a fresh Host selection
+        // receipt. A later directory publication alone cannot reopen it.
+        reauthorize.add(root.target.threadId);
+        withdrawnRoots.set(id, root);
+        const retained = new Set([
+          ...nativeReferences.keys(),
+          ...(Object.keys(sessions.list.getSnapshot().byId) as NativeId[]),
+        ]);
+        for (const child of retained)
+          if (child !== id && belongsTo(child, id)) retireNativeBinding(child);
+        retireNativeBinding(id);
+      }
+
+      function admitNativeTree(id: NativeId, root: AccountWorkbenchRoot) {
+        const withdrawn = withdrawnRoots.get(id);
+        if (!withdrawn) return true;
+        if (
+          withdrawn === root ||
+          root.signal.aborted ||
+          port.isHostSelectionCurrent?.(root.target) !== true
+        )
+          return false;
+        withdrawnRoots.delete(id);
+        return true;
+      }
+
       function retireNativeBinding(id: SessionReference['sessionId']) {
         const binding = native.sessions.binding(id);
         if (!binding || revokedBindings.has(binding)) return;
         revokedBindings.add(binding);
-        const info = native.sessions.retainInfo(id);
-        if (!info.getSnapshot().referenceCount) return;
-        // Explicit native tabs can own a view after the main reference moves.
-        // Give the normal React unmount its commit before recycling the entry.
-        const checkRetirement = () => {
-          if (active.aborted) return;
-          const cleanup = () => clearTimeout(check);
-          const check = setTimeout(() => {
-            active.removeEventListener('abort', cleanup);
-            if (
-              native.sessions.binding(id) === binding &&
-              info.getSnapshot().referenceCount
-            )
-              port.replaceNativeDocument?.(getSelected()?.root.target);
-          }, 150);
-          active.addEventListener('abort', cleanup, { once: true });
-        };
-        if (request?.creating && !request.signal.aborted)
-          request.signal.addEventListener('abort', checkRetirement, {
-            once: true,
-          });
-        else checkRetirement();
+        // Hide the old view and withdraw its Host scope before disposing its
+        // RC.4 Session scope. Native tabs may still hold the old reference.
+        void Promise.resolve().then(async () => {
+          if (active.aborted || native.sessions.binding(id) !== binding) return;
+          try {
+            // Release the real native references first. The Session Controller
+            // detaches the binding before disposing its Cordis context.
+            for (const reference of [...(nativeReferences.get(id) ?? [])])
+              reference.release();
+            if (native.sessions.binding(id) === binding)
+              await binding.ctx.fiber.dispose();
+          } catch {
+            // If Cordis could not retire the generation, recycle the document.
+          }
+          if (!active.aborted && native.sessions.binding(id) === binding)
+            port.replaceNativeDocument?.(getSelected()?.root.target);
+        });
       }
 
       function watchNativeAuthority(
@@ -1388,7 +1541,7 @@ export function bindEmployeeAccountWorkbench(
               native.sessions.subagentAddress(mounted)?.parentSessionId === id)
           )
             withdrawCurrent(true, false, root);
-          else retireNativeBinding(id);
+          else retireNativeTree(id, root);
         };
         const done = () => {
           off();
@@ -1414,8 +1567,7 @@ export function bindEmployeeAccountWorkbench(
             SessionReference['sessionId'] | undefined;
           if (revoked && id) {
             keepalive.withdraw(revoked);
-            reauthorize.add(revoked.target.threadId);
-            retireNativeBinding(id);
+            retireNativeTree(id, revoked);
           } else if (releaseKeepalive) keepalive.clear();
           clearSelected?.();
           selected = null;
@@ -1437,58 +1589,8 @@ export function bindEmployeeAccountWorkbench(
             mounted &&
             (mounted === id ||
               native.sessions.subagentAddress(mounted)?.parentSessionId === id)
-          ) {
+          )
             retireNativeBinding(mounted);
-            if (revoked && request?.creating && !request.signal.aborted) {
-              // The pending panel already shields the old view. Let the
-              // intended native open consume this navigation and release it.
-              request.signal.addEventListener(
-                'abort',
-                () => {
-                  queueMicrotask(() => {
-                    if (
-                      !active.aborted &&
-                      !selected &&
-                      nativeSelection.selected() === mounted
-                    )
-                      withdrawCurrent(true, false, revoked);
-                  });
-                },
-                { once: true },
-              );
-              return;
-            }
-            // rc.2 releases the native main reference when another authorized
-            // root known to the Session Controller takes ownership. The
-            // unavailable panel masks the native selection change.
-            const { archivedSessionIds } = native.workspaces.list.getSnapshot();
-            const { ids } = native.sessions.list.getSnapshot();
-            const fallback = port.getDirectory()?.roots.find((root) => {
-              const target = root.target
-                .nativeSessionId as SessionReference['sessionId'];
-              const binding = native.sessions.binding(target);
-              return (
-                target !== id &&
-                !archivedSessionIds.includes(target) &&
-                (binding || ids.includes(target)) &&
-                (!binding || !revokedBindings.has(binding)) &&
-                rootFor(root.target) === root
-              );
-            });
-            if (fallback) {
-              const panel = native.layout.panelInfo.getSnapshot().activePanelId;
-              try {
-                const target = fallback.target
-                  .nativeSessionId as SessionReference['sessionId'];
-                watchNativeAuthority(fallback, target);
-                native.uiWorkspace.openSession(target);
-                if (panel && panel !== unavailable)
-                  native.layout.selectPanel(panel);
-              } catch {
-                port.replaceNativeDocument?.();
-              }
-            } else port.replaceNativeDocument?.();
-          }
         };
 
         pluginNavigation.preserveDuringWithdrawal(
@@ -1707,6 +1809,7 @@ export function bindEmployeeAccountWorkbench(
           navigation: AbortSignal;
           accept(navigation: AbortSignal): void;
         },
+        keepMobileSidebarOpen?: () => boolean,
       ) {
         if (
           (source === 'plugin' || source === 'restore') &&
@@ -1715,6 +1818,7 @@ export function bindEmployeeAccountWorkbench(
           return 'unavailable';
         const nativeSessionId = id;
         if (authorized && !authorized()) return 'recheck';
+        if (!admitNativeTree(id, root)) return 'unavailable';
         const confirmSelection = (
           signal: AbortSignal,
           retainViewOnTemporaryFailure?: true,
@@ -1759,7 +1863,17 @@ export function bindEmployeeAccountWorkbench(
             once: true,
           });
           try {
+            const reopenSidebar = keepMobileSidebarOpen?.();
             open();
+            // The layout closes the drawer on reveal. Honor an intervening
+            // open gesture while the admitted selection was still pending.
+            if (
+              reopenSidebar &&
+              current() &&
+              activeRoot() === root &&
+              native.layout.panelInfo.getSnapshot().activePanelId === null
+            )
+              native.layout.toggleSidebar();
           } finally {
             continuation?.navigation.removeEventListener('abort', transfer);
           }
@@ -1868,12 +1982,24 @@ export function bindEmployeeAccountWorkbench(
           localDraft?: DraftOwner;
           blank?: { phase: BlankCreationPhase | undefined };
           opening?: WorkbenchThreadOpening;
+          keepMobileSidebarOpen?: () => boolean;
         } = {},
       ): Promise<EmployeeAccountActiveRoot | null> | undefined {
         if (active.aborted || caller?.aborted) return;
         const localDraft = options.localDraft;
         if (localDraft && draft !== localDraft) return;
-        if (!localDraft) suspendDraft();
+        if (!localDraft && draft) {
+          const closing = draft;
+          draftClosingForSelection = closing;
+          // Closing the draft publishes synchronously. Keep its retained root
+          // out of Team until the selection has installed its read fence.
+          queueMicrotask(() => {
+            if (draftClosingForSelection !== closing) return;
+            draftClosingForSelection = undefined;
+            notify();
+          });
+          suspendDraft();
+        }
         if (
           create &&
           !options.draft &&
@@ -2222,6 +2348,12 @@ export function bindEmployeeAccountWorkbench(
             };
             let reason: unknown;
             try {
+              const startupState =
+                attempt === 0 && currentStartup(root)
+                  ? native.sessions.binding(id)?.session.getSnapshot()
+                  : undefined;
+              if (startupState?.openState === 'error' && startupState.openError)
+                throw startupState.openError;
               markAccountRootTiming(root.signal, 'retainStart');
               reference = native.sessions.retain(id, {
                 source: 'allriceAccountOpening',
@@ -2306,22 +2438,24 @@ export function bindEmployeeAccountWorkbench(
               row.sessionIds.some((id) => id === nativeSessionId),
           );
           if (member) markAccountRootTiming(root.signal, 'workspaceMemberSeen');
+          // The native startup restore waits for both catalogs. Join its
+          // binding before a failed follow can leave it to reopen history.
+          if (root === startupRoot && (!member || workspaces.phase !== 'ready'))
+            return 'pending';
           const id = native.sessions.list
             .getSnapshot()
             .ids.find((id) => id === nativeSessionId);
           if (!id) return 'pending';
           markAccountRootTiming(root.signal, 'nativeSessionSeen');
           const binding = native.sessions.binding(id);
-          if (binding && revokedBindings.has(binding)) {
-            port.replaceNativeDocument?.(root.target);
-            return 'unavailable';
-          }
+          if (binding && revokedBindings.has(binding)) return 'pending';
           const prepareNow =
             (preparingNew || root === startupRoot) &&
             (!authorized || authorized());
           if (prepareNow) {
             if (port.isHostSelectionCurrent?.(root.target) === false)
               return 'unavailable';
+            if (!admitNativeTree(id, root)) return 'unavailable';
             if (!preparation) {
               const deferred = deferNavigation
                 ? native.layout.beginNavigation()
@@ -2364,6 +2498,7 @@ export function bindEmployeeAccountWorkbench(
               navigation && featureOpening
                 ? { navigation, accept: featureOpening.continueWith }
                 : undefined,
+              options.keepMobileSidebarOpen,
             );
             // Consume the grant even if the native catalog went back to pending.
             refreshed = false;
@@ -2835,43 +2970,71 @@ export function bindEmployeeAccountWorkbench(
       const offStatus = sidebarStatus.subscribe(publish);
       let offSchedule: (() => void) | undefined;
       function updateSchedule() {
-        const native = scheduleSource?.getSnapshot();
+        const observation = scheduleSource?.getSnapshot();
         const account = hasAccountScheduleDirectory();
         const catalog = getScheduleSnapshot()?.catalog;
+        const withdrawn = hadAuthorizedSchedule && !catalog;
+        hadAuthorizedSchedule = !!catalog;
+        const retry = retrySchedule;
+        // A directory change can withdraw the authorized pair without a Host
+        // schedule event. Ask the passive native catalog to read it again.
+        if (
+          account &&
+          withdrawn &&
+          observation?.status === 'ready' &&
+          !getSchedulePresentation().refreshing &&
+          retry
+        ) {
+          queueMicrotask(() => {
+            if (
+              !active.aborted &&
+              retrySchedule === retry &&
+              !getScheduleSnapshot()?.catalog
+            )
+              void retry(observation.readRequest).catch(() => {});
+          });
+        }
         scheduleReady =
-          (!account && !native) ||
-          (native?.status === 'ready' &&
-            native.settled &&
+          (!account && !observation) ||
+          (observation?.status === 'ready' &&
+            observation.settled &&
             (!account || !!catalog));
         // An authorized pair still describes the sidebar during revalidation.
         // Reuse additionally requires the current native read to have settled.
         sidebarScheduleKnown =
-          scheduleReady || (native?.status === 'loading' && !!catalog);
-        const records = catalog?.records ?? (account ? [] : native?.records);
+          scheduleReady || (observation?.status === 'loading' && !!catalog);
+        const records =
+          catalog?.records ?? (account ? [] : observation?.records);
         scheduled = new Set(
-          records
-            ?.filter(({ status }) => status === 'active')
-            .map(({ sessionId }) => sessionId),
+          records?.flatMap(({ status, target }) =>
+            status === 'active' && target.kind !== 'new'
+              ? [target.sessionId]
+              : [],
+          ),
         );
         publish();
       }
       const offScheduleDirectory = subscribeScheduleDirectory(updateSchedule);
       function syncScheduleSource() {
         const entry = native.slots
-          .entriesOfSlot(scheduleSeat)
-          .find(({ options }) => options.id === 'schedule-mark');
-        const next = (
-          entry?.inject?.() as
-            { hooks?: { catalog?: ScheduleSource } } | undefined
-        )?.hooks?.catalog;
-        if (next === scheduleSource) return;
+          .entriesOfSlot('main')
+          .find(({ options }) => options.key === 'schedules');
+        const props = entry?.inject?.() as
+          | {
+              readonly hooks: { readonly catalog: ScheduleSource };
+              readonly onRetry: (since: number) => Promise<void>;
+            }
+          | undefined;
+        const next = props?.hooks.catalog;
+        if (next === scheduleSource && props?.onRetry === retrySchedule) return;
         offSchedule?.();
         scheduleSource = next;
+        retrySchedule = props?.onRetry;
         offSchedule = next?.subscribe(updateSchedule);
         updateSchedule();
       }
       const offScheduleSlot = native.on('slots/changed', (name) => {
-        if (name === scheduleSeat) syncScheduleSource();
+        if (name === 'main') syncScheduleSource();
       });
       active.addEventListener(
         'abort',
@@ -2973,7 +3136,10 @@ export function bindEmployeeAccountWorkbench(
           retainTeamHistory: port.retainTeamHistory,
           readDelegationTeam: port.readDelegationTeam,
           readTeamAccess: port.readTeamAccess,
-          getFocusedRoot: () => (!draft && activeRoot() ? selected : null),
+          getFocusedRoot: () =>
+            !draft && !draftClosingForSelection && activeRoot()
+              ? selected
+              : null,
           getNativeSessionId: nativeSelection.selected,
           bindNavigation(team) {
             teamNavigation = team;
@@ -3153,7 +3319,11 @@ export function bindEmployeeAccountWorkbench(
             )?.opening === root,
         );
         bindEmployeeAutomations(native, {
-          create: (employee) => {
+          recommendations: true,
+          canReadSession: (sessionId) =>
+            getSelected()?.root.target.nativeSessionId === sessionId,
+          subscribe,
+          create: (employee, prompt) => {
             if (
               port.getDirectory()?.workspace.workspaceId ===
                 employee.workspaceId &&
@@ -3162,7 +3332,7 @@ export function bindEmployeeAccountWorkbench(
                 employeeInstanceId: employee.id,
               })
             )
-              startDraft(employee.id);
+              startDraft(employee.id, prompt);
           },
           open: (employee, threadId) => {
             const target = {

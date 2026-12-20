@@ -100,6 +100,11 @@ export type AppendSkillHistory = (session: Session, record: Proof) => void;
 export const skillContentDigest = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+export const skillScheduleCatalogDigest = (
+  sessionId: string,
+  content: unknown,
+) => skillContentDigest(['schedule-session-catalog-v1', sessionId, content]);
+
 export function skillHistorySource(
   name: string,
   revision: string,
@@ -126,18 +131,22 @@ const readManagedName = (message: Pick<Message, 'content'>) => {
 
 const noSources: readonly string[] = [];
 export const scheduleContentFields = ['title', 'prompt'] as const;
-type CatalogTool = 'list_agents' | 'schedule_list' | 'schedule_update';
+type CatalogTool =
+  'list_agents' | 'schedule_list' | 'schedule_update' | 'schedule_edit';
 const catalogArgumentHelp: Record<CatalogTool, string> = {
-  list_agents: 'scope 只能是 children 或 descendants，也可以省略。',
-  schedule_list: 'schedule_list 不需要参数，请传入空对象。',
+  list_agents: 'list_agents 不接受参数。请使用空对象。',
+  schedule_list:
+    'schedule_list 可传入空对象，也可指定 active、limit 或 offset。',
   schedule_update:
     'id 必须是当前提醒的字符串 ID。title 和 prompt 若提供必须是字符串，最多指定一种定时方式。',
+  schedule_edit: '请提供当前提醒的 id，action 为 update 或 delete。',
 };
 function isCatalogTool(name: string): name is CatalogTool {
   return (
     name === 'list_agents' ||
     name === 'schedule_list' ||
-    name === 'schedule_update'
+    name === 'schedule_update' ||
+    name === 'schedule_edit'
   );
 }
 type StoredContent = { digest: string; sources: readonly string[] };
@@ -179,6 +188,16 @@ export function nativeScheduleView(value: unknown) {
 
 export function scheduleArgumentMatches(value: unknown, stored: string) {
   return typeof value === 'string' && value.trim() === stored;
+}
+
+export function isScheduleContentUpdate(
+  name: string,
+  args: Record<string, unknown> | undefined,
+) {
+  return (
+    name === 'schedule_update' ||
+    (name === 'schedule_edit' && args?.action === 'update')
+  );
 }
 
 export function coversStoredSkill(
@@ -675,6 +694,22 @@ function indexSkillHistory(
             : undefined;
         const catalogReceipt = catalogReceipts.get(message.toolCallId);
         catalogReceipts.delete(message.toolCallId);
+        const contentDigest =
+          catalogReceipt && skillContentDigest(message.content);
+        const catalogVerified =
+          catalogReceipt &&
+          (catalogTool === 'schedule_list' || catalogTool === 'schedule_edit'
+            ? sessionId !== undefined &&
+              (catalogReceipt.digest ===
+                skillScheduleCatalogDigest(sessionId, message.content) ||
+                // Old DSH returned a session-scoped list as a JSON array.
+                (catalogTool === 'schedule_list' &&
+                  catalogReceipt.replaySession === sessionId &&
+                  catalogReceipt.digest === contentDigest &&
+                  message.content.length === 1 &&
+                  message.content[0]?.type === 'text' &&
+                  message.content[0].text.trimStart().startsWith('[')))
+            : catalogReceipt.digest === contentDigest);
         const sequence =
           event.sourceEventSeqs?.length === 1
             ? event.sourceEventSeqs[0]
@@ -727,11 +762,12 @@ function indexSkillHistory(
           !message.isError &&
           sessionId &&
           catalogReceipt?.replaySession === sessionId &&
-          catalogReceipt.digest === skillContentDigest(message.content)
+          catalogVerified &&
+          contentDigest
         )
           replayableSchedules.set(message.id, {
             assistantId: nativeCall.assistantId,
-            digest: catalogReceipt.digest,
+            digest: contentDigest,
           });
         const fixedDenial =
           message.isError &&
@@ -740,10 +776,7 @@ function indexSkillHistory(
           message.content[0].text ===
             'Error: ' + accountEmployeeToolUnavailable;
         const unprovenCatalog =
-          catalogTool &&
-          !correction &&
-          !fixedDenial &&
-          catalogReceipt?.digest !== skillContentDigest(message.content);
+          catalogTool && !correction && !fixedDenial && !catalogVerified;
         const skillSources =
           name || (resource && !message.isError)
             ? [
@@ -773,7 +806,8 @@ function indexSkillHistory(
           !message.isError &&
           nativeCall &&
           (nativeCall.name === 'schedule_create' ||
-            nativeCall.name === 'schedule_update') &&
+            nativeCall.name === 'schedule_update' ||
+            nativeCall.name === 'schedule_edit') &&
           message.content.length === 1 &&
           message.content[0]?.type === 'text'
         ) {
@@ -785,7 +819,9 @@ function indexSkillHistory(
             if (
               written &&
               args &&
-              (nativeCall.name === 'schedule_create' || args.id === written.id)
+              (nativeCall.name === 'schedule_create' ||
+                (isScheduleContentUpdate(nativeCall.name, args) &&
+                  args.id === written.id))
             ) {
               const fields = schedules.get(written.id) ?? {};
               for (const field of scheduleContentFields) {

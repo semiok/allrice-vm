@@ -102,8 +102,8 @@ suite('recurring tasks through the actual clock header', () => {
   let stylesheet: Uint8Array;
 
   beforeAll(async () => {
-    const require = createRequire(resolve(dependencyRoot, 'package.json'));
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const output = await build({
       stdin: {
         contents: `
@@ -149,10 +149,10 @@ suite('recurring tasks through the actual clock header', () => {
     });
     javascript = output.outputFiles.find((file: { path: string }) =>
       file.path.endsWith('.js'),
-    ).contents;
+    )!.contents;
     stylesheet = output.outputFiles.find((file: { path: string }) =>
       file.path.endsWith('.css'),
-    ).contents;
+    )!.contents;
     const { chromium } = createRequire(
       resolve(dependencyRoot, 'apps/worker/package.json'),
     )('playwright-core');

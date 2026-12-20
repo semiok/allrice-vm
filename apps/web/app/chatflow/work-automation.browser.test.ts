@@ -46,8 +46,8 @@ suite('member work settings: real browser, route and PostgreSQL', () => {
     workspaceId = f.workspace;
     await fixture.db`delete from allrice_member_work_automation where organization_id=${f.org}`;
     await fixture.db`update allrice_memberships set role='member' where organization_id=${f.org}`;
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const assets = await build({
       stdin: {
         contents: `import React from 'react';import {createRoot} from 'react-dom/client';import {WorkAutomationSettings} from './app/chatflow/work-automation-settings';createRoot(document.getElementById('root')).render(<WorkAutomationSettings workspaceId=${JSON.stringify(workspaceId)}/>);`,
@@ -70,10 +70,10 @@ suite('member work settings: real browser, route and PostgreSQL', () => {
     });
     const js = assets.outputFiles.find((f: { path: string }) =>
       f.path.endsWith('.js'),
-    ).text;
+    )!.text;
     const css = assets.outputFiles.find((f: { path: string }) =>
       f.path.endsWith('.css'),
-    ).text;
+    )!.text;
     server = createServer((req, res) => {
       void (async () => {
         const path = new URL(req.url!, origin).pathname;

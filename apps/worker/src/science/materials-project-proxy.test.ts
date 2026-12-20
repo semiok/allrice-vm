@@ -1,3 +1,5 @@
+import Agents from '@deepseek-ai/dsh-agent';
+import { loadFixtureToolRuntime } from '../../test/native-tool-call.fixture.js';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createServer } from 'node:net';
@@ -16,8 +18,6 @@ import {
   type PersonVmBinding,
 } from '@allrice/person-vm';
 import { Context } from '@deepseek-ai/cordis';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime from '@deepseek-ai/dsh-tools';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createAccountEmployeeToolRegistry } from '../native-web/account-capabilities/registry.js';
 import { createProductionEgressAuthority } from '../person-vm/model-authorization/egress-authority.js';
@@ -741,8 +741,8 @@ describe('materials-project-proxy', () => {
     vi.stubEnv('MP_API_KEY', '');
 
     const dshCtx = new Context();
-    await dshCtx.plugin(SystemPrompt, {});
-    await dshCtx.plugin(ToolRuntime, {});
+    await loadFixtureToolRuntime(dshCtx);
+    await dshCtx.plugin(Agents).await();
     try {
       const registry = createAccountEmployeeToolRegistry(dshCtx);
       const binding = makeBinding();

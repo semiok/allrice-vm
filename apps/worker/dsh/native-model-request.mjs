@@ -16,6 +16,7 @@ import {
 
 import { installDeferredAutomationCompaction } from './native-compaction.mjs';
 import {
+  isNativeScheduleChangeNotice,
   observeDelegatedInputs,
   observePromptOrigins,
   readSkillInputAdmission,
@@ -23,6 +24,7 @@ import {
 import { isNativeOrdinaryRoot, original } from './native-object-identity.mjs';
 import { observeNativePrompts } from './native-prompt-observer.mjs';
 import { observeScienceProxyCalls } from './native-science-proxy.mjs';
+import { hasDirectNativeParent } from './allrice-agent-tree.mjs';
 import {
   installNativeMemoryTools,
   isVocationalTool,
@@ -394,6 +396,91 @@ export function mountNativeModel({
       const select = managed?.selectScopedModel;
       if (scoped && typeof select !== 'function')
         throw Error('Native managed model policy is unavailable');
+      const fallbackModel = { provider, model };
+      const pinDefault = modelInfo.reasoning?.defaultEffort !== undefined;
+      const subagentEpoch = account?.subagentChildEpoch;
+      const ownerFor = (agent) =>
+        scoped &&
+        accountModelOwner(select, scoped.rules, agent.session, subagentEpoch);
+      function selectStepModel(agent) {
+        if (!current() || signal.aborted) return;
+        const native = agent.model.current();
+        const owner = ownerFor(agent);
+        if (owner && managed.readAccountModel) {
+          // The Account inbox writer already joins the root's model selection.
+          if (owner === agent.id) return;
+          const parent = original(scope.agents.get(owner));
+          if (!hasDirectNativeParent(scope, original(agent), parent)) return;
+          const inherited = parent.model.current();
+          if (inherited && !isDeepStrictEqual(native, inherited))
+            agent.model.select(inherited);
+          return;
+        }
+        const route = scoped
+          ? managedModelRoute(
+              select,
+              scoped.rules,
+              fallbackModel,
+              agent.session,
+              subagentEpoch,
+            )
+          : fallbackModel;
+        if (native?.provider !== route.provider || native.model !== route.model)
+          agent.model.select(route);
+      }
+      if (scoped || pinDefault) {
+        scope.on(
+          'agent/created',
+          ({ agent }) => {
+            if (agent.session.header.parentSession === undefined)
+              selectStepModel(agent);
+          },
+          { global: true },
+        );
+        // RC.4 claims the input synchronously before capturing its model and tools.
+        scope.on('agent/inbox/claimed', ({ agent }) => selectStepModel(agent), {
+          global: true,
+        });
+      }
+      async function prepareObservedModel(value, request) {
+        if (
+          value.action !== 'observe-prompt' ||
+          value.parentSessionId !== undefined ||
+          typeof value.sessionId !== 'string' ||
+          typeof value.scopeId !== 'string' ||
+          value.scopeId.length !== 36 ||
+          typeof value.id !== 'string' ||
+          value.id.length !== 36 ||
+          typeof value.requestId !== 'string' ||
+          value.requestId.length > 256 ||
+          account?.withTurnPrep ||
+          !managed?.readAccountModel
+        )
+          return;
+        const agent = original(scope.agents.get(value.sessionId));
+        if (
+          !agent ||
+          !isNativeOrdinaryRoot(agent.session.header) ||
+          ownerFor(agent) !== agent.id
+        )
+          return;
+        const active = globalThis.AbortSignal.any([signal, request.signal]);
+        const selection = await managed.readAccountModel(agent.id, active);
+        active.throwIfAborted();
+        // The legacy carrier has no pushed selection. Bind the authorized read to
+        // the observer's exact accepted message and the same live Agent.
+        return (claimed) => {
+          if (
+            selection &&
+            !active.aborted &&
+            current() &&
+            original(claimed) === agent &&
+            original(scope.agents.get(agent.id)) === agent &&
+            !isDeepStrictEqual(claimed.model.current(), selection)
+          )
+            claimed.model.select(selection);
+        };
+      }
       const promptFacts = observeNativePrompts(
         scope,
         signal,
@@ -469,6 +556,18 @@ export function mountNativeModel({
               ?.brandMediaSearchGrant?.(agent, input),
         );
       }
+      const limitSearch = openSearch && managed.limitManagedSearchRequest;
+      const withSearchLimits = (proof) =>
+        limitSearch
+          ? {
+              ...proof,
+              completeRequest(request, grants) {
+                return limitSearch(
+                  proof.completeRequest?.(request, grants) ?? request,
+                );
+              },
+            }
+          : proof;
       const terminalAttestations = createNativeRunTerminalAttestations(
         (session) => scope.sessions.flush(session),
       );
@@ -681,7 +780,11 @@ export function mountNativeModel({
               value.action === 'prompt-outcome' ||
               value.action === 'memory-call-result')
           )
-            return promptFacts(value, request);
+            return promptFacts(
+              value,
+              request,
+              await prepareObservedModel(value, request),
+            );
           if (
             value?.adapterId !== id ||
             typeof value?.sessionId !== 'string' ||
@@ -1240,19 +1343,29 @@ export function mountNativeModel({
               ...(retained && { historicalModels: retained }),
               lifetime: signal,
               resolveCallReference,
-              prepareSkillHistory:
-                account?.prepareSkillHistory &&
-                ((request, active) =>
-                  account.prepareSkillHistory(request, active, () =>
-                    readSkillInputAdmission(
-                      scope,
-                      currentSession(request.sessionId),
-                      request,
-                      delegations,
-                      active,
-                      promptFacts.canCompactBeforeStep,
-                    ),
-                  )),
+              prepareSkillHistory: (outgoing, active) => {
+                // A management notice carries display text. The Host proves
+                // the actual reminder independently before provider dispatch.
+                const messages = outgoing.messages.filter(
+                  (message) => !isNativeScheduleChangeNotice(message),
+                );
+                const request =
+                  messages.length === outgoing.messages.length
+                    ? outgoing
+                    : { ...outgoing, messages };
+                return account?.prepareSkillHistory
+                  ? account.prepareSkillHistory(request, active, () =>
+                      readSkillInputAdmission(
+                        scope,
+                        currentSession(request.sessionId),
+                        request,
+                        delegations,
+                        active,
+                        promptFacts.canCompactBeforeStep,
+                      ),
+                    )
+                  : Promise.resolve({ request });
+              },
               observeSkillLoadContext: account?.observeSkillLoadContext,
               ...(modelAdapter.managedStream && account?.takeManagedTurnReceipt
                 ? { managedStream: true }
@@ -1310,51 +1423,57 @@ export function mountNativeModel({
                         vocationalClaim,
                         active,
                       )) ?? request;
-                    const team = (await account.prepareTeamModelRequest(
-                      projected,
-                      async (sessionId, proofSignal) => {
-                        if (delegations.isTeamChild(sessionId)) return true;
-                        const session = scope.sessions.get(sessionId);
-                        const turn = session ? delegations.turn(session) : null;
-                        if (!session || turn === null) return false;
-                        const origin = await observePromptOrigins(
-                          scope,
-                          session,
-                          session.seq - 1,
-                          turn,
-                          'compaction',
-                          delegations,
-                          proofSignal,
-                          promptFacts.canCompactBeforeStep,
-                        );
-                        return origin?.teamRelay === true;
-                      },
-                      readSubagent
-                        ? {
-                            epoch:
-                              adopted?.subagentGrantEpoch ??
-                              account.subagentChildEpoch(session.id),
-                            tools:
-                              !!adopted &&
-                              !adopted.scheduled?.length &&
-                              !adopted.goal &&
-                              !adopted.teamRelay &&
-                              (!adopted.delegated ||
-                                !!adopted.subagentGrantEpoch),
-                          }
-                        : undefined,
-                      {
-                        personalMemoryInput:
-                          !request.purpose && request.sessionId
-                            ? delegations.personalMemoryInput(request.sessionId)
-                            : undefined,
-                        automationInputId:
-                          !request.purpose && request.sessionId
-                            ? delegations.automationInput(request.sessionId)
-                            : undefined,
-                        signal: active,
-                      },
-                    )) ?? { request: projected };
+                    const team = withSearchLimits(
+                      (await account.prepareTeamModelRequest(
+                        projected,
+                        async (sessionId, proofSignal) => {
+                          if (delegations.isTeamChild(sessionId)) return true;
+                          const session = scope.sessions.get(sessionId);
+                          const turn = session
+                            ? delegations.turn(session)
+                            : null;
+                          if (!session || turn === null) return false;
+                          const origin = await observePromptOrigins(
+                            scope,
+                            session,
+                            session.seq - 1,
+                            turn,
+                            'compaction',
+                            delegations,
+                            proofSignal,
+                            promptFacts.canCompactBeforeStep,
+                          );
+                          return origin?.teamRelay === true;
+                        },
+                        readSubagent
+                          ? {
+                              epoch:
+                                adopted?.subagentGrantEpoch ??
+                                account.subagentChildEpoch(session.id),
+                              tools:
+                                !!adopted &&
+                                !adopted.scheduled?.length &&
+                                !adopted.goal &&
+                                !adopted.teamRelay &&
+                                (!adopted.delegated ||
+                                  !!adopted.subagentGrantEpoch),
+                            }
+                          : undefined,
+                        {
+                          personalMemoryInput:
+                            !request.purpose && request.sessionId
+                              ? delegations.personalMemoryInput(
+                                  request.sessionId,
+                                )
+                              : undefined,
+                          automationInputId:
+                            !request.purpose && request.sessionId
+                              ? delegations.automationInput(request.sessionId)
+                              : undefined,
+                          signal: active,
+                        },
+                      )) ?? { request: projected },
+                    );
                     if (vocationalClaim !== 'team-return') return team;
                     if (!team.finalize) {
                       promptFacts.recordVocationalDispatch(
@@ -1375,7 +1494,9 @@ export function mountNativeModel({
                       },
                     };
                   }
-                : undefined,
+                : limitSearch
+                  ? async (request) => withSearchLimits({ request })
+                  : undefined,
             },
           }),
         );
@@ -1417,7 +1538,6 @@ export function mountNativeModel({
           ),
         );
       }
-      const pinDefault = modelInfo.reasoning?.defaultEffort !== undefined;
       if (!scoped && (pinDefault || account?.withTurnPrep)) {
         // A retained session can propose its previous route. Use the
         // current Host route for new requests, preserving explicit effort

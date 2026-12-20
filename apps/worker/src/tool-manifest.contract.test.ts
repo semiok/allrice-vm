@@ -1,3 +1,7 @@
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../test/native-tool-call.fixture.js';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -6,9 +10,12 @@ import ts from 'typescript';
 
 import { allRiceToolManifest, employeeToolCatalog } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
-import { ToolCallId } from '@deepseek-ai/dsh-llm';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import Tools, { defineTool } from '@deepseek-ai/dsh-tools';
+import Llm, { ToolCallId } from '@deepseek-ai/dsh-llm';
+import AgentRegistry from '@deepseek-ai/dsh-agent';
+import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import { defineTool } from '@deepseek-ai/dsh-tools';
 import Web from '@deepseek-ai/dsh-web';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -299,8 +306,7 @@ describe('AllRice worker tool manifest contract', () => {
     expect(Array.isArray(mappedRegistrations)).toBe(true);
     const mappedContext = new Context();
     try {
-      await mappedContext.plugin(SystemPrompt);
-      await mappedContext.plugin(Tools);
+      await loadFixtureToolRuntime(mappedContext);
       const host = {
         ctx: mappedContext,
         nativeTools: new Set(
@@ -349,9 +355,12 @@ describe('AllRice worker tool manifest contract', () => {
     );
     const ctx = new Context();
     try {
-      await ctx.plugin(SystemPrompt);
-      await ctx.plugin(Tools);
-      await ctx.plugin(Web, {});
+      await ctx.plugin(SessionStore).await();
+      await ctx.plugin(Llm).await();
+      await loadFixtureToolRuntime(ctx);
+      await ctx.plugin(AgentRegistry).await();
+      await ctx.plugin(AgentLoop, { agents: [] }).await();
+      await ctx.plugin(Web, {}).await();
       const calls: { name: string }[] = [];
       installNativeWeb(ctx, async (params: { name: string }) => {
         calls.push(params);
@@ -364,17 +373,18 @@ describe('AllRice worker tool manifest contract', () => {
           }),
         };
       })(new Set(['web.fetch']));
-      const nativeFetch = ctx.tools.get('web_fetch');
+      const owner = await ctx.agents.create({
+        sessionId: SessionId('manifest-root'),
+        agentOptions: { provider: 'fixture', model: 'fixture' },
+      });
+      const nativeFetch = ctx.tools.get('web_fetch', owner.agent);
       expect(nativeFetch).toBeDefined();
-      expect(ctx.tools.get('web_search')).toBeUndefined();
-      const result = await ctx.tools.execute({
+      expect(ctx.tools.get('web_search', owner.agent)).toBeUndefined();
+      const result = await executeNativeTool(ctx.tools, {
         name: nativeFetch!.name,
         arguments: { url: 'https://example.com/' },
         callId: ToolCallId('manifest-fetch'),
-        // This fixture exercises the tool pipeline's identity projection only.
-        agent: { id: 'manifest-root' } as NonNullable<
-          Parameters<typeof ctx.tools.execute>[0]['agent']
-        >,
+        agent: owner.agent,
         signal: new AbortController().signal,
       });
       expect(result.isError).toBe(false);

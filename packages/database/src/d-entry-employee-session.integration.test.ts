@@ -17,7 +17,11 @@ import {
   releaseUnsentDEntryEmployeeSessionRoot,
   withDEntryEmployeeSessionAuthority,
 } from './d-entry-employee-session.ts';
-import { inspectUnconfirmedDEntryRoots } from './d-entry-native-root.ts';
+import {
+  inspectUnconfirmedDEntryRoots,
+  readDEntryPageScheduleRoster,
+  registerDEntryPageNativeRoot,
+} from './d-entry-native-root.ts';
 import { readDEntryAccountDirectory } from './d-entry-account-workbench.ts';
 import { dEntryReleasePolicyKey } from './d-entry-release-policy.ts';
 import { createEmployeeInstance } from './employees/employee-instances.ts';
@@ -213,6 +217,93 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       } finally {
         db.options.debug = previous;
       }
+    });
+
+    it('reads Page Schedule roots in one batch and drops archived roots on publication recheck', async () => {
+      const { db, f, context, host, employee, preset } = await setupAccount();
+      const identity = {
+        organizationId: context.organizationId,
+        workspaceId: f.workspace,
+        personId: host.personId,
+        employeeInstanceId: employee.id,
+        employeeRevision: preset.employeeRevision,
+        employeeVersionId: preset.employeeVersionId,
+        threadId: null,
+      };
+      const pinned = [];
+      for (let i = 0; i < 50; i++) {
+        pinned.push(
+          await registerDEntryPageNativeRoot(
+            context,
+            identity,
+            {
+              nativeSessionId: randomUUID(),
+              host: {
+                binding: host,
+                bindingRef: host.instanceId,
+                rosterDigest: 'test-roster',
+              },
+            },
+            signal,
+          ),
+        );
+      }
+      const candidates = pinned.map(({ rootNativeSessionId }) => ({
+        employeeId: employee.id,
+        nativeSessionId: rootNativeSessionId,
+      }));
+      const queries: number[] = [];
+      const previous = db.options.debug;
+      db.options.debug = (connection) => queries.push(connection);
+      try {
+        const costs = [];
+        for (const count of [0, 1, 8, 50]) {
+          queries.length = 0;
+          const page = await readDEntryPageScheduleRoster(context, signal, {
+            vmId: host.vmId,
+            sessions: candidates.slice(0, count),
+          });
+          expect(
+            page.roster.map(({ identity }) => identity.employeeInstanceId),
+          ).toContain(employee.id);
+          expect(
+            [...page.roots.values()]
+              .map(({ rootNativeSessionId }) => rootNativeSessionId)
+              .toSorted(),
+          ).toEqual(
+            candidates
+              .slice(0, count)
+              .map(({ nativeSessionId }) => nativeSessionId)
+              .toSorted(),
+          );
+          costs.push({
+            count,
+            statements: queries.length,
+            connections: new Set(queries).size,
+          });
+        }
+        console.info('Page Schedule PostgreSQL cost', JSON.stringify(costs));
+        expect(costs.map(({ connections }) => connections)).toEqual([
+          1, 1, 1, 1,
+        ]);
+        expect(costs.slice(1).map(({ statements }) => statements)).toEqual(
+          Array(3).fill(costs[0]!.statements + 1),
+        );
+        expect(costs[3]!.statements).toBeLessThanOrEqual(12);
+      } finally {
+        db.options.debug = previous;
+      }
+      await db`update allrice_chat_sessions set archived_at=now() where id=${pinned[0]!.thread.id}`;
+      const current = await readDEntryPageScheduleRoster(context, signal, {
+        vmId: host.vmId,
+        sessions: candidates,
+      });
+      expect(current.roots.size).toBe(49);
+      expect(
+        current.roots.has(
+          JSON.stringify([employee.id, candidates[0]!.nativeSessionId]),
+        ),
+      ).toBe(false);
     });
 
     async function runAtWriteGate<T>(

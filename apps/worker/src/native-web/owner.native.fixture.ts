@@ -25,6 +25,7 @@ import { expect, vi } from 'vitest';
 import { composeEntries } from '@deepseek-ai/dsh-app-boot';
 import {
   accountNativeProfileRestrictions,
+  DSH_INSTALLED_DISTRIBUTION,
   type DEntryAccountHostKey,
   type DEntryIdentity,
   type RequestContext,
@@ -200,18 +201,19 @@ export async function setupNativeWebFixture(
   beforePrompt?: Parameters<typeof openNativeWebOwner>[0]['beforePrompt'],
 ) {
   const isolateProfile = isolated !== undefined;
-  if (!installedCli) throw Error('The exact rc.2 CLI is required');
+  if (!installedCli)
+    throw Error('The installed DSH generation CLI is required');
   expect(
     createHash('sha256')
       .update(await readFile(installedCli))
       .digest('hex'),
-  ).toBe('80112efe368efb1a39720c7ada0af00442e5131fb2744edaaff8a3e8bb499e6f');
+  ).toBe(DSH_INSTALLED_DISTRIBUTION.cliEntrypointSha256);
   const pkg = JSON.parse(
     await readFile(resolve(dirname(installedCli), '../package.json'), 'utf8'),
   );
   expect(pkg).toMatchObject({
     name: '@deepseek-ai/dsh',
-    version: '0.2.1-rc.2',
+    version: DSH_INSTALLED_DISTRIBUTION.version,
   });
   const root = await mkdtemp('/tmp/ar-native-web-');
   roots.push(root);
@@ -261,12 +263,17 @@ export async function setupNativeWebFixture(
   await once(server, 'listening');
   const port = (server.address() as { port: number }).port;
   await new Promise<void>((done) => server.close(() => done()));
-  const binding = isolated?.accountHostKey ?? {
-    vmId: randomUUID(),
-    instanceId: randomUUID(),
-    personId: isolated?.identity?.personId ?? randomUUID(),
-    organizationId: isolated?.identity?.organizationId ?? randomUUID(),
-    leaseEpoch: 1,
+  const accountHost = isolated?.accountHostKey;
+  const binding = {
+    vmId: accountHost?.vmId ?? randomUUID(),
+    instanceId: accountHost?.instanceId ?? randomUUID(),
+    personId:
+      accountHost?.personId ?? isolated?.identity?.personId ?? randomUUID(),
+    organizationId:
+      accountHost?.organizationId ??
+      isolated?.identity?.organizationId ??
+      randomUUID(),
+    leaseEpoch: accountHost?.leaseEpoch ?? 1,
   };
   // Test-owned endpoint facts; no production roster or authority is manufactured.
   const principalProfile = {
@@ -296,7 +303,7 @@ export async function setupNativeWebFixture(
     employeeInstructions: isolated?.employeeInstructions,
     ...(isolated?.accountHost && {
       account: {
-        host: isolated.accountHostKey ?? {
+        host: accountHost ?? {
           ...binding,
           generation: randomUUID(),
         },
@@ -399,10 +406,19 @@ export async function setupNativeWebFixture(
           // rc.2 skips mismatched names instead of replacing the package.
           // Assert the effective launch, before changing it for macOS.
           const composed = composeEntries([...nativeWebBundlePatches(), patch]);
-          for (const id of ['subprocess', 'attachment-local'])
+          for (const id of [
+            'subprocess',
+            'attachment-local',
+            'web-search-deepseek',
+            'web-deepseek-api',
+            'web-fetch-http',
+          ])
             expect(composed.find((entry) => entry.id === id)?.disabled).toBe(
               true,
             );
+          expect(composed.find((entry) => entry.id === 'web')?.config).toEqual({
+            searchProvider: 'deepseek-official',
+          });
           if (
             isolated.nativeMemoryEnabled ||
             isolated.timeContextRefreshMs !== undefined ||
@@ -535,20 +551,21 @@ export async function setupNativeWebFixture(
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import { mkdir } from 'node:fs/promises';
        import { join } from 'node:path';
-       import { appendPluginRecord, pluginRecordOf } from ${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-session')).href)};
+       import { appendPluginRecord, pluginRecordOf } from ${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-session-store')).href)};
        import {accountEmployeePresetTools,createAccountShellExecutor,createAccountSubagentAuthority,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(accountModuleUrl('account-employee-tool-guard.js'))};
        import { accountHistoryRecord } from ${JSON.stringify(accountModuleUrl('account-capabilities/team-history.js'))};
        import { skillHistoryRecord } from ${JSON.stringify(accountModuleUrl('account-capabilities/skill-history.js'))};
        import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, nativeDelegationResult, readAccountNativeInbox, readAccountAntCollabStatus, setAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestSubagentGrant, readAccountGuestTeamGrant, readAccountGuestVocationalTools, readNativeDelegationJournal } from ${JSON.stringify(accountModuleUrl('account-guest-control.js'))};
        import { createAccountAntCollab, createAccountAntCollabPreferenceStore } from ${JSON.stringify(accountModuleUrl('account-ant-collab.js'))};
        import { assertNativeEmployeeAgent, createNativeEmployeeSessionPort, installNativeEmployeeExecutionAuthority } from ${JSON.stringify(accountModuleUrl('employee-session-native.js'))};
-       export const inject = ['tools', 'fs', 'sessionProjections', 'workingDirectory', 'shellEnv', 'userQuestions', 'allricePrincipal',
+       export const inject = ['tools', 'fs', 'sessionProjections', 'sessionQuery', 'workingDirectory', 'shellEnv', 'userQuestions', 'allricePrincipal',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
-         ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia || isolated.accountSubagentControl || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
+         ...(${Boolean(isolated.nativeMemoryEnabled || isolated.accountGoalEnabled || isolated.accountBrandMedia || isolated.accountSubagentControl || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
          'skills',
          ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountVocationalControl)} ? ['connection'] : []),
+         ...(${Boolean(managedModel?.vocationalTools?.length && !isolated.accountVocationalControl)} ? ['sessionController'] : []),
          ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['fileUploads'] : []),
-         ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountSubagentControl || isolated.accountBrandMedia === 'production-control')} ? ['agents'] : []),
+         ...(${Boolean(isolated.nativeMemoryEnabled || managedModel?.vocationalTools?.length || isolated.accountSubagentControl || isolated.accountBrandMedia === 'production-control')} ? ['agents'] : []),
          ...(${isolated.accountBrandMedia === 'production-control' || isolated.accountVocationalControl === true} ? ['agentPresets'] : []),
          ...(${isolated.accountVocationalControl === true} ? ['sessionController', 'sessionPersistence', 'sessions', 'storageDomain', 'workspaceRegistry'] : []),
          ...(${isolated.accountSubagentControl === true} ? ['subagents'] : [])];
@@ -585,7 +602,7 @@ export async function setupNativeWebFixture(
            } });
          }
          if (${Boolean(managedModel?.vocationalTools?.length)}) {
-           // Stage the upload through the real rc.2 service on the isolated
+           // Stage the upload through the native service on the isolated
            // CLI. This fixture does not publish into a Linux /work volume.
            ctx.connection.fetch.register({
              path: '/api/allrice-account/attachment', methods: ['POST'], requestBody: 'streaming',
@@ -593,10 +610,16 @@ export async function setupNativeWebFixture(
                const url = new URL(request.url);
                if (request.headers.get('x-allrice-account-control') !== config.secret || !request.body)
                  return new Response(null, {status: 404});
-               const value = await ctx.fileUploads.uploadStream({
-                 sessionId: url.searchParams.get('sessionId'), name: url.searchParams.get('name'),
-                 data: request.body, signal: request.signal,
-               });
+               const mediaType = url.searchParams.get('mediaType');
+               const input = {
+                 sessionId: url.searchParams.get('sessionId'),
+                 name: url.searchParams.get('name') ?? undefined,
+                 data: request.body,
+                 signal: request.signal,
+               };
+               const value = mediaType === null
+                 ? await ctx.fileUploads.uploadStream(input)
+                 : await ctx.fileUploads.uploadImageStream({ ...input, mediaType });
                return Response.json({ok: true, value});
              },
            });
@@ -628,7 +651,7 @@ export async function setupNativeWebFixture(
                  const { installModelDisclosureHistory } = await import(${JSON.stringify(accountModuleUrl('account-capabilities/model-disclosure.js'))});
                  subagentDisclosure = installModelDisclosureHistory(ctx, z, { appendPluginRecord, pluginRecordOf });
                }
-               subagents = createAccountSubagentAuthority(ctx, (id, signal, forExecution, returnProjection) =>
+               subagents = createAccountSubagentAuthority(ctx, z, (id, signal, forExecution, returnProjection) =>
                  readAccountGuestSubagentGrant(config, id, signal, z, forExecution, returnProjection));
                const native = (binding) => {
                  if (!binding) return null;
@@ -664,7 +687,8 @@ export async function setupNativeWebFixture(
                  },
                }));
              }
-             const preferences = createAccountAntCollabPreferenceStore(ctx, z);
+             const { z: storageZod } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod-dsh')).href)});
+             const preferences = createAccountAntCollabPreferenceStore(ctx, storageZod);
              await preferences.ensureAvailable();
              antCollab = createAccountAntCollab(ctx, {
                createScope,
@@ -737,6 +761,16 @@ export async function setupNativeWebFixture(
                  if (${isolated.accountSubagentControl === true} && body.command === 'fixture-subagent-turn') {
                    const journal = await readNativeDelegationJournal(ctx, id, signal);
                    const events = journal.events.slice(journal.inheritedEventCount);
+                   if (body.args.inspect === true) return Response.json({ value: events.slice(-18).map(event => ({
+                     type: event.type, seq: event.seq,
+                     ...(event.type === 'turn/end' && { reason: event.data.reason }),
+                     ...(event.type === 'user/message' && { id: event.data.id, source: event.data.source.kind }),
+                     ...(event.type === 'tool/result' && {
+                       callId: event.data.message.toolCallId,
+                       isError: event.data.message.isError,
+                       code: event.data.error?.code,
+                     }),
+                   })) });
                    const anchor = events.findIndex(event =>
                      body.args.toolCallId
                        ? event.type === 'tool/result' && event.data.message.toolCallId === body.args.toolCallId &&
@@ -798,14 +832,14 @@ export async function setupNativeWebFixture(
                    const results = await Promise.all(items.map(async (item) => {
                      if (frozenIds.includes(item.id)) return { ok: false, error: 'unavailable' };
                      if (!allowedIds.includes(item.id)) return { ok: false, error: 'D_ENTRY_DELEGATION_DENIED' };
-                     const journal = await ctx.sessionController.inspect(item.id, signal);
+                     const journal = await readNativeDelegationJournal(ctx, item.id, signal);
                      return { ok: true, result: nativeDelegationResult(journal, item.messageId, item.requestId, item.forTeamReturn === true) };
                    }));
                    return Response.json({ value: { results } });
                  }
                  if (body.command === 'read-delegation-result')
                    return Response.json({
-                     value: nativeDelegationResult(await ctx.sessionController.inspect(id, signal), body.args.messageId, body.args.requestId, body.args.forTeamReturn === true),
+                     value: nativeDelegationResult(await readNativeDelegationJournal(ctx, id, signal), body.args.messageId, body.args.requestId, body.args.forTeamReturn === true),
                    });
                  if (body.command === 'fixture-session-workspace')
                    return Response.json({
@@ -814,7 +848,7 @@ export async function setupNativeWebFixture(
                  if (${isolated.scheduleClock === true} && body.command === 'fixture-advance-schedule-clock')
                    return Response.json({ value: globalThis.advanceFixtureScheduleClock(body.args.scheduledAt) });
                  if (${isolated.timeContextRefreshMs !== undefined} && body.command === 'fixture-turn-facts') {
-                   const { events } = await ctx.sessionController.inspect(id, signal);
+                   const { events } = await readNativeDelegationJournal(ctx, id, signal);
                    const turn = events.slice(events.findLastIndex(event => event.type === 'turn/start'));
                    return Response.json({ value: {
                      sources: turn.filter(event => event.type === 'user/message').map(event => event.data.source.kind),
@@ -1232,16 +1266,12 @@ export async function setupNativeWebFixture(
             /cannot get required service "(?:tools|systemPrompt)" in inactive context|Account Goal startup flag does not match the fixture/,
           );
           if (startupFailure) diagnostics.add(startupFailure[0]);
-          if (!report) return;
-          const start = visible.indexOf('Native web auth publication failed');
-          if (start < 0) return;
-          const message = visible.slice(start);
-          const safe =
-            !visible.includes(root) &&
-            /^Native web auth publication failed \[(readiness|workspace|mux|artifact)\/(FAILED|E[A-Z]+)\]$/.test(
-              message,
-            );
-          report(safe ? message : '<invalid auth diagnostic>');
+          if (!visible.includes('Native web auth publication failed')) return;
+          const safe = visible.match(
+            /^Native web auth publication failed \[(readiness|model|workspace|mux|artifact)\/(FAILED|E[A-Z]+)\]$/,
+          );
+          if (safe) diagnostics.add(safe[0]);
+          report?.(safe?.[0] ?? '<invalid auth diagnostic>');
         });
       }
       if (child.stdout && captureStartup) {

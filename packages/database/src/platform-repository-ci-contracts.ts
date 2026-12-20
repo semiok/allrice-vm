@@ -25,7 +25,7 @@ export const RepositoryCiReceiptSchema = z
     materialDigest: ChecksumSchema,
     rootLockChecksum: ChecksumSchema,
     dependencyConfigurationDigest: ChecksumSchema,
-    nodeVersion: z.string().regex(/^v22\.\d+\.\d+$/),
+    nodeVersion: z.string().regex(/^(?:v22\.\d+\.\d+|v24\.22\.3)$/),
     runnerOs: z.literal('Linux'),
     runnerArch: z.literal('X64'),
     build: z

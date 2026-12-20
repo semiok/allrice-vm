@@ -314,8 +314,8 @@ suite('U1 employee archive lifecycle', () => {
       )
     : resolve('.local/met249-u1-archive');
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const options = {
       bundle: true,
       format: 'esm',
@@ -324,7 +324,7 @@ suite('U1 employee archive lifecycle', () => {
       jsx: 'automatic',
       loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
       define: { 'process.env.NODE_ENV': '"development"', 'process.env': '{}' },
-    };
+    } as const;
     const result = await build({
       ...options,
       entryPoints: ['apps/web/test/employee-archive-page.tsx'],

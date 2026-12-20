@@ -1,6 +1,7 @@
 /** Synthetic descriptors for isolated SQL authority tests, not approved
  * production artifact evidence and never used by a consuming Worker. */
 import { randomUUID } from 'node:crypto';
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import type { NativeSessionDescriptor } from './conversation/native-session-binding.ts';
 import type postgres from 'postgres';
 export function nativeBindingDescriptor(input: {
@@ -17,7 +18,7 @@ export function nativeBindingDescriptor(input: {
     artifactId: 'sha256:' + 'a'.repeat(64),
     artifactManifestDigest: 'sha256:' + 'a'.repeat(64),
     distributionGeneration:
-      input.distributionGeneration ?? 'dsh-0.2.1-rc.2-687f282',
+      input.distributionGeneration ?? DSH_INSTALLED_DISTRIBUTION.generation,
     profileId: input.profileId ?? 'restricted',
     storageContextKey: key,
     storageNamespace: `/isolated-native/${input.organizationId}/${input.workspaceId}/${input.ownerId}/${key}/sessions`,

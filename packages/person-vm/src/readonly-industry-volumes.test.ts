@@ -1575,7 +1575,7 @@ it('binds workDisk custody credentials to the active WeakMap transaction and exp
 
 it('deduplicates workDisk tx in attest, falls back on missing/plain-dir A2 with PersonVmAccountAttestationFailed, keeps L2223 tamper gate, and declares webChecked on create', async () => {
   const baseImage =
-    'docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+    'docker.io/library/node@sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
   const baseImageDigest = baseImage.slice(baseImage.indexOf('@') + 1);
   const f = await library();
   const baseProfile = checkedPersonVmLaunchProfile({
@@ -1612,8 +1612,8 @@ it('deduplicates workDisk tx in attest, falls back on missing/plain-dir A2 with 
     artifactSha256,
     manifestSha256: '1'.repeat(64),
     treeSha256: '2'.repeat(64),
-    dshVersion: '0.2.1-rc.2',
-    nodeVersion: '22.23.2',
+    dshVersion: '0.3.0-rc.4',
+    nodeVersion: '24.22.3',
     publisherSha256: '3'.repeat(64),
     gateSha256: '4'.repeat(64),
     sandboxBackend: {
@@ -2232,7 +2232,7 @@ it('prewarms organization industry volumes before acquiring work-disk custody du
   const descriptorPath = join(dshRoot, 'descriptor.json');
   const guestDirectory = `/opt/allrice/dsh/${artifactSha256}`;
   const baseImage =
-    'docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+    'docker.io/library/node@sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
   const baseConfigJson = JSON.stringify({ os: 'linux', architecture: 'arm64' });
   const baseManifestJson = JSON.stringify({
     schemaVersion: 2,
@@ -2257,8 +2257,8 @@ it('prewarms organization industry volumes before acquiring work-disk custody du
     artifactSha256,
     manifestSha256,
     treeSha256,
-    dshVersion: '0.2.1-rc.2',
-    nodeVersion: '22.23.2',
+    dshVersion: '0.3.0-rc.4',
+    nodeVersion: '24.22.3',
     publisherSha256: '1'.repeat(64),
     gateSha256: '2'.repeat(64),
     sandboxBackend: {

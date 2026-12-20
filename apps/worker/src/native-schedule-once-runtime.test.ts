@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
+import * as storage from '@deepseek-ai/dsh-storage';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { NativeOnceSqlOptions } from '@allrice/database';
+import {
+  scheduleV2Descriptor,
+  scheduleV2Rehearsal,
+} from '../test/native-schedule-v2-rehearsal.fixture.ts';
 import {
   NativeScheduleOnceError,
   type NativeScheduleControlHost,
@@ -30,11 +35,12 @@ vi.mock('./native-schedule-once.js', async (importOriginal) => {
   const actual = await importOriginal<typeof OnceModule>();
   return {
     ...actual,
-    createNativeScheduleOnceController: (
-      options: Parameters<typeof actual.createNativeScheduleOnceController>[0],
+    createNativeScheduleV2Controller: (
+      ...args: Parameters<typeof actual.createNativeScheduleV2Controller>
     ) => {
+      const [options] = args;
       controllerOptions.push(options);
-      return actual.createNativeScheduleOnceController(options);
+      return actual.createNativeScheduleV2Controller(...args);
     },
   };
 });
@@ -88,16 +94,13 @@ function fixture(
     epoch: 7,
     token: 'private-writer-token',
   };
-  const loaded = {
-    schedule: {
-      scheduleDomain: {
-        tables: { tasks: { valueSchema: { parse: vi.fn((value) => value) } } },
-      },
-    },
-  } as unknown as NativeSchedulePublicModules;
+  const { schedule, codec } = scheduleV2Rehearsal();
+  const loaded = { schedule, storage } as NativeSchedulePublicModules;
   let sqlOptions: NativeOnceSqlOptions | undefined;
   const proofs: unknown[] = [];
-  const store: NativeScheduleOnceStore = {
+  const store: ReturnType<
+    NativeOnceWorkerDatabasePorts['createNativeOnceSqlStore']
+  > = {
     acquireWriter: vi.fn(async () => {
       trace.push('acquire');
       return overrides.noGrant
@@ -111,6 +114,12 @@ function fixture(
     assertWriter: vi.fn(async () => true),
     loadControls: vi.fn(async () => []),
     loadTaskRecords: vi.fn(async () => ({})),
+    loadTaskSnapshot: vi.fn(async () => ({ records: {}, pausedIds: [] })),
+    readCalendarRetirementBatch: vi.fn(async () => new Map()),
+    commitDeleteBatch: vi.fn(async () => {
+      throw Error('empty fixture cannot delete a task');
+    }),
+    readExactDeleteBatch: vi.fn(async () => 'absent' as const),
     commitMutation: vi.fn(async () => 'committed' as const),
     readExactCommit: vi.fn(async () => 'absent' as const),
     loadWorkspaceUnit: vi.fn(async () => ({
@@ -174,21 +183,12 @@ function fixture(
         async boot() {
           trace.push('boot');
         },
-        decodeTask(value) {
-          return loaded.schedule.scheduleDomain.tables.tasks.valueSchema.parse(
-            value,
-          );
-        },
+        decodeTask: codec.decodeControlTask,
         async initializeSession() {},
         async resumeSession() {},
         async mountSchedule() {
           trace.push('mount');
-          const unit = await backend.kv!.open({
-            name: 'schedule',
-            version: 1,
-            tables: ['tasks'],
-            hasGlobal: false,
-          });
+          const unit = await backend.kv!.open(scheduleV2Descriptor);
           await unit.loadAll();
         },
         async catalog() {
@@ -243,6 +243,7 @@ function fixture(
     hostFactory,
     loadDatabase,
     loadModules,
+    loaded,
     loadHostFactory,
     verifyStorageRoot,
     proofs,
@@ -638,7 +639,7 @@ describe('native once Worker runtime', () => {
     const f = fixture({ loadModules: () => gate.promise });
     const tick = f.runtime.tick();
     const stopping = f.runtime.stop();
-    gate.resolve({} as NativeSchedulePublicModules);
+    gate.resolve(f.loaded);
     await tick;
     await stopping;
     expect(f.loadDatabase).not.toHaveBeenCalled();

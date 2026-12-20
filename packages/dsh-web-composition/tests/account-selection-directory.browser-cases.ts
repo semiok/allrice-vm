@@ -243,7 +243,6 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           import.meta.url,
         ),
         {
-          expectedDshVersion: '0.2.1-rc.2',
           stockLayout: true,
           hostFixture: {
             source: new URL(
@@ -937,7 +936,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     }, 30_000);
 
     it.each([undefined, 1400])(
-      'aligns a cold draft with the rc.2 composer through resize and sidebar drag (preferred width %s)',
+      'aligns a cold draft with the native composer through resize and sidebar drag (preferred width %s)',
       { timeout: 40_000 },
       async (preferredWidth) => {
         const { page, first, calls } = await open(undefined, false, false, {
@@ -2090,7 +2089,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             const { width, height } = node.getBoundingClientRect();
             return [width, height, getComputedStyle(node).borderRadius];
           }),
-        ).toEqual([34, 34, '50%']);
+        ).toEqual([32, 32, '50%']);
         expect(
           await page.locator('header[data-window-drag]:visible').count(),
         ).toBe(0);

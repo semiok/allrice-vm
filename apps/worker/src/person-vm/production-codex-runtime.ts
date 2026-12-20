@@ -1,6 +1,7 @@
 import { createLinkedAbortSignal } from '@allrice/person-vm';
 import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
+import { credentialKey } from '@deepseek-ai/dsh-credentials';
 import LocalCredentials from '@deepseek-ai/dsh-credentials-local';
 import Llm, { type LlmRuntime } from '@deepseek-ai/dsh-llm';
 import * as PiAi from '@deepseek-ai/dsh-llm-pi-ai';
@@ -34,7 +35,7 @@ import { createCodexUpstreamTransport } from './native-model-turn/codex-transpor
 import type { BusinessTransaction } from './production-dentry-business.js';
 
 const provider = 'openai-codex';
-const credential = PiAi.recordKeyFor(provider);
+const credential = credentialKey('llm-pi-ai', provider);
 const oauthEndpoint = 'https://auth.openai.com/oauth/token';
 
 export function managedCodexModel(model: string) {

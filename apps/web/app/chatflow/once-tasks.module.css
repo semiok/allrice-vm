@@ -26,6 +26,9 @@
 }
 .panel {
   position: fixed;
+  top: calc(anchor(bottom) + 5px);
+  right: clamp(16px, anchor(right, 16px), max(16px, calc(100vw - 396px)));
+  position-try-fallbacks: flip-block;
   z-index: 1000;
   width: 380px;
   max-width: calc(100vw - 32px);

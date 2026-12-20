@@ -53,6 +53,7 @@ import {
   readRetainedLegacyPersonVmRootDisk,
   readRetainedMicrosandboxConfiguration,
   readPersonVmWorkDiskFile,
+  readPublicImageFlatRoot,
 } from '@allrice/person-vm';
 import {
   parseProductionHostConfiguration,
@@ -1634,6 +1635,26 @@ export async function planPersonVmReleaseResign(
     options.previousGeneration,
     AbortSignal.timeout(120_000),
   );
+  const lane = await readDEntryCutoverState(sql);
+  const host = await readCandidateVmHost(
+    primary.artifactId,
+    options.release,
+    lane,
+  );
+  if (!host) throw Error('DSH_NATIVE_RESIGN_HOST_REQUIRED');
+  assertResignStorageCustody(
+    previous.configuration.disk,
+    host.configuration.disk,
+  );
+  if (
+    roster.length &&
+    previous.configuration.native.image !== host.native.image
+  )
+    await verifyResignBaseImage(
+      host.native,
+      roster,
+      AbortSignal.timeout(180_000),
+    );
   const checked = await checkRelease(
     primary,
     { ...options, phase: 'pre-stop' },
@@ -1807,6 +1828,22 @@ async function readResignInventory(
   return retained;
 }
 
+async function verifyResignBaseImage(
+  native: Pick<
+    ReturnType<typeof makeReleaseVmHost>['native'],
+    'image' | 'publicImageCache'
+  >,
+  groups: readonly { scope: { lane: 'account' | 'legacy' } }[],
+  signal: AbortSignal,
+) {
+  if (
+    !native.publicImageCache ||
+    groups.some(({ scope }) => scope.lane !== 'account')
+  )
+    throw Error('vm_resign_system_disk_layout');
+  return readPublicImageFlatRoot(native.publicImageCache, native.image, signal);
+}
+
 async function runStoppedResign(
   options: ManagedResignOptions,
   action: 'apply' | 'rollback',
@@ -1857,6 +1894,7 @@ async function runStoppedResign(
   const candidate = options.rollbackReadOnly
     ? originalHost
     : await readCandidateVm(host, options.ext4Reader);
+  const baseUpgrade = previous.native.image !== host.native.image;
   const groups =
     preparedGroups ??
     (await readResignInventory(
@@ -1865,6 +1903,14 @@ async function runStoppedResign(
       inventory,
       options.rollbackReadOnly === true,
     ));
+  const replacementSystemDisk =
+    action === 'apply' && baseUpgrade && groups.length
+      ? await verifyResignBaseImage(
+          host.native,
+          groups,
+          AbortSignal.timeout(180_000),
+        )
+      : undefined;
   const operation = createPersonVmResignSwitchover(originalHost.disk);
   const transact = async (
     { vm, tier, scope, storages }: (typeof groups)[number],
@@ -1969,6 +2015,16 @@ async function runStoppedResign(
             'allrice-' + vm.vmId + (paths.upgrade === 'complete' ? '-web' : '')
           );
         },
+        ...(scope.lane === 'account' && {
+          async readSystemDisk(mount: string) {
+            return readRetainedLegacyPersonVmRootDisk(
+              mount,
+              originalMount,
+              vm,
+              signal,
+            );
+          },
+        }),
         async readStorage(mount, original, backing) {
           // Apply requires the exact approved live observation. Recovery is
           // tied to the original image inode and the on-volume receipt's
@@ -2025,6 +2081,10 @@ async function runStoppedResign(
           candidate: {
             controlsHost:
               host.native.readonlyCommandMemoryDirectory.hostDirectory,
+            ...(baseUpgrade && {
+              systemDisk: replacementSystemDisk,
+              rollbackJournalContract: old.journalContract.current,
+            }),
             async prepare(original, mount, backing) {
               if (scope.lane === 'account')
                 await candidate.verifyAccountLaunch(signal);

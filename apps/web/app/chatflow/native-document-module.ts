@@ -16,7 +16,7 @@ export function loadNativeDocumentModule<T>(chunk: Chunk): Promise<T> {
     dependencies: {
       react: React,
       'react/jsx-runtime': jsxRuntime,
-      '@deepseek-ai/dsh-client-ui-primitives': primitives,
+      '@deepseek-ai/dsh-client-ui-primitives/client': primitives,
     },
   });
 }

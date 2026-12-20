@@ -144,11 +144,22 @@ if (
       join(import.meta.dirname, 'dsh-page-endpoints-baseline.tsv'),
       'utf8',
     );
-    const previous = baseline.trimEnd().split('\n').slice(1);
-    for (const item of addedSensitivePageEndpoints(previous, rows)) {
-      console.log(
-        `::warning::New DSH endpoint ${item.endpoint} (${item.packageId}) matches ${item.category}`,
+    const [header, ...previous] = baseline.trimEnd().split('\n');
+    const added = addedPageEndpoints(previous, rows);
+    const removed = addedPageEndpoints(rows, previous);
+    if (
+      header !== `# ${installed.version} ${installed.commit}` ||
+      added.length ||
+      removed.length
+    ) {
+      for (const item of addedSensitivePageEndpoints(previous, rows))
+        console.error(
+          `New DSH endpoint ${item.endpoint} (${item.packageId}) matches ${item.category}`,
+        );
+      throw Error(
+        `DSH endpoint inventory changed (${added.length} added, ${removed.length} removed). Review and record the pinned release before proceeding.`,
       );
     }
+    console.log(`DSH ${installed.version}: ${rows.length} pinned endpoints`);
   }
 }

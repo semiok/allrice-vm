@@ -224,7 +224,14 @@ function ChatView({ renderSlot }: ConversationViewsProps) {
 function EmbeddedConversation({ renderFactorySlot }: PropsRenderFactories) {
   return renderFactorySlot(
     'conversation.content',
-    { variant: 'embedded', phase: 'active', hero: false },
+    {
+      variant: 'embedded',
+      phase: 'active',
+      hero: false,
+      async onWorkspaceSelected() {
+        throw Error('Team conversation workspace is already bound');
+      },
+    },
     { slots: { views: ChatView } },
   );
 }
@@ -264,11 +271,12 @@ export function bindEmployeeDelegationSidebar(
       .entries(attachments)
       .find(
         (entry) =>
+          entry.module === '@deepseek-ai/dsh-client-ui-attachment' &&
           (entry.options.priority ?? 0) === 0 &&
           typeof entry.component === 'function' &&
           entry.locale === 'conversation' &&
           !entry.store &&
-          !entry.inject &&
+          entry.inject?.length === 0 &&
           !entry.children,
       );
   // Reuse the native slot occupant for the main composer. An embedded
@@ -283,9 +291,22 @@ export function bindEmployeeDelegationSidebar(
           attachmentEntry,
         );
         if (readOnly || !entry) return null;
-        const NativeAttachments =
-          entry.component as ComponentType<ComposerAttachmentsProps>;
-        return <NativeAttachments {...props} />;
+        // The RC.4 attachment registration injects its native file-drag reader.
+        const readFileDrag = entry.inject?.().readFileDrag;
+        if (typeof readFileDrag !== 'function') return null;
+        const NativeAttachments = entry.component as ComponentType<
+          ComposerAttachmentsProps & {
+            readFileDrag(transfer: DataTransfer): File | undefined;
+          }
+        >;
+        return (
+          <NativeAttachments
+            {...props}
+            readFileDrag={
+              readFileDrag as (transfer: DataTransfer) => File | undefined
+            }
+          />
+        );
       },
     ),
   );
@@ -983,6 +1004,7 @@ export function bindEmployeeDelegationSidebar(
       );
       const reference = ctx.sessions.retain(id, {
         source: 'allriceTeamConversation',
+        facets: { conversation: true },
         signal: stop.signal,
       });
       stop.signal.addEventListener('abort', () => reference.release(), {
@@ -2050,6 +2072,7 @@ export function bindEmployeeChildHistory(
     if (!address) throw Error('Child catalog unavailable');
     const reference = ctx.sessions.retain(address, {
       source: 'allriceChildHistory',
+      facets: { conversation: true },
       signal,
     });
     const release = () => reference.release();

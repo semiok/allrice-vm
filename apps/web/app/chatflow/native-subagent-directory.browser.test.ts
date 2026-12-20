@@ -106,8 +106,8 @@ suite('native subagent directory and employee sidebar', () => {
   const uploads = new Set<ServerResponse>();
   const posts: { path: string; version: string }[] = [];
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const result = await build({
       entryPoints: ['apps/web/test/native-subagent-page.tsx'],
       bundle: true,
@@ -201,11 +201,17 @@ suite('native subagent directory and employee sidebar', () => {
       code?: string;
       status?: number;
       repeat?: boolean;
+      pauseClock?: boolean;
     },
   ) {
     const page = await browser.newPage({
       viewport: { width, height: width === 390 ? 844 : 900 },
     });
+    if (initial?.pauseClock) {
+      const start = Date.now();
+      await page.clock.install({ time: start - 60_000 });
+      await page.clock.pauseAt(start);
+    }
     const calls: { id: string; liveOnly: boolean }[] = [];
     let response: NativeSubagentSummary | 'error' = value;
     const fixture = feed.register({
@@ -2841,6 +2847,7 @@ suite('native subagent directory and employee sidebar', () => {
       gate,
       code: bindingUnavailable,
       repeat: true,
+      pauseClock: true,
     };
     const { page, calls, fixture, initialDelivered } = await open(
       summary(),
@@ -2851,8 +2858,6 @@ suite('native subagent directory and employee sidebar', () => {
       initial,
     );
     try {
-      await page.clock.install();
-      await page.clock.pauseAt(new Date(Date.now() + 100));
       release();
       await expect.poll(initialDelivered).toBe(1);
       await page.clock.runFor(50);
@@ -2910,6 +2915,7 @@ suite('native subagent directory and employee sidebar', () => {
       gate,
       code: bindingUnavailable,
       repeat: true,
+      pauseClock: true,
     };
     const { page, calls, initialDelivered } = await open(
       summary(),
@@ -2920,8 +2926,6 @@ suite('native subagent directory and employee sidebar', () => {
       initial,
     );
     try {
-      await page.clock.install();
-      await page.clock.pauseAt(new Date(Date.now() + 100));
       release();
       await expect.poll(initialDelivered).toBe(1);
       await page.clock.runFor(50);

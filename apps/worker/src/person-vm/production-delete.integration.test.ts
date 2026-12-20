@@ -1176,7 +1176,7 @@ suite(
         const proving = deferred<void>();
         const finish = deferred<void>();
         try {
-          const binding = await f.ready(await f.openTicket());
+          const binding = await f.ready(await f.openTicket(), undefined, 8_000);
           const healthy = await f.leaseRowVersion();
           f.proof.mockImplementationOnce(
             async (_context, _identity, active) => {
@@ -5845,7 +5845,8 @@ suite(
                   ok: true,
                   value: scheduled.map((sessionId) => ({
                     id: randomUUID(),
-                    sessionId,
+                    target: { kind: 'session', sessionId },
+                    involvedSessionIds: [sessionId],
                     title: '原生定时任务',
                     prompt: '生成报告',
                     kind: 'every',
@@ -5922,10 +5923,9 @@ suite(
                           scopeId,
                           value: {
                             type: 'projection',
-                            key: 'title',
                             seq: 1,
                             sessionId,
-                            value: title,
+                            changes: [{ key: 'title', val: title }],
                           },
                         };
                     },
@@ -6268,15 +6268,20 @@ suite(
             tasks: expected.length,
             elapsedMs: Math.round(performance.now() - started),
           });
-          expect(response.status).toBe(200);
+          expect(response.status, JSON.stringify(result)).toBe(200);
           expect(response.headers.has(accountPublicationHeader)).toBe(false);
           expect(result).not.toHaveProperty('publication');
           expect(result.result.ok).toBe(true);
-          const sessionId = (row: { sessionId: string }) => row.sessionId;
-          expect(result.result.value.map(sessionId)).toEqual(expected);
-          expect(result.scheduleDirectory.tasks.map(sessionId)).toEqual(
-            expected,
-          );
+          expect(
+            result.result.value.map(
+              (row: { target: { sessionId: string } }) => row.target.sessionId,
+            ),
+          ).toEqual(expected);
+          expect(
+            result.scheduleDirectory.tasks.map(
+              (row: { sessionId: string }) => row.sessionId,
+            ),
+          ).toEqual(expected);
           expect(result.scheduleDirectory.employees).toContainEqual(
             expect.objectContaining({ id: f.employee!.id }),
           );
@@ -6371,10 +6376,9 @@ suite(
               },
               {
                 type: 'projection',
-                key: 'title',
                 sessionId: root.nativeSessionId,
                 seq: 1,
-                value: title,
+                changes: [{ key: 'title', val: title }],
               },
             ]),
           );

@@ -18,6 +18,7 @@ import {
   AttachmentId,
   ImageVariantId,
   type ImageAttachmentRef,
+  type ImageRequestTarget,
 } from '@deepseek-ai/dsh-attachment';
 import {
   closeServer,
@@ -28,7 +29,10 @@ import {
   listen,
   modelBinding,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
-import { responsesFixture } from '../../../../packages/model-gateway/src/revision.fixture.js';
+import {
+  responseFixtureTools,
+  responsesFixture,
+} from '../../../../packages/model-gateway/src/revision.fixture.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
@@ -242,7 +246,7 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
       const payload = JSON.parse(
         (encoding === 'zstd' ? zstdDecompressSync(body) : body).toString(),
       );
-      expect(payload.tools).toMatchObject([
+      expect(responseFixtureTools(payload)).toMatchObject([
         { type: 'function', name: 'lookup' },
         { type: 'function', name: 'web_search' },
       ]);
@@ -250,11 +254,15 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
   });
   const openai = await responsesFixture({
     onRequestBody(bytes) {
-      expect(JSON.parse(bytes.toString())).toMatchObject({
+      const payload = JSON.parse(bytes.toString());
+      expect(payload).toMatchObject({
         model: api.model,
         reasoning: { effort: 'high' },
-        tools: [{ type: 'function', name: 'lookup' }, { type: 'web_search' }],
       });
+      expect(responseFixtureTools(payload)).toMatchObject([
+        { type: 'function', name: 'lookup' },
+        { type: 'web_search' },
+      ]);
     },
   });
   const upstream = {
@@ -1082,7 +1090,7 @@ it('refreshes an expired managed Codex grant and meters an image-capable SSE req
     async (
       binding: typeof selected,
       ref: ImageAttachmentRef,
-      target: { width: number; height: number; maxBytes: number } | null,
+      target: ImageRequestTarget | null,
       signal: AbortSignal,
     ) => {
       expect(binding.vm).toEqual(selected.vm);

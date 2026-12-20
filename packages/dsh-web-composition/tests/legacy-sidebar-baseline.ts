@@ -4,7 +4,11 @@ import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { build, type Loader, type Plugin } from 'esbuild';
+import type { Loader, Plugin } from 'esbuild';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { DshIconSprite } from '../../../apps/web/components/theme/dsh-icon-sprite';
+import { build } from './esbuild-browser-fixture';
 import { createSidebarFixtureData } from './fixtures/sidebar-data.mjs';
 
 export const sidebarBaselineHead = 'd8f6ed3fa01bdd6e5d72e55702eb703e5e670d00';
@@ -195,7 +199,8 @@ export async function writeLegacySidebarBaseline(
   const css = entry.outputFiles!.find((file) =>
     file.path.endsWith('.css'),
   )!.text;
-  const html = `<!doctype html><html lang="zh-CN" data-allrice-framework="v2"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${globals.outputFiles![0]!.text}\n${css}</style></head><body><div id="root"></div><script>${js.replaceAll('</script', '<\\/script')}</script></body></html>`;
+  const sprite = renderToStaticMarkup(createElement(DshIconSprite));
+  const html = `<!doctype html><html lang="zh-CN" data-allrice-framework="v2"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${globals.outputFiles![0]!.text}\n${css}</style></head><body>${sprite}<div id="root"></div><script>${js.replaceAll('</script', '<\\/script')}</script></body></html>`;
   const cssModuleClasses = assertLegacySidebarCssClasses(html);
   const path = join(artifacts, 'legacy-base-entry.html');
   await writeFile(path, html);
@@ -206,7 +211,7 @@ export async function writeLegacySidebarBaseline(
         head: sidebarBaselineHead,
         entry: 'apps/web/app/chatflow/chat-sidebar.tsx',
         sourcePolicy:
-          'All imported apps/web, packages/ui and packages/contracts source read using git show at this exact base; npm dependencies from pinned installed rc.2 lock context. No current Frame/View alias.',
+          'Sidebar sources are read using git show at this exact base. Dependencies and the document icon sprite come from the installed DSH generation. No current Frame/View alias.',
         fixtureDataSha256: sha256(JSON.stringify(createSidebarFixtureData())),
         sources: [...files].map(([path, contents]) => ({
           path,

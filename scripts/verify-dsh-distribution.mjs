@@ -2,6 +2,8 @@ import {
   collectPrivateDshImports,
   distributionFacts,
   upstreamProvenance,
+  verifyDshClientSourceEntries,
+  verifyNativeSessionReplay,
 } from './dsh-distribution-facts.mjs';
 import { readReplayContract } from './dsh-golden-replay-contract.mjs';
 import { verifyStockDshLayout } from './verify-dsh-controlled-patches.mjs';
@@ -61,6 +63,10 @@ const [
 ]);
 
 const { installed, candidate } = distributionFacts(distribution);
+await Promise.all([
+  verifyDshClientSourceEntries(root, installed.version, compatibility),
+  verifyNativeSessionReplay(root, distribution, compatibility),
+]);
 
 assert(
   isDeepStrictEqual(upstream, upstreamProvenance(distribution)),
@@ -226,12 +232,15 @@ const allowedProfilePackages = new Set(
     'authorization',
     'attachment-local',
     'llm-pi-ai',
+    'deepseek-auth',
     'llm-deepseek-api-key',
     'llm',
-    'session',
+    'session-store',
+    'session-data-persisted',
     'session-title',
     'system-prompt',
     'tools',
+    'tool-registry-native',
     'web',
     'agent',
     'fs-local',
@@ -254,7 +263,6 @@ const allowedProfilePackages = new Set(
     'subagent-fork-in-process',
     'tool-subagent',
     'tool-subagent-control',
-    'tool-subagent-control/list-agents',
     'user-approval',
     'token-meter',
     'compaction-tool-result-pruner',
@@ -262,12 +270,30 @@ const allowedProfilePackages = new Set(
   ].map((name) => `@deepseek-ai/dsh-${name}`),
 );
 allowedProfilePackages.add('@deepseek-ai/cordis-plugin-timer');
-for (const match of profile.matchAll(/^\s+name: '([^']+)'$/gm)) {
+const profilePlugins = parse(profile, {
+  customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value) => value }],
+});
+const disabledComputerUse = new Map([
+  ['ui-cua', '@deepseek-ai/dsh-cua'],
+  ['cua-runtime', '@deepseek-ai/dsh-cua/runtime-group'],
+]);
+for (const [id, name] of disabledComputerUse) {
+  const entries = profilePlugins.filter((entry) => entry.id === id);
   assert(
-    allowedProfilePackages.has(match[1]),
-    `unapproved restricted plugin: ${match[1]}`,
+    entries.length === 1 &&
+      entries[0].name === name &&
+      entries[0].disabled === true &&
+      (id !== 'ui-cua' || entries[0].config?.enabled === false),
+    `restricted computer-use plugin must be explicitly disabled: ${id}`,
   );
 }
+for (const plugin of profilePlugins)
+  assert(
+    allowedProfilePackages.has(plugin.name) ||
+      (disabledComputerUse.get(plugin.id) === plugin.name &&
+        plugin.disabled === true),
+    `unapproved restricted plugin: ${plugin.name}`,
+  );
 assert(
   profile.includes('agents: []'),
   'the restricted loop must not create automatic agents',

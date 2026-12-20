@@ -32,6 +32,7 @@ import type {
 } from './encrypted-disk.ts';
 import { createLinkedAbortSignal } from './linked-abort-signal.ts';
 import { LINUX_EMPLOYEE_GUEST } from './linux-employee-layout.ts';
+import { resignSystemDiskPending } from './resign-system-disk.ts';
 
 /** Expected hashes come from the trusted publisher receipt, never this file's contents. */
 export type ReadonlyDshDirectory = Readonly<{
@@ -575,7 +576,17 @@ export const COMMAND_MEMORY_CONTROL_FILES = Object.freeze([
 ] as const);
 export const COMMAND_MEMORY_STATE_ROOT = '/run/allrice-command-memory';
 const BASE =
+  'docker.io/library/node@sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
+const LEGACY_BASE =
   'docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+const LEGACY_NODE_VERSION = '22.23.2';
+const LEGACY_DSH_VERSION = '0.2.1-rc.2';
+
+/** The only base migration approved for a retained, separate work disk. */
+export function retainedNodeImageUpgrade(previous: unknown, next: unknown) {
+  if (previous === LEGACY_BASE && next === BASE)
+    return { before: LEGACY_NODE_VERSION, after: '24.22.3' };
+}
 const MANIFEST_BYTES = 16832328;
 const SANDBOX_BIN_DIRECTORY = 'sandbox-bin';
 const SANDBOX_BWRAP_PATH = SANDBOX_BIN_DIRECTORY + '/bwrap';
@@ -995,10 +1006,11 @@ export function createReadonlyDshDiskVerifier(
       if (
         receipt.schemaVersion !== 1 ||
         receipt.platform !== 'linux/arm64' ||
-        image !== BASE ||
+        (dshVersion === LEGACY_DSH_VERSION
+          ? image !== LEGACY_BASE || source.nodeVersion !== LEGACY_NODE_VERSION
+          : image !== BASE || source.nodeVersion !== '24.22.3') ||
         source.baseImage !== image ||
         source.dshVersion !== dshVersion ||
-        source.nodeVersion !== '22.23.2' ||
         source.artifactSha256 !== directory.artifactSha256 ||
         source.manifestSha256 !== directory.manifestSha256 ||
         source.descriptorSha256 !== directory.sealedManifestSha256 ||
@@ -1194,7 +1206,10 @@ export async function verifyReadonlyDshDirectory(
       throw new PersonVmAccountAttestationFailed();
     const descriptor = object(JSON.parse(bytes.toString('utf8')));
     if (
-      image !== BASE ||
+      (dshVersion === LEGACY_DSH_VERSION
+        ? image !== LEGACY_BASE ||
+          descriptor.nodeVersion !== LEGACY_NODE_VERSION
+        : image !== BASE || descriptor.nodeVersion !== '24.22.3') ||
       descriptor.kind !== 'allrice-dsh-readonly-directory-v2' ||
       descriptor.baseImage !== image ||
       descriptor.hostDirectory !== c.hostDirectory ||
@@ -1203,7 +1218,6 @@ export async function verifyReadonlyDshDirectory(
       descriptor.manifestSha256 !== c.manifestSha256 ||
       descriptor.treeSha256 !== c.treeSha256 ||
       descriptor.dshVersion !== dshVersion ||
-      descriptor.nodeVersion !== '22.23.2' ||
       !digest(descriptor.publisherSha256) ||
       !digest(descriptor.gateSha256)
     )
@@ -1371,11 +1385,13 @@ export function createRetainedGuestArtifactVerifier(config: {
     binding: ReadonlyVmScope,
     signal: AbortSignal,
     work?: Work,
+    switchToDisk = false,
   ) {
     const saved = object(raw);
-    const retainedDisk = Object.hasOwn(saved, 'runtimeDiskSha256')
-      ? (disk ?? invalid())
-      : undefined;
+    const retainedDisk =
+      switchToDisk || Object.hasOwn(saved, 'runtimeDiskSha256')
+        ? (disk ?? invalid())
+        : undefined;
     const launch =
       work &&
       resolveVolumes &&
@@ -1424,18 +1440,32 @@ export function createRetainedGuestArtifactVerifier(config: {
     return verified;
   }
   return Object.assign(verify, {
-    /** A stopped release can derive a replacement from sealed Host inputs.
-     * Keep the original transport, launch identity and exact saved work disk. */
+    /** Derive a stopped replacement from sealed Host inputs and keep the exact
+     * work disk. The approved base upgrade requires the sealed runtime disk. */
     async prepareReplacement(
       raw: unknown,
       binding: ReadonlyVmScope,
       signal: AbortSignal,
       work?: Work,
     ) {
-      const { saved, expected } = await resolve(raw, binding, signal, work);
+      const previous = object(raw);
+      const baseUpgrade =
+        work &&
+        retainedNodeImageUpgrade(
+          object(previous.launch).imageRef,
+          config.image,
+        );
+      if (baseUpgrade && disk?.provision !== 'disk') invalid();
+      const { saved, expected } = await resolve(
+        raw,
+        binding,
+        signal,
+        work,
+        Boolean(baseUpgrade),
+      );
       // Validate every configured candidate transport before writing a seal.
       // A retained VM still uses the transport recorded in its original seal.
-      if (Object.hasOwn(saved, 'runtimeDiskSha256')) {
+      if (baseUpgrade || Object.hasOwn(saved, 'runtimeDiskSha256')) {
         await verifyReadonlyDshDirectory(
           directory,
           config.image,
@@ -1468,8 +1498,10 @@ export function createRetainedGuestArtifactVerifier(config: {
       )
         invalid();
       if (
-        old.imageRef !== next.imageRef ||
-        old.imageDigest !== next.imageDigest ||
+        (baseUpgrade
+          ? old.imageDigest !== String(old.imageRef).split('@')[1]
+          : old.imageRef !== next.imageRef ||
+            old.imageDigest !== next.imageDigest) ||
         old.platform !== next.platform ||
         old.memoryMiB !== next.memoryMiB ||
         saved.version !== expected.version
@@ -1509,6 +1541,12 @@ export async function readonlyArtifactReference(
   launch?: SealedLaunch,
 ) {
   signal.throwIfAborted();
+  try {
+    await lstat(join(home, resignSystemDiskPending));
+    invalid();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   if (c ? !digest(descriptorSha256) : !launch || descriptorSha256 !== undefined)
     invalid();
   const path = join(home, READONLY_ARTIFACT_REFERENCE);

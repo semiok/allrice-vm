@@ -18,8 +18,8 @@ suite('U1 S1 standalone employee Skill display candidate', () => {
   let browser: Browser, server: Server, origin: string;
   const evidence = resolve('.local/met251-plugin-empty-presentation');
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const result = await build({
       entryPoints: ['apps/web/test/employee-skills-section-page.tsx'],
       bundle: true,

@@ -3,7 +3,7 @@ import { URL } from 'node:url';
 import { Buffer } from 'node:buffer';
 import { build } from 'esbuild';
 
-// The fixed rc.2 Web shell supplies these public baseline module-table faces.
+// The installed Web shell supplies these public baseline module-table faces.
 // Requiring them shares the native atoms/CSS and avoids another Shiki/KaTeX copy.
 const baselineExternals = [
   'react',
@@ -80,9 +80,28 @@ ${js}
       ctx.effect(() => {
         const style = document.createElement('style');
         style.dataset.allriceEmployeeSidebar = '';
-        style.textContent = ${JSON.stringify(css)};
+        const css = ${JSON.stringify(css)};
+        if (
+          typeof CSSStyleSheet !== 'function' ||
+          typeof CSSStyleSheet.prototype.replaceSync !== 'function' ||
+          !('adoptedStyleSheets' in document)
+        ) {
+          style.textContent = css;
+          document.head.append(style);
+          return () => style.remove();
+        }
+        // Native plugin styles can arrive after this contribution. Keep the
+        // composed rules after those sheets without changing their specificity.
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(css);
         document.head.append(style);
-        return () => style.remove();
+        document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+        return () => {
+          document.adoptedStyleSheets = document.adoptedStyleSheets.filter(
+            (current) => current !== sheet,
+          );
+          style.remove();
+        };
       });
       sidebar.apply(ctx);
       brand.apply(ctx);

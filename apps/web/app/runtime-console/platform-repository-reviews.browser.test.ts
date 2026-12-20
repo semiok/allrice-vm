@@ -15,8 +15,8 @@ const suite =
     : describe.skip;
 suite('repository review real browser reconciliation and readiness', () => {
   it('keeps a lost acknowledgement pending across reload, reads back once, stops the same Run, and preserves rejected/stale downloadable history', async () => {
-    const require = createRequire(import.meta.url),
-      { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const built = await build({
       entryPoints: ['apps/web/test/platform-repository-reviews-page.tsx'],
       bundle: true,

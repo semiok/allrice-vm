@@ -21,4 +21,4 @@
  * never rises; a new `current` must keep every older journal readable until the
  * generation changes. Exported from the contracts root only: native adapter
  * `.mjs` files never import it, so the constant stays outside the artifact. */
-export const NATIVE_JOURNAL_CONTRACT = { current: 1, readsFrom: 1 } as const;
+export const NATIVE_JOURNAL_CONTRACT = { current: 2, readsFrom: 1 } as const;

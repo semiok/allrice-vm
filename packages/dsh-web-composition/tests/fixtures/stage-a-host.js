@@ -21,6 +21,7 @@ export const inject = [
   'sessions',
   'workspaceRegistry',
   'sessionController',
+  'sessionQuery',
   'subagents',
   'schedule',
   'shell',
@@ -46,6 +47,15 @@ async function until(read, matches, signal) {
     if (matches(result)) return result;
     await delay(25, undefined, { signal });
   }
+}
+
+async function inspectSession(ctx, sessionId, signal) {
+  using cut = await ctx.sessionQuery.observeSession(sessionId, {
+    signal,
+    projectionMode: 'none',
+  });
+  if (cut.header.id !== sessionId) throw Error('Observed a different Session');
+  return { meta: cut.header, events: cut.events };
 }
 
 class FixtureModel extends LlmAdapter {
@@ -79,9 +89,7 @@ class FixtureModel extends LlmAdapter {
       );
       if (!seen || !content.some(({ type }) => type === 'image'))
         throw Error('Native model input lost an attachment');
-      const { events } = await this.ctx.sessionController.inspect(
-        this.attachmentSession,
-      );
+      const { events } = await inspectSession(this.ctx, this.attachmentSession);
       const accepted = events.findLast(
         (event) => event.type === 'user/message',
       );
@@ -182,7 +190,7 @@ async function exercise(ctx, adapter, signal) {
   try {
     resumed = (await reopened.next()).value;
     if (resumed?.type !== 'snapshot') throw Error('No resume snapshot');
-    page = await ctx.sessionController.page(
+    page = await ctx.sessionController.events(
       { address, throughSeq: resumed.cursor, maxMessages: 8 },
       signal,
     );
@@ -194,18 +202,13 @@ async function exercise(ctx, adapter, signal) {
     label: 'Stage A scoped child',
     delivery: 'caller',
     signal,
-    request: {
-      parent,
-      prompt: [{ type: 'text', text: 'Stage A child contract' }],
-    },
+    parent,
+    prompt: [{ type: 'text', text: 'Stage A child contract' }],
   });
   let childInspection;
   try {
     await child.result;
-    childInspection = await ctx.sessionController.inspect(
-      child.childId,
-      signal,
-    );
+    childInspection = await inspectSession(ctx, child.childId, signal);
   } finally {
     await child.dispose();
   }
@@ -219,7 +222,7 @@ async function exercise(ctx, adapter, signal) {
     { signal },
   );
   const continued = await until(
-    () => ctx.sessionController.inspect(child.childId, signal),
+    () => inspectSession(ctx, child.childId, signal),
     ({ events }) =>
       events.filter((event) => event.type === 'turn/end').length >= 2,
     signal,
@@ -244,22 +247,23 @@ async function exercise(ctx, adapter, signal) {
   if (ctx.agents.get(coldId))
     throw Error('Cold fixture still has a live Agent');
   const task = await ctx.schedule.create(
-    coldId,
     {
       title: 'Stage A delivery receipt',
       prompt: 'Stage A scheduled contract',
-      after_seconds: 1,
+      timing: { kind: 'after', after_seconds: 1 },
+      target: { kind: 'session', sessionId: coldId },
     },
+    undefined,
     signal,
   );
   const history = await until(
-    () => ctx.schedule.history({ sessionId: coldId, id: task.id, limit: 10 }),
+    () => ctx.schedule.history({ id: task.id, limit: 10 }),
     (result) => result.records?.length === 1,
     signal,
   );
   const receipt = history.records[0];
   const scheduled = await until(
-    () => ctx.sessionController.inspect(coldId, signal),
+    () => inspectSession(ctx, coldId, signal),
     ({ events }) => events.some((event) => event.type === 'turn/end'),
     signal,
   );

@@ -85,6 +85,45 @@ it('returns the original manifest, graph, JavaScript and source-map bytes from o
   }
 });
 
+it('round-trips the larger source map emitted by the RC.4 profile batch', async () => {
+  const { files, graph } = await seed();
+  const map = files[1];
+  const bytes = Buffer.alloc(20_984_977, 0x61);
+  map.bytes = bytes.length;
+  map.sha256 = digest(bytes);
+  await writeFile(join(source, map.path), bytes);
+  await writeFile(
+    join(source, 'profile-code.json'),
+    JSON.stringify({ files, graph }),
+  );
+
+  const receipt = await packProfileArchive(source, archive);
+  await unpackProfileArchive(archive, output, receipt);
+  const unpacked = await readFile(join(output, map.path));
+  expect(unpacked.length).toBe(bytes.length);
+  expect(digest(unpacked)).toBe(map.sha256);
+});
+
+it.each([
+  ['JavaScript member', 0, 16 * 1024 ** 2],
+  ['source map', 1, 21 * 1024 ** 2],
+])(
+  'rejects an oversized %s before creating the archive',
+  async (_name, index, limit) => {
+    const { files, graph } = await seed();
+    files[index].bytes = limit + 1;
+    await writeFile(
+      join(source, 'profile-code.json'),
+      JSON.stringify({ files, graph }),
+    );
+
+    await expect(packProfileArchive(source, archive)).rejects.toThrow(
+      'profile member',
+    );
+    await expect(readFile(archive)).rejects.toMatchObject({ code: 'ENOENT' });
+  },
+);
+
 it.each([
   ['partial', 'archive size'],
   ['extra bytes', 'archive members'],

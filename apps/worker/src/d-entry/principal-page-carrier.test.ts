@@ -27,8 +27,7 @@ import {
 import { PersonVmError } from '@allrice/person-vm';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import Llm from '@deepseek-ai/dsh-llm';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime from '@deepseek-ai/dsh-tools';
+import { loadFixtureToolRuntime } from '../../test/native-tool-call.fixture.js';
 import {
   deferred,
   summary,
@@ -1624,10 +1623,16 @@ it(
     expect(await wire.body(refused)).toHaveLength(0);
     expect(
       JSON.parse((await wire.body(await wire.head(200))).toString()),
-    ).toEqual({
-      type: 'server-response',
-      rpcId: 'neighbor-rpc',
-      result: { ok: true, value: { records: [], hasMore: false } },
+    ).toMatchObject({
+      publication: { endpoint: 'session/events', nativeSessionId: 'root' },
+      frame: {
+        type: 'server-response',
+        rpcId: 'neighbor-rpc',
+        result: {
+          ok: true,
+          value: { cursor: -1, records: [], hasMore: false },
+        },
+      },
     });
     await wire.expectEnd();
     await closed;
@@ -1648,7 +1653,7 @@ it.each(['full reply', 'peer disconnect'] as const)(
         type: 'event',
         event: {
           type: 'fixture-response-bytes',
-          seq: 1,
+          seq: 0,
           time: 1,
           data,
           ignorable: true,
@@ -1787,10 +1792,13 @@ it.each(['full reply', 'peer disconnect'] as const)(
     try {
       client.resume();
       const first = await wire.head(200);
-      expect(JSON.parse((await wire.body(first)).toString())).toEqual({
-        type: 'server-response',
-        rpcId: 'backpressured-rpc',
-        result: { ok: true, value: { records, hasMore: false } },
+      expect(JSON.parse((await wire.body(first)).toString())).toMatchObject({
+        publication: { endpoint: 'session/events', nativeSessionId: 'root' },
+        frame: {
+          type: 'server-response',
+          rpcId: 'backpressured-rpc',
+          result: { ok: true, value: { cursor: 0, records, hasMore: false } },
+        },
       });
       await beforeDisconnect(successorChecking.promise);
       expect(await terminal).toMatchObject({
@@ -1807,10 +1815,16 @@ it.each(['full reply', 'peer disconnect'] as const)(
     }
     const last = await wire.head(200);
     expect(last.get('connection')).toBe('close');
-    expect(JSON.parse((await wire.body(last)).toString())).toEqual({
-      type: 'server-response',
-      rpcId: 'neighbor-after-commit',
-      result: { ok: true, value: { records: [], hasMore: false } },
+    expect(JSON.parse((await wire.body(last)).toString())).toMatchObject({
+      publication: { endpoint: 'session/events', nativeSessionId: 'root' },
+      frame: {
+        type: 'server-response',
+        rpcId: 'neighbor-after-commit',
+        result: {
+          ok: true,
+          value: { cursor: -1, records: [], hasMore: false },
+        },
+      },
     });
     await wire.expectEnd();
     await closed;
@@ -1925,6 +1939,89 @@ it.each(['baseline', 'upsert', 'remove'] as const)(
   },
 );
 
+it('denies unrelated Session uploads and administrative Page endpoints before owner dispatch', async () => {
+  const f = await fixture();
+  const page = await open(f);
+  f.host.catalog.items.push(summary('unrelated-upload-root'));
+  const forward = vi.spyOn(f.host.host.typertGateway, 'invoke');
+  const agentId = 'unrelated-upload-root';
+  const unrelated = await f.invoke(page.scopeId, sessionToken, {
+    endpoint: 'fileUploads/upload',
+    payload: {
+      args: { agentId, request: { name: 'proof.txt', data: 'cHJvb2Y=' } },
+    },
+  });
+  expect(unrelated.status).toBe(404);
+  for (const endpoint of [
+    'directoryPicker/list',
+    'directoryPicker/createDirectory',
+    'pluginManager/registries',
+    'sessionReferenceResolver/candidates',
+  ]) {
+    const reply = await f.invoke(page.scopeId, sessionToken, {
+      endpoint,
+      payload: { args: {} },
+    });
+    expect(reply.status).toBe(200);
+    expect(await reply.json()).toMatchObject({ result: { ok: false } });
+  }
+  expect(
+    forward.mock.calls.filter(([call]) =>
+      [
+        'fileUploads',
+        'directoryPicker',
+        'pluginManager',
+        'sessionReferenceResolver',
+      ].includes(call.namespace),
+    ),
+  ).toEqual([]);
+});
+
+it('withholds a native follow opening that requires a model disclosure proof', async () => {
+  const f = await fixture();
+  const marker = 'protected-follow-fixture';
+  f.host.catalog.snapshotRecords = () => [
+    {
+      type: 'event',
+      event: {
+        type: 'fixture-secret',
+        seq: 0,
+        time: 1,
+        ignorable: true,
+        data: marker,
+      },
+    },
+  ];
+  const readModelDisclosure = vi.fn(async (id: string) => ({
+    sourceNativeSessionId: id,
+    proofs: [{ liveLoginIds: [randomUUID()] }],
+    frame: 0,
+  }));
+  const unpublish = f.host.host.provide('allriceAccountGuestReady', {
+    readModelDisclosure,
+  });
+  closes.push(async () => unpublish());
+  const { peer, scopeId, receive } = await open(f, true);
+  send(peer, {
+    type: 'open',
+    pageScopeId: scopeId,
+    streamId: 'protected-follow',
+    endpoint: 'session/follow',
+    payload: {
+      args: { request: { address: { kind: 'session', sessionId: 'root' } } },
+    },
+  });
+  const reply = await receive('protected-follow');
+  expect(reply).toMatchObject({ type: 'error' });
+  expect(JSON.stringify(reply)).not.toContain(marker);
+  expect(readModelDisclosure).toHaveBeenCalledWith(
+    'root',
+    expect.objectContaining({ type: 'snapshot' }),
+    expect.any(AbortSignal),
+    expect.any(Object),
+  );
+});
+
 it('issues only once, borrows the same actual native Peer for unary and stream and joins before closed/end', async () => {
   const f = await fixture();
   const life = await open(f);
@@ -1976,10 +2073,13 @@ it('issues only once, borrows the same actual native Peer for unary and stream a
     value: { type: 'snapshot' },
   });
   const response = await f.invoke(life.scopeId);
-  expect(await response.json()).toEqual({
-    type: 'server-response',
-    rpcId: '',
-    result: { ok: true, value: { records: [], hasMore: false } },
+  expect(await response.json()).toMatchObject({
+    publication: { endpoint: 'session/events', nativeSessionId: 'root' },
+    frame: {
+      type: 'server-response',
+      rpcId: '',
+      result: { ok: true, value: { cursor: -1, records: [], hasMore: false } },
+    },
   });
   expect(f.host.catalog.pages[0]).toBe(f.host.catalog.follows[0]);
   expect(f.owner.acquirePrincipal).toHaveBeenCalledTimes(1);
@@ -2137,7 +2237,7 @@ it('delivers native page notifications on their declared resources and suppresse
   expect(delivered).toEqual(notifications);
 });
 
-it('relays a native Cordis inspect query and its ordinary scoped RPC reply', async () => {
+it('lets the page read native Cordis inventory while only the Host can settle the owner inspect query', async () => {
   const f = await fixture();
   const { host } = f.host;
   await f.host.useNativeEvents();
@@ -2151,15 +2251,16 @@ it('relays a native Cordis inspect query and its ordinary scoped RPC reply', asy
     composition.resolve('@deepseek-ai/dsh/package.json'),
   );
   const moduleName = '@deepseek-ai/dsh-cordis-host-runner';
-  const { default: CordisRunner, CordisInspectRegistryService } = await import(
-    pathToFileURL(runtime.resolve(moduleName)).href
-  );
+  const {
+    default: CordisRunner,
+    CordisInspectRegistryService,
+    DynamicCordisRunnerService,
+  } = await import(pathToFileURL(runtime.resolve(moduleName)).href);
   const { TYPERT } = await import(
     pathToFileURL(runtime.resolve(`${moduleName}/typert`)).href
   );
-  await host.plugin(SystemPrompt);
-  await host.plugin(ToolRuntime);
-  await host.plugin(CordisRunner);
+  await loadFixtureToolRuntime(host);
+  await host.plugin(CordisRunner, {}).await();
   host.typert.register(TYPERT);
   const agentId = summary('other').sessionId;
   const agent = { id: agentId, ctx: host };
@@ -2190,8 +2291,8 @@ it('relays a native Cordis inspect query and its ordinary scoped RPC reply', asy
   expect(await next('events')).toMatchObject({ value: { type: 'ready' } });
   expect(host.typertGateway.hasLiveClient()).toBe(false);
 
-  // rc.2 sources inspect queries only when an independent owner client is
-  // present. The page enters through its existing non-owner carrier below.
+  // A real owner client keeps the native query path active while the page
+  // borrows its own non-owner carrier.
   const companion = host.connection.createPeer({
     principal: { kind: 'owner' },
     interactions: 'answer',
@@ -2220,28 +2321,45 @@ it('relays a native Cordis inspect query and its ordinary scoped RPC reply', asy
     ).json();
   const provider = 'fixture-inspector';
   const method = 'read';
-  expect(
-    await invoke('syncInspectManifest', {
-      providers: [
+  const providers = [
+    {
+      id: provider,
+      description: 'Read a synthetic fixture value.',
+      methods: [
         {
-          id: provider,
-          description: 'Read a synthetic fixture value.',
-          methods: [
-            {
-              name: method,
-              description: 'Read a label.',
-              inputSchema: { type: 'object', additionalProperties: false },
-              outputSchema: { type: 'string' },
-            },
-          ],
+          name: method,
+          description: 'Read a label.',
+          inputSchema: { type: 'object', additionalProperties: false },
+          outputSchema: { type: 'string' },
         },
       ],
-    }),
-  ).toMatchObject({ result: { ok: true, value: null } });
+    },
+  ];
+  const denied = (method: string, reason = 'method-unavailable') => ({
+    result: {
+      ok: false,
+      error: {
+        code: 'remote-access/denied',
+        details: { action: 'dynamicCordisRunner/' + method, reason },
+      },
+    },
+  });
+  const inventory = await invoke('inventory', {});
+  expect(inventory, JSON.stringify(inventory)).toMatchObject({
+    result: { ok: true, value: [] },
+  });
+  expect(await invoke('syncInspectManifest', { providers })).toMatchObject(
+    denied('syncInspectManifest'),
+  );
+  const runner = host.get('dynamicCordisRunner');
   const inspector = host.get('cordisInspect') as
     InstanceType<typeof CordisInspectRegistryService> | undefined;
-  if (!(inspector instanceof CordisInspectRegistryService))
+  if (
+    !(inspector instanceof CordisInspectRegistryService) ||
+    !(runner instanceof DynamicCordisRunnerService)
+  )
     throw Error('Native Cordis inspect service unavailable');
+  runner.syncInspectManifest(providers);
   const query = inspector.query(
     'client',
     provider,
@@ -2251,22 +2369,30 @@ it('relays a native Cordis inspect query and its ordinary scoped RPC reply', asy
     abort.signal,
   );
   void query.catch(() => {});
-  const notification = await next('events');
+  const notification = await owner.next();
   expect(notification.value).toMatchObject({
     type: 'emit',
     event: 'cordis/inspect-query',
     args: [{ requestId: expect.any(String), agentId, provider, method }],
   });
-  const { requestId } = notification.value.args[0];
+  const { requestId } = z
+    .object({ args: z.tuple([z.object({ requestId: z.string() })]) })
+    .parse(notification.value).args[0];
   expect(
     await invoke('resolveInspectQuery', {
       agentId,
       requestId,
-      resolution: { ok: true, data: 'fixture-label' },
+      resolution: { ok: true, data: 'untrusted-page-label' },
     }),
-  ).toMatchObject({ result: { ok: true, value: { accepted: true } } });
+  ).toMatchObject(denied('resolveInspectQuery'));
+  expect(
+    runner.resolveInspectQuery(agentId, requestId, {
+      ok: true,
+      data: 'fixture-label',
+    }),
+  ).toEqual({ accepted: true });
   await expect(query).resolves.toBe('fixture-label');
-  expect(await next('events')).toMatchObject({
+  expect(await owner.next()).toMatchObject({
     value: {
       type: 'emit',
       event: 'cordis/inspect-query-resolved',
@@ -2282,9 +2408,7 @@ it('relays a native Cordis inspect query and its ordinary scoped RPC reply', asy
         message: 'Synthetic decision',
       },
     }),
-  ).toMatchObject({
-    result: { ok: false, error: { details: { reason: 'plugin-management' } } },
-  });
+  ).toMatchObject(denied('resolveRequestRun', 'plugin-management'));
   closePage(life.peer);
   expect(await life.receive()).toMatchObject({ value: { type: 'closed' } });
 });
@@ -2520,6 +2644,8 @@ it.each(['login', 'vm binding'] as const)(
       rows: 24,
       state: 'running',
       exitCode: null,
+      origin: 'user',
+      control: 'user',
     };
     const closing = deferred();
     const closed = deferred();
@@ -2705,6 +2831,8 @@ it('carries native terminal input, resize and output across the owned VM stream'
           rows: 24,
           state: 'running',
           exitCode: null,
+          origin: 'user',
+          control: 'user',
         },
       };
       if ((args[1] as typeof payload).args.id === brokenId) {
@@ -2824,9 +2952,10 @@ it('carries native terminal input, resize and output across the owned VM stream'
   expect(await life.receive()).toMatchObject({ value: { type: 'closed' } });
 });
 
-it('reattaches native binary reply bytes using the generated field path', async () => {
+it('refuses binary replies from a native endpoint outside the page allowlist', async () => {
   const f = await fixture();
   const life = await open(f);
+  const readBytes = vi.spyOn(f.host.catalog, 'fixtureBytes');
   const codec = z.object({ result: z.array(z.instanceof(Uint8Array)) });
   f.host.host.typert.register({
     package: '@deepseek-ai/dsh-test-fixture',
@@ -2862,20 +2991,20 @@ it('reattaches native binary reply bytes using the generated field path', async 
     endpoint: 'session/fixtureBytes',
     payload: { args: {} },
   });
-  expect(
-    response.headers.get('content-type'),
-    await response.clone().text(),
-  ).toContain('multipart/form-data');
-  const multipart = await response.formData();
-  expect(JSON.parse(String(multipart.get('metadata')))).toMatchObject({
-    result: { ok: true, value: { result: [null] } },
-    attachments: [{ path: ['result', 0], codec: 'bytes', part: 'bytes-0' }],
+  expect(response.headers.get('content-type')).toContain('application/json');
+  expect(await response.json()).toMatchObject({
+    result: {
+      ok: false,
+      error: {
+        code: 'remote-access/denied',
+        details: {
+          action: 'session/fixtureBytes',
+          reason: 'method-unavailable',
+        },
+      },
+    },
   });
-  const part = multipart.get('bytes-0');
-  expect(part).toBeInstanceOf(Blob);
-  expect(
-    Array.from(new Uint8Array(await (part as Blob).arrayBuffer())),
-  ).toEqual([0, 128, 255]);
+  expect(readBytes).not.toHaveBeenCalled();
   closePage(life.peer);
   expect(await life.receive()).toMatchObject({ value: { type: 'closed' } });
 });
@@ -2895,16 +3024,14 @@ it('relays same-VM projection updates for other Sessions without filtering', asy
           yield {
             type: 'projection',
             sessionId: 'other',
-            key: 'fixture',
             seq: 1,
-            value: 'unrelated',
+            changes: [{ key: 'fixture', val: 'unrelated' }],
           };
           yield {
             type: 'projection',
             sessionId: 'root',
-            key: 'fixture',
             seq: 2,
-            value: 'current',
+            changes: [{ key: 'fixture', val: 'current' }],
           };
         }
       },
@@ -2929,12 +3056,17 @@ it('relays same-VM projection updates for other Sessions without filtering', asy
       type: 'projection',
       sessionId: 'other',
       seq: 1,
-      value: 'unrelated',
+      changes: [{ key: 'fixture', val: 'unrelated' }],
     },
   });
   expect(await next()).toMatchObject({
     type: 'item',
-    value: { type: 'projection', sessionId: 'root', seq: 2, value: 'current' },
+    value: {
+      type: 'projection',
+      sessionId: 'root',
+      seq: 2,
+      changes: [{ key: 'fixture', val: 'current' }],
+    },
   });
   expect((await f.invoke(life.scopeId)).status).toBe(200);
   closePage(life.peer);

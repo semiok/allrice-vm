@@ -72,7 +72,7 @@ export async function prepareSessionReferenceContext(agent, input) {
       ],
     });
   } finally {
-    await context.root.fiber.dispose();
+    await context.fiber.dispose();
   }
 }
 

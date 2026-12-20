@@ -420,31 +420,40 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
       ],
     },
   });
-  const todos = {
+  const controlDisclosure = {
     sourceNativeSessionId: disclosure.sourceNativeSessionId,
-    proofs: [disclosure.proofs[1]],
-    projections: [[['todos'], 0]],
+    proofs: disclosure.proofs,
+    projections: [
+      [['subagentCatalog', 0], 0],
+      [['todos'], 1],
+    ],
+  };
+  const projection = {
+    type: 'projection',
+    sessionId: disclosure.sourceNativeSessionId,
+    seq: 9,
+    changes: [
+      {
+        key: 'todos',
+        val: [{ content: 'withdrawn Team todo', status: 'pending' }],
+      },
+      { key: 'subagentCatalog', val: [{ label: 'authorized Team child' }] },
+      { key: 'title', val: 'Ordinary title' },
+    ],
   };
   for (const current of [false, true]) {
-    const projection = {
-      type: 'projection',
-      sessionId: disclosure.sourceNativeSessionId,
-      key: 'todos',
-      seq: 9,
-      value: [{ content: 'withdrawn Team todo', status: 'pending' }],
-    };
     f.publishAccount.mockImplementationOnce(
       async (scope, _token, signal, write) => {
-        expect(scope.modelDisclosure).toEqual(todos);
+        expect(scope.modelDisclosure).toEqual(controlDisclosure);
         signal.throwIfAborted();
-        write([current]);
+        write([true, current]);
       },
     );
     const received = once(browser, 'message');
     peer.send(
       JSON.stringify({
         peer: publicationPeer,
-        proof: { ...proof, modelDisclosure: todos },
+        proof: { ...proof, modelDisclosure: controlDisclosure },
         frame: JSON.stringify({
           type: 'item',
           streamId: 'control',
@@ -456,7 +465,14 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
     expect(JSON.parse(String(bytes))).toEqual({
       type: 'item',
       streamId: 'control',
-      value: { ...projection, value: current ? projection.value : null },
+      value: {
+        ...projection,
+        changes: projection.changes.map((change) =>
+          !current && change.key === 'todos'
+            ? { ...change, val: null }
+            : change,
+        ),
+      },
     });
   }
   const jobRows = {
@@ -474,7 +490,11 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
       },
     ],
   };
-  const jobs = { ...todos, projections: [[['jobs', 'withdrawn-job'], 0]] };
+  const jobs = {
+    sourceNativeSessionId: disclosure.sourceNativeSessionId,
+    proofs: [disclosure.proofs[1]],
+    projections: [[['jobs', 'withdrawn-job'], 0]],
+  };
   f.publishAccount.mockImplementationOnce(
     async (scope, _token, signal, write) => {
       expect(scope.modelDisclosure).toEqual(jobs);
@@ -495,6 +515,33 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
     streamId: 'jobs',
     value: { ...jobRows, jobs: [jobRows.jobs[0]] },
   });
+  const checksBefore = f.publishAccount.mock.calls.length;
+  const invalidBytes = vi.fn();
+  browser.on('message', invalidBytes);
+  const closed = once(browser, 'close');
+  peer.send(
+    JSON.stringify({
+      peer: publicationPeer,
+      proof: {
+        ...proof,
+        modelDisclosure: {
+          ...controlDisclosure,
+          projections: [
+            [['subagentCatalog', 1], 0],
+            [['todos'], 1],
+          ],
+        },
+      },
+      frame: JSON.stringify({
+        type: 'item',
+        streamId: 'control',
+        value: projection,
+      }),
+    }),
+  );
+  expect((await closed)[0]).toBe(1011);
+  expect(f.publishAccount).toHaveBeenCalledTimes(checksBefore);
+  expect(invalidBytes).not.toHaveBeenCalled();
 });
 
 it('uses the Guest-measured work once and retires only the expired or denied follow stream', async () => {

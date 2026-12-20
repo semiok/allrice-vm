@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import {
   PrincipalSkillClient,
   installPrincipalSkillProvider,
@@ -31,7 +32,7 @@ import type {
   SessionProjectionsValue,
   SessionSummary,
 } from '@deepseek-ai/dsh-api-session-controller/types';
-import { appendPluginRecord } from '@deepseek-ai/dsh-session';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
 import { TYPERT_REMOTE as Access } from '@deepseek-ai/dsh-api-remote-access/remote';
 import {
@@ -45,6 +46,9 @@ import { TYPERT, TYPERT_REMOTE } from '#principal-artifacts';
 import {
   dEntryScopedUnaryEndpoints,
   DEntryModelDisclosureSchema,
+  DEntryProfileGraphSchema,
+  dEntryProfileArtifactGraph,
+  dEntryProjectionChanges,
   UuidSchema,
   dEntryMemberCancelRecord,
   isDEntryModelProjectionKey,
@@ -108,6 +112,59 @@ const accountCancelArgs = z.strictObject({
   allriceTurnStart: z.number().int().nonnegative(),
   allriceMemberAttemptId: UuidSchema.optional(),
 });
+
+/** Prove the one durable human input removed for a step that has yet to open. */
+function hasUnopenedAccountClaim(
+  events: readonly SessionEvent[],
+  turnStart: number,
+  messageId: string,
+): boolean {
+  type InboxItem = Extract<
+    SessionEvent,
+    { type: 'agent/inbox/spliced' }
+  >['data']['inserted'][number];
+  const queues = {
+    'next-turn': [] as InboxItem[],
+    'next-step': [] as InboxItem[],
+  };
+  let claimed = false;
+  for (const event of events) {
+    if (
+      event.seq > turnStart &&
+      (event.type === 'step/start' || event.type === 'user/message')
+    )
+      return false;
+    if (event.type !== 'agent/inbox/spliced') continue;
+    const { target, start, removedCount = 0, inserted, outcome } = event.data;
+    const queue = queues[target];
+    if (start < 0 || start + removedCount > queue.length) return false;
+    const removed = queue.splice(start, removedCount, ...inserted);
+    if (event.seq <= turnStart || outcome !== undefined || !removed.length)
+      continue;
+    const [item] = removed;
+    if (
+      claimed ||
+      target !== 'next-turn' ||
+      start !== 0 ||
+      inserted.length ||
+      removed.length !== 1 ||
+      item?.id !== messageId ||
+      item.source?.kind !== 'user' ||
+      !('rpcId' in item.source) ||
+      typeof item.source.rpcId !== 'string' ||
+      item.source.principal?.kind !== 'allrice-d-entry' ||
+      !('scopeId' in item.source.principal)
+    )
+      return false;
+    claimed = true;
+  }
+  return (
+    claimed &&
+    Object.values(queues).every((queue) =>
+      queue.every(({ id }) => id !== messageId),
+    )
+  );
+}
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
@@ -629,10 +686,14 @@ class Scope implements Projection {
         ...('managedTurn' in issue &&
           issue.managedTurn === 2 && { managedTurn: 2 }),
       });
-      this.peer = parent.ctx.connection.createPeer({
-        principal,
-        interactions: 'answer',
+      await parent.ctx.inject(['connection'], (scope) => {
+        this.abort.signal.throwIfAborted();
+        this.peer = scope.connection.createPeer({
+          principal,
+          interactions: 'answer',
+        });
       });
+      this.abort.signal.throwIfAborted();
       await this.refresh();
     });
     void this.ready.catch(() => {});
@@ -1585,6 +1646,7 @@ class PrincipalService extends TypertRemoteService {
   ) {
     if (this.stopped || this.graphObserver) throw closed();
     let retiring: Promise<void> | undefined;
+    let visibleGraph: ReturnType<typeof source.graph> | undefined;
     const graphClosures = new Set<Promise<void>>();
     const observer = {
       ready: false,
@@ -1625,6 +1687,22 @@ class PrincipalService extends TypertRemoteService {
         void observer.close().catch(() => {});
         return;
       }
+      const previous = visibleGraph;
+      visibleGraph = source.graph();
+      if (previous && previous.rev !== visibleGraph.rev) {
+        const before = DEntryProfileGraphSchema.safeParse(previous);
+        const after = DEntryProfileGraphSchema.safeParse(visibleGraph);
+        if (
+          before.success &&
+          after.success &&
+          isDeepStrictEqual(
+            dEntryProfileArtifactGraph(before.data),
+            dEntryProfileArtifactGraph(after.data),
+          )
+        ) {
+          return;
+        }
+      }
       const fenced = this.closeScopes();
       graphClosures.add(fenced);
       void fenced.then(
@@ -1651,6 +1729,7 @@ class PrincipalService extends TypertRemoteService {
       assertObserver();
       await owner?.publish();
       assertObserver();
+      visibleGraph = source.graph();
       observer.ready = true;
     });
     return { ready, close: observer.close };
@@ -2198,7 +2277,7 @@ class PrincipalService extends TypertRemoteService {
             endpoint: key,
             value: Native.methods[key].result.create().parse(value),
           };
-        case 'session/page':
+        case 'session/events':
           return {
             endpoint: key,
             value: Native.methods[key].result.create().parse(value),
@@ -2436,13 +2515,35 @@ class PrincipalService extends TypertRemoteService {
               );
         const encoded = encodePageNativeResult(descriptor, visible);
         let modelDisclosure: JsonValue | undefined;
-        if (endpoint === 'session/page' && encoded.value !== undefined) {
+        if (endpoint === 'session/events' && encoded.value !== undefined) {
           const {
-            request: { address },
+            request: { address, throughSeq, beforeSeq },
           } = Native.methods[endpoint]
             .input({ strict: true })
             .create()
             .parse(args);
+          const page = Native.methods[endpoint].result
+            .create()
+            .parse(encoded.value);
+          const cut = page.cursor;
+          const end = Math.min(cut + 1, beforeSeq ?? cut + 1);
+          const start = end - page.records.length;
+          if (
+            !Number.isSafeInteger(cut) ||
+            cut < -1 ||
+            (throughSeq !== undefined && throughSeq !== cut) ||
+            start < 0 ||
+            (end > 0 && !page.records.length) ||
+            page.hasMore !== start > 0 ||
+            page.records.some(({ event }, index) => event.seq !== start + index)
+          )
+            throw new RemoteError(
+              'gateway/bad-request',
+              'Invalid Session history cut',
+              {},
+            );
+          // The scoped native invocation resolved this exact address before
+          // producing the page. Observe disclosure for the same Session.
           modelDisclosure = await this.readModelDisclosure(
             address.kind === 'session'
               ? address.sessionId
@@ -2511,6 +2612,7 @@ class PrincipalService extends TypertRemoteService {
             Disposable & {
               readonly source: 'live' | 'prepared';
               readonly events: readonly SessionEvent[];
+              readonly inheritedEventCount: number;
             }
           >;
         }
@@ -2528,26 +2630,37 @@ class PrincipalService extends TypertRemoteService {
     const boundary = events.findLast(
       (event) => event.type === 'turn/start' || event.type === 'turn/end',
     );
+    const adopted = events
+      .slice(allriceTurnStart + 1)
+      .some(
+        (event) =>
+          event.type === 'user/message' &&
+          event.data.id === allriceOccurrence &&
+          (allriceMemberAttemptId === undefined ||
+            (event.data.source?.kind === 'user' &&
+              'rpcId' in event.data.source &&
+              event.data.source.principal?.kind === 'allrice-d-entry' &&
+              'scopeId' in event.data.source.principal &&
+              event.data.source.principal.scopeId === allriceMemberAttemptId)),
+      );
+    const unopened =
+      !adopted &&
+      allriceMemberAttemptId === undefined &&
+      Number.isSafeInteger(observed.inheritedEventCount) &&
+      observed.inheritedEventCount >= 0 &&
+      observed.inheritedEventCount <= allriceTurnStart &&
+      hasUnopenedAccountClaim(
+        events.slice(observed.inheritedEventCount),
+        allriceTurnStart,
+        allriceOccurrence,
+      );
     // The journal links A4's accepted message to the open native turn.
     // The final sequence/Agent check and native cancel share a synchronous
     // step so this proof cannot stop a successor turn.
     if (
       boundary?.type !== 'turn/start' ||
       boundary.seq !== allriceTurnStart ||
-      !events
-        .slice(boundary.seq + 1)
-        .some(
-          (event) =>
-            event.type === 'user/message' &&
-            event.data.id === allriceOccurrence &&
-            (allriceMemberAttemptId === undefined ||
-              (event.data.source?.kind === 'user' &&
-                'rpcId' in event.data.source &&
-                event.data.source.principal?.kind === 'allrice-d-entry' &&
-                'scopeId' in event.data.source.principal &&
-                event.data.source.principal.scopeId ===
-                  allriceMemberAttemptId)),
-        ) ||
+      (!adopted && !unopened) ||
       agents?.get(sessionId) !== agent ||
       agent.status !== 'running' ||
       agent.session.seq !== events.length ||
@@ -2557,9 +2670,29 @@ class PrincipalService extends TypertRemoteService {
     )
       throw notCurrent();
     signal.throwIfAborted();
-    const { accepted } = cancelReply.parse(
-      this.ctx.sessionController.cancel(request),
-    );
+    // RC.4 returns an unopened claim before ending an aborted turn. Remove
+    // just the occurrence this Stop admitted while retaining any other work.
+    const discardReturned = unopened
+      ? this.ctx.on(
+          'agent/inbox/inserted',
+          (event) => {
+            if (event.agent === agent && event.message.id === allriceOccurrence)
+              agent.inbox.remove(event.message.id);
+          },
+          { global: true },
+        )
+      : undefined;
+    let accepted: boolean;
+    try {
+      ({ accepted } = cancelReply.parse(
+        this.ctx.sessionController.cancel(request),
+      ));
+    } catch (error) {
+      discardReturned?.();
+      throw error;
+    }
+    if (discardReturned)
+      void agent.whenIdle().then(discardReturned, discardReturned);
     // DSH also uses the user abort cause when archiving. Attribute this
     // exact native stop separately, in the same synchronous step as cancel.
     if (accepted && allriceMemberAttemptId !== undefined)
@@ -2660,6 +2793,8 @@ class PrincipalService extends TypertRemoteService {
       if (active.aborted) inbox.close();
       else active.addEventListener('abort', inbox.close, { once: true });
     }
+    let discloseFollow: SessionId | undefined;
+    const disclosureCursor: DEntryModelFollowCursor = {};
     const setup = scope.own(async () => {
       active.throwIfAborted();
       if (page) {
@@ -2690,12 +2825,18 @@ class PrincipalService extends TypertRemoteService {
             const lifetime = delivery
               ? AbortSignal.any([delivery.abort.signal, follow.signal, signal])
               : active;
+            const address = followAddress(args);
+            if (followPublication && address && this.hasModelDisclosureReader())
+              discloseFollow =
+                address.kind === 'session'
+                  ? address.sessionId
+                  : address.childSessionId;
             followWatch = scope.watchFollow(
               args,
               follow,
               lifetime,
               followId,
-              followPublication,
+              followPublication && this.publicationPins !== undefined,
             );
             if (followWatch) {
               followDeliveryId = followId;
@@ -2942,8 +3083,7 @@ class PrincipalService extends TypertRemoteService {
                     type: 'projection',
                     sessionId: id,
                     seq: block.asOfSeq,
-                    key,
-                    value,
+                    changes: [{ key, val: value }],
                   },
                   modelDisclosure: z.json().parse({
                     sourceNativeSessionId: id,
@@ -2965,23 +3105,32 @@ class PrincipalService extends TypertRemoteService {
           }
           const modelDisclosure =
             control?.type === 'projection' &&
-            isDEntryModelProjectionKey(control.key) &&
+            dEntryProjectionChanges
+              .parse(control.changes)
+              .some(({ key }) => isDEntryModelProjectionKey(key)) &&
             typeof control.sessionId === 'string'
               ? await this.readModelDisclosure(
                   control.sessionId as SessionId,
                   item,
                   active,
                 )
-              : pageMethod.endpoint === 'job/list' &&
-                  this.hasModelDisclosureReader()
+              : discloseFollow && !publication?.claimed
                 ? await this.readModelDisclosure(
-                    z
-                      .object({ sessionId: z.string() })
-                      .parse(pageMethod.args.request).sessionId as SessionId,
+                    discloseFollow,
                     item,
                     active,
+                    disclosureCursor,
                   )
-                : undefined;
+                : pageMethod.endpoint === 'job/list' &&
+                    this.hasModelDisclosureReader()
+                  ? await this.readModelDisclosure(
+                      z
+                        .object({ sessionId: z.string() })
+                        .parse(pageMethod.args.request).sessionId as SessionId,
+                      item,
+                      active,
+                    )
+                  : undefined;
           active.throwIfAborted();
           yield {
             type: 'page-item',

@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
-import { build } from 'esbuild';
+import { build } from './esbuild-browser-fixture';
 import { beforeAll, expect, it, vi } from 'vitest';
 import type { startEmployeeWebEntry } from '../src/employee-web-entry';
 import type { AppWebEntry } from '@deepseek-ai/dsh-client-web';

@@ -613,17 +613,17 @@ it('真实catalog+request两层先登记惰性child，同原现权前后复核�
     await twoScope.invoke(
       {
         scopeId: otherIssue.scopeId,
-        endpoint: 'session/page',
+        endpoint: 'session/events',
         args: {
           request: {
             address: { kind: 'session', sessionId: SessionId('root') },
-            throughSeq: 0,
+            throughSeq: -1,
           },
         },
       },
       new AbortController().signal,
     ),
-  ).toMatchObject({ endpoint: 'session/page' });
+  ).toMatchObject({ endpoint: 'session/events' });
   expect(f.native.close).not.toHaveBeenCalled();
   expect(f.native.retireAfterNativeStop).not.toHaveBeenCalled();
   await second.close();
@@ -696,17 +696,17 @@ it('两层消费正式I1：request close等待真实session/follow setup read，
     await twoScope.invoke(
       {
         scopeId: otherIssue.scopeId,
-        endpoint: 'session/page',
+        endpoint: 'session/events',
         args: {
           request: {
             address: { kind: 'session', sessionId: SessionId('root') },
-            throughSeq: 0,
+            throughSeq: -1,
           },
         },
       },
       new AbortController().signal,
     ),
-  ).toMatchObject({ endpoint: 'session/page' });
+  ).toMatchObject({ endpoint: 'session/events' });
   expect(f.native.close).not.toHaveBeenCalled();
 });
 
@@ -743,11 +743,11 @@ it('两层消费正式I3：post-open原现权自拒绝主动关闭真实child，
       await scope.invoke(
         {
           scopeId: issue.scopeId,
-          endpoint: 'session/page',
+          endpoint: 'session/events',
           args: {
             request: {
               address: { kind: 'session', sessionId: SessionId('root') },
-              throughSeq: 0,
+              throughSeq: -1,
             },
           },
         },
@@ -774,15 +774,15 @@ it('两层消费正式I3：post-open原现权自拒绝主动关闭真实child，
     await otherScope.invoke(
       {
         scopeId: otherIssue.scopeId,
-        endpoint: 'session/page',
+        endpoint: 'session/events',
         args: {
           request: {
             address: { kind: 'session', sessionId: SessionId('root') },
-            throughSeq: 0,
+            throughSeq: -1,
           },
         },
       },
       new AbortController().signal,
     ),
-  ).toMatchObject({ endpoint: 'session/page' });
+  ).toMatchObject({ endpoint: 'session/events' });
 });

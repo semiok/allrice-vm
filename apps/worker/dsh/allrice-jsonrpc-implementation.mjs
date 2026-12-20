@@ -1646,7 +1646,10 @@ export async function createAllRiceRuntime(
               tool.canonicalName === 'workspace.employee.profile.update' &&
               (this.runAdmission
                 ? this.runAdmission.rootFor(agent) !== agent
-                : !this.ctx.agents.roots().includes(agent))
+                : !this.ctx.agents
+                    .list()
+                    .filter((root) => root.session.header.origin !== 'subagent')
+                    .includes(agent))
             )
               throw Error('EMPLOYEE_PROFILE_ROOT_REQUIRED');
             let memoryAdoption;
@@ -1654,7 +1657,10 @@ export async function createAllRiceRuntime(
               tool.canonicalName === 'workspace.memory.remember' &&
               (this.runAdmission
                 ? this.runAdmission.rootFor(agent) === agent
-                : this.ctx.agents.roots().includes(agent))
+                : this.ctx.agents
+                    .list()
+                    .filter((root) => root.session.header.origin !== 'subagent')
+                    .includes(agent))
             ) {
               memoryAdoption = adoptedMemoryMessage(
                 agent.session.snapshotEvents(),
@@ -1770,10 +1776,18 @@ export async function createAllRiceRuntime(
           // Agent-local registration never enlarges child/fork tool scopes;
           // public creation also covers cold root recovery.
           const register = (agent) => {
-            if (this.ctx.agents.roots().includes(agent))
+            if (
+              this.ctx.agents
+                .list()
+                .filter((root) => root.session.header.origin !== 'subagent')
+                .includes(agent)
+            )
               agent.ctx.tools.register(definition);
           };
-          for (const agent of this.ctx.agents.roots()) register(agent);
+          for (const agent of this.ctx.agents
+            .list()
+            .filter((root) => root.session.header.origin !== 'subagent'))
+            register(agent);
           this.ownDisposers.push(
             this.ctx.on('agent/created', ({ agent }) => register(agent)),
           );

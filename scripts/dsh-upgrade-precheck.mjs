@@ -8,7 +8,10 @@ import { parse } from 'yaml';
 import semver from 'semver';
 import ts from 'typescript';
 import { accountNativeProfileRestrictions } from '../packages/contracts/src/d-entry-account-workbench.ts';
-import { sensitivePageUpgradeCapability } from '../packages/d-entry-principal/src/page-capability-policy.ts';
+import {
+  isPageNativeMethod,
+  sensitivePageUpgradeCapability,
+} from '../packages/d-entry-principal/src/page-capability-policy.ts';
 import {
   collectPrivateDshImports,
   distributionFacts,
@@ -19,6 +22,7 @@ import {
   collectPageEndpoints,
 } from './dsh-page-endpoint-inventory.mjs';
 import { source as guestImage } from './person-vm-image/verify.mjs';
+import { verifyU4ReleaseEvidence } from './dsh-upgrade-release-evidence.mjs';
 import {
   aliasTarget,
   readImporterManifests,
@@ -61,6 +65,14 @@ const managedGoalRows = ['command-goal', 'goal-round-driver'];
 const presetGoalPackages = new Set(
   [...managedGoalRows, 'tool-goal'].map((id) => '@deepseek-ai/dsh-' + id),
 );
+const managedPresetExcludedPackages = new Set([
+  ...presetGoalPackages,
+  '@deepseek-ai/dsh-plugin-manager/tools',
+]);
+const stockNativePickerPackages = new Set([
+  '@deepseek-ai/dsh-host-directory-picker-native',
+  '@deepseek-ai/dsh-client-ui-directory-picker-native',
+]);
 const packageSections = [
   'dependencies',
   'optionalDependencies',
@@ -98,8 +110,6 @@ const originalDisabled = [
   'ui-agent-preset',
   'ui-permission',
   'ui-settings-agent-loop',
-  'ui-settings-plugins',
-  'ui-settings-plugin-inventory',
   'ui-settings-shell',
   'ui-settings-subagent',
   'ui-settings-web-search',
@@ -128,12 +138,27 @@ const upgradeDisabled = [
   'ui-device-info',
   'remote-connection',
   'shared-texture',
-  'authentication-token',
+  'mcp-manager',
+  'tool-plugin-manager',
+  'action-cards',
+  'client-ui-action-cards',
+  'creation-recommendations',
+  'client-ui-creation-recommendations',
+  'plugin-recommendations',
+  'client-ui-plugin-recommendations',
+  'entry-customization',
+  'plugin-package-inventory-deepseek',
+  'upstream-skills',
+  'skill-office',
+  'ui-account-notifications',
 ];
 
 const surfacePatterns = {
   'computer-use':
     /\b(?:cua|computer[ -]?use|computer[ -]?control|desktop[ -]?control|frame[ -]?forwarding|shared[ -]?texture|app[ -]?cast|screen[ -]?cast)\b/i,
+  'plugin-installation':
+    /\b(?:action[ -]?cards|(?:creation|plugin)[ -]?recommendations|entry[ -]?customization|plugin[ -]?registry[ -]?probe)\b/i,
+  'plugin-inventory': /\bplugin[ -]?package[ -]?inventory\b/i,
   'cloud-audio':
     /\b(?:cloud[ -]?audio|voice[ -]?input|speech[ -]?to[ -]?text|text[ -]?to[ -]?speech|audio[ -]?transcri\w*|speech[ -]?(?:transcribe|configure))\b/i,
   'remote-pairing':
@@ -152,7 +177,13 @@ const surfacePatterns = {
   'image-data': /\b(?:images?|screenshot\w*)\b/i,
   'updates-resources': /\b(?:update\w*|download\w*|resources?)\b/i,
 };
-const deniedSurfaces = ['computer-use', 'cloud-audio', 'remote-pairing'];
+const deniedSurfaces = [
+  'computer-use',
+  'cloud-audio',
+  'remote-pairing',
+  'plugin-installation',
+  'plugin-inventory',
+];
 const privateOutboundSurfaces = ['feedback', 'log-upload', 'telemetry'];
 const monitored = [...Object.keys(surfacePatterns), 'other'];
 
@@ -164,6 +195,14 @@ function surfaces(...identities) {
   return Object.keys(surfacePatterns).filter((key) =>
     surfacePatterns[key].test(names),
   );
+}
+
+function observedSurfaces(row) {
+  return new Set([
+    row.surface,
+    ...surfaces(row.id, row.purpose),
+    ...(row.fields.includes('dsh_plugin_packages') ? ['plugin-inventory'] : []),
+  ]);
 }
 
 function delta(before, after) {
@@ -395,12 +434,12 @@ function profileRows(
       ? config.plugins.filter((entry) => typeof entry?.name === 'string')
       : [];
     const children = group && Array.isArray(config) ? config : pluginList;
-    // Mirror nativeEmployeePresetPatches: ordinary employee presets suppress
-    // the stock Goal entries. CUA and any other nested contributions stay visible.
+    // Mirror the ordinary employee's native preset restrictions. Other nested
+    // contributions still have to match the running profile.
     const selected =
       managed && preset
         ? children
-            .filter(({ name }) => !presetGoalPackages.has(name))
+            .filter(({ name }) => !managedPresetExcludedPackages.has(name))
             .map((entry) =>
               entry.name === '@deepseek-ai/dsh-skill-filesystem'
                 ? { ...entry, disabled: true }
@@ -505,6 +544,18 @@ const presetPaths = (plugins) =>
 const containingPreset = (path, presets) =>
   presets.find((parent) => path.startsWith(parent + '/'));
 
+function pluginSurfaces(row) {
+  // The native Web owner uses this exact root entry for its existing token
+  // exchange. Pairing is provided by remote-connection, device-hub and their UI.
+  if (
+    row.id === 'authentication-token' &&
+    pluginPath(row) === row.id &&
+    row.package === '@deepseek-ai/dsh-host-authentication-token'
+  )
+    return ['remote-transport'];
+  return surfaces(row.id, row.package);
+}
+
 function pluginConflicts(plugins) {
   const presets = presetPaths(plugins);
   const groups = Map.groupBy(plugins, (row) =>
@@ -523,7 +574,7 @@ function configuredOutbound(profiles) {
     Object.fromEntries(
       entries(profiles).flatMap(([profile, { plugins }]) =>
         plugins.flatMap((row) => {
-          const labels = surfaces(row.id, row.package);
+          const labels = pluginSurfaces(row);
           const config = outboundConfig(row.config);
           if (!labels.length && !config.destinations.length) return [];
           return [
@@ -620,17 +671,45 @@ async function composeProfiles(
   packages,
   patch,
   root,
-  { webTemplateBundles, bundlePatches = {} } = {},
+  {
+    webTemplateBundles,
+    bundlePatches = {},
+    useWorkspaceProfile = !webTemplateBundles,
+  } = {},
 ) {
   // Use the pinned installation's native Cordis patch algorithm on data.
   // Candidate JS and !!js expressions are never evaluated.
   const require = createRequire(join(root, web, 'package.json'));
-  const { composeEntries, PROFILE_TEMPLATES, resolveTelemetryPatch } =
-    await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-app-boot')));
+  const boot = await import(
+    pathToFileURL(require.resolve('@deepseek-ai/dsh-app-boot'))
+  );
+  const { composeEntries, resolveTelemetryPatch } = boot;
+  // RC.2 exports the templates itself. RC.4 moved them to official-bundles.
+  const templates =
+    boot.PROFILE_TEMPLATES ??
+    (
+      await import(
+        pathToFileURL(
+          createRequire(
+            require.resolve('@deepseek-ai/dsh-app-boot/package.json'),
+          ).resolve('@deepseek-ai/dsh-official-bundles'),
+        )
+      )
+    ).PROFILE_TEMPLATES;
   const profile = await json(
     join(root, web, 'profiles/allrice-web/package.json'),
   );
-  const template = webTemplateBundles ?? PROFILE_TEMPLATES.web.bundles;
+  const restrictions =
+    root === repo
+      ? accountNativeProfileRestrictions
+      : (
+          await import(
+            pathToFileURL(
+              join(root, 'packages/contracts/src/d-entry-account-workbench.ts'),
+            )
+          )
+        ).accountNativeProfileRestrictions;
+  const template = webTemplateBundles ?? templates.web.bundles;
   const evidence = {
     webTemplateBundles: template,
     missingBundles: new Set(),
@@ -640,9 +719,9 @@ async function composeProfiles(
   const readBundles = (names) =>
     bundleLayers(packages, names, bundlePatches, evidence);
   const upstream = await readBundles(template);
-  const allrice = webTemplateBundles
-    ? upstream
-    : await readBundles(profile.dsh.profile.bundles.filter(isDsh));
+  const allrice = useWorkspaceProfile
+    ? await readBundles(profile.dsh.profile.bundles.filter(isDsh))
+    : upstream;
   const assemble = (layers, managed = false) => {
     const warnings = [];
     const rows = composeEntries(layers, (message) =>
@@ -674,7 +753,7 @@ async function composeProfiles(
     const account = assemble(
       [
         ...layers,
-        accountNativeProfileRestrictions,
+        restrictions,
         [
           { id: 'subprocess', disabled: true },
           { id: 'attachment-local', disabled: true },
@@ -838,6 +917,7 @@ async function currentFacts(root) {
     vm,
     nextConfig,
     importedPrivate,
+    sealedGuest,
   ] = await Promise.all([
     ...['distribution', 'compatibility', 'patch-ledger', 'upstream'].map(
       (name) => json(join(root, worker, name + '.json')),
@@ -849,8 +929,16 @@ async function currentFacts(root) {
     readFile(join(root, 'pnpm-workspace.yaml'), 'utf8').then(parse),
     readFile(join(root, 'packages/d-entry-principal/build.mjs'), 'utf8'),
     readFile(join(root, 'packages/person-vm/src/readonly-artifact.ts'), 'utf8'),
-    readFile(join(root, 'apps/web/next.config.ts'), 'utf8'),
+    optional(readFile(join(root, 'apps/web/next.config.mjs'), 'utf8')).then(
+      (config) =>
+        config ?? readFile(join(root, 'apps/web/next.config.ts'), 'utf8'),
+    ),
     collectPrivateDshImports(root),
+    root === repo
+      ? guestImage
+      : import(
+          pathToFileURL(join(root, 'scripts/person-vm-image/verify.mjs'))
+        ).then((module) => module.source),
   ]);
   const { installed, candidate } = distributionFacts(distribution);
   const patch = yamlEntries(patchSource);
@@ -917,9 +1005,9 @@ async function currentFacts(root) {
       ],
     },
     guest: {
-      version: guestImage.dshVersion,
-      nodeVersion: guestImage.nodeVersion,
-      sha256: guestImage.artifactSha256,
+      version: sealedGuest.dshVersion,
+      nodeVersion: sealedGuest.nodeVersion,
+      sha256: sealedGuest.artifactSha256,
     },
     'person-vm': {
       versions: personVmArtifactVersions(vm, version),
@@ -1106,7 +1194,7 @@ function legacyCapability(goalAllowed, kind, id, inventory) {
 }
 
 function deniedPluginSurface(row) {
-  return surfaces(row.id, row.package).find((surface) =>
+  return pluginSurfaces(row).find((surface) =>
     deniedSurfaces.includes(surface),
   );
 }
@@ -1171,6 +1259,17 @@ function reconcileProfile(name, configured, runtime, source, blocks) {
   const observed = new Map(runtime.plugins.map((row) => [key(row), row]));
   const webPresets =
     name === 'web-client' ? presetPaths(configured.plugins) : [];
+  const stockPicker =
+    name === 'upstream-default' &&
+    [configured, runtime].every(({ plugins }) =>
+      plugins.some(
+        (row) =>
+          row.id === 'directory-picker' &&
+          pluginPath(row) === row.id &&
+          row.package === '@deepseek-ai/dsh-host-directory-picker-auto' &&
+          row.state === 'enabled',
+      ),
+    );
   const mismatch = (row, reason) =>
     blocks.push({
       code: 'profile-composition-mismatch',
@@ -1196,13 +1295,94 @@ function reconcileProfile(name, configured, runtime, source, blocks) {
         name !== 'upstream-default' &&
         row.id.startsWith('allrice-') &&
         /^local-path-sha256:[a-f0-9]{64}$/.test(profileIdentity(row.package));
-      if (!launchService) mismatch(row, 'unexpected-runtime-entry');
+      // The stock picker loads its platform backend with a Cordis-generated
+      // entry ID. Managed profiles use the explicitly configured browse picker.
+      const platformPicker =
+        stockPicker &&
+        stockNativePickerPackages.has(row.package) &&
+        /^[a-f0-9]{8}$/.test(row.id) &&
+        pluginPath(row) === row.id;
+      if (!launchService && !platformPicker)
+        mismatch(row, 'unexpected-runtime-entry');
     } else if (
       configuredRow.state === 'disabled' &&
       !accountGoalPlugin(name, runtime, row)
     )
       mismatch(row, 'disabled-entry-active');
   }
+}
+
+export function verifiedReferenceRetirement(
+  baselineVersion,
+  current,
+  name,
+  { kind, id, surface },
+) {
+  const inventory =
+    kind === 'plugin' &&
+    id === 'plugin-package-inventory-deepseek' &&
+    surface === 'plugin-inventory';
+  const registry =
+    name === 'web-client' &&
+    kind === 'rpc' &&
+    id === 'pluginRegistryProbe/fastest' &&
+    surface === 'plugin-installation';
+  const reference = current.reference?.profiles?.[name];
+  const actual = current.profiles[name];
+  const composition = current.composed?.[name];
+  if (
+    (!inventory && !registry) ||
+    baselineVersion !== '0.2.1-rc.2' ||
+    current.version !== '0.3.0-rc.4' ||
+    !webProfiles.includes(name) ||
+    !hasProfileEvidence(reference, name) ||
+    !hasProfileEvidence(actual, name) ||
+    reference.contextSha256 !== actual.contextSha256 ||
+    [current.reference.outbound, current.outbound].some(
+      (outbound) =>
+        outbound?.coverage?.[name]?.[surface] !== 'none' ||
+        outbound.observations.some(
+          (row) =>
+            row.profile === name &&
+            row.state !== 'disabled' &&
+            observedSurfaces(row).has(surface),
+        ),
+    )
+  )
+    return false;
+
+  // These two RC.2 registrations were retired in RC.4. The reference must
+  // still pass the outbound gate, including any observed inventory export.
+  if (inventory)
+    return [
+      [reference, 'enabled'],
+      [composition, 'disabled'],
+      [actual, 'disabled'],
+    ].every(([profile, state]) =>
+      profile?.plugins.some(
+        (row) =>
+          row.id === id &&
+          pluginPath(row) === id &&
+          row.package ===
+            '@deepseek-ai/dsh-plugin-package-inventory-deepseek' &&
+          row.state === state,
+      ),
+    );
+
+  return (
+    !isPageNativeMethod(id) &&
+    reference.capabilities.rpc.includes(id) &&
+    !actual.capabilities.rpc.includes(id) &&
+    !actual.capabilities.internalRequests.includes(id) &&
+    composition?.plugins.some(
+      (row) =>
+        row.id === 'allrice-plugin-manager-host' &&
+        pluginPath(row) === row.id &&
+        row.package === '@allrice/dsh-web-composition/host/plugin-manager' &&
+        row.state === 'enabled' &&
+        row.config?.registryProbeEnabled === false,
+    ) === true
+  );
 }
 
 function pluginChecks(baseline, current, blocks, reviews, supplied) {
@@ -1220,7 +1400,7 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
     new Map(originalDisabled.map((id) => [id, installedNames.get(id)])),
   );
   const candidateOverlay = patchChecks(
-    baseline.upgradePatch,
+    current.upgradePatch ?? baseline.upgradePatch,
     new Map(upgradeDisabled.map((id) => [id, undefined])),
   );
   for (const [id, disabled] of entries(candidateOverlay))
@@ -1235,15 +1415,13 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
   const patch = supplied
     ? patchChecks(current.patch, requiredTargets(upstream, legacyTarget))
     : installedPatch;
-  const candidateDisables = supplied
-    ? patchChecks(
-        current.patch,
-        requiredTargets(
-          upstream,
-          (row) => upgradeDisabled.includes(row.id) || deniedPluginSurface(row),
-        ),
-      )
-    : {};
+  const candidateDisables = patchChecks(
+    supplied ? current.patch : baseline.patch,
+    requiredTargets(
+      upstream,
+      (row) => upgradeDisabled.includes(row.id) || deniedPluginSurface(row),
+    ),
+  );
   for (const [id, disabled] of entries(patch))
     if (!disabled) blocks.push({ code: 'required-plugin-disable-missing', id });
   for (const [id, disabled] of entries(candidateDisables))
@@ -1284,7 +1462,7 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
       [],
       unique([
         ...baseline.runtime.endpoints,
-        ...(current.runtime?.endpoints ?? []),
+        ...(current.diskEndpoints ?? current.runtime?.endpoints ?? []),
       ]),
     ),
     (endpoint) => endpoint.endpoint,
@@ -1398,7 +1576,25 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
           id: safeProfileLabel(row.id),
           package: safeProfileLabel(row.package),
         };
-        if (denied || legacy)
+        const retiredReference =
+          source === 'reference' &&
+          current.releaseEvidence !== undefined &&
+          row.state === 'enabled' &&
+          pluginPath(row) === row.id &&
+          row.package ===
+            '@deepseek-ai/dsh-plugin-package-inventory-deepseek' &&
+          verifiedReferenceRetirement(baseline.version, current, name, {
+            kind: 'plugin',
+            id: row.id,
+            surface: denied,
+          });
+        if (retiredReference)
+          reviews.push({
+            code: 'retired-reference-plugin',
+            ...detail,
+            surface: denied,
+          });
+        else if (denied || legacy)
           blocks.push({
             code: denied ? 'unauthorized-plugin' : 'legacy-plugin-reopened',
             ...detail,
@@ -1410,11 +1606,33 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
       for (const kind of capabilityKeys.filter((key) => key !== 'promptSha256'))
         for (const entry of profile?.capabilities?.[kind] ?? []) {
           const id = typeof entry === 'string' ? entry : entry.name;
-          const denied = surfaces(id).find((surface) =>
-            deniedSurfaces.includes(surface),
-          );
+          const denied =
+            kind === 'tools' && id === 'plugin_manager'
+              ? 'plugin-installation'
+              : surfaces(id).find((surface) =>
+                  deniedSurfaces.includes(surface),
+                );
           if (!denied && !legacyCapability(goalAllowed, kind, id, inventory))
             continue;
+          if (
+            source === 'reference' &&
+            current.releaseEvidence !== undefined &&
+            verifiedReferenceRetirement(baseline.version, current, name, {
+              kind,
+              id,
+              surface: denied,
+            })
+          ) {
+            reviews.push({
+              code: 'retired-reference-capability',
+              profile: name,
+              source,
+              kind,
+              id,
+              surface: denied,
+            });
+            continue;
+          }
           blocks.push({
             code: denied
               ? 'unauthorized-capability'
@@ -1554,7 +1772,7 @@ function outboundChecks(baseline, current, blocks, supplied) {
     ['candidate', observed, current.profiles],
   ]) {
     for (const row of proof?.observations ?? []) {
-      const { profile, id, state, surface, purpose } = row;
+      const { profile, id, state, surface } = row;
       if (state === 'disabled') continue;
       const isolated = profiles?.[profile];
       const plugins =
@@ -1577,7 +1795,7 @@ function outboundChecks(baseline, current, blocks, supplied) {
           surface,
         });
       if (profile === 'upstream-default') continue;
-      const labels = new Set([surface, ...surfaces(id, purpose)]);
+      const labels = observedSurfaces(row);
       const denied = deniedSurfaces.some((key) => labels.has(key));
       const sensitive = privateOutboundSurfaces.some((key) => labels.has(key));
       const approved = approvals.some((prior) => matchesOutbound(row, prior));
@@ -1622,7 +1840,7 @@ function runtimeChecks(baseline, current, blocks, reviews, supplied) {
   const { version, runtime } = current;
   const before = baseline.runtime;
   const after = runtime ?? {};
-  const proposedEndpoints = after.endpoints ?? [];
+  const proposedEndpoints = current.diskEndpoints ?? after.endpoints ?? [];
   const endpointChanges = delta(
     Object.fromEntries(before.endpoints.map((row) => [row, true])),
     Object.fromEntries(proposedEndpoints.map((row) => [row, true])),
@@ -1642,9 +1860,14 @@ function runtimeChecks(baseline, current, blocks, reviews, supplied) {
   }
   for (const entry of newSensitiveEndpoints)
     reviews.push({ code: 'new-sensitive-endpoint', ...entry });
-  if (!proposedEndpoints.length)
+  if (!after.endpoints?.length)
     blocks.push({ code: 'missing-endpoint-inventory' });
-  else if (Object.keys(endpointChanges.removed).length)
+  else if (
+    current.diskEndpoints &&
+    !isDeepStrictEqual(unique(after.endpoints), unique(current.diskEndpoints))
+  )
+    blocks.push({ code: 'candidate-endpoint-inventory-mismatch' });
+  if (proposedEndpoints.length && Object.keys(endpointChanges.removed).length)
     reviews.push({
       code: 'removed-endpoint-contracts',
       count: Object.keys(endpointChanges.removed).length,
@@ -2070,11 +2293,20 @@ function candidateDependencies(packages, version, issues) {
   }
 }
 
-async function candidateFacts(path, baseline, root) {
+async function candidateFacts(path, baseline, root, evidence) {
   const directory = (await stat(path)).isDirectory() ? path : null;
-  const snapshot = directory
-    ? await optional(json(join(directory, 'precheck-snapshot.json')))
-    : await json(path);
+  const workspace =
+    directory &&
+    (await optional(stat(join(directory, worker, 'distribution.json'))))
+      ? directory
+      : undefined;
+  if (evidence && !directory)
+    throw new Error('An evidence file requires a candidate directory');
+  const snapshot = evidence
+    ? await json(evidence)
+    : directory
+      ? await optional(json(join(directory, 'precheck-snapshot.json')))
+      : await json(path);
   if (snapshot !== undefined) validateSnapshot(snapshot);
   if (snapshot?.reference !== undefined) validateSnapshot(snapshot.reference);
   const packages = directory ? await loadPackages(directory) : [];
@@ -2085,10 +2317,25 @@ async function candidateFacts(path, baseline, root) {
   const version =
     snapshot?.version ?? (versionsFound.length === 1 ? versionsFound[0] : null);
   const issues = [];
+  const diskEndpoints =
+    workspace && version
+      ? await collectPageEndpoints(
+          join(workspace, 'node_modules/.pnpm'),
+          version,
+        )
+      : undefined;
   const pluginIssues = [];
   const candidatePackages = directory ? manifests : (snapshot?.packages ?? []);
   const diskPatch = directory
-    ? await optional(readFile(join(directory, 'cordis.patch.yml'), 'utf8'))
+    ? await optional(
+        readFile(
+          join(directory, workspace ? webPatch : 'cordis.patch.yml'),
+          'utf8',
+        ),
+      )
+    : undefined;
+  const upgradePatch = workspace
+    ? yamlEntries(await readFile(join(workspace, upgradePatchPath), 'utf8'))
     : undefined;
   const patchSource = directory ? diskPatch : snapshot?.cordisPatch;
   const patchSha256 = patchSource ? sha256(patchSource) : null;
@@ -2120,10 +2367,11 @@ async function candidateFacts(path, baseline, root) {
   const composition = await composeProfiles(
     directory ? packages : candidatePackages.map((meta) => ({ meta })),
     patch,
-    root,
+    workspace ?? root,
     {
       webTemplateBundles: validWebTemplate(template) ? template : [],
       bundlePatches: directory ? undefined : snapshot?.bundlePatches,
+      ...(workspace && { useWorkspaceProfile: true }),
     },
   );
   for (const path of composition.missingBundles)
@@ -2201,10 +2449,12 @@ async function candidateFacts(path, baseline, root) {
   }
   return {
     version,
+    diskEndpoints,
     packages: candidatePackages,
     profiles: snapshot?.profiles ?? {},
     composed: composition.profiles,
     patch,
+    upgradePatch,
     patchEvidence,
     pluginIssues,
     issues,
@@ -2220,15 +2470,45 @@ async function candidateFacts(path, baseline, root) {
   };
 }
 
-export async function runPrecheck({ root = repo, candidate, out } = {}) {
+export async function runPrecheck({
+  root = repo,
+  candidate,
+  evidence,
+  releaseEvidence,
+  out,
+} = {}) {
   if (candidate !== undefined && !candidate.trim())
     throw new Error('Candidate path is empty');
-  const baseline = await currentFacts(root);
+  if (evidence && !candidate)
+    throw new Error('An evidence file requires a candidate directory');
+  const baseline = await currentFacts(resolve(root));
   const current = candidate
-    ? await candidateFacts(candidate, baseline, root)
+    ? await candidateFacts(
+        resolve(candidate),
+        baseline,
+        resolve(root),
+        evidence,
+      )
     : baseline;
   const supplied = Boolean(candidate);
   const distributionBlocks = [...(current.issues ?? [])];
+  if (releaseEvidence) {
+    try {
+      current.releaseEvidence = await verifyU4ReleaseEvidence({
+        releaseEvidence,
+        root,
+        candidate,
+        evidence,
+        baseline,
+        current,
+      });
+    } catch (error) {
+      distributionBlocks.push({
+        code: 'release-evidence-mismatch',
+        message: error.message.split('\n', 1)[0],
+      });
+    }
+  }
   const pluginBlocks = [...(current.pluginIssues ?? [])],
     outboundBlocks = [],
     runtimeBlocks = [];
@@ -2291,6 +2571,9 @@ export async function runPrecheck({ root = repo, candidate, out } = {}) {
   );
   const reports = {
     'distribution-diff': report(distributionBlocks, {
+      ...(current.releaseEvidence && {
+        releaseEvidence: current.releaseEvidence,
+      }),
       installed: baseline.installed,
       configuredCandidate: baseline.candidate,
       installedLock: baseline.lockInventory,
@@ -2338,14 +2621,23 @@ if (
   try {
     const { values } = parseArgs({
       options: {
+        baseline: { type: 'string' },
         candidate: { type: 'string' },
+        evidence: { type: 'string' },
+        'release-evidence': { type: 'string' },
         out: {
           type: 'string',
           default: join(repo, '.local/dsh-upgrade-precheck'),
         },
       },
     });
-    const reports = await runPrecheck(values);
+    if (values.baseline && !values.candidate)
+      throw new Error('A separate baseline requires a candidate');
+    const reports = await runPrecheck({
+      ...values,
+      root: values.baseline,
+      releaseEvidence: values['release-evidence'],
+    });
     for (const [name, { status, findings, reviews }] of Object.entries(reports))
       console.log(
         `${name}.json ${status} (${findings.length} blocking, ${reviews.length} review)`,

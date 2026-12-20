@@ -4,6 +4,7 @@ import { getDatabase } from '../core/client.ts';
 import {
   checkDshGenerationCompatibility,
   nativeSessionStorageNamespace,
+  nativeSessionVersionCompatible,
 } from './current-execution-binding.ts';
 import {
   NativeRootOriginSchema,
@@ -77,7 +78,7 @@ export async function inspectNativeContextCompatibility(
     >`
       select c.native_root_origin->>'distributionGeneration' as generation,
         c.native_root_origin#>>'{birthSource,declaredGeneration}' as birth_package_generation,
-        (case when allrice_native_session_version_compatible(c.native_root_origin,latest.manifest)
+        (case when ${nativeSessionVersionCompatible(tx, tx`c.native_root_origin`, tx`latest.manifest`)}
           then latest.manifest else frozen.manifest end)
           #>>'{runtimePackage,runtimeManifest,distributionGeneration}' as package_generation,
         c.native_root_origin is not null as has_origin,

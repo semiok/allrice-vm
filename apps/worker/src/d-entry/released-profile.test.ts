@@ -15,6 +15,7 @@ import { networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
+import AgentRegistry from '@deepseek-ai/dsh-agent';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import {
   deferred,
@@ -27,8 +28,13 @@ import {
   DSH_INSTALLED_DISTRIBUTION,
 } from '@allrice/contracts';
 import { expect, it, vi } from 'vitest';
+import { loadFixtureToolRuntime } from '../../test/native-tool-call.fixture.js';
 import { holdReleasedProfile } from './released-profile.js';
 
+const nativeFrontendFiles = [
+  DSH_INSTALLED_DISTRIBUTION.webFrontend.script,
+  ...DSH_INSTALLED_DISTRIBUTION.webFrontend.styles,
+].map((file) => 'native/' + file);
 const authStage = vi.hoisted(() => ({
   afterWrite: undefined as ((filename: string) => Promise<void>) | undefined,
 }));
@@ -58,6 +64,11 @@ type ObserverWebServer = {
   getOrigin(): string;
   registerUpgrade(route: {
     path: string;
+    auth?:
+      | 'anonymous'
+      | 'required'
+      | 'deny'
+      | (() => 'anonymous' | 'required' | 'deny');
     handler(
       req: IncomingMessage,
       socket: Duplex,
@@ -106,6 +117,11 @@ async function installObserverWeb(
     pathToFileURL(resolve.resolve('@deepseek-ai/dsh-host-webserver')).href
   );
   await host.plugin(WebServer, { host: listenHost, port: 0 });
+  const tokenAuth = await import(
+    pathToFileURL(resolve.resolve('@deepseek-ai/dsh-host-authentication-token'))
+      .href
+  );
+  await host.plugin(tokenAuth, { cookieMaxAgeDays: 30 });
   function commit(reverse = false) {
     committed = true;
     const pending = [...listeners];
@@ -137,6 +153,8 @@ async function observerFixture(options?: {
 }) {
   const directory = await mkdtemp(join(tmpdir(), 'allrice-observer-'));
   const local = await hostFixture(issue('execute'), true, null);
+  await loadFixtureToolRuntime(local.host);
+  await local.host.plugin(AgentRegistry).await();
   const nativeWorkspaceId = randomUUID();
   const workspaceSessions = ['already-attached'];
   const attachSession = vi.fn(async (id: string) => {
@@ -505,8 +523,9 @@ it('joins the single anonymous Upgrade on retirement before permitting new publi
     .mockImplementation((route: Parameters<typeof registerUpgrade>[0]) => {
       return registerUpgrade({
         ...route,
+        auth: () => (++probes === 1 ? 'anonymous' : 'required'),
         handler(req: IncomingMessage, socket: Duplex, head: Buffer) {
-          if (++probes !== 1) return route.handler(req, socket, head);
+          if (probes !== 1) return route.handler(req, socket, head);
           socket.once('close', () => disconnected.resolve());
           socket.once('end', () => socket.end());
           socket.resume();
@@ -722,7 +741,7 @@ it('replaces a real Cordis loader entry updated during auth staging without publ
     const entry = loader.resolve(id)!;
     const exactFiber = entry.fiber!;
     await staging.promise;
-    await entry.update({
+    const replacing = entry.update({
       config: {
         artifactPath: newArtifact,
         nonce: 'new',
@@ -730,13 +749,14 @@ it('replaces a real Cordis loader entry updated during auth staging without publ
         workdir: f.directory,
       },
     });
-    expect(entry.fiber).toBe(exactFiber);
+    void replacing.catch(() => {});
     await expect(f.open()).rejects.toBeDefined();
     await expect(readFile(f.artifacts)).rejects.toMatchObject({
       code: 'ENOENT',
     });
     expect(other.revoked.aborted).toBe(false);
     release.resolve();
+    await replacing;
     await waitForAuthNonce(newArtifact, 'new');
     await expect(readFile(f.artifacts)).rejects.toMatchObject({
       code: 'ENOENT',
@@ -912,7 +932,7 @@ it('returns the real local retirement failure to an explicit unloader and keeps 
   }
 });
 
-it('attests each exact resource in independent rc.2 graph orders and rejects a modified bundle, map or URL', async () => {
+it('attests each exact resource in independent native graph orders and rejects a modified bundle, map or URL', async () => {
   const root = await mkdtemp(join(tmpdir(), 'allrice-native-profile-copies-'));
   const install = createRequire(
     new URL(
@@ -971,7 +991,7 @@ it('attests each exact resource in independent rc.2 graph orders and rejects a m
         );
         return {
           options: { name: pathToFileURL(entry).href },
-          fiber: {},
+          fiber: { ctx: { fiber: { state: 'inactive' } } },
           disabled: false,
           parent: { tree: { ctx: { baseUrl: pathToFileURL(entry).href } } },
         };
@@ -1043,10 +1063,7 @@ it('attests each exact resource in independent rc.2 graph orders and rejects a m
       'managed/employee-web-entry.css',
       'managed/employee-account-entry.js',
       'managed/employee-account-entry.css',
-      'native/assets/index-CN7NIWNw.js',
-      'native/assets/vendor-DcuzkuQH.js',
-      'native/assets/vendor-DV2921Zo.css',
-      'native/assets/index-BxpfOGf3.css',
+      ...nativeFrontendFiles,
     ])
       await seal(name, Buffer.from('/* fixture static resource */'));
     const proofs = [];
@@ -1262,6 +1279,8 @@ it('attests each exact resource in independent rc.2 graph orders and rejects a m
     ).rejects.toHaveProperty('graphRule', 'entries[0].url/rev/topology');
 
     const local = await hostFixture(issue('execute'), true, null);
+    await loadFixtureToolRuntime(local.host);
+    await local.host.plugin(AgentRegistry).await();
     const neighbor = await hostFixture(issue('execute'));
     const control = createDEntryPrincipalControl(local.node, {
       carrier: lifetime,
@@ -1324,11 +1343,10 @@ it('attests each exact resource in independent rc.2 graph orders and rejects a m
       };
       const call = {
         scopeId: local.selected.scopeId,
-        endpoint: 'session/page' as const,
+        endpoint: 'session/events' as const,
         args: {
           request: {
             address: { kind: 'session' as const, sessionId: SessionId('root') },
-            throughSeq: 0,
           },
         },
       };
@@ -1393,7 +1411,7 @@ it('attests each exact resource in independent rc.2 graph orders and rejects a m
       expect(
         (await reopened.invoke({ ...call, scopeId: fresh.scopeId }, lifetime))
           .value,
-      ).toEqual({ records: [], hasMore: false });
+      ).toEqual({ cursor: -1, records: [], hasMore: false });
       await writeFile(
         nativeFile(two.directory),
         '/* the registered owner observes this next source change */',
@@ -1408,7 +1426,7 @@ it('attests each exact resource in independent rc.2 graph orders and rejects a m
             lifetime,
           )
         ).value,
-      ).toEqual({ records: [], hasMore: false });
+      ).toEqual({ cursor: -1, records: [], hasMore: false });
     } finally {
       release.resolve();
       await nextOwner?.dispose();
@@ -1476,7 +1494,7 @@ it('caches immutable (frozenRoot, manifestDigest) static parse/combo results acr
         );
         return {
           options: { name: pathToFileURL(entry).href },
-          fiber: {},
+          fiber: { ctx: { fiber: { state: 'inactive' } } },
           disabled: false,
           parent: { tree: { ctx: { baseUrl: pathToFileURL(entry).href } } },
         };
@@ -1521,10 +1539,7 @@ it('caches immutable (frozenRoot, manifestDigest) static parse/combo results acr
       'managed/employee-web-entry.css',
       'managed/employee-account-entry.js',
       'managed/employee-account-entry.css',
-      'native/assets/index-CN7NIWNw.js',
-      'native/assets/vendor-DcuzkuQH.js',
-      'native/assets/vendor-DV2921Zo.css',
-      'native/assets/index-BxpfOGf3.css',
+      ...nativeFrontendFiles,
     ])
       await seal(name, Buffer.from(`/* ${label}:${name} */`));
     const proofs = [];

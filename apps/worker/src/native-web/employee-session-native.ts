@@ -1,3 +1,5 @@
+import { isDirectCreator } from './account-capabilities/subagent-policy.js';
+import { inspectNativeSession } from './native-session-observation.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
@@ -90,7 +92,7 @@ export function createNativeEmployeeSessionPort(
         // blank birth before allowing the regular creation entry point.
         if (ctx.sessions.get(id) || (await ctx.sessionPersistence.stat(id))) {
           const workspace = ctx.workspaceRegistry.get(placement.workspaceId);
-          const { meta, events } = await ctx.sessionController.inspect(id);
+          const { meta, events } = await inspectNativeSession(ctx, id);
           if (
             !workspace ||
             meta.cwd !== workspace.path ||
@@ -127,7 +129,7 @@ export function createNativeEmployeeSessionPort(
         throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
       const snapshot = attached
         ? undefined
-        : await ctx.sessionController.inspect(id, signal);
+        : await inspectNativeSession(ctx, id, signal);
       const meta = attached?.header ?? snapshot?.meta;
       if (!meta) throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
       const agent = ctx.agents.get(id);
@@ -143,16 +145,17 @@ export function createNativeEmployeeSessionPort(
       const selected = snapshot?.events.findLast(
         (event) => event.type === 'agent-preset/selected',
       );
+      const preset =
+        attached && ctx.sessionProjections.stateOf(attached, 'agentPreset');
       return {
         nativeSessionId: meta.id,
         parentNativeSessionId: meta.parentSession ?? null,
         cwd: meta.cwd,
         nativeWorkspaceId: member ? workspace.id : undefined,
         agentPreset:
-          (attached &&
-            ctx.sessionProjections.stateOf(attached, 'agentPreset')) ??
-          selected?.data.agentPreset ??
-          meta.agentPreset,
+          typeof preset === 'string'
+            ? preset
+            : (selected?.data.agentPreset ?? meta.agentPreset),
         ...(agent &&
           freshChildBirths.has(agent.session) && {
             freshChildBirth: true as const,
@@ -235,12 +238,21 @@ export function installNativeEmployeeExecutionAuthority(
       active.throwIfAborted();
       const parent =
         header.parentSession && ctx.agents.get(header.parentSession);
-      if (!parent || !ctx.agents.isOwnedBy(agent.id, parent))
+      const subagents = ctx.get('subagents');
+      if (!parent || !subagents || !isDirectCreator(ctx, agent, parent))
         throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+      // RC.4 publishes agent/created before adding the child to the tree.
+      // Check the creator's live root now. Execution still requires residency.
+      const root = subagents.rootOf(parent);
       if (source === 'startup') freshChildBirths.add(agent.session);
       try {
         const binding = await input.registerChild(parent.id, agent.id, active);
         active.throwIfAborted();
+        if (
+          !isDirectCreator(ctx, agent, parent) ||
+          subagents.rootOf(parent) !== root
+        )
+          throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
         assertNativeEmployeeAgent(ctx, agent, binding);
       } finally {
         freshChildBirths.delete(agent.session);

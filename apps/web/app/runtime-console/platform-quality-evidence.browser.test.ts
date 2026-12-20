@@ -11,8 +11,8 @@ const suite =
     : describe.skip;
 suite('quality evidence UI version and incomplete-record boundaries', () => {
   it('retains historical and partial scope, clears prior verdict when the current request is forbidden', async () => {
-    const require = createRequire(import.meta.url),
-      { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const built = await build({
       entryPoints: ['apps/web/test/platform-quality-evidence-page.tsx'],
       bundle: true,

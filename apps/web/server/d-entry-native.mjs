@@ -20,6 +20,7 @@ import {
   accountMuxSeatStream,
   accountMuxStreamLimit,
   accountPortalDeadlineHeader,
+  dEntryProjectionChanges,
   DEntryMountSchema,
   DEntryIdentityResultSchema,
   DEntryModelDisclosureSchema,
@@ -29,7 +30,6 @@ import {
   dEntryPageReconnectHeader,
   dEntryPageReconnectProtocol,
   DEntryNativeOwnerRequestSchema,
-  isDEntryModelProjectionKey,
   projectDEntryModelHistory,
   UuidSchema,
 } from '@allrice/contracts';
@@ -81,6 +81,69 @@ const accountDownlinkMaxQueuedFrames = 512;
 const accountDownlinkMaxQueuedBytes = 16 * 1024 * 1024;
 
 const navigationRelays = new Map();
+
+function modelProjectionRow(rows, index) {
+  const value = Array.isArray(rows) ? rows[index] : undefined;
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value
+    : undefined;
+}
+
+function matchesModelProjection(value, disclosure) {
+  const {
+    sourceNativeSessionId: owner,
+    projections,
+    frame,
+    assistantStream,
+    records,
+  } = disclosure;
+  if (
+    !projections?.length ||
+    frame !== undefined ||
+    assistantStream !== undefined ||
+    records !== undefined
+  )
+    return false;
+  if (value?.type === 'rows') {
+    if (
+      !Array.isArray(value.jobs) ||
+      !value.jobs.every((job) => job?.owner === owner)
+    )
+      return false;
+    const ids = new Set(value.jobs.map(({ id }) => id));
+    return projections.every(([[key, id]]) => key === 'jobs' && ids.has(id));
+  }
+  if (value?.type !== 'projection' || value.sessionId !== owner) return false;
+  const changes = new Map(
+    dEntryProjectionChanges
+      .parse(value.changes)
+      .map(({ key, val }) => [key, val]),
+  );
+  return projections.every(([[key, field, index]]) => {
+    const projection = changes.get(key);
+    if (projection == null) return false;
+    switch (key) {
+      case 'todos':
+      case 'subagent':
+        return true;
+      case 'turnOutline': {
+        const row = modelProjectionRow(projection, index);
+        return (
+          row !== undefined &&
+          Object.hasOwn(row, field) &&
+          typeof row[field] === 'string'
+        );
+      }
+      case 'subagentCatalog':
+        return modelProjectionRow(projection, field) !== undefined;
+      case 'userQuestions':
+      case 'inbox':
+        return modelProjectionRow(projection[field], index) !== undefined;
+      default:
+        return false;
+    }
+  });
+}
 
 export function claimDEntryBrowserNavigation(scope, token, signal) {
   const claim = navigationRelays.get(scope.navigation.peer);
@@ -1306,29 +1369,12 @@ export function createDEntryNativeGateway({
                   : undefined;
                 if (item && item.type !== 'item')
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
-                if (proof.modelDisclosure) {
-                  const value = item?.value;
-                  const owner = modelDisclosure.sourceNativeSessionId;
-                  const key =
-                    value?.type === 'projection' &&
-                    value.sessionId === owner &&
-                    isDEntryModelProjectionKey(value.key)
-                      ? value.key
-                      : value?.type === 'rows' &&
-                          Array.isArray(value.jobs) &&
-                          value.jobs.every((job) => job?.owner === owner)
-                        ? 'jobs'
-                        : undefined;
-                  if (
-                    values.length !== 1 ||
-                    key === undefined ||
-                    !modelDisclosure.projections?.length ||
-                    modelDisclosure.projections.some(
-                      ([path]) => path[0] !== key,
-                    )
-                  )
-                    throw Error('D_ENTRY_PUBLICATION_SCOPE');
-                }
+                if (
+                  proof.modelDisclosure &&
+                  (values.length !== 1 ||
+                    !matchesModelProjection(item?.value, proof.modelDisclosure))
+                )
+                  throw Error('D_ENTRY_PUBLICATION_SCOPE');
                 const enqueue = (modelVisibility) => {
                   publicationSignal.throwIfAborted();
                   if (

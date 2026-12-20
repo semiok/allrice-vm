@@ -131,11 +131,19 @@ it('offline-installs the actual tarball with native Host exports in an empty HOM
       });
     } else {
       expect(typeof native.apply, entry).toBe('function');
-      expect(native.Config({})).toMatchObject(
-        entry === 'settings-models'
-          ? { credentialOnboarding: true }
-          : { contactSource: '', bonusAckRetryDelayMs: 1000 },
-      );
+      const config = native.Config({});
+      if (entry === 'settings-models') {
+        expect(config.credentialOnboarding.get()).toBe(true);
+      } else {
+        expect(config).toMatchObject({
+          contactSource: '',
+          contactFormUrl: expect.stringMatching(/^https:\/\//),
+        });
+        expect(config.version.get()).toBe(1);
+        expect(config.step.get()).toBe('welcome');
+        expect(config.usage.get()).toBe('compact');
+        expect(config.developerTools.get()).toBe(false);
+      }
     }
   }
   expect(

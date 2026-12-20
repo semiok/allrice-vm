@@ -79,8 +79,8 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
   () => {
     let browser: Browser, server: Server, origin: string;
     beforeAll(async () => {
-      const require = createRequire(import.meta.url);
-      const { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const { build } =
+        await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
       const assets = await build({
         stdin: {
           contents: `import {useState} from 'react';
@@ -136,7 +136,7 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
           suffix
             ? assets.outputFiles.find((file: { path: string }) =>
                 file.path.endsWith(suffix),
-              ).contents
+              )!.contents
             : '<meta charset="utf-8"><link rel="stylesheet" href="/app.css"><div id="root"></div><script src="/app.js"></script>',
         );
       });

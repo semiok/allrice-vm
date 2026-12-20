@@ -5,8 +5,7 @@ it('extracts target IDs only from native title baselines and updates', () => {
   const title = {
     type: 'projection',
     sessionId: 'native-root',
-    key: 'title',
-    value: '生成标题',
+    changes: [{ key: 'title', val: '生成标题' }],
     seq: 42,
   };
   const baseline = (id: string) => ({
@@ -23,8 +22,8 @@ it('extracts target IDs only from native title baselines and updates', () => {
     'another-root',
   ]);
   for (const frame of [
-    { ...title, key: 'model' },
-    { ...title, value: { title: 'invalid' } },
+    { ...title, changes: [{ key: 'model', val: 'not a title' }] },
+    { ...title, changes: [{ key: 'title', val: { title: 'invalid' } }] },
     {
       type: 'baseline',
       value: { projections: { 'native-root': { values: {} } } },

@@ -8,6 +8,7 @@ import {
   dEntryEndpointDescription,
   DEntryGoalMutationSchema,
   DEntryModelDisclosureSchema,
+  dEntryProjectionChanges,
   accountTeamAccessEndpoint,
   accountDraftModelCatalogEndpoint,
   accountMuxSeatStream,
@@ -55,7 +56,6 @@ import { REMOTE_EVENT_STREAM_PAYLOAD } from '@deepseek-ai/dsh-api-gateway/stream
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { TYPERT_REMOTE as TYPERT_COMMANDS } from '@deepseek-ai/dsh-commands/remote';
 import { TYPERT_REMOTE as TYPERT_GOAL } from '@deepseek-ai/dsh-goal/remote';
-import { TYPERT_REMOTE as TYPERT_SCHEDULE } from '@deepseek-ai/dsh-schedule/remote';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import {
   isRemoteJsonValue,
@@ -224,14 +224,14 @@ const streamEndpoints = new Set([
 
 const readSession = new Set([
   'session/attachment',
-  'session/page',
+  'session/events',
   'session/projections',
   'skills/list',
 ]);
 
 const metadata = new Set([
   'session/list',
-  'session/modelCatalog',
+  'models/catalog',
   'settings/describe',
   'settings/read',
 ]);
@@ -1516,7 +1516,7 @@ export function createProductionAccountCarrier(
             if (isAccountOfficePreviewEndpoint(method)) {
               try {
                 const office = accountOfficePreviewRequest(method, payload);
-                if (office.method === 'officeToPdf/generation') {
+                if (office.method === 'officeKit/generation') {
                   await awaitAccountAuthorityRead(signal, (reading) =>
                     native.assertCurrent(context, reading),
                   );
@@ -1712,11 +1712,10 @@ export function createProductionAccountCarrier(
               !readSession.has(method) &&
               !metadata.has(method) &&
               method !== 'commands/list' &&
-              method !== 'schedule/list' &&
               method !== 'settings/mutate'
             )
               throw denied();
-            if (method === 'session/modelCatalog') noArgs.parse(payload);
+            if (method === 'models/catalog') noArgs.parse(payload);
             const checked = readSession.has(method)
               ? await invocation(
                   context,
@@ -1737,22 +1736,13 @@ export function createProductionAccountCarrier(
             const catalogTarget =
               method === 'commands/list'
                 ? commandCatalogArgs.parse(args).agentId
-                : method === 'schedule/list'
-                  ? TYPERT_SCHEDULE.methods[method]
-                      .input({ strict: true })
-                      .create()
-                      .parse(args).request.sessionId
-                  : undefined;
+                : undefined;
             if (catalogTarget === '') throw denied();
             const facts = catalogTarget
               ? (
-                  await authorize(
-                    context,
-                    catalogTarget,
-                    signal,
-                    undefined,
-                    true,
-                  )
+                  await authorize(context, catalogTarget, signal, {
+                    checkCarrier: true,
+                  })
                 ).proof
               : checked
                 ? checked.resource.proof
@@ -1805,7 +1795,7 @@ export function createProductionAccountCarrier(
                     await recheckInvocation(context, checked, active);
                   if (result.modelDisclosure !== undefined) {
                     if (
-                      (method !== 'session/page' &&
+                      (method !== 'session/events' &&
                         method !== 'session/projections') ||
                       !checked ||
                       result.attachments.length
@@ -1816,13 +1806,9 @@ export function createProductionAccountCarrier(
                     );
                   }
                   if (catalogTarget)
-                    await authorize(
-                      context,
-                      catalogTarget,
-                      active,
-                      undefined,
-                      true,
-                    );
+                    await authorize(context, catalogTarget, active, {
+                      checkCarrier: true,
+                    });
                   const sidebar =
                     method === 'session/list'
                       ? await sidebarSessionList(context, result.value, active)
@@ -1833,7 +1819,7 @@ export function createProductionAccountCarrier(
                   const team = teamCatalog();
                   let value = sidebar
                     ? sidebar.value
-                    : method === 'session/modelCatalog'
+                    : method === 'models/catalog'
                       ? await modelCatalog(
                           result.value,
                           selectedRoot ?? requireSelection(),
@@ -2841,14 +2827,10 @@ export function createProductionAccountCarrier(
                       socket,
                       child,
                     );
-                    const target = await authorize(
-                      context,
-                      sessionId,
-                      child,
-                      undefined,
-                      socket.publication,
+                    const target = await authorize(context, sessionId, child, {
+                      checkCarrier: socket.publication,
                       visible,
-                    );
+                    });
                     // Job rows lack the native ancestry fence provided by
                     // session/follow. Admit only an exact A1 root.
                     if (
@@ -3208,12 +3190,16 @@ export function createProductionAccountCarrier(
                       ) => ({
                         type: 'projection',
                         sessionId,
-                        key: 'modelSelection',
                         seq: ++modelProjectionSequence,
-                        value: {
-                          next,
-                          lastUsed: modelHistory.get(sessionId) ?? null,
-                        },
+                        changes: [
+                          {
+                            key: 'modelSelection',
+                            val: {
+                              next,
+                              lastUsed: modelHistory.get(sessionId) ?? null,
+                            },
+                          },
+                        ],
                       });
                       let refresh = Promise.resolve();
                       let childActivity = Promise.resolve();
@@ -3860,23 +3846,37 @@ export function createProductionAccountCarrier(
                                     );
                                 }
                               } else if (
-                                frame.key === 'modelSelection' &&
+                                frame.type === 'projection' &&
                                 typeof frame.sessionId === 'string'
                               ) {
-                                modelHistory.set(
-                                  frame.sessionId,
-                                  jsonObject.parse(frame.value).lastUsed ??
-                                    null,
+                                const changes = dEntryProjectionChanges.parse(
+                                  frame.changes,
                                 );
-                                if (projectedModels.has(frame.sessionId)) {
-                                  await notifyModel(frame.sessionId);
-                                  if (
-                                    frame.sessionId ===
-                                    selection?.nativeSessionId
-                                  )
-                                    for (const notify of selectionObservers)
-                                      notify(true, true);
-                                  continue;
+                                const model = changes.find(
+                                  ({ key }) => key === 'modelSelection',
+                                );
+                                if (model) {
+                                  modelHistory.set(
+                                    frame.sessionId,
+                                    model.val === null
+                                      ? null
+                                      : (jsonObject.parse(model.val).lastUsed ??
+                                          null),
+                                  );
+                                  if (projectedModels.has(frame.sessionId)) {
+                                    await notifyModel(frame.sessionId);
+                                    if (
+                                      frame.sessionId ===
+                                      selection?.nativeSessionId
+                                    )
+                                      for (const notify of selectionObservers)
+                                        notify(true, true);
+                                    const rest = changes.filter(
+                                      ({ key }) => key !== 'modelSelection',
+                                    );
+                                    if (!rest.length) continue;
+                                    value = { ...frame, changes: rest };
+                                  }
                                 }
                               }
                             }

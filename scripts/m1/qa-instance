@@ -14,7 +14,7 @@ set -euo pipefail
 unset PGHOSTADDR PGSERVICE PGSERVICEFILE
 BIN=$(cd "$(dirname "$0")" && pwd -P); . "$BIN/lib.sh"
 REPO="$HOME/allrice40-repo"
-NODE_BIN="$HOME/.local/opt/node-22.23.2/bin"
+NODE_BIN="$HOME/.local/opt/node-24.22.3/bin"
 export PATH="$NODE_BIN:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export PGPORT=5434
 MAX_INSTANCES=3
@@ -361,6 +361,9 @@ cmd_up() {
   git -C "$REPO" worktree add -q --detach "$release" "$sha"
   [ -f "$release/scripts/m1/rice-standard.json" ] || die 'ref has no Rice template; refusing the installed tools template'
 
+  local release_bin
+  release_bin=$("$M1_PY" "$BIN/service_target.py" release-node-bin "$release") || die 'target release Node is unavailable'
+  export PATH="$release_bin:$PATH"
   say "installing and building (log: $dir/logs/build.log)"
   ( cd "$release" && pnpm install --frozen-lockfile && \
     pnpm -r --workspace-concurrency=1 --filter '@allrice/worker...' --filter '@allrice/web...' --if-present run build ) \
@@ -371,9 +374,9 @@ cmd_up() {
   ( cd "$release" && node scripts/dev-release/prepare-identity.mjs --root="$release" --release-sha="$sha" ) \
     >> "$dir/logs/build.log" 2>&1 || die "build identity preparation failed, see $dir/logs/build.log"
 
-  /usr/bin/python3 - "$task" "$dir" "$release" "$db" "$web" "$worker" "$sha" "$artifact" "$(dev_plist web)" "$(dev_plist worker)" "$(qa_label "$task" web)" "$(qa_label "$task" worker)" <<'PY'
+  /usr/bin/python3 - "$task" "$dir" "$release" "$db" "$web" "$worker" "$sha" "$artifact" "$(dev_plist web)" "$(dev_plist worker)" "$(qa_label "$task" web)" "$(qa_label "$task" worker)" "$release_bin" <<'PY'
 import json, os, plistlib, re, shlex, sys, uuid
-task, d, rel, db, web, worker, sha, art, web_src, worker_src, web_label, worker_label = sys.argv[1:]
+task, d, rel, db, web, worker, sha, art, web_src, worker_src, web_label, worker_label, node_bin = sys.argv[1:]
 def retired_setting(key):
     return key in ('ALLRICE_DSH_NEW_ROOT_ARTIFACT_ID', 'ALLRICE_CHECKED_DELIVERY_ARTIFACT_IDS') or key.startswith(('ALLRICE_DSH_RETAINED_', 'ALLRICE_DSH_ORIGIN_READER_'))
 home = os.path.expanduser('~'); L = f'{d}/.local'
@@ -423,8 +426,8 @@ for role, source, label in (('web', web_src, web_label), ('worker', worker_src, 
             del env[key]
     env.update(common)
     if role == 'worker': env['ALLRICE_WORKER_CONCURRENCY'] = '2'
-    args = src['ProgramArguments']
-    node = args[2] if os.path.basename(args[0]) == 'with-env' else args[0]
+    node = f'{node_bin}/node'
+    env['PATH'] = f'{node_bin}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
     script = f'{rel}/apps/web/server.mjs' if role == 'web' else f'{rel}/apps/worker/dist/index.js'
     plist = {'Label': label, 'ProgramArguments': [node, f'--env-file={d}/.env', script] + (['--hostname', '127.0.0.1', '--port', web] if role == 'web' else []),
              'EnvironmentVariables': env, 'KeepAlive': True, 'RunAtLoad': False, 'ExitTimeOut': 60,

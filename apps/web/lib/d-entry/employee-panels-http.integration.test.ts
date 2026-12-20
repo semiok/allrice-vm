@@ -1991,13 +1991,12 @@ suite(
           '../../../../packages/dsh-web-composition/tests/fixtures/',
           import.meta.url,
         );
-        // Load the rc.2 launcher at runtime to keep Next's ambient types
+        // Load the installed launcher at runtime to keep Next's ambient types
         // local to the Web fixture.
         const { startInstalledProfile } = await vi.importActual<{
           startInstalledProfile(
             client: URL,
             options: {
-              expectedDshVersion: string;
               stockLayout: boolean;
               hostFixture: { source: URL; patch: object[] };
             },
@@ -2011,7 +2010,6 @@ suite(
         const host = await startInstalledProfile(
           new URL('account-workbench-client.js', fixture),
           {
-            expectedDshVersion: '0.2.1-rc.2',
             stockLayout: true,
             hostFixture: {
               source: new URL('authored-skill-browser-host.js', fixture),
@@ -2656,7 +2654,8 @@ suite(
         const input = uploadInput(p, '浏览器本人交付.txt');
         const original = await p.client.uploadDeliverable(input, signal());
         const require = createRequire(import.meta.url);
-        const { build } = createRequire(require.resolve('tsx'))('esbuild');
+        const { build } =
+          await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
         const output = await build({
           absWorkingDir: process.cwd(),
           entryPoints: [

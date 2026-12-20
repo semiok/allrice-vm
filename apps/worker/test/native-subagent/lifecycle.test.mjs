@@ -114,11 +114,7 @@ describe('PR0 pinned DSH lifecycle on the Worker host', () => {
       await entered.promise;
       const child = h.ctx.agents.get(activation.childId);
       if (queued) h.inject(child, '下个 step 再处理');
-      await h.ctx.subagents.interruptByParent(
-        child.id,
-        h.root.id,
-        'continuable',
-      );
+      h.ctx.subagents.interrupt(child.id, { kind: 'ancestor', agent: h.root });
       await child.whenIdle();
       await h.wait();
       expect(noRunningDescendants(h.root)).toBe(true);
@@ -139,16 +135,22 @@ describe('PR0 pinned DSH lifecycle on the Worker host', () => {
         );
         expect(result).toMatchObject({
           isError: false,
-          content: text(`${child.id} [inactive] — 子任务`),
+          content: [
+            {
+              type: 'text',
+              text: expect.stringContaining(
+                `${h.ctx.subagents.namesOf(child).self} [inactive] — 子任务`,
+              ),
+            },
+          ],
         });
         await expect(h.spawn()).rejects.toMatchObject({
           code: 'ACTIVATION_LIMIT_REACHED',
         });
-        await h.ctx.subagents.interruptByParent(
-          child.id,
-          h.root.id,
-          'continuable',
-        );
+        h.ctx.subagents.interrupt(child.id, {
+          kind: 'ancestor',
+          agent: h.root,
+        });
         expect(child.inbox.nextStep).toHaveLength(1);
         held = false;
         await h.ctx.subagents.sendMessage(h.root, child.id, text('继续'), {
@@ -184,11 +186,10 @@ describe('PR0 pinned DSH lifecycle on the Worker host', () => {
     await expect.poll(() => h.calls.length).toBe(2);
     const parkedAgent = h.ctx.agents.get(parked.childId);
     h.inject(parkedAgent, '待续消息');
-    await h.ctx.subagents.interruptByParent(
-      parked.childId,
-      h.root.id,
-      'continuable',
-    );
+    h.ctx.subagents.interrupt(parked.childId, {
+      kind: 'ancestor',
+      agent: h.root,
+    });
     await parkedAgent.whenIdle();
     await h.ctx.subagents.drainDescendants([h.root]);
     await Promise.all([running.result, parked.result]);
@@ -245,14 +246,16 @@ describe('PR0 pinned DSH lifecycle on the Worker host', () => {
     });
     const child = await h.ctx.agents.create({
       sessionId: 'idle-parent',
-      parentAgent: h.root,
-      meta: { cwd: h.directory },
+      meta: { cwd: h.directory, parentSession: h.root.id, origin: 'subagent' },
       agentOptions: options,
     });
     const grandchild = await h.ctx.agents.create({
       sessionId: 'grandchild',
-      parentAgent: child.agent,
-      meta: { cwd: h.directory },
+      meta: {
+        cwd: h.directory,
+        parentSession: child.agent.id,
+        origin: 'subagent',
+      },
       agentOptions: options,
     });
     try {

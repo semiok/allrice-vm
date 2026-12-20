@@ -119,6 +119,8 @@ suite('MET167 private repository repair normal Employee Run authority', () => {
   let model: Awaited<ReturnType<typeof p24Fixture>>;
   let nativeRoot: string | undefined;
   const testHarnessExecArgv = process.execArgv;
+  // The fixture copies and removes the full isolated pnpm installation.
+  const nativeFixtureTimeoutMs = 120_000;
   beforeAll(async () => {
     const repository = await realpath(resolve(import.meta.dirname, '../../..'));
     const artifact = await measureDshNativeArtifact(repository, undefined, {
@@ -277,20 +279,29 @@ suite('MET167 private repository repair normal Employee Run authority', () => {
       JSON.stringify(baseline),
     );
     writeFileSync(join(catalogRoot, baseline.id, 'source.json.gz'), bytes);
-  }, 120000);
+  }, nativeFixtureTimeoutMs);
 
   afterAll(async () => {
+    const services = await Promise.allSettled([
+      model?.close(),
+      fixture?.close(),
+    ]);
+    const failures = services.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : [],
+    );
     try {
-      await model?.close();
-      await fixture?.close();
-    } finally {
       if (nativeRoot) await rm(nativeRoot, { recursive: true, force: true });
+    } catch (error) {
+      failures.push(error);
+    } finally {
       process.execArgv = testHarnessExecArgv;
       vi.restoreAllMocks();
       vi.unstubAllEnvs();
       if (catalogRoot) rmSync(catalogRoot, { recursive: true, force: true });
     }
-  });
+    if (failures.length)
+      throw new AggregateError(failures, 'Repair fixture cleanup failed');
+  }, nativeFixtureTimeoutMs);
   const submit = (requestId = randomUUID()) =>
     createPlatformRepairTask(admin, { requestId, baselineId: baseline.id });
   function enableCompiledTransportFixture() {

@@ -1,8 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type {
-  PropsRuntime,
-  SlotComponent,
-} from '@deepseek-ai/dsh-client-ui-slots';
+import { UserTextRun } from '@deepseek-ai/dsh-client-ui-primitives/client';
+import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { displayCitationText } from '../../../apps/web/lib/chatflow/document-reader-model';
 
 // The native Markdown component has no text-projection option. Its parsed
@@ -72,91 +71,80 @@ function returnGuidance(parentId: string) {
   return `Your parent agent id is ${parent}. Before you finish, send your result to that agent with send_message({ agent_id: ${parent}, message: "<self-contained result>" }). The parent shares your workspace but does not automatically receive your transcript, tool output, or reasoning. Send earlier messages as well when a finding changes what the parent should do next; sending a message does not end your turn.`;
 }
 
-type UserRow = PropsRuntime<'conversation.chat.node', 'user' | 'steering'>;
+type UserText = PropsRuntime<'conversation.user.text.node', 'text'>;
 
-/** DSH appends the guidance as a separate block of the first admitted prompt
- * after this child's own descriptor. A later prompt, a seed from a parent, or
- * a matching substring in the task body is never the injection. */
-function useDisplayedChildTask(ctx: Context, props: UserRow): UserRow {
-  const { sessionId, node, useProjection, useSession } = props;
+function ChildTaskText({ ctx, props }: { ctx: Context; props: UserText }) {
+  const { sessionId, node, useProjection, useSession, useChat } = props;
+  const element = useRef<HTMLSpanElement>(null);
+  const [rowKey, setRowKey] = useState<string>();
+  useLayoutEffect(() => {
+    setRowKey(
+      element.current
+        ?.closest('[data-chat-node-key]')
+        ?.getAttribute('data-chat-node-key') ?? undefined,
+    );
+  }, []);
+  const row = useChat((chat) => (rowKey ? chat.nodes.get(rowKey) : undefined));
   const identity = useProjection('subagent');
   const address = useSession((session) => session.subagent?.address);
-  // The in-process spawn/fork tools publish one task text block. Guidance,
-  // when installed by DSH, is a separate second block.
-  if (node.data.content.length !== 2 || node.data.content[0]?.type !== 'text')
-    return props;
-  const last = node.data.content.at(-1);
-  if (
-    last?.type !== 'text' ||
-    !last.text.startsWith('Your parent agent id is ')
-  )
-    return props;
+
+  let text = node.data.display ?? node.data.text;
   const binding = ctx.sessions.binding(sessionId);
   if (
-    !binding ||
-    address?.mode !== 'continuable' ||
-    address.childSessionId !== sessionId ||
-    last.text !== returnGuidance(address.parentSessionId)
-  )
-    return props;
-  if (identity?.mode !== 'continuable' || identity.seq >= node.data.seq)
-    return props;
-  const { entries, hasMore } = binding.eventSource.getSnapshot();
-  if (hasMore && (entries[0]?.event.seq ?? Infinity) > identity.seq)
-    return props;
-  const prompt = entries.find(
-    ({ event }) => event.seq > identity.seq && event.type === 'user/message',
-  )?.event;
-  if (
-    prompt?.type !== 'user/message' ||
-    prompt.seq !== node.data.seq ||
-    prompt.data.source.kind !== 'user'
-  )
-    return props;
-  return Object.assign({}, props, {
-    node: {
-      ...node,
-      data: { ...node.data, content: node.data.content.slice(0, -1) },
-    },
-  });
+    binding &&
+    address?.mode === 'continuable' &&
+    address.childSessionId === sessionId &&
+    identity?.mode === 'continuable' &&
+    (row?.kind === 'user' || row?.kind === 'steering') &&
+    identity.seq < row.anchorSeq
+  ) {
+    const { entries, hasMore } = binding.eventSource.getSnapshot();
+    const prompt = entries.find(
+      ({ event }) => event.seq > identity.seq && event.type === 'user/message',
+    )?.event;
+    // Only the first prompt after this child's authoritative descriptor gets
+    // the historical guidance. Its separate block must match byte for byte.
+    if (
+      (!hasMore || (entries[0]?.event.seq ?? Infinity) <= identity.seq) &&
+      prompt?.type === 'user/message' &&
+      prompt.seq === row.anchorSeq &&
+      prompt.data.source.kind === 'user'
+    ) {
+      const content = prompt.data.content;
+      const first = content[0];
+      const last = content[1];
+      if (
+        content.length === 2 &&
+        first?.type === 'text' &&
+        last?.type === 'text' &&
+        last.text === returnGuidance(address.parentSessionId) &&
+        text === node.data.text &&
+        node.data.text === (first.text + last.text).slice(node.start, node.end)
+      ) {
+        text = first.text.slice(node.start, node.end);
+      }
+    }
+  }
+  return (
+    <span ref={element}>
+      <UserTextRun text={text} />
+    </span>
+  );
 }
 
 export function bindNativeChildTaskText(ctx: Context) {
-  const name = 'conversation.chat.node';
-  for (const key of ['user', 'steering'] as const) {
-    ctx.slots.inject(name, () => {
-      let source: ReturnType<typeof ctx.slots.entries>[number] | undefined;
-      let remove: (() => void) | undefined;
-      const reconcile = () => {
-        const next = ctx.slots
-          .entries(name)
-          .find(
-            ({ options, locale, children }) =>
-              options.key === key &&
-              locale === 'chat' &&
-              options.priority === undefined &&
-              !children,
-          );
-        if (next === source) return;
-        source = next;
-        remove?.();
-        remove = undefined;
-        if (!next) return;
-        const User = next.component as SlotComponent<UserRow>;
-        remove = ctx.slots.register(
-          { name, key, locale: 'chat', priority: -100 },
-          function ChildTaskMessage(props: UserRow) {
-            const display = useDisplayedChildTask(ctx, props);
-            return <User {...display} />;
-          },
-        );
-      };
-      const off = ctx.slots.subscribe(name, reconcile);
-      reconcile();
-      return () => {
-        off();
-        remove?.();
-      };
-    });
-  }
+  const name = 'conversation.user.text.node';
+  // RC.4's user row owns the native message source and action slots. Filter
+  // the plain-text display at its public leaf while keeping those seats live.
+  ctx.slots.inject(name, () =>
+    ctx.slots.register(
+      { name, key: 'text', priority: 90 },
+      (props: UserText) =>
+        props.raw.includes('Your parent agent id is ') ? (
+          <ChildTaskText ctx={ctx} props={props} />
+        ) : (
+          <UserTextRun text={props.node.data.display ?? props.node.data.text} />
+        ),
+    ),
+  );
 }

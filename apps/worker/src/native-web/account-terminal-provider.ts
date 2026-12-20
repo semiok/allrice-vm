@@ -28,18 +28,19 @@ export const name = 'allrice-account-subprocess';
 export const accountGuestProviderProof =
   'account-attachment-a2-terminal-team-follow-goal-profile-v13';
 
-export function hasAccountTerminalProvider(ctx: Context) {
-  return providers.has(ctx.root);
+export function hasAccountTerminalProvider(root: Context) {
+  return providers.has(root);
 }
 
 export function installAccountTerminalBroker(
   ctx: Context,
+  root: Context,
   broker: TerminalBroker,
 ) {
-  if (brokers.has(ctx.root)) throw denied();
-  brokers.set(ctx.root, broker);
+  if (brokers.has(root)) throw denied();
+  brokers.set(root, broker);
   ctx.effect(() => () => {
-    brokers.delete(ctx.root);
+    brokers.delete(root);
   });
 }
 
@@ -160,6 +161,10 @@ export async function spawnAccountTerminal(
 
 export async function apply(ctx: Context, config: { cliPath: string }) {
   const cli = createRequire(config.cliPath);
+  const { Context: NativeContext } = (await import(
+    pathToFileURL(cli.resolve('@deepseek-ai/cordis')).href
+  )) as { Context: typeof Context };
+  const root = ctx[NativeContext.root];
   const base = createRequire(cli.resolve('@deepseek-ai/dsh-base/package.json'));
   const { LocalSubprocessRuntime } = (await import(
     pathToFileURL(base.resolve('@deepseek-ai/dsh-subprocess-local')).href
@@ -168,21 +173,23 @@ export async function apply(ctx: Context, config: { cliPath: string }) {
       ctx: Context,
     ) => Pick<SubprocessRuntime, keyof SubprocessRuntime>;
   };
-  await ctx.plugin(
-    class AccountSubprocess extends LocalSubprocessRuntime {
-      constructor(scope: Context) {
-        super(scope);
-        providers.add(scope.root);
-        scope.effect(() => () => {
-          providers.delete(scope.root);
-        });
-      }
+  await ctx
+    .plugin(
+      class AccountSubprocess extends LocalSubprocessRuntime {
+        constructor(scope: Context) {
+          super(scope);
+          providers.add(root);
+          scope.effect(() => () => {
+            providers.delete(root);
+          });
+        }
 
-      override spawnTerminal = async (spec: SubprocessTerminalSpawnSpec) => {
-        const broker = brokers.get(ctx.root);
-        if (!broker) throw denied();
-        return spawnAccountTerminal(broker, spec);
-      };
-    },
-  );
+        override spawnTerminal = async (spec: SubprocessTerminalSpawnSpec) => {
+          const broker = brokers.get(root);
+          if (!broker) throw denied();
+          return spawnAccountTerminal(broker, spec);
+        };
+      },
+    )
+    .await();
 }

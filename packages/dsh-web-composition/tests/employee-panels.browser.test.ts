@@ -114,6 +114,30 @@ const settle = (page: Page) =>
         requestAnimationFrame(() => requestAnimationFrame(() => done())),
       ),
   );
+
+async function advanceNativePanelsEntry(page: Page) {
+  const entry = await page.waitForFunction(() => {
+    if (window.__allricePanelsIntegration || window.__allricePanelsReference)
+      return true;
+    return [...document.querySelectorAll('button')].find((button) =>
+      /^(Continue|继续)$/.test(button.textContent?.trim() ?? ''),
+    );
+  });
+  try {
+    await entry.asElement()?.click();
+  } catch (error) {
+    // A valid launch cookie can finish booting while this exact button is
+    // being clicked. The caller still waits for the initialized native view.
+    if (
+      !(error instanceof Error) ||
+      !error.message.includes('Element is not attached to the DOM')
+    )
+      throw error;
+  } finally {
+    await entry.dispose();
+  }
+}
+
 const catalogResponse = (page: Page, kind: Kind, state: PanelsState) =>
   state === 'loading' || (kind !== 'materials' && kind !== 'files')
     ? Promise.resolve()
@@ -624,6 +648,12 @@ suite('installed native employee panels with synthetic business owner', () => {
     // its body-inline token layer would override the original reference globals.
     referenceHost = await startInstalledProfile(fixture, {
       referenceOnly: true,
+      historicalInstallation: join(
+        process.env.ALLRICE_PANELS_REV2_ARTIFACT_DIR ??
+          '.local/dsh-browser-baselines',
+        'rc2-host',
+      ),
+      expectedDshVersion: '0.2.1-rc.2',
     });
     browser = await chromium.launch({
       headless: true,
@@ -649,7 +679,7 @@ suite('installed native employee panels with synthetic business owner', () => {
         {
           browser: browser.version(),
           node: process.version,
-          nativeVersion: '0.2.1-rc.2',
+          nativeVersion: host.dshVersion,
           dpr: 1,
           clock: panelsClock,
           reducedMotion: 'reduce',
@@ -698,11 +728,7 @@ suite('installed native employee panels with synthetic business owner', () => {
     );
     await page.route('**/api/v1/**', businessRoute);
     await page.goto(host.authUrl);
-    const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
-    await proceed
-      .waitFor({ state: 'visible', timeout: 5000 })
-      .catch(() => undefined);
-    if (await proceed.isVisible()) await proceed.click();
+    await advanceNativePanelsEntry(page);
     await page.waitForFunction(
       () =>
         window.__allricePanelsIntegration?.evidence().nativeInputReady &&
@@ -1483,6 +1509,7 @@ suite('installed native employee panels with synthetic business owner', () => {
             const prefix = `${width}-${theme}-${value}-${kind}`;
             try {
               const start = requests.length;
+              await page.bringToFront();
               await changeState(value);
               await open(kind);
               if (value === 'denied' && kind === 'files') {
@@ -1511,64 +1538,51 @@ suite('installed native employee panels with synthetic business owner', () => {
               const referenceUrl = new URL(referenceHost.origin);
               for (const [key, value] of query)
                 referenceUrl.searchParams.set(key, value);
+              // The native click above can leave the reference in a background
+              // tab. Put its renderer in front before waiting for native paint.
+              await baseline.bringToFront();
+              await baseline.goto(referenceUrl.href);
+              await advanceNativePanelsEntry(baseline);
+              await baseline.waitForFunction(
+                () =>
+                  window.__allricePanelsReference?.evidence().retainedReady &&
+                  window.__allricePanelsReference.evidence().sessionId !== null,
+              );
+              // Public native Escape clears the transient child catalog.
+              // Never delete/hide its DOM or bypass an obstructed click.
+              const trigger = baseline.getByRole('button', {
+                name: '1 个子智能体',
+                exact: true,
+              });
+              const initial = {
+                expanded: await trigger.getAttribute('aria-expanded'),
+                trees: await baseline
+                  .getByRole('tree', {
+                    name: '子智能体会话',
+                    includeHidden: true,
+                  })
+                  .count(),
+              };
+              await writeFile(
+                join(artifacts, `${prefix}-reference-initial-catalog.json`),
+                JSON.stringify(initial, null, 2),
+              );
+              await trigger.press('Escape');
+              await baseline
+                .getByRole('tree', {
+                  name: '子智能体会话',
+                  includeHidden: true,
+                })
+                .waitFor({ state: 'detached' });
+              expect(await trigger.getAttribute('aria-expanded')).toBe('false');
+
+              // The reference does not mount the panel body before open().
               await Promise.all([
                 catalogResponse(baseline, kind, value),
-                (async () => {
-                  await baseline.goto(referenceUrl.href);
-                  await baseline.waitForFunction(
-                    () =>
-                      !!window.__allricePanelsReference ||
-                      [...document.querySelectorAll('button')].some((button) =>
-                        /^(Continue|继续)$/.test(
-                          button.textContent?.trim() ?? '',
-                        ),
-                      ),
-                  );
-                  const proceed = baseline.getByRole('button', {
-                    name: /^(Continue|继续)$/,
-                  });
-                  if (await proceed.isVisible()) await proceed.click();
-                  await baseline.waitForFunction(
-                    () =>
-                      window.__allricePanelsReference?.evidence()
-                        .retainedReady &&
-                      window.__allricePanelsReference.evidence().sessionId !==
-                        null,
-                  );
-                  // Public native Escape clears the transient child catalog.
-                  // Never delete/hide its DOM or bypass an obstructed click.
-                  const trigger = baseline.getByRole('button', {
-                    name: '1 个子智能体',
-                    exact: true,
-                  });
-                  const initial = {
-                    expanded: await trigger.getAttribute('aria-expanded'),
-                    trees: await baseline
-                      .getByRole('tree', {
-                        name: '子智能体会话',
-                        includeHidden: true,
-                      })
-                      .count(),
-                  };
-                  await writeFile(
-                    join(artifacts, `${prefix}-reference-initial-catalog.json`),
-                    JSON.stringify(initial, null, 2),
-                  );
-                  await trigger.press('Escape');
-                  await baseline
-                    .getByRole('tree', {
-                      name: '子智能体会话',
-                      includeHidden: true,
-                    })
-                    .waitFor({ state: 'detached' });
-                  expect(await trigger.getAttribute('aria-expanded')).toBe(
-                    'false',
-                  );
-                  await baseline.evaluate(
-                    (opened) => window.__allricePanelsReference!.open(opened),
-                    opened,
-                  );
-                })(),
+                baseline.evaluate(
+                  (opened) => window.__allricePanelsReference!.open(opened),
+                  opened,
+                ),
               ]);
               await body(baseline, kind).waitFor({ state: 'visible' });
               await contentReady(baseline, kind, value);
@@ -1619,6 +1633,7 @@ suite('installed native employee panels with synthetic business owner', () => {
               await page.mouse.move(pointer.point.x, pointer.point.y);
               await baseline.mouse.move(pointer.point.x, pointer.point.y);
               for (const view of [page, baseline]) {
+                await view.bringToFront();
                 await view.evaluate(async () => {
                   if (document.activeElement instanceof HTMLElement)
                     document.activeElement.blur();
@@ -2285,7 +2300,7 @@ suite('installed native employee panels with synthetic business owner', () => {
           index >= start &&
           request.page === pageId &&
           request.method === 'POST' &&
-          new URL(request.url).pathname === '/api/session/page',
+          new URL(request.url).pathname === '/api/session/events',
       );
     await command('openSession', sessions[1]!);
     const card = page

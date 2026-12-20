@@ -16,13 +16,7 @@ import { gate, hold, host, text } from './fixture.mjs';
 const runtimeContexts = (request) =>
   request.messages.filter(
     (message) =>
-      message.role === 'user' &&
-      (JSON.stringify(message.content).includes(
-        'Current runtime context. This snapshot supersedes earlier runtime-context snapshots.',
-      ) ||
-        JSON.stringify(message.content).includes(
-          'Current runtime context: none. Earlier runtime-context snapshots no longer apply.',
-        )),
+      message.role === 'user' && message.source?.kind === 'runtime-context',
   );
 const currentContext = (request) => runtimeContexts(request).at(-1);
 const memoryTools = ['workspace.memory.read', 'workspace.memory.remember'];
@@ -200,13 +194,7 @@ it('native first child and nested child receive literal PERSONA only; root docum
     'NATIVE_CHILD_PERSONA',
   );
   expect(JSON.stringify(rootRequest.messages)).toContain('PERSON {{missing}}');
-  const requiredContext = rootRequest.messages.find(
-    (message) =>
-      message.role === 'user' &&
-      JSON.stringify(message.content).includes(
-        'Current runtime context. This snapshot supersedes earlier runtime-context snapshots.',
-      ),
-  );
+  const requiredContext = currentContext(rootRequest);
   expect(JSON.stringify(requiredContext)).toContain('PERSONA_A {{missing}}');
   expect(
     JSON.stringify(rootRequest.messages.filter((m) => m.role === 'system')),
@@ -340,11 +328,7 @@ it('real beginRun updates resident children and fork current PERSONA while nativ
   );
   const park = async () => {
     h.inject(resident, '待续本人任务');
-    await h.ctx.subagents.interruptByParent(
-      resident.id,
-      h.root.id,
-      'continuable',
-    );
+    h.ctx.subagents.interrupt(resident.id, { kind: 'ancestor', agent: h.root });
     await resident.whenIdle();
     await h.wait();
     expect(h.ctx.agents.get(child.childId)).toBe(resident);
@@ -559,11 +543,8 @@ export function apply(ctx) {
     },
   });
   const child = await h.spawn(h.root, '使用原生专门预设', {
-    request: {
-      parent: h.root,
-      prompt: text('专门子任务'),
-      agentPreset: 'specialist',
-    },
+    prompt: text('专门子任务'),
+    agentPreset: 'specialist',
   });
   await child.result;
   await h.wait();
@@ -1100,11 +1081,7 @@ it.each([2])(
       .filter((e) => e.type === 'user/message');
     for (const event of before) expect(after).toContainEqual(event);
     const request = h.calls.at(-1);
-    const contexts = request.messages.filter((message) =>
-      JSON.stringify(message.content).includes(
-        'Current runtime context. This snapshot supersedes earlier runtime-context snapshots.',
-      ),
-    );
+    const contexts = runtimeContexts(request);
     expect(contexts.length).toBeGreaterThan(1);
     expect(JSON.stringify(contexts.at(-1))).not.toContain('WITHDRAWN_MEMORY');
     expect(JSON.stringify(contexts.at(-1))).not.toContain('OLD_ROLE');

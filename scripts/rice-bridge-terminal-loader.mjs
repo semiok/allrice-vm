@@ -37,7 +37,8 @@ export function verifyTerminalRuntime(
     );
     if (
       packages.size !== manifest.packages.length ||
-      packages.get('@deepseek-ai/cordis') !== '4.0.5' ||
+      packages.get('@deepseek-ai/cordis') !==
+        DSH_INSTALLED_DISTRIBUTION.cordisVersion ||
       packages.get('@deepseek-ai/dsh-api-terminal-controller') !==
         DSH_INSTALLED_DISTRIBUTION.version ||
       packages.get('@deepseek-ai/dsh-subprocess-local') !==

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { gate, hold, host, text } from '../test/native-subagent/fixture.mjs';
+import { latestRuntimeContextSnapshot } from '../test/p24/fixture.ts';
 
 it('the sealed production composition exposes all five tools and uses native child messages, interrupt and continuation', async () => {
   const entered = gate(),
@@ -44,7 +45,7 @@ it('the sealed production composition exposes all five tools and uses native chi
         }
         if (childCalls === 2)
           return call('send_message', {
-            agent_id: h.root.id,
+            agent: 'lead',
             message: '子级已原生续接',
           });
         return text('子级最终结果');
@@ -53,16 +54,17 @@ it('the sealed production composition exposes all five tools and uses native chi
       if (rootCalls === 1)
         return call('subagent', {
           description: '控制验收',
+          name: 'audit-child',
           prompt: '完成独立核对',
         });
       if (rootCalls === 2) return call('list_agents', {});
       if (rootCalls === 3) {
         await entered.promise;
-        return call('interrupt_agent', { agent_id: childId });
+        return call('interrupt_agent', { agent: 'audit-child' });
       }
       if (rootCalls === 4)
         return call('send_message', {
-          agent_id: childId,
+          agent: 'audit-child',
           message: '请继续并回父级',
         });
       return text('已汇总结果');
@@ -105,10 +107,8 @@ it('the sealed production composition exposes all five tools and uses native chi
       ),
   ).toBe(true);
   expect(
-    h.calls.some((r) =>
-      JSON.stringify(r.messages).includes('Current runtime context.'),
-    ),
-  ).toBe(true);
+    latestRuntimeContextSnapshot(h.calls.flatMap((r) => r.messages)),
+  ).toBeDefined();
   expect(receipts.filter((p) => p.fact?.phase === 'start')).toHaveLength(
     h.calls.length,
   );

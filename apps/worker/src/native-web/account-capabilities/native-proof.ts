@@ -1,8 +1,12 @@
+import { isLiveDirectSubagent } from './subagent-policy.js';
+import { inspectNativeSession } from '../native-session-observation.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type {} from '@deepseek-ai/dsh-compaction/types';
+import type {} from '@deepseek-ai/dsh-api-session-controller';
+import type {} from '@deepseek-ai/dsh-session-persistence';
 import type {
   GenerateOptions,
   ToolSchema,
@@ -118,7 +122,7 @@ export function matchesNativeRequest(
 }
 
 type NativeInboxInspection = Pick<
-  Awaited<ReturnType<Context['sessionController']['inspect']>>,
+  Awaited<ReturnType<typeof inspectNativeSession>>,
   'events' | 'inheritedEventCount'
 >;
 
@@ -245,9 +249,8 @@ function failedClaimedTurn(
       if (claimed === turn) {
         const reason = event.data.reason.kind;
         const managedBeforeStep = prompt?.managed && !stepped;
-        const abortedClaim =
+        const discardedClaim =
           reason === 'aborted' &&
-          managedBeforeStep &&
           !inbox['next-turn'].includes(messageId) &&
           !inbox['next-step'].includes(messageId) &&
           !events.some(
@@ -259,8 +262,7 @@ function failedClaimedTurn(
         const failed = !prompt
           ? reason !== 'completed' && reason !== 'interrupted'
           : claims === 1 &&
-            (abortedClaim ||
-              (compactedBeforeStep && reason === 'aborted') ||
+            (((compactedBeforeStep || managedBeforeStep) && discardedClaim) ||
               ((compactedBeforeStep || managedBeforeStep) &&
                 (reason === 'error' || reason === 'blocked')));
         return failed ? turn : undefined;
@@ -788,7 +790,7 @@ async function transferInterruptedSteers(
 }
 
 async function retireNativeReminders(
-  ctx: NativeJournalContext & Pick<Context, 'agents'>,
+  ctx: NativeJournalContext & Pick<Context, 'agents' | 'get'>,
   agent: Agent,
   observedCursor: number,
   ids: ReadonlyMap<string, number>,
@@ -821,13 +823,13 @@ async function retireNativeReminders(
  * they can produce an A4 receipt. Retire only this live driver's last turn's
  * persisted notice. Ordinary root settlement uses the A4 witness instead. */
 async function retireOwnedTerminalReminders(
-  ctx: NativeJournalContext & Pick<Context, 'agents'>,
+  ctx: NativeJournalContext & Pick<Context, 'agents' | 'get'>,
   agent: Agent,
   signal: AbortSignal,
 ) {
   const parentId = agent.session.header.parentSession;
   const parent = parentId && ctx.agents.get(parentId);
-  const child = parent && ctx.agents.isOwnedBy(agent.id, parent);
+  const child = parent && isLiveDirectSubagent(ctx, agent, parent);
   const { events, inheritedEventCount } = await readNativeDelegationJournal(
     ctx,
     agent.id,
@@ -885,8 +887,52 @@ export async function readNativeDelegationJournal(
   }
 }
 
+/** The observer and baseline share the authorized Session address. Changes
+ * arriving during the cold read invalidate the cut before it can attach. */
+async function observeColdInbox(
+  controller: Context['sessionController'],
+  sessionId: SessionId,
+  signal: AbortSignal,
+) {
+  const stop = new AbortController();
+  const active = AbortSignal.any([signal, stop.signal]);
+  const observations = controller.observeProjections({ sessionId }, active);
+  const projection = observations[Symbol.asyncIterator]();
+  let changed = false;
+  let update: Promise<unknown> | undefined;
+  let view: Awaited<ReturnType<typeof controller.projections>> | undefined;
+  try {
+    const opened = await projection.next();
+    if (opened.done || opened.value.type !== 'ready') return;
+    update = projection.next().then(
+      (frame) => {
+        changed = !frame.done;
+      },
+      () => {
+        changed = !active.aborted;
+      },
+    );
+    // observeState starts with a complete sample, including its own cursor.
+    for await (const state of controller.observeState({ sessionId }, active)) {
+      if (!state.active && !state.running && state.queue === null) {
+        const observed = await controller.projections({ sessionId }, active);
+        if (observed?.kind === 'sequenced' && observed.asOfSeq === state.cursor)
+          view = observed;
+      }
+      break;
+    }
+  } finally {
+    stop.abort();
+    await update;
+    await projection.return?.();
+  }
+  signal.throwIfAborted();
+  return changed ? undefined : view;
+}
+
 export async function readAccountNativeInbox(
-  ctx: NativeJournalContext & Pick<Context, 'agents' | 'sessionController'>,
+  ctx: NativeJournalContext &
+    Pick<Context, 'agents' | 'sessionQuery' | 'sessionController' | 'get'>,
   args: NativeInboxLookup & { id: string },
   signal: AbortSignal,
 ): Promise<Facts | null> {
@@ -898,7 +944,7 @@ export async function readAccountNativeInbox(
   const raw = args.source === 'delegation' || (settlement && !live);
   const snapshot = raw
     ? await readNativeDelegationJournal(ctx, id, signal)
-    : await ctx.sessionController.inspect(id, signal);
+    : await inspectNativeSession(ctx, id, signal);
   const facts = nativeInboxFacts(snapshot, args);
   if (!facts) return null;
   if (
@@ -954,10 +1000,7 @@ export async function readAccountNativeInbox(
     ]);
     // Attach only to repair the exact pending items proven by the raw cut.
     if (candidates.size) {
-      const view = await ctx.sessionController.projections(
-        { sessionId: id },
-        signal,
-      );
+      const view = await observeColdInbox(ctx.sessionController, id, signal);
       const inbox = view?.kind === 'sequenced' ? view.values.inbox : undefined;
       const attachable =
         view?.kind === 'sequenced' &&
@@ -989,8 +1032,8 @@ export async function readAccountNativeInbox(
           settlement.dispatchScopeId,
         );
         if (
-          agent.inbox.nextTurn.length ||
-          agent.inbox.nextStep.some(({ id }) => !candidates.has(id))
+          attached.agent.inbox.nextTurn.length ||
+          attached.agent.inbox.nextStep.some(({ id }) => !candidates.has(id))
         )
           agent = undefined;
       } else if (attachable) coldReminder = true;
@@ -1285,6 +1328,7 @@ export function installAccountEmployeeDispatchProof(ctx: Context) {
       const native = {
         sessions: sessions as NativeJournalContext['sessions'],
         agents: ctx.agents,
+        get: ctx.get.bind(ctx),
         sessionPersistence: ctx.sessionPersistence,
       };
       const { signal } = reminderLifetime;

@@ -126,8 +126,8 @@ suite(
                 company.defaultWorkspaceId,
             });
       });
-      const require = createRequire(import.meta.url),
-        { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const { build } =
+        await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
       const built = await build({
         absWorkingDir: process.cwd(),
         entryPoints: ['apps/web/test/reference-library-page.tsx'],

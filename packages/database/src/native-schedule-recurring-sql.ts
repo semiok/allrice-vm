@@ -365,80 +365,123 @@ function nativeRecurringSqlStore(options: NativeRecurringSqlOptions) {
       await base.requireActive(tx, p, writer);
       const records: Record<string, unknown> = Object.create(null);
       const pausedIds: string[] = [];
-      for (const row of await controls(tx))
-        if (row.kind === 'recurring' && row.snapshot.task !== null) {
-          const task = validateRecurringTask(
-            row.snapshot.control,
-            row.snapshot.task,
-            options.decodeTask,
-          );
-          // Retained receipts must already have exact SQL evidence. An
-          // in-flight delivery after pause is native audit only; it must not
-          // be reconstructed as a business occurrence during cold loading.
-          const history =
-            task.deliveryHistory?.records ??
-            (task.lastDelivery ? [task.lastDelivery] : []);
-          for (const receipt of history) {
-            const [o] = await tx<
-              { payload: { receipt: unknown }; payload_digest: string }[]
-            >`select payload,payload_digest from allrice_native_recurring_occurrences
-              where partition_id=${partitionId} and control_id=${row.control_id} and payload->>'nativeTaskId'=${task.record.id}
-                and payload->'receipt'->>'scheduledAt'=${receipt.scheduledAt} and payload->'receipt'->>'messageId'=${receipt.messageId}`;
-            if (o) {
-              if (
-                !isDeepStrictEqual(o.payload.receipt, receipt) ||
-                nativeOnceDigest(o.payload) !== o.payload_digest
-              )
-                deny('receipt_missing');
-              continue;
-            }
-            const [audit] = await tx<
-              {
-                write_digest: string;
-                mutation: NativeRecurringWrite['mutation'];
-                journal: ReturnType<
-                  typeof prepareNativeRecurringMutation
-                >['journal'];
-                after_snapshot: NativeRecurringSnapshot;
-                after_digest: string;
-              }[]
-            >`select write_digest,mutation,journal,after_snapshot,after_digest
-                from allrice_native_recurring_journal where partition_id=${partitionId} and control_id=${row.control_id}
-                  and mutation->>'kind'='put_task' and mutation->'task'->'record'->>'id'=${task.record.id}
-                  and journal->'unprojectedReceipts' @> ${json(tx, [{ receipt }])}::jsonb
-                limit 1`;
+      const loaded = (await controls(tx)).flatMap((row) => {
+        if (row.kind !== 'recurring' || row.snapshot.task === null) return [];
+        const task = validateRecurringTask(
+          row.snapshot.control,
+          row.snapshot.task,
+          options.decodeTask,
+        );
+        return [
+          {
+            row,
+            task,
+            history:
+              task.deliveryHistory?.records ??
+              (task.lastDelivery ? [task.lastDelivery] : []),
+          },
+        ];
+      });
+      type ReceiptEvidence = {
+        ordinal: number;
+        outcome: {
+          payload: { receipt: unknown };
+          payload_digest: string;
+        } | null;
+        audit: {
+          write_digest: string;
+          mutation: NativeRecurringWrite['mutation'];
+          journal: ReturnType<typeof prepareNativeRecurringMutation>['journal'];
+          after_snapshot: NativeRecurringSnapshot;
+          after_digest: string;
+        } | null;
+      };
+      const keys = loaded.flatMap(({ row, task, history }) =>
+        history.map((receipt) => ({
+          control_id: row.control_id,
+          task_id: task.record.id,
+          receipt,
+        })),
+      );
+      const evidence = new Map<number, ReceiptEvidence>();
+      if (keys.length) {
+        const found = await tx<ReceiptEvidence[]>`
+          with wanted as (
+            select ordinality - 1 as ordinal, (value->>'control_id')::uuid as control_id,
+              value->>'task_id' as task_id, value->'receipt' as receipt
+            from jsonb_array_elements(${json(tx, keys)}::jsonb) with ordinality
+          )
+          select wanted.ordinal::int as ordinal, to_jsonb(outcome) as outcome,
+            to_jsonb(audit) as audit
+          from wanted
+          left join lateral (
+            select payload, payload_digest
+            from allrice_native_recurring_occurrences
+            where partition_id=${partitionId} and control_id=wanted.control_id
+              and payload->>'nativeTaskId'=wanted.task_id
+              and payload->'receipt'->>'scheduledAt'=wanted.receipt->>'scheduledAt'
+              and payload->'receipt'->>'messageId'=wanted.receipt->>'messageId'
+          ) outcome on true
+          left join lateral (
+            select write_digest, mutation, journal, after_snapshot, after_digest
+            from allrice_native_recurring_journal
+            where partition_id=${partitionId} and control_id=wanted.control_id
+              and mutation->>'kind'='put_task'
+              and mutation->'task'->'record'->>'id'=wanted.task_id
+              and journal->'unprojectedReceipts' @>
+                jsonb_build_array(jsonb_build_object('receipt', wanted.receipt))
+            limit 1
+          ) audit on outcome.payload is null`;
+        for (const row of found) {
+          if (evidence.has(row.ordinal)) deny('receipt_missing');
+          evidence.set(row.ordinal, row);
+        }
+      }
+      let ordinal = 0;
+      for (const { row, task, history } of loaded) {
+        // Retained receipts must already have exact SQL evidence. An
+        // in-flight delivery after pause is native audit only.
+        for (const receipt of history) {
+          const proof = evidence.get(ordinal++);
+          const o = proof?.outcome;
+          if (o) {
             if (
-              'consumer' in row.snapshot.control.dispatch ||
-              !audit ||
-              audit.mutation.kind !== 'put_task' ||
-              audit.write_digest !== nativeOnceDigest(audit.mutation) ||
-              !isDeepStrictEqual(
-                audit.journal.write.mutation,
-                audit.mutation,
-              ) ||
-              !isDeepStrictEqual(
-                audit.after_snapshot.task,
-                audit.mutation.task,
-              ) ||
-              !isDeepStrictEqual(
-                audit.journal.identity,
-                row.immutable_identity,
-              ) ||
-              nativeOnceDigest(audit.after_snapshot) !== audit.after_digest ||
-              audit.journal.afterDigest !== audit.after_digest ||
-              !audit.journal.unprojectedReceipts?.some(
-                (fact) =>
-                  ['paused_or_deleted', 'before_resume_watermark'].includes(
-                    fact.reason,
-                  ) && isDeepStrictEqual(fact.receipt, receipt),
-              )
+              !isDeepStrictEqual(o.payload.receipt, receipt) ||
+              nativeOnceDigest(o.payload) !== o.payload_digest
             )
               deny('receipt_missing');
+            continue;
           }
-          if (v2 && row.snapshot.control.command.kind === 'delete')
-            pausedIds.push(task.record.id);
-          records[task.record.id] = structuredClone(task);
+          const audit = proof?.audit;
+          if (
+            'consumer' in row.snapshot.control.dispatch ||
+            !audit ||
+            audit.mutation.kind !== 'put_task' ||
+            audit.write_digest !== nativeOnceDigest(audit.mutation) ||
+            !isDeepStrictEqual(audit.journal.write.mutation, audit.mutation) ||
+            !isDeepStrictEqual(
+              audit.after_snapshot.task,
+              audit.mutation.task,
+            ) ||
+            !isDeepStrictEqual(
+              audit.journal.identity,
+              row.immutable_identity,
+            ) ||
+            nativeOnceDigest(audit.after_snapshot) !== audit.after_digest ||
+            audit.journal.afterDigest !== audit.after_digest ||
+            !audit.journal.unprojectedReceipts?.some(
+              (fact) =>
+                ['paused_or_deleted', 'before_resume_watermark'].includes(
+                  fact.reason,
+                ) && isDeepStrictEqual(fact.receipt, receipt),
+            )
+          )
+            deny('receipt_missing');
         }
+        if (v2 && row.snapshot.control.command.kind === 'delete')
+          pausedIds.push(task.record.id);
+        records[task.record.id] = structuredClone(task);
+      }
       if (calendar)
         for (const [id, task] of Object.entries(
           await calendar.loadTaskRecordsInTransaction(

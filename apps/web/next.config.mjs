@@ -1,7 +1,9 @@
-import type { NextConfig } from 'next';
 import { PHASE_PRODUCTION_BUILD } from 'next/constants.js';
 
-const nextConfig: NextConfig = {
+import { dshClientSourceAliases } from './dsh-client-source-entries.mjs';
+
+/** @type {import('next').NextConfig} */
+const nextConfig = {
   poweredByHeader: false,
   compress: true,
   experimental: {
@@ -9,9 +11,19 @@ const nextConfig: NextConfig = {
     // the JSON envelope too; the publication handler enforces the file cap.
     proxyClientMaxBodySize: 70_100_000,
   },
+  // The RC.4 package roots are Host entries. Next statically renders
+  // these public React exports from the upstream client source entries,
+  // the same resolution upstream uses for Node-based consumers.
+  turbopack: {
+    resolveAlias: dshClientSourceAliases,
+  },
+  transpilePackages: [
+    '@deepseek-ai/dsh-client-ui-primitives',
+    '@deepseek-ai/dsh-client-ui-dockkit',
+  ],
   serverExternalPackages: [
     '@allrice/office-runtime',
-    '@deepseek-ai/dsh-office-to-pdf',
+    '@deepseek-ai/dsh-office-kit',
     '@deepseek-ai/libreoffice-kit',
     '@deepseek-ai/cordis',
   ],
@@ -38,7 +50,8 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: ['localhost', '127.0.0.1'],
 };
 
-export default function configureNext(phase: string): NextConfig {
+/** @param {string} phase @returns {import('next').NextConfig} */
+export default function configureNext(phase) {
   return phase === PHASE_PRODUCTION_BUILD
     ? {
         ...nextConfig,

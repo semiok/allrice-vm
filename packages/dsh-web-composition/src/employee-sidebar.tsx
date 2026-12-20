@@ -66,8 +66,16 @@ type PersonalCreation = Omit<
 
 /** Business projection and operations supplied by the authenticated AllRice owner. */
 export interface EmployeeSidebarSnapshot {
-  tree: Omit<Tree, 'collapsed' | 'onVisibleSessionsChange' | 'archive'> &
-    Required<Pick<Tree, 'onNewSession' | 'onEmployeeNavigate'>>;
+  tree: Omit<
+    Tree,
+    'collapsed' | 'onVisibleSessionsChange' | 'archive' | 'onSelectSession'
+  > &
+    Required<Pick<Tree, 'onNewSession' | 'onEmployeeNavigate'>> & {
+      onSelectSession(
+        id: string,
+        keepMobileSidebarOpen?: () => boolean,
+      ): void | Promise<boolean>;
+    };
   nativeSessionIds?: ReadonlyMap<string, SidebarNativeSessionId>;
   archive?: NonNullable<Frame['archive']>;
   employeeArchiveOpen?: boolean;
@@ -126,9 +134,9 @@ export function EmployeeSidebar({
   const sidebarCollapsed = useRef(collapsed);
   const sidebarRevision = useRef(0);
   useLayoutEffect(() => {
+    if (sidebarCollapsed.current !== collapsed) sidebarRevision.current++;
     sidebarCollapsed.current = collapsed;
-    sidebarRevision.current++;
-  }, [collapsed, compact]);
+  }, [collapsed]);
   useEffect(() => {
     if (!created) return;
     const root = document.documentElement;
@@ -150,13 +158,11 @@ export function EmployeeSidebar({
   };
   const closeMobile = () => {
     if (compactSnapshot() && !sidebarCollapsed.current)
-      ctx.layout.toggleSidebar();
+      ctx.layout.selectPanel(ctx.layout.panelInfo.getSnapshot().activePanelId);
   };
+  // RC.4 closes the drawer when its Layout Controller selects a panel.
   const openManagement = port.vocationalSkillsPanel
-    ? () => {
-        ctx.layout.selectPanel(port.vocationalSkillsPanel!);
-        closeMobile();
-      }
+    ? () => ctx.layout.selectPanel(port.vocationalSkillsPanel!)
     : undefined;
   const EmployeePlugins = port.EmployeePlugins;
   const workspace = snapshot?.tree.workspace;
@@ -256,7 +262,6 @@ export function EmployeeSidebar({
           ctx.layout.selectPanel(
             'schedules' as Parameters<typeof ctx.layout.selectPanel>[0],
           );
-          closeMobile();
         }}
         automationsActive={panel.activePanelId === 'schedules'}
         onOpenVocationalSkills={openManagement}
@@ -296,21 +301,20 @@ export function EmployeeSidebar({
                   if (!snapshot.tree.pendingEmployeeAssignmentId) closePanel();
                   archive?.setFilter('default');
                   snapshot.tree.onNewSession(id);
-                  closeMobile();
                 }}
                 onSelectSession={(id) => {
                   const revision = sidebarRevision.current;
-                  const selection = snapshot.tree.onSelectSession(id);
-                  if (!selection) {
+                  const selection = snapshot.tree.onSelectSession(
+                    id,
+                    () =>
+                      compactSnapshot() &&
+                      sidebarRevision.current !== revision &&
+                      !sidebarCollapsed.current,
+                  );
+                  if (selection) return selection;
+                  if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null)
                     closePanel();
-                    closeMobile();
-                    return;
-                  }
-                  return selection.then((opened) => {
-                    if (opened && sidebarRevision.current === revision)
-                      closeMobile();
-                    return opened;
-                  });
+                  else closeMobile();
                 }}
                 onEmployeeNavigate={(id) => {
                   closePanel();
@@ -439,12 +443,17 @@ export function AllRiceSettingsLauncher({
   settingsOpen,
   openSettings,
 }: SettingsLauncherOwnerProps) {
-  return (
+  const button = (
     <SidebarSettingsButton
       collapsed={!wide}
       expanded={settingsOpen}
       onOpen={openSettings}
     />
+  );
+  return wide ? (
+    <div className={mobileCss.nativeSettingsLauncher}>{button}</div>
+  ) : (
+    button
   );
 }
 

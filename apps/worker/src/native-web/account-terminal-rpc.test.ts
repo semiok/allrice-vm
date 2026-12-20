@@ -92,6 +92,11 @@ it('joins held terminal input after cancel without dispatching buffered input', 
 it('enforces ordered typed input and rejects oversized writes, dimensions and unknown fields', () => {
   const write = { type: 'write', sequence: 1, data: 'echo test\r' };
   expect(accountTerminalInput(write)).toEqual(write);
+  expect(accountTerminalInput({ ...write, typed: true })).toEqual({
+    ...write,
+    typed: true,
+  });
+  expect(() => accountTerminalInput({ ...write, typed: 'true' })).toThrow();
   expect(() => accountTerminalInput({ ...write, sequence: 0 })).toThrow();
   expect(() =>
     accountTerminalInput({ ...write, data: 'a'.repeat(65_537) }),

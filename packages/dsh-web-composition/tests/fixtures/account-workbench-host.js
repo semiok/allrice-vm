@@ -168,21 +168,29 @@ export function apply(
         throw Error('Unexpected model address in workbench fixture');
       requests.push(employee);
       await publish('model-requests.json', requests);
-      if (
-        request.messages
-          .at(-1)
-          ?.content.some(
-            (part) =>
-              part.type === 'text' && part.text === '把这一项委派给同事',
-          )
-      ) {
-        if (!request.tools.some(({ name }) => name === toolName))
-          throw Error('Native tool is absent');
+      const lastMessage = request.messages.at(-1);
+      const hasText = (text) =>
+        lastMessage?.role === 'user' &&
+        lastMessage.content.some(
+          (part) => part.type === 'text' && part.text === text,
+        );
+      const schedule = hasText('在当前会话创建定时任务验收卡片');
+      if (schedule || hasText('把这一项委派给同事')) {
+        const name = schedule ? 'schedule_create' : toolName;
+        if (!request.tools.some((tool) => tool.name === name))
+          throw Error(`Native tool is absent: ${name}`);
         const call = {
           type: 'tool-call',
-          id: 'fixture-delegation-call',
-          name: toolName,
-          arguments: '{}',
+          id: schedule ? 'fixture-schedule-call' : 'fixture-delegation-call',
+          name,
+          arguments: schedule
+            ? JSON.stringify({
+                title: '会话定时任务验收',
+                prompt: '核对本周项目摘要',
+                rrule: 'DTSTART:20380101T000000Z\nRRULE:FREQ=DAILY;COUNT=1',
+                target: 'this_session',
+              })
+            : '{}',
         };
         yield { type: 'block-start', index: 0, blockType: 'tool-call' };
         yield {
@@ -197,11 +205,26 @@ export function apply(
         yield { type: 'finish', reason: { kind: 'tool-calls' } };
         return;
       }
+      const callId = lastMessage?.role === 'tool' && lastMessage.toolCallId;
       if (
-        request.messages.at(-1)?.role === 'tool' &&
-        request.messages.at(-1)?.toolCallId === 'fixture-delegation-call'
+        callId === 'fixture-delegation-call' ||
+        callId === 'fixture-schedule-call'
       ) {
-        const text = '同事已受理这项委派。';
+        if (callId === 'fixture-schedule-call') {
+          const { items } = await ctx.schedule.list();
+          const task = items.find(
+            ({ title, target }) =>
+              title === '会话定时任务验收' &&
+              target.kind === 'session' &&
+              target.sessionId === sessionId,
+          );
+          if (!task) throw Error('The native schedule was not created');
+          await publish('schedule-turn-task.json', task);
+        }
+        const text =
+          callId === 'fixture-schedule-call'
+            ? '定时任务已建立。'
+            : '同事已受理这项委派。';
         yield { type: 'block-start', index: 0, blockType: 'text' };
         yield { type: 'text-delta', index: 0, text };
         yield { type: 'block-end', index: 0, block: { type: 'text', text } };
@@ -324,14 +347,19 @@ export function apply(
           );
           const parent = 'session-00000000-0000-4000-8000-000000000036';
           const document = 'session-00000000-0000-4000-8000-000000000038';
+          const parentTitle = '带有原生子智能体的会话';
           await example.attachSession(parent);
           await example.attachSession(document);
+          await ctx.sessionController.rename({
+            sessionId: parent,
+            title: parentTitle,
+          });
           await publish('keepalive.json', [
             ...sessions,
             {
               sessionId: parent,
               workspaceId: example.id,
-              title: '带有原生子智能体的会话',
+              title: parentTitle,
               text: '请核对三条销售记录，计算合计，并简要说明结果。',
             },
             {
@@ -358,18 +386,20 @@ export function apply(
         });
         if (sidebarSchedules && employee === 'a') {
           for (const sessionId of [receipt.sessionId, reference.sessionId]) {
-            const task = await ctx.schedule.create(sessionId, {
+            const task = await ctx.schedule.create({
               title: '侧栏定时任务',
               prompt: '生成验收摘要',
-              after_seconds: 86400,
+              timing: { kind: 'after', after_seconds: 86400 },
+              target: { kind: 'session', sessionId },
             });
             schedules[sessionId] = task.id;
           }
         } else if (sidebarSchedules && employee === 'b') {
-          await ctx.schedule.create(receipt.sessionId, {
+          await ctx.schedule.create({
             title: '后台定时投递',
             prompt: '生成后台员工的工作摘要',
-            after_seconds: 1,
+            timing: { kind: 'after', after_seconds: 1 },
+            target: { kind: 'session', sessionId: receipt.sessionId },
           });
         }
         roots.push({

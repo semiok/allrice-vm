@@ -14,6 +14,8 @@ import {
   DSH_INSTALLED_DISTRIBUTION,
   DEntryProfileGraphSchema,
   DEntryProfileInjectionSchema,
+  dEntryProfileArtifactEntry,
+  dEntryProfileArtifactGraph,
 } from '@allrice/contracts';
 import {
   DataAccessError,
@@ -123,11 +125,9 @@ const manifestSchema = z.object({
   }),
   managedEntry: z.literal('managed/employee-web-entry.js'),
 });
-const nativeAliases = new Set([
-  'assets/index-CN7NIWNw.js',
-  'assets/vendor-DcuzkuQH.js',
-  'assets/vendor-DV2921Zo.css',
-  'assets/index-BxpfOGf3.css',
+const nativeAliases = new Set<string>([
+  DSH_INSTALLED_DISTRIBUTION.webFrontend.script,
+  ...DSH_INSTALLED_DISTRIBUTION.webFrontend.styles,
 ]);
 const mime = new Map([
   ['.css', 'text/css; charset=utf-8'],
@@ -423,13 +423,10 @@ async function verifyReleaseBytes(
 
 const parserModule = '@deepseek-ai/dsh-client-modules';
 
-function topology({
-  id,
-  inject,
-  immediately,
-  external,
-}: Graph['entries'][number]) {
-  return { id, inject, immediately, external };
+function topology(entry: Graph['entries'][number]) {
+  const { id, inject, immediately, external, config } =
+    dEntryProfileArtifactEntry(entry);
+  return { id, inject, immediately, external, config };
 }
 
 function rc2Resource(ids: readonly string[], rev: string, map: boolean) {
@@ -625,13 +622,17 @@ const guestFiles = [
     'node_modules/@allrice/dsh-web-composition/host/plugin-manager.mjs',
   ],
   [
+    'guest/host/employee-agent-presets.mjs',
+    'node_modules/@allrice/dsh-web-composition/host/employee-agent-presets.mjs',
+  ],
+  [
     'allrice/client.js',
     'node_modules/@allrice/dsh-web-composition/dist/client.js',
   ],
 ] as const;
 
 /** Material for the exact employee profile under the existing guest bootstrap.
- * Other in-box bundles continue to resolve from the sealed rc.2 CLI installation. */
+ * The bundled native services resolve from the sealed DSH CLI installation. */
 export async function readReleasedGuestProfile(
   seal: EmployeeWebReleaseSeal,
   signal: AbortSignal,
@@ -761,7 +762,16 @@ export async function holdReleasedProfile(
       await source.readImmutableGraph(current),
     );
     current.throwIfAborted();
-    if (!isDeepStrictEqual(actual, graph)) throw new DEntryNativeUnavailable();
+    if (isDeepStrictEqual(actual, graph)) return;
+    assertNativeGraph(actual, sealedGraph);
+    if (
+      !isDeepStrictEqual(
+        dEntryProfileArtifactGraph(actual),
+        dEntryProfileArtifactGraph(graph),
+      )
+    ) {
+      throw new DEntryNativeUnavailable();
+    }
   }
   function assertCurrent(caller: AbortSignal) {
     return withLinkedAbortSignal([...sources, caller], assertGraph);

@@ -1,5 +1,6 @@
 import { Context } from '@deepseek-ai/cordis';
-import Sessions from '@deepseek-ai/dsh-session';
+import Sessions from '@deepseek-ai/dsh-session-store';
+import PersistedSessionData from '@deepseek-ai/dsh-session-data-persisted';
 import * as Persistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import Projections from '@deepseek-ai/dsh-session-projection';
 import Query from '@deepseek-ai/dsh-session-query-sqlite';
@@ -13,9 +14,22 @@ import {
   NativeSubagentSummarySchema,
   nativeChildViewLimits as limits,
 } from '@allrice/contracts/native-runtime';
-import { visibleNativeText } from './allrice-native-display.mjs';
+import {
+  readNativeChildTask,
+  visibleNativeText,
+} from './allrice-native-display.mjs';
 import './allrice-dsh-inputs.mjs';
 import './allrice-dsh-waits.mjs';
+
+class ReadonlySessionData extends PersistedSessionData {
+  async create() {
+    throw Error('NATIVE_QUERY_READ_ONLY');
+  }
+  async open(id, options) {
+    if (options.mode !== 'read') throw Error('NATIVE_QUERY_READ_ONLY');
+    return super.open(id, options);
+  }
+}
 
 /** Internal storage composition, not an authorization boundary. The caller must
  * resolve the approved namespace/reader before entering; no HTTP accepts paths.
@@ -25,6 +39,7 @@ export async function withNativeQueryReader(storageNamespace, read) {
   try {
     for (const [plugin, config] of [
       [Sessions],
+      [ReadonlySessionData],
       [Projections],
       [Fs],
       [SystemPrompt, {}],
@@ -222,11 +237,7 @@ export async function readNativeSubagentSummary(
           agent?.session === session
             ? agent.status
             : undefined;
-        // The native tool supplies its task as the first text block; later
-        // blocks can be internal continuable return guidance, not the task.
-        const task = own.find(
-          (e) => e.type === 'user/message' && e.data.source.kind === 'user',
-        )?.data.content[0];
+        const task = readNativeChildTask(own, row.parentId);
         const summary = {
           kind: 'child',
           id: row.id,
@@ -238,7 +249,7 @@ export async function readNativeSubagentSummary(
           running:
             status === 'running' ? true : status === 'idle' ? false : null,
           title: foldSessionTitle(own)?.title,
-          task: task?.type === 'text' ? task.text : undefined,
+          task: task?.text,
           activity: root.source === 'live' ? row.activity : 'unknown',
           observation: cut(child),
           timing: values.subagentTiming,

@@ -6,7 +6,6 @@ import { execFile } from 'node:child_process';
 import {
   chmod,
   cp,
-  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -35,8 +34,10 @@ import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { descriptorOf } from '@deepseek-ai/dsh-storage-domain';
 import { workspaceDomainSpec } from '@deepseek-ai/dsh-workspace';
-import type * as Contracts from '@allrice/contracts';
-import { dEntryEmployeeAgentPresetId } from '@allrice/contracts';
+import {
+  dEntryEmployeeAgentPresetId,
+  DSH_INSTALLED_DISTRIBUTION,
+} from '@allrice/contracts';
 import {
   ApfsPersonVmDisk,
   FilePersonVmKeyStore,
@@ -44,7 +45,10 @@ import {
   createReadonlyVolumeResolver,
   readPersonVmWorkDiskFile,
 } from '@allrice/person-vm';
-import { retainedReadonlyMounts } from '../../../../packages/person-vm/src/readonly-artifact.ts';
+import {
+  retainedReadonlyMounts,
+  verifyReadonlyDshDirectory,
+} from '../../../../packages/person-vm/src/readonly-artifact.ts';
 import { createDEntryCutoverGateStore } from '../../../../packages/database/src/d-entry-account-cutover.ts';
 import {
   claimDEntryEmployeeSessionRoot,
@@ -54,6 +58,10 @@ import { nativeRootDigest } from '../../../../packages/database/src/conversation
 import { readDEntryNativeRetentionManifest } from '../../../../packages/database/src/d-entry-native-root.ts';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import {
+  readNativeJournalContractHighWater,
+  recordNativeJournalContract,
+} from '../../../../packages/database/src/native-journal-contract-store.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import {
   authenticateSession,
@@ -76,33 +84,12 @@ import { createProductionLaunchProfiles } from '../../src/person-vm/production-l
 import { productionInputsFixture } from '../../src/person-vm/production-inputs.fixture.js';
 import type { ProductionHostConfiguration } from '../../src/person-vm/production-config.js';
 
-const { oldGeneration, newGeneration } = vi.hoisted(() => ({
-  oldGeneration: 'dsh-0.2.1-rc.2-687f282',
-  newGeneration: 'dsh-0.3.0-3333333',
-}));
-vi.mock('@allrice/contracts', async (importOriginal) => {
-  const original = await importOriginal<typeof Contracts>();
-  return {
-    ...original,
-    NATIVE_JOURNAL_CONTRACT: { current: 2, readsFrom: 1 },
-    DSH_INSTALLED_DISTRIBUTION: {
-      ...original.DSH_INSTALLED_DISTRIBUTION,
-      generation: newGeneration,
-      version: '0.3.0',
-      nativeSessionCompatibility: [
-        {
-          birthGeneration: oldGeneration,
-          runtimeGeneration: newGeneration,
-          profileId: 'account',
-          birthJournalContract: 1,
-          journalContract: 2,
-          replayEvidence: 'sha256:' + 'e'.repeat(64),
-        },
-      ],
-    },
-  };
-});
-
+const oldGeneration = 'dsh-0.2.1-rc.2-687f282';
+const { generation: newGeneration, version: newVersion } =
+  DSH_INSTALLED_DISTRIBUTION;
+const sealInputs = process.env.ALLRICE_MET309_RESIGN_SEALS;
+const previousProviderPath =
+  process.env.ALLRICE_MET309_RESIGN_PREVIOUS_PROVIDER;
 const ext4Tools = process.env.ALLRICE_MET309_EXT4_TOOLS;
 const nativeTools = process.env.ALLRICE_MET309_RESIGN_MSB_DIR;
 const manual = 'manual:ALLRICE_MET309_RESIGN_MSB_DIR';
@@ -117,6 +104,9 @@ const hash = (bytes: Buffer | string) =>
 const digest = (bytes: Buffer | string) => 'sha256:' + hash(bytes);
 const image =
   'docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+const nextImage =
+  'docker.io/library/node@sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
+const guestCli = 'node_modules/@deepseek-ai/dsh/lib/bin.js';
 const primary = {
   artifactId: digest('approved candidate Worker'),
   generation: newGeneration,
@@ -126,31 +116,31 @@ const entrypoint = join(
   '../../dsh/allrice-jsonrpc-runtime.mjs',
 );
 
-async function makeArtifact(root: string, version: string) {
-  const artifactSha256 = hash(version);
-  const release = join(root, artifactSha256);
-  const hostDirectory = join(release, 'public');
-  const directory = {
-    artifactSha256,
-    hostDirectory,
-    descriptorPath: join(release, 'descriptor.json'),
-    guestDirectory: '/opt/allrice/dsh/' + artifactSha256,
-    manifestSha256: hash(version + 'manifest'),
-    treeSha256: hash(version + 'tree'),
+type NativeConfiguration = ProductionHostConfiguration['native'];
+type PublishedGuest = Required<
+  Pick<
+    NativeConfiguration,
+    | 'image'
+    | 'readonlyDshDirectory'
+    | 'readonlyDshRuntimeDisk'
+    | 'publicImageCache'
+  >
+>;
+
+async function readSealedGuest(
+  sealed: PublishedGuest,
+  base: string,
+  version: string,
+  signal: AbortSignal,
+) {
+  expect(sealed.image).toBe(base);
+  const directory = sealed.readonlyDshDirectory;
+  await verifyReadonlyDshDirectory(directory, base, signal, version);
+  return {
+    directory,
+    runtimeDisk: sealed.readonlyDshRuntimeDisk,
+    publicImageCache: sealed.publicImageCache,
   };
-  const descriptor = JSON.stringify({
-    ...directory,
-    kind: 'allrice-dsh-readonly-directory-v2',
-    baseImage: image,
-    dshVersion: version,
-    nodeVersion: '22.23.2',
-    publisherSha256: hash('publisher'),
-    gateSha256: hash('gate'),
-  });
-  await mkdir(hostDirectory, { recursive: true });
-  await writeFile(join(hostDirectory, 'fixture.txt'), version, { mode: 0o444 });
-  await writeFile(directory.descriptorPath, descriptor, { mode: 0o444 });
-  return { ...directory, sealedManifestSha256: hash(descriptor) };
 }
 
 async function sealBuild(
@@ -184,7 +174,7 @@ async function sealBuild(
       generations: [
         {
           generation: previous ? oldGeneration : newGeneration,
-          version: previous ? '0.2.1-rc.2' : '0.3.0',
+          version: previous ? '0.2.1-rc.2' : newVersion,
         },
       ],
     }),
@@ -221,11 +211,14 @@ async function sealBuild(
 }
 
 for (const lane of ['legacy', 'account'] as const) {
+  // The Account lane checks both encrypted disks and uses the real provider
+  // for each boot. Keep time for detach and resource cleanup after the rehearsal.
+  const rehearsalTimeoutMs = lane === 'account' ? 1_920_000 : 1_380_000;
   it.skipIf(!enabled)(
     'switches and rolls back the actual encrypted ' + lane + ' Person VM',
     {
       tags: ['platform:macos', 'manual:ALLRICE_MET309_EXT4_TOOLS', manual],
-      timeout: 720_000,
+      timeout: rehearsalTimeoutMs + (lane === 'account' ? 60_000 : 30_000),
     },
     async () => {
       const dbFixture = await createRuntimeFixtureDatabase({
@@ -244,14 +237,15 @@ for (const lane of ['legacy', 'account'] as const) {
       const disk = { vmId, tier: 'warm' as const };
       const diskRoot = join(root, 'disks');
       const keyRoot = join(root, 'keys');
+      const capacityGiB = 16;
       await mkdir(diskRoot, { mode: 0o700 });
       const disks = new ApfsPersonVmDisk({
         root: diskRoot,
         keys: new FilePersonVmKeyStore(keyRoot),
-        capacityGiB: 8,
+        capacityGiB,
       });
-      const signal = AbortSignal.timeout(690_000);
-      const debugfs = join(ext4Tools!, 'debugfs/debugfs');
+      const signal = AbortSignal.timeout(rehearsalTimeoutMs);
+      const debugfs = join(ext4Tools!, 'debugfs');
       const msb = join(nativeTools!, 'msb');
       const libkrunfw = join(nativeTools!, 'libkrunfw.5.dylib');
       const agentd = join(nativeTools!, 'agentd');
@@ -279,7 +273,7 @@ for (const lane of ['legacy', 'account'] as const) {
         runAt(vmId, mount!, args, active);
       const createExt4 = async (path: string, payload: string) => {
         await exec(
-          join(ext4Tools!, 'misc/mke2fs'),
+          join(ext4Tools!, 'mke2fs'),
           ['-q', '-F', '-t', 'ext4', '-d', payload, path, '16384'],
           { signal },
         );
@@ -341,8 +335,44 @@ for (const lane of ['legacy', 'account'] as const) {
           employeeRevision: employee.revision,
           employeeVersionId: employee.source.employeeVersionId,
         };
-        const old = await makeArtifact(root, '0.2.1-rc.2');
-        const next = await makeArtifact(root, '0.3.0');
+        if (!sealInputs)
+          throw Error(
+            'ALLRICE_MET309_RESIGN_SEALS must name the verified original and candidate Guest inputs',
+          );
+        const inputs = JSON.parse(await readFile(sealInputs, 'utf8')) as {
+          previous: PublishedGuest;
+          candidate: PublishedGuest;
+          accountProbe: { path: string; sha256: string };
+        };
+        const original = await readSealedGuest(
+          inputs.previous,
+          image,
+          '0.2.1-rc.2',
+          signal,
+        );
+        const candidate = await readSealedGuest(
+          inputs.candidate,
+          nextImage,
+          newVersion,
+          signal,
+        );
+        const old = original.directory;
+        const next = candidate.directory;
+        if (!previousProviderPath)
+          throw Error(
+            'ALLRICE_MET309_RESIGN_PREVIOUS_PROVIDER must name the built RC.2 Person VM package entry',
+          );
+        const previousProviderEntry = await realpath(previousProviderPath);
+        // Resolve the previous build with Node's loader. Vitest's aliases
+        // otherwise replace the RC.2 package's dependencies with RC.4 sources.
+        const requirePrevious = createRequire(previousProviderEntry);
+        const previousDistribution = requirePrevious('@allrice/contracts');
+        expect(previousDistribution.DSH_INSTALLED_DISTRIBUTION.generation).toBe(
+          oldGeneration,
+        );
+        const { MicrosandboxPersonVm: PreviousPersonVm } = requirePrevious(
+          previousProviderEntry,
+        ) as { MicrosandboxPersonVm: typeof MicrosandboxPersonVm };
         const birth = {
           birthGeneration: oldGeneration,
           artifactId: 'sha256:' + old.artifactSha256,
@@ -514,83 +544,106 @@ for (const lane of ['legacy', 'account'] as const) {
         }
 
         const { configuration } = input.loaded;
-        configuration.disk = { root: diskRoot, keyRoot, capacityGiB: 8 };
+        configuration.disk = { root: diskRoot, keyRoot, capacityGiB };
         const memoryMiB = configuration.memory.policy.physicalBytes / 1024 ** 2;
         const native = configuration.native;
         Object.assign(native, {
           binary: msb,
           libkrunfw,
           agentd,
-          image,
+          image: nextImage,
           socketRoot: short,
-          rootDiskGiB: 2,
+          rootDiskGiB: 4,
           artifactChecksums: {
             binary: digest(await readFile(msb)),
             libkrunfw: digest(await readFile(libkrunfw)),
             agentd: digest(await readFile(agentd)),
           },
           readonlyDshDirectory: next,
+          readonlyDshRuntimeDisk: candidate.runtimeDisk,
+          publicImageCache: candidate.publicImageCache,
         });
-        configuration.web.cliPath = next.guestDirectory + '/cli.mjs';
-        const oldProvider = new MicrosandboxPersonVm({ ...native, memoryMiB });
+        configuration.web.cliPath = join(next.guestDirectory, guestCli);
+        const originalNative = {
+          ...native,
+          image,
+          readonlyDshDirectory: old,
+          readonlyDshRuntimeDisk: original.runtimeDisk,
+          publicImageCache: original.publicImageCache,
+        };
+        const oldProvider = new MicrosandboxPersonVm({
+          ...originalNative,
+          publicImageCache: undefined,
+          memoryMiB,
+        });
         await disks.create(disk, signal);
         mount = await disks.attach(disk, signal);
         await oldProvider.prepare(binding, mount, signal);
 
         const controls = native.readonlyCommandMemoryDirectory;
-        let launchSeal:
-          | (Omit<
-              Awaited<
-                ReturnType<ReturnType<typeof createReadonlyVolumeResolver>>
-              >,
-              'workDisk'
-            > & {
-              workDisk: {
-                hostPath: string;
-                inode: string;
-                accountImage: { volumeUuid: string; inode: string };
-              };
-            })
-          | undefined;
+        type LaunchSeal = Omit<
+          Awaited<ReturnType<ReturnType<typeof createReadonlyVolumeResolver>>>,
+          'workDisk'
+        > & {
+          workDisk: {
+            hostPath: string;
+            inode: string;
+            accountImage: { volumeUuid: string; inode: string };
+          };
+        };
+        let launchSeal: LaunchSeal | undefined;
         if (lane === 'account') {
           const artifacts = join(root, 'account-artifacts');
-          const probeDisk = join(root, 'probe.ext4');
           const empty = join(root, 'empty');
           await mkdir(empty);
-          await createExt4(probeDisk, empty);
-          const probe = await readFile(probeDisk);
-          const probeSha256 = hash(probe);
+          if (!inputs.accountProbe)
+            throw Error('The verified Account mount-probe volume is required');
+          const { sha256: probeSha256 } = inputs.accountProbe;
+          const probe = await readFile(inputs.accountProbe.path);
+          expect(hash(probe)).toBe(probeSha256);
           const probeParent = join(artifacts, '.mount-probe', probeSha256);
           await mkdir(probeParent, { recursive: true });
           await writeFile(join(probeParent, 'volume.ext4'), probe, {
             mode: 0o444,
           });
           const templatePath = join(artifacts, 'empty-work.ext4');
-          await writeFile(templatePath, probe, { mode: 0o444 });
+          await createExt4(templatePath, empty);
+          await chmod(templatePath, 0o444);
           const workPath = join(mount, 'work-4.1.ext4');
           await createExt4(workPath, join(captureRoot, 'work'));
           await chmod(workPath, 0o600);
           native.accountLaunch = {
             artifactRoot: artifacts,
             probeSha256,
-            workTemplate: { path: templatePath, sha256: probeSha256 },
+            workTemplate: {
+              path: templatePath,
+              sha256: hash(await readFile(templatePath)),
+            },
             imageProof: JSON.parse(
               await readFile(join(nativeTools!, 'image-proof.json'), 'utf8'),
             ),
           };
+          launchSeal = await accountSeal(disk, mount);
+        }
+
+        async function accountSeal(
+          ref: typeof disk,
+          attached: string,
+        ): Promise<LaunchSeal> {
+          const launch = native.accountLaunch!;
           const profile = createProductionLaunchProfiles(
             image,
             memoryMiB,
           ).platform;
-          const measured = await readPersonVmWorkDiskFile(mount, signal);
-          const mounted = await disks.inspectMount(disk, signal);
+          const measured = await readPersonVmWorkDiskFile(attached, signal);
+          const mounted = await disks.inspectMount(ref, signal);
           if (mounted.state !== 'attached' || !mounted.imageReceipt)
             throw Error('missing custody');
-          launchSeal = {
-            ...(await createReadonlyVolumeResolver(artifacts, probeSha256)(
-              profile,
-              signal,
-            )),
+          return {
+            ...(await createReadonlyVolumeResolver(
+              launch.artifactRoot,
+              launch.probeSha256,
+            )(profile, signal)),
             workDisk: {
               hostPath: measured.hostPath,
               inode: measured.inode,
@@ -607,6 +660,10 @@ for (const lane of ['legacy', 'account'] as const) {
           personId: binding.personId,
           ...old,
           descriptorSha256: old.sealedManifestSha256,
+          runtimeDiskPath: original.runtimeDisk.diskPath,
+          runtimeDiskSha256: original.runtimeDisk.diskSha256,
+          runtimeCandidatePath: original.runtimeDisk.candidatePath,
+          runtimeCandidateSha256: original.runtimeDisk.candidateSha256,
           ...(launchSeal && {
             organizationId: binding.organizationId,
             launch: launchSeal,
@@ -635,22 +692,26 @@ for (const lane of ['legacy', 'account'] as const) {
                 ]
               : ['--mount-dir', `${host}:${guest}:ro`],
           );
-          const cache = join(nativeTools!, 'cache');
-          if (
-            await lstat(cache).then(
-              (stat) => stat.isDirectory(),
-              (error: NodeJS.ErrnoException) => {
-                if (error.code === 'ENOENT') return false;
-                throw error;
-              },
-            )
-          ) {
-            await cp(cache, join(mounted, 'microsandbox/cache'), {
-              recursive: true,
-            });
-          } else {
-            await send(['pull', image, '--materialize', 'flat', '--quiet']);
-          }
+          const cache = join(mounted, 'microsandbox/cache');
+          await cp(original.publicImageCache.directory, cache, {
+            recursive: true,
+          });
+          const layers = [
+            'manifests',
+            'layers',
+            'flat',
+            'flat/refs',
+            'flat/blobs',
+          ];
+          for (const subdirectory of ['.', ...layers])
+            await chmod(join(cache, subdirectory), 0o700);
+          await rm(join(cache, 'manifest.json'));
+          for (const subdirectory of layers)
+            for (const entry of await readdir(join(cache, subdirectory), {
+              withFileTypes: true,
+            }))
+              if (entry.isFile())
+                await chmod(join(cache, subdirectory, entry.name), 0o600);
           const socket = createServer();
           await new Promise<void>((resolve, reject) => {
             socket.once('error', reject);
@@ -698,7 +759,7 @@ for (const lane of ['legacy', 'account'] as const) {
             '--max-cpus',
             '2',
             '--root-disk',
-            'flat:2G,clone=auto',
+            'flat:4G,clone=auto',
             '--pull',
             'never',
             '--net-default',
@@ -819,10 +880,14 @@ for (const lane of ['legacy', 'account'] as const) {
           join(root, 'previous'),
           {
             ...configuration,
-            native: { ...native, readonlyDshDirectory: old },
+            native: {
+              ...native,
+              ...originalNative,
+              accountLaunch: native.accountLaunch,
+            },
             web: {
               ...configuration.web,
-              cliPath: old.guestDirectory + '/cli.mjs',
+              cliPath: join(old.guestDirectory, guestCli),
             },
           },
           true,
@@ -841,7 +906,7 @@ for (const lane of ['legacy', 'account'] as const) {
           .mockReturnValue(controlArtifact);
         vi.spyOn(NativeArtifact, 'currentDshNativeLaunch').mockReturnValue({
           ...primary,
-          version: '0.3.0',
+          version: newVersion,
           command: process.execPath,
           args: [entrypoint],
           profile: '',
@@ -870,10 +935,18 @@ for (const lane of ['legacy', 'account'] as const) {
             previousGeneration: 'dsh-0.4.0-4444444',
           }),
         ).rejects.toThrow('DSH_NATIVE_RESIGN_GENERATION');
-        await expect(
-          planPersonVmReleaseResign(primary, options),
-        ).resolves.toMatchObject({ dEntry: { verified: 1 } });
-        if (lane === 'legacy') {
+        const planned = planPersonVmReleaseResign(primary, options);
+        if (!launchSeal) {
+          await expect(planned).rejects.toThrow('vm_resign_system_disk_layout');
+          expect(await inspectSeal()).toEqual(oldBytes);
+          expect(await readBirth()).toEqual(storedBirth);
+          await disks.verifyOffline(disk, signal);
+          return;
+        }
+        await expect(planned).resolves.toMatchObject({
+          dEntry: { verified: 1 },
+        });
+        {
           const mismatched = await sealBuild(join(root, 'wrong-candidate'), {
             ...configuration,
             disk: { ...configuration.disk, keyRoot: join(root, 'wrong-keys') },
@@ -944,19 +1017,42 @@ for (const lane of ['legacy', 'account'] as const) {
           ).rejects.toThrow('vm_work_disk_identity');
           expect(await inspectSeal()).toEqual(oldBytes);
         }
-        const descriptor = await readFile(next.descriptorPath);
-        await chmod(next.descriptorPath, 0o600);
-        await writeFile(
-          next.descriptorPath,
-          Buffer.concat([descriptor, Buffer.from(' ')]),
+        const changedSeal = await sealBuild(
+          join(root, 'unverified-candidate'),
+          {
+            ...configuration,
+            native: {
+              ...native,
+              readonlyDshDirectory: {
+                ...next,
+                sealedManifestSha256: hash('unverified descriptor'),
+              },
+            },
+          },
         );
-        await chmod(next.descriptorPath, 0o444);
-        await expect(
-          applyPersonVmReleaseResign(primary, options),
-        ).rejects.toThrow('vm_guest_artifact_identity');
-        await chmod(next.descriptorPath, 0o600);
-        await writeFile(next.descriptorPath, descriptor);
-        await chmod(next.descriptorPath, 0o444);
+        const safeArguments = process.argv;
+        try {
+          process.argv = [
+            safeArguments[0]!,
+            join(
+              changedSeal.root,
+              'scripts/dev-release/verify-native-retention.mjs',
+            ),
+          ];
+          control.mockReturnValue({
+            ...controlArtifact,
+            root: changedSeal.root,
+          });
+          await expect(
+            applyPersonVmReleaseResign(primary, {
+              ...options,
+              release: changedSeal,
+            }),
+          ).rejects.toThrow('vm_guest_artifact_identity');
+        } finally {
+          process.argv = safeArguments;
+          control.mockReturnValue(controlArtifact);
+        }
         expect(await inspectSeal()).toEqual(oldBytes);
         await expect(
           applyPersonVmReleaseResign(primary, options),
@@ -1006,13 +1102,60 @@ for (const lane of ['legacy', 'account'] as const) {
           debugfs,
         );
 
-        // Exercise the pinned CLI's true boot path on the restored old and
-        // re-signed candidate configurations. Fresh boot can write guest
-        // filesystem housekeeping bytes, so compare retained journals again.
-        async function bootAndRead(artifact: typeof old) {
+        // The provider checks the retained seal and physical mount on both
+        // boots. The isolated SQL fixture owns the exact VM tuple.
+        async function bootAndRead(artifact: typeof old, highWater = 1) {
           mount = await disks.attach(disk, signal);
+          const config = artifact === old ? originalNative : native;
+          const accountLaunch = native.accountLaunch!;
+          const Provider =
+            artifact === old ? PreviousPersonVm : MicrosandboxPersonVm;
+          const provider = new Provider({
+            ...config,
+            memoryMiB,
+            finalizedJournalHighWater: highWater,
+            launch: {
+              artifactRoot: accountLaunch.artifactRoot,
+              probeSha256: accountLaunch.probeSha256,
+              profile: createProductionLaunchProfiles(config.image, memoryMiB)
+                .platform,
+              workDisk: {
+                disk: disks,
+                async withCurrent(selected, active, operation) {
+                  const assertCurrent = async () => {
+                    active.throwIfAborted();
+                    expect(selected).toEqual(binding);
+                    const [owner] = await sql`
+                      select vm_id from person_virtual_machines where vm_id=${selected.vmId}
+                        and organization_id=${selected.organizationId}
+                        and person_id=${selected.personId}
+                        and instance_id=${selected.instanceId} and lease_epoch=${selected.leaseEpoch}
+                        and phase='stopped' and disk_retained and lease_owner is null`;
+                    expect(owner?.vm_id).toBe(selected.vmId);
+                  };
+                  await assertCurrent();
+                  const result = await operation(active, assertCurrent);
+                  await assertCurrent();
+                  return result;
+                },
+              },
+            },
+          });
+          await provider.prepare(binding, mount, signal);
           nativeMayBeRunning = true;
-          await run(['start', sandbox]);
+          await provider.start(binding, signal);
+          if (highWater === 2) {
+            expect(
+              (await readdir(join(mount, 'microsandbox'))).filter((name) =>
+                name.startsWith('.allrice-dsh-resign-'),
+              ),
+            ).toEqual([]);
+            expect(
+              (await readdir(dirname(legacyRaw(mount, sandbox)))).filter(
+                (name) => name.startsWith('.allrice-system-disk-'),
+              ),
+            ).toEqual([]);
+          }
           expect(
             await run([
               'exec',
@@ -1020,11 +1163,23 @@ for (const lane of ['legacy', 'account'] as const) {
               '--workdir',
               '/',
               '--',
-              'cat',
-              artifact.guestDirectory + '/fixture.txt',
+              '/usr/local/bin/node',
+              '--version',
             ]),
-          ).toContain(artifact === old ? '0.2.1-rc.2' : '0.3.0');
-          await run(['stop', sandbox]);
+          ).toContain(artifact === old ? 'v22.23.2' : 'v24.22.3');
+          expect(
+            await run([
+              'exec',
+              sandbox,
+              '--workdir',
+              '/',
+              '--',
+              '/usr/local/bin/node',
+              join(artifact.guestDirectory, guestCli),
+              '--version',
+            ]),
+          ).toContain(artifact === old ? '0.2.1-rc.2' : newVersion);
+          await provider.stop(binding, signal);
           nativeMayBeRunning = false;
           await disks.detach(disk, signal);
           mount = undefined;
@@ -1062,7 +1217,10 @@ for (const lane of ['legacy', 'account'] as const) {
         expect(await inspectSeal()).toEqual(oldBytes);
         await bootAndRead(old);
         expect(await readBirth()).toEqual(storedBirth);
-        if (lane === 'legacy') {
+        console.info(
+          'Verified the original, candidate and rolled-back Guest boots and retained data',
+        );
+        {
           const beforeStop = await capture();
           const time = new Date(Date.now() - 60_000);
           await utimes(source, time, time);
@@ -1125,9 +1283,9 @@ for (const lane of ['legacy', 'account'] as const) {
           }
           mount = await disks.attach(disk, signal);
           await importJournals(
-            legacyRaw(mount, sandbox),
+            join(mount, 'work-4.1.ext4'),
             live,
-            home + '/sessions',
+            '/.allrice-host-private/dsh/sessions',
             true,
           );
           await disks.detach(disk, signal);
@@ -1153,14 +1311,16 @@ for (const lane of ['legacy', 'account'] as const) {
             {
               ...observed.snapshot,
               nativeStorageDigests: {
-                [vmId + '/employee/' + employee.id]:
-                  await digestDEntryNativeStorage(live),
+                [vmId + '/account']: await digestDEntryNativeStorage(
+                  live,
+                  workspace,
+                ),
               },
             },
             { lane, vmId, employeeInstanceId: employee.id },
             disk.tier,
             originalMount,
-            undefined,
+            launchSeal.workDisk,
             { ...native, memoryMiB, restartMemoryEnabled: false },
             signal,
             debugfs,
@@ -1168,8 +1328,8 @@ for (const lane of ['legacy', 'account'] as const) {
           expect(await readBirth()).toEqual(storedBirth);
           await rm(sessions, { recursive: true, force: true });
           await cp(live, sessions, { recursive: true });
-          nativeStorageDigests[vmId + '/employee/' + employee.id] =
-            await digestDEntryNativeStorage(sessions);
+          nativeStorageDigests[vmId + '/account'] =
+            await digestDEntryNativeStorage(sessions, workspace);
 
           const first = await capture();
           const late = await createRunAuthorityFixture(sql, {
@@ -1218,7 +1378,9 @@ for (const lane of ['legacy', 'account'] as const) {
             { executionGeneration: '4.0' },
           );
           const lateTarget = {
-            ...lateBinding,
+            vmId: lateBinding.vmId,
+            organizationId: lateBinding.organizationId,
+            personId: lateBinding.personId,
             workspaceId: late.workspace,
             threadId: lateThread.id,
             employeeInstanceId: lateEmployee.id,
@@ -1236,11 +1398,28 @@ for (const lane of ['legacy', 'account'] as const) {
           };
           const lateSessionId = randomUUID();
           await sql`update person_virtual_machines set phase='stopped',disk_tier='warm',instance_id=${lateBinding.instanceId},lease_epoch=1 where vm_id=${lateVm}`;
-          await pinLegacy(lateBinding, lateTarget, latePreset, lateSessionId);
+          await sql.begin(async (tx) => {
+            const pin = {
+              ...latePreset,
+              instructions: 'Preserved late fixture instructions',
+            };
+            expect(
+              await claimDEntryEmployeeSessionRoot(tx, lateTarget, pin),
+            ).toBeTruthy();
+            await pinDEntryEmployeeSession(
+              tx,
+              {
+                ...lateTarget,
+                preset: latePreset,
+                nativeSessionId: lateSessionId,
+                parentNativeSessionId: null,
+              },
+              birth,
+            );
+          });
           const readLateBirth =
-            () => sql`select d_entry_native_root->'birthArtifact' as birth_artifact,
-            d_entry_native_root->>'nativeSessionId' as session_id, xmin::text from allrice_chat_sessions
-            where id=${lateThread.id}`;
+            () => sql`select birth_artifact, native_session_id as session_id, xmin::text
+            from allrice_d_entry_employee_sessions where vm_id=${lateVm}`;
           const storedLateBirth = await readLateBirth();
           expect(storedLateBirth).toMatchObject([
             { birth_artifact: birth, session_id: lateSessionId },
@@ -1258,23 +1437,30 @@ for (const lane of ['legacy', 'account'] as const) {
 
           const lateDisk = { vmId: lateVm, tier: 'warm' as const };
           const lateSandbox = 'allrice-' + lateVm;
-          const lateHome =
-            '/work/.allrice/employees/' + lateEmployee.id + '/dsh';
+          const lateHome = '/.allrice-host-private/dsh';
           const lateCapture = join(dirname(captureRoot), lateVm);
-          const lateSessions = join(lateCapture, lateHome.slice(1), 'sessions');
+          const lateSessions = join(
+            lateCapture,
+            'work',
+            lateHome.slice(1),
+            'sessions',
+          );
           await seedJournal(
             lateSessions,
             lateSessionId,
             lateTarget.cwd,
             latePreset.agentPreset,
           );
-          const lateSeal = { ...oldSeal, vmId: lateVm, personId: late.user };
-          const lateBytes = Buffer.from(
-            JSON.stringify(lateSeal, null, 2) + '\n',
-          );
+          const lateDirectory = join(lateCapture, 'work', lateHome.slice(1));
+          const lateWorkspace = join(lateDirectory, 'storages/workspace.json');
+          await mkdir(dirname(lateWorkspace), { recursive: true });
+          const workspaceBytes = (await readFile(workspace!, 'utf8'))
+            .replaceAll(target.nativeWorkspaceId, lateTarget.nativeWorkspaceId)
+            .replaceAll(target.cwd, lateTarget.cwd)
+            .replaceAll(nativeSessionId, lateSessionId);
+          await writeFile(lateWorkspace, workspaceBytes);
           const lateSealPath = join(lateCapture, referenceRelative);
           await mkdir(dirname(lateSealPath), { recursive: true });
-          await writeFile(lateSealPath, lateBytes);
           let lateMount: string | undefined;
           let lateRunning = false;
           const runLate = (args: string[], active = signal) =>
@@ -1283,6 +1469,21 @@ for (const lane of ['legacy', 'account'] as const) {
             await disks.create(lateDisk, signal);
             lateMount = await disks.attach(lateDisk, signal);
             await oldProvider.prepare(lateBinding, lateMount, signal);
+            const workDisk = join(lateMount, 'work-4.1.ext4');
+            await createExt4(workDisk, join(lateCapture, 'work'));
+            await chmod(workDisk, 0o600);
+            const lateLaunch = await accountSeal(lateDisk, lateMount);
+            const lateSeal = {
+              ...oldSeal,
+              vmId: lateVm,
+              personId: late.user,
+              organizationId: late.org,
+              launch: lateLaunch,
+            };
+            const lateBytes = Buffer.from(
+              JSON.stringify(lateSeal, null, 2) + '\n',
+            );
+            await writeFile(lateSealPath, lateBytes);
             await writeFile(join(lateMount, referenceRelative), lateBytes, {
               mode: 0o600,
             });
@@ -1294,25 +1495,10 @@ for (const lane of ['legacy', 'account'] as const) {
               '--workdir',
               '/',
               '--',
-              'mkdir',
-              '-p',
-              lateHome + '/sessions',
-            ]);
-            await runLate([
-              'exec',
-              lateSandbox,
-              '--workdir',
-              '/',
-              '--',
               'sync',
             ]);
             await runLate(['stop', lateSandbox]);
             lateRunning = false;
-            await importJournals(
-              legacyRaw(lateMount, lateSandbox),
-              lateSessions,
-              lateHome + '/sessions',
-            );
             await disks.detach(lateDisk, signal);
             lateMount = undefined;
             const lateSnapshot = {
@@ -1323,9 +1509,12 @@ for (const lane of ['legacy', 'account'] as const) {
               sourceImage: await dEntrySourceImageIdentity(
                 disks.poolFiles(lateDisk).image,
               ),
+              workDiskDigest: nativeRootDigest(lateLaunch.workDisk),
               nativeStorageDigests: {
-                [lateVm + '/employee/' + lateEmployee.id]:
-                  await digestDEntryNativeStorage(lateSessions),
+                [lateVm + '/account']: await digestDEntryNativeStorage(
+                  lateSessions,
+                  lateWorkspace,
+                ),
               },
               recoveredBirths: [],
             };
@@ -1430,6 +1619,62 @@ for (const lane of ['legacy', 'account'] as const) {
             expect(await readLateBirth()).toEqual(storedLateBirth);
             await disks.verifyOffline(disk, signal);
             await disks.verifyOffline(lateDisk, signal);
+            console.info(
+              'Verified both account disks after partial and final publication failures',
+            );
+
+            // Both histories remain registered. Capture both disks again
+            // before advancing the shared journal contract.
+            const captured = await capture();
+            const finalManifest = JSON.stringify({
+              schemaVersion: 1,
+              vms: [
+                captured.snapshot,
+                {
+                  ...lateSnapshot,
+                  sourceImage: await dEntrySourceImageIdentity(
+                    disks.poolFiles(lateDisk).image,
+                  ),
+                },
+              ],
+            });
+            await writeFile(manifestPath, finalManifest);
+            const fence = {
+              ...options,
+              operationId: randomUUID(),
+              dEntryRetention: readDEntryNativeRetentionManifest(
+                manifestPath,
+                digest(finalManifest),
+              ),
+            };
+            await expect(
+              applyPersonVmReleaseResign(primary, fence),
+            ).resolves.toMatchObject({ resignedVmCount: 2 });
+            const beforeRefusal = await inspectSeal();
+            const lateBeforeRefusal = await inspectLateSeal();
+            expect(await readNativeJournalContractHighWater(sql)).toMatchObject(
+              {
+                highWater: 1,
+              },
+            );
+            await expect(
+              recordNativeJournalContract({ current: 2, readsFrom: 1 }, sql),
+            ).resolves.toMatchObject({ highWater: 2 });
+            await expect(rollbackPersonVmReleaseResign(fence)).rejects.toThrow(
+              'DSH_NATIVE_JOURNAL_CONTRACT_AHEAD',
+            );
+            expect(await inspectSeal()).toEqual(beforeRefusal);
+            expect(await inspectLateSeal()).toEqual(lateBeforeRefusal);
+            await bootAndRead(next, 2);
+            await expect(rollbackPersonVmReleaseResign(fence)).rejects.toThrow(
+              'DSH_NATIVE_JOURNAL_CONTRACT_AHEAD',
+            );
+            expect(await inspectSeal()).toEqual(beforeRefusal);
+            expect(await readBirth()).toEqual(storedBirth);
+            expect(await readLateBirth()).toEqual(storedLateBirth);
+            console.info(
+              'Verified a new-generation boot and backup cleanup after journal high-water 2',
+            );
           } finally {
             const cleanup = AbortSignal.timeout(30_000);
             try {
@@ -1440,30 +1685,21 @@ for (const lane of ['legacy', 'account'] as const) {
             }
           }
         }
-        if (lane === 'account') {
-          const captured = await capture();
-          const fence = {
-            ...options,
-            operationId: randomUUID(),
-            dEntryRetention: captured.inventory,
-          };
-          await applyPersonVmReleaseResign(primary, fence);
-          const beforeRefusal = await inspectSeal();
-          await sql`update allrice_runtime_metadata set value = jsonb_set(value, '{highWater}', '2')
-            where key='dsh-journal-contract'`;
-          await expect(rollbackPersonVmReleaseResign(fence)).rejects.toThrow(
-            'DSH_NATIVE_JOURNAL_CONTRACT_AHEAD',
-          );
-          expect(await inspectSeal()).toEqual(beforeRefusal);
-          expect(await readBirth()).toEqual(storedBirth);
-        }
       } finally {
         process.argv = originalArgv;
         vi.unstubAllEnvs();
         vi.restoreAllMocks();
         try {
           const cleanup = AbortSignal.timeout(30_000);
-          if (nativeMayBeRunning) await run(['stop', sandbox], cleanup);
+          if (nativeMayBeRunning)
+            await run(['stop', sandbox], cleanup).catch((error: unknown) => {
+              if (
+                !(error instanceof Error) ||
+                !('stderr' in error) ||
+                error.stderr !== 'error: sandbox not found: ' + sandbox + '\n'
+              )
+                throw error;
+            });
           await disks.detach(disk, cleanup);
           await disks.verifyOffline(disk, cleanup);
           expect(

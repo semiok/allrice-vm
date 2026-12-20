@@ -91,9 +91,9 @@ function pdf(pageCount = 1, landscape = false) {
 suite('DSH native document previews', () => {
   let browser: Browser, server: Server, origin: string;
   const excelTransfers: { encoding: string | null; bytes: number }[] = [];
-  const require = createRequire(import.meta.url);
   beforeAll(async () => {
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const built = await build({
       absWorkingDir: process.cwd(),
       entryPoints: ['apps/web/test/native-document-page.tsx'],
@@ -108,10 +108,10 @@ suite('DSH native document previews', () => {
     });
     const js = built.outputFiles.find((f: { path: string }) =>
       f.path.endsWith('.js'),
-    ).contents;
+    )!.contents;
     const css = built.outputFiles.find((f: { path: string }) =>
       f.path.endsWith('.css'),
-    ).contents;
+    )!.contents;
     const chunks = await Promise.all(
       ['pdf', 'excel'].map((name) =>
         readFile(

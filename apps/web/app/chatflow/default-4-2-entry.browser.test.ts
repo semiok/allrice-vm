@@ -189,8 +189,8 @@ integration(
       vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', adminEmail);
       adminToken = (await createSession(adminPrincipal.user.id)).token;
 
-      const require = createRequire(import.meta.url);
-      const { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const { build } =
+        await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
       const [adminBundle, entryBundle] = await Promise.all([
         build({
           absWorkingDir: process.cwd(),

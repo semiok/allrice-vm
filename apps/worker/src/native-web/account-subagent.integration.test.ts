@@ -70,9 +70,13 @@ import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import { Context } from '@deepseek-ai/cordis';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import LocalFileSystem from '@deepseek-ai/dsh-fs-local';
+import WorkingDirectory from '@deepseek-ai/dsh-working-directory';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
+import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import LlmRuntime, {
@@ -84,9 +88,8 @@ import LlmRuntime, {
 } from '@deepseek-ai/dsh-llm';
 import SessionStore, {
   appendPluginRecord,
-  SessionId,
-  SessionLogOffset,
-} from '@deepseek-ai/dsh-session';
+} from '@deepseek-ai/dsh-session-store';
+import { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
@@ -275,6 +278,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(marketNames).toHaveLength(2);
       const capability = randomBytes(32).toString('base64url');
       const controlSecret = '3'.repeat(64);
+      const host: DEntryAccountHostKey = {
+        personId: user,
+        organizationId: org,
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+        generation: randomUUID(),
+      };
       const provider = 'openai-codex' as const;
       const model = 'gpt-6.2-sol';
       const selected = { provider, model, reasoningEffort: 'high' as const };
@@ -332,6 +343,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
       const expectedReply = '合计：' + expectedSum;
       const industrySkill = 'mat-ase-structures';
+      const childSkillRequests = new Map<string, ToolCallId>();
       const childSkillCalls = new Set<string>();
       const children = new Map<string, DEntryEmployeeSessionBinding>();
       const registrationGrants: string[] = [];
@@ -352,9 +364,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       let summary = '';
       const reinstallation = {
         active: false,
+        name: 'retained-fixture-child',
         rootCalls: 0,
         childCalls: 0,
         listId: '',
+        childListId: ToolCallId(randomUUID()),
         childRelayed: deferred(),
         finishChild: deferred(),
         result: deferred<number>(),
@@ -614,6 +628,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         undefined,
         {
           accountHost: true,
+          accountHostKey: host,
           accountVocationalControl: true,
           accountSubagentControl: true,
           accountControlSecret: controlSecret,
@@ -642,7 +657,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           true,
         ),
       );
-      const host = fixture.accountHost;
+      expect(fixture.accountHost).toEqual(host);
       const { binding } = fixture.scope;
       const preset = {
         employeeRevision: identity.employeeRevision,
@@ -964,18 +979,57 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   expect(schemas).toContain('send_message');
                   chunks = [
                     toolCall('send_message', {
-                      agent_id: root.nativeSessionId,
+                      agent: 'lead',
                       message: '热重装子级中继：4',
                     }),
                   ];
-                } else {
-                  expect(phase.childCalls).toBe(2);
-                  expect(messages).toContain('热重装子级中继：4');
+                } else if (phase.childCalls === 2) {
+                  try {
+                    expect(messages).toContain('热重装子级中继：4');
+                  } catch (cause) {
+                    error.reject(cause);
+                    throw cause;
+                  }
                   phase.childRelayed.resolve();
                   await waitForPromptFact(
                     phase.finishChild.promise,
                     AbortSignal.any([active, AbortSignal.timeout(15_000)]),
                   );
+                  // The RC.4 settlement omits a repeat answer when a relay
+                  // was the last tool action. Follow the progress relay with
+                  // a real catalog check before returning the final result.
+                  chunks = [toolCall('list_agents', {}, phase.childListId)];
+                } else {
+                  try {
+                    expect(phase.childCalls).toBe(3);
+                    const journal = await readControl(
+                      'fixture-subagent-turn',
+                      {
+                        id: phase.childId,
+                        inspect: true,
+                      },
+                      active,
+                    );
+                    expect(journal).toContainEqual(
+                      expect.objectContaining({
+                        type: 'tool/result',
+                        callId: phase.childListId,
+                        isError: false,
+                      }),
+                    );
+                    // The result is durable, but its earlier catalog authority
+                    // ended with the parent prompt's scope.
+                    expect(input.messages).not.toContainEqual(
+                      expect.objectContaining({
+                        role: 'tool',
+                        toolCallId: phase.childListId,
+                      }),
+                    );
+                    expect(messages).toContain('计算 2+2。');
+                  } catch (cause) {
+                    error.reject(cause);
+                    throw cause;
+                  }
                   chunks = [
                     { type: 'text-delta', index: 0, text: '热重装子级完成：4' },
                   ];
@@ -995,37 +1049,74 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                           expect.objectContaining({ name: industrySkill }),
                         ]),
                       }),
-                      expect.objectContaining({
-                        kind: 'skill-invocation',
-                        name: industrySkill,
-                      }),
                     ]),
                   );
-                  expect(messages).toContain('AllRice instruction-only Skill');
                   const assignment = assignments.find(({ label }) =>
                     messages.includes(label),
                   );
                   if (!assignment) throw Error('Missing native subagent input');
-                  childSkillCalls.add(call.native.sessionId);
-                  if (childSkillCalls.size === assignments.length)
-                    allChildrenCalling.resolve();
-                  await waitForPromptFact(
-                    allChildrenCalling.promise,
-                    AbortSignal.any([active, AbortSignal.timeout(12_000)]),
+                  const skillCall = childSkillRequests.get(
+                    call.native.sessionId,
                   );
-                  const [slots] = await db<{ count: number }[]>`
+                  if (!skillCall) {
+                    // RC.4 treats the initial task as an Agent relay. Only a
+                    // human message can invoke a skill via a slash gesture.
+                    expect(sources).toContainEqual(
+                      expect.objectContaining({
+                        kind: 'agent-message',
+                        senderSessionId: root.nativeSessionId,
+                      }),
+                    );
+                    expect(sources).not.toContainEqual(
+                      expect.objectContaining({
+                        kind: 'skill-invocation',
+                      }),
+                    );
+                    const callId = ToolCallId(randomUUID());
+                    childSkillRequests.set(call.native.sessionId, callId);
+                    chunks = [
+                      toolCall('skill', { name: industrySkill }, callId),
+                    ];
+                  } else {
+                    expect(input.messages).toContainEqual(
+                      expect.objectContaining({
+                        role: 'tool',
+                        toolCallId: skillCall,
+                        isError: false,
+                        content: expect.arrayContaining([
+                          expect.objectContaining({
+                            type: 'text',
+                            text: expect.stringContaining(
+                              'AllRice instruction-only Skill',
+                            ),
+                          }),
+                        ]),
+                      }),
+                    );
+                    childSkillCalls.add(call.native.sessionId);
+                    if (childSkillCalls.size === assignments.length)
+                      allChildrenCalling.resolve();
+                    await waitForPromptFact(
+                      allChildrenCalling.promise,
+                      AbortSignal.any([active, AbortSignal.timeout(12_000)]),
+                    );
+                    const [slots] = await db<{ count: number }[]>`
                     select count(*)::int count from allrice_model_gateway_slots slot
                     join allrice_model_gateway_attempts a on a.id=slot.attempt_id
                     join allrice_model_gateway_calls c on c.id=a.call_id
                     where c.person_id=${user} and c.binding->'native'->>'parentSessionId'=${root.nativeSessionId}`;
-                  peakChildSlots = Math.max(peakChildSlots, slots?.count ?? 0);
-                  chunks = [
-                    {
-                      type: 'text-delta',
-                      index: 0,
-                      text: '报数结果：' + assignment.number,
-                    },
-                  ];
+                    peakChildSlots = Math.max(
+                      peakChildSlots,
+                      slots?.count ?? 0,
+                    );
+                    chunks = [
+                      {
+                        type: 'text-delta',
+                        index: 0,
+                        text: '报数结果：' + assignment.number,
+                      },
+                    ];
+                  }
                 } catch (cause) {
                   error.reject(cause);
                   throw cause;
@@ -1057,12 +1148,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     const content = JSON.stringify(catalog?.content);
                     if (checkCatalog.invalid) {
                       expect(content).toContain('INVALID_ARGS');
-                      expect(content).toContain(
-                        'scope 只能是 children 或 descendants',
-                      );
+                      expect(content).toContain('list_agents 不接受参数');
                       expect(content).not.toContain(invalidScope);
                     } else {
-                      expect(content).toContain(reinstallation.childId);
+                      expect(content).toContain(reinstallation.name);
                       expect(content.includes(storedLabel), content).toBe(
                         checkCatalog.allowed,
                       );
@@ -1080,7 +1169,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 if (++skillBatch.rootCalls === 1) {
                   chunks = [
                     toolCall('send_message', {
-                      agent_id: reinstallation.childId,
+                      agent: reinstallation.name,
                       message: '请继续核对市场技能。',
                     }),
                   ];
@@ -1136,6 +1225,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     chunks = [
                       toolCall('subagent', {
+                        name: phase.name,
                         description: storedLabel,
                         prompt:
                           '计算 2+2。先用 send_message 告知主会话，再给出最终结果。',
@@ -1172,15 +1262,41 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     ];
                     break;
                   default:
-                    expect(phase.rootCalls).toBe(4);
-                    expect(messages).toContain('热重装子级完成：4');
-                    expect(messages).not.toContain('热重装子级中继：4');
-                    expect(messages).not.toContain(market.name);
-                    expect(
-                      vocationalTools.some(({ name }) =>
-                        schemas.includes(name),
-                      ),
-                    ).toBe(false);
+                    try {
+                      expect(phase.rootCalls).toBe(4);
+                      const settlement = input.messages.findLast(
+                        (entry) =>
+                          entry.source?.kind === 'subagent-settled' &&
+                          entry.source.senderSessionId === phase.childId,
+                      );
+                      if (
+                        settlement?.source?.kind === 'subagent-settled' &&
+                        settlement.source.stopReason !== 'completed'
+                      ) {
+                        const journal = await readControl(
+                          'fixture-subagent-turn',
+                          {
+                            id: phase.childId,
+                            inspect: true,
+                          },
+                          active,
+                        );
+                        throw Error(
+                          `Child completed with ${settlement.source.stopReason}: ${JSON.stringify(journal)}`,
+                        );
+                      }
+                      expect(messages).toContain('热重装子级完成：4');
+                      expect(messages).not.toContain('热重装子级中继：4');
+                      expect(messages).not.toContain(market.name);
+                      expect(
+                        vocationalTools.some(({ name }) =>
+                          schemas.includes(name),
+                        ),
+                      ).toBe(false);
+                    } catch (cause) {
+                      error.reject(cause);
+                      throw cause;
+                    }
                     chunks = [
                       { type: 'text-delta', index: 0, text: restoredReply },
                     ];
@@ -1395,17 +1511,41 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ]),
                 AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
               );
-              await scope.invoke(
-                {
-                  endpoint: 'session/cancel',
-                  scopeId: issue.scopeId,
-                  args: TYPERT_REMOTE.methods['session/cancel']
-                    .input({ strict: true })
-                    .create()
-                    .parse({ request: { sessionId: id } }),
-                },
+              const events = (await readControl(
+                'fixture-subagent-turn',
+                { id, inspect: true },
                 signal,
+              )) as { type: string; seq: number }[];
+              const turn = events.findLast(
+                ({ type }) => type === 'turn/start' || type === 'turn/end',
               );
+              if (turn?.type !== 'turn/start')
+                throw Error('Missing open native turn');
+              const pageScopeId = randomUUID();
+              const page = fixture.owner.acquirePrincipal(
+                { ...issue, scopeId: pageScopeId, access: 'page' },
+                signal,
+                context!,
+              );
+              try {
+                const control = await page.run(signal);
+                const stopped = await control.invokePage(
+                  {
+                    kind: 'page',
+                    scopeId: pageScopeId,
+                    endpoint: 'session/cancel',
+                    args: {
+                      request: { sessionId: id },
+                      allriceOccurrence: messageId,
+                      allriceTurnStart: turn.seq,
+                    },
+                  },
+                  signal,
+                );
+                expect(stopped.value).toEqual({ accepted: true });
+              } finally {
+                await page.close();
+              }
             }
             return {
               kind: 'accepted' as const,
@@ -1417,9 +1557,38 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         dispatch.abort();
         if (ack.kind !== 'accepted')
           throw Error('Native inbox denied the prompt');
-        await expect(
-          Promise.race([waitForPromptFact(ack.settled, signal), error.promise]),
-        ).resolves.toBe('ended');
+        const settling = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+        try {
+          await expect(
+            Promise.race([
+              waitForPromptFact(ack.settled, settling),
+              error.promise,
+            ]),
+          ).resolves.toBe('ended');
+        } catch (cause) {
+          const reading = AbortSignal.any([signal, AbortSignal.timeout(4_000)]);
+          const journal = (id: string) =>
+            readControl(
+              'fixture-subagent-turn',
+              { id, inspect: true },
+              reading,
+            );
+          throw Error(
+            JSON.stringify({
+              rootRequests: rootTools.slice(rootRequests),
+              childCalls: childCalls.length,
+              firstCalls: childSkillCalls.size,
+              registeredChildren: children.size,
+              droppedTeamReads,
+              journal: await Promise.allSettled([
+                journal(id),
+                ...[...children.keys()].map(journal),
+              ]),
+              diagnostics: fixture.nativeDiagnostics(),
+            }),
+            { cause },
+          );
+        }
         const readTurn = () => {
           const toolCallId = expected?.persisted?.toolCallId();
           if (expected?.persisted && !toolCallId) return null;
@@ -1462,17 +1631,30 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }),
             `Root model calls: ${rootTools.length}, registered children: ${children.size}, child model calls: ${childCalls.length}`,
           ).resolves.toBe(expected.value);
-        if (terminalReason !== 'aborted' && (!expected || expected.persisted))
-          await Promise.race([
-            expect.poll(readTurn, { timeout: 8_000 }).toMatchObject({
-              reason: { kind: terminalReason },
-              reply:
-                terminalReason === 'completed'
-                  ? (expected?.persisted?.reply ?? ordinaryReply)
-                  : null,
-            }),
-            error.promise,
-          ]);
+        if (terminalReason !== 'aborted' && (!expected || expected.persisted)) {
+          try {
+            await Promise.race([
+              expect.poll(readTurn, { timeout: 8_000 }).toMatchObject({
+                reason: { kind: terminalReason },
+                reply:
+                  terminalReason === 'completed'
+                    ? (expected?.persisted?.reply ?? ordinaryReply)
+                    : null,
+              }),
+              error.promise,
+            ]);
+          } catch (cause) {
+            const journal = await readControl(
+              'fixture-subagent-turn',
+              { id, inspect: true },
+              signal,
+            );
+            throw new Error(
+              `Missing turn result for ${ack.messageId}: ${JSON.stringify(journal)}`,
+              { cause },
+            );
+          }
+        }
         expect(
           rootTools.length > rootRequests,
           JSON.stringify({
@@ -1659,7 +1841,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         where c.person_id=${user}
           and c.binding->'native'->>'parentSessionId'=${root.nativeSessionId}
         order by a.id`;
-      expect(bills).toHaveLength(assignments.length);
+      expect(bills).toHaveLength(assignments.length * 2);
       for (const { receipt } of bills)
         expect(receipt).toMatchObject({
           dispatchObserved: true,
@@ -1758,7 +1940,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const restoredChild = childCalls.filter(
         ({ native }) => native.sessionId === reinstallation.childId,
       );
-      expect(restoredChild).toHaveLength(2);
+      expect(restoredChild).toHaveLength(3);
       expect(
         await db`select origin->'source' source from allrice_d_entry_business_run_origins
           where run_id=${restoredChild[0]!.execution.runId}`,
@@ -1909,6 +2091,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           })),
         ]);
       }
+      expect(
+        await readControl(
+          'fixture-subagent-turn',
+          { id, messageId: canceled },
+          signal,
+        ),
+      ).toBeNull();
     } finally {
       try {
         for (const close of cleanup.reverse()) await close();
@@ -2052,17 +2241,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await ctx.plugin(AgentRegistry);
       await ctx.plugin(jsonl, { root, compression: 'none' });
       await ctx.plugin(SessionStore);
-      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SessionData).await();
+      await ctx.plugin(SessionProjectionRegistry).await();
+      await ctx.plugin(LocalFileSystem, { cwd: root });
+      await ctx.plugin(WorkingDirectory, { defaultDirectory: root });
       await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(ToolRuntime, {}).await();
+      await ctx.plugin(NativeTools).await();
       await ctx.plugin(LlmRuntime);
       await ctx.plugin(SkillRegistry);
       await ctx.plugin(AgentLoop, {});
       ctx.provide('shellEnv', { collect: () => ({}) });
       ctx.provide('sandboxPolicy', { resolve: () => ({ mode: 'read-only' }) });
-      ctx.provide('workingDirectory', {
-        ensure: async () => root,
-      } as unknown as Context['workingDirectory']);
       const bindings = new Map(
         [lead, member].map(({ binding }) => [binding.nativeSessionId, binding]),
       );

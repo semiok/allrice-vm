@@ -62,9 +62,9 @@ const installed =
   DSH_INSTALLED_DISTRIBUTION as typeof DSH_INSTALLED_DISTRIBUTION & {
     nativeSessionCompatibility?: unknown;
   };
-// The distribution generator copies the entire installed record into the
-// build. Cross-generation edges are added there after replay review. A release
-// with no such evidence has only same-generation compatibility.
+// The distribution generator carries the installed generation's reviewed
+// compatibility edges into the runtime. Each edge binds the replay evidence
+// to one profile and one direction between journal contracts.
 const reviewedContinuations = z
   .array(continuationReviewSchema)
   .parse(installed.nativeSessionCompatibility ?? []);
@@ -128,6 +128,33 @@ export function installedDshCompatibleBirths(
         ),
     ]),
   ];
+}
+
+/** Carry forward the historical 0235 cases and use the installed review matrix
+ * for the current generation. The caller still owns admission and grants. */
+export function nativeSessionVersionCompatible(
+  sql: postgres.ISql,
+  origin: postgres.PendingQuery<postgres.Row[]>,
+  manifest: postgres.PendingQuery<postgres.Row[]>,
+) {
+  const compatibleBirths = sql.array(
+    installedDshCompatibleBirths('restricted'),
+  );
+  return sql`
+    (allrice_native_session_version_compatible(${origin}, ${manifest}) or coalesce(
+      (${origin})->>'schemaVersion' = '2'
+      and (${origin})->>'contextKind' = 'chat'
+      and (${origin})#>>'{sourcePolicy,family}' = ${employeeExecutionSourceFamily}
+      and (${origin})->>'distributionGeneration' = any(${compatibleBirths}::text[])
+      and (${manifest})->>'schemaVersion' = '2'
+      and (${manifest})#>>'{runtimePolicy,harness}' = 'dsh'
+      and (
+        (${manifest})->'runtimePackage' = 'null'::jsonb or (
+          (${manifest})#>>'{runtimePackage,schemaVersion}' in ('1','2','3')
+          and (${manifest})#>>'{runtimePackage,runtimeManifest,distributionGeneration}' = ${newNativeGeneration}
+        )
+      ), false
+    ))`;
 }
 
 import { nativeRootDigest } from './native-identity-digest.ts';

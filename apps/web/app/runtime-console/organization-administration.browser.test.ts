@@ -86,8 +86,8 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
         ?.match(/fixture_session=([^;]+)/)?.[1];
       return token ? authenticateSession(token) : null;
     });
-    const require = createRequire(import.meta.url),
-      { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const built = await build({
       absWorkingDir: process.cwd(),
       entryPoints: ['apps/web/test/organization-administration-page.tsx'],

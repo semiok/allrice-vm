@@ -158,7 +158,7 @@ it.each([
 
       if (tail === '' && !relay) {
         const ownedState = structuredClone(
-          f.ctx.sessionProjections.checkpoint(f.root.session),
+          f.root.session.readonlyView().getStates(),
         );
         const nativeNotices = f.notices.length;
         // Mutate only a detached read cut; the production Host/journal remains intact.
@@ -360,9 +360,7 @@ it.each([
             .map((b) => b.text)
             .join(''),
         ).toBe('');
-        expect(f.ctx.sessionProjections.checkpoint(f.root.session)).toEqual(
-          ownedState,
-        );
+        expect(f.root.session.readonlyView().getStates()).toEqual(ownedState);
         expect(f.root.session.snapshotEvents()).toEqual(events);
         expect(f.notices).toHaveLength(nativeNotices);
       }

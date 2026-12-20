@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { build, type Loader, type PluginBuild } from 'esbuild';
+import type { Loader, PluginBuild } from 'esbuild';
+import { build } from './esbuild-browser-fixture';
 import { createLegacySidebarSnapshot } from './legacy-sidebar-baseline';
 
 export const panelsRev2Head = '4c2e1069e087e645365100850756afe742c35e3d';

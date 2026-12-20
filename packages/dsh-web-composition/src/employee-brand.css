@@ -61,3 +61,9 @@ html:has(> head > style[data-allrice-employee-sidebar])
   span:empty:has(+ [data-presented-files-row]) {
   display: none;
 }
+/* Employee session actions already have dedicated AllRice owners. */
+.allrice-employee-profile
+  header[data-window-drag]
+  button[data-context-menu-trigger] {
+  display: none;
+}

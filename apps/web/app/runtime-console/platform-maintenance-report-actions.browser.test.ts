@@ -10,8 +10,8 @@ const suite =
     : describe.skip;
 suite('report repair authorization browser boundary', () => {
   it('recovers a lost one-time authorization, preserves report-only mode, and only offers revoke/read-only CI controls', async () => {
-    const require = createRequire(import.meta.url),
-      { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const built = await build({
       entryPoints: ['apps/web/test/platform-maintenance-actions-page.tsx'],
       bundle: true,

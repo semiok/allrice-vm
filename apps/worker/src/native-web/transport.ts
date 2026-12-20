@@ -12,6 +12,9 @@ import {
   accountAttachmentBinary,
   accountAttachmentMaxBytes,
   accountPreviewMaxBytes,
+  accountPromptImageBytes,
+  ImageMediaTypeSchema,
+  type AccountAttachmentQuery,
 } from '@allrice/contracts';
 import WebSocket from 'ws';
 import type {
@@ -38,7 +41,7 @@ export const nativeFullSessionCatalogByteLimit = bufferLimits.MAX_LENGTH;
 const nativeActivityHistoryByteLimit = 8 * 1024 * 1024;
 // Match the rc.2 HTTP bridge body budget for interactive schedule replies.
 export const nativePageRpcByteLimit = 300 * 1024 * 1024;
-const accountAttachmentReceipt = z.strictObject({
+const accountFileAttachmentReceipt = z.strictObject({
   ok: z.literal(true),
   value: z.strictObject({
     receiptId: z.uuid(),
@@ -46,6 +49,26 @@ const accountAttachmentReceipt = z.strictObject({
       attachmentId: z.string().regex(/^sha256:[0-9a-f]{64}$/),
       name: z.string().min(1).max(255),
       bytes: z.int().nonnegative().max(accountAttachmentMaxBytes),
+    }),
+  }),
+});
+const accountImageAttachmentReceipt = z.strictObject({
+  ok: z.literal(true),
+  value: z.strictObject({
+    receiptId: z.uuid(),
+    image: z.strictObject({
+      attachmentId: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+      mediaType: ImageMediaTypeSchema,
+      name: z.string().min(1).max(255).optional(),
+      bytes: z.int().positive().max(accountPromptImageBytes),
+      width: z.int().positive(),
+      height: z.int().positive(),
+      originalDimensions: z
+        .strictObject({
+          width: z.int().positive(),
+          height: z.int().positive(),
+        })
+        .optional(),
     }),
   }),
 });
@@ -58,7 +81,7 @@ const nativeUnaryByteLimits: Partial<Record<NativeOwnedUnary, number>> = {
 
 export type NativeOwnedUnary =
   | 'session/create'
-  | 'session/modelCatalog'
+  | 'models/catalog'
   | 'session/list'
   | 'session/projections'
   | 'workspace/create'
@@ -66,8 +89,8 @@ export type NativeOwnedUnary =
   | 'terminal/list'
   | 'schedule/catalog'
   | 'schedule/history'
-  | 'schedule/update'
-  | 'schedule/delete';
+  | 'schedule/edit'
+  | 'schedule/view';
 
 export type NativeWebSocketTiming = {
   connectedMs: number;
@@ -472,11 +495,7 @@ export function nativeWebTransport(
     readExact,
     async uploadAccountAttachment(
       secret: string,
-      input: {
-        sessionId: string;
-        operationId: string;
-        name?: string | undefined;
-      },
+      input: AccountAttachmentQuery & { operationId: string },
       body: AccountAttachmentBody,
       caller: AbortSignal,
     ) {
@@ -494,6 +513,7 @@ export function nativeWebTransport(
         sessionId: input.sessionId,
         operationId: input.operationId,
         ...(input.name !== undefined && { name: input.name }),
+        ...(input.mediaType !== undefined && { mediaType: input.mediaType }),
       }).toString();
       const intake = new AbortController();
       const { data } = await readOwned(url, caller, {
@@ -523,9 +543,11 @@ export function nativeWebTransport(
         },
       });
       try {
-        const value = accountAttachmentReceipt.parse(
-          JSON.parse(data.toString('utf8')),
-        );
+        const receipt =
+          input.mediaType === undefined
+            ? accountFileAttachmentReceipt
+            : accountImageAttachmentReceipt;
+        const value = receipt.parse(JSON.parse(data.toString('utf8')));
         logAccountAttachment(input.operationId, 'worker-guest', 200);
         return value;
       } catch {

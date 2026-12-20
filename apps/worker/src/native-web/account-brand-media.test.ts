@@ -1,3 +1,11 @@
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../../test/native-tool-call.fixture.js';
+import {
+  createFixtureSession,
+  provideFixtureSessionQuery,
+} from '../../test/native-session.fixture.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { URL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -29,14 +37,13 @@ import {
 import { createScope } from '@deepseek-ai/dsh-scope';
 import SessionStore, {
   appendPluginRecord,
-  SessionId,
-  type SessionSeq,
-} from '@deepseek-ai/dsh-session';
+} from '@deepseek-ai/dsh-session-store';
+import { SessionId, type SessionSeq } from '@deepseek-ai/dsh-session';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
+import SessionProjections from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
-import SystemPrompt, {
-  joinContextSections,
-} from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools';
+import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
+import { defineTool } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import { installAccountEmployeeToolGuard } from './account-employee-tool-guard.js';
@@ -53,6 +60,12 @@ import {
   createAccountBrandMedia,
   projectAccountBrandMediaRequest,
 } from './account-brand-media.js';
+
+async function loadFixtureSessionServices(ctx: Context) {
+  await ctx.plugin(SessionStore);
+  await ctx.plugin(SessionData);
+  await ctx.plugin(SessionProjections);
+}
 
 const wire = brandMediaTools[0].dshWireName;
 const { skillName } = accountBrandMediaDescriptor;
@@ -147,15 +160,17 @@ it.for([
   async (turnKind) => {
     const ctx = new Context();
     const lifetime = new AbortController();
-    await ctx.plugin(SessionStore);
-    const session = ctx.sessions.create(SessionId('memory-replay'), {
-      ...(turnKind === 'subagent' && {
-        meta: { parentSession: SessionId('parent'), origin: 'subagent' },
-      }),
-    });
-    ctx.provide('sessionController', {
-      inspect: async () => ({ events: session.snapshotEvents() }),
-    } as unknown as Context['sessionController']);
+    await loadFixtureSessionServices(ctx);
+    const session = await createFixtureSession(
+      ctx,
+      SessionId('memory-replay'),
+      {
+        ...(turnKind === 'subagent' && {
+          meta: { parentSession: SessionId('parent'), origin: 'subagent' },
+        }),
+      },
+    );
+    provideFixtureSessionQuery(ctx);
     const agent = { id: session.id, session } as Agent;
     const grant = vi.fn(async () => null);
     const read = vi.fn();
@@ -297,19 +312,21 @@ it.for([
 
 it('registers the original rc.2 tool and Skill only in the authorized employee scope', async () => {
   const ctx = new Context();
-  await ctx.plugin(ToolRuntime, {});
-  await ctx.plugin(SkillRegistry, {});
-  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(SessionStore).await();
+  await loadFixtureToolRuntime(ctx);
+  provideFixtureSessionQuery(ctx);
+  await ctx.plugin(SkillRegistry, {}).await();
   const lifetime = new AbortController();
-  function employee(name: string) {
-    const agent = { id: SessionId(name) } as Agent;
+  async function employee(name: string) {
+    const session = await createFixtureSession(ctx, SessionId(name));
+    const agent = { id: session.id, session } as Agent;
     Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
     return agent;
   }
-  const a = employee('brand-a');
-  const b = employee('brand-b');
-  const resumed = employee('resumed-brand-a');
-  const cold = employee('cold-brand-a');
+  const a = await employee('brand-a');
+  const b = await employee('brand-b');
+  const resumed = await employee('resumed-brand-a');
+  const cold = await employee('cold-brand-a');
   Object.defineProperty(cold, 'session', {
     value: {
       requestHeader: () => ({ tools: [ctx.tools.get(wire, a)] }),
@@ -399,7 +416,7 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     );
     expect(() => brand.assertVocationalAllowed(a, signal)).not.toThrow();
     const invalid = await brand.execute(a, signal, signal, () =>
-      ctx.tools.execute({
+      executeNativeTool(ctx.tools, {
         agent: a,
         signal,
         name: wire,
@@ -418,7 +435,7 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
     });
     expect(read).not.toHaveBeenCalled();
     const received = await brand.execute(a, signal, signal, () =>
-      ctx.tools.execute({
+      executeNativeTool(ctx.tools, {
         agent: a,
         signal,
         name: wire,
@@ -479,10 +496,6 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
       ],
       source: { provider: 'openai', model: 'placeholder' },
     });
-    const inspect = vi.fn(async () => ({ events: [] }));
-    ctx.provide('sessionController', {
-      inspect,
-    } as unknown as Context['sessionController']);
     grant = newGrant;
     await brand.observe(a, signal);
     const replay = await brand.prepare(
@@ -574,16 +587,17 @@ it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
       expect(outgoing).toEqual(visible);
     };
     const ctx = new Context();
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionStore);
-    const session = ctx.sessions.create(SessionId('brand-conversation'), {});
+    await loadFixtureSessionServices(ctx);
+    await loadFixtureToolRuntime(ctx);
+    await ctx.plugin(SkillRegistry, {}).await();
+    const session = await createFixtureSession(
+      ctx,
+      SessionId('brand-conversation'),
+      {},
+    );
     const agent = { id: session.id, session } as Agent;
     Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
-    ctx.provide('sessionController', {
-      inspect: async () => ({ events: session.snapshotEvents() }),
-    } as unknown as Context['sessionController']);
+    provideFixtureSessionQuery(ctx);
     const lifetime = new AbortController();
     const input = (text: string) =>
       createUserMessage({
@@ -646,7 +660,7 @@ it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
           accountBrandMediaDescriptor.readTool,
           ...[
             'schedule_create',
-            'schedule_update',
+            'schedule_edit',
             'schedule_list',
             'web_search',
           ].map((name) => ({ name, description: name, parameters: {} })),
@@ -855,7 +869,7 @@ it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
         const transfers = [
           'web_search',
           'schedule_create',
-          'schedule_update',
+          'schedule_edit',
           DEntryDelegationToolName,
           'subagent',
         ];
@@ -865,7 +879,10 @@ it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
             const definition = defineTool({
               name,
               description: name,
-              parameters: {},
+              parameters:
+                name === 'schedule_create'
+                  ? { target: { type: 'string', required: true } }
+                  : {},
               output: {
                 schema: { type: 'string' },
                 render: (_args, text) => [{ type: 'text', text }],
@@ -888,10 +905,11 @@ it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
           lifetime: lifetime.signal,
         });
         const attempt = (name: string, phase: string, signal: AbortSignal) =>
-          ctx.tools.execute({
+          executeNativeTool(ctx.tools, {
             agent,
             name,
-            arguments: {},
+            arguments:
+              name === 'schedule_create' ? { target: 'this_session' } : {},
             callId: `${phase}:${name}` as ToolCallId,
             signal,
           });
@@ -1039,11 +1057,14 @@ it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
 const sourceKinds = ['user', 'reminder', 'plain reminder'] as const;
 it.each(sourceKinds)('checks BrandMedia sources (%s)', async (mode) => {
   const ctx = new Context();
-  await ctx.plugin(ToolRuntime, {});
-  await ctx.plugin(SkillRegistry, {});
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(SessionStore);
-  const session = ctx.sessions.create(SessionId('ordinary-before-brand'), {});
+  await loadFixtureSessionServices(ctx);
+  await loadFixtureToolRuntime(ctx);
+  await ctx.plugin(SkillRegistry, {}).await();
+  const session = await createFixtureSession(
+    ctx,
+    SessionId('ordinary-before-brand'),
+    {},
+  );
   const agent = { id: session.id, session } as Agent;
   Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
   ctx.provide('sessionController', {
@@ -1481,9 +1502,10 @@ it('withholds BrandMedia-derived history through native compaction and pruning',
   expect(output.messages).toEqual([goal, currentCall, currentReminder]);
 
   const ctx = new Context();
-  await ctx.plugin(SessionStore);
+  await loadFixtureSessionServices(ctx);
   try {
-    const session = ctx.sessions.create(
+    const session = await createFixtureSession(
+      ctx,
       SessionId('protected-tool-history'),
       {},
     );

@@ -1,3 +1,7 @@
+import {
+  isDirectCreator,
+  isLiveDirectSubagent,
+} from './account-capabilities/subagent-policy.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -284,6 +288,7 @@ type Activation = {
   activationView?: GoalView;
   tools?: {
     turn: number;
+    admitted: boolean;
     definitions: Map<string, ToolDefinition>;
     close(): Promise<void>;
   };
@@ -504,7 +509,7 @@ export async function loadAccountGoalTools(ctx: Context, cliPath: string) {
     apply(
       ctx: Context,
       config: { blockedAfterConsecutiveRounds: number },
-    ): void;
+    ): Promise<void>;
   } = await import(pathToFileURL(goalPath).href);
   const scopes: { createScope: typeof createScope } = await import(
     pathToFileURL(cli.resolve('@deepseek-ai/dsh-scope')).href
@@ -531,7 +536,7 @@ export async function loadAccountGoalTools(ctx: Context, cliPath: string) {
       getSectionOrder: () => 0,
     },
   });
-  native.apply(scope, { blockedAfterConsecutiveRounds: 3 });
+  await native.apply(scope, { blockedAfterConsecutiveRounds: 3 });
   const read = collected.get('get_goal');
   const update = collected.get('update_goal');
   if (!read || !update) throw denied();
@@ -574,7 +579,6 @@ export function installAccountGoalGuest(
     Agent,
     { turn: number; messages: UserMessage[] }
   >();
-  const assembling = new AsyncLocalStorage<Agent>();
 
   function requireScope(scope: DEntryGoalScope) {
     if (
@@ -631,6 +635,7 @@ export function installAccountGoalGuest(
       agent.status !== 'running' ||
       currentActivation(agent.id) !== state ||
       state.stop.signal.aborted ||
+      !state.tools?.admitted ||
       !mutation ||
       goal?.activation !== 'armed' ||
       goal.id !== mutation.goalId ||
@@ -648,7 +653,10 @@ export function installAccountGoalGuest(
     const installed = state.tools;
     if (installed && (turn === undefined || turn === installed.turn)) {
       state.tools = undefined;
-      state.toolDisposal = installed.close();
+      state.toolDisposal = Promise.all([
+        state.toolDisposal,
+        installed.close(),
+      ]).then(() => undefined);
       void state.toolDisposal.catch(() => {
         state.joinUnconfirmed = true;
       });
@@ -656,10 +664,10 @@ export function installAccountGoalGuest(
     return state.toolDisposal;
   }
 
-  async function mountTools(state: Activation, agent: Agent, turn: number) {
+  function mountTools(state: Activation, agent: Agent, turn: number) {
     const native = input.tools;
     if (!native) return;
-    await releaseTools(state);
+    void releaseTools(state);
     const install = new Map<string, ToolDefinition>();
     const toolScope = native.toolScope(agent);
     const unregister: (() => void)[] = [];
@@ -737,6 +745,7 @@ export function installAccountGoalGuest(
         );
       },
     };
+    state.tools = { turn, admitted: false, definitions: install, close };
     try {
       const registry = toolScope.ctx.get('tools');
       if (!registry) throw denied();
@@ -747,11 +756,8 @@ export function installAccountGoalGuest(
         if (!installed) throw denied();
         install.set(tool.name, installed);
       }
-      state.tools = { turn, definitions: install, close };
     } catch (error) {
-      await close().catch(() => {
-        state.joinUnconfirmed = true;
-      });
+      void releaseTools(state, turn);
       throw error;
     }
   }
@@ -865,13 +871,14 @@ export function installAccountGoalGuest(
     return command;
   }
 
-  function family(agent: Agent | undefined) {
+  function family(agent: Agent | undefined, preparing = false) {
     while (agent) {
       const state = currentActivation(agent.id);
       if (state?.agent === agent) return state;
       const parentId = agent.session.header.parentSession;
       const parent = parentId && ctx.agents.get(parentId);
-      if (!parent || !ctx.agents.isOwnedBy(agent.id, parent)) break;
+      const provesParent = preparing ? isDirectCreator : isLiveDirectSubagent;
+      if (!parent || !provesParent(ctx, agent, parent)) break;
       agent = parent;
     }
   }
@@ -936,10 +943,24 @@ export function installAccountGoalGuest(
   ctx.on(
     'agent/inbox/claimed',
     ({ agent, message, turn }) => {
-      if (!input.tools || currentActivation(agent.id)?.agent !== agent) return;
+      const state = currentActivation(agent.id);
+      if (!input.tools || state?.agent !== agent) return;
       const claim = proposed.get(agent);
       if (claim?.turn === turn) claim.messages.push(message);
       else proposed.set(agent, { turn, messages: [message] });
+      const { source } = message;
+      const goal = state.activationView;
+      if (
+        goal !== undefined &&
+        source.kind === 'goal' &&
+        source.goalId === goal.id &&
+        source.revision === goal.revision &&
+        !state.stop.signal.aborted &&
+        state.tools?.turn !== turn
+      )
+        // RC.4 captures ToolStep synchronously after the inbox claim. Stage
+        // definitions for this activation, then admit them in assembly.
+        mountTools(state, agent, turn);
     },
     global,
   );
@@ -947,13 +968,7 @@ export function installAccountGoalGuest(
     'system-prompt/assemble',
     async (_original, context, next) => {
       const agent = ctx.agents.currentInitiator();
-      if (
-        !agent ||
-        context.scope !== agent ||
-        !context.signal ||
-        assembling.getStore() === agent
-      )
-        return next();
+      if (!agent || context.scope !== agent || !context.signal) return next();
       const claim = proposed.get(agent);
       if (!claim) return next();
       proposed.delete(agent);
@@ -961,19 +976,26 @@ export function installAccountGoalGuest(
         ({ source }) => source.kind === 'goal',
       );
       const [message] = goals;
+      const state = currentActivation(agent.id);
+      if (state?.agent !== agent) return next();
       if (
         !message ||
         goals.length !== 1 ||
-        claim.messages.some((item) => item !== message && !contextInput(item))
-      )
+        claim.messages.some(
+          (item) => item !== message && !contextInput(item),
+        ) ||
+        !(await state.ready.promise)
+      ) {
+        if (!state.tools?.admitted)
+          await releaseTools(state, claim.turn)?.catch(() => {});
         return next();
-      const state = currentActivation(agent.id);
-      if (state?.agent !== agent || !(await state.ready.promise)) return next();
-      const mutation = state?.acceptedMutation;
+      }
+      const mutation = state.acceptedMutation;
       const goal = ctx.goals.get(agent);
+      const tools = state.tools;
       if (
-        state?.agent !== agent ||
         !mutation ||
+        tools?.turn !== claim.turn ||
         goal?.activation !== 'armed' ||
         goal.id !== mutation.goalId ||
         goal.revision !== mutation.revision ||
@@ -981,8 +1003,10 @@ export function installAccountGoalGuest(
         !sameRoundSource(message, mutation) ||
         message.source.round !== goal.roundsStarted + 1 ||
         message.source.round > mutation.maxRounds
-      )
+      ) {
+        await releaseTools(state, claim.turn)?.catch(() => {});
         return next();
+      }
       const signal = AbortSignal.any([
         context.signal,
         state.stop.signal,
@@ -991,19 +1015,15 @@ export function installAccountGoalGuest(
       try {
         await input.authorizeRound(state.scope, signal);
         signal.throwIfAborted();
-        if (currentActivation(agent.id) !== state) throw denied();
-        await mountTools(state, agent, claim.turn);
-        signal.throwIfAborted();
+        if (currentActivation(agent.id) !== state || state.tools !== tools)
+          throw denied();
+        tools.admitted = true;
       } catch {
         await releaseTools(state, claim.turn)?.catch(() => {});
         return next();
       }
       try {
-        const prompt = ctx.get('systemPrompt');
-        if (!prompt) throw denied();
-        // rc.2 snapshots the registry before its assemble waterfall. Build
-        // the native assembly once with the now-authorized definitions.
-        return await assembling.run(agent, () => prompt.assemble(context));
+        return await next();
       } catch (error) {
         await releaseTools(state, claim.turn)?.catch(() => {});
         throw error;
@@ -1014,7 +1034,7 @@ export function installAccountGoalGuest(
   ctx.on(
     'agent/created',
     ({ agent }) => {
-      const state = family(agent);
+      const state = family(agent, true);
       if (state && state.agent !== agent) {
         state.childRegistrations.add(agent.id);
         state.stop.signal.throwIfAborted();
@@ -1025,11 +1045,16 @@ export function installAccountGoalGuest(
   );
   ctx.on(
     'subagent/start',
-    function ({ id, runId, local }) {
+    function ({ id, runId, local, parentSessionId }) {
       // The native SDK uses the same carrier to recover the actual delegating
       // Agent, including external runs which have no Agent in the registry.
       const parent = input.carrierKeyOf(this) as Agent | undefined;
-      if (!parent || ctx.agents.get(parent.id) !== parent) return;
+      if (
+        !parent ||
+        parent.id !== parentSessionId ||
+        ctx.agents.get(parent.id) !== parent
+      )
+        return;
       const activation = family(parent);
       if (local) activation?.childRegistrations.delete(id);
       childRuns.set(runId, { id, parent, activation });
@@ -1180,7 +1205,7 @@ export function installAccountGoalGuest(
       if (
         active.aborted ||
         currentActivation(agent.id) !== state ||
-        (input.tools && state.tools?.turn !== turn)
+        (input.tools && (state.tools?.turn !== turn || !state.tools.admitted))
       ) {
         await releaseTools(state, turn)?.catch(() => {});
         return refuse();
@@ -1511,19 +1536,28 @@ export function installAccountGoalGuest(
 
   function drainGoalChildren(state: Activation, agent: Agent) {
     const subagents = ctx.get('subagents');
-    const children = [...childRuns.values()]
-      .filter((child) => child.parent === agent && child.activation === state)
-      .map(({ id }) => id);
-    if (subagents && children.length && !state.childDrain) {
-      // Native selected release joins those subtrees without closing future
-      // delegation on the parent Agent after this Goal is gone.
-      state.childDrain = subagents.drainChildren(agent, children);
-      // rc.2 removes a resident child after failed handle disposal too.
-      // Keep the first unknown join even after the registry entry disappears.
-      void state.childDrain.catch(() => {
-        state.joinUnconfirmed = true;
-      });
-    }
+    const children = [...childRuns.values()].filter(
+      (child) => child.activation === state && child.parent === agent,
+    );
+    if (!subagents || !children.length || state.childDrain) return;
+    state.childDrain = (async () => {
+      // The native root stays available for later turns. Cancel only the
+      // exact live Goal-owned children, then join native settlement.
+      for (const { id, parent } of children) {
+        const child = ctx.agents.get(id);
+        if (!child) continue;
+        if (
+          !isLiveDirectSubagent(ctx, child, parent) ||
+          subagents.rootOf(child) !== agent
+        )
+          throw denied();
+        child.cancel({ kind: 'parent' });
+      }
+      await subagents.waitForTreeWork(agent);
+    })();
+    void state.childDrain.catch(() => {
+      state.joinUnconfirmed = true;
+    });
   }
 
   function childJoinConfirmed(state: Activation, agent: Agent) {
@@ -1605,7 +1639,7 @@ export function installAccountGoalGuest(
         const agent = ownAgent(retiring);
         await Promise.all([agent.whenIdle(), retiring.childDrain]);
         const subagents = ctx.get('subagents');
-        await subagents?.waitForChildren(agent);
+        await subagents?.waitForTreeWork(agent);
         // The native idle observation leaves parked children resident.
         // Join their exact handles before issuing an A4 release receipt.
         drainGoalChildren(retiring, agent);
@@ -1719,7 +1753,9 @@ export function installAccountGoalGuest(
     planCommand,
     toolDefinition(agent: Agent, name: string) {
       const state = currentActivation(agent.id);
-      return state?.agent === agent && !state.stop.signal.aborted
+      return state?.agent === agent &&
+        state.tools?.admitted &&
+        !state.stop.signal.aborted
         ? state.tools?.definitions.get(name)
         : undefined;
     },

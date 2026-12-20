@@ -1,3 +1,4 @@
+import { dEntryProfileArtifactEntry } from '@allrice/contracts';
 import type { InvocationDescriptor } from '@deepseek-ai/dsh-typert-protocol';
 import { expect, it } from 'vitest';
 import { z } from 'zod';
@@ -200,6 +201,83 @@ it('allows inventories and ordinary settings through the same native boundary', 
       ),
     ).toBe(native);
   }
+});
+
+it('admits audited presentation mutations without opening other settings writes', () => {
+  const theme = {
+    ns: 'ui-theme',
+    ops: [{ op: 'set', path: ['fontSize'], value: 18 }],
+  };
+  const invoke = (
+    method: string,
+    args: typeof theme,
+    providers = new Set<string>(),
+  ) =>
+    requirePageNativeMethod(
+      { get: () => descriptor('settings', method) },
+      `settings/${method}`,
+      'unary',
+      args,
+      providers,
+    );
+  expect(invoke('mutate', theme).method).toBe('mutate');
+  for (const method of ['replace', 'update'])
+    expect(() => invoke(method, theme)).toThrow('此操作由平台管理');
+  expect(() => invoke('mutate', theme, new Set(['ui-theme']))).toThrow(
+    '此操作由平台管理',
+  );
+  expect(() =>
+    invoke('mutate', {
+      ...theme,
+      ops: [{ op: 'set', path: ['fontSize'], value: 100 }],
+    }),
+  ).toThrow('此操作由平台管理');
+  expect(() =>
+    requirePageNativeMethod(
+      { get: () => descriptor('settings', 'mutate') },
+      'settings/mutate',
+      'unary',
+      {
+        ns: 'ui-conversation',
+        ops: [{ op: 'set', path: ['busyEnter'], value: 'steer' }],
+      },
+      new Set(),
+    ),
+  ).toThrow('此操作由平台管理');
+});
+
+it('retains every code identity and unadmitted config value in profile attestation', () => {
+  const entry = {
+    id: '@deepseek-ai/dsh-client-ui-theme',
+    url: 'plugins/??@deepseek-ai/dsh-client-ui-theme/client.js&rev=4dcde001',
+    rev: '4dcde001',
+    config: { fontSize: 15, exportedTenantSettings: true },
+  };
+  const compare = dEntryProfileArtifactEntry(entry);
+  expect(compare).toEqual({
+    ...entry,
+    config: { exportedTenantSettings: true },
+  });
+  expect(
+    dEntryProfileArtifactEntry({
+      ...entry,
+      config: { ...entry.config, fontSize: 18 },
+    }),
+  ).toEqual(compare);
+  expect(
+    dEntryProfileArtifactEntry({
+      ...entry,
+      config: { ...entry.config, fontSize: 100 },
+    }),
+  ).not.toEqual(compare);
+  expect(dEntryProfileArtifactEntry({ ...entry, rev: '6d01e721' })).not.toEqual(
+    compare,
+  );
+  const unknown = {
+    ...entry,
+    id: '@deepseek-ai/dsh-client-ui-settings-agent-loop',
+  };
+  expect(dEntryProfileArtifactEntry(unknown)).toEqual(unknown);
 });
 
 it('keeps sensitive Host effects and file preview unavailable even when registered', () => {

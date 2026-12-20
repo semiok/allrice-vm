@@ -269,7 +269,13 @@ suite(
 
       // Use real wall time and the public daily rule. No clock/mutation/receipt
       // injection; at UTC midnight the next civil day is naturally selected.
-      const target = new Date(Math.ceil((Date.now() + 8_000) / 1_000) * 1_000);
+      // RC.4 retains a one-minute delivery floor across edits to the
+      // same target. Leave time for the edit and test a real eligible target.
+      const earliest = Math.max(
+        Date.now() + 8_000,
+        Date.parse(everyTask.lastDelivery!.deliveredAt) + 60_000,
+      );
+      const target = new Date(Math.ceil(earliest / 1_000) * 1_000);
       const rule = {
         kind: 'daily' as const,
         time: target.toISOString().slice(11, 19),

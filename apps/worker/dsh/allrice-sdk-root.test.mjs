@@ -11,12 +11,15 @@ import LlmRuntime, {
   LlmAdapter,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm';
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import SessionProjections from '@deepseek-ai/dsh-session-projection';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import Tools from '@deepseek-ai/dsh-tools';
+import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import FsLocal from '@deepseek-ai/dsh-fs-local';
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
@@ -57,16 +60,18 @@ async function host({ compaction = false } = {}) {
   for (const [plugin, config] of [
     [LlmRuntime],
     [SessionStore],
+    [SessionData],
     [SessionProjections],
     [SystemPrompt, {}],
     [FsLocal],
     [WorkingDirectory],
     [Tools, {}],
+    [NativeTools],
     [AgentRegistry],
     [AgentLoop, { agents: [] }],
     [JsonlPersistence, { root, compression: 'none' }],
   ])
-    await ctx.plugin(plugin, config);
+    await ctx.plugin(plugin, config).await();
   if (compaction) {
     await ctx.plugin(TokenMeter);
     await ctx.plugin(BasicCompaction, { auto: false });
@@ -99,7 +104,7 @@ it('materializes exactly one SDK-owned root concurrently without model input and
   ]);
   expect(a).toBe(b);
   expect(h.calls).toHaveLength(0);
-  expect(h.ctx.agents.roots()).toHaveLength(1);
+  expect(h.ctx.agents.list()).toHaveLength(1);
   await expect(h.server.ensureRoot('foreign-root')).rejects.toThrow(
     'HOST_SINGLE_ROOT_REQUIRED',
   );
@@ -136,7 +141,7 @@ it('missing historical state refuses resume and never opens an empty replacement
     h.server.ensureRoot('missing-history', { resumeOnly: true }),
   ).rejects.toMatchObject({ name: 'SessionPersistenceNotFoundError' });
   expect(h.calls).toHaveLength(0);
-  expect(h.ctx.agents.roots()).toHaveLength(0);
+  expect(h.ctx.agents.list()).toHaveLength(0);
   await expect(h.server.ensureRoot('missing-history')).rejects.toThrow(
     'INPUT_SESSION_NOT_LIVE',
   );
@@ -178,7 +183,7 @@ it('opening and close share one lifecycle fence and cannot publish a late ready 
   await closing;
   expect(h.server.phase).toBe('closed');
   expect(h.server.roots.size).toBe(0);
-  expect(h.ctx.agents.roots()).toHaveLength(0);
+  expect(h.ctx.agents.list()).toHaveLength(0);
   expect(h.calls).toHaveLength(0);
 });
 it('new V4 private facts survive actual SDK close and resume while malformed facts are refused', async () => {
@@ -273,7 +278,7 @@ it('concurrent cold recovery shares one SDK initialization and one managed root'
   barrier.release();
   const [a, b] = await Promise.all([first, second]);
   expect(a).toBe(b);
-  expect(h.ctx.agents.roots()).toHaveLength(1);
+  expect(h.ctx.agents.list()).toHaveLength(1);
   expect(h.calls).toHaveLength(0);
 });
 it.each(['close', 'shutdown'])(
@@ -299,7 +304,7 @@ it.each(['close', 'shutdown'])(
     expect(await outcome).toMatchObject({ message: 'SESSION_CLOSING' });
     await stop;
     expect(h.server.phase).toBe('closed');
-    expect(h.ctx.agents.roots()).toHaveLength(0);
+    expect(h.ctx.agents.list()).toHaveLength(0);
     expect(h.calls).toHaveLength(0);
     if (mode === 'shutdown')
       await expect(h.server.recoverRoot(id)).rejects.toThrow('SDK_ROOT_FAILED');
@@ -339,7 +344,7 @@ it('a close paused in receipt flush rejects compact before it can start maintena
   expect(h.calls).toHaveLength(0);
   release();
   await closing;
-  expect(h.ctx.agents.roots()).toHaveLength(0);
+  expect(h.ctx.agents.list()).toHaveLength(0);
 });
 
 it.each(['receipt', 'session'])(
@@ -373,7 +378,7 @@ it.each(['receipt', 'session'])(
     expect(failure.errors).toContain(receiptFailure);
     expect(sessionFlush).toHaveBeenCalled();
     expect(accounting).toHaveBeenCalledOnce();
-    expect(h.ctx.agents.roots()).toHaveLength(0);
+    expect(h.ctx.agents.list()).toHaveLength(0);
     expect((await readStoredDshSession(h.ctx, id)).events).toEqual(before);
     expect(h.server.phase).toBe('failed');
     // Teardown removed the native record; that cannot erase the failed ledger
@@ -419,7 +424,7 @@ it('an external close fences recovery while its preceding root drain is still pe
   await closing;
   expect(await outcome).toMatchObject({ message: 'SESSION_CLOSING' });
   expect(h.server.phase).toBe('closed');
-  expect(h.ctx.agents.roots()).toHaveLength(0);
+  expect(h.ctx.agents.list()).toHaveLength(0);
   expect(h.calls).toHaveLength(0);
 });
 
@@ -438,7 +443,7 @@ it('a fresh Host binds its recovery target before waiting on SDK initialization'
     name: 'SessionPersistenceNotFoundError',
   });
   expect(h.calls).toHaveLength(0);
-  expect(h.ctx.agents.roots()).toHaveLength(0);
+  expect(h.ctx.agents.list()).toHaveLength(0);
 });
 
 it('coverage uses adopted public metadata, survives native compaction and cold resume, and preserves separate reference context', async () => {

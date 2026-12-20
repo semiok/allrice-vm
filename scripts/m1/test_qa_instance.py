@@ -61,6 +61,7 @@ if command == 'git':
             sys.exit(44)
         release = Path(args[-2])
         (release / 'scripts/m1').mkdir(parents=True)
+        (release / 'package.json').write_text('{"engines":{"node":">=24.22.3"}}')
         if not os.environ.get('QA_TEST_MISSING_RICE'):
             (release / 'scripts/m1/rice-standard.json').write_text('{"version":"ref","toolNames":["memory.search"]}')
     elif 'worktree' in args and 'remove' in args:
@@ -254,7 +255,7 @@ class QaInstanceBuildIdentity(unittest.TestCase):
         Path(self.tmp, 'sitecustomize.py').write_text(SYSTEM_STUB)
         self.legacy_script = Path(self.tmp, 'legacy-qa-instance.py')
         self.legacy_script.write_text(LEGACY_QA)
-        node_bin = os.path.join(self.home, '.local/opt/node-22.23.2/bin')
+        node_bin = os.path.join(self.home, '.local/opt/node-24.22.3/bin')
         os.makedirs(node_bin)
         self.db_dir.mkdir()
         self.jobs.mkdir()
@@ -263,6 +264,10 @@ class QaInstanceBuildIdentity(unittest.TestCase):
             with open(path, 'w') as f:
                 f.write(COMMAND_STUB)
             os.chmod(path, 0o755)
+        legacy_bin = Path(self.home, '.local/opt/node-22.23.2/bin')
+        legacy_bin.mkdir(parents=True)
+        for name in ('createdb', 'dropdb', 'launchctl', 'psql'):
+            (legacy_bin / name).symlink_to(Path(node_bin) / name)
         # Keep the actual dispatch, locks, writes and plist generation. The
         # socket probe and launchctl are confined to host stubs.
         with open(os.path.join(HERE, 'qa-instance')) as f:
@@ -285,6 +290,7 @@ class QaInstanceBuildIdentity(unittest.TestCase):
             path = release / entry
             path.parent.mkdir(parents=True)
             path.touch()
+        (release / 'package.json').write_text('{"engines":{"node":">=24.22.3"}}')
         identity = release / '.local/dev-build-identity.json'
         identity.parent.mkdir()
         identity.write_text(json.dumps(dict(repository='semiok/allrice-vm', repositoryId=1469490636,
@@ -347,6 +353,7 @@ class QaInstanceBuildIdentity(unittest.TestCase):
             with (self.instance / (role + '.plist')).open('rb') as f:
                 plist = plistlib.load(f)
             self.assertEqual(plist['Label'], 'ai.bplabs.allrice40-qa-met-218-test-' + role)
+            self.assertEqual(plist['ProgramArguments'][0], self.home + '/.local/opt/node-24.22.3/bin/node')
             env = plist['EnvironmentVariables']
             envs[role] = env
             self.assertEqual(env['ALLRICE_DEV_MAINTENANCE_ENABLED'], '0')

@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
@@ -7,11 +8,17 @@ import { promisify } from 'node:util';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import { ToolCallId, createAssistantMessage } from '@deepseek-ai/dsh-llm';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import AgentRegistry from '@deepseek-ai/dsh-agent';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { createFixtureSession } from '../../test/native-session.fixture.js';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
+import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import { describe, expect, it, vi } from 'vitest';
 import { loadAccountEmployeeToolModules } from '../native-web/account-capabilities/registry.js';
 import { installAccountEmployeeTools } from '../native-web/account-employee-tool-guard.js';
@@ -33,7 +40,7 @@ it.runIf(process.platform === 'linux')(
     );
     const { stdout } = await promisify(execFile)(
       process.execPath,
-      ['--test', harness],
+      ['--test', '--test-reporter=tap', harness],
       {
         timeout: 10_000,
       },
@@ -324,8 +331,10 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
   it('blocks real dsh-tool-present ctx.fs probes with a uniform error across missing vs existing vs directory paths', async () => {
     const ctx = new Context();
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
 
     const fsSpy = {
       lstat: vi.fn(async () => ({ type: 'file' })),
@@ -379,7 +388,7 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
         '/work/employees/emp-b/subdir',
       ]) {
         results.push(
-          await ctx.tools.execute({
+          await executeNativeTool(ctx.tools, {
             agent,
             signal: new AbortController().signal,
             name: 'present',
@@ -420,13 +429,14 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
         'utf8',
       );
       const ctx = new Context();
-      await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
-      ctx.provide('sessionProjections', {
-        register: () => () => {},
-        stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
-      } as unknown as Context['sessionProjections']);
-      await ctx.plugin(SkillRegistry, {});
+      await ctx.plugin(SessionStore).await();
+      await ctx.plugin(SessionData).await();
+      await ctx.plugin(SessionProjectionRegistry).await();
+      await ctx.plugin(AgentRegistry).await();
+      await ctx.plugin(SystemPrompt, {}).await();
+      await ctx.plugin(ToolRuntime, {}).await();
+      await ctx.plugin(NativeTools).await();
+      await ctx.plugin(SkillRegistry, {}).await();
       const lifetime = new AbortController();
       const employeeInstanceId = randomUUID();
       const nativeSessionId = randomUUID();
@@ -448,19 +458,30 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
         },
       } satisfies DEntryEmployeeSessionBinding;
       const appended: Array<{ type: string; data: unknown }> = [];
-      const session = {
-        id: nativeSessionId,
-        seq: 1,
-        header: { id: nativeSessionId, cwd: parent },
-        append: vi.fn((type: string, data: unknown) => {
-          appended.push({ type, data });
-        }),
-      };
+      const session = await createFixtureSession(
+        ctx,
+        SessionId(nativeSessionId),
+        { meta: { cwd: parent } },
+      );
+      session.append('turn/start', { turn: 1 });
       const agent = {
-        id: nativeSessionId,
+        id: session.id,
         options: {},
+        ctx,
         session,
       } as unknown as Agent;
+      ctx.effect(() => ctx.agents.enter(agent));
+      ctx.on(
+        'session/event',
+        (subject, event: { type: string; data: unknown }) => {
+          if (
+            subject.id === session.id &&
+            event.type === 'deliverables/presented'
+          )
+            appended.push(event);
+        },
+        { global: true },
+      );
 
       ctx.provide('shellEnv', { collect: () => ({}) });
       ctx.provide('workingDirectory', {
@@ -473,14 +494,6 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
         ask: vi.fn(),
         askTimed: vi.fn(),
       } as unknown as Context['userQuestions']);
-      ctx.provide(
-        'agents',
-        new Map([[session.id, agent]]) as unknown as Context['agents'],
-      );
-      ctx.provide(
-        'sessions',
-        new Map([[session.id, session]]) as unknown as never,
-      );
       ctx.provide('fs', {
         lstat: async (p: string) => {
           const s = await stat(p, { bigint: true }).catch(() => undefined);
@@ -501,37 +514,39 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
       const modules = await loadAccountEmployeeToolModules(
         import.meta.filename,
       );
-      await ctx.plugin({
-        inject: ['tools'],
-        async apply(scope) {
-          await installAccountEmployeeTools(scope, {
-            modules,
-            linux: { run: vi.fn() },
-            writes: {
-              register: vi.fn(async () => {}),
-              finish: vi.fn(async () => {}),
-            },
-            plugins: [
-              { name: '@deepseek-ai/dsh-tool-bash' },
-              {
-                name: '@deepseek-ai/dsh-tool-todo',
-                config: { allowParallelInProgress: true },
+      await ctx
+        .plugin({
+          inject: ['tools'],
+          async apply(scope) {
+            await installAccountEmployeeTools(scope, {
+              modules,
+              linux: { run: vi.fn() },
+              writes: {
+                register: vi.fn(async () => {}),
+                finish: vi.fn(async () => {}),
               },
-              { name: '@deepseek-ai/dsh-tool-schedule' },
-              { name: '@deepseek-ai/dsh-tool-skill' },
-              {
-                name: '@deepseek-ai/dsh-tool-present',
-                config: { maxFiles: 4 },
-              },
-            ],
-            lifetime: lifetime.signal,
-            readCurrent: async () => ({
-              binding,
-              revoked: sessionRevoked.signal,
-            }),
-          });
-        },
-      });
+              plugins: [
+                { name: '@deepseek-ai/dsh-tool-bash' },
+                {
+                  name: '@deepseek-ai/dsh-tool-todo',
+                  config: { allowParallelInProgress: true },
+                },
+                { name: '@deepseek-ai/dsh-tool-schedule' },
+                { name: '@deepseek-ai/dsh-tool-skill' },
+                {
+                  name: '@deepseek-ai/dsh-tool-present',
+                  config: { maxFiles: 4 },
+                },
+              ],
+              lifetime: lifetime.signal,
+              readCurrent: async () => ({
+                binding,
+                revoked: sessionRevoked.signal,
+              }),
+            });
+          },
+        })
+        .await();
 
       const receive = observeNativeDeliveries(ctx, {
         root: async () => parent,
@@ -544,28 +559,36 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
         name: string,
         ...args: unknown[]
       ) => void;
-      const emitCallObservation = (
-        step: number,
-        assistantSeq: number,
-        callId: string,
-      ) => {
+      let previousStep: number | undefined;
+      const emitCallObservation = (step: number, callId: string) => {
+        if (previousStep !== undefined)
+          session.append('step/end', { turn: 1, step: previousStep });
+        previousStep = step;
+        session.append('step/start', { turn: 1, step });
         const attemptId = `linux-attempt-${step}`;
-        session.seq = assistantSeq;
         emitEvent('agent/assistant-stream', {
           agent,
           frame: { type: 'start', step, turn: 1, attemptId },
         });
-        emitEvent('session/event', session, {
-          type: 'assistant/message',
-          seq: assistantSeq,
-          data: {
-            step,
+        const call = {
+          type: 'tool-call' as const,
+          name: 'present',
+          id: ToolCallId(callId),
+          arguments: '{}',
+        };
+        const assistant = session.append(
+          'assistant/message',
+          {
             turn: 1,
-            message: {
-              content: [{ type: 'tool-call', name: 'present', id: callId }],
-            },
+            step,
+            message: createAssistantMessage({
+              content: [call],
+              source: { provider: 'fixture', model: 'fixture' },
+            }),
+            stream: [],
           },
-        });
+          { surfaceOp: 'append' },
+        );
         emitEvent('agent/assistant-stream', {
           agent,
           frame: {
@@ -574,21 +597,23 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
             outcome: {
               kind: 'committed',
               eventType: 'assistant/message',
-              seq: assistantSeq,
+              seq: assistant.seq,
             },
           },
         });
-        emitEvent('session/event', session, {
-          type: 'tool/call',
-          seq: assistantSeq + 1,
-          data: { step, turn: 1, name: 'present', callId },
+        session.append('tool/call', {
+          turn: 1,
+          step,
+          name: call.name,
+          callId: call.id,
+          arguments: call.arguments,
         });
       };
 
       try {
         // 1. Ack path: real /proc/self/fd file bytes read and acked.
-        emitCallObservation(1, 2, 'linux-present-ack');
-        const ackCall = ctx.tools.execute({
+        emitCallObservation(1, 'linux-present-ack');
+        const ackCall = executeNativeTool(ctx.tools, {
           agent,
           signal: lifetime.signal,
           name: 'present',
@@ -618,8 +643,8 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
         expect(appended).toHaveLength(1);
 
         // 2. Science L1 delivery-reject path.
-        emitCallObservation(2, 6, 'linux-present-reject');
-        const rejectCall = ctx.tools.execute({
+        emitCallObservation(2, 'linux-present-reject');
+        const rejectCall = executeNativeTool(ctx.tools, {
           agent,
           signal: lifetime.signal,
           name: 'present',
@@ -647,8 +672,8 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
         expect(appended).toHaveLength(1);
 
         // 3. Revocation mid-delivery immediately drops offer & fails closed.
-        emitCallObservation(3, 10, 'linux-present-revoke');
-        const revokeCall = ctx.tools.execute({
+        emitCallObservation(3, 'linux-present-revoke');
+        const revokeCall = executeNativeTool(ctx.tools, {
           agent,
           signal: lifetime.signal,
           name: 'present',

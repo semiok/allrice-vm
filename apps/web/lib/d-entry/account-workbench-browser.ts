@@ -673,10 +673,10 @@ export function createAccountMuxSeats(
 }
 
 type DedupedStartupEndpoint =
-  'schedule/catalog' | 'session/modelCatalog' | 'settings/describe';
+  'schedule/catalog' | 'models/catalog' | 'settings/describe';
 
 // Short burst window for startup duplicate read-only RPC pairs (settings/describe,
-// session/modelCatalog, schedule/catalog) fired back-to-back across sibling mounts.
+// models/catalog, schedule/catalog) fired back-to-back across sibling mounts.
 // Basis: Wave 1 Dev traces show initial mount pairs fire within ~0-600 ms on the
 // same unchanged root; 1_500 ms absorbs slow hydration while staying short and
 // immediately evicted on any write, root/selection change, reconnect, or error.
@@ -900,7 +900,7 @@ function parseAccountHistoryEnvelope(envelope: string) {
     const result = dEntryNativeRequestEnvelope.safeParse(JSON.parse(envelope));
     if (
       result.success &&
-      (result.data.method === 'session/page' ||
+      (result.data.method === 'session/events' ||
         result.data.method === 'session/attachment')
     )
       return result.data;
@@ -1132,7 +1132,7 @@ export function createAccountWorkbenchBrowser(
     number
   > = {
     'schedule/catalog': 0,
-    'session/modelCatalog': 0,
+    'models/catalog': 0,
     'settings/describe': 0,
   };
   const startupReadRpcInFlight = new Map<string, StartupReadRpcFlight>();
@@ -1219,18 +1219,26 @@ export function createAccountWorkbenchBrowser(
     if (frame.type !== 'item') return;
     const value = frame.value;
     if (!value || typeof value !== 'object' || Array.isArray(value)) return;
-    const item = value as { type?: unknown; event?: unknown; key?: unknown };
+    const item = value as {
+      type?: unknown;
+      event?: unknown;
+      changes?: unknown;
+    };
     if (item.type === 'emit') {
       if (item.event === 'settings/document-updated') {
         invalidateStartupReadRpcEndpoint('settings/describe');
       } else if (item.event === 'schedule/changed') {
         invalidateScheduleCatalog(true);
       } else if (item.event === 'api-session/status') {
-        invalidateStartupReadRpcEndpoint('session/modelCatalog');
+        invalidateStartupReadRpcEndpoint('models/catalog');
         invalidateDraftModels();
       }
-    } else if (item.type === 'projection' && item.key === 'modelSelection') {
-      invalidateStartupReadRpcEndpoint('session/modelCatalog');
+    } else if (
+      item.type === 'projection' &&
+      Array.isArray(item.changes) &&
+      item.changes.some((change) => change?.key === 'modelSelection')
+    ) {
+      invalidateStartupReadRpcEndpoint('models/catalog');
       invalidateDraftModels();
     }
   }
@@ -2823,11 +2831,10 @@ export function createAccountWorkbenchBrowser(
               )
             ) {
               if (!(error instanceof TemporarySelectionFailure)) {
-                if (
-                  error instanceof AccountThreadDataUnavailable ||
-                  (error instanceof DOMException &&
-                    error.name === 'NotAllowedError')
-                )
+                const denied =
+                  error instanceof DOMException &&
+                  error.name === 'NotAllowedError';
+                if (error instanceof AccountThreadDataUnavailable || denied)
                   directory.retire(
                     expected,
                     error instanceof AccountThreadDataUnavailable
@@ -2835,6 +2842,12 @@ export function createAccountWorkbenchBrowser(
                       : undefined,
                   );
                 focusFailures.forEach((listener) => listener(expected));
+                if (
+                  denied &&
+                  sameSelection(selection, catalogSelection) &&
+                  !directory.getDirectory()?.roots.length
+                )
+                  replaceNativeDocument();
               }
             }
           }
@@ -3356,10 +3369,7 @@ export function createAccountWorkbenchBrowser(
       active.throwIfAborted();
       return new Response(null, { status: 503 });
     }
-    const parsed = parseStartupRpcEnvelope(
-      'session/modelCatalog',
-      fields.envelope,
-    );
+    const parsed = parseStartupRpcEnvelope('models/catalog', fields.envelope);
     const canonicalArgs = parsed
       ? canonicalJson(parsed.payload.args)
       : undefined;
@@ -3369,7 +3379,7 @@ export function createAccountWorkbenchBrowser(
     }
     const focusedRoot = hostRoot;
     const result = await runDedupedStartupReadRpc(
-      'session/modelCatalog',
+      'models/catalog',
       parsed.rpcId,
       canonicalArgs,
       focusedRoot,
@@ -3417,7 +3427,7 @@ export function createAccountWorkbenchBrowser(
   function teamHttpScope(endpoint: string, envelope: string) {
     if (
       !teamSessions.size ||
-      (endpoint !== 'session/page' &&
+      (endpoint !== 'session/events' &&
         endpoint !== 'session/attachment' &&
         endpoint !== 'session/cancel')
     )
@@ -3493,7 +3503,7 @@ export function createAccountWorkbenchBrowser(
     const id = native && historySessionId(native);
     const follow = id ? peer.history.get(id) : undefined;
     const parsedPage =
-      native?.method === 'session/page'
+      native?.method === 'session/events'
         ? accountHistoryPageRequest.safeParse(native.payload.args.request)
         : undefined;
     const page = parsedPage?.success ? parsedPage.data : undefined;
@@ -3675,7 +3685,7 @@ export function createAccountWorkbenchBrowser(
       draftModelListeners.add(listener);
       return () => draftModelListeners.delete(listener);
     },
-    async readDraftReceipt(selection, caller, threadId) {
+    async readDraftReceipt(selection, caller, threadId, retireUnrecorded) {
       if (!directory.isWorkspace(selection)) return;
       const active = AbortSignal.any([caller, signal]);
       const scope = draftPromptScope(selection);
@@ -3697,6 +3707,7 @@ export function createAccountWorkbenchBrowser(
         },
         requestId,
         reading,
+        retireUnrecorded,
       ).catch(() => undefined);
       active.throwIfAborted();
       const receipt = result?.receipt;
@@ -4280,7 +4291,14 @@ export function createAccountWorkbenchBrowser(
       const { workspaceId, employeeInstanceId, threadId } = root.target;
       const target = { workspaceId, employeeInstanceId, threadId };
       initialRestoration = false;
-      pendingAddress = { root, replace };
+      // A replacement mux must confirm an interrupted selection before it
+      // publishes the address. Keep that intent bound to this root and URL.
+      pendingAddress = {
+        root,
+        replace,
+        expectedHref: location.href,
+        requiresConfirmation: true,
+      };
       return focusSelection(target, options);
     },
   };
@@ -4470,9 +4488,14 @@ export function createAccountWorkbenchBrowser(
   const profileTransport: AccountDocumentTransport = {
     transport: {
       fetch(input, init) {
+        // RC.4's published journal still asks for page. Route its exact
+        // same-address, same-cut request through the current read endpoint.
+        const nativePage = input === 'api/session/page';
         const endpoint =
           typeof input === 'string' && input.startsWith('api/')
-            ? DEntryPageUnarySchema.safeParse(input.slice(4))
+            ? DEntryPageUnarySchema.safeParse(
+                nativePage ? 'session/events' : input.slice(4),
+              )
             : undefined;
         if (
           !endpoint?.success ||
@@ -4607,23 +4630,101 @@ export function createAccountWorkbenchBrowser(
                   requestRpc(submittedEnvelope, active),
                 );
               const originalRequestId = prompt.requestId;
+              const mountedPromptRoot =
+                !draft && tracked?.requestId === originalRequestId
+                  ? root
+                  : undefined;
               let taskId: string | undefined;
-              function finishPrompt(reply: Response) {
-                if (promptTiming && reply.ok)
-                  void reply
-                    .clone()
-                    .json()
-                    .then((body) => {
-                      if (
-                        body?.type === 'server-response' &&
-                        body.rpcId === envelope.rpcId &&
-                        body.result?.ok === true &&
-                        body.result.value?.accepted === true
-                      )
-                        promptTiming.mark('admission');
-                    })
-                    .catch(() => {});
-                return reply;
+              async function waitForMountedPrompt(root: AccountWorkbenchRoot) {
+                // Keep the native submission open for this request while the
+                // tracker reconciles its durable receipt or native adoption.
+                type Receipt = NonNullable<
+                  ReturnType<typeof firstPrompt.draftReceipt>
+                >;
+                let received!: (receipt: Receipt) => void;
+                const decision = new Promise<Receipt>((resolve) => {
+                  received = resolve;
+                });
+                const observe = () => {
+                  const receipt = firstPrompt.draftReceipt(
+                    root,
+                    originalRequestId,
+                  );
+                  if (receipt) received(receipt);
+                };
+                const stop = firstPrompt.subscribe(observe);
+                try {
+                  observe();
+                  const receipt = await waitForAcknowledgement(
+                    decision,
+                    active,
+                  );
+                  active.throwIfAborted();
+                  if (receipt === 'accepted') promptTiming?.mark('admission');
+                  return Response.json({
+                    type: 'server-response',
+                    rpcId: envelope.rpcId,
+                    result:
+                      receipt === 'accepted'
+                        ? { ok: true, value: { accepted: true } }
+                        : {
+                            ok: false,
+                            error: {
+                              code:
+                                receipt === 'cancelled'
+                                  ? 'gateway/cancelled'
+                                  : 'gateway/unavailable',
+                              message:
+                                receipt === 'cancelled'
+                                  ? 'ENTRY_TASK_CANCELLED'
+                                  : 'ENTRY_PROMPT_NOT_ACCEPTED',
+                              details: {},
+                            },
+                          },
+                  });
+                } finally {
+                  stop();
+                }
+              }
+              async function finishPrompt(reply: Response) {
+                if (!reply.ok || (!promptTiming && !mountedPromptRoot))
+                  return reply;
+                const body = await reply
+                  .clone()
+                  .json()
+                  .catch(() => undefined);
+                active.throwIfAborted();
+                if (
+                  body?.type !== 'server-response' ||
+                  body.rpcId !== envelope.rpcId
+                )
+                  return reply;
+                if (
+                  body.result?.ok === true &&
+                  body.result.value?.accepted === true
+                )
+                  promptTiming?.mark('admission');
+                const error =
+                  body.result?.ok === false ? body.result.error : undefined;
+                if (
+                  !mountedPromptRoot ||
+                  error?.code !== 'gateway/unavailable' ||
+                  error.details?.state !== 'uncertain'
+                )
+                  return reply;
+                const locator = accountPromptPendingSchema.safeParse({
+                  taskId: error.details.taskId,
+                  requestId: error.details.requestId,
+                });
+                if (
+                  !locator.success ||
+                  !locator.data.taskId ||
+                  locator.data.requestId !== originalRequestId ||
+                  (taskId !== undefined && taskId !== locator.data.taskId)
+                )
+                  return reply;
+                void reply.body?.cancel().catch(() => {});
+                return waitForMountedPrompt(mountedPromptRoot);
               }
               function readPending(reply: Response) {
                 return reply.json().then((value: unknown) => {
@@ -4693,6 +4794,8 @@ export function createAccountWorkbenchBrowser(
                 } catch (error) {
                   active.throwIfAborted();
                   if (checking.aborted && discovery.aborted) {
+                    if (mountedPromptRoot)
+                      return waitForMountedPrompt(mountedPromptRoot);
                     return Response.json({
                       type: 'server-response',
                       rpcId: envelope.rpcId,
@@ -4729,6 +4832,19 @@ export function createAccountWorkbenchBrowser(
           }
         }
         let envelope = init.body;
+        if (nativePage) {
+          try {
+            const parsed = dEntryNativeRequestEnvelope.parse(
+              JSON.parse(envelope),
+            );
+            if (parsed.method !== 'session/page')
+              throw Error('Native history endpoint mismatch');
+            envelope = JSON.stringify({ ...parsed, method: 'session/events' });
+          } catch {
+            finishRpcTiming('local-error');
+            return Promise.resolve(new Response(null, { status: 403 }));
+          }
+        }
         if (endpoint.data === 'session/cancel') {
           try {
             const parsed = dEntryNativeRequestEnvelope.safeParse(
@@ -4769,7 +4885,7 @@ export function createAccountWorkbenchBrowser(
               ? nameRestoredSession(envelope)
               : envelope,
         };
-        if (endpoint.data === 'session/modelCatalog') {
+        if (endpoint.data === 'models/catalog') {
           let outcome:
             'upstream' | 'deduped-inflight' | 'deduped-cache' | 'local-error' =
             'local-error';
@@ -4794,7 +4910,7 @@ export function createAccountWorkbenchBrowser(
         const team = teamHttpScope(fields.endpoint, fields.envelope);
         if (
           !team &&
-          (fields.endpoint === 'session/page' ||
+          (fields.endpoint === 'session/events' ||
             fields.endpoint === 'session/attachment')
         )
           return trackRpc(readAccountHistory(fields, init.signal));
@@ -4810,9 +4926,7 @@ export function createAccountWorkbenchBrowser(
               : init.signal,
           );
         if (
-          fields.endpoint === 'schedule/update' ||
-          fields.endpoint === 'schedule/delete' ||
-          fields.endpoint === 'schedule/list' ||
+          fields.endpoint === 'schedule/edit' ||
           fields.endpoint === 'schedule/history'
         ) {
           let parsed: unknown;
@@ -4824,37 +4938,44 @@ export function createAccountWorkbenchBrowser(
           const envelope = dEntryNativeRequestEnvelope.safeParse(parsed);
           const args = envelope.data?.payload.args;
           const target = z
-            .object({ sessionId: z.string(), id: z.string().optional() })
-            .safeParse(args?.request ?? args);
-          const sessionId = target.data?.sessionId;
-          const taskId = target.data?.id;
-          const task = getScheduleDirectory()?.tasks.find(
-            (row) =>
-              row.sessionId === sessionId && (!taskId || row.id === taskId),
-          );
+            .object({ id: z.string().min(1) })
+            .safeParse(args?.request);
+          const schedule = getScheduleDirectory();
+          const task = target.success
+            ? schedule?.tasks.find(({ id }) => id === target.data.id)
+            : undefined;
           const employee =
-            directory
-              .getDirectory()
-              ?.roots.find(({ target }) => target.nativeSessionId === sessionId)
-              ?.target.employeeInstanceId ?? task?.employeeId;
-          if (scheduleDenied(employee) || (taskId && !task))
+            task &&
+            schedule?.employees.find(({ id }) => id === task.employeeId);
+          const denied = () =>
+            !employee ||
+            scheduleAccess?.isDenied({
+              workspaceId: employee.workspaceId,
+              employeeInstanceId: employee.id,
+            }) === true;
+          if (denied())
             return trackRpc(
               Promise.resolve(new Response(null, { status: 403 })),
             );
-          const write =
-            fields.endpoint === 'schedule/update' ||
-            fields.endpoint === 'schedule/delete';
+          const write = fields.endpoint === 'schedule/edit';
           if (write) {
             scheduleWrites++;
-            invalidateScheduleCatalog(true);
+            scheduleRead++;
+            invalidateStartupReadRpcEndpoint('schedule/catalog');
           }
           return trackRpc(
             (write ? runMutatingWrite(dispatch) : dispatch())
-              .then((reply) => {
-                if (scheduleDenied(employee))
-                  return new Response(null, { status: 403 });
+              .then(async (reply) => {
+                if (denied()) return new Response(null, { status: 403 });
                 if (!reply.ok) invalidateScheduleCatalog();
-                else if (write) invalidateScheduleCatalog(true);
+                else if (write) {
+                  const result = z
+                    .object({ result: z.object({ ok: z.boolean() }) })
+                    .parse(await reply.clone().json());
+                  if (denied() || init.signal?.aborted)
+                    return new Response(null, { status: 403 });
+                  if (result.result.ok) invalidateScheduleCatalog(true);
+                }
                 return reply;
               })
               .catch((error: unknown) => {

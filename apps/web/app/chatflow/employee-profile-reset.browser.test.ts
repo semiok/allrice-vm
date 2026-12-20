@@ -22,8 +22,8 @@ suite('U1 Rice reset controlled presentation', () => {
   let browser: Browser, server: Server, origin: string;
   const evidence = resolve('.local/met249-u1-rice-reset');
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const result = await build({
       entryPoints: ['apps/web/test/employee-profile-reset-page.tsx'],
       bundle: true,

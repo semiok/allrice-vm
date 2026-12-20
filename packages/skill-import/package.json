@@ -30,8 +30,8 @@
     "@allrice/contracts": "workspace:*",
     "@allrice/database": "workspace:*",
     "@allrice/file-archives": "workspace:*",
-    "@deepseek-ai/cordis": "4.0.5",
-    "@deepseek-ai/dsh-skill-filesystem": "0.2.1-rc.2",
+    "@deepseek-ai/cordis": "4.2.1",
+    "@deepseek-ai/dsh-skill-filesystem": "0.3.0-rc.4",
     "zod": "^4.4.3",
     "yaml": "2.9.0"
   }

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import { ZodError } from 'zod';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
@@ -67,7 +68,7 @@ it.each(kinds)('freezes the exact recipe and original %s profile', (kind) => {
     contextKind: kind,
     contextId: id,
     rootSeed: id,
-    distributionGeneration: 'dsh-0.2.1-rc.2-687f282',
+    distributionGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
     profileId: 'technical',
     artifactId: current,
     frozenIdentity: {

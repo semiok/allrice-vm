@@ -13,8 +13,8 @@ const suite =
     : describe.skip;
 suite('maintenance configuration browser lifecycle', () => {
   it('recovers registration without duplicate installations, saves CAS settings and rotates or revokes a once-only connection key', async () => {
-    const require = createRequire(import.meta.url),
-      { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const built = await build({
       entryPoints: ['apps/web/test/platform-maintenance-page.tsx'],
       bundle: true,

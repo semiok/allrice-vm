@@ -9,13 +9,44 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { chromium, type WebSocketRoute } from 'playwright-core';
+import { chromium, type Page, type WebSocketRoute } from 'playwright-core';
 import { expect, it } from 'vitest';
 import { createBrowserArtifacts } from './browser-artifacts';
 import { startInstalledProfile } from './installed-profile';
 
 const rootId = 'session-00000000-0000-4000-8000-000000000086';
 const labels = ['调研 A', '调研 B'];
+
+const panelToggle = (page: Page) =>
+  page.locator('button[data-session-panel-toggle]');
+const subagentSection = (page: Page) =>
+  page.getByRole('region', { name: '子智能体', exact: true });
+
+export async function setSessionPanelVisible(page: Page, visible: boolean) {
+  const toggle = panelToggle(page);
+  await toggle.waitFor();
+  if ((await toggle.getAttribute('aria-expanded')) !== String(visible))
+    await toggle.click();
+  await page.getByRole('complementary', { name: '会话面板' }).waitFor({
+    state: visible ? 'visible' : 'hidden',
+  });
+}
+
+const activityRow = (page: Page, label: string) =>
+  subagentSection(page)
+    .getByRole('listitem')
+    .filter({
+      has: page.getByText(label, { exact: true }),
+    });
+
+const activityDetails = async (page: Page, label: string) => {
+  await activityRow(page, label).getByText(label, { exact: true }).hover();
+  const details = page.locator('[data-session-panel-details]').filter({
+    has: page.getByText(label, { exact: true }),
+  });
+  await details.waitFor();
+  return details;
+};
 
 // Drive real DSH activations with a deterministic LLM and file barriers. The
 // browser receives the installed Host protocol while the model controls timing.
@@ -92,7 +123,7 @@ export function apply(ctx) {
       await waitFor('start', signal);
       const children = await Promise.all(labels.map((label) => ctx.subagents.startActivation({
         provider: 'spawn', label, signal, delivery: 'caller',
-        request: { parent, prompt: text(label) },
+        parent, prompt: text(label),
       })));
       const ids = children.map(({ childId }) => childId);
       await publish('children', ids);
@@ -102,7 +133,7 @@ export function apply(ctx) {
       await waitFor('resume', signal);
       await Promise.all(ids.map((id, index) => ctx.subagents.sendMessage(parent, id, text(labels[index]), { signal })));
       await waitFor('cancel', signal);
-      await ctx.subagents.interruptByParent(ids[0], parent.id, 'continuable');
+      ctx.subagents.interrupt(ids[0], { kind: 'ancestor', agent: parent });
       await publish('cancelled', ids[0]);
       await waitFor('finish-2', signal);
       while (ids.some((id) => ctx.agents.get(id)))
@@ -195,13 +226,15 @@ function registerParallelCompletion() {
               const frame = JSON.parse(String(raw));
               const delta = frame.value;
               route.send(raw);
-              if (
+              const timing =
                 delta?.type === 'projection' &&
-                delta.key === 'subagentTiming'
-              ) {
+                delta.changes?.find(
+                  ({ key }: { key: string }) => key === 'subagentTiming',
+                )?.val;
+              if (timing) {
                 priorTiming.set(delta.sessionId, frame);
                 const old = replayAfterTerminal.get(delta.sessionId);
-                if (old && delta.value.lastTurnCompleted === true) {
+                if (old && timing.lastTurnCompleted === true) {
                   replayAfterTerminal.delete(delta.sessionId);
                   route.send(JSON.stringify(old));
                   replayed.add(delta.sessionId);
@@ -230,17 +263,14 @@ function registerParallelCompletion() {
           await page.getByText('主会话已就绪', { exact: true }).waitFor();
           await step('start');
           const childIds = await read<string[]>('children');
-          const catalog = page.getByRole('button', { name: /^2 个子智能体/ });
-          const tree = page.getByRole('tree', { name: '子智能体会话' });
-          const rows = labels.map((label) =>
-            tree.getByRole('treeitem', { name: new RegExp(label) }),
-          );
-          await catalog.click();
+          const rows = labels.map((label) => activityRow(page, label));
+          await setSessionPanelVisible(page, true);
+          await subagentSection(page)
+            .getByText('共 2 项', { exact: true })
+            .waitFor();
           const expectRunning = async () => {
             for (const row of rows)
-              await expect
-                .poll(() => row.getAttribute('aria-label'))
-                .toContain('正在运行');
+              await row.getByRole('img', { name: /^正在运行/ }).waitFor();
           };
           const verify = async (cuts: Cut[], completed: boolean) => {
             for (const [index, cut] of cuts.entries()) {
@@ -252,21 +282,16 @@ function registerParallelCompletion() {
                 0,
               );
               const seconds = Math.floor(subagentTiming.settledMs / 1000);
-              await rows[index]!.getByText(tokens + ' tok', {
-                exact: true,
+              await rows[index]!.getByRole('img', {
+                name: completed ? /^已完成/ : /^当前未运行/,
               }).waitFor();
-              await expect
-                .poll(() => rows[index]!.getAttribute('aria-label'))
-                .toEqual(
-                  expect.stringMatching(
-                    new RegExp(
-                      (completed ? '已完成' : '当前未运行') +
-                        '.*' +
-                        seconds +
-                        '秒',
-                    ),
-                  ),
-                );
+              const details = await activityDetails(page, labels[index]!);
+              await details
+                .getByText(tokens + ' tok', { exact: true })
+                .waitFor();
+              await details
+                .getByText(seconds + '秒', { exact: true })
+                .waitFor();
             }
           };
           await expectRunning();
@@ -275,12 +300,11 @@ function registerParallelCompletion() {
             .toBe(true);
           for (const id of childIds)
             replayAfterTerminal.set(id, priorTiming.get(id)!);
-          await catalog.press('Escape');
-          await tree.waitFor({ state: 'hidden' });
+          await setSessionPanelVisible(page, false);
           await step('finish-1');
           const first = await read<Cut[]>('first');
           await expect.poll(() => replayed.size).toBe(2);
-          await catalog.click();
+          await setSessionPanelVisible(page, true);
           await verify(first, true);
           expect(
             first.map(({ values }) => values.tokenUsage.uncachedInputTokens),
@@ -293,8 +317,7 @@ function registerParallelCompletion() {
           ).toBeGreaterThanOrEqual(2000);
           await step('resume');
           await expectRunning();
-          await catalog.press('Escape');
-          await tree.waitFor({ state: 'hidden' });
+          await setSessionPanelVisible(page, false);
           const connections = sockets.length;
           const reconnectGate = Promise.withResolvers<void>();
           reconnect = reconnectGate.promise;
@@ -320,7 +343,7 @@ function registerParallelCompletion() {
             await expect
               .poll(() => sockets.length)
               .toBeGreaterThan(connections);
-            await catalog.click();
+            await setSessionPanelVisible(page, true);
             await verify(second.cuts, false);
           } finally {
             reconnectGate.resolve();
@@ -403,19 +426,18 @@ export function registerSubagentPanelBrowserTest() {
           );
           const root = page.getByText('主对话历史仍在。', { exact: true });
           await root.waitFor();
-          const count = page.getByRole('button', { name: /\d+ 个子智能体/ });
-          expect(await count.count()).toBe(0);
+          await setSessionPanelVisible(page, true);
+          expect(await subagentSection(page).count()).toBe(0);
           const editor = page.getByRole('textbox', {
             name: /发消息或创建任务/,
           });
           const draft = '这里是没有发送的主会话草稿';
           await editor.fill(draft);
           await writeFile(fixture('add-children'), '');
-          const two = page.getByRole('button', {
-            name: '2 个子智能体',
-            exact: true,
-          });
-          await two.waitFor();
+          const two = panelToggle(page);
+          await subagentSection(page)
+            .getByText('共 2 项', { exact: true })
+            .waitFor();
           const entries = page
             .getByLabel('工作台入口', { exact: true })
             .filter({ visible: true });
@@ -435,11 +457,10 @@ export function registerSubagentPanelBrowserTest() {
               artifacts,
               browser.version(),
             );
-          const tree = page.getByRole('tree', { name: '子智能体会话' });
-          const first = tree.getByRole('treeitem', { name: /核对销售记录/ });
-          const second = tree.getByRole('treeitem', {
-            name: /持续整理会议纪要和行动清单/,
-          });
+          const oneShotLabel = '核对销售记录';
+          const continuableLabel = '持续整理会议纪要和行动清单';
+          const first = activityRow(page, oneShotLabel);
+          const second = activityRow(page, continuableLabel);
           for (const mode of ['light', 'dark'] as const) {
             await page.evaluate(
               (theme) => window.__allriceCompositionTest!.setTheme(theme),
@@ -450,30 +471,29 @@ export function registerSubagentPanelBrowserTest() {
                 document.body.hasAttribute('data-ds-dark-theme') === dark,
               mode === 'dark',
             );
-            await two.press('Escape');
-            await tree.waitFor({ state: 'hidden' });
+            await setSessionPanelVisible(page, false);
             if (artifacts)
               await page.screenshot({
                 path: join(artifacts, 'catalog-' + mode + '.png'),
                 animations: 'disabled',
               });
-            await two.click();
-            await first.getByText('120 tok', { exact: true }).waitFor();
-            await second.getByText('120 tok', { exact: true }).waitFor();
-            expect(await first.getAttribute('aria-label')).toMatch(
-              /已完成.*1秒/,
-            );
-            expect(await second.getAttribute('aria-label')).toMatch(
-              /已完成.*1秒/,
-            );
+            await setSessionPanelVisible(page, true);
+            await first.getByRole('img', { name: '已完成 · 一次性' }).waitFor();
+            await second
+              .getByRole('img', { name: '已完成 · 可继续' })
+              .waitFor();
+            for (const label of [oneShotLabel, continuableLabel]) {
+              const details = await activityDetails(page, label);
+              await details.getByText('120 tok', { exact: true }).waitFor();
+              await details.getByText('1秒', { exact: true }).waitFor();
+            }
             if (artifacts)
               await page.screenshot({
                 path: join(artifacts, 'catalog-expanded-' + mode + '.png'),
                 animations: 'disabled',
               });
           }
-          await two.press('Escape');
-          await tree.waitFor({ state: 'hidden' });
+          await setSessionPanelVisible(page, false);
           const setOrderProbe = (visible: boolean) =>
             page.evaluate(
               (value) =>
@@ -493,23 +513,31 @@ export function registerSubagentPanelBrowserTest() {
           expect(middle!.x + middle!.width).toBeLessThanOrEqual(right!.x);
           await setOrderProbe(false);
           const sidebar = page.locator('[data-sidebar-chat]:visible');
-          const openChild = async (label: string, text: string) => {
-            await two.click();
-            await tree
-              .getByRole('button', {
-                name: '在侧边栏打开 ' + label,
-                exact: true,
-              })
-              .click();
+          const openChild = async (
+            label: string,
+            text: string,
+            control: 'body' | 'sidebar',
+          ) => {
+            await setSessionPanelVisible(page, true);
+            const row = activityRow(page, label);
+            const button =
+              control === 'body'
+                ? row.getByRole('button', { name: /^已完成/ })
+                : row.getByRole('button', {
+                    name: '在侧边栏打开 ' + label,
+                    exact: true,
+                  });
+            await button.click();
             await sidebar.getByText(text, { exact: true }).waitFor();
             await sidebar
               .getByText('只读会话 · 由主员工安排后续工作', { exact: true })
               .waitFor();
             expect(await sidebar.getByRole('textbox').count()).toBe(0);
             await page.getByRole('tab', { name: new RegExp(label) }).waitFor();
+            await root.waitFor();
           };
-          await openChild('核对销售记录', '单次任务核对完成。');
-          await openChild('持续整理会议纪要和行动清单', '持续任务已记录结论。');
+          await openChild(oneShotLabel, '单次任务核对完成。', 'body');
+          await openChild(continuableLabel, '持续任务已记录结论。', 'sidebar');
           const oneShot = page.getByRole('tab', { name: /核对销售记录/ });
           const continuable = page.getByRole('tab', {
             name: /持续整理会议纪要和行动清单/,

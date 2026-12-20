@@ -1,3 +1,7 @@
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../../test/native-tool-call.fixture.js';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, IncomingMessage } from 'node:http';
@@ -6,11 +10,11 @@ import { fileURLToPath } from 'node:url';
 import { expect, it, vi } from 'vitest';
 import ts from 'typescript';
 import { composeEntries } from '@deepseek-ai/dsh-app-boot';
+import type { Agent } from '@deepseek-ai/dsh-agent';
 import { Context } from '@deepseek-ai/cordis';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import * as NativeWebTools from '@deepseek-ai/dsh-tool-web';
-import Tools from '@deepseek-ai/dsh-tools';
+import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import Web from '@deepseek-ai/dsh-web';
 import {
   NativeWebGuestLaunchUnacknowledged,
@@ -58,6 +62,7 @@ it('keeps scoped native tools and enables employee instructions in every stock W
     ({ name }) => name === '@deepseek-ai/dsh-agent-preset',
   );
   expect(presets.map(({ id }) => id).sort()).toEqual([
+    'preset-chat',
     'preset-cordis',
     'preset-minimal',
     'preset-ptc',
@@ -342,8 +347,9 @@ it('stage实际native Host插件/patch，独立员工HOME并保原生no-open CLI
     DSH_AGENTS_HOME: config.agentsHome,
   });
   expect(a.files[0]!.contents).toContain(
-    'ctx.connection.authenticatedUrl(baseUrl)',
+    "ctx.emit(ctx.webServer, 'webserver/entry-url', baseUrl, entries)",
   );
+  expect(a.files[0]!.contents).toContain('authenticatedUrl: login.href');
   const patch = a.files.find((file) => file.path.endsWith('/owner.patch.json'));
   if (!patch) throw Error('actual native owner patch missing');
   const entries = JSON.parse(patch.contents);
@@ -456,7 +462,7 @@ it('stage实际native Host插件/patch，独立员工HOME并保原生no-open CLI
     ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
 });
 
-it('closes filesystem Skill discovery and Goal entry points in every effective preset', () => {
+it('closes filesystem Skill discovery, plugin management and Goal entry points in every effective preset', () => {
   const scoped = nativeScopedModelPatches({
     compaction: { provider: 'openai', model: 'compact-model' },
   });
@@ -471,7 +477,7 @@ it('closes filesystem Skill discovery and Goal entry points in every effective p
       plugins: original.plugins
         .filter(
           ({ id }: { id: string }) =>
-            !['command-goal', 'tool-goal'].includes(id),
+            !['command-goal', 'tool-goal', 'tool-plugin-manager'].includes(id),
         )
         .map((plugin: { id: string }) =>
           plugin.id === 'skill-filesystem'
@@ -485,6 +491,7 @@ it('closes filesystem Skill discovery and Goal entry points in every effective p
         expect.objectContaining({ id: 'tool-skill' }),
         expect.objectContaining({ id: 'command-goal' }),
         expect.objectContaining({ id: 'tool-goal' }),
+        expect.objectContaining({ id: 'tool-plugin-manager' }),
       ]),
     );
   }
@@ -501,10 +508,13 @@ it.each([false, true])(
       ...layers,
       JSON.parse(JSON.stringify(patches)),
     ]);
-    const presetIds = ['preset-standard', 'preset-ptc', 'preset-cordis'];
-    expect(patches.map(({ id }) => id)).toEqual(
-      webSearchEnabled ? [] : presetIds,
-    );
+    const presetIds = [
+      'preset-standard',
+      'preset-chat',
+      'preset-ptc',
+      'preset-cordis',
+    ];
+    expect(patches.map(({ id }) => id)).toEqual(presetIds);
     expect(composed.find(({ id }) => id === 'tool-web')?.disabled).toBe(true);
     for (const id of presetIds) {
       const original = before.find((entry) => entry.id === id)?.config;
@@ -513,8 +523,16 @@ it.each([false, true])(
         ...original,
         plugins: original.plugins.map(
           (plugin: { name: string; config?: Record<string, unknown> }) =>
-            !webSearchEnabled && plugin.name === '@deepseek-ai/dsh-tool-web'
-              ? { ...plugin, config: { ...plugin.config, search: false } }
+            plugin.name === '@deepseek-ai/dsh-tool-web'
+              ? {
+                  ...plugin,
+                  config: {
+                    ...plugin.config,
+                    ...(webSearchEnabled
+                      ? { searchMaxResults: 8 }
+                      : { search: false }),
+                  },
+                }
               : plugin,
         ),
       });
@@ -528,17 +546,27 @@ it.each([false, true])(
     expect(config).toEqual({
       fetch: true,
       searchTimeoutMs: 60_000,
-      ...(webSearchEnabled ? {} : { search: false }),
+      ...(webSearchEnabled ? { searchMaxResults: 8 } : { search: false }),
     });
 
     const ctx = new Context();
     try {
-      await ctx.plugin(SystemPrompt);
-      await ctx.plugin(Tools);
-      await ctx.plugin(Web, {
-        searchProvider: 'deepseek-official',
-        fetchProvider: 'http',
-      });
+      const agent = {
+        id: 'fixture-agent',
+        model: { current: () => ({ provider: 'openai-codex' }) },
+        session: { requestContext: () => undefined },
+      } as unknown as Agent;
+      ctx.provide('agents', {
+        list: () => [agent],
+      } as Context['agents']);
+      await ctx.plugin(TypertRegistry).await();
+      await loadFixtureToolRuntime(ctx);
+      await ctx
+        .plugin(Web, {
+          searchProvider: 'deepseek-official',
+          fetchProvider: 'http',
+        })
+        .await();
       if (webSearchEnabled)
         ctx.web.registerSearchProvider({
           id: 'deepseek-official',
@@ -555,17 +583,23 @@ it.each([false, true])(
           truncated: false,
         }),
       });
-      await ctx.plugin(
-        NativeWebTools,
-        config as Parameters<typeof NativeWebTools.apply>[1],
-      );
-      const assembled = await ctx.systemPrompt.assemble();
-      expect(assembled.tools.map(({ name }) => name).sort()).toEqual(
-        webSearchEnabled ? ['web_fetch', 'web_search'] : ['web_fetch'],
-      );
-      const fetch = await ctx.tools.execute({
+      await ctx
+        .plugin(
+          NativeWebTools,
+          config as Parameters<typeof NativeWebTools.apply>[1],
+        )
+        .await();
+      await ctx.serial('agent/created', { agent, source: 'startup' });
+      expect(
+        ctx.tools
+          .getAll(agent)
+          .map(({ name }) => name)
+          .sort(),
+      ).toEqual(webSearchEnabled ? ['web_fetch', 'web_search'] : ['web_fetch']);
+      const fetch = await executeNativeTool(ctx.tools, {
         callId: ToolCallId('fixture-fetch'),
         name: 'web_fetch',
+        agent,
         arguments: { url: 'https://example.test/' },
         signal: new AbortController().signal,
       });

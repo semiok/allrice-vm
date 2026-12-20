@@ -31,7 +31,10 @@ const require = createRequire(import.meta.url);
 const packageRoot = fileURLToPath(new URL('../', import.meta.url));
 const repoRoot = resolve(packageRoot, '../..');
 const layoutPackage = '@deepseek-ai/dsh-client-ui-layout';
-const layoutVersion = '0.2.1-rc.2';
+const installedDsh = require('@deepseek-ai/dsh/package.json') as {
+  version: string;
+};
+const layoutVersion = installedDsh.version;
 
 /** Reuse the installed repository graph without reading a user's pnpm config. */
 export async function prepareInstalledProfileLock(
@@ -235,6 +238,7 @@ export async function startInstalledProfile(
     managedDeliveryPaths?: boolean;
     fixtureGlobals?: Record<string, unknown>;
     referenceOnly?: boolean;
+    historicalInstallation?: string;
     stockLayout?: boolean;
     expectedDshVersion?: string;
     hostFixture?: Readonly<{ source: URL; patch: object[] }>;
@@ -296,60 +300,77 @@ export async function startInstalledProfile(
     const pnpm = (args: string[], cwd: string) =>
       runInstalledProfilePnpm(args, cwd, env, pnpmVersion);
     expect(pnpmVersion).toBe('10.33.3');
-    await pnpm(['pack', '--pack-destination', root], packageRoot);
     const manifest = JSON.parse(
       await readFile(
         join(packageRoot, 'profiles/allrice-web/package.json'),
         'utf8',
       ),
     );
-    const tarball = join(root, 'allrice-dsh-web-composition-0.1.0.tgz');
-    manifest.dependencies['@allrice/dsh-web-composition'] = `file:${tarball}`;
-    if (options.stockLayout)
-      manifest.dependencies[layoutPackage] = layoutVersion;
-    await writeFile(join(profile, 'package.json'), JSON.stringify(manifest));
-    const store = await prepareInstalledProfileLock(
-      profile,
-      tarball,
-      repoRoot,
-      options.stockLayout,
-    );
-    await pnpm(
-      [
-        'install',
-        '--offline',
-        '--ignore-scripts',
-        '--frozen-lockfile',
-        '--store-dir',
-        store,
-      ],
-      profile,
-    );
-    if (options.stockLayout) {
-      const layout = await readFile(
-        join(profile, 'node_modules', layoutPackage, 'lib/client.js'),
+    if (options.historicalInstallation) {
+      // The historical browser code uses its original native session and UI
+      // services. Both generations get isolated Host state and credentials.
+      delete manifest.dependencies['@allrice/dsh-web-composition'];
+      manifest.dsh.profile.bundles = manifest.dsh.profile.bundles.filter(
+        (bundle: string) => bundle !== '@allrice/dsh-web-composition',
       );
-      expect(createHash('sha256').update(layout).digest('hex')).toBe(
-        '686fb83c91c8ff8d03c365bb666ef34dacc3dd110eb768deacbc7998b885c8c1',
+      await mkdir(join(profile, 'node_modules/@allrice'), { recursive: true });
+      await writeFile(join(profile, 'package.json'), JSON.stringify(manifest));
+    } else {
+      await pnpm(['pack', '--pack-destination', root], packageRoot);
+      const tarball = join(root, 'allrice-dsh-web-composition-0.1.0.tgz');
+      manifest.dependencies['@allrice/dsh-web-composition'] = `file:${tarball}`;
+      if (options.stockLayout)
+        manifest.dependencies[layoutPackage] = layoutVersion;
+      await writeFile(join(profile, 'package.json'), JSON.stringify(manifest));
+      const store = await prepareInstalledProfileLock(
+        profile,
+        tarball,
+        repoRoot,
+        options.stockLayout,
       );
+      await pnpm(
+        [
+          'install',
+          '--offline',
+          '--ignore-scripts',
+          '--frozen-lockfile',
+          '--store-dir',
+          store,
+        ],
+        profile,
+      );
+      if (options.stockLayout) {
+        const layout = await readFile(
+          join(profile, 'node_modules', layoutPackage, 'lib/client.js'),
+        );
+        expect(createHash('sha256').update(layout).digest('hex')).toBe(
+          'd6648aaaf9cca96387c3b835c7fbd1d9eddcfe4751336b50b59597756023b9ec',
+        );
+      }
+      const installed = join(
+        profile,
+        'node_modules/@allrice/dsh-web-composition',
+      );
+      expect(await realpath(installed)).not.toBe(await realpath(packageRoot));
+      expect(
+        await readFile(join(installed, 'dist/client.js'), 'utf8'),
+      ).not.toContain('__allriceCompositionTest');
     }
-    const installed = join(
-      profile,
-      'node_modules/@allrice/dsh-web-composition',
-    );
-    expect(await realpath(installed)).not.toBe(await realpath(packageRoot));
-    expect(
-      await readFile(join(installed, 'dist/client.js'), 'utf8'),
-    ).not.toContain('__allriceCompositionTest');
 
     // Default is the repository's exact native dependency. An explicit override
     // may select an already cached same-generation Host for a local run.
     const hostRequire = createRequire(
-      process.env.ALLRICE_DSH_WEB_HOST_ANCHOR
-        ? resolve(process.env.ALLRICE_DSH_WEB_HOST_ANCHOR)
-        : require.resolve('@deepseek-ai/dsh/package.json'),
+      options.historicalInstallation
+        ? resolve(
+            options.historicalInstallation,
+            'packages/dsh-web-composition/package.json',
+          )
+        : process.env.ALLRICE_DSH_WEB_HOST_ANCHOR
+          ? resolve(process.env.ALLRICE_DSH_WEB_HOST_ANCHOR)
+          : require.resolve('@deepseek-ai/dsh/package.json'),
     );
-    const expectedDshVersion = options.expectedDshVersion ?? '0.2.1-rc.2';
+    const expectedDshVersion =
+      options.expectedDshVersion ?? installedDsh.version;
     expect(hostRequire('@deepseek-ai/dsh/package.json').version).toBe(
       expectedDshVersion,
     );
@@ -424,7 +445,7 @@ export async function startInstalledProfile(
         },
         { id: 'session-title-llm', disabled: true },
         { id: 'agent-instructions', disabled: true },
-        ...composition.patch,
+        ...(options.historicalInstallation ? [] : composition.patch),
         ...(options.hostFixture?.patch ?? []),
       ]),
     );
@@ -507,9 +528,19 @@ export async function startInstalledProfile(
       if (authUrl) break;
       await delay(100);
     }
-    if (!authUrl)
-      throw new Error('Native test Host did not publish its own Web login URL');
-    return { root, origin, authUrl, close };
+    if (!authUrl) {
+      const diagnostics = output
+        .replace(/https?:\/\/[^\s]+/g, '[URL]')
+        .replace(/(?:token|authorization|password)[=:]\s*[^\s]+/gi, '[secret]')
+        .slice(-4000);
+      throw new Error(
+        'Native test Host did not publish its own Web login URL',
+        {
+          cause: new Error(diagnostics || 'Host produced no output'),
+        },
+      );
+    }
+    return { root, origin, authUrl, close, dshVersion: expectedDshVersion };
   } catch (error) {
     await close();
     throw error;

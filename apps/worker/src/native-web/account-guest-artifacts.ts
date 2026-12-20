@@ -6,6 +6,7 @@ import type { PersonVmMemoryGuestPlan } from '@allrice/person-vm';
 /** The owner entry has the same relative imports in source and in the
  * managed build. Both profiles stage the closure next to owner.mjs. */
 export const nativeOwnerModules = [
+  'allrice-agent-tree.mjs',
   'allrice-native-delivery-capture.mjs',
   'allrice-native-run-journal.mjs',
   'allrice-native-schedule-snapshot.mjs',
@@ -38,11 +39,17 @@ export const stageAArtifactRoot = '/run/allrice-stage-a';
  * launch stages the full closure anew, including on a retained work disk. */
 export async function readStageAAccountGuestFiles(
   hostDirectory?: string,
+  observeSource?: (source: URL, contents: string) => void,
 ): Promise<PersonVmMemoryGuestPlan['files']> {
   const require = createRequire(import.meta.url);
   const entry = require.resolve('@allrice/person-vm/linux-account-guest');
   const root = new URL('.', pathToFileURL(entry));
   const directory = hostDirectory ?? stageAArtifactRoot;
+  const stage = async (name: string, source: URL) => {
+    const contents = await readFile(source, 'utf8');
+    observeSource?.(source, contents);
+    return { path: directory + '/' + name, contents, mode: 0o600 };
+  };
   const modules = [
     'linux-account-guest.js',
     'linux-employee-isolation.js',
@@ -81,6 +88,7 @@ export async function readStageAAccountGuestFiles(
     'account-capabilities/schedule-wire.js',
     'account-capabilities/turn-context.js',
     'account-employee-tool-guard.js',
+    'account-system-prompt.js',
     'account-tool-failure-budget.js',
     'account-employee-workspaces.js',
     'account-guest-control.js',
@@ -92,6 +100,7 @@ export async function readStageAAccountGuestFiles(
     'account-metadata.js',
     'account-terminal-provider.js',
     'account-pending-recovery.js',
+    'native-session-observation.js',
     'employee-session-native.js',
     'employee-preset.js',
   ];
@@ -103,48 +112,33 @@ export async function readStageAAccountGuestFiles(
     },
     ...(hostDirectory
       ? [
-          {
-            path: directory + '/account-capabilities/session-binding-wire.js',
-            contents: await readFile(
+          await stage(
+            'account-capabilities/session-binding-wire.js',
+            pathToFileURL(
               require.resolve('@allrice/contracts/d-entry-employee-session-wire'),
-              'utf8',
             ),
-            mode: 0o600,
-          },
-          {
-            path: directory + '/account-delegation-wire.js',
-            contents: await readFile(
+          ),
+          await stage(
+            'account-delegation-wire.js',
+            pathToFileURL(
               require.resolve('@allrice/contracts/d-entry-delegation-tool'),
-              'utf8',
             ),
-            mode: 0o600,
-          },
-          {
-            path: directory + '/account-capabilities/model-disclosure-wire.js',
-            contents: await readFile(
+          ),
+          await stage(
+            'account-capabilities/model-disclosure-wire.js',
+            pathToFileURL(
               require.resolve('@allrice/contracts/d-entry-model-disclosure-wire'),
-              'utf8',
             ),
-            mode: 0o600,
-          },
+          ),
         ]
       : []),
     ...(await Promise.all(
-      (hostDirectory ? workerModules : []).map(async (name) => ({
-        path: directory + '/' + name,
-        contents: await readFile(
-          new URL('../../dist/native-web/' + name, import.meta.url),
-          'utf8',
-        ),
-        mode: 0o600,
-      })),
+      (hostDirectory ? workerModules : []).map((name) =>
+        stage(name, new URL('../../dist/native-web/' + name, import.meta.url)),
+      ),
     )),
     ...(await Promise.all(
-      modules.map(async (name) => ({
-        path: directory + '/' + name,
-        contents: await readFile(new URL(name, root), 'utf8'),
-        mode: 0o600,
-      })),
+      modules.map((name) => stage(name, new URL(name, root))),
     )),
   ];
 }

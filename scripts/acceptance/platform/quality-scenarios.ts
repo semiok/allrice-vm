@@ -121,7 +121,7 @@ async function main() {
         dshWeb: web.dependencies['@deepseek-ai/dsh-client-ui-chat'],
         officeSkillPin: managedPythonPayloadsV1[0]!.officeChecker.upstream,
         officeConversionPackage:
-          office.dependencies['@deepseek-ai/dsh-office-to-pdf'],
+          office.dependencies['@deepseek-ai/dsh-office-kit'],
         lockDigest: digest(readFileSync(resolve(root, 'pnpm-lock.yaml'))),
         actualOfficeImage: null,
         actualBridgeVersion: null,

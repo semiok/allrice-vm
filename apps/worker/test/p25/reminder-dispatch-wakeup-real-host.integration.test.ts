@@ -269,27 +269,38 @@ suite(
                   createRuntime: (options) =>
                     createNativeOnceWorkerRuntime(options, {
                       async loadDatabase() {
-                        const db =
-                          (await import('@allrice/database')) as unknown as NativeOnceWorkerDatabasePorts;
+                        const db = await import('@allrice/database');
                         return {
                           ...db,
                           createNativeOnceSqlStore(input) {
-                            const store = db.createNativeOnceSqlStore(input);
+                            const store = db.createNativeOnceV2SqlStore(input);
                             return {
                               ...store,
                               // Bind the observer to the exact write before the
                               // production wrapper awaits its PG result.
                               commitMutation(writer, write) {
-                                writeScope.enterWith(write.mutation.controlId);
-                                return store.commitMutation(writer, write);
+                                const { mutation } = write;
+                                if (mutation.kind === 'calendar')
+                                  return Promise.resolve('rejected');
+                                writeScope.enterWith(mutation.controlId);
+                                return store.commitMutation(writer, {
+                                  ...write,
+                                  mutation,
+                                });
                               },
                               readExactCommit(writer, write) {
-                                writeScope.enterWith(write.mutation.controlId);
-                                return store.readExactCommit(writer, write);
+                                const { mutation } = write;
+                                if (mutation.kind === 'calendar')
+                                  return Promise.resolve('unknown');
+                                writeScope.enterWith(mutation.controlId);
+                                return store.readExactCommit(writer, {
+                                  ...write,
+                                  mutation,
+                                });
                               },
                             };
                           },
-                        };
+                        } satisfies NativeOnceWorkerDatabasePorts;
                       },
                     }),
                 }
@@ -422,7 +433,10 @@ suite(
             ids.push(task.id);
           }
           await automation.tick();
-          expect(service.status()).toMatchObject({
+          expect(
+            service.status(),
+            JSON.stringify(service.status()),
+          ).toMatchObject({
             state: 'active',
             deliveryWakeRequests: 0,
           });

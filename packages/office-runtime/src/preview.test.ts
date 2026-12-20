@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import type * as OfficeToPdfModule from '@deepseek-ai/dsh-office-to-pdf';
+import type * as OfficeKitModule from '@deepseek-ai/dsh-office-kit';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const ports = vi.hoisted(() => ({
@@ -16,14 +16,14 @@ vi.mock('node:fs/promises', async (original) => ({
   ...(await original<typeof Fs>()),
   readdir: ports.readdir,
 }));
-vi.mock('@deepseek-ai/dsh-office-to-pdf', async (original) => ({
-  ...(await original<typeof OfficeToPdfModule>()),
-  OfficeToPdf: class {},
+vi.mock('@deepseek-ai/dsh-office-kit', async (original) => ({
+  ...(await original<typeof OfficeKitModule>()),
+  OfficeKit: class {},
   OfficeSourceKey: (value: string) => value,
 }));
 vi.mock('@deepseek-ai/cordis', () => ({
   Context: class {
-    officeToPdf = { convert: ports.convert };
+    officeKit = { convert: ports.convert };
     plugin(plugin: unknown, config: unknown) {
       ports.plugin(plugin, config);
       return { await: async () => {}, dispose: async () => {} };

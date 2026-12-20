@@ -21,8 +21,8 @@ suite(
   'fixed quality UI: lost write acknowledgement and no fabricated pass',
   () => {
     it('reconciles the original request after a lost acknowledgement; missing evidence remains unknown', async () => {
-      const require = createRequire(import.meta.url),
-        { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const { build } =
+        await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
       const built = await build({
         entryPoints: ['apps/web/test/platform-quality-page.tsx'],
         bundle: true,

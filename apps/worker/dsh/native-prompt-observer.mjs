@@ -1,3 +1,4 @@
+import { hasDirectNativeParent } from './allrice-agent-tree.mjs';
 import { Buffer } from 'node:buffer';
 import { ReadableStream } from 'node:stream/web';
 import { TextEncoder } from 'node:util';
@@ -79,7 +80,7 @@ export function observeNativePrompts(
       // Cold resume owns the inbox before it announces subagent/start.
       const parent =
         parentSessionId && original(scope.agents.get(parentSessionId));
-      if (!parent || !scope.agents.isOwnedBy(session.id, parent))
+      if (!hasDirectNativeParent(scope, original(agent), parent))
         return undefined;
     }
     return sourceKey(
@@ -136,9 +137,12 @@ export function observeNativePrompts(
             previous?.turn === turn && previous.pending ? null : message.id,
         });
       }
-      for (const observer of matches(agent, message)) {
-        if (observer.itemId !== message.id || observer.turn !== undefined)
-          continue;
+      const claiming = [...matches(agent, message)].filter(
+        (observer) =>
+          observer.itemId === message.id && observer.turn === undefined,
+      );
+      if (claiming.length === 1) claiming[0].selectModel?.(agent);
+      for (const observer of claiming) {
         observer.turn = turn;
         if (capture?.())
           observer.contentDigest = adoptedInput(message)?.digest ?? null;
@@ -221,22 +225,23 @@ export function observeNativePrompts(
     );
     scope.on(
       'system-prompt/assemble',
-      (assembly, context, next) => {
+      (_presentation, context, next) => {
         const agent = context.agent;
+        const step = context.toolStep;
         if (
           capture() &&
           agent &&
+          step &&
+          original(step.agent) === original(agent) &&
           original(scope.agents.get(agent.session.id)) === original(agent)
         ) {
           const session = original(agent.session);
           const before = beforeMemoryAssembly.get(session);
           const tool = (id) => {
-            const name = 'mcp__allrice__' + id;
-            if (!assembly.tools.some((schema) => schema.name === name))
-              return null;
             const definition = before?.tools[id];
             return currentMemoryTools(before) &&
-              publishedMemoryTools.has(definition)
+              publishedMemoryTools.has(definition) &&
+              step.declarations.some((entry) => original(entry) === definition)
               ? definition
               : null;
           };
@@ -252,8 +257,8 @@ export function observeNativePrompts(
         }
         return next();
       },
-      // Account tool guards run first and can replace the prompt assembly
-      // before continuing the waterfall. Only observe the surviving assembly.
+      // RC.4 presents only the prompt text in this hook. The native ToolStep
+      // owns executable declarations; the model gate still checks disclosure.
       { global: true },
     );
     scope.on(
@@ -440,7 +445,7 @@ export function observeNativePrompts(
     attempt.memoryWriteText = memoryWriteText;
     return { human: attempt.human, proofState: 'adopted' };
   }
-  const read = (value, request) => {
+  const read = (value, request, selectModel) => {
     const notFound = () => new globalThis.Response(null, { status: 404 });
     if (
       typeof value?.id !== 'string' ||
@@ -529,6 +534,7 @@ export function observeNativePrompts(
           id,
           key,
           existing,
+          selectModel,
           allowPreStepCompaction: value.allowPreStepCompaction === true,
           handlerRecords: 0,
           registryResult: false,

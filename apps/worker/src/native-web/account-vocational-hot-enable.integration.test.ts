@@ -363,6 +363,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         threadId: thread.id,
       };
       const identity = await requireEmployeePanelsAccess(context, selection);
+      const host = {
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        personId: identity.personId,
+        organizationId: identity.organizationId,
+        leaseEpoch: 1,
+        generation: randomUUID(),
+      };
       const { skills, read } = await readOfficialSkillSources(
         signal,
         vocationalManagedTools,
@@ -815,6 +823,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const teamOnThisTurn = teamEnabled && !turn.delegated;
             const names: string[] =
               body.tools?.map(({ name }: { name: string }) => name) ?? [];
+            expect(names).not.toContain('wait_agent');
             const staleListAgents = upgradeGrantTimeout && turn.frames === 2;
             const withoutSubagents = Boolean(turn.delegated || staleListAgents);
             expect(names.includes('subagent')).toBe(!withoutSubagents);
@@ -1189,6 +1198,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         undefined,
         {
           accountHost: true,
+          accountHostKey: host,
           accountVocationalControl: true,
           accountSubagentControl: true,
           additionalAccountEmployees: [
@@ -1217,9 +1227,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           employeeVersionId,
         ),
       };
-      const accountHost = fixture.accountHost;
-      if (!accountHost) throw Error('Missing rc.2 account Host generation');
-      const host = accountHost;
+      expect(fixture.accountHost).toEqual(host);
       async function fixtureControl(
         command: string,
         args: object,
@@ -1227,12 +1235,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         verify = (checking: AbortSignal) =>
           fixture.current(context, binding, checking),
       ) {
-        const reply = await fixture.owner.readAccountControl(
-          '3'.repeat(64),
-          JSON.stringify({ generation: host.generation, command, args }),
-          verify,
-          active,
-        );
+        const reply = await fixture.owner
+          .readAccountControl(
+            '3'.repeat(64),
+            JSON.stringify({ generation: host.generation, command, args }),
+            verify,
+            active,
+          )
+          .catch((cause: unknown) => {
+            throw Error('Native account control failed for ' + command, {
+              cause,
+            });
+          });
         if (!reply || typeof reply !== 'object' || !('value' in reply))
           throw Error(
             'Missing authenticated native control result for ' + command,
@@ -3001,9 +3015,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ],
           },
           beforeTool,
-          upgradeGrantTimeout
-            ? [{ name: 'list_agents', args: { scope: 'children' } }]
-            : undefined,
+          // The RC.4 catalog accepts an empty object. Exercise the stale-grant
+          // refusal independently of the invalid-arguments history fence.
+          upgradeGrantTimeout ? [{ name: 'list_agents', args: {} }] : undefined,
         );
         expect(result?.isError).toBe(false);
         if (upgradeGrantTimeout)

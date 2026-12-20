@@ -120,13 +120,16 @@ it('profile writes reach the Broker only from the actual live root, never a chil
 
 it('PR3a observes actual child and grandchild identity before model admission', async () => {
   const finish = gate(),
-    entered = gate();
+    entered = gate(),
+    grandchildAdmitted = gate();
   const requests = [];
   const h = await host({
     runId,
     depth: 2,
     bridge: async (method, params) => {
       requests.push(params);
+      if (params.kind === 'model' && params.delegationDepth === 2)
+        grandchildAdmitted.resolve();
       return bridge(method);
     },
     model: async (r) => {
@@ -139,6 +142,7 @@ it('PR3a observes actual child and grandchild identity before model admission', 
   await entered.promise;
   const childAgent = h.ctx.agents.get(child.childId);
   const grandchild = await h.spawn(childAgent);
+  await grandchildAdmitted.promise;
   finish.resolve();
   await Promise.all([child.result, grandchild.result]);
   await h.wait();
@@ -170,11 +174,9 @@ it('PR3a rejects outside and symlink cwd before a child model request', async ()
   });
   await symlink('/', join(h.directory, 'outside'));
   for (const cwd of ['/', join(h.directory, 'outside')]) {
-    await expect(
-      h.spawn(h.root, '越界工作目录', {
-        request: { parent: h.root, prompt: text('越界工作目录'), cwd },
-      }),
-    ).rejects.toThrow('RUN_CWD_DENIED');
+    await expect(h.spawn(h.root, '越界工作目录', { cwd })).rejects.toThrow(
+      'RUN_CWD_DENIED',
+    );
   }
   expect(h.calls).toHaveLength(0);
 });

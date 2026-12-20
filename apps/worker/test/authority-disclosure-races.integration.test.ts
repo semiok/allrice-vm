@@ -875,11 +875,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ...(operation === 'status'
               ? { workspaceId }
               : {
-                  endpoint: 'session/page',
+                  endpoint: 'session/events',
                   envelope: JSON.stringify({
                     type: 'client-request',
                     rpcId: 'portal-directory-fixture',
-                    method: 'session/page',
+                    method: 'session/events',
                     payload: { args: {} },
                   }),
                 }),
@@ -1747,11 +1747,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         },
                         body: JSON.stringify({
                           accountId: scope.accountId,
-                          endpoint: 'session/page',
+                          endpoint: 'session/events',
                           envelope: JSON.stringify({
                             type: 'client-request',
                             rpcId: 'receipt-fixture',
-                            method: 'session/page',
+                            method: 'session/events',
                             payload: { args: {} },
                           }),
                         }),
@@ -1840,11 +1840,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   },
                   body: JSON.stringify({
                     accountId: scope.accountId,
-                    endpoint: 'session/page',
+                    endpoint: 'session/events',
                     envelope: JSON.stringify({
                       type: 'client-request',
                       rpcId: 'receipt-fixture',
-                      method: 'session/page',
+                      method: 'session/events',
                       payload: { args: {} },
                     }),
                   }),

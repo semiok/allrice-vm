@@ -1,4 +1,4 @@
-import { build } from 'esbuild';
+import { build } from './esbuild-browser-fixture';
 import { beforeAll, expect, it } from 'vitest';
 
 let css: string;

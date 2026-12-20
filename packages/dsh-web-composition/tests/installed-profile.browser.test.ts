@@ -7,7 +7,10 @@ import {
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startInstalledProfile } from './installed-profile';
-import { registerSubagentPanelBrowserTest } from './subagent-panel-browser';
+import {
+  registerSubagentPanelBrowserTest,
+  setSessionPanelVisible,
+} from './subagent-panel-browser';
 import {
   deliveryName,
   documentSession,
@@ -33,7 +36,7 @@ const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
     : describe.skip;
-suite('installed rc.2 subagent sidebar', registerSubagentPanelBrowserTest);
+suite('installed native subagent sidebar', registerSubagentPanelBrowserTest);
 suite('installed AllRice native Web composition', () => {
   let browser: Browser, page: Page;
   let host: Awaited<ReturnType<typeof startInstalledProfile>>;
@@ -127,11 +130,12 @@ suite('installed AllRice native Web composition', () => {
               .first()
               .isVisible(),
           ).toBe(true);
-          expect(
-            await page
-              .getByRole('button', { name: '1 个子智能体', exact: true })
-              .isVisible(),
-          ).toBe(true);
+          await setSessionPanelVisible(page, true);
+          await page
+            .getByRole('region', { name: '子智能体', exact: true })
+            .getByText('共 1 项', { exact: true })
+            .waitFor();
+          await setSessionPanelVisible(page, false);
           expect(
             await page
               .getByRole('tab', { name: /^(Chat|Trajectory|对话|轨迹)$/ })
@@ -183,28 +187,19 @@ suite('installed AllRice native Web composition', () => {
         .first();
       if ((await questionProcess.getAttribute('aria-expanded')) === 'false')
         await questionProcess.click();
-      const questionStep = page.getByRole('button', {
-        name: '向用户提出了问题并已调用工具',
+      const reply = page.getByRole('group', {
+        name: '问题与回答',
         exact: true,
       });
-      if ((await questionStep.getAttribute('aria-expanded')) === 'false')
-        await questionStep.click();
-      // The fixture follows the standard preset's legacy ask-user tool. Its
-      // answered transcript opens inline; timed calls alone have View answers.
-      const questionRow = page.getByRole('button', { name: /^提问/ });
-      const questionExpanded = await questionRow.getAttribute('aria-expanded');
-      expect(
-        await page.getByText('1/1 已回答', { exact: true }).isVisible(),
-      ).toBe(true);
-      if (questionExpanded === 'false') await questionRow.click();
-      expect(
-        await page
-          .getByText('核对说明采用哪种格式？', { exact: true })
-          .isVisible(),
-      ).toBe(true);
-      expect(
-        await page.getByText('Markdown', { exact: true }).first().isVisible(),
-      ).toBe(true);
+      await reply.waitFor();
+      expect(await reply.getAttribute('data-reply-outcome')).toBe('answered');
+      const pair = reply.locator('dl > div').filter({
+        hasText: '核对说明采用哪种格式？',
+      });
+      expect(await pair.locator('dt').innerText()).toContain(
+        '核对说明采用哪种格式？',
+      );
+      expect(await pair.locator('dd').innerText()).toBe('Markdown');
       await page
         .getByRole('button', {
           name: new RegExp(`^在侧边栏预览 .*${deliveryName}$`),
@@ -246,7 +241,7 @@ suite('installed AllRice native Web composition', () => {
       throw error;
     }
   }, 60_000);
-  it('renders native controls and live work from a real rc.2 turn', async () => {
+  it('renders native controls and live work from a real current-generation turn', async () => {
     try {
       await page.evaluate(
         (id) => window.__allriceCompositionTest!.openSession(id),
@@ -271,7 +266,7 @@ suite('installed AllRice native Web composition', () => {
         .first();
       await composer.fill('请读取当前工作区的测试文件。');
       await composer.press('Enter');
-      const running = page.getByText(/思考中.*用时/);
+      const running = page.locator('[data-chat-running]');
       await running.waitFor();
       await writeFile(join(host.root, 'fixture-plugin', 'issue-tool'), '');
       await page
@@ -366,7 +361,7 @@ suite('installed AllRice native Web composition', () => {
         expect(backgrounds.size).toBe(palette.length);
       }
       console.info('EMPLOYEE_BUBBLE_CONTRAST', JSON.stringify(contrasts));
-      const status = page.locator('[data-chat-running]');
+      const status = running;
       expect(await status.getByRole('status').textContent()).toBe('思考中');
       expect(await status.locator('svg:visible').count()).toBe(0);
       for (const width of [1440, 390])

@@ -5,10 +5,17 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { LlmFailure } from '@deepseek-ai/dsh-llm';
 import type { LlmRetryEventData } from '@deepseek-ai/dsh-llm-retry';
 import type { SessionEvent, UserMessage } from '@deepseek-ai/dsh-session';
-import type { AccountPickerReceipt } from './model-wire.js';
+import type { z as Zod } from 'zod';
+import { accountPromptAssemblySource } from '../account-system-prompt.js';
+import {
+  accountModelReadFailureHeader,
+  accountModelResponseError,
+  type AccountPickerReceipt,
+} from './model-wire.js';
 import { isNativeTurnAdvisory } from './tool-disclosure.js';
 import {
   accountTurnBindingPending,
+  accountTurnContextReceipts,
   accountTurnProtocolUnconfirmed,
   type AccountTurnBindingPending,
   type AccountTurnCandidate,
@@ -82,6 +89,77 @@ const stagedPreparationLimit = 32;
 const preparationMissing = 'D_ENTRY_ACCOUNT_TURN_PREPARATION_MISSING';
 export const accountTurnBindingMismatch =
   'D_ENTRY_ACCOUNT_TURN_BINDING_MISMATCH';
+export class AccountTurnAdmissionError extends Error {}
+
+async function readTurnAdmission<T>(
+  signal: AbortSignal,
+  read: () => Promise<T>,
+) {
+  try {
+    return await read();
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof AccountTurnAdmissionError) throw error;
+    throw new AccountTurnAdmissionError(
+      error instanceof Error &&
+        error.message === 'D_ENTRY_ACCOUNT_GUEST_REVOKED'
+        ? error.message
+        : 'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+      { cause: error },
+    );
+  }
+}
+
+export async function readAccountTurnRefusal(
+  reply: Response,
+  z: typeof Zod,
+  selectingModel = false,
+) {
+  if (reply.status !== 403) return;
+  if (
+    selectingModel &&
+    reply.headers.get(accountModelReadFailureHeader) === 'denied'
+  ) {
+    const cause = accountModelResponseError(reply);
+    return new AccountTurnAdmissionError(cause.message, { cause });
+  }
+  const refusal = z
+    .object({ code: z.enum(['DENIED', 'STALE_BINDING']) })
+    .safeParse(await reply.json().catch(() => null));
+  if (refusal.success)
+    return new AccountTurnAdmissionError(
+      refusal.data.code === 'STALE_BINDING'
+        ? accountTurnBindingMismatch
+        : 'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+    );
+}
+
+export async function readAccountTurnClaimBinding(
+  reply: Response,
+  signal: AbortSignal,
+  z: typeof Zod,
+): Promise<Binding> {
+  const unavailable = 'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE';
+  try {
+    if (reply.ok) {
+      const current = accountTurnContextReceipts(z).dispatchReply.parse(
+        await reply.json(),
+      );
+      signal.throwIfAborted();
+      if (!('status' in current)) return current.sessionBinding.binding;
+    } else if (reply.status === 403) {
+      const denial = await readAccountTurnRefusal(reply, z);
+      signal.throwIfAborted();
+      if (denial) throw denial;
+    } else await reply.body?.cancel();
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof AccountTurnAdmissionError) throw error;
+    throw Error(unavailable, { cause: error });
+  }
+  signal.throwIfAborted();
+  throw Error(unavailable);
+}
 
 function isManagedOccurrence({ source }: NativeInput) {
   return (
@@ -143,7 +221,7 @@ export function createGuestTurnContext(input: {
     active: AbortSignal,
   ): Promise<Binding>;
 }) {
-  const prep = new WeakMap<Assembly, Preparation>();
+  const prep = new WeakMap<object, Preparation>();
   const legacyTurns = new WeakMap<
     AbortSignal,
     Pick<Turn, 'agent' | 'session'>
@@ -232,15 +310,19 @@ export function createGuestTurnContext(input: {
   }
 
   async function readCurrentBinding(turn: Turn) {
-    const current = await input.readLegacyBinding(turn.session.id, turn.active);
+    const current = await readTurnAdmission(turn.active, () =>
+      input.readLegacyBinding(turn.session.id, turn.active),
+    );
     assertTurn(turn);
-    if (!current) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    if (!current)
+      throw new AccountTurnAdmissionError('D_ENTRY_ACCOUNT_GUEST_REVOKED');
     input.assertBinding(turn.agent, current.binding);
     return current;
   }
 
   async function verifyClaim(turn: Turn, claim: Claim | undefined) {
-    if (claim?.preparationRejected) throw Error(claim.preparationRejected);
+    if (claim?.preparationRejected)
+      throw new AccountTurnAdmissionError(claim.preparationRejected);
     const prepared = claim?.managed;
     if (!prepared || !('authority' in prepared.candidate)) return;
     const { candidate } = prepared;
@@ -248,17 +330,16 @@ export function createGuestTurnContext(input: {
     input.assertCarrier?.(candidate);
     input.assertBinding(turn.agent, binding);
     prepared.verified ??= (async () => {
-      const current = await input.readClaimBinding(
-        candidate.locator,
-        turn.active,
+      const current = await readTurnAdmission(turn.active, () =>
+        input.readClaimBinding(candidate.locator, turn.active),
       );
       if (!isDeepStrictEqual(current, binding))
-        throw Error(accountTurnBindingMismatch);
+        throw new AccountTurnAdmissionError(accountTurnBindingMismatch);
     })();
     await prepared.verified;
     assertTurn(turn);
     if (currentClaim(turn.agent) !== claim)
-      throw Error(accountTurnBindingMismatch);
+      throw new AccountTurnAdmissionError(accountTurnBindingMismatch);
     input.assertCarrier?.(candidate);
     input.assertBinding(turn.agent, binding);
   }
@@ -645,7 +726,8 @@ export function createGuestTurnContext(input: {
       const { agent, scope, signal } = context;
       if (!agent || scope !== agent || !signal || !input.eligible(agent))
         return assemble();
-      const enclosing = prep.get(context);
+      const source = accountPromptAssemblySource(context);
+      const enclosing = prep.get(source);
       if (enclosing) {
         assertAssembly(enclosing, context);
         assertPushed(enclosing, enclosing.pushed);
@@ -672,16 +754,20 @@ export function createGuestTurnContext(input: {
           : undefined;
       const afterStep = staged ? pushed?.used?.step : undefined;
       const includePicker = staged?.authority.route ? true : undefined;
+      function readPreparation(includePicker?: true) {
+        return readTurnAdmission(turn.active, () =>
+          input.readPrep(
+            turn.session.id,
+            turn.active,
+            wantsModel,
+            ...(includePicker ? ([includePicker] as const) : []),
+          ),
+        );
+      }
       let receipt =
         afterStep !== undefined
-          ? await input.readPrep(
-              turn.session.id,
-              turn.active,
-              wantsModel,
-              includePicker,
-            )
-          : (pushed?.candidate.preparation ??
-            (await input.readPrep(turn.session.id, turn.active, wantsModel)));
+          ? await readPreparation(includePicker)
+          : (pushed?.candidate.preparation ?? (await readPreparation()));
       assertAssembly(turn, context);
       assertPushed(turn, pushed);
       let recoveredBinding: LegacyBinding | undefined;
@@ -693,21 +779,19 @@ export function createGuestTurnContext(input: {
         recoveredBinding = await readCurrentBinding(turn);
         assertAssembly(turn, context);
         if (recoveredBinding.supportsTurnContext) {
-          receipt = await input.readPrep(
-            turn.session.id,
-            turn.active,
-            wantsModel,
-          );
+          receipt = await readPreparation();
           assertAssembly(turn, context);
           if (receipt === accountTurnProtocolUnconfirmed || 'status' in receipt)
-            throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+            throw new AccountTurnAdmissionError(
+              'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+            );
           if (
             !isDeepStrictEqual(
               receipt.sessionBinding.binding,
               recoveredBinding.binding,
             )
           )
-            throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+            throw new AccountTurnAdmissionError(accountTurnBindingMismatch);
         }
       }
       const unconfirmed = receipt === accountTurnProtocolUnconfirmed;
@@ -716,15 +800,17 @@ export function createGuestTurnContext(input: {
           ? undefined
           : receipt;
       if (pushed && afterStep !== undefined) {
+        if (!value || (includePicker && (!value.picker || !value.modelRoute)))
+          throw new AccountTurnAdmissionError(
+            'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+          );
         if (
-          !value ||
-          (includePicker && (!value.picker || !value.modelRoute)) ||
           !isDeepStrictEqual(
             pushed.candidate.preparation.sessionBinding.binding,
             value.sessionBinding.binding,
           )
         )
-          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+          throw new AccountTurnAdmissionError(accountTurnBindingMismatch);
         pushed.next = { afterStep, caller: signal, value };
       }
       legacyTurns.delete(signal);
@@ -738,13 +824,15 @@ export function createGuestTurnContext(input: {
         // An older Worker cannot mark a successful authenticated read-session.
         // A generic failure alone is not a protocol negotiation.
         if (current.supportsTurnContext)
-          throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+          throw new AccountTurnAdmissionError(
+            'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+          );
         legacyTurns.set(signal, { agent, session: turn.session });
       }
       input.assertBinding(agent, binding);
       if (pushed && 'authority' in pushed.candidate)
         input.watchBinding?.(binding);
-      prep.set(context, {
+      prep.set(source, {
         ...turn,
         binding,
         value,
@@ -759,11 +847,11 @@ export function createGuestTurnContext(input: {
         input.assertBinding(agent, binding);
         return result;
       } finally {
-        prep.delete(context);
+        prep.delete(source);
       }
     },
     prepFor(context: Assembly) {
-      const outcome = prep.get(context);
+      const outcome = prep.get(accountPromptAssemblySource(context));
       if (!outcome) return;
       assertAssembly(outcome, context);
       assertPushed(outcome, outcome.pushed);
@@ -774,7 +862,7 @@ export function createGuestTurnContext(input: {
       );
     },
     assemblyReadSignal(context: Assembly) {
-      const turn = prep.get(context);
+      const turn = prep.get(accountPromptAssemblySource(context));
       if (!turn) return;
       assertAssembly(turn, context);
       assertPushed(turn, turn.pushed);

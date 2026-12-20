@@ -35,9 +35,11 @@ it.each(['allrice-restricted', 'allrice-technical'])(
         query: '本任务',
       }),
     ).rejects.toMatchObject({ code: 'SESSION_QUERY_SEARCH_DISABLED' });
-    expect(h.ctx.subagents.list()).toEqual([]);
-    const global = h.ctx.tools.schemas();
-    const scoped = h.ctx.tools.schemas(h.root);
+    await expect(h.ctx.subagents.listDescendants(h.root.id)).resolves.toEqual(
+      [],
+    );
+    const global = h.ctx.tools.getAll();
+    const scoped = h.ctx.tools.getAll(h.root);
     const sent = h.calls[0].tools ?? [];
     for (const schema of [...global, ...scoped, ...sent])
       expect([

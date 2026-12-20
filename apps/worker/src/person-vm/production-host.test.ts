@@ -631,7 +631,9 @@ it('resumes startup and wake if a drain recovery makes a wake eligible', async (
   expect(nextWake).toHaveBeenCalledTimes(4);
   expect(reopen).toHaveBeenCalledTimes(1);
   expect(wake.resume).toHaveBeenCalledTimes(1);
-  expect(host.recoveryState()).toBe('drain-required');
+  expect(host.recoveryState()).toBe('host-ready');
+  wake.readyForRecovery.mockReturnValue(true);
+  expect(host.recoveryState()).toBe('wake-ready');
   await expect(host.assertWorkerShutdownSafe(signal())).rejects.toMatchObject({
     code: 'RUNTIME_NOT_READY',
   });

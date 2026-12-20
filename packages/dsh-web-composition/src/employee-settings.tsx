@@ -234,12 +234,10 @@ export function apply(ctx: Context, options: EmployeeSettingsOptions = {}) {
   const notificationsEnabled = options.notifications === true;
   const renderLauncher = options.renderLauncher;
   const Hidden = () => null;
+  const display = 'settings.general.group.display.item';
   for (const id of ['permission', 'developer-tools'])
-    ctx.slots.inject('settings.general.item', () =>
-      ctx.slots.register(
-        { name: 'settings.general.item', id, priority: -100 },
-        Hidden,
-      ),
+    ctx.slots.inject(display, () =>
+      ctx.slots.register({ name: display, id, priority: -100 }, Hidden),
     );
   ctx.slots.inject('settings.action', () =>
     ctx.slots.register(
@@ -250,9 +248,10 @@ export function apply(ctx: Context, options: EmployeeSettingsOptions = {}) {
   if (options.workbench) {
     // A4 enforces one active task per session; hide native Queue/Steer toggle
     // and normalize any historical steer preference back to queue.
-    ctx.slots.inject('settings.general.item', () =>
+    const interaction = 'settings.general.group.interaction.item';
+    ctx.slots.inject(interaction, () =>
       ctx.slots.register(
-        { name: 'settings.general.item', id: 'composer-enter', priority: -100 },
+        { name: interaction, id: 'composer-enter', priority: -100 },
         Hidden,
       ),
     );

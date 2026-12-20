@@ -60,7 +60,11 @@ describe('official generator inputs and same-release artifact closure', () => {
             .filter((name) => name.endsWith('.d.ts'))
             .sort();
           if (name === 'values')
-            expect(names).toEqual(['index.d.ts', 'partial-json.d.ts']);
+            expect(names).toEqual([
+              'browser-user-agent.d.ts',
+              'index.d.ts',
+              'partial-json.d.ts',
+            ]);
           expect((await readdir(source)).sort()).toEqual(
             names.map((name) => name.replace(/\.d\.ts$/, '.ts')),
           );

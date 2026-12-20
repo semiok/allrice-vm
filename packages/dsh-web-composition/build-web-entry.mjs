@@ -35,6 +35,7 @@ const guestInputs = [
   'host/settings-models.mjs',
   'host/settings-account.mjs',
   'host/plugin-manager.mjs',
+  'host/employee-agent-presets.mjs',
   'host/readonly-goal.mjs',
 ];
 const diagnostics = [
@@ -53,15 +54,38 @@ export const employeeWebKernelOptions = {
       'src/employee-web-entry-node-unavailable.ts',
     ),
   },
-  // rc.2 apps/web/vite.config.ts browserizes this same public kernel. Its
-  // clientBuildEnvironmentDefines uses an empty env fallback; this kernel's
-  // inputs contain no DSH_CLIENT_* reads. Never embed the build Host's env.
+  plugins: [
+    {
+      name: 'cordis-browser-loader',
+      setup(build) {
+        // The native Vite entry externalizes these default imports. The
+        // browser installs its own module resolver before loading plugins.
+        build.onResolve(
+          { filter: /^node:(url|fs|fs\/promises|path|timers\/promises)$/ },
+          ({ importer }) => {
+            if (
+              !/[\\/]@deepseek-ai[\\/]cordis-plugin-loader[\\/]/.test(importer)
+            )
+              return;
+            return {
+              path: join(
+                packageRoot,
+                'src/employee-web-entry-node-unavailable.ts',
+              ),
+            };
+          },
+        );
+      },
+    },
+  ],
+  // Match the native frontend's empty environment fallback.
   define: {
     'process.env': '{}',
     'process.env.NODE_ENV': '"production"',
     'process.env.CORDIS_SHARED': 'undefined',
     'process.versions.node': '"0.0.0"',
     'process.execArgv': '[]',
+    'process.platform': '"browser"',
   },
   loader: {
     '.woff': 'file',
@@ -103,6 +127,10 @@ async function publicNativeFiles() {
     }
   }
   await visit(root);
+  const { script, styles } = DSH_INSTALLED_DISTRIBUTION.webFrontend;
+  for (const asset of [script, ...styles])
+    if (!files.some(({ output }) => output === 'native/' + asset))
+      throw new Error(`Pinned native frontend asset is missing: ${asset}`);
   return { name, version: metadata.version, files };
 }
 

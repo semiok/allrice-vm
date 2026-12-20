@@ -8,6 +8,7 @@ import { constants } from 'node:fs';
 import {
   lstat,
   open,
+  readdir,
   readlink,
   realpath,
   symlink,
@@ -24,6 +25,7 @@ import {
 } from './contract.ts';
 import type { PersonVmIdleStopDispatch } from './admission-contract.ts';
 import { privateDirectory } from './encrypted-disk.ts';
+import { finalizePersonVmResignSystemDisk } from './resign-switchover.ts';
 import {
   checkedPublicImageCache,
   recordPublicImageCacheReceiptFallback,
@@ -678,6 +680,7 @@ type MicrosandboxPersonVmOptions = {
   readonlyDshRuntimeDisk?: ReadonlyDshRuntimeDisk;
   readonlyCommandMemoryDirectory?: ReadonlyCommandMemoryDirectory;
   publicImageCache?: PublicImageCache;
+  finalizedJournalHighWater?: number;
   seededPublicCache?(vmId: string, signal: AbortSignal): Promise<boolean>;
   /** Read the StockProof-bound PublicImageCacheSeed under the active VM
    * startup lease and invoke `verify` inside that short lease fence before
@@ -2225,6 +2228,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         (durationMs) => ({ phase: 'postCreateVerify', durationMs }),
         timing,
       );
+      await this.releaseObsoleteSystemDisk(binding, signal);
       return;
     }
 
@@ -2339,7 +2343,47 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       (durationMs) => ({ phase: 'postCreateVerify', durationMs }),
       timing,
     );
+    await this.releaseObsoleteSystemDisk(binding, active);
     return fence;
+  }
+  private async releaseObsoleteSystemDisk(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+  ) {
+    const highWater = this.options.finalizedJournalHighWater;
+    const paths = this.homes.get(binding.vmId);
+    if (!highWater || highWater < 2 || !paths || !this.options.launch?.workDisk)
+      return;
+    const mount = dirname(paths.config);
+    const homeDir = join(mount, 'microsandbox');
+    try {
+      if (
+        !(await readdir(homeDir)).some(
+          (name) =>
+            name.startsWith('.allrice-dsh-resign-') && name.endsWith('.json'),
+        )
+      )
+        return;
+      const disk = await readRetainedLegacyPersonVmRootDisk(
+        mount,
+        mount,
+        binding,
+        signal,
+      );
+      await finalizePersonVmResignSystemDisk(
+        homeDir,
+        this.name(binding),
+        binding,
+        disk,
+        highWater,
+        signal,
+      );
+    } catch {
+      if (!signal.aborted)
+        console.warn(
+          '[person-vm] system disk backup cleanup will retry at next start',
+        );
+    }
   }
   private restartMemoryPolicy(binding: PersonVmBinding) {
     const policy = this.options.restartMemory;

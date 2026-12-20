@@ -20,8 +20,8 @@ const loginScope = {
 suite('member connected-apps page', () => {
   let browser: Browser, server: Server, origin: string;
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const output = await build({
       absWorkingDir: process.cwd(),
       stdin: {

@@ -13,9 +13,12 @@ window.__ModuleLoader__.load({
             ? publishPending({ sessionId, kind, key: kind }, async () => {})
             : undefined;
         },
-        async deleteSchedule(sessionId, id) {
-          const result = await ctx.remote.schedule.delete({ sessionId, id });
-          return result.ok && result.value.deleted;
+        async deleteSchedule(id) {
+          const result = await ctx.remote.schedule.edit({
+            id,
+            action: 'delete',
+          });
+          return result.ok && result.value.deleted === true;
         },
         theme: (mode) => ctx.theme.setTheme(mode),
       };

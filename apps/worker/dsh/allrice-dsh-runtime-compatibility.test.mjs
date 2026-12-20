@@ -104,7 +104,7 @@ function closeHarness(failures = []) {
   };
   const context = {
     server: { shutdown: () => stage('sdk'), handleRequest: async () => ({}) },
-    ctx: { root: { fiber: { dispose: () => stage('root') } } },
+    ctx: { fiber: { dispose: () => stage('root') } },
     transport: {
       flush: () => stage(++flushes === 1 ? 'prior_flush' : 'final_flush'),
       onRequest: (value) => {

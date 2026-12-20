@@ -28,9 +28,25 @@ async function waitForBrowser(gate, signal) {
 class ConversationFixture extends LlmAdapter {
   listModels(provider) {
     return Promise.resolve([
-      { provider, id: 'fixture-sol', name: 'Fixture Sol' },
-      { provider, id: 'fixture-nova', name: 'Fixture Nova' },
+      {
+        provider,
+        id: 'fixture-sol',
+        name: 'Fixture Sol',
+      },
+      {
+        provider,
+        id: 'fixture-nova',
+        name: 'Fixture Nova',
+      },
     ]);
+  }
+
+  async resolveModel(provider, id) {
+    const model = (await this.listModels(provider)).find(
+      (row) => row.id === id,
+    );
+    if (!model) throw Error('Unknown native browser fixture model');
+    return { ...model, context: { contextWindow: 1_000_000 } };
   }
 
   async *stream({ messages, model, signal, tools }) {

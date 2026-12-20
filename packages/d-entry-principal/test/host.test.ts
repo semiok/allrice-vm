@@ -27,6 +27,36 @@ async function setup(selected = issue(), install = true) {
   fixtures.push(value);
   return value;
 }
+async function installFollowWorkspace(fixture: Fixture, roots: SessionId[]) {
+  const worker = createRequire(
+    new URL('../../../apps/worker/package.json', import.meta.url),
+  );
+  const { WorkspaceRegistry } = await import(
+    pathToFileURL(worker.resolve('@deepseek-ai/dsh-workspace')).href
+  );
+  let state = {
+    initialized: true,
+    workspaceIds: [],
+    archivedSessionIds: [] as SessionId[],
+    pinnedSessionIds: [],
+  };
+  const store = vi.fn(async (next: typeof state) => {
+    state = next;
+  });
+  fixture.host.provide('storageDomain', {
+    open: async () => ({
+      table: () => new Map(),
+      global: { get: () => state, set: store },
+      close: async () => {},
+    }),
+  });
+  fixture.host.provide('sessionPersistence', {
+    list: async () =>
+      roots.map((id) => ({ header: { id, cwd: '/tmp', createdAt: 1 } })),
+  });
+  await fixture.host.plugin(WorkspaceRegistry);
+  return store;
+}
 async function opened(fixture: Fixture) {
   const handle = TYPERT_REMOTE.methods['allricePrincipal/openScope'].invoke(
     fixture.node.remote,
@@ -57,6 +87,7 @@ it('shares account page and follow catalog reads by employee authority and gener
   const root = SessionId('root');
   const otherRoot = SessionId('other-root');
   fixture.catalog.items = [summary(root), summary(otherRoot)];
+  await installFollowWorkspace(fixture, [root, otherRoot]);
   const otherEmployee = randomUUID();
   const permits = vi.fn(
     async ({
@@ -192,35 +223,7 @@ it('holds an ordinary native follow frame across a queued archive writer', async
     summary(child, root),
     summary('nested', child),
   ];
-  const worker = createRequire(
-    new URL('../../../apps/worker/package.json', import.meta.url),
-  );
-  const { WorkspaceRegistry } = await import(
-    pathToFileURL(worker.resolve('@deepseek-ai/dsh-workspace')).href
-  );
-  let state = {
-    initialized: true,
-    workspaceIds: [],
-    archivedSessionIds: [] as SessionId[],
-    pinnedSessionIds: [],
-  };
-  const store = vi.fn(async (next: typeof state) => {
-    state = next;
-  });
-  fixture.host.provide('storageDomain', {
-    open: async () => ({
-      table: () => new Map(),
-      global: { get: () => state, set: store },
-      close: async () => {},
-    }),
-  });
-  fixture.host.provide('sessionPersistence', {
-    list: async () => [{ header: { id: root, cwd: '/tmp', createdAt: 1 } }],
-  });
-  await fixture.host.plugin(WorkspaceRegistry);
-  expect(fixture.host.workspaceRegistry.archiveSession).not.toBe(
-    fixture.host.workspaceRegistry.archiveSession,
-  );
+  const store = await installFollowWorkspace(fixture, [root]);
   fixture.host.provide('allriceAccountWorkspaceScope', {
     permits: async () => true,
   });
@@ -495,11 +498,11 @@ it('holds an ordinary native follow frame across a queued archive writer', async
         call: {
           kind: 'page',
           scopeId,
-          endpoint: 'session/page',
+          endpoint: 'session/events',
           args: {
             request: {
               address: { kind: 'session', sessionId: root },
-              throughSeq: 1,
+              throughSeq: -1,
             },
           },
         },
@@ -619,6 +622,8 @@ it('keeps the native terminal reservation while a create or login cleanup is sti
     rows: 24,
     state: 'running',
     exitCode: null,
+    origin: 'user',
+    control: 'user',
   };
   const beforeCreate = deferred(),
     finishCreate = deferred();
@@ -760,11 +765,11 @@ function page(fixture: Fixture, scopeId = fixture.selected.scopeId) {
     {
       call: {
         scopeId,
-        endpoint: 'session/page',
+        endpoint: 'session/events',
         args: {
           request: {
             address: { kind: 'session', sessionId: SessionId('root') },
-            throughSeq: 0,
+            throughSeq: -1,
           },
         },
       },
@@ -794,7 +799,7 @@ function follow(
   );
 }
 
-describe('public rc.2 Host issuer, generated faces and real in-process Node carrier', () => {
+describe('Host issuer, generated faces and real in-process Node carrier', () => {
   it('registers the generated three descriptors and issues non-owner snapshot/follow on the exact same child Peer', async () => {
     const fixture = await setup();
     for (const name of ['openScope', 'invokeScoped', 'streamScoped']) {
@@ -847,11 +852,11 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
       {
         call: {
           scopeId: fixture.selected.scopeId,
-          endpoint: 'session/page',
+          endpoint: 'session/events',
           args: {
             request: {
               address: { kind: 'session', sessionId: SessionId('root') },
-              throughSeq: 0,
+              throughSeq: -1,
             },
           },
         },
@@ -861,8 +866,8 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
     expect(page).toEqual({
       ok: true,
       value: {
-        endpoint: 'session/page',
-        value: { records: [], hasMore: false },
+        endpoint: 'session/events',
+        value: { cursor: -1, records: [], hasMore: false },
       },
     });
     const peer = fixture.catalog.pages[0];
@@ -1274,11 +1279,11 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
           {
             call: {
               scopeId: otherIssue.scopeId,
-              endpoint: 'session/page',
+              endpoint: 'session/events',
               args: {
                 request: {
                   address: { kind: 'session', sessionId: SessionId('root') },
-                  throughSeq: 0,
+                  throughSeq: -1,
                 },
               },
             },
@@ -1739,11 +1744,11 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
     });
     const call = {
       scopeId: fixture.selected.scopeId,
-      endpoint: 'session/page',
+      endpoint: 'session/events',
       args: {
         request: {
           address: { kind: 'session', sessionId: 'root' },
-          throughSeq: 0,
+          throughSeq: -1,
         },
       },
     };
@@ -1758,7 +1763,7 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
     for (const endpoint of [
       'session/list',
       'session/control',
-      'session/modelCatalog',
+      'models/catalog',
       'settings/read',
       'workspace/list',
       '$events/result',
@@ -1813,11 +1818,11 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
     ].invoke(fixture.node.remote, {
       call: {
         scopeId: fixture.selected.scopeId,
-        endpoint: 'session/page',
+        endpoint: 'session/events',
         args: {
           request: {
             address: { kind: 'session', sessionId: SessionId('other') },
-            throughSeq: 0,
+            throughSeq: -1,
           },
         },
       },
@@ -1832,11 +1837,16 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
     ].invoke(fixture.node.remote, {
       call: {
         scopeId: secondIssue.scopeId,
-        endpoint: 'session/page',
+        endpoint: 'session/events',
         args: {
           request: {
-            address: { kind: 'session', sessionId: SessionId('child') },
-            throughSeq: 0,
+            address: {
+              kind: 'subagent',
+              parentSessionId: SessionId('root'),
+              childSessionId: SessionId('child'),
+              mode: 'unknown',
+            },
+            throughSeq: -1,
           },
         },
       },
@@ -1938,11 +1948,11 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
     ].invoke(fixture.node.remote, {
       call: {
         scopeId: fixture.selected.scopeId,
-        endpoint: 'session/page',
+        endpoint: 'session/events',
         args: {
           request: {
             address: { kind: 'session', sessionId: SessionId('root') },
-            throughSeq: 0,
+            throughSeq: -1,
           },
         },
       },

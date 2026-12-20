@@ -12,8 +12,10 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, expect, it } from 'vitest';
 import { retainedReadonlyMounts } from './readonly-artifact.ts';
+import { resignSystemDiskPending } from './resign-system-disk.ts';
 import {
   createPersonVmResignSwitchover,
+  finalizePersonVmResignSystemDisk,
   type PersonVmResignRequest,
 } from './resign-switchover.ts';
 
@@ -26,7 +28,13 @@ afterEach(async () => {
     await rm(root, { recursive: true, force: true });
 });
 
-async function setup() {
+const oldImage =
+  'sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+const newImage =
+  'sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
+const ref = (image: string) => 'docker.io/library/node@' + image;
+
+async function setup(rotateBase = false, anotherOperation?: string) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'resign-unit-')));
   roots.push(root);
   const scope = {
@@ -41,9 +49,19 @@ async function setup() {
   const backup = join(dir, '.allrice-dsh-resign-' + operationId + '.json');
   const dbPath = join(dir, 'db/msb.db');
   const endpointPath = join(dir, 'allrice-native-web-endpoints.json');
+  const systemPath = join(dir, 'sandboxes', nativeName, 'rootfs.raw');
+  const originalSystem = Buffer.from(
+    'Node 22 old system and mutable boot records',
+  );
+  const replacementSystem = Buffer.from('Node 24 sealed system');
   await mkdir(dirname(dbPath), { recursive: true, mode: 0o700 });
+  if (rotateBase) {
+    await mkdir(dirname(systemPath), { recursive: true, mode: 0o700 });
+    await writeFile(systemPath, originalSystem, { mode: 0o600 });
+  }
   function reference(label: string) {
     const artifactSha256 = digest(label);
+    const imageDigest = label === 'old' ? oldImage : newImage;
     return {
       version: 2,
       vmId: scope.vmId,
@@ -56,6 +74,21 @@ async function setup() {
       hostDirectory: join(root, artifactSha256, 'public'),
       descriptorPath: join(root, artifactSha256, 'descriptor.json'),
       guestDirectory: '/opt/allrice/dsh/' + artifactSha256,
+      ...(rotateBase && {
+        organizationId: scope.organizationId,
+        launch: {
+          imageRef: ref(imageDigest),
+          imageDigest,
+          platform: 'linux/arm64',
+          memoryMiB: 512,
+          mountProbe: {
+            hostPath: join(root, 'probe.ext4'),
+            sha256: digest('probe'),
+          },
+          readOnlyVolumes: [],
+          workDisk: { hostPath: join(root, 'work.ext4'), inode: '30' },
+        },
+      }),
     };
   }
   const old = reference('old');
@@ -80,8 +113,23 @@ async function setup() {
   await writeFile(endpointPath, JSON.stringify(endpointManifest), {
     mode: 0o600,
   });
+  const imageSpec = {
+    Oci: {
+      reference: ref(oldImage),
+      root_disk: { kind: 'flat', size_mib: 4096 },
+    },
+  };
   const config = JSON.stringify({
     name: nativeName,
+    ...(rotateBase && {
+      image: imageSpec,
+      manifest_digest: oldImage,
+      resources: { memory_mib: 512, max_memory_mib: 512 },
+      env: [
+        { key: 'NODE_VERSION', value: '22.23.2' },
+        { key: 'OTHER', value: 'same' },
+      ],
+    }),
     network: {
       ports: [
         {
@@ -110,7 +158,11 @@ async function setup() {
   const overrides = JSON.stringify({
     config_digest: [...createHash('sha256').update(config).digest()],
     caller_config_overrides: {
-      spec: { mounts: retainedReadonlyMounts(old), labels: { owned: 'true' } },
+      spec: {
+        mounts: retainedReadonlyMounts(old),
+        labels: { owned: 'true' },
+        ...(rotateBase && { image: imageSpec, env: [true, []] }),
+      },
     },
   });
   const db = new DatabaseSync(dbPath);
@@ -144,7 +196,8 @@ async function setup() {
   let writableMounts = 0;
   const runner = createPersonVmResignSwitchover({
     async withResignMount(disk, id, write, _signal, work) {
-      expect([disk.vmId, id]).toEqual([scope.vmId, operationId]);
+      expect(disk.vmId).toBe(scope.vmId);
+      expect([operationId, anotherOperation]).toContain(id);
       if (mounted) throw Error('occupied mount');
       if (write) writableMounts++;
       mounted = true;
@@ -172,6 +225,7 @@ async function setup() {
     async readStorage() {
       return { storageDigest, workDigest };
     },
+    ...(rotateBase && { readSystemDisk: async () => systemPath }),
     original: {
       controlsHost: '',
       async verify(value) {
@@ -180,6 +234,20 @@ async function setup() {
     },
     candidate: {
       controlsHost: '',
+      ...(rotateBase && {
+        rollbackJournalContract: 1,
+        systemDisk: {
+          bytes: replacementSystem.length,
+          sha256: digest(replacementSystem),
+          async copyTo(destination: string, signal: AbortSignal) {
+            await writeFile(destination, replacementSystem, {
+              flag: 'wx',
+              mode: 0o600,
+              signal,
+            });
+          },
+        },
+      }),
       async prepare() {
         return next;
       },
@@ -192,6 +260,15 @@ async function setup() {
     runner,
     request,
     path,
+    systemPath,
+    systemBackup: join(
+      dirname(systemPath),
+      '.allrice-system-disk-' + operationId + '.raw',
+    ),
+    nativeName,
+    originalSystem,
+    replacementSystem,
+    pending: join(dir, resignSystemDiskPending),
     raw,
     next,
     backup,
@@ -257,6 +334,172 @@ it('keeps the original receipt through an idempotent reapply and restores its by
     overrides: f.overrides,
   });
   expect(f.mounted()).toBe(false);
+});
+
+it('changes the pinned system disk together with its catalog and restores the full original after a candidate boot', async () => {
+  const f = await setup(true);
+  await expect(f.runner.prepare(f.request)).resolves.toMatchObject({
+    status: 'original',
+  });
+  expect(f.writableMounts()).toBe(0);
+  await expect(f.runner.apply(f.request)).resolves.toMatchObject({
+    status: 'applied',
+  });
+  const installed = await readFile(f.systemPath);
+  expect(installed.length).toBe(f.originalSystem.length);
+  expect(installed.subarray(0, f.replacementSystem.length)).toEqual(
+    f.replacementSystem,
+  );
+  expect(installed.subarray(f.replacementSystem.length)).toEqual(
+    Buffer.alloc(installed.length - f.replacementSystem.length),
+  );
+  const after = JSON.parse(String(f.readCatalog()?.config));
+  expect(after).toMatchObject({
+    image: { Oci: { reference: ref(newImage) } },
+    manifest_digest: newImage,
+    env: [
+      { key: 'NODE_VERSION', value: '24.22.3' },
+      { key: 'OTHER', value: 'same' },
+    ],
+  });
+  await expect(readFile(f.pending)).rejects.toMatchObject({ code: 'ENOENT' });
+  await writeFile(
+    f.systemPath,
+    Buffer.from('ephemeral changes from the candidate boot'),
+  );
+  await expect(
+    f.runner.rollback({ ...f.request, candidate: undefined }),
+  ).resolves.toMatchObject({ status: 'original' });
+  expect(await readFile(f.systemPath)).toEqual(f.originalSystem);
+  expect(await readFile(f.path)).toEqual(f.raw);
+  expect(f.readCatalog()).toEqual({ config: f.config, overrides: f.overrides });
+});
+
+it('restores the old root, catalog and seal when the candidate fails independent readback', async () => {
+  const f = await setup(true);
+  const failure = Error('Candidate boot seal failed');
+  await expect(
+    f.runner.apply({
+      ...f.request,
+      candidate: {
+        ...f.request.candidate!,
+        async verify(value) {
+          await f.request.candidate!.verify(value, '', {
+            device: '',
+            inode: '',
+            volumeUuid: '',
+          });
+          if (
+            JSON.parse(String(f.readCatalog()?.config)).manifest_digest ===
+            newImage
+          )
+            throw failure;
+        },
+      },
+    }),
+  ).rejects.toBe(failure);
+  expect(await readFile(f.systemPath)).toEqual(f.originalSystem);
+  expect(await readFile(f.path)).toEqual(f.raw);
+  expect(f.readCatalog()).toEqual({ config: f.config, overrides: f.overrides });
+  await expect(readFile(f.pending)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('disables the old seal before replacing the root and recovers a crash at that boundary', async () => {
+  const f = await setup(true);
+  const interrupted = new AbortController();
+  const fault = Error('stop after the pending seal is durable');
+  await expect(
+    f.runner.apply({
+      ...f.request,
+      signal: interrupted.signal,
+      candidate: {
+        ...f.request.candidate!,
+        systemDisk: {
+          ...f.request.candidate!.systemDisk!,
+          async copyTo() {
+            expect(await readFile(f.systemPath)).toEqual(f.originalSystem);
+            expect(JSON.parse(await readFile(f.path, 'utf8'))).toEqual({
+              resignPending: f.request.operationId,
+            });
+            expect(await readFile(f.systemBackup)).toEqual(f.originalSystem);
+            interrupted.abort(fault);
+            throw fault;
+          },
+        },
+      },
+    }),
+  ).rejects.toBe(fault);
+  await expect(f.runner.inspect(f.request)).resolves.toMatchObject({
+    status: 'interrupted',
+  });
+  await f.runner.rollback(f.request);
+  expect(await readFile(f.path)).toEqual(f.raw);
+  expect(await readFile(f.systemPath)).toEqual(f.originalSystem);
+  await expect(readFile(f.systemBackup)).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+});
+
+it('keeps the system disk backup until the new seal is active and the old journal contract is retired', async () => {
+  const f = await setup(true);
+  await f.runner.apply(f.request);
+  const current = await readFile(f.path);
+  const finalize = (highWater: number) =>
+    finalizePersonVmResignSystemDisk(
+      dirname(f.path),
+      f.nativeName,
+      f.request.scope,
+      f.systemPath,
+      highWater,
+      f.request.signal,
+    );
+  await finalize(1);
+  expect(await readFile(f.systemBackup)).toEqual(f.originalSystem);
+  expect(await readFile(f.backup)).toBeDefined();
+  await writeFile(f.pending, f.request.operationId, { mode: 0o600 });
+  await finalize(2);
+  expect(await readFile(f.systemBackup)).toEqual(f.originalSystem);
+  expect(await readFile(f.backup)).toBeDefined();
+  await rm(f.pending);
+  await finalize(2);
+  await expect(readFile(f.systemBackup)).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+  expect(await readFile(f.path)).toEqual(current);
+  await expect(readFile(f.backup)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('retires the journals of earlier rolled-back attempts after the same sealed generation boots', async () => {
+  const operationId = randomUUID();
+  const f = await setup(true, operationId);
+  await f.runner.apply(f.request);
+  await f.runner.rollback(f.request);
+  await expect(readFile(f.systemBackup)).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+  const rolledBack = await readFile(f.backup);
+  const finalize = () =>
+    finalizePersonVmResignSystemDisk(
+      dirname(f.path),
+      f.nativeName,
+      f.request.scope,
+      f.systemPath,
+      2,
+      f.request.signal,
+    );
+  await finalize();
+  expect(await readFile(f.backup)).toEqual(rolledBack);
+  await f.runner.apply({ ...f.request, operationId });
+  const current = await readFile(f.path);
+  await finalize();
+  await finalize();
+  await expect(readFile(f.backup)).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(
+    readFile(
+      join(dirname(f.path), '.allrice-dsh-resign-' + operationId + '.json'),
+    ),
+  ).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(f.path)).toEqual(current);
 });
 
 it('recovers after the catalog commits and the seal rename is interrupted', async () => {

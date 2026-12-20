@@ -16,7 +16,7 @@ declare global {
     __withdrawSidebarQueue: () => void;
     __sidebarStatusFixture: {
       pending(sessionId: string, kind?: string): void;
-      deleteSchedule(sessionId: string, id: string): Promise<boolean>;
+      deleteSchedule(id: string): Promise<boolean>;
       theme(mode: 'light' | 'dark'): void;
     };
   }
@@ -44,7 +44,6 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     const host = await startInstalledProfile(
       new URL('./fixtures/sidebar-status-client.js', import.meta.url),
       {
-        expectedDshVersion: '0.2.1-rc.2',
         stockLayout: true,
         hostFixture: {
           source: new URL(
@@ -261,9 +260,9 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       await bRow.waitFor();
       await composer(a.nativeSessionId).waitFor();
       // The native scheduled inbox starts B while A owns the open view.
-      await bRow.locator('svg' + dot('ongoing')).waitFor({ timeout: 15_000 });
+      await bRow.locator(dot('ongoing')).waitFor({ timeout: 15_000 });
       await send(a.nativeSessionId, '当前员工的工作');
-      await aRow.locator('svg' + dot('ongoing')).waitFor();
+      await aRow.locator(dot('ongoing')).waitFor();
       await bRow.locator(dot('ongoing')).waitFor();
       expect(await aClock.count()).toBe(0);
 
@@ -359,12 +358,10 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       await aClock.waitFor();
       await composer(a.nativeSessionId).hover();
       await aRow.getByRole('img', { name: '已置顶' }).waitFor();
-      const sessionId = a.referenceNativeSessionId;
       expect(
         await page.evaluate(
-          ({ sessionId, id }) =>
-            window.__sidebarStatusFixture.deleteSchedule(sessionId, id),
-          { sessionId, id: schedules[sessionId]! },
+          (id) => window.__sidebarStatusFixture.deleteSchedule(id),
+          schedules[a.referenceNativeSessionId]!,
         ),
       ).toBe(true);
       await referenceClock.waitFor({ state: 'hidden' });

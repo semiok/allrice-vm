@@ -312,6 +312,9 @@ button.trigger.trigger[aria-expanded='true']:not(:disabled) {
 @media (max-width: 448px) {
   .catalog {
     left: 8px !important;
+    right: 8px !important;
+    justify-self: start !important;
+    position-try-fallbacks: flip-block !important;
   }
 }
 @media (max-width: 720px) {

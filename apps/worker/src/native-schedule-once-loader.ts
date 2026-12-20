@@ -1,10 +1,10 @@
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
-import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import {
   currentDshNativeControlArtifact,
   type ApprovedDshNativeControlArtifact,
@@ -22,6 +22,9 @@ const moduleNames = {
   cordis: 'cordis',
   llm: 'dsh-llm',
   sessions: 'dsh-session',
+  sessionStore: 'dsh-session-store',
+  sessionData: 'dsh-session-data-persisted',
+  nativeTools: 'dsh-tool-registry-native',
   projections: 'dsh-session-projection',
   systemPrompt: 'dsh-system-prompt',
   files: 'dsh-fs-local',
@@ -268,7 +271,10 @@ export function createNativeOnceControlSource(
           );
           if (
             !approved ||
-            approved.version !== (key === 'cordis' ? '4.0.5' : '0.2.1-rc.2') ||
+            approved.version !==
+              (key === 'cordis'
+                ? DSH_INSTALLED_DISTRIBUTION.cordisVersion
+                : DSH_INSTALLED_DISTRIBUTION.version) ||
             !path.startsWith(artifact.root + sep) ||
             (await actualPath(resolveModule(path, '@deepseek-ai/cordis'))) !==
               cordis
@@ -290,9 +296,9 @@ export function createNativeOnceControlSource(
     loadHostFactory() {
       host ??= (async () => {
         const loaded = await loadFactory();
-        if (typeof loaded.openNativeScheduleControlHost !== 'function')
+        if (typeof loaded.openNativeScheduleV2ControlHost !== 'function')
           return invalid();
-        return loaded.openNativeScheduleControlHost as Awaited<
+        return loaded.openNativeScheduleV2ControlHost as Awaited<
           ReturnType<NativeScheduleControlSource['loadHostFactory']>
         >;
       })();

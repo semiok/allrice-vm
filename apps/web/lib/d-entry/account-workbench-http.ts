@@ -30,6 +30,7 @@ import {
   accountPreviewMaxBytes,
   accountSteerQueuedSchema,
   dEntrySavedThreadUnavailable,
+  DSH_INSTALLED_DISTRIBUTION,
   type DEntrySelectionInput,
   type RequestContext,
 } from '@allrice/contracts';
@@ -1165,7 +1166,7 @@ export async function controlAccountWorkbench(
             !('endpoint' in fields) ||
             (receiptKind === 'catalog'
               ? !isAccountCatalog(fields.endpoint)
-              : (fields.endpoint !== 'session/page' &&
+              : (fields.endpoint !== 'session/events' &&
                   fields.endpoint !== 'session/projections') ||
                 !hasDEntryAccountHttpPublication())
           )
@@ -1613,8 +1614,9 @@ export async function renderAccountWorkbenchDocument(request: Request) {
     if (!resolved) return waiting();
     const [assets, appearance] = resolved;
     const required = [
-      'native/assets/index-BxpfOGf3.css',
-      'native/assets/vendor-DV2921Zo.css',
+      ...DSH_INSTALLED_DISTRIBUTION.webFrontend.styles.map(
+        (path) => 'native/' + path,
+      ),
       'managed/employee-account-entry.css',
       'managed/employee-account-entry.js',
     ];

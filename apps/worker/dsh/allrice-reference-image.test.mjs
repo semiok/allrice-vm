@@ -167,7 +167,7 @@ test.each(['png', 'jpeg'])(
         { type: 'text', text: 'source R1' },
         { type: 'image', attachment: result.image },
       ]);
-      await ctx.root.fiber.dispose();
+      await ctx.fiber.dispose();
       const restoredContext = new Context();
       try {
         const restored = new LocalAttachmentStore(restoredContext, {
@@ -176,12 +176,12 @@ test.each(['png', 'jpeg'])(
         const loaded = await restored.readImage(result.image);
         assert.equal(loaded.data.byteLength, result.image.bytes);
       } finally {
-        await restoredContext.root.fiber.dispose();
+        await restoredContext.fiber.dispose();
       }
       assert.equal(result.image.width, 1);
       assert.match(result.image.attachmentId, /^sha256:[a-f0-9]{64}$/);
     } finally {
-      await ctx.root.fiber.dispose();
+      await ctx.fiber.dispose();
       await rm(home, { recursive: true, force: true });
     }
   },

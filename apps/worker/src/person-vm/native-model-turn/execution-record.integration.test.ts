@@ -470,6 +470,9 @@ suite(
           async readScheduleDelivery() {
             return undefined;
           },
+          async readScheduleDeliveries() {
+            return new Map();
+          },
           async readManagedModelImageFor() {
             throw Error('No image expected');
           },
@@ -1615,6 +1618,9 @@ suite(
           },
           async readScheduleDelivery() {
             return undefined;
+          },
+          async readScheduleDeliveries() {
+            return new Map();
           },
           async readManagedModelImageFor() {
             throw Error('No image expected');

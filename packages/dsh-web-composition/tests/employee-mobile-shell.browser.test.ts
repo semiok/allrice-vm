@@ -13,6 +13,8 @@ import {
 } from './fixtures/employee-panels/data';
 import { createSidebarFixtureData } from './fixtures/sidebar-data.mjs';
 
+import { openSessionPanel, subagentPanel } from './child-pane.browser-cases';
+
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
@@ -143,10 +145,9 @@ suite('mobile employee shell in the installed native profile', () => {
         exact: true,
       });
       const corner = page.locator('[data-sidebar-right-expand]:visible');
-      const catalog = page.getByRole('button', {
-        name: '1 个子智能体',
-        exact: true,
-      });
+      const catalog = page.locator(
+        'header[data-window-drag] [data-session-panel-toggle]',
+      );
       const entry = page.locator('[aria-label="工作台入口"]');
       const settle = async () =>
         page.evaluate(
@@ -291,9 +292,12 @@ suite('mobile employee shell in the installed native profile', () => {
           );
           expect(
             await catalog.evaluate((n) =>
-              Array.from(n.querySelectorAll('span')).every(
-                (el) => el.scrollWidth <= el.clientWidth,
-              ),
+              Array.from(n.querySelectorAll('svg')).every((icon) => {
+                if (icon.closest('[data-collapsed]')) return true;
+                const box = icon.getBoundingClientRect();
+                const button = n.getBoundingClientRect();
+                return box.left >= button.left && box.right <= button.right;
+              }),
             ),
           ).toBe(true);
           if (touch)
@@ -374,12 +378,13 @@ suite('mobile employee shell in the installed native profile', () => {
         await shots('drawer');
         await dismiss.click();
         await reachable(catalog);
-        await catalog.click();
-        const tree = page.getByRole('tree', { name: '子智能体会话' });
+        await openSessionPanel(page);
+        const tree = subagentPanel(page);
+        if (!mobile) await tree.locator('[data-activity-row]').first().hover();
         await (
           mobile
-            ? tree.getByRole('treeitem').first()
-            : tree.getByRole('button', { name: /在侧边栏打开/ })
+            ? tree.locator('[data-activity-row] > button').first()
+            : tree.locator('[data-subagent-open-aside]')
         ).click();
         const child = right.locator('[data-sidebar-chat]');
         const status = child

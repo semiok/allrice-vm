@@ -14,8 +14,8 @@ suite(
   'private technical tasks: actual UI with controlled HTTP ordering',
   () => {
     it('refreshes late terminal usage and prevents a stop response from replacing another selected task', async () => {
-      const require = createRequire(import.meta.url);
-      const { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const { build } =
+        await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
       const built = await build({
         entryPoints: ['apps/web/test/technical-tasks-page.tsx'],
         bundle: true,

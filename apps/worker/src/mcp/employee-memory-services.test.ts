@@ -1,12 +1,14 @@
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../../test/native-tool-call.fixture.js';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { EmployeeMemoryPort } from '@allrice/database';
 import { Context } from '@deepseek-ai/cordis';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
-import { apply } from '@deepseek-ai/dsh-mcp-client';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime from '@deepseek-ai/dsh-tools';
+import { apply, Config } from '@deepseek-ai/dsh-mcp-client';
 import {
   createAllriceMcpServer,
   type AllriceMcpScope,
@@ -204,19 +206,21 @@ describe('formal MCP memory callbacks with explicit contracts', () => {
       const address = http.address();
       if (!address || typeof address === 'string')
         throw Error('MCP fixture address unavailable');
-      await ctx.plugin(SystemPrompt);
-      await ctx.plugin(ToolRuntime);
-      await apply(ctx, {
-        transport: 'streamable-http',
-        serverName: 'allrice',
-        url: `http://127.0.0.1:${address.port}/mcp`,
-        headers: {},
-        toolCallTimeoutMs: 10_000,
-        failOnStartupError: true,
-        reconnect: { enabled: false },
-      });
+      await loadFixtureToolRuntime(ctx);
+      await apply(
+        ctx,
+        Config({
+          transport: 'streamable-http',
+          serverName: 'allrice',
+          url: `http://127.0.0.1:${address.port}/mcp`,
+          headers: {},
+          toolCallTimeoutMs: 10_000,
+          failOnStartupError: true,
+          reconnect: { enabled: false },
+        }),
+      );
       const name = ctx.tools
-        .schemas()
+        .getAll()
         .find((tool) => tool.name.endsWith('__memory_read'))?.name;
       expect(name).toBe('mcp__allrice__memory_read');
       expect(
@@ -224,7 +228,7 @@ describe('formal MCP memory callbacks with explicit contracts', () => {
           { summary: '财务规则', details: '内容\n限制' },
         ]),
       ).toContain(`${name}(number) only if marked`);
-      const result = await ctx.tools.execute({
+      const result = await executeNativeTool(ctx.tools, {
         name: name!,
         arguments: { number: 1 },
         signal: live(),

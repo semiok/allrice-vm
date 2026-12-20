@@ -42,7 +42,10 @@ export function installNativeWeb(ctx, broker) {
   ctx.web.registerSearchProvider({
     id: 'allrice',
     available: () => true,
-    search: (request, signal) => invoke('web.search', request, signal),
+    // DSH uses llmProvider to select a provider. Broker arguments contain
+    // only the public search input once DSH has selected this provider.
+    search: ({ query, maxResults }, signal) =>
+      invoke('web.search', { query, maxResults }, signal),
   });
   ctx.web.registerFetchProvider({
     id: 'allrice',
@@ -53,10 +56,11 @@ export function installNativeWeb(ctx, broker) {
     if (tools.has('web.search') && !registered.has('web.search')) {
       applyWebSearchTool(
         ctx,
-        WEB_SEARCH_MAX_RESULTS,
+        Math.min(WEB_SEARCH_MAX_RESULTS, 8),
         WEB_SEARCH_MAX_QUERIES,
+        800,
         DEFAULT_WEB_TOOL_TIMEOUT_MS,
-        tools.has('web.fetch'),
+        () => tools.has('web.fetch'),
       );
       registered.add('web.search');
     }

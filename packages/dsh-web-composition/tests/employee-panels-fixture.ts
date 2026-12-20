@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join } from 'node:path';
-import { build } from 'esbuild';
+import { build } from './esbuild-browser-fixture';
 import type { writeEmployeePanelsReferenceCarrier } from './employee-panels-reference-carrier';
 
 /** Build only the separate synthetic owner package. Product is loaded from the

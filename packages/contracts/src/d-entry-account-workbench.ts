@@ -9,6 +9,8 @@ import {
 } from './d-entry.ts';
 import { EmployeeAccentColorSchema } from './employee-colors.ts';
 import { UuidSchema } from './common.ts';
+import { AppearanceSchema } from './user-preferences.ts';
+import { ImageMediaTypeSchema } from './storage.ts';
 import { DEntryAccountWorkbenchRootSchema } from './d-entry-employee-session.ts';
 import {
   DEntryDraftModelSchema,
@@ -32,23 +34,17 @@ export const accountNativeProfileRestrictions = Object.freeze([
     'bash-sandbox',
     'workspace-changes',
     'file-reference-local',
-    'office-to-pdf',
+    'session-reference',
+    'office-kit',
     'mcp-resources',
+    'web-search-deepseek',
+    'web-deepseek-api',
+    'web-fetch-http',
     'ui-settings-shell',
     'cordis-client-runner',
     'ui-cordis',
     'tool-subagent-control',
-    'tool-subagent-list-agents',
   ].map((id) => Object.freeze({ id, disabled: true })),
-  {
-    insert: [
-      { id: 'agent-team', name: '@deepseek-ai/dsh-experimental-agent-team' },
-      {
-        id: 'ui-agent-team',
-        name: '@deepseek-ai/dsh-experimental-client-ui-agent-team',
-      },
-    ],
-  },
 ]);
 
 const employeeVersion = z.object({
@@ -191,7 +187,11 @@ export const accountAttachmentMaxBytes = 50 * 1024 * 1024;
 export const accountAttachmentQuerySchema = z.strictObject({
   sessionId: z.string().min(1).max(256),
   name: z.string().max(255).optional(),
+  mediaType: ImageMediaTypeSchema.optional(),
 });
+export type AccountAttachmentQuery = z.infer<
+  typeof accountAttachmentQuerySchema
+>;
 
 const accountUnaryMaxEnvelopeBytes = 1024 * 1024;
 export const accountPromptImageBytes = 5 * 1024 * 1024;
@@ -256,6 +256,131 @@ export const accountRpcEndpointSchema = z.union([
   DEntryPageUnarySchema,
 ]);
 
+function setSetting<Path extends string, Value extends z.ZodType>(
+  path: Path,
+  value: Value,
+) {
+  return z.strictObject({
+    op: z.literal('set'),
+    path: z.tuple([z.literal(path)]),
+    value,
+  });
+}
+
+// The three roles and ranges are defined by the pinned DSH theme runtime.
+const fontSizeSetting = z.union([
+  setSetting('fontSize', z.int().min(10).max(22)),
+  setSetting('codeFontSize', z.int().min(10).max(16)),
+  setSetting('terminalFontSize', z.int().min(10).max(20)),
+]);
+const fontFamilies = z
+  .string()
+  .max(512)
+  .refine(
+    (value) =>
+      value === '' ||
+      value
+        .split(', ')
+        .every((name) =>
+          /^(?:"[^"'\\<>\p{Cc},]+"|-?[a-z]+(?:-[a-z]+)*)$/iu.test(name),
+        ),
+  );
+const themeSettingChange = z.union([
+  setSetting('preference', AppearanceSchema),
+  fontSizeSetting,
+  setSetting('textFontFamily', fontFamilies),
+  setSetting('codeFontFamily', fontFamilies),
+  setSetting('terminalFontFamily', fontFamilies),
+]);
+
+export const accountPresentationMutationArgs = z.discriminatedUnion('ns', [
+  z.strictObject({
+    ns: z.literal('ui-theme'),
+    ops: z.union([
+      z.tuple([themeSettingChange]),
+      // DSH's font-size shortcut can change the three roles in one write.
+      z
+        .array(fontSizeSetting)
+        .min(2)
+        .max(3)
+        .refine(
+          (ops) => new Set(ops.map(({ path }) => path[0])).size === ops.length,
+        ),
+    ]),
+    expectedRevision: z.number().int().nonnegative().optional(),
+  }),
+  z.strictObject({
+    ns: z.literal('ui-chat'),
+    ops: z.tuple([
+      z.union([
+        setSetting('performanceUsage', z.enum(['compact', 'detailed'])),
+        setSetting(
+          'transcriptView',
+          z.enum(['compact', 'standard', 'detailed', 'verbose']),
+        ),
+        setSetting('collapseTiming', z.enum(['completion', 'next-input'])),
+      ]),
+    ]),
+    expectedRevision: z.number().int().nonnegative().optional(),
+  }),
+  z.strictObject({
+    ns: z.literal('ui-conversation'),
+    ops: z.tuple([setSetting('busyEnter', z.literal('queue'))]),
+    expectedRevision: z.number().int().nonnegative().optional(),
+  }),
+  z.strictObject({
+    ns: z.literal('ui-settings'),
+    ops: z.tuple([setSetting('enabled', z.boolean())]),
+    expectedRevision: z.number().int().nonnegative().optional(),
+  }),
+]);
+
+type ProfileGraph = z.infer<typeof DEntryProfileGraphSchema>;
+
+const nativePresentationNamespaces: Readonly<Record<string, string>> = {
+  '@deepseek-ai/dsh-client-ui-theme': 'ui-theme',
+  '@deepseek-ai/dsh-client-ui-chat': 'ui-chat',
+  '@deepseek-ai/dsh-client-ui-conversation': 'ui-conversation',
+  '@deepseek-ai/dsh-client-ui-settings': 'ui-settings',
+};
+
+/** Retain every code, routing, and configuration value outside the admitted
+ * presentation fields. Retained steer may be read; the Page only writes queue. */
+export function dEntryProfileArtifactEntry(
+  entry: ProfileGraph['entries'][number],
+): ProfileGraph['entries'][number] {
+  if (!entry.config || !Object.hasOwn(nativePresentationNamespaces, entry.id)) {
+    return entry;
+  }
+  const { config, ...metadata } = entry;
+  const ns = nativePresentationNamespaces[entry.id];
+  const artifactConfig = Object.fromEntries(
+    Object.entries(config).filter(
+      ([field, value]) =>
+        !(
+          ns === 'ui-conversation' &&
+          field === 'busyEnter' &&
+          value === 'steer'
+        ) &&
+        !accountPresentationMutationArgs.safeParse({
+          ns,
+          ops: [{ op: 'set', path: [field], value }],
+        }).success,
+    ),
+  );
+  return Object.keys(artifactConfig).length
+    ? { ...metadata, config: artifactConfig }
+    : metadata;
+}
+
+export function dEntryProfileArtifactGraph({
+  entries,
+  release,
+  batches,
+}: ProfileGraph) {
+  return { entries: entries.map(dEntryProfileArtifactEntry), release, batches };
+}
+
 export const accountPromptPendingSchema = z.strictObject({
   taskId: UuidSchema.optional(),
   requestId: z.string().min(1).max(256),
@@ -282,7 +407,7 @@ export const accountRpcSchema = z
   .refine(
     ({ endpoint, teamThreadId }) =>
       teamThreadId === undefined ||
-      endpoint === 'session/page' ||
+      endpoint === 'session/events' ||
       endpoint === 'session/attachment' ||
       endpoint === 'session/cancel',
   )

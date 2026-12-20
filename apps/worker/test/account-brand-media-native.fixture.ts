@@ -16,7 +16,7 @@ import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect } from 'vitest';
 import type { GatewayProvider } from '@allrice/model-gateway';
-import { ReasoningEffortId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import { ReasoningEffortId, ToolCallId } from '@deepseek-ai/dsh-llm';
 import { z } from 'zod';
 import {
   closeServer,
@@ -442,7 +442,17 @@ export async function openBrandMediaNativeFixture(input: {
             markInboxAccepted();
             const messageId = await observer.readInsertedMessageId(signal);
             if (!messageId) throw Error('Missing native inbox proof');
-            await waitForPromptFact(current.firstModel.promise, signal);
+            await waitForPromptFact(
+              Promise.race([
+                current.firstModel.promise,
+                observer.settled.then((outcome) => {
+                  throw Error(
+                    `Native BrandMedia turn ended before its first model request (${outcome})`,
+                  );
+                }),
+              ]),
+              AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+            );
             const attempt = await f.owner.readNativeAttemptFor(
               context,
               { kind: 'session', sessionId },

@@ -152,7 +152,7 @@ async function fixture(version: string = DSH_INSTALLED_DISTRIBUTION.version) {
     const path = 'node_modules/@deepseek-ai/' + name;
     await put(root, path + '/package.json', {
       name: '@deepseek-ai/' + name,
-      version: name === 'cordis' ? '4.0.5' : version,
+      version: name === 'cordis' ? '4.2.1' : version,
       type: 'module',
       exports: {
         '.': { import: './esm.js', require: './cjs.cjs' },
@@ -767,7 +767,7 @@ describe('native artifact v2: closed runtime boundary', () => {
     const path = controllerPath + '/node_modules/@deepseek-ai/cordis';
     await put(root, path + '/package.json', {
       name: '@deepseek-ai/cordis',
-      version: '4.0.5',
+      version: '4.2.1',
       main: 'split.cjs',
     });
     await put(root, path + '/split.cjs', 'module.exports = {};');
@@ -926,7 +926,7 @@ async function addNativeHelper(root: string) {
       'win32-arm64-msvc',
       'win32-ia32-msvc',
       'win32-x64-msvc',
-    ].map((name) => ['node-addon-require-builtin-' + name, '0.1.9']),
+    ].map((name) => ['node-addon-require-builtin-' + name, '0.1.10']),
   );
   const host = nativeLoaderPlatformPackage({
     platform: process.platform,
@@ -941,7 +941,7 @@ async function addNativeHelper(root: string) {
   const binary = entry + '/node_modules/' + host;
   await put(root, 'pnpm-workspace.yaml', {
     packageExtensions: {
-      'node-addon-native-custom-loader@0.1.9': {
+      'node-addon-native-custom-loader@0.1.10': {
         optionalDependencies: platforms,
       },
     },
@@ -957,11 +957,11 @@ async function addNativeHelper(root: string) {
       entry,
       'node-addon-require-builtin',
       platforms,
-      { 'node-addon-native-custom-loader': '0.1.9' },
-      '0.1.9',
+      { 'node-addon-native-custom-loader': '0.1.10' },
+      '0.1.10',
     ],
-    [helper, 'node-addon-native-custom-loader', {}, {}, '0.1.9'],
-    [binary, host, {}, {}, '0.1.9'],
+    [helper, 'node-addon-native-custom-loader', {}, {}, '0.1.10'],
+    [binary, host, {}, {}, '0.1.10'],
     ['node_modules/' + host, host, {}, {}, '0.1.5'],
   ] as const) {
     await put(root, path + '/package.json', {
@@ -1000,7 +1000,7 @@ it('measures the active helper extension and actual helper-local platform edge, 
     importer: f.helper,
     name: f.host,
     kind: 'optional',
-    declared: '0.1.9',
+    declared: '0.1.10',
     optional: true,
     target: f.binary,
   });
@@ -1010,7 +1010,7 @@ it('measures the active helper extension and actual helper-local platform edge, 
   ).rejects.toThrow('CONTENT_MISMATCH');
   await put(root, 'pnpm-workspace.yaml', {
     packageExtensions: {
-      'node-addon-native-custom-loader@0.1.9': {
+      'node-addon-native-custom-loader@0.1.10': {
         optionalDependencies: f.platforms,
         dependencies: { 'unreviewed-extra-loader-edge': '1.0.0' },
       },
@@ -1019,14 +1019,14 @@ it('measures the active helper extension and actual helper-local platform edge, 
   await expect(v2(root)).rejects.toThrow('NATIVE_LOADER_EXTENSION');
   await put(root, 'pnpm-workspace.yaml', {
     packageExtensions: {
-      'node-addon-native-custom-loader@0.1.9': { optionalDependencies: {} },
+      'node-addon-native-custom-loader@0.1.10': { optionalDependencies: {} },
     },
   });
   await expect(v2(root)).rejects.toThrow('NATIVE_LOADER_EXTENSION');
   const helperMetadata = JSON.parse(
     await readFile(join(root, f.helper, 'package.json'), 'utf8'),
   );
-  helperMetadata.version = '0.1.10';
+  helperMetadata.version = '0.1.9';
   await put(root, f.helper + '/package.json', helperMetadata);
   await expect(v2(root)).rejects.toThrow('NATIVE_LOADER_UNSUPPORTED');
 });

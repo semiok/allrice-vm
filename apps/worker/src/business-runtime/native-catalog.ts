@@ -5,6 +5,7 @@ import {
   requireDEntryNativeIdentity,
 } from '@allrice/database';
 import type { PersonVmBinding, PersonVmPort } from '@allrice/person-vm';
+import { TYPERT_REMOTE as SCHEDULE_REMOTE } from '@deepseek-ai/dsh-schedule/remote';
 import { createDEntryPrincipalChildren } from '../d-entry/principal-activity.js';
 import type {
   DEntryPrincipalActivity,
@@ -51,6 +52,11 @@ export type PublishedNativeCatalog = Readonly<{
       assertCurrent: (signal: AbortSignal) => Promise<void>,
       signal: AbortSignal,
     ): ReturnType<NonNullable<ResolvedDEntryNativeOwner['runSchedule']>>;
+    readScheduleTask?(
+      id: string,
+      assertCurrent: (signal: AbortSignal) => Promise<void>,
+      signal: AbortSignal,
+    ): ReturnType<NonNullable<ResolvedDEntryNativeOwner['readScheduleTask']>>;
     acquirePrincipal(
       issue: DEntryScopeIssue,
       signal: AbortSignal,
@@ -116,6 +122,131 @@ export function createDEntryNativeCatalogPort(input: {
     return task;
   }
   const port: DEntryNativeOwnerPort = {
+    resolveScheduleCatalogs(
+      context,
+      binding,
+      local,
+      identities,
+      includeUnopened,
+      caller,
+    ) {
+      return own(async () => {
+        const active = AbortSignal.any([caller, lifetime]);
+        await input.host.vm.assertCurrentBinding(context, binding, active);
+        const find = (identity: DEntryIdentity) => {
+          const found = input.host.catalog(
+            binding,
+            identity.employeeInstanceId,
+          );
+          if (!found) return;
+          if (
+            !sameDEntryVmBinding(binding, found.receipt.binding) ||
+            !employeeKeys.every(
+              (key) => found.endpoint[key] === identity[key],
+            ) ||
+            found.receipt.endpoints.filter(
+              (endpoint) =>
+                employeeKeys.every((key) => endpoint[key] === identity[key]) &&
+                JSON.stringify(endpoint) === JSON.stringify(found.endpoint),
+            ).length !== 1
+          )
+            return deny();
+          return found;
+        };
+        const anchor = find(local);
+        if (!anchor?.owner.controlReady()) throw new DEntryNativeUnavailable();
+        const sources = new Map(
+          identities.map((identity) => [
+            identity.employeeInstanceId,
+            { identity, entry: find(identity) },
+          ]),
+        );
+        const used = new Set<PublishedNativeCatalog>();
+        function guard(
+          identity: DEntryIdentity,
+          owner: PublishedNativeCatalog,
+          signal: AbortSignal,
+        ) {
+          signal.throwIfAborted();
+          owner.revoked.throwIfAborted();
+          owner.owner.revoked.throwIfAborted();
+          const live = find(identity);
+          if (
+            !live ||
+            live.owner !== owner.owner ||
+            live.receipt !== owner.receipt ||
+            live.endpoint !== owner.endpoint ||
+            live.bindingRef !== owner.bindingRef ||
+            !live.owner.controlReady()
+          )
+            return deny();
+        }
+        return {
+          read(identity) {
+            return own(async () => {
+              const source = sources.get(identity.employeeInstanceId);
+              if (!source || !sameDEntryIdentity(identity, source.identity))
+                return deny();
+              const entry = source.entry;
+              if (!entry) {
+                if (!includeUnopened || !anchor.owner.readScheduleSnapshot)
+                  throw new DEntryNativeUnavailable();
+                const read = AbortSignal.any([
+                  active,
+                  anchor.revoked,
+                  anchor.owner.revoked,
+                ]);
+                guard(local, anchor, read);
+                return anchor.owner.readScheduleSnapshot(
+                  identity.employeeInstanceId,
+                  async (checking) => guard(local, anchor, checking),
+                  read,
+                );
+              }
+              if (!entry.owner.runSchedule) throw new DEntryNativeUnavailable();
+              const read = AbortSignal.any([
+                active,
+                entry.revoked,
+                entry.owner.revoked,
+              ]);
+              guard(identity, entry, read);
+              void entry.owner
+                .watchScheduleChanges?.(identity, () =>
+                  notifyScheduleChange(binding, identity.employeeInstanceId),
+                )
+                .catch(() => {
+                  if (!read.aborted)
+                    console.error(
+                      '[d-entry] native schedule notification unavailable',
+                    );
+                });
+              const result = await entry.owner.runSchedule(
+                'schedule/catalog',
+                {},
+                async (checking) => guard(identity, entry, checking),
+                read,
+              );
+              if (!result.ok) throw new DEntryNativeUnavailable();
+              used.add(entry);
+              return SCHEDULE_REMOTE.methods['schedule/catalog'].result
+                .create()
+                .parse(result.value);
+            });
+          },
+          async assertCurrent(signal) {
+            const checking = AbortSignal.any([signal, active]);
+            await input.host.vm.assertCurrentBinding(
+              context,
+              binding,
+              checking,
+            );
+            guard(local, anchor, checking);
+            for (const { identity, entry } of sources.values())
+              if (entry && used.has(entry)) guard(identity, entry, checking);
+          },
+        };
+      });
+    },
     resolve(context, identity, caller) {
       return own(async () => {
         const selection = {
@@ -181,6 +312,9 @@ export function createDEntryNativeCatalogPort(input: {
           owner.owner,
         );
         const runSchedule = owner.owner.runSchedule?.bind(owner.owner);
+        const readScheduleTask = owner.owner.readScheduleTask?.bind(
+          owner.owner,
+        );
         const readGraph = owner.owner.readImmutableGraphFor?.bind(owner.owner);
         const readBundle = owner.owner.readImmutableBundleFor?.bind(
           owner.owner,
@@ -294,17 +428,27 @@ export function createDEntryNativeCatalogPort(input: {
                   },
                   active,
                 );
-                if (
-                  result.ok &&
-                  (endpoint === 'schedule/update' ||
-                    endpoint === 'schedule/delete')
-                )
+                if (result.ok && endpoint === 'schedule/edit')
                   notifyScheduleChange(
                     view.receipt.binding,
                     identity.employeeInstanceId,
                   );
                 return result;
               });
+            },
+          }),
+          ...(readScheduleTask && {
+            readScheduleTask(id: string, caller: AbortSignal) {
+              const who = context;
+              return own(() =>
+                readScheduleTask(
+                  id,
+                  async (active) => {
+                    await current(who, active);
+                  },
+                  AbortSignal.any([caller, revoked]),
+                ),
+              );
             },
           }),
           acquirePrincipal(who, issue, caller) {

@@ -1,3 +1,12 @@
+import {
+  createDetachedFixtureSession,
+  createFixtureSession,
+  provideFixtureSessionQuery,
+} from '../../test/native-session.fixture.js';
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../../test/native-tool-call.fixture.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -22,8 +31,9 @@ import {
 import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-guest';
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import SessionController from '@deepseek-ai/dsh-api-session-controller';
+import LocalFileSystem from '@deepseek-ai/dsh-fs-local';
 import LlmRuntime, { HarnessError } from '@deepseek-ai/dsh-llm';
+import WorkingDirectory from '@deepseek-ai/dsh-working-directory';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import {
   createOwnedModelTransport,
@@ -41,26 +51,23 @@ import {
   createUserMessage,
   type GenerateOptions,
 } from '@deepseek-ai/dsh-llm';
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import * as RepeatToolReminder from '@deepseek-ai/dsh-repeat-tool-reminder';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import SessionStore, {
   appendPluginRecord,
   pluginRecordOf,
-  SessionId,
-} from '@deepseek-ai/dsh-session';
+} from '@deepseek-ai/dsh-session-store';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import * as ToolSkill from '@deepseek-ai/dsh-tool-skill';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
-import SystemPrompt, {
-  joinContextSections,
-} from '@deepseek-ai/dsh-system-prompt';
+import SessionQuery from '@deepseek-ai/dsh-session-query-sqlite';
+import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime, {
   defineTool,
-  TOOL_RUNTIME_SCHEDULER,
   type ToolExecutionInput,
 } from '@deepseek-ai/dsh-tools';
-import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
@@ -181,8 +188,7 @@ it('opens the next A2 schedule window after joining the previous native write', 
 
 async function createToolRuntime() {
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(ToolRuntime, {});
+  await loadFixtureToolRuntime(ctx);
   const execute = vi.fn(async () => 'dispatched');
   ctx.tools.register(
     defineTool({
@@ -200,7 +206,7 @@ async function createToolRuntime() {
     ctx,
     execute,
     call: () =>
-      ctx.tools.execute({
+      executeNativeTool(ctx.tools, {
         name: 'synthetic_stock_tool',
         callId: 'synthetic-stock-call' as ToolExecutionInput['callId'],
         arguments: {},
@@ -295,6 +301,11 @@ it('bounds optional vocational assembly while keeping the caller live', async ()
 
 it('projects human-only tool bodies and their native reminder out of an automated request', async () => {
   const { ctx } = await createToolRuntime();
+  await ctx.plugin(SessionStore);
+  provideFixtureSessionQuery(ctx);
+  const id = SessionId(randomUUID());
+  await createFixtureSession(ctx, id);
+
   const signal = new AbortController().signal;
   const names = [
     'mcp__allrice__memory_read',
@@ -359,7 +370,7 @@ it('projects human-only tool bodies and their native reminder out of an automate
     const result = await prepare?.({
       provider: 'openai',
       model: 'fixture',
-      sessionId: randomUUID() as Agent['id'],
+      sessionId: id,
       purpose: 'compaction',
       messages,
       tools: names.map((name) => ({ name, description: name, parameters: {} })),
@@ -468,6 +479,7 @@ it('projects only live delivery tools in a Team return and fences the other 13',
       sessionId: agent.id,
       messages: [notice],
       tools: returning,
+      signal,
     };
     const allowed = returning.filter(({ name }) =>
       isTeamReturnVocationalToolName(name),
@@ -476,7 +488,7 @@ it('projects only live delivery tools in a Team return and fences the other 13',
     expect((await prepare?.(request))?.request.tools).toEqual(allowed);
     for (const { name } of allowed) {
       expect(
-        await ctx.tools.execute({
+        await executeNativeTool(ctx.tools, {
           name,
           agent,
           arguments: {},
@@ -489,7 +501,7 @@ it('projects only live delivery tools in a Team return and fences the other 13',
       (name) => !isTeamReturnVocationalToolName(name),
     )) {
       expect(
-        await ctx.tools.execute({
+        await executeNativeTool(ctx.tools, {
           name,
           agent,
           arguments: {},
@@ -552,21 +564,21 @@ it('retains Team, Subagent, BrandMedia, and human schemas through a Team return 
   const brandReadName = accountBrandMediaDescriptor.readTool.name;
 
   let last: GenerateOptions['tools'];
+  const journal = await createDetachedFixtureSession(SessionId(randomUUID()));
   const agent = {
-    id: SessionId(randomUUID()),
+    id: journal.id,
     session: {
-      header: {},
+      header: journal.header,
       requestHeader: () => ({ tools: last }),
       snapshotEvents: () => [],
     },
   } as unknown as Agent;
   Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
   ctx.provide('agents', { get: () => agent } as unknown as Context['agents']);
-  ctx.provide('sessionController', {
-    async inspect() {
-      return { meta: {}, inheritedEventCount: 0, events: [] };
-    },
-  } as unknown as Context['sessionController']);
+  ctx.provide('sessions', {
+    get: (id: SessionId) => (id === journal.id ? journal : undefined),
+  });
+  provideFixtureSessionQuery(ctx);
 
   const turn: AccountToolTurn = 'human';
   let delegationBlocked = false;
@@ -667,6 +679,7 @@ it('retains Team, Subagent, BrandMedia, and human schemas through a Team return 
   );
   const subagentAuthority = createAccountSubagentAuthority(
     ctx,
+    z,
     async (_id, _signal, _forExecution, returnProjection) =>
       delegationBlocked
         ? returnProjection && teamReturnActive
@@ -829,7 +842,7 @@ it('retains Team, Subagent, BrandMedia, and human schemas through a Team return 
 
     for (const name of expectedAll) {
       expect(
-        await ctx.tools.execute({
+        await executeNativeTool(ctx.tools, {
           name,
           agent,
           arguments: {},
@@ -886,7 +899,7 @@ it('retains Team, Subagent, BrandMedia, and human schemas through a Team return 
       (revokedBrandOutbound.request.tools ?? []).map(({ name }) => name),
     ).not.toContain(brandReadName);
     expect(
-      await ctx.tools.execute({
+      await executeNativeTool(ctx.tools, {
         name: brandReadName,
         agent,
         arguments: {},
@@ -974,7 +987,11 @@ it.each(['schedule', 'human'] as const)(
     const { ctx } = await createToolRuntime();
     try {
       await ctx.plugin(SessionStore);
-      const session = ctx.sessions.create(SessionId(randomUUID()), {});
+      const session = await createFixtureSession(
+        ctx,
+        SessionId(randomUUID()),
+        {},
+      );
       const append = { surfaceOp: 'append' } as const;
       function reminder() {
         return createUserMessage({
@@ -1202,11 +1219,7 @@ it.each(['schedule', 'human'] as const)(
         { message: result, turn: 3, step: 2 },
         append,
       );
-      ctx.provide('sessionController', {
-        async inspect() {
-          return { events: session.snapshotEvents() };
-        },
-      } as unknown as Context['sessionController']);
+      provideFixtureSessionQuery(ctx);
       const signal = new AbortController().signal;
       let turn: AccountToolTurn = 'mixed';
       const prepare = installAccountEmployeeToolGuard(ctx, {
@@ -1263,11 +1276,10 @@ async function managedFixture(
   delegated?: true,
 ) {
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(SessionProjectionRegistry);
-  await ctx.plugin(ToolRuntime, {});
+  await loadFixtureToolRuntime(ctx);
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(AgentRegistry).await();
   if (delegated) {
-    await ctx.plugin(SessionStore);
     await ctx.plugin(RepeatToolReminder, {
       thresholds: [3, 5, 8],
       argumentsPreviewChars: 500,
@@ -1299,14 +1311,15 @@ async function managedFixture(
   const finish = vi.fn<(id: string, operationId: string) => Promise<void>>(
     async () => {},
   );
-  const append = vi.fn();
+  const session = await createFixtureSession(ctx, SessionId(nativeSessionId), {
+    meta: { cwd: binding.cwd },
+  });
+  const append = vi.spyOn(session, 'append');
   const agent = {
     id: nativeSessionId,
     options: {},
     cancel: vi.fn(),
-    session: delegated
-      ? ctx.sessions.create(SessionId(nativeSessionId), {})
-      : { id: nativeSessionId, header: {}, append },
+    session,
   } as unknown as Agent;
   const peerEmployeeId = randomUUID();
   const peerBinding = {
@@ -1320,8 +1333,16 @@ async function managedFixture(
   const peer = {
     ...agent,
     id: peerBinding.nativeSessionId,
-    session: { ...agent.session, id: peerBinding.nativeSessionId },
+    session: await createFixtureSession(
+      ctx,
+      SessionId(peerBinding.nativeSessionId),
+      {
+        meta: { cwd: peerBinding.cwd },
+      },
+    ),
   } as unknown as Agent;
+  ctx.effect(() => ctx.agents.enter(agent));
+  ctx.effect(() => ctx.agents.enter(peer));
   const inputBytes: Buffer[] = [];
   const inputFinished = vi.fn();
   const shell = vi.fn<ReturnType<typeof createLinuxAccountGuest>['run']>(
@@ -1367,7 +1388,13 @@ async function managedFixture(
       };
     },
   );
-  const list = vi.fn(async () => []);
+  const list = vi.fn(async () => ({
+    items: [],
+    shown: 0,
+    total: 0,
+    limit: 20,
+    offset: 0,
+  }));
   const reminder = {
     id: 'schedule-fixture',
     kind: 'after',
@@ -1376,7 +1403,18 @@ async function managedFixture(
     title: 'Check output',
     scheduledAt: '2099-01-01T00:00:00.000Z',
   };
-  const create = vi.fn(async () => reminder);
+  const rrule = 'DTSTART:20990101T000000Z\nRRULE:FREQ=DAILY;COUNT=1';
+  const create = vi.fn(async (_request: unknown, sessionId: SessionId) => ({
+    id: reminder.id,
+    kind: 'rrule' as const,
+    title: reminder.title,
+    prompt: reminder.prompt,
+    rrule,
+    scheduledAt: reminder.scheduledAt,
+    target: { kind: 'session' as const, sessionId },
+    status: 'active' as const,
+    involvedSessionIds: [sessionId],
+  }));
   let authorized = true;
   const readCurrent = vi.fn(async (current: Agent, signal: AbortSignal) => {
     signal.throwIfAborted();
@@ -1388,11 +1426,12 @@ async function managedFixture(
   });
 
   // Data plane stubs. Tool schema, runtime, dispatch, and built-in bodies
-  // below come directly from the pinned rc.2 packages.
+  // below come directly from the pinned native packages.
   ctx.provide('shellEnv', {
     collect: () => ({}),
   });
   ctx.provide('workingDirectory', {
+    host: () => undefined,
     ensure: async (current: Agent) =>
       current === peer ? peerBinding.cwd : binding.cwd,
   } as unknown as Context['workingDirectory']);
@@ -1404,10 +1443,6 @@ async function managedFixture(
     ask: askUserQuestion,
     askTimed: askUserQuestion,
   } as unknown as Context['userQuestions']);
-  ctx.provide('agents', {
-    get: (id: string) =>
-      id === agent.id ? agent : id === peer.id ? peer : undefined,
-  } as unknown as Context['agents']);
   await ctx.plugin(SkillRegistry, {});
   const skill = {
     name: 'fixture-vocational-skill',
@@ -1502,7 +1537,7 @@ async function managedFixture(
   });
 
   function call(name: string, args: unknown, scope = agent) {
-    return ctx.tools.execute({
+    return executeNativeTool(ctx.tools, {
       name,
       arguments: args,
       callId: 'test-account-tools-call' as ToolExecutionInput['callId'],
@@ -1531,6 +1566,7 @@ async function managedFixture(
     list,
     create,
     reminder,
+    rrule,
     append,
     shellArgs,
     skill,
@@ -1550,6 +1586,8 @@ async function managedFixture(
     inputFinished,
     publishSchedule() {
       ctx.provide('schedule', {
+        deliveryLimits: () => ({ newSessionIntervalSeconds: 60 }),
+        catalog: async () => (await list()).items,
         list,
         create,
       } as unknown as Context['schedule']);
@@ -1610,7 +1648,7 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
         name,
         arguments: JSON.stringify(args),
       });
-      const result = await h.ctx.tools.execute({
+      const result = await executeNativeTool(h.ctx.tools, {
         agent: h.agent,
         name,
         callId,
@@ -1752,7 +1790,7 @@ it.each(['authority', 'post-execute'])(
         });
       }
       const load = (callId: ToolCallId) =>
-        h.ctx.tools.execute({
+        executeNativeTool(h.ctx.tools, {
           agent: h.agent,
           name: 'skill',
           callId,
@@ -1812,16 +1850,20 @@ it('blocks schedule prompt writes from restored BrandMedia history before native
     const reminder = {
       prompt: fixture.reminder.prompt,
       title: fixture.reminder.title,
-      after_seconds: fixture.reminder.afterSeconds,
+      rrule: fixture.rrule,
+      target: 'this_session',
     };
     expect(
       await fixture.call('schedule_create', reminder, fixture.peer),
     ).toMatchObject({ isError: true });
     expect(fixture.create).not.toHaveBeenCalled();
     history.mockReturnValue(false);
-    expect(
-      await fixture.call('schedule_create', reminder, fixture.peer),
-    ).toMatchObject({ isError: false });
+    const created = await fixture.call(
+      'schedule_create',
+      reminder,
+      fixture.peer,
+    );
+    expect(created, JSON.stringify(created)).toMatchObject({ isError: false });
     expect(fixture.create).toHaveBeenCalledOnce();
   } finally {
     await fixture.close();
@@ -1868,6 +1910,9 @@ it('rejects a late managed tool from a revoked subagent even after reinstall', a
           subagents: {
             authority: {
               readGrant: async () => grant,
+              async projectCatalog() {
+                throw Error('Unexpected catalog lookup');
+              },
               childEpoch: () => oldEpoch,
               spawningEpoch: () => undefined,
               relay: () => undefined,
@@ -1882,7 +1927,7 @@ it('rejects a late managed tool from a revoked subagent even after reinstall', a
       },
     });
     const call = () =>
-      ctx.tools.execute({
+      executeNativeTool(ctx.tools, {
         name,
         agent,
         arguments: {},
@@ -1904,7 +1949,13 @@ it('clears an optional tool dispatch after timeout and preserves strict model gr
   const { ctx } = await createToolRuntime();
   const lifetime = new AbortController();
   const caller = new AbortController();
-  const agent = { id: randomUUID() } as Agent;
+  const agent = {
+    id: SessionId(randomUUID()),
+    session: { header: {}, snapshotEvents: () => [] },
+  } as unknown as Agent;
+  ctx.provide('agents', {
+    get: (id) => (id === agent.id ? agent : undefined),
+  } as Context['agents']);
   const epoch = randomUUID();
   const timeout = new DOMException('Grant read timed out', 'TimeoutError');
   const cancellation = new DOMException('Turn cancelled', 'AbortError');
@@ -1936,6 +1987,9 @@ it('clears an optional tool dispatch after timeout and preserves strict model gr
       subagents: {
         authority: {
           readGrant,
+          async projectCatalog() {
+            throw Error('Unexpected catalog lookup');
+          },
           childEpoch: () => undefined,
           spawningEpoch: () => undefined,
           relay: () => undefined,
@@ -1990,7 +2044,7 @@ it('clears an optional tool dispatch after timeout and preserves strict model gr
     ).toBeUndefined();
     expect(reduced?.request.tools).toEqual([]);
     await expect(
-      ctx.tools.execute({
+      executeNativeTool(ctx.tools, {
         agent,
         name: 'list_agents',
         arguments: {},
@@ -2025,12 +2079,16 @@ it('keeps native file references without mounting preset filesystem tools or the
   const plugins = accountEmployeePresetTools([
     { name: '@deepseek-ai/dsh-file-reference-local' },
     { name: '@deepseek-ai/dsh-tool-ask-user' },
+    { name: '@deepseek-ai/dsh-tool-cordis' },
     {
       name: 'cordis:group',
       config: [
         { name: '@deepseek-ai/dsh-tool-fs' },
         { name: '@deepseek-ai/dsh-tool-fs-search' },
         { name: '@deepseek-ai/dsh-tool-bash' },
+        { name: '@deepseek-ai/dsh-plugin-manager/tools' },
+        { name: '@deepseek-ai/dsh-tool-agent-team' },
+        { name: '@deepseek-ai/dsh-tool-cua' },
         {
           name: '@deepseek-ai/dsh-plan-mode',
           config: { section: 'Plan mode fixture.' },
@@ -2108,21 +2166,23 @@ it('withholds ask_user_question and exit_plan_mode across root and child subagen
         '@deepseek-ai/dsh-web-app/package.json',
       ),
     );
-    await h.ctx.plugin(SessionStore);
-    const liveSession = h.ctx.sessions.create(SessionId(h.agent.id), {});
-    const childSession = h.ctx.sessions.create(SessionId(randomUUID()), {
-      meta: {
-        origin: 'subagent',
-        parentSession: liveSession.id,
-        delegationDepth: 1,
+    const childSession = await createFixtureSession(
+      h.ctx,
+      SessionId(randomUUID()),
+      {
+        meta: {
+          origin: 'subagent',
+          parentSession: h.agent.session.id,
+          delegationDepth: 1,
+        },
       },
-    });
-    const rootWithSession = { ...h.agent, session: liveSession } as Agent;
+    );
     const childWithSession = {
       ...child,
       id: childSession.id,
       session: childSession,
     } as Agent;
+    h.ctx.effect(() => h.ctx.agents.enter(childWithSession));
     const stockAskUser = await import(
       pathToFileURL(webRequire.resolve('@deepseek-ai/dsh-tool-ask-user')).href
     );
@@ -2130,14 +2190,23 @@ it('withholds ask_user_question and exit_plan_mode across root and child subagen
       pathToFileURL(webRequire.resolve('@deepseek-ai/dsh-plan-mode')).href
     );
     await h.ctx.plugin(stockAskUser, {});
-    await h.ctx.plugin(stockPlanMode.default, {
-      section: 'Plan mode fixture.',
-    });
+    await h.ctx
+      .plugin(stockPlanMode.default, {
+        section: 'Plan mode fixture.',
+      })
+      .await();
+    const planMode = h.ctx.get('planMode') as {
+      set(agent: Agent, active: boolean): unknown;
+    };
     expect(h.ctx.tools.get('ask_user_question')).toBeDefined();
-    expect(h.ctx.tools.get('exit_plan_mode')).toBeDefined();
-    expect(await assembleNames(rootWithSession)).toEqual(rootTurn1);
+    for (const target of [h.agent, childWithSession]) {
+      target.session.append('turn/start', { turn: 1 });
+      expect(planMode.set(target, true)).toBe('queued');
+      expect(h.ctx.tools.get('exit_plan_mode', target)).toBeDefined();
+    }
+    expect(await assembleNames(h.agent)).toEqual(rootTurn1);
     expect(await assembleNames(childWithSession)).toEqual(childTurn1);
-    for (const target of [rootWithSession, childWithSession]) {
+    for (const target of [h.agent, childWithSession]) {
       expect(await h.call('ask_user_question', askArgs, target)).toMatchObject({
         isError: true,
         error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
@@ -2178,7 +2247,8 @@ it('withholds ask_user_question and exit_plan_mode across root and child subagen
           .href
       );
       await historyCtx.plugin(userQuestionsMod.default);
-      const historySession = historyCtx.sessions.create(
+      const historySession = await createFixtureSession(
+        historyCtx,
         SessionId(randomUUID()),
         {},
       );
@@ -2191,7 +2261,7 @@ it('withholds ask_user_question and exit_plan_mode across root and child subagen
       await expect(
         authorizeDEntryNativeInvocation(
           pageAuthorize,
-          'session/page',
+          'session/events',
           {
             args: {
               request: {
@@ -2204,20 +2274,10 @@ it('withholds ask_user_question and exit_plan_mode across root and child subagen
           signal,
         ),
       ).resolves.toMatchObject({
-        endpoint: 'session/page',
+        endpoint: 'session/events',
         nativeSessionId: historySession.id,
       });
-      historyCtx.provide('sessionController', {
-        async inspect(id: SessionId) {
-          const found = historyCtx.sessions.get(id);
-          if (!found) throw Error('Missing session');
-          return {
-            meta: found.header,
-            inheritedEventCount: found.inheritedEventCount,
-            events: found.snapshotEvents(),
-          };
-        },
-      } as Context['sessionController']);
+      provideFixtureSessionQuery(historyCtx);
       const callId = ToolCallId('historical-question-call');
       const historicalTeamEpoch = randomUUID();
       historySession.append('request/header', {
@@ -2594,7 +2654,7 @@ it('fences ten overlapping calls through the installed native Skill runtime', as
     h.agent.session.append('turn/start', { turn: 1 });
     const pending = Promise.all(
       Array.from({ length: 10 }, () =>
-        h.ctx.tools.execute({
+        executeNativeTool(h.ctx.tools, {
           agent: h.agent,
           name: 'skill',
           callId: ToolCallId(randomUUID()),
@@ -2906,23 +2966,33 @@ it('uses the native Bash contract to run only the authenticated employee shell a
     );
     expect(await h.call('schedule_list', {})).toMatchObject({
       isError: false,
-      value: [],
+      value: { items: [], shown: 0, total: 0 },
     });
-    expect(h.list).toHaveBeenCalledExactlyOnceWith({
-      sessionId: h.binding.nativeSessionId,
-    });
+    expect(h.list).toHaveBeenCalledExactlyOnceWith({});
     const reminder = {
       prompt: h.reminder.prompt,
       title: h.reminder.title,
-      after_seconds: h.reminder.afterSeconds,
+      rrule: h.rrule,
+      target: 'this_session',
     };
     expect(await h.call('schedule_create', reminder)).toMatchObject({
       isError: false,
-      value: { ...h.reminder, state: 'scheduled', deliveryMode: 'host' },
+      value: {
+        id: h.reminder.id,
+        kind: 'rrule',
+        rrule: h.rrule,
+        status: 'active',
+        target: { kind: 'session', sessionId: h.binding.nativeSessionId },
+      },
     });
     expect(h.create).toHaveBeenCalledExactlyOnceWith(
+      {
+        title: reminder.title,
+        prompt: reminder.prompt,
+        timing: { kind: 'rrule', rrule: h.rrule },
+        target: { kind: 'session', sessionId: h.binding.nativeSessionId },
+      },
       h.binding.nativeSessionId,
-      reminder,
       expect.any(AbortSignal),
     );
   } finally {
@@ -3046,6 +3116,15 @@ it('denies a foreign cwd, forged calling agent, revoked worker, and scoped nativ
         isError: true,
       });
       expect(execute).not.toHaveBeenCalled();
+      const declarations = h.ctx.tools.getAll(h.agent);
+      const toolStep = {
+        agent: h.agent,
+        declarations,
+        declares: (definition: (typeof declarations)[number]) =>
+          declarations.includes(definition),
+      } as NonNullable<
+        Parameters<Context['systemPrompt']['assemble']>[0]
+      >['toolStep'];
       const off = h.ctx.on(
         'system-prompt/assemble',
         async (_assembly, _context, next) => {
@@ -3058,6 +3137,7 @@ it('denies a foreign cwd, forged calling agent, revoked worker, and scoped nativ
         const raced = await h.ctx.systemPrompt.assemble({
           scope: h.agent,
           agent: h.agent,
+          toolStep,
         });
         expect(raced.tools.map(({ name }) => name)).not.toContain('bash');
       } finally {
@@ -3236,7 +3316,8 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
   const { ctx } = await createToolRuntime();
   try {
     await ctx.plugin(SessionStore);
-    const session = ctx.sessions.create(
+    const session = await createFixtureSession(
+      ctx,
       SessionId('goal-history-preservation'),
       {},
     );
@@ -3244,12 +3325,7 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
     ctx.provide('agents', {
       get: (id: SessionId) => (id === agent.id ? agent : undefined),
     } as unknown as Context['agents']);
-    ctx.provide('sessionController', {
-      inspect: async (id: SessionId) =>
-        id === session.id
-          ? { events: session.snapshotEvents(), inheritedEventCount: 0 }
-          : undefined,
-    } as unknown as Context['sessionController']);
+    provideFixtureSessionQuery(ctx);
     let currentTurn: 'human' | 'goal' = 'human';
     const lifetime = new AbortController();
     const prepare = installAccountEmployeeToolGuard(ctx, {
@@ -3264,6 +3340,9 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
       subagents: {
         authority: {
           readGrant: async () => null,
+          async projectCatalog() {
+            throw Error('Unexpected catalog lookup');
+          },
           childEpoch: () => undefined,
           spawningEpoch: () => undefined,
           relay: () => undefined,
@@ -3585,7 +3664,8 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
       },
     ];
     for (const vector of vectors) {
-      const isolatedSession = ctx.sessions.create(
+      const isolatedSession = await createFixtureSession(
+        ctx,
         SessionId(`goal-file-taint-${vector.label}`),
         {},
       );
@@ -3670,7 +3750,11 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
     // u2.seq remains hidden in Goal rounds — while an identical valid native
     // checkpoint citing ONLY a clean plain-text message u3 stays visible.
     {
-      const localSession = ctx.sessions.create(SessionId('goal-local-u2'), {});
+      const localSession = await createFixtureSession(
+        ctx,
+        SessionId('goal-local-u2'),
+        {},
+      );
       localSession.append('turn/start', { turn: 1 });
       localSession.append('step/start', { turn: 1, step: 1 });
       localSession.append(
@@ -3801,7 +3885,8 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
     // `accountDisclosurePolicy` MUST still strictly isolate both itself and
     // subsequent replies.
     {
-      const schedClean = ctx.sessions.create(
+      const schedClean = await createFixtureSession(
+        ctx,
         SessionId('goal-after-plain-schedule'),
         {},
       );
@@ -3898,7 +3983,8 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
 
       // Negative 1: Scheduled reminder containing a file locator MUST still hide
       // both the scheduled reply and any subsequent ordinary reply in Goal.
-      const schedFile = ctx.sessions.create(
+      const schedFile = await createFixtureSession(
+        ctx,
         SessionId('goal-after-file-schedule'),
         {},
       );
@@ -3986,7 +4072,8 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
       ).toBe(true);
 
       // Negative 2: Legacy schedule record lacking `accountDisclosurePolicy` fails closed.
-      const schedLegacy = ctx.sessions.create(
+      const schedLegacy = await createFixtureSession(
+        ctx,
         SessionId('goal-after-legacy-schedule'),
         {},
       );
@@ -4040,18 +4127,20 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
         await brandCtx.plugin(SessionProjectionRegistry);
         await brandCtx.plugin(ToolRuntime);
         await brandCtx.plugin(SkillRegistry);
-        brandCtx.provide('sessionController', {
-          async inspect(id: SessionId) {
+        brandCtx.provide('sessionQuery', {
+          async observeSession(id: SessionId) {
             const found = brandCtx.sessions.get(id);
             if (!found) throw Error('Missing session');
             return {
-              meta: found.header,
+              header: found.header,
               inheritedEventCount: found.inheritedEventCount,
               events: found.snapshotEvents(),
+              [Symbol.dispose]() {},
             };
           },
-        } as Context['sessionController']);
-        const brandSession = brandCtx.sessions.create(
+        } as Context['sessionQuery']);
+        const brandSession = await createFixtureSession(
+          brandCtx,
           SessionId('goal-schedule-brand-compaction'),
           {},
         );
@@ -4265,14 +4354,31 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
   }
 });
 
+async function createPresentFixtureAgent(
+  ctx: Context,
+  id: string,
+  cwd: string,
+) {
+  const session = await createFixtureSession(ctx, SessionId(id), {
+    meta: { cwd },
+  });
+  session.append('turn/start', { turn: 1 });
+  const agent = { id: session.id, options: {}, session } as Agent;
+  ctx.effect(() => ctx.agents.enter(agent));
+  return { agent, session };
+}
+
+function presentedEvents(session: Agent['session']) {
+  return session
+    .snapshotEvents()
+    .filter(({ type }: { type: string }) => type === 'deliverables/presented');
+}
+
 it('keeps present guard supervision alive across tools/execute -> tools/post-execute handoff and aborts immediately on mid-delivery revocation', async () => {
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(ToolRuntime, {});
-  ctx.provide('sessionProjections', {
-    register: () => () => {},
-    stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
-  } as unknown as Context['sessionProjections']);
+  await loadFixtureToolRuntime(ctx);
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(AgentRegistry).await();
   const lifetime = new AbortController();
   const employeeInstanceId = randomUUID();
   const nativeSessionId = randomUUID();
@@ -4295,19 +4401,12 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
       agentPreset: 'fixture-preset',
     },
   } satisfies DEntryEmployeeSessionBinding;
-  const appended: Array<{ type: string; data: unknown }> = [];
-  const session = {
-    id: nativeSessionId as SessionId,
-    header: { id: nativeSessionId, cwd },
-    append: vi.fn((type: string, data: unknown) => {
-      appended.push({ type, data });
-    }),
-  };
-  const agent = {
-    id: nativeSessionId as SessionId,
-    options: {},
-    session,
-  } as unknown as Agent;
+  const { agent, session } = await createPresentFixtureAgent(
+    ctx,
+    nativeSessionId,
+    cwd,
+  );
+  const presented = () => presentedEvents(session);
 
   ctx.provide('shellEnv', { collect: () => ({}) });
   ctx.provide('workingDirectory', {
@@ -4320,10 +4419,6 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
     ask: vi.fn(),
     askTimed: vi.fn(),
   } as unknown as Context['userQuestions']);
-  ctx.provide(
-    'agents',
-    new Map([[session.id, agent]]) as unknown as Context['agents'],
-  );
   ctx.provide('fs', {
     lstat: async (p: string) =>
       p.endsWith('missing.md') ? undefined : { type: 'file' },
@@ -4450,7 +4545,7 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
 
   try {
     // 1. Authorized present hands off cleanly from tools/execute -> tools/post-execute and succeeds on ack.
-    const ackPromise = ctx.tools.execute({
+    const ackPromise = executeNativeTool(ctx.tools, {
       name: 'present',
       arguments: { files: [{ path: filePath }] },
       callId: ToolCallId('present-ack-1'),
@@ -4463,11 +4558,14 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
     const ackResult = await ackPromise;
     expect(ackResult.isError).toBe(false);
     expect(pendingSignal?.aborted).toBe(true); // Guard retires cleanly after post-execute!
-    expect(appended).toHaveLength(1);
-    expect(appended[0]!.type).toBe('deliverables/presented');
+    expect(presented()).toEqual([
+      expect.objectContaining({
+        data: expect.objectContaining({ callId: 'present-ack-1' }),
+      }),
+    ]);
 
     // 2. Science L1 blocked rejection surfaces structured [SCIENCE_CITATION_BLOCKED] feedback with 0 deliverables.
-    const rejectPromise = ctx.tools.execute({
+    const rejectPromise = executeNativeTool(ctx.tools, {
       name: 'present',
       arguments: { files: [{ path: filePath }] },
       callId: ToolCallId('present-reject-1'),
@@ -4482,10 +4580,10 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
     expect(rejectResult.isError).toBe(true);
     expect(JSON.stringify(rejectResult.content)).toContain(blockedMsg);
     expect(pendingSignal?.aborted).toBe(true);
-    expect(appended).toHaveLength(1);
+    expect(presented()).toHaveLength(1);
 
     // 3. Mid-delivery revocation during tools/post-execute immediately aborts the pending handoff (S1).
-    const revokePromise = ctx.tools.execute({
+    const revokePromise = executeNativeTool(ctx.tools, {
       name: 'present',
       arguments: { files: [{ path: filePath }] },
       callId: ToolCallId('present-revoke-1'),
@@ -4498,11 +4596,11 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
     expect(revokeResult.isError).toBe(true);
     expect(JSON.stringify(revokeResult.content)).toContain(uniformUnavailable);
     expect(pendingSignal?.aborted).toBe(true);
-    expect(appended).toHaveLength(1);
+    expect(presented()).toHaveLength(1);
 
     // 4. Failed tools/execute (missing file) cleans up immediately without leaving a pending handoff.
     sessionRevoked = new AbortController();
-    const missingResult = await ctx.tools.execute({
+    const missingResult = await executeNativeTool(ctx.tools, {
       name: 'present',
       arguments: { files: [{ path: `${cwd}/missing.md` }] },
       callId: ToolCallId('present-missing-1'),
@@ -4511,7 +4609,7 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
     });
     expect(missingResult.isError).toBe(true);
     expect(pendingResolve).toBeUndefined();
-    expect(appended).toHaveLength(1);
+    expect(presented()).toHaveLength(1);
   } finally {
     lifetime.abort();
     await ctx.fiber.dispose();
@@ -4520,12 +4618,9 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
 
 it('synchronously aborts parked present offers and awaits in-flight supervision renewal on ctx.fiber.dispose()', async () => {
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(ToolRuntime, {});
-  ctx.provide('sessionProjections', {
-    register: () => () => {},
-    stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
-  } as unknown as Context['sessionProjections']);
+  await loadFixtureToolRuntime(ctx);
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(AgentRegistry).await();
   const lifetime = new AbortController();
   const employeeInstanceId = randomUUID();
   const nativeSessionId = randomUUID();
@@ -4548,16 +4643,12 @@ it('synchronously aborts parked present offers and awaits in-flight supervision 
       agentPreset: 'fixture-preset',
     },
   } satisfies DEntryEmployeeSessionBinding;
-  const session = {
-    id: nativeSessionId as SessionId,
-    header: { id: nativeSessionId, cwd },
-    append: vi.fn(),
-  };
-  const agent = {
-    id: nativeSessionId as SessionId,
-    options: {},
-    session,
-  } as unknown as Agent;
+  const { agent, session } = await createPresentFixtureAgent(
+    ctx,
+    nativeSessionId,
+    cwd,
+  );
+  const append = vi.spyOn(session, 'append');
   ctx.provide('shellEnv', { collect: () => ({}) });
   ctx.provide('workingDirectory', {
     ensure: async () => cwd,
@@ -4569,10 +4660,6 @@ it('synchronously aborts parked present offers and awaits in-flight supervision 
     ask: vi.fn(),
     askTimed: vi.fn(),
   } as unknown as Context['userQuestions']);
-  ctx.provide(
-    'agents',
-    new Map([[session.id, agent]]) as unknown as Context['agents'],
-  );
   ctx.provide('fs', {
     lstat: async () => ({ type: 'file' }),
     resolve: async (p: string) => (p.startsWith('/') ? p : `${cwd}/${p}`),
@@ -4663,7 +4750,7 @@ it('synchronously aborts parked present offers and awaits in-flight supervision 
     };
   });
 
-  const execPromise = ctx.tools.execute({
+  const execPromise = executeNativeTool(ctx.tools, {
     name: 'present',
     arguments: { files: [{ path: filePath }] },
     callId: ToolCallId('present-dispose-1'),
@@ -4692,18 +4779,15 @@ it('synchronously aborts parked present offers and awaits in-flight supervision 
   expect(disposeSettled).toBe(true);
   const result = await execPromise;
   expect(result.isError).toBe(true);
-  expect(session.append).not.toHaveBeenCalled();
+  expect(append).not.toHaveBeenCalled();
   lifetime.abort();
 });
 
 it('cleans up abandoned present post-execute handoffs on agent/disposed and turn abort without leaking supervision polling', async () => {
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(ToolRuntime, {});
-  ctx.provide('sessionProjections', {
-    register: () => () => {},
-    stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
-  } as unknown as Context['sessionProjections']);
+  await loadFixtureToolRuntime(ctx);
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(AgentRegistry).await();
   const lifetime = new AbortController();
   const employeeInstanceId = randomUUID();
   const nativeSessionId = randomUUID();
@@ -4726,16 +4810,7 @@ it('cleans up abandoned present post-execute handoffs on agent/disposed and turn
       agentPreset: 'fixture-preset',
     },
   } satisfies DEntryEmployeeSessionBinding;
-  const session = {
-    id: nativeSessionId as SessionId,
-    header: { id: nativeSessionId, cwd },
-    append: vi.fn(),
-  };
-  const agent = {
-    id: nativeSessionId as SessionId,
-    options: {},
-    session,
-  } as unknown as Agent;
+  const { agent } = await createPresentFixtureAgent(ctx, nativeSessionId, cwd);
   ctx.provide('shellEnv', { collect: () => ({}) });
   ctx.provide('workingDirectory', {
     ensure: async () => cwd,
@@ -4747,10 +4822,6 @@ it('cleans up abandoned present post-execute handoffs on agent/disposed and turn
     ask: vi.fn(),
     askTimed: vi.fn(),
   } as unknown as Context['userQuestions']);
-  ctx.provide(
-    'agents',
-    new Map([[session.id, agent]]) as unknown as Context['agents'],
-  );
   ctx.provide('fs', {
     lstat: async () => ({ type: 'file' }),
     resolve: async (p: string) => (p.startsWith('/') ? p : `${cwd}/${p}`),
@@ -4861,19 +4932,16 @@ it('cleans up abandoned present post-execute handoffs on agent/disposed and turn
 
 it('isolates concurrent present calls across two employees and keeps slow present handoffs alive across renewal ticks while aborting failed renewals', async () => {
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(ToolRuntime, {});
-  ctx.provide('sessionProjections', {
-    register: () => () => {},
-    stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
-  } as unknown as Context['sessionProjections']);
+  await loadFixtureToolRuntime(ctx);
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(AgentRegistry).await();
   const lifetime = new AbortController();
   const orgId = randomUUID();
   const personId = randomUUID();
   const vmId = randomUUID();
   const workspaceId = randomUUID();
 
-  const makeEmployee = (label: string) => {
+  const makeEmployee = async (label: string) => {
     const employeeInstanceId = randomUUID();
     const nativeSessionId = randomUUID();
     const cwd = `/work/employees/${employeeInstanceId}`;
@@ -4894,32 +4962,24 @@ it('isolates concurrent present calls across two employees and keeps slow presen
         agentPreset: `preset-${label}`,
       },
     } satisfies DEntryEmployeeSessionBinding;
-    const appended: Array<{ type: string; data: unknown }> = [];
-    const session = {
-      id: nativeSessionId as SessionId,
-      header: { id: nativeSessionId, cwd },
-      append: vi.fn((type: string, data: unknown) => {
-        appended.push({ type, data });
-      }),
-    };
-    const agent = {
-      id: nativeSessionId as SessionId,
-      options: {},
-      session,
-    } as unknown as Agent;
+    const { agent, session } = await createPresentFixtureAgent(
+      ctx,
+      nativeSessionId,
+      cwd,
+    );
     return {
       binding,
       cwd,
       filePath: `${cwd}/${label}.md`,
       session,
       agent,
-      appended,
+      presented: () => presentedEvents(session),
       revoked: new AbortController(),
     };
   };
 
-  const empA = makeEmployee('emp-a');
-  const empB = makeEmployee('emp-b');
+  const empA = await makeEmployee('emp-a');
+  const empB = await makeEmployee('emp-b');
   ctx.provide('shellEnv', { collect: () => ({}) });
   ctx.provide('workingDirectory', {
     ensure: async (current: Agent) =>
@@ -4932,13 +4992,6 @@ it('isolates concurrent present calls across two employees and keeps slow presen
     ask: vi.fn(),
     askTimed: vi.fn(),
   } as unknown as Context['userQuestions']);
-  ctx.provide(
-    'agents',
-    new Map([
-      [empA.session.id, empA.agent],
-      [empB.session.id, empB.agent],
-    ]) as unknown as Context['agents'],
-  );
   ctx.provide('fs', {
     lstat: async () => ({ type: 'file' }),
     resolve: async (p: string) => p,
@@ -5040,14 +5093,14 @@ it('isolates concurrent present calls across two employees and keeps slow presen
 
   try {
     // 1. Two employees present concurrently; revoking empA must not disturb empB.
-    const presentA = ctx.tools.execute({
+    const presentA = executeNativeTool(ctx.tools, {
       name: 'present',
       arguments: { files: [{ path: empA.filePath }] },
       callId: ToolCallId('concurrent-a'),
       agent: empA.agent,
       signal: lifetime.signal,
     });
-    const presentB = ctx.tools.execute({
+    const presentB = executeNativeTool(ctx.tools, {
       name: 'present',
       arguments: { files: [{ path: empB.filePath }] },
       callId: ToolCallId('concurrent-b'),
@@ -5064,7 +5117,7 @@ it('isolates concurrent present calls across two employees and keeps slow presen
     empA.revoked.abort(Error('empA revoked'));
     const resultA = await presentA;
     expect(resultA.isError).toBe(true);
-    expect(empA.appended).toHaveLength(0);
+    expect(empA.presented()).toHaveLength(0);
     expect(parked.get('concurrent-b')?.signal.aborted).toBe(false);
 
     // 2. Slow present for empB survives a real >1s superviseToolAuthority renewal tick and succeeds.
@@ -5076,12 +5129,12 @@ it('isolates concurrent present calls across two employees and keeps slow presen
     parked.get('concurrent-b')!.resolve({ kind: 'ack' });
     const resultB = await presentB;
     expect(resultB.isError).toBe(false);
-    expect(empB.appended).toHaveLength(1);
+    expect(empB.presented()).toHaveLength(1);
 
     // 3. When a renewal tick rejects mid-delivery, the parked present aborts promptly with 0 deliverables.
     empBRenewalCalls = 0;
     failEmpBRenewal = true;
-    const presentBFail = ctx.tools.execute({
+    const presentBFail = executeNativeTool(ctx.tools, {
       name: 'present',
       arguments: { files: [{ path: empB.filePath }] },
       callId: ToolCallId('renewal-fail-b'),
@@ -5090,7 +5143,7 @@ it('isolates concurrent present calls across two employees and keeps slow presen
     });
     const resultBFail = await presentBFail;
     expect(resultBFail.isError).toBe(true);
-    expect(empB.appended).toHaveLength(1);
+    expect(empB.presented()).toHaveLength(1);
   } finally {
     lifetime.abort();
     await ctx.fiber.dispose();
@@ -5099,11 +5152,12 @@ it('isolates concurrent present calls across two employees and keeps slow presen
 
 it('reads a vocational binding once before dispatch and rechecks before delivery', async () => {
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(ToolRuntime, {});
+  await loadFixtureToolRuntime(ctx);
   const id = SessionId('vocational-root');
   const cancel = vi.fn();
-  const agent = { id, session: { id, header: {} }, cancel } as unknown as Agent;
+  await ctx.plugin(SessionStore);
+  const session = await createFixtureSession(ctx, id);
+  const agent = { id, session, cancel } as unknown as Agent;
   const lifetime = new AbortController();
   let revoked = new AbortController();
   const binding = {
@@ -5154,7 +5208,7 @@ it('reads a vocational binding once before dispatch and rechecks before delivery
     lifetime: lifetime.signal,
   });
   const call = () =>
-    ctx.tools.execute({
+    executeNativeTool(ctx.tools, {
       agent,
       name: tool.name,
       callId: ToolCallId(randomUUID()),
@@ -5192,10 +5246,7 @@ it('reads a vocational binding once before dispatch and rechecks before delivery
     expect(readCurrent).toHaveBeenCalledTimes(2);
     expect(execute).toHaveBeenCalledTimes(2);
     // A rejected protected delivery must not erase an unknown write outcome.
-    ctx.emit('session/event', agent.session, {
-      type: 'turn/start',
-      data: { turn: 1 },
-    } as SessionEvent);
+    agent.session.append('turn/start', { turn: 1 });
     const checkingDelivery = deferred();
     const rejectDelivery = deferred();
     try {
@@ -5270,17 +5321,17 @@ it.each(['reported error', 'uncertain delegation'] as const)(
   'blocks new work on %s while started siblings settle',
   async (outcome) => {
     const ctx = new Context();
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
+    await loadFixtureToolRuntime(ctx);
     installAccountToolFailureBudget(ctx);
+    await ctx.plugin(SessionStore);
     const agent = {
       id: SessionId('first'),
-      session: {},
+      session: await createFixtureSession(ctx, SessionId('first')),
       cancel: vi.fn(),
     } as unknown as Agent;
     const peer = {
       id: SessionId('second'),
-      session: {},
+      session: await createFixtureSession(ctx, SessionId('second')),
       cancel: vi.fn(),
     } as unknown as Agent;
     for (const name of ['mcp__fixture__lookup', DEntryDelegationToolName])
@@ -5335,12 +5386,9 @@ it.each(['reported error', 'uncertain delegation'] as const)(
     });
     ctx.on('tools/execute', (exec) => body(String(exec.callId)));
     const begin = (target: Agent, turn: number) =>
-      ctx.emit('session/event', target.session, {
-        type: 'turn/start',
-        data: { turn },
-      } as SessionEvent);
+      target.session.append('turn/start', { turn });
     const call = (target: Agent, id: string, name = 'mcp__fixture__lookup') =>
-      ctx.tools.execute({
+      executeNativeTool(ctx.tools, {
         agent: target,
         name,
         callId: ToolCallId(id),
@@ -5430,22 +5478,11 @@ async function exerciseNativeToolSteps(
     await ctx.plugin(AgentRegistry);
     await ctx.plugin(jsonl, { root, compression: 'none' });
     await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
+    await loadFixtureToolRuntime(ctx);
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
     await ctx.plugin(RepeatToolReminder, {});
     const budget = installAccountToolFailureBudget(ctx);
-    if (scenario === 'tool-recovery') {
-      const scheduler = ctx.tools[TOOL_RUNTIME_SCHEDULER];
-      const dispatch = scheduler.dispatch;
-      vi.spyOn(scheduler, 'dispatch').mockImplementation((exec) =>
-        requests === 12
-          ? Promise.reject(Error('Fixture scheduler interrupted'))
-          : dispatch(exec),
-      );
-    }
     if (erased)
       ctx.on(
         'agent/pre-step',
@@ -5661,6 +5698,23 @@ async function exerciseNativeToolSteps(
       agentOptions: { provider: 'fixture', model: 'model' },
     });
     driver = agent;
+    if (scenario === 'tool-recovery') {
+      const interruptAfterDurableCall = new Proxy(agent.session.append, {
+        apply(append, session, args) {
+          const committed = Reflect.apply(append, session, args);
+          const events = Array.isArray(committed) ? committed : [committed];
+          if (
+            requests === 12 &&
+            events.some(({ type }) => type === 'tool/call')
+          )
+            throw Error('Fixture scheduler interrupted');
+          return committed;
+        },
+      });
+      vi.spyOn(agent.session, 'append').mockImplementation(
+        interruptAfterDurableCall,
+      );
+    }
     const cancel = vi.spyOn(agent, 'cancel');
     agent.send(input, 'next-turn', true);
     await agent.whenIdle();
@@ -5971,13 +6025,13 @@ it.for(
       await ctx.plugin(AgentRegistry);
       await ctx.plugin(jsonl, { root, compression: 'none' });
       await ctx.plugin(SessionStore);
-      await ctx.plugin(SessionProjectionRegistry);
-      await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
+      await loadFixtureToolRuntime(ctx);
+      await ctx
+        .plugin(SessionQuery, { path: ':memory:', openAt: 'never' })
+        .await();
       await ctx.plugin(SkillRegistry, {});
-      ctx.provide('workingDirectory', {
-        ensure: async () => root,
-      } as unknown as Context['workingDirectory']);
+      await ctx.plugin(LocalFileSystem).await();
+      await ctx.plugin(WorkingDirectory, { defaultDirectory: root }).await();
       await ctx.plugin(LlmRuntime);
       await ctx.plugin(AgentLoop, {});
       await ctx.plugin(ToolSkill, {});
@@ -6088,7 +6142,7 @@ it.for(
             ? { notice: input, claims: {} }
             : undefined,
         subagents: {
-          authority: createAccountSubagentAuthority(ctx, async () => null),
+          authority: createAccountSubagentAuthority(ctx, z, async () => null),
           definitions: new Map(),
         },
         readMaterialHistory,
@@ -6289,7 +6343,13 @@ it.for(
       await agent.whenIdle();
 
       const endOfMemoryReplay = firstMemoryRequest + 2;
-      expect(received).toHaveLength(endOfMemoryReplay);
+      expect(
+        received,
+        JSON.stringify({
+          errors: gateway.errors,
+          terminal: agent.session.snapshotEvents().at(-1),
+        }),
+      ).toHaveLength(endOfMemoryReplay);
       expect(upstream.requests).toHaveLength(endOfMemoryReplay);
       expect(gateway.errors).toEqual([]);
       const events = agent.session.snapshotEvents();
@@ -6460,12 +6520,6 @@ it.for(
         session.append('turn/end', { turn, reason: { kind: 'completed' } });
         expect(await ctx.sessions.flush(session)).toBe(true);
         await handle.dispose();
-        await ctx.plugin(TypertRegistry);
-        ctx.provide('fileUploads', {
-          registerAgentResolver: () => () => {},
-          retirePrompt() {},
-        } as unknown as Context['fileUploads']);
-        new SessionController(ctx, { nativeOpen: false, listWorkSliceMs: 16 });
         const { agent: goalAgent } = await ctx.agents.resume({
           resumeSessionId: session.id,
           agentOptions: route,
@@ -6585,9 +6639,7 @@ it.for([
       await ctx.plugin(AgentRegistry);
       await ctx.plugin(jsonl, { root, compression: 'none' });
       await ctx.plugin(SessionStore);
-      await ctx.plugin(SessionProjectionRegistry);
-      await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
+      await loadFixtureToolRuntime(ctx);
       await ctx.plugin(SkillRegistry, {});
       await ctx.plugin(LlmRuntime);
       await ctx.plugin(AgentLoop, {});

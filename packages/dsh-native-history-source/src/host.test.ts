@@ -1,5 +1,11 @@
 import { Context, Service } from '@deepseek-ai/cordis';
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import {
+  buildSessionHeader,
+  SessionId,
+  type SessionHeaderMeta,
+} from '@deepseek-ai/dsh-session';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import {
   SessionQueryEngine,
@@ -41,19 +47,37 @@ class Directory extends Service {
     super(ctx, 'workingDirectory');
   }
 }
+async function appendableSession(
+  ctx: Context,
+  id: SessionId,
+  options: { meta?: SessionHeaderMeta } = {},
+) {
+  const data = await ctx.sessionData.create(
+    buildSessionHeader(id, options.meta),
+  );
+  const session = ctx.sessions.prepare(data, { mode: 'create' });
+  const detach = ctx.sessions.enter(session);
+  ctx.effect(() => async () => {
+    detach();
+    await data.close();
+  });
+  ctx.sessions.announce(session);
+  return session;
+}
 async function fixture() {
   const ctx = new Context();
   contexts.push(ctx);
   await ctx.plugin(SessionStore);
+  await ctx.plugin(SessionData);
   await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(Directory);
   await ctx.plugin(SubagentRuntime);
   await ctx.plugin(Query);
   await ctx.plugin(NativeHistorySource);
-  const root = ctx.sessions.create(SessionId('root'), {
+  const root = await appendableSession(ctx, SessionId('root'), {
     meta: { createdAt: 1 },
   });
-  const child = ctx.sessions.create(SessionId('child'), {
+  const child = await appendableSession(ctx, SessionId('child'), {
     meta: { createdAt: 2 },
   });
   root.append('subagent/catalog', {
@@ -112,7 +136,7 @@ describe('native fixed-cut exporter', () => {
   it('materializes the same observation prefix and catalog even if the live log appends', async () => {
     const { ctx, root, source } = await fixture();
     const observe = ctx.sessionQuery.observeSession.bind(ctx.sessionQuery);
-    const late = ctx.sessions.create(SessionId('late'), {
+    const late = await appendableSession(ctx, SessionId('late'), {
       meta: { createdAt: 3 },
     });
     vi.spyOn(ctx.sessionQuery, 'observeSession').mockImplementation(
@@ -211,7 +235,7 @@ describe('native fixed-cut exporter', () => {
       childCreatedAt: 4,
       mode: 'unknown',
     });
-    ctx.sessions.create(SessionId('fork-only'), {
+    await appendableSession(ctx, SessionId('fork-only'), {
       meta: { parentSession: root.id, createdAt: 5 },
     });
     const cut = JSON.parse(

@@ -11,8 +11,8 @@ const suite =
 
 suite('Platform tenant feedback', () => {
   it('reads the associated question and saves the follow-up with its reviewed version', async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const result = await build({
       stdin: {
         sourcefile: 'tenant-feedback-page.tsx',
@@ -53,7 +53,7 @@ suite('Platform tenant feedback', () => {
         ext
           ? result.outputFiles.find((file: { path: string }) =>
               file.path.endsWith(ext),
-            ).contents
+            )!.contents
           : '<meta charset="utf-8"><link rel="stylesheet" href="/app.css"><div id="root"></div><script src="/app.js"></script>',
       );
     });

@@ -17,7 +17,7 @@
 # next time: skipped, not failed.
 set -euo pipefail
 unset PGHOSTADDR PGSERVICE PGSERVICEFILE
-NODE="$HOME/.local/opt/node-22.23.2/bin/node"; BIN=$(cd "$(dirname "$0")" && pwd -P)
+NODE="$HOME/.local/opt/node-24.22.3/bin/node"; BIN=$(cd "$(dirname "$0")" && pwd -P)
 . "$BIN/lib.sh"
 ts=$(date +%Y%m%d-%H%M%S)
 json() { /usr/bin/python3 -c 'import json,sys;v=json.load(open(sys.argv[1]))[sys.argv[2]];print("" if v is None else v)' "$1" "$2"; }

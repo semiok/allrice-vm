@@ -10,7 +10,7 @@ import {
   type ScheduleTask,
 } from '@deepseek-ai/dsh-schedule';
 import { SessionId } from '@deepseek-ai/dsh-session';
-import type { StorageBackend } from '@deepseek-ai/dsh-storage';
+import { StorageError, type StorageBackend } from '@deepseek-ai/dsh-storage';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   openPublicNativeScheduleOnceHost,
@@ -19,14 +19,18 @@ import {
   type NativeSchedulePublicModules,
 } from './native-schedule-once.js';
 import { readNativeScheduleObservations } from './native-schedule-observation.js';
+import { createNativeScheduleV2Codec } from './native-schedule-v2-storage.js';
 
 const target = '2099-01-01T00:00:00.000Z';
 const signal = () => new AbortController().signal;
+const sessionId = SessionId('original-session');
+const otherSession = SessionId('another-original-session');
 const common = {
   title: 'Native reminder',
   prompt: 'Private native instruction',
   scheduledAt: target,
-  sessionId: SessionId('original-session'),
+  target: { kind: 'session' as const, sessionId },
+  involvedSessionIds: [sessionId],
   status: 'active' as const,
 };
 const entries: ScheduleCatalogEntry[] = [
@@ -57,6 +61,7 @@ const entries: ScheduleCatalogEntry[] = [
   },
 ];
 const receipt = {
+  targetSessionId: sessionId,
   scheduledAt: '2026-01-01T00:00:00.000Z',
   deliveredAt: '2026-01-01T00:00:01.000Z',
   messageId: 'native-message' as NonNullable<
@@ -85,7 +90,7 @@ describe('native schedule content observations, not execution or authority', () 
     for (const item of snapshot.items) {
       expect(item).toEqual({
         id: item.id,
-        sessionId: common.sessionId,
+        sessionId,
         status: 'active',
         scheduledAt: target,
         fingerprint: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
@@ -130,8 +135,14 @@ describe('native schedule content observations, not execution or authority', () 
     ['title', { title: 'Renamed' }],
     ['prompt', { prompt: 'Changed private instruction' }],
     ['target', { scheduledAt: '2099-02-01T00:00:00.000Z' }],
-    ['session', { sessionId: SessionId('another-original-session') }],
-    ['status', { status: 'inactive' }],
+    [
+      'session',
+      {
+        target: { kind: 'session', sessionId: otherSession },
+        involvedSessionIds: [otherSession],
+      },
+    ],
+    ['status', { status: 'paused' }],
     ['receipt', { lastDelivery: receipt }],
     ['delay', { afterSeconds: 120 }],
   ] as const)(
@@ -183,7 +194,7 @@ describe('native schedule content observations, not execution or authority', () 
   it('retains inactive last targets and represents absence only in a successful full batch', async () => {
     const row = {
       ...entries[1]!,
-      status: 'inactive',
+      status: 'ended',
       scheduledAt: receipt.scheduledAt,
       lastDelivery: receipt,
     };
@@ -205,7 +216,8 @@ describe('native schedule content observations, not execution or authority', () 
     [{ ...entries[1]!, unknown: 'must not disappear' }],
     [{ ...entries[1]!, status: undefined }],
     [{ ...entries[1]!, lastDelivery: undefined }],
-    [{ ...entries[1]!, sessionId: '' }],
+    [{ ...entries[1]!, target: { kind: 'session', sessionId: '' } }],
+    [{ ...entries[1]!, involvedSessionIds: [otherSession] }],
     [
       {
         ...entries[1]!,
@@ -332,7 +344,7 @@ it('reads a real ScheduleService.catalog with zero Agent/model work and closes t
   const writes = vi.fn();
   const backend = (
     name: string,
-    tasks: Record<string, ScheduleTask> = {},
+    tasks: Record<string, unknown> = {},
   ): StorageBackend => ({
     kv: {
       async open(descriptor) {
@@ -361,6 +373,10 @@ it('reads a real ScheduleService.catalog with zero Agent/model work and closes t
             writes(table);
             delete tables[table]![key];
           },
+          async deleteRecords(table, keys) {
+            writes(table);
+            for (const key of keys) delete tables[table]![key];
+          },
           async setGlobal(value) {
             writes('global');
             global = structuredClone(value);
@@ -378,9 +394,20 @@ it('reads a real ScheduleService.catalog with zero Agent/model work and closes t
     },
   });
   const nativeEntry = entries[1]!;
-  const { sessionId, status, ...record } = nativeEntry;
+  const { target, involvedSessionIds, status, ...record } = nativeEntry;
+  expect(target).toEqual({ kind: 'session', sessionId });
+  expect(involvedSessionIds).toEqual([sessionId]);
+  expect(status).toBe('active');
+  const codec = createNativeScheduleV2Codec({
+    scheduleDomain: modules.schedule.scheduleDomain,
+    StorageError,
+  });
   const scheduleBackend = backend('schedule', {
-    [record.id]: { sessionId, status, record },
+    [record.id]: codec.project(
+      { sessionId, status: 'active', record },
+      false,
+      true,
+    ),
   });
   const auxiliaryBackend = backend('auxiliary');
   const stats = {
@@ -404,13 +431,14 @@ it('reads a real ScheduleService.catalog with zero Agent/model work and closes t
       };
     },
     async loadHostFactory() {
-      return factory.openNativeScheduleControlHost;
+      return factory.openNativeScheduleV2ControlHost;
     },
   };
   let host: NativeScheduleControlHost | undefined;
   try {
     host = await openPublicNativeScheduleOnceHost({
       source,
+      codec,
       backend: scheduleBackend,
       auxiliaryBackend,
       stats,
@@ -420,14 +448,17 @@ it('reads a real ScheduleService.catalog with zero Agent/model work and closes t
     const ctx = contexts[0]!;
     expect(ctx.schedule).toBeInstanceOf(modules.schedule.ScheduleService);
     const catalog = vi.spyOn(ctx.schedule, 'catalog');
-    const activate = vi.spyOn(ctx.sessionController, 'resolveAgent');
+    const create = vi.spyOn(ctx.agents, 'create');
+    const resume = vi.spyOn(ctx.agents, 'resume');
     const observed = await readNativeScheduleObservations(
       ctx.schedule,
       signal(),
     );
     expect(catalog).toHaveBeenCalledOnce();
     expect(observed).toEqual(await read([nativeEntry]));
-    expect(activate).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
+    expect(ctx.agents.list()).toEqual([]);
     expect(writes).not.toHaveBeenCalledWith('tasks');
     expect(stats).toEqual({
       preStepDenials: 0,

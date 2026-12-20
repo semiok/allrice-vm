@@ -2,7 +2,7 @@
 
 4.1 renders the employee account document through the native AppFrame and
 public sidebar slot. The controlled patch inventory is empty. The manifest
-pins the stock rc.2 package manifest, Host entry and browser entry bytes
+pins the stock rc.4 package manifest, Host entry and browser entry bytes
 verified by the DSH distribution and UI gates.
 
 Run `pnpm install --frozen-lockfile`, `pnpm dsh:verify` and `pnpm dsh-ui:verify`.

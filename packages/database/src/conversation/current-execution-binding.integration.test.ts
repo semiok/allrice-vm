@@ -61,6 +61,7 @@ import {
   CurrentEmployeeChatOriginSchema,
   EmployeeRunExecutionBindingSchema,
   nativeRootDigest,
+  nativeSessionVersionCompatible,
   newNativeGeneration,
 } from './current-execution-binding.ts';
 import { selectCheckedFinalDeliveryArtifact } from '../final-delivery-rollout.ts';
@@ -71,7 +72,10 @@ import { updateEmployeeRelease } from '../employees/employee-quality.ts';
 import { skillBundleChecksum } from '../skill-bundles.ts';
 import type * as ContractExports from '@allrice/contracts';
 
-const earlierBirth = vi.hoisted(() => 'dsh-0.2.0-2222222');
+const { earlierBirth, original0235Birth } = vi.hoisted(() => ({
+  earlierBirth: 'dsh-0.2.0-2222222',
+  original0235Birth: 'dsh-0.2.1-rc.2-687f282',
+}));
 vi.mock('@allrice/contracts', async (importOriginal) => {
   const original = await importOriginal<typeof ContractExports>();
   return {
@@ -79,16 +83,16 @@ vi.mock('@allrice/contracts', async (importOriginal) => {
     NATIVE_JOURNAL_CONTRACT: { current: 2, readsFrom: 1 },
     DSH_INSTALLED_DISTRIBUTION: {
       ...original.DSH_INSTALLED_DISTRIBUTION,
-      nativeSessionCompatibility: [
-        {
-          birthGeneration: earlierBirth,
+      nativeSessionCompatibility: [earlierBirth, original0235Birth].map(
+        (birthGeneration) => ({
+          birthGeneration,
           runtimeGeneration: original.DSH_INSTALLED_DISTRIBUTION.generation,
           profileId: 'restricted',
           birthJournalContract: 1,
           journalContract: 2,
           replayEvidence: 'sha256:' + 'e'.repeat(64),
-        },
-      ],
+        }),
+      ),
     },
   };
 });
@@ -282,15 +286,16 @@ integration(
     }, 30_000);
 
     it('follows schema-3 within the original SQL generation contract and preserves legacy branches', async () => {
+      const originalGeneration = original0235Birth;
       const origin = {
         schemaVersion: 2,
         contextKind: 'chat',
-        distributionGeneration: newNativeGeneration,
+        distributionGeneration: originalGeneration,
         sourcePolicy: { family: 'allrice_declarative_employee_v1' },
       };
       const manifest = (
         version: number | null,
-        generation: string = newNativeGeneration,
+        generation: string = originalGeneration,
       ) => ({
         schemaVersion: 2,
         runtimePolicy: { harness: 'dsh' },
@@ -350,6 +355,22 @@ integration(
           select allrice_native_session_version_compatible(
             ${birth === null ? null : fixture.db.json(toJsonValue(birth))},
             ${fixture.db.json(toJsonValue(declaration))}) compatible`;
+        expect(row?.compatible).toBe(expected);
+      }
+      const sql = fixture.db;
+      for (const [birth, declaration, expected] of [
+        [newNativeGeneration, newNativeGeneration, true],
+        [earlierBirth, newNativeGeneration, true],
+        [newNativeGeneration, earlierBirth, false],
+        [originalGeneration, newNativeGeneration, true],
+        ['dsh-0.2.2-7777777', newNativeGeneration, false],
+      ] as const) {
+        const [row] = await sql<{ compatible: boolean }[]>`
+          select ${nativeSessionVersionCompatible(
+            sql,
+            sql`${sql.json({ ...origin, distributionGeneration: birth })}::jsonb`,
+            sql`${sql.json(manifest(3, declaration))}::jsonb`,
+          )} compatible`;
         expect(row?.compatible).toBe(expected);
       }
     });
@@ -703,7 +724,37 @@ integration(
     );
 
     it('detects a 0235 publication selected for a compatible Origin whose package lacks a direct edge', async () => {
-      const f = await subject('current-package2');
+      const template = await subject('current-package2');
+      const f = { ...template, chat: randomUUID() };
+      const original = CurrentEmployeeChatOriginSchema.parse(
+        await birth(template),
+      );
+      const origin = {
+        ...original,
+        contextId: f.chat,
+        rootSeed: f.chat,
+        distributionGeneration: original0235Birth,
+        sourcePolicy: {
+          ...original.sourcePolicy,
+          digest: nativeRootDigest({
+            family: original.sourcePolicy.family,
+            variant: original.sourcePolicy.variant,
+            manifestSchema: original.birthSource.manifestSchema,
+            packageSchema: original.birthSource.packageSchema,
+            declaredGeneration: original.birthSource.declaredGeneration,
+            executionGeneration: original0235Birth,
+            profileId: 'restricted',
+            validation:
+              'original-checksums-known-tools-reviewed-frozen-bundles-v1',
+          }),
+        },
+      };
+      await fixture.db`insert into allrice_chat_sessions
+        (id,organization_id,workspace_id,owner_id,employee_assignment_id,employee_instance_id,
+         employee_version_id,title,visibility,native_root_origin,execution_generation)
+        select ${f.chat},organization_id,workspace_id,owner_id,employee_assignment_id,employee_instance_id,
+          employee_version_id,title,visibility,${fixture.db.json(toJsonValue(origin))},execution_generation
+        from allrice_chat_sessions where id=${template.chat}`;
       const snapshot = () =>
         inspectNativeContextCompatibility(
           {

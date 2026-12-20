@@ -4,7 +4,7 @@ import { join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build } from './esbuild-browser-fixture';
 import { expect, it } from 'vitest';
 import { createBrowserArtifacts } from './browser-artifacts';
 import { createSidebarFixtureData } from './fixtures/sidebar-data.mjs';

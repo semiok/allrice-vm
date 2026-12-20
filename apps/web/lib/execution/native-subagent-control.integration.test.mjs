@@ -22,6 +22,7 @@ import {
   releaseConversationRuntime,
   sendChatMessage,
 } from '@allrice/database';
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
@@ -102,7 +103,7 @@ suite(
         vi.stubEnv(key, value);
       // Same-generation local artifact location only; all reader/Host code is real.
       vi.mocked(artifact.currentDshNativeLaunch).mockReturnValue({
-        generation: 'dsh-0.2.1-rc.2-687f282',
+        generation: DSH_INSTALLED_DISTRIBUTION.generation,
         args: [
           resolve(
             import.meta.dirname,

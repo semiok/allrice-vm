@@ -516,7 +516,7 @@ it('child keeps DELEGATED_CALLER and needsLogin, then native send_message brings
           'connection_wait_session_missing',
         );
         return tool('send_message', {
-          agent_id: 'pr0-root',
+          agent: 'lead',
           message: `NEEDS_LOGIN_TO_PARENT ${JSON.stringify(login)}`,
         });
       }

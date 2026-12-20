@@ -31,7 +31,7 @@ test('fixed terminal loader rejects tampered, injected, writable and symlinked s
     const source = 'export const probe = 1;\n';
     await writeFile(entry, source, { mode: 0o644 });
     const packages = [
-      ['@deepseek-ai/cordis', '4.0.5'],
+      ['@deepseek-ai/cordis', '4.2.1'],
       [
         '@deepseek-ai/dsh-api-terminal-controller',
         DSH_INSTALLED_DISTRIBUTION.version,

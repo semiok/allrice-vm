@@ -54,8 +54,8 @@ suite('workbench icon scale and supported modules', () => {
   });
   const feed = new NativeSubagentFixtureFeed();
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const result = await build({
       entryPoints: ['apps/web/test/native-subagent-page.tsx'],
       bundle: true,

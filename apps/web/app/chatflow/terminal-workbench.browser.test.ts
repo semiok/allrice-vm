@@ -89,8 +89,8 @@ suite('official terminal browser adapter', { timeout: 30000 }, () => {
   let browser: Browser, origin: string, server: ReturnType<typeof createServer>;
   const fixtures = new Map<string, FixtureState>();
   beforeAll(async () => {
-    const require = createRequire(resolve(root, 'package.json'));
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const output = await build({
       entryPoints: [resolve(root, 'apps/web/test/workbench-terminal-page.tsx')],
       bundle: true,
@@ -111,10 +111,10 @@ suite('official terminal browser adapter', { timeout: 30000 }, () => {
     });
     const javascript = output.outputFiles.find((file: { path: string }) =>
       file.path.endsWith('.js'),
-    ).contents;
+    )!.contents;
     const stylesheet = output.outputFiles.find((file: { path: string }) =>
       file.path.endsWith('.css'),
-    ).contents;
+    )!.contents;
     server = createServer(async (request, response) => {
       if (request.url === '/app.js') {
         response.setHeader('content-type', 'text/javascript');

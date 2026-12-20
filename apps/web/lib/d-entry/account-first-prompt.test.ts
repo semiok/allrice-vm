@@ -115,7 +115,7 @@ it('preserves an unresolved first question and checks its exact receipt without 
   await expect(tracker.dispatch(root, 'original', 'rpc', send)).rejects.toThrow(
     'response lost',
   );
-  expect(tracker.finish(root, 'original')).toBe(true);
+  expect(tracker.finish(root, 'original')).toBe(false);
   expect(tracker.begin(root, 'different', '不可重发')).toBe(false);
   const fetch = vi
     .fn()
@@ -479,4 +479,41 @@ it('distinguishes a confirmed cancellation from rejection and allows a fresh att
   });
   expect(tracker.read(root)).toBeUndefined();
   expect(tracker.begin(root, 'retry', '新首问')).toBe(true);
+});
+
+it('treats a retired unrecorded prompt as never accepted and ignores a stale receipt', async () => {
+  const { tracker, root, grant } = fixture();
+  expect(tracker.begin(root, 'original', '尚未入队的问题')).toBe(true);
+  await tracker.dispatch(
+    root,
+    'original',
+    'rpc',
+    async () => new Response(null, { status: 503 }),
+  );
+  const fetch = vi.fn(async () =>
+    Response.json({
+      receipt: {
+        requestId: 'original',
+        state: 'cancelled',
+        nativeAccepted: false,
+        nativeNotAccepted: true,
+      },
+    }),
+  );
+  vi.stubGlobal('fetch', fetch);
+  await tracker.reconcile(root, grant.signal, true);
+  expect(fetch).toHaveBeenCalledWith(
+    expect.stringContaining('requestId=original&action=retire-unrecorded'),
+    expect.objectContaining({ method: 'POST' }),
+  );
+  expect(tracker.draftReceipt(root, 'original')).toBe('rejected');
+  tracker.restore(root, {
+    requestId: 'original',
+    text: '尚未入队的问题',
+    state: 'queued',
+    nativeAccepted: false,
+  });
+  expect(tracker.read(root)).toBeUndefined();
+  expect(tracker.finish(root, 'original')).toBe(false);
+  expect(tracker.begin(root, 'retry', '尚未入队的问题')).toBe(true);
 });

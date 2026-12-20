@@ -132,7 +132,7 @@
       "packages": [
         {
           "name": "@deepseek-ai/dsh-client-ui-primitives",
-          "version": "0.2.1-rc.2",
+          "version": "0.3.0-rc.4",
           "exports": [
             "Button",
             "CodeBlock",
@@ -166,15 +166,15 @@
           "resolvedDependencies": [
             {
               "name": "@deepseek-ai/dsh-client-store",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             },
             {
               "name": "@deepseek-ai/dsh-util-code-language",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             },
             {
               "name": "@deepseek-ai/dsh-util-workspace-path",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             },
             {
               "name": "@shikijs/langs",
@@ -260,11 +260,11 @@
         },
         {
           "name": "@deepseek-ai/cordis",
-          "version": "4.0.5"
+          "version": "4.2.1"
         },
         {
           "name": "@deepseek-ai/dsh-client-store",
-          "version": "0.2.1-rc.2",
+          "version": "0.3.0-rc.4",
           "resolvedDependencies": [
             {
               "name": "immer",
@@ -278,15 +278,15 @@
         },
         {
           "name": "@deepseek-ai/dsh-util-values",
-          "version": "0.2.1-rc.2"
+          "version": "0.3.0-rc.4"
         },
         {
           "name": "@deepseek-ai/dsh-util-workspace-path",
-          "version": "0.2.1-rc.2"
+          "version": "0.3.0-rc.4"
         },
         {
           "name": "@deepseek-ai/dsh-util-code-language",
-          "version": "0.2.1-rc.2",
+          "version": "0.3.0-rc.4",
           "resolvedDependencies": [
             {
               "name": "diff",
@@ -305,7 +305,7 @@
       "packages": [
         {
           "name": "@deepseek-ai/dsh-client-ui-dockkit",
-          "version": "0.2.1-rc.2",
+          "version": "0.3.0-rc.4",
           "exports": [
             "DockLayout",
             "dockPaneIds",
@@ -315,7 +315,7 @@
           "resolvedDependencies": [
             {
               "name": "@deepseek-ai/dsh-client-ui-primitives",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             },
             {
               "name": "clsx",
@@ -331,7 +331,7 @@
             },
             {
               "name": "@deepseek-ai/dsh-brand",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             }
           ]
         }
@@ -456,35 +456,35 @@
       "packages": [
         {
           "name": "@deepseek-ai/dsh-client-ui-sidebar-documentpreview",
-          "version": "0.2.1-rc.2",
+          "version": "0.3.0-rc.4",
           "assets": [
             {
               "path": "lib/client.pdf.js",
-              "sha256": "ba16081d7a3d9bb41a0a10eb9b9789b9891c40738d7428a2e06ebfbac0eb542c",
+              "sha256": "1495ed85027438a5cfcfd784063ec1b2b9bfbd03e4b8374130160db7dc25e868",
               "exports": ["PdfBody"]
             },
             {
               "path": "lib/client.excel.js",
-              "sha256": "15df9ff87028e1befe316fb2e63215ef76690d45ebb85598006affd4de32fc2f",
+              "sha256": "59ae91ddd1cac87099ccd21f7be5660ded441209131be0ebfa4f99f7677195c6",
               "exports": ["ExcelBody"]
             }
           ],
           "resolvedDependencies": [
             {
               "name": "@deepseek-ai/cordis",
-              "version": "4.0.5"
+              "version": "4.2.1"
             },
             {
               "name": "@deepseek-ai/dsh-client-store",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             },
             {
               "name": "@deepseek-ai/dsh-client-ui-dockkit",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             },
             {
               "name": "@deepseek-ai/dsh-client-ui-primitives",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             },
             {
               "name": "dompurify",
@@ -651,24 +651,33 @@
           "patchSha256": "2af83d2a6e5a654ac90a82a3188d6b3f3b206150f26a4861246fbda92aaad259"
         },
         {
-          "source": "packages/client/ui-sidebar-documentpreview/src/client/office/FontNotice.tsx",
-          "target": "apps/web/app/chatflow/dsh-upstream/document/office/FontNotice.tsx",
-          "upstreamSha256": "ab1d86ed6143a38b7d046e1af78d6ec258fc78e3734e986dfda117ad859437ea",
-          "sha256": "3da2b1973a3e951b1185a40182bef4015d747e57ee9b67de14f8ed8d00428e47",
-          "patch": "scripts/dsh-ui-patches/preview-office-FontNotice.tsx.patch",
-          "patchSha256": "d130ebd554c7554d7da6aacdd362d43458156691a0e05e9efe4c41e98e0e0fbd"
-        },
-        {
-          "source": "packages/client/ui-sidebar-documentpreview/src/client/office/FontNotice.module.css",
-          "target": "apps/web/app/chatflow/dsh-upstream/document/office/FontNotice.module.css",
-          "upstreamSha256": "f872bce7851724d07c9bab7ae1029c917c473ec61c22369f265dde06b9809d76",
-          "sha256": "f872bce7851724d07c9bab7ae1029c917c473ec61c22369f265dde06b9809d76"
-        },
-        {
           "source": "packages/client/ui-sidebar-documentpreview/src/client/office/locales.ts",
           "target": "apps/web/app/chatflow/dsh-upstream/document/office/locales.ts",
           "upstreamSha256": "9e5aa9cad4386817cb6f9c6e5a07d8ec34965774b4aafd88fe9b689391f86efa",
           "sha256": "9e5aa9cad4386817cb6f9c6e5a07d8ec34965774b4aafd88fe9b689391f86efa"
+        }
+      ]
+    },
+    {
+      "id": "office-font-notice",
+      "version": "0.3.0-rc.4",
+      "commit": "22a53e17f6b4c38096bfa655da76c46f2f9887b3",
+      "license": "MIT",
+      "integration": "native-source-with-recorded-adapter-patches",
+      "files": [
+        {
+          "source": "packages/client/ui-sidebar-documentpreview/src/client/office/FontNotice.tsx",
+          "target": "apps/web/app/chatflow/dsh-upstream/document/office/FontNotice.tsx",
+          "upstreamSha256": "62944c3d868724d6739fe17f8dd9576d5ef1a13ff1adb1c8231d8bd5d6bd9f4f",
+          "sha256": "f94cd57b4ca17772102199836f471f9dac9e34094edacb42f15b5dacc077ca8b",
+          "patch": "scripts/dsh-ui-patches/preview-office-FontNotice.tsx.patch",
+          "patchSha256": "73fe3c42fc75c85ae35dc74cf86c3fa689c50cb2b093b905a9b1d26bec872e7f"
+        },
+        {
+          "source": "packages/client/ui-sidebar-documentpreview/src/client/office/FontNotice.module.css",
+          "target": "apps/web/app/chatflow/dsh-upstream/document/office/FontNotice.module.css",
+          "upstreamSha256": "42a6fb77c2026847ada2cbd48b2646ef5530c3ceba2bf67f70f79d32175bfa04",
+          "sha256": "42a6fb77c2026847ada2cbd48b2646ef5530c3ceba2bf67f70f79d32175bfa04"
         }
       ]
     },
@@ -743,9 +752,9 @@
           "source": "packages/client/ui-chat/src/client/conversation-nodes/process-activity.ts",
           "target": "apps/web/app/chatflow/dsh-upstream/process/process-activity.ts",
           "upstreamSha256": "3f8965ae644b13a28ba8b3710fa7d0b3049e1b6296cf06ee62416d3214ce6f2c",
-          "sha256": "e33b24266f7198425b824d3d1c5488fb849ba8d4f383a3d7542b2f367a617071",
+          "sha256": "9474f0866c93706accc59a474b4f4681db20d58355846ca7b9864a827c51d349",
           "patch": "scripts/dsh-ui-patches/process-process-activity.ts.patch",
-          "patchSha256": "f6ebafd4749637bbb1a4bad8e0e4d72117f48bceadff48f050e222bc3efc9aaa"
+          "patchSha256": "0701d962bab210fa3b6d4c38f861994b7f613a754b9f5e816bd16aca7a4be1d6"
         },
         {
           "source": "packages/client/ui-chat/src/client/contract/assistant-content.ts",
@@ -781,23 +790,23 @@
       "packages": [
         {
           "name": "@deepseek-ai/dsh-client-ui-chat",
-          "version": "0.2.1-rc.2",
+          "version": "0.3.0-rc.4",
           "resolvedDependencies": [
             {
               "name": "@deepseek-ai/cordis",
-              "version": "4.0.5"
+              "version": "4.2.1"
             },
             {
               "name": "@deepseek-ai/dsh-client-store",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             },
             {
               "name": "@deepseek-ai/dsh-client-ui-conversation",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             },
             {
               "name": "@deepseek-ai/dsh-client-ui-primitives",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             },
             {
               "name": "@tanstack/react-virtual",
@@ -815,23 +824,23 @@
         },
         {
           "name": "@deepseek-ai/dsh-client-ui-conversation",
-          "version": "0.2.1-rc.2",
+          "version": "0.3.0-rc.4",
           "resolvedDependencies": [
             {
               "name": "@deepseek-ai/cordis",
-              "version": "4.0.5"
+              "version": "4.2.1"
             },
             {
               "name": "@deepseek-ai/dsh-client-store",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             },
             {
               "name": "@deepseek-ai/dsh-client-ui-primitives",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             },
             {
               "name": "@deepseek-ai/dsh-util-values",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             },
             {
               "name": "react",
@@ -847,13 +856,13 @@
             },
             {
               "name": "@deepseek-ai/dsh-brand",
-              "version": "0.2.1-rc.2"
+              "version": "0.3.0-rc.4"
             }
           ]
         },
         {
           "name": "@deepseek-ai/dsh-brand",
-          "version": "0.2.1-rc.2"
+          "version": "0.3.0-rc.4"
         }
       ]
     },
@@ -1001,9 +1010,9 @@
           "source": "packages/client/ui-chat/src/client/presentation-policy.ts",
           "target": "apps/web/app/chatflow/dsh-upstream/presentation/presentation-policy.ts",
           "upstreamSha256": "912c229eafcb3a136aaf86809a8417fd81d55a2f124ac3378a4d661b4f055fde",
-          "sha256": "378ce23503a66061e3ab31dd879d2ae588a439199bc0933d10de68c8739652cf",
+          "sha256": "88dba22d9e998ef8f538a24090f498ebdd8824a26681ad2d858bb0f7bf9278cb",
           "patch": "scripts/dsh-ui-patches/presentation-presentation-policy.ts.patch",
-          "patchSha256": "e3597f908e04baaed679c7af1853f6abba5401a45ff160207666231068ab1556"
+          "patchSha256": "bbbab8dda839b6f83c699e9a0fcd6d2374bd4373aad73a8cbf30de28f8fb7148"
         },
         {
           "source": "packages/client/ui-chat/src/client/stores.ts",
@@ -1024,33 +1033,33 @@
       "packages": [
         {
           "name": "@deepseek-ai/dsh-api-gateway",
-          "version": "0.2.1-rc.2",
+          "version": "0.3.0-rc.4",
           "assets": [
             {
               "path": "lib/client.browser.js",
-              "sha256": "3043de82334846a3a5654b7317830c5403f90e9aeca692d3c15e30e01d16505d",
+              "sha256": "f4ff736cb9eba31499c95eecdaadb87969b46a5edcff310d9009aa32ef032441",
               "exports": ["RemoteStream", "RemoteStreamCarrierError"]
             }
           ]
         },
         {
           "name": "@deepseek-ai/dsh-api-terminal-controller",
-          "version": "0.2.1-rc.2",
+          "version": "0.3.0-rc.4",
           "assets": [
             {
               "path": "lib/client.js",
-              "sha256": "f0529cc255e2fe5b5649dc4ae1e158f615d051feb442cd91abddb2a418fece10",
+              "sha256": "5301f1486faef70c2681336ec2868c4a82d6506c11a006de55db9f68cef09858",
               "exports": ["ClientTerminals"]
             }
           ]
         },
         {
           "name": "@deepseek-ai/dsh-client-ui-sidebar-terminal",
-          "version": "0.2.1-rc.2",
+          "version": "0.3.0-rc.4",
           "assets": [
             {
               "path": "lib/client.terminal.js",
-              "sha256": "0821b155ce820424ff788474fedea3e6f606d95cea6ebe03b580660e7701eb6f",
+              "sha256": "a50c43106a8de5818fc5a5b531faeb783a8d31038d26cfbfbb76b0c95e768811",
               "exports": ["TerminalBody"]
             }
           ]

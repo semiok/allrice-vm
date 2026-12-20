@@ -1,3 +1,4 @@
+import { loadFixtureToolRuntime } from '../../test/native-tool-call.fixture.js';
 import {
   cp,
   link,
@@ -14,8 +15,6 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime from '@deepseek-ai/dsh-tools';
 import {
   installPrincipalSkillProvider,
   PrincipalSkillClient,
@@ -167,9 +166,8 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
     const skills = await readMaterialsSciencePackSkills(signal);
 
     const ctx = new Context();
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
+    await loadFixtureToolRuntime(ctx);
+    await ctx.plugin(SkillRegistry, {}).await();
     ctx.provide('agents', {} as Context['agents']);
 
     const scopeAbort = new AbortController();
@@ -224,7 +222,7 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
     const scopes = new Map();
     const providerControl = installPrincipalSkillProvider(ctx, scopes);
     // Wait for Cordis inject(['skills', 'agents', 'tools']) to register the provider.
-    await ctx.inject(['skills', 'agents', 'tools'], () => {});
+    await ctx.inject(['skills', 'agents', 'tools'], () => {}).await();
     const client = new PrincipalSkillClient(
       issue.scopeId,
       scopeAbort.signal,

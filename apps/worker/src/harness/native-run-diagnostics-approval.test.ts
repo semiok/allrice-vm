@@ -1,3 +1,4 @@
+import { createDetachedFixtureSession } from '../../test/native-session.fixture.js';
 // MET-221: diagnostics read a journal with this release's primary, whichever
 // release wrote it. The registry boundary is mocked here; its measurement and
 // approval contract has independent tests. The positive case uses the real
@@ -9,11 +10,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
-import {
-  Session,
-  SessionId,
-  SESSION_FORMAT_VERSION,
-} from '@deepseek-ai/dsh-session';
+import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import type {
   NativeDiagnosticTargetSlice,
@@ -139,7 +136,7 @@ it('reads a journal written by earlier releases with the current primary through
       createdAt: 100,
       isSeeded: false,
     } as const;
-    const session = Session.create(id, [], header);
+    const session = await createDetachedFixtureSession(header);
     session.append('turn/start', { turn: 1 });
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
     const writer = await persistence.create(header);

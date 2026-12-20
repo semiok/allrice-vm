@@ -16,6 +16,8 @@ import {
 } from '@deepseek-ai/dsh-typert-protocol';
 import {
   DEntryPageMuxQuerySchema,
+  DEntryModelDisclosureSchema,
+  UuidSchema,
   dEntryDirectoryProtocol,
   dEntryDirectoryProtocolHeader,
   dEntryPageReconnectHeader,
@@ -858,6 +860,8 @@ function pageStreams(
     let settled = false;
     let follow: Awaited<ReturnType<DEntryPageHandle['watchFollow']>>;
     let verifyRegistration: (() => Promise<void>) | undefined;
+    const followId =
+      frame.endpoint === 'session/follow' ? randomUUID() : undefined;
     const followedId = exactRoot ? followedSessionId(frame) : undefined;
     let openingSent = false;
     let scheduleNotification: Promise<void> | undefined;
@@ -955,8 +959,11 @@ function pageStreams(
           kind: 'page',
           scopeId,
           endpoint,
-          args: args as Record<string, JsonValue>,
-          ...(follow && { followId: randomUUID() }),
+          args: {
+            ...(args as Record<string, JsonValue>),
+            ...(followId && { allriceFollowPublication: true }),
+          },
+          ...(followId && { followId }),
         },
         follow?.signal ?? child,
       );
@@ -970,6 +977,49 @@ function pageStreams(
         for await (const item of stream) {
           if (item.scopeId !== scopeId || !isRemoteJsonValue(item.value))
             throw denied();
+          // The Page carrier can only publish data that has no confidential
+          // Account disclosure proof. Claim a pinned opening at the Guest so
+          // the publication hold and the original follow stay joined.
+          if ('modelDisclosure' in item && item.modelDisclosure) throw denied();
+          let value = item.value;
+          let deadline: number | undefined;
+          if (
+            followId &&
+            value !== null &&
+            typeof value === 'object' &&
+            'allriceFollowFrame' in value
+          ) {
+            const pinned = z
+              .strictObject({ allriceFollowFrame: UuidSchema })
+              .parse(value);
+            const started = performance.now();
+            const receipt = await page.scope.invokePage(
+              {
+                kind: 'page',
+                scopeId,
+                endpoint: 'allrice/follow-publication',
+                args: { followId, frameId: pinned.allriceFollowFrame },
+              },
+              follow?.signal ?? child,
+            );
+            if (
+              receipt.endpoint !== 'allrice/follow-publication' ||
+              receipt.attachments.length
+            )
+              throw denied();
+            const claim = z
+              .strictObject({
+                observedMs: z.int().nonnegative(),
+                validForMs: z.int().positive().max(750),
+                value: z.json(),
+                history: DEntryModelDisclosureSchema.optional(),
+              })
+              .parse(receipt.value);
+            if (claim.history) throw denied();
+            value = claim.value;
+            // Anchor the Guest hold before the request crossed the transport.
+            deadline = started + claim.observedMs + claim.validForMs;
+          }
           if (!follow) await page.assertCurrent(child);
           // A notification can start and finish during a registered root read.
           let revision: number | undefined;
@@ -990,17 +1040,19 @@ function pageStreams(
           follow?.signal.throwIfAborted();
           if ('revoked' in stream) stream.revoked?.throwIfAborted();
           child.throwIfAborted();
+          if (deadline !== undefined && performance.now() >= deadline)
+            throw denied();
           openingSent = true;
-          await send({ type: 'item', streamId: id, value: item.value });
+          await send({ type: 'item', streamId: id, value });
           if (unsubscribeSchedule && !scheduleReady) {
             scheduleReady = true;
             forwardScheduleChange();
           }
           if (frame.endpoint === 'session/control') {
-            for (const nativeId of controlTitleTargets(item.value))
+            for (const nativeId of controlTitleTargets(value))
               requestNativeTitle(nativeId);
           } else if (frame.endpoint === 'session/follow') {
-            const nativeId = snapshotTitleTarget(item.value);
+            const nativeId = snapshotTitleTarget(value);
             if (nativeId) requestNativeTitle(nativeId);
           }
         }

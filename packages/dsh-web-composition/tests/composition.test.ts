@@ -16,7 +16,7 @@ import {
   composeEntries,
   loadProfileDirectory,
 } from '@deepseek-ai/dsh-app-boot';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { nativeClientModule } from './native-client-module.mjs';
 import {
   prepareNativeHistory,
@@ -190,6 +190,8 @@ it('assembles the independent profile with native question, document and catalog
   }
   for (const id of [
     'ui-agent-preset',
+    'agent-preset-registry',
+    'tool-plugin-manager',
     'ui-permission',
     'session-log-deepseek',
     'ui-settings-session-log',
@@ -199,12 +201,12 @@ it('assembles the independent profile with native question, document and catalog
     'ui-message-feedback',
   ])
     expect(entry(id)?.disabled, id).toBe(true);
-  expect(entry('agent-preset-registry')?.config).toMatchObject({
-    default: 'standard',
-    selectedDefault: 'standard',
+  expect(entry('allrice-employee-agent-presets')).toMatchObject({
+    name: '@allrice/dsh-web-composition/host/employee-agent-presets',
+    config: { default: 'standard', selectedDefault: 'standard' },
   });
   for (const id of [
-    'agent-preset-registry',
+    'allrice-employee-agent-presets',
     'permission',
     'sandbox',
     'approval',
@@ -218,6 +220,22 @@ it('assembles the independent profile with native question, document and catalog
   expect(entry('typert-loader')?.config).toMatchObject({
     packages: ['@deepseek-ai/dsh-client-ui-plugin-manager'],
   });
+  const manager = entry('allrice-plugin-manager-host');
+  expect(manager?.config).toMatchObject({ registryProbeEnabled: false });
+  const { default: Probe } =
+    await import('@deepseek-ai/dsh-client-ui-plugin-manager');
+  const ctx = new Context();
+  contexts.push(ctx);
+  await ctx.plugin(Probe, manager?.config);
+  const outbound = vi
+    .spyOn(globalThis, 'fetch')
+    .mockRejectedValue(Error('Unexpected outbound probe'));
+  try {
+    await expect(ctx.get('pluginRegistryProbe')?.fastest()).resolves.toBeNull();
+    expect(outbound).not.toHaveBeenCalled();
+  } finally {
+    outbound.mockRestore();
+  }
 });
 
 it('retains native manager Host behavior through public Host-only entry exports', async () => {
@@ -234,6 +252,14 @@ it('retains native manager Host behavior through public Host-only entry exports'
     },
   });
   const hosts = [];
+  const models = await import('@deepseek-ai/dsh-client-ui-settings-models');
+  expect(models.Config({}).credentialOnboarding.get()).toBe(true);
+  expect(
+    models.Config({ credentialOnboarding: false }).credentialOnboarding.get(),
+  ).toBe(false);
+  const { contactFormUrl, contactSource } = (
+    await import('@deepseek-ai/dsh-client-ui-settings-account')
+  ).Config({});
   for (const name of [
     'plugin-manager',
     'settings-models',
@@ -253,24 +279,14 @@ it('retains native manager Host behavior through public Host-only entry exports'
   expect(typeof ctx.get('pluginRegistryProbe')?.fastest).toBe('function');
   const injected: { kind: string; name: string; value: unknown }[] = [];
   ctx.emit('webserver/index-inject', injected);
-  expect(injected).toEqual(
-    expect.arrayContaining([
-      {
-        kind: 'global',
-        name: '__DSH_MODELS_ONBOARDING__',
-        value: { credentialOnboarding: true },
-      },
-      {
-        kind: 'global',
-        name: '__DSH_CONTACT_CONFIG__',
-        value: expect.objectContaining({
-          contactSource: '',
-          bonusAckRetryDelayMs: 1000,
-          bonusAckRetryMaxDelayMs: 60_000,
-        }),
-      },
-    ]),
-  );
+  expect(injected).toEqual([
+    {
+      kind: 'global',
+      name: '__DSH_CONTACT_CONFIG__',
+      value: { contactFormUrl, contactSource },
+    },
+  ]);
+  expect(contactSource).toBe('');
   expect(configurations).toEqual([{ auto: false }]);
   await Promise.all(hosts.map((host) => host.dispose()));
   expect(ctx.get('pluginRegistryProbe')).toBeUndefined();

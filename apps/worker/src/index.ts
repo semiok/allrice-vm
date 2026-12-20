@@ -83,6 +83,8 @@ import {
   readDevMaintenance,
   installDevProducerLifecycle,
   readDevProducerLifecycle,
+  assertNativeJournalContractCovers,
+  readNativeJournalContractHighWater,
   recordNativeJournalContract,
   type DevProducerContext,
 } from '@allrice/database';
@@ -240,6 +242,29 @@ await startup.run('native_launch_policy', () => {
   if (ignored.length)
     console.info('[MET-221] ignoring retired native settings', ignored);
 });
+if (process.argv[2] === '--verify-managed-resign-startup') {
+  try {
+    if (
+      !serviceBuildIdentity ||
+      serviceBuildIdentity.sourceSha !== process.env.ALLRICE_RELEASE_SHA
+    )
+      throw Error('DSH_NATIVE_RESIGN_STARTUP_IDENTITY');
+    const journal = await readNativeJournalContractHighWater();
+    assertNativeJournalContractCovers(
+      NATIVE_JOURNAL_CONTRACT,
+      journal.highWater,
+    );
+    const signal = AbortSignal.timeout(30_000);
+    await initializeAccountPgReaders(signal);
+    await queueSummary(signal);
+    console.info(
+      'verified-managed-resign worker ' + serviceBuildIdentity.sourceSha,
+    );
+  } finally {
+    await closeDatabase();
+  }
+  process.exit(0);
+}
 // Before any producer: this build must read every journal already written,
 // and the database then records its contract as the high-water (MET-221).
 const nativeJournalContract = await startup.run('native_journal_contract', () =>
@@ -482,6 +507,7 @@ const personVmHost = startCurrentDEntryPersonVmHost(
         account: {
           prepareGuestModelAdapter: execution.prepareGuestModelAdapter,
           accountWebSearchEnabled: execution.accountWebSearchEnabled,
+          finalizedJournalHighWater: nativeJournalContract.highWater,
           waitForStartupMemory: (signal, alreadyReady) =>
             waitForVmStartupMemory(memoryGate, signal, alreadyReady),
         },

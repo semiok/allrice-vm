@@ -6,6 +6,7 @@ import {
 } from '@deepseek-ai/dsh-typert-protocol';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import {
+  isPageNativeMethod,
   isRetainedPageRestriction,
   sensitivePageCapability,
 } from './page-capability-policy.js';
@@ -51,6 +52,11 @@ export function requirePageNativeMethod(
       reason: category,
     });
   }
+  if (!isPageNativeMethod(endpoint))
+    throw new RemoteError('remote-access/denied', '此操作暂不可用', {
+      action: endpoint,
+      reason: 'method-unavailable',
+    });
   return method;
 }
 

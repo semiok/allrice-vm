@@ -1,3 +1,4 @@
+import { executeNativeTool } from './native-tool-call.fixture.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -54,21 +55,27 @@ import { Context } from '@deepseek-ai/cordis';
 import { assembleContextFor } from '@deepseek-ai/dsh-agent';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import {
+  AttachmentId,
+  type ImageAttachmentRef,
+} from '@deepseek-ai/dsh-attachment';
+import {
   createAssistantMessage,
   createUserMessage,
   HarnessError,
 } from '@deepseek-ai/dsh-llm';
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import {
   SessionLogOffset,
   SessionSeq,
   type SessionId,
 } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
+import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import { changeSubagentPlugin } from '@allrice/database/subagent-plugin';
 import { teamTaskPluginSettingKey } from '@allrice/database/team-task-plugin';
 import { readStageAAccountGuestFiles } from '../src/native-web/account-guest-artifacts.js';
@@ -1906,14 +1913,20 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await expect(
           native.waterfall(
             'agent/pre-step',
-            { messages: [message], turn: 1, step: 1, signal },
+            {
+              messages: [message],
+              turn: 1,
+              step: 1,
+              signal,
+              modelSelection: { provider: 'fixture', model: 'fixture' },
+            },
             async () => ({ kind: 'enter', messages: [message] }),
           ),
         ).resolves.toMatchObject({ kind: 'enter' });
         session.append('user/message', message, { surfaceOp: 'append' });
         const execute = (name: 'get_goal' | 'update_goal', args: object) =>
           ctx.agents.withInitiator(agent, () =>
-            ctx.tools.execute({
+            executeNativeTool(ctx.tools, {
               agent,
               name,
               callId: ToolCallId(randomUUID()),
@@ -2315,9 +2328,11 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         (req: Request) => Promise<Response>
       >();
       await guestCtx.plugin(SystemPrompt, {});
-      await guestCtx.plugin(SessionProjectionRegistry);
+      await guestCtx.plugin(SessionData).await();
+      await guestCtx.plugin(SessionProjectionRegistry).await();
       await guestCtx.plugin(SkillRegistry, {});
-      await guestCtx.plugin(ToolRuntime, {});
+      await guestCtx.plugin(ToolRuntime, {}).await();
+      await guestCtx.plugin(NativeTools).await();
       const guestServices = {
         workspaceRegistry: { list: () => [] },
         agentPresets: { composedPreset: () => 'fixture' },
@@ -2333,15 +2348,20 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           },
         },
-        sessionController: {
-          async inspect(id: SessionId) {
+        sessionQuery: {
+          async observeSession(id: SessionId) {
             const events = sessionLogs.get(id);
             if (!events) {
               const err = Error('Missing session');
               err.name = 'ApiSessionNotFound';
               throw err;
             }
-            return { events, inheritedEventCount: SessionLogOffset(0) };
+            return {
+              header: { id },
+              events,
+              inheritedEventCount: SessionLogOffset(0),
+              [Symbol.dispose]() {},
+            };
           },
         },
         shellEnv: { collect: () => ({}) },
@@ -2832,6 +2852,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         events: [{ seq: 1, type: 'text', text: 'CHILD_SECRET_HISTORY' }],
         hasMore: false,
       };
+      const childAttachment: ImageAttachmentRef = {
+        attachmentId: AttachmentId('att-child-1'),
+        mediaType: 'image/png',
+        bytes: Buffer.byteLength('CHILD_ATTACHMENT'),
+        width: 1,
+        height: 1,
+      };
       const fakeOwner = {
         revoked: stop.signal,
         acquirePrincipal(
@@ -2856,13 +2883,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   return {
                     endpoint: call.endpoint,
                     value: {
-                      attachment: {
-                        attachmentId: 'att-child-1',
-                        mediaType: 'image/png',
-                        bytes: 16,
-                        width: 1,
-                        height: 1,
-                      },
+                      attachment: childAttachment,
                       data: Buffer.from('CHILD_ATTACHMENT').toString('base64'),
                     },
                   };
@@ -3215,7 +3236,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           return side ? pools[side] : db;
         });
 
-        // 1. Direct child & multi-hop grandchild HTTP session/page through REAL Web gateway
+        // 1. Direct child & multi-hop grandchild HTTP session/events through REAL Web gateway
         //    with ROOT publication proof and 0 FOR UPDATE locks!
         for (const [child, parent] of [
           [directChild.nativeSessionId, root.nativeSessionId],
@@ -3223,7 +3244,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ] as const) {
           statements.length = 0;
           const writesBefore = webWrites;
-          const webRes = await webRpcPost('session/page', {
+          const webRes = await webRpcPost('session/events', {
             request: {
               address: {
                 kind: 'subagent',
@@ -3246,7 +3267,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ).toHaveLength(0);
           // Inspect exact Worker publication header -> must pin ROOT (never childSessionId!).
           const { res: directRes, proof } = await workerRpcPost(
-            'session/page',
+            'session/events',
             {
               request: {
                 address: {
@@ -3270,7 +3291,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const attRes = await webRpcPost('session/attachment', {
           request: {
             sessionId: directChild.nativeSessionId,
-            attachmentId: 'att-child-1',
+            attachment: childAttachment,
           },
         });
         expect(attRes.status, await attRes.clone().text()).toBe(200);
@@ -3374,7 +3395,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const callsBeforeNeg = guestInvocations.length;
         expect(
           (
-            await webRpcPost('session/page', {
+            await webRpcPost('session/events', {
               request: {
                 address: {
                   kind: 'subagent',
@@ -3389,7 +3410,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).toBe(404);
         expect(
           (
-            await webRpcPost('session/page', {
+            await webRpcPost('session/events', {
               request: {
                 address: {
                   kind: 'subagent',
@@ -3465,7 +3486,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           beforeBrowserWrite = undefined;
           await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${root.threadId}`;
         };
-        const archivedWeb = await webRpcPost('session/page', childPageReq);
+        const archivedWeb = await webRpcPost('session/events', childPageReq);
         expect(archivedWeb.status).toBe(403);
         expect(await archivedWeb.text()).not.toContain('CHILD_SECRET_HISTORY');
         await db`update allrice_chat_sessions set archived_at=null where id=${root.threadId}`;
@@ -3475,7 +3496,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           beforeBrowserWrite = undefined;
           await db`update allrice_memberships set active=false where organization_id=${organizationId} and workspace_id=${workspaceId} and user_id=${personId}`;
         };
-        const revokedWsWeb = await webRpcPost('session/page', childPageReq);
+        const revokedWsWeb = await webRpcPost('session/events', childPageReq);
         expect([403, 410]).toContain(revokedWsWeb.status);
         expect(await revokedWsWeb.text()).not.toContain('CHILD_SECRET_HISTORY');
         await db`update allrice_memberships set active=true where organization_id=${organizationId} and workspace_id=${workspaceId} and user_id=${personId}`;
@@ -3485,7 +3506,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           beforeBrowserWrite = undefined;
           await db`update allrice_sessions set expires_at=clock_timestamp() where id=${f.context.sessionId!}`;
         };
-        const expiredWeb = await webRpcPost('session/page', childPageReq);
+        const expiredWeb = await webRpcPost('session/events', childPageReq);
         expect(expiredWeb.status).toBe(401);
         expect(await expiredWeb.text()).not.toContain('CHILD_SECRET_HISTORY');
         await db`update allrice_sessions set expires_at=clock_timestamp()+interval '1 hour' where id=${f.context.sessionId!}`;
@@ -3495,7 +3516,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           beforeBrowserWrite = undefined;
           await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${f.context.sessionId!}`;
         };
-        const revokedLoginWeb = await webRpcPost('session/page', childPageReq);
+        const revokedLoginWeb = await webRpcPost(
+          'session/events',
+          childPageReq,
+        );
         expect(revokedLoginWeb.status).toBe(401);
         expect(await revokedLoginWeb.text()).not.toContain(
           'CHILD_SECRET_HISTORY',
@@ -3720,6 +3744,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ReturnType<typeof releasedProfile.holdReleasedProfile>
         >);
       const members: Awaited<ReturnType<typeof seedMember>>[] = [];
+      const teamAttachment: ImageAttachmentRef = {
+        attachmentId: AttachmentId('att-team-1'),
+        mediaType: 'image/png',
+        bytes: Buffer.byteLength('TEAM_ATTACHMENT_BYTES'),
+        width: 1,
+        height: 1,
+      };
       let secondFollowGate: ReturnType<typeof deferred<void>> | undefined;
       let followFrameSeq = 0;
       const fakeOwner = {
@@ -3734,13 +3765,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 return {
                   endpoint: call.endpoint,
                   value: {
-                    attachment: {
-                      attachmentId: 'att-team-1',
-                      mediaType: 'image/png',
-                      bytes: 21,
-                      width: 1,
-                      height: 1,
-                    },
+                    attachment: teamAttachment,
                     data: Buffer.from('TEAM_ATTACHMENT_BYTES').toString(
                       'base64',
                     ),
@@ -4144,12 +4169,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await primeTeamBoard(root.threadId);
           const crossPeer = members[0]!;
 
-          // Measure end-to-end REAL Web -> Worker -> PG Team session/page O(1) SQL!
+          // Measure end-to-end REAL Web -> Worker -> PG Team session/events O(1) SQL!
           statements.length = 0;
           const tTeam = performance.now();
           const writesBefore = webWrites;
           const webTeamRes = await webRpcPost(
-            'session/page',
+            'session/events',
             {
               request: {
                 address: {
@@ -4181,7 +4206,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
           // Also inspect compact Worker proof header directly!
           const { res, proof } = await postRpc(
-            'session/page',
+            'session/events',
             {
               request: {
                 address: {
@@ -4309,7 +4334,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           {
             request: {
               sessionId: crossPeer.binding.nativeSessionId,
-              attachmentId: 'att-team-1',
+              attachment: teamAttachment,
             },
           },
           root.threadId,
@@ -4522,7 +4547,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await db`delete from allrice_d_entry_a2_revocation_freezes where subject_id=${crossPeer.employeeInstanceId}`;
 
         // 6. Lead team-task plugin grant real-time revocation -> 0 bytes on Worker & Web
-        //    for session/page, cross-workspace session/list, AND Mux proof!
+        //    for session/events, cross-workspace session/list, AND Mux proof!
         const [savedGrant] = await db<{ value: unknown }[]>`
           select value from allrice_settings
           where scope_type='user' and scope_id=${personId} and key=${teamTaskPluginSettingKey(root)}`;
@@ -4545,7 +4570,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).rejects.toBeInstanceOf(DEntryAccountPublicationSourceDenied);
         expect(grantRevokedMuxLeaked).toBe(false);
         const grantRevokedPage = await webRpcPost(
-          'session/page',
+          'session/events',
           {
             request: {
               address: {
@@ -4574,7 +4599,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         //    causes lockDEntryDelegationPublicationSources (FOR SHARE OF e NOWAIT) to retry
         //    without deadlock and deny with 0 bytes after commit!
         const preStatusDisable = await postRpc(
-          'session/page',
+          'session/events',
           {
             request: {
               address: {
@@ -4644,7 +4669,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           },
         ]) {
           const colRead = await postRpc(
-            'session/page',
+            'session/events',
             {
               request: {
                 address: {
@@ -4723,7 +4748,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(
           (
             await postRpc(
-              'session/page',
+              'session/events',
               {
                 request: {
                   address: {
@@ -4766,7 +4791,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
         // A2 freeze on target colleague blocks BOTH Worker and Web send (0 bytes!).
         const preFreeze = await postRpc(
-          'session/page',
+          'session/events',
           {
             request: {
               address: {
@@ -4796,7 +4821,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).rejects.toBeInstanceOf(DEntryAccountPublicationSourceDenied);
         expect(frozenLeaked).toBe(false);
         const frozenWorker = await postRpc(
-          'session/page',
+          'session/events',
           {
             request: {
               address: {
@@ -4829,7 +4854,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).rejects.toBeInstanceOf(DEntryAccountPublicationSourceDenied);
         expect(revokedWsLeaked).toBe(false);
         const revokedWsWorker = await postRpc(
-          'session/page',
+          'session/events',
           {
             request: {
               address: {

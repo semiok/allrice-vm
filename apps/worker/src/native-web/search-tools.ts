@@ -21,8 +21,6 @@ export function nativeWebBundlePatches() {
 }
 
 export function nativeSearchToolPatches(webSearchEnabled: boolean) {
-  if (webSearchEnabled) return [];
-
   // The Web bundle disables the root tool and mounts tools inside presets.
   // Cordis replaces preset config as a whole, so preserve the native config.
   const patches = composeEntries(nativeWebBundlePatches()).flatMap((entry) => {
@@ -38,7 +36,15 @@ export function nativeSearchToolPatches(webSearchEnabled: boolean) {
           ...entry.config,
           plugins: plugins.map((plugin) =>
             plugin.name === '@deepseek-ai/dsh-tool-web'
-              ? { ...plugin, config: { ...plugin.config, search: false } }
+              ? {
+                  ...plugin,
+                  config: {
+                    ...plugin.config,
+                    ...(webSearchEnabled
+                      ? { searchMaxResults: 8 }
+                      : { search: false }),
+                  },
+                }
               : plugin,
           ),
         },
@@ -49,7 +55,7 @@ export function nativeSearchToolPatches(webSearchEnabled: boolean) {
   return patches;
 }
 
-/** Keep filesystem Skill discovery and unadmitted Goal dispatch out of
+/** Keep filesystem Skill discovery, plugin management and unadmitted Goal dispatch out of
  * every employee preset, including presets restored from old sessions. */
 export function nativeEmployeePresetPatches(
   overlays: ReturnType<typeof nativeSearchToolPatches>,
@@ -58,6 +64,7 @@ export function nativeEmployeePresetPatches(
     '@deepseek-ai/dsh-command-goal',
     '@deepseek-ai/dsh-tool-goal',
     '@deepseek-ai/dsh-goal-round-driver',
+    '@deepseek-ai/dsh-plugin-manager/tools',
   ]);
   return composeEntries([...nativeWebBundlePatches(), overlays]).flatMap(
     (entry) => {

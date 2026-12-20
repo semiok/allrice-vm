@@ -13,8 +13,8 @@ suite(
   'candidate publication browser reconciliation and current-version gates',
   () => {
     it('reads a lost acknowledgement, stops the canonical operation, keeps unknown writes pending without replay, and rejects an old baseline', async () => {
-      const require = createRequire(import.meta.url),
-        { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const { build } =
+        await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
       const built = await build({
         entryPoints: [
           'apps/web/test/platform-repository-publications-page.tsx',

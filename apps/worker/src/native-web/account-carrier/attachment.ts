@@ -22,7 +22,9 @@ export function createAccountAttachmentUpload(
           timeoutMs: 120_000,
         });
         const signal = signalLink.signal;
-        const target = await authorize(context, request.sessionId, signal);
+        const target = await authorize(context, request.sessionId, signal, {
+          a2WriteOpen: true,
+        });
         if (target.nativeSessionId !== target.rootNativeSessionId)
           throw denied();
         await native.assertAttachmentAccess(

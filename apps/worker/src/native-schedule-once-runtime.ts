@@ -2,12 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
+import type * as Database from '@allrice/database';
 import type {
   NativeOnceClosedProof,
   NativeOnceSqlOptions,
 } from '@allrice/database';
 import {
-  createNativeScheduleOnceController,
+  createNativeScheduleV2Controller,
   NativeScheduleOnceError,
   openPublicNativeScheduleOnceHost,
   type NativeScheduleControlReference,
@@ -16,7 +17,9 @@ import {
   type NativeScheduleHostModule,
   type NativeScheduleOnceStore,
   type NativeScheduleWriter,
+  type NativeScheduleV2Boundary,
 } from './native-schedule-once.js';
+import { createNativeScheduleV2Codec } from './native-schedule-v2-storage.js';
 
 export const NATIVE_ONCE_CONSUMER_LIMIT = 8;
 const CONSUMER_BUDGET_MS = 1_000;
@@ -99,7 +102,9 @@ export interface NativeOnceWorkerDatabasePorts {
   getDatabase(): NativeOnceSqlOptions['db'];
   createNativeOnceSqlStore(
     options: NativeOnceSqlOptions,
-  ): NativeScheduleOnceStore;
+  ): NativeScheduleOnceStore &
+    NativeScheduleV2Boundary['deletion'] &
+    Pick<NativeScheduleV2Boundary, 'loadTaskSnapshot'>;
   nativeOnceDigest(value: unknown): string;
   lockNativeOnceAdmissions: NativeOnceSqlOptions['lockAdmission'];
   /** Must verify the exact reference and persisted activation, including the
@@ -142,7 +147,7 @@ async function productionDatabase(
       'lockNativeOnceAdmissions',
       'initializeNativeRecurringPartition',
       'dispatchNextNativeRecurringOccurrence',
-      'createNativeRecurringSqlStore',
+      'createNativeRecurringV2SqlStore',
       'lockNativeRecurringAdmissions',
       'lockNativeCalendarAdmissions',
       'materializeNativeCalendar',
@@ -157,7 +162,7 @@ async function productionDatabase(
       dispatchNextNativeOnceOccurrence:
         db.dispatchNextNativeRecurringOccurrence,
       createNativeOnceSqlStore(options) {
-        const store = db.createNativeRecurringSqlStore({
+        const store = db.createNativeRecurringV2SqlStore({
           ...options,
           lockAdmission: db.lockNativeRecurringAdmissions,
           calendar: {
@@ -208,14 +213,33 @@ async function productionDatabase(
   const module: unknown = await import('@allrice/database');
   const required = [
     'getDatabase',
-    'createNativeOnceSqlStore',
+    'createNativeOnceV2SqlStore',
     'nativeOnceDigest',
     'lockNativeOnceAdmissions',
     'initializeNativeOncePartition',
     'dispatchNextNativeOnceOccurrence',
   ];
   assertDatabaseApis(module, required);
-  return module as NativeOnceWorkerDatabasePorts;
+  const db = module as typeof Database;
+  return {
+    ...db,
+    createNativeOnceSqlStore(options) {
+      const store = db.createNativeOnceV2SqlStore(options);
+      return {
+        ...store,
+        commitMutation(writer, write) {
+          const { mutation } = write;
+          if (mutation.kind === 'calendar') return Promise.resolve('rejected');
+          return store.commitMutation(writer, { ...write, mutation });
+        },
+        readExactCommit(writer, write) {
+          const { mutation } = write;
+          if (mutation.kind === 'calendar') return Promise.resolve('unknown');
+          return store.readExactCommit(writer, { ...write, mutation });
+        },
+      };
+    },
+  };
 }
 
 function assertDatabaseApis(module: unknown, required: readonly string[]) {
@@ -284,7 +308,7 @@ export function createNativeOnceWorkerRuntime(
   };
   let database: NativeOnceWorkerDatabasePorts | undefined;
   let controller:
-    ReturnType<typeof createNativeScheduleOnceController> | undefined;
+    ReturnType<typeof createNativeScheduleV2Controller> | undefined;
   let stopRequested = false,
     closed = false,
     shutdownFailed = false,
@@ -387,6 +411,10 @@ export function createNativeOnceWorkerRuntime(
       )
         throw new Error('binding_invalid');
       const loaded = await source.loadModules();
+      const codec = createNativeScheduleV2Codec({
+        scheduleDomain: loaded.schedule.scheduleDomain,
+        StorageError: loaded.storage.StorageError,
+      });
       await (testPorts.verifyStorageRoot ?? verifyStorageRoot)(
         reference.stateRoot,
       );
@@ -451,8 +479,7 @@ export function createNativeOnceWorkerRuntime(
           legacyClockExcluded: activation.legacyClockExcluded,
           controlArtifactApproved: activation.controlArtifactApproved,
         }),
-        decodeTask: (value) =>
-          loaded.schedule.scheduleDomain.tables.tasks.valueSchema.parse(value),
+        decodeTask: codec.decodeControlTask,
         lockAdmission: db.lockNativeOnceAdmissions,
         async proveClosed(writer) {
           const g = generation;
@@ -573,12 +600,14 @@ export function createNativeOnceWorkerRuntime(
           },
         };
       };
-      controller = createNativeScheduleOnceController({
-        enabled,
-        store,
-        source,
-        hostFactory,
-      });
+      controller = createNativeScheduleV2Controller(
+        { enabled, store, source, hostFactory },
+        {
+          codec,
+          loadTaskSnapshot: sqlStore.loadTaskSnapshot,
+          deletion: sqlStore,
+        },
+      );
       database = db;
     } finally {
       initializing = false;

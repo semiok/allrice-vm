@@ -108,7 +108,7 @@ suite(
       };
       source = createNativeOnceControlSource(reference, controlPorts);
       await initializeNativeOncePartition(reference);
-      rc = await scheduleV2Rehearsal(true);
+      rc = scheduleV2Rehearsal();
     }, 210_000);
     afterAll(async () => {
       try {

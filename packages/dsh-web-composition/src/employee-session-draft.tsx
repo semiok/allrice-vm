@@ -141,6 +141,7 @@ export function EmployeeSessionDraftView({
   renderGuide,
   send,
   checkReceipt,
+  retireUnrecorded,
   overlay = false,
 }: {
   Frame: ComponentType<ComponentProps<'form'>>;
@@ -151,6 +152,7 @@ export function EmployeeSessionDraftView({
   renderGuide(input: DraftGuideInput): ReactNode;
   send(): void;
   checkReceipt?(): void;
+  retireUnrecorded?(): void;
   overlay?: boolean;
 }) {
   const input = useSyncExternalStore(draft.subscribe, draft.snapshot);
@@ -258,6 +260,16 @@ export function EmployeeSessionDraftView({
             {input.checkingReceipt && checkReceipt && (
               <DshButton variant="outline" size="sm" onClick={checkReceipt}>
                 核对状态
+              </DshButton>
+            )}
+            {input.checkingReceipt && retireUnrecorded && (
+              <DshButton
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={retireUnrecorded}
+              >
+                撤销尚未受理的提交
               </DshButton>
             )}
           </div>

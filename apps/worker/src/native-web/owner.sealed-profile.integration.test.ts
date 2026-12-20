@@ -17,7 +17,10 @@ import {
   deferred,
   listen,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
-import { DEntryProfileGraphSchema } from '@allrice/contracts';
+import {
+  DEntryProfileGraphSchema,
+  DSH_INSTALLED_DISTRIBUTION,
+} from '@allrice/contracts';
 import type { DEntryPageNativeCall } from '@allrice/d-entry-principal/types';
 import { TYPERT_REMOTE as Session } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { nativeWebAuthArtifact } from '@allrice/person-vm';
@@ -164,6 +167,7 @@ it.each([false, true])(
       await expect(change('ui-theme')).resolves.toMatchObject({
         value: { ns: 'ui-theme', value: { preference: 'light' } },
       });
+      await profile.assertCurrent(signal);
       await expect(change('agent-preset-registry')).rejects.toThrow();
     } finally {
       await native.close();
@@ -180,7 +184,18 @@ it(
       roots,
       cleanup,
       undefined,
-      { accountHost: true, startupTimeoutMs: sealedStartupTimeoutMs },
+      {
+        accountHost: true,
+        startupTimeoutMs: sealedStartupTimeoutMs,
+        nativeToolEvidenceProbe: `
+          export const inject = ['settings', 'appReady'];
+          export function apply(ctx) {
+            ctx.appReady.onReady(() => ctx.settings.mutate('ui-conversation', [
+              { op: 'set', path: ['busyEnter'], value: 'steer' },
+            ]));
+          }
+        `,
+      },
     );
     const signal = AbortSignal.timeout(15_000);
     async function call(endpoint: string, args: DEntryPageNativeCall['args']) {
@@ -235,16 +250,15 @@ it(
         ops: [{ op: 'set', path: ['busyEnter'], value: 'steer' }],
       }).success,
     ).toBe(false);
-    // Simulate a historical steer preference stored in the sealed native Host,
-    // verify settings/describe exposes it, then verify normalizing back to queue
-    // through the allowed AllRice presentation schema persists on reload.
+    // The isolated Host starts with the historical preference. The Page may
+    // read it or normalize it to queue, without being able to set steer.
     await expect(
       call('settings/mutate', {
         ns: 'ui-conversation',
         ops: [{ op: 'set', path: ['busyEnter'], value: 'steer' }],
       }),
-    ).resolves.toMatchObject({
-      value: { ns: 'ui-conversation', value: { busyEnter: 'steer' } },
+    ).rejects.toMatchObject({
+      code: 'remote-access/denied',
     });
     await expect(call('settings/describe', {})).resolves.toMatchObject({
       value: {
@@ -691,7 +705,9 @@ it(
       ),
     );
     const layoutRoot = dirname(install.resolve(layoutId + '/package.json'));
-    expect(stockLayout.target).toBe(layoutId + '@0.2.1-rc.2');
+    expect(stockLayout.target).toBe(
+      layoutId + '@' + DSH_INSTALLED_DISTRIBUTION.version,
+    );
     expect(stockLayout.patches).toEqual([]);
     for (const path of ['package.json', 'lib/index.js', 'lib/client.js']) {
       expect(
@@ -876,10 +892,16 @@ it(
                 const agent = resumed.agent;
                 const session = agent.session;
                 const restored = effective(session);
-                const invoke = args => agent.ctx.tools.execute({
-                  name: 'bash', arguments: { description: 'Check managed workspace permissions', ...args }, agent,
-                  callId: randomUUID(), signal: AbortSignal.timeout(10_000),
-                });
+                const invoke = async args => {
+                  const id = randomUUID();
+                  const batch = await agent.ctx.tools.execute({
+                    agent, signal: AbortSignal.timeout(10_000),
+                    calls: [{ type: 'tool-call', id, name: 'bash', arguments: JSON.stringify(args) }],
+                  });
+                  if (batch.results.length !== 1 || batch.results[0].callId !== id)
+                    throw Error('Missing exact Bash tool receipt');
+                  return batch.results[0].result;
+                };
                 session.append('turn/start', { turn: 1 });
                 const normal = await invoke({ command: "printf '%s' ok > inside" });
                 const normalAsks = take(session, 'approval/asked').length;

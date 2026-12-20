@@ -338,7 +338,12 @@ try {
     }) + '\n',
   );
 } finally {
-  if (ctx) await ctx.subagents.drainDescendants(ctx.agents.roots());
+  if (ctx)
+    await ctx.subagents.drainDescendants(
+      ctx.agents
+        .list()
+        .filter((agent) => ctx.subagents.rootOf(agent) === agent),
+    );
   if (server) await server.shutdown();
   if (ctx) await ctx.fiber.dispose();
   await rm(directory, { recursive: true, force: true });
