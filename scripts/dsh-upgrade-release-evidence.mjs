@@ -46,8 +46,21 @@ const u4ModelPurposes = new Set([
 ]);
 const compare = (left, right, message) =>
   assert.deepEqual(left, right, message);
-const forbiddenProfileModule =
-  /(?:^|[/:_-])(?:cua|computer-use|app-cast|frame-forwarding|action-cards|plugin-recommendations|creation-recommendations|entry-customization|plugin-package-inventory-deepseek)(?:$|[/:_-])/u;
+const forbiddenProfileSurfaces = [
+  /(?:^|-)(?:cua|computer-use|computer-control|desktop-control|app-cast|screen-cast|frame-forwarding|shared-texture)(?:$|-)/u,
+  /(?:^|-)(?:cloud-audio|voice-input|speech-to-text|text-to-speech|audio-transcri\w*|speech-transcribe|speech-configure)(?:$|-)/u,
+  /(?:^|-)(?:device-hub|device-info|device-pair\w*|remote-connection|remote-pair\w*|remote-relay|cross-device|pairing)(?:$|-)/u,
+  /(?:^|-)(?:action-cards|plugin-recommendations|creation-recommendations|entry-customization|plugin-package-inventory)(?:$|-)/u,
+];
+
+function forbiddenProfileEntry(id) {
+  const name = id
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1-$2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .replace(/[/:_.]/g, '-')
+    .toLowerCase();
+  return forbiddenProfileSurfaces.some((surface) => surface.test(name));
+}
 
 export function summarizeU4ModelTraffic(profile, requests) {
   const groups = new Map();
@@ -262,7 +275,7 @@ export function verifyU4CaptureResult(
     );
     assert(
       graph.capability.knownClientModules.every(
-        (id) => !forbiddenProfileModule.test(id),
+        (id) => !forbiddenProfileEntry(id),
       ),
       'forbidden module in effective client graph',
     );
@@ -294,6 +307,21 @@ export function verifyU4CaptureResult(
     verifyU4NativeProbe(receipt.nativeProbe);
     compare(receipt.checks.activeDenied, [], 'forbidden active Profile plugin');
     compare(receipt.checks.toolsDenied, [], 'forbidden tool in Profile');
+  }
+  if (side === 'candidate') {
+    const capability = graph?.capability ?? receipt.capabilities;
+    const entries = [
+      ...(capability.tools ?? []).map(({ name }) => name),
+      ...(capability.commands ?? []),
+      ...(capability.shortcuts ?? []),
+      ...(capability.rpc ?? []),
+      ...(capability.visibleMcpServers ?? []),
+      ...(capability.internalRequests ?? []),
+    ];
+    assert(
+      entries.every((id) => !forbiddenProfileEntry(id)),
+      'forbidden capability in effective Profile',
+    );
   }
 }
 

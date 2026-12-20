@@ -54,7 +54,6 @@ import {
   type WorkProcessCategory,
   type WorkProcessStep,
 } from '../../lib/chatflow/work-process';
-import { IconThinkOutline14 } from './dsh-upstream/ProgressIcons';
 import reasoning from './dsh-upstream/ReasoningRow.module.css';
 import { RunElapsedTime } from './run-timing';
 import { useWorkProcessPulse } from './work-process-pulse';
@@ -487,7 +486,7 @@ export function WorkProcess({
         data-executing={executingTitle || undefined}
       >
         <DisclosureRow
-          icon={<IconThinkOutline14 />}
+          icon={<IconThinkOutlineRegular size={14} />}
           title={title}
           open={display.canFold && display.open}
           expandable={display.canFold}
@@ -570,7 +569,7 @@ export function WorkProcess({
       data-executing={executingTitle || undefined}
     >
       <DisclosureRow
-        icon={<IconThinkOutline14 />}
+        icon={<IconThinkOutlineRegular size={14} />}
         title={title}
         open={display.canFold && display.open}
         expandable={display.canFold}

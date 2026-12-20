@@ -1651,6 +1651,7 @@ suite('DSH native document previews', () => {
             frame.evaluate((n) =>
               Number(n.style.getPropertyValue('--document-zoom')),
             );
+          const fitScale = await scale();
           for (const modifier of ['Control', 'Meta']) {
             const before = await scale();
             await page.keyboard.down(modifier);
@@ -1661,12 +1662,17 @@ suite('DSH native document previews', () => {
           expect(await page.evaluate(() => window.visualViewport!.scale)).toBe(
             1,
           );
-          await detail
-            .getByRole('button', { name: '选择缩放比例', exact: true })
-            .click();
+          const zoomMenu = detail.getByRole('button', {
+            name: '选择缩放比例',
+            exact: true,
+          });
+          await zoomMenu.click();
           await page
             .getByRole('menuitem', { name: '200%', exact: true })
             .click();
+          expect(await frame.getAttribute('data-document-zoom-mode')).toBe(
+            'fixed',
+          );
           await expect
             .poll(() =>
               inner.evaluate((node) => node.scrollWidth - node.clientWidth),
@@ -1685,6 +1691,32 @@ suite('DSH native document previews', () => {
           await expect
             .poll(() => inner.evaluate((n) => n.scrollLeft))
             .toBeGreaterThan(0);
+
+          await zoomMenu.press('Enter');
+          const fit = page.getByRole('menuitem', {
+            name: '适应宽度',
+            exact: true,
+          });
+          await fit.waitFor();
+          await page.keyboard.press('Home');
+          await expect
+            .poll(() => fit.evaluate((node) => document.activeElement === node))
+            .toBe(true);
+          await page.keyboard.press('Escape');
+          await expect
+            .poll(() =>
+              zoomMenu.evaluate((node) => document.activeElement === node),
+            )
+            .toBe(true);
+          expect(await zoomMenu.getAttribute('aria-expanded')).toBe('false');
+          await zoomMenu.press('Enter');
+          await fit.waitFor();
+          await page.keyboard.press('Home');
+          await page.keyboard.press('Enter');
+          await expect
+            .poll(() => frame.getAttribute('data-document-zoom-mode'))
+            .toBe('fit-width');
+          await expect.poll(scale).toBe(fitScale);
         }
         expect(errors).toEqual([]);
       } catch (error) {

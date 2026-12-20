@@ -45,7 +45,6 @@ let tmp;
 let baseline;
 let snapshot;
 let patch;
-let installedPatch;
 
 const fixture = (name) => join(tmp, name);
 const writeJson = (path, value) => writeFile(path, JSON.stringify(value));
@@ -64,6 +63,28 @@ const candidateDisables = {
   'mcp-manager': '@deepseek-ai/dsh-mcp-manager',
 };
 const webProfiles = ['guest', 'ordinary-employee', 'web-client', 'person-vm'];
+// Assert the policy independently of both the precheck's list and the YAML.
+const requiredUpgradeIds = [
+  'ui-cua',
+  'cua-runtime',
+  'device-hub',
+  'ui-device-info',
+  'remote-connection',
+  'shared-texture',
+  'mcp-manager',
+  'tool-plugin-manager',
+  'action-cards',
+  'client-ui-action-cards',
+  'creation-recommendations',
+  'client-ui-creation-recommendations',
+  'plugin-recommendations',
+  'client-ui-plugin-recommendations',
+  'entry-customization',
+  'plugin-package-inventory-deepseek',
+  'upstream-skills',
+  'skill-office',
+  'ui-account-notifications',
+];
 
 const bundleDigests = (patches) =>
   Object.fromEntries(
@@ -86,16 +107,7 @@ beforeAll(async () => {
   await mkdir(repoLocal, { recursive: true });
   tmp = await mkdtemp(join(repoLocal, 'dsh-precheck-test-'));
   baseline = await runPrecheck();
-  installedPatch = await readFile(
-    join(root, composition, 'cordis.patch.yml'),
-    'utf8',
-  );
-  patch =
-    installedPatch +
-    (await readFile(
-      join(root, composition, 'cordis.upgrade-deny.patch.yml'),
-      'utf8',
-    ));
+  patch = await readFile(join(root, composition, 'cordis.patch.yml'), 'utf8');
   const profileInventory = baseline['plugin-profile-diff'].profiles.before;
   const contract = baseline['runtime-contract-diff'];
   const outbound = baseline['outbound-surface-diff'];
@@ -202,7 +214,7 @@ beforeAll(async () => {
       schemaVersion: 1,
       version: installed.version,
       distributionCommit: installed.commit,
-      cordisPatchSha256: checksum(installedPatch),
+      cordisPatchSha256: checksum(patch),
       webTemplateBundles: installedBundles.installedWebTemplateBundles,
       bundlePatchSha256: installedBundles.installed,
       profiles: referenceProfiles,
@@ -353,10 +365,17 @@ it('reports the pinned current installation with four deterministic JSON files',
   });
   expect(composed.guest.plugins['remote-connection'].state).toBe('disabled');
   const require = createRequire(join(root, composition, 'package.json'));
-  const overlay = 'cordis.upgrade-deny.patch.yml';
-  expect(require('./package.json').files).toContain(overlay);
-  expect(require.resolve('@allrice/dsh-web-composition/' + overlay)).toBe(
-    join(root, composition, overlay),
+  const patchFile = 'cordis.patch.yml';
+  const removedOverlay = 'cordis.upgrade-deny.patch.yml';
+  const manifest = require('./package.json');
+  expect(manifest.files).toContain(patchFile);
+  expect(manifest.files).not.toContain(removedOverlay);
+  expect(Object.hasOwn(manifest.exports, './' + removedOverlay)).toBe(false);
+  expect(require.resolve('@allrice/dsh-web-composition/' + patchFile)).toBe(
+    join(root, composition, patchFile),
+  );
+  expect(baseline['plugin-profile-diff'].requiredUpgradeDisables).toEqual(
+    Object.fromEntries(requiredUpgradeIds.map((id) => [id, true])),
   );
 }, 30_000);
 
@@ -733,6 +752,57 @@ const PROFILE_TEMPLATES = { web: { bundles: ${JSON.stringify(candidate.webTempla
   await writeJson(join(dir, 'precheck-snapshot.json'), candidate);
 }
 
+it.each(
+  requiredUpgradeIds.flatMap((id) => [
+    { id, action: 'remove' },
+    { id, action: 're-enable' },
+  ]),
+)(
+  'blocks candidate Cordis patch changes that $action $id',
+  async ({ id, action }) => {
+    const candidate = copy(snapshot);
+    const rows = parse(patch);
+    const original = rows.find((row) => row.id === id);
+    expect(original).toMatchObject({ disabled: true });
+    const changed =
+      action === 'remove'
+        ? rows.filter((row) => row.id !== id)
+        : [...rows, { id, disabled: false }];
+    bindPatch(candidate, stringify(changed));
+    const dir = fixture('deny-' + action + '-' + id);
+    await writeCandidateDirectory(dir, candidate);
+    const { 'plugin-profile-diff': report } = await runPrecheck({
+      candidate: dir,
+    });
+    expect(report.status).toBe('blocked');
+    expect(report.requiredUpgradeDisables[id]).toBe(false);
+    expect(report.findings).toContainEqual({
+      code: 'required-upgrade-disable-missing',
+      id,
+    });
+  },
+);
+
+it('blocks an isolated profile with a final re-enable despite an intact Cordis patch', async () => {
+  const id = 'ui-account-notifications';
+  const report = (
+    await useSnapshot((candidate) => {
+      candidate.profiles.guest.plugins.find((row) => row.id === id).state =
+        'enabled';
+    }, 'active-disabled-row.json')
+  )['plugin-profile-diff'];
+  expect(report.requiredUpgradeDisables[id]).toBe(true);
+  expect(report.findings).toContainEqual(
+    expect.objectContaining({
+      code: 'profile-composition-mismatch',
+      profile: 'guest',
+      source: 'candidate',
+      id,
+      reason: 'disabled-entry-active',
+    }),
+  );
+});
+
 it('blocks a directory missing applied Cordis files even when the receipt contains copies', async () => {
   const dir = fixture('missing-candidate-files');
   const candidate = copy(snapshot);
@@ -789,7 +859,7 @@ it('accepts retired UI ids and reconciles disk composition with isolated profile
     expect(pluginReport.requiredDisables).not.toHaveProperty(id);
   expect(pluginReport.reviews).toEqual([]);
 
-  candidate.cordisPatchSha256 = checksum(installedPatch);
+  candidate.cordisPatchSha256 = checksum(patch);
   candidate.profiles.guest.plugins = candidate.profiles.guest.plugins.filter(
     ({ id }) => id !== 'agent-loop',
   );
@@ -1214,15 +1284,41 @@ it('rejects a complete set of Profile files from a failed or unsafe capture', ()
   expect(() => verify(completed, { ...receipt, nativeReply: false })).toThrow(
     'native model reply was not delivered',
   );
+  for (const module of [
+    '@deepseek-ai/dsh-client-ui-plugin-recommendations',
+    '@deepseek-ai/dsh-client-ui-device-info',
+    '@deepseek-ai/dsh-client-remote-connection',
+    '@deepseek-ai/dsh-shared-texture',
+    '@deepseek-ai/dsh-client-ui-voice-input',
+  ]) {
+    expect(() =>
+      verify(completed, receipt, {
+        capability: { knownClientModules: [module] },
+      }),
+    ).toThrow('forbidden module in effective client graph');
+  }
+  for (const capability of [
+    { tools: [{ name: 'CUAClick' }] },
+    { commands: ['/remote-pair'] },
+    { shortcuts: ['activateVoiceInput'] },
+    { rpc: ['speech/transcribe'] },
+    { visibleMcpServers: ['desktop_control'] },
+    { internalRequests: ['sharedTexture/configure'] },
+  ]) {
+    expect(() =>
+      verify(completed, receipt, {
+        capability: { ...graph.capability, ...capability },
+      }),
+    ).toThrow('forbidden capability in effective Profile');
+  }
   expect(() =>
     verify(completed, receipt, {
       capability: {
-        knownClientModules: [
-          '@deepseek-ai/dsh-client-ui-plugin-recommendations',
-        ],
+        knownClientModules: ['@deepseek-ai/dsh-host-authentication-token'],
+        rpc: ['session/list'],
       },
     }),
-  ).toThrow('forbidden module in effective client graph');
+  ).not.toThrow();
 });
 
 it('requires the matched native input, committed message, and completed turn', () => {

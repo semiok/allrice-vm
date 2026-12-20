@@ -226,20 +226,15 @@ export function VocationalSelectAll({
   disabled?: boolean;
   onChange(ids: readonly string[], enabled: boolean): void;
 }) {
-  const host = useRef<HTMLSpanElement>(null);
   const selected = choices.filter(({ checked }) => checked).length;
   const checked = choices.length > 0 && selected === choices.length;
   const mixed = selected > 0 && !checked;
-  useLayoutEffect(() => {
-    // rc.2 renders a native checkbox but only exposes a boolean prop.
-    const input = host.current?.querySelector<HTMLInputElement>('input');
-    if (input) input.indeterminate = mixed;
-  });
   return (
-    <span ref={host} className={css.selectAll}>
+    <span className={css.selectAll}>
       <Checkbox
         label="全选"
         checked={checked}
+        indeterminate={mixed}
         disabled={disabled || !choices.length}
         onChange={() =>
           onChange(

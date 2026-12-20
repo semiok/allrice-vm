@@ -4,7 +4,10 @@ import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createServer, type Server } from 'node:http';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { DshIconSprite } from '../../components/theme/dsh-icon-sprite';
 import type { NativeSubagentSummary } from '@allrice/contracts';
 import { NativeSubagentFixtureFeed } from '../../test/native-subagent-fixture-feed';
 import type {
@@ -89,6 +92,7 @@ suite('workbench icon scale and supported modules', () => {
       write: false,
     });
     assets.set('/layout.css', globals.outputFiles[0]!.contents);
+    const iconSprite = renderToStaticMarkup(createElement(DshIconSprite));
     server = createServer((req, res) => {
       if (feed.handle(req, res)) return;
       const path = new URL(req.url!, origin).pathname;
@@ -108,7 +112,7 @@ suite('workbench icon scale and supported modules', () => {
       );
       res.end(
         asset ??
-          '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/layout.css"><link rel="stylesheet" href="/native-subagent-page.css"><div id="root"></div><script type="module" src="/native-subagent-page.js"></script>',
+          `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/layout.css"><link rel="stylesheet" href="/native-subagent-page.css">${iconSprite}<div id="root"></div><script type="module" src="/native-subagent-page.js"></script>`,
       );
     });
     await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
@@ -140,9 +144,16 @@ suite('workbench icon scale and supported modules', () => {
       const svg = element as SVGSVGElement;
       const box = svg.getBBox();
       const matrix = svg.getScreenCTM()!;
+      const reference = svg.querySelector('use')?.getAttribute('href');
+      const artwork = reference
+        ? document.getElementById(reference.slice(1))
+        : svg;
+      if (!artwork || box.width === 0 || box.height === 0)
+        throw new Error('Missing rendered icon artwork');
       const stroke = Math.max(
-        ...Array.from(svg.querySelectorAll('*')).map((node) =>
-          parseFloat(getComputedStyle(node).strokeWidth),
+        0,
+        ...Array.from(artwork.querySelectorAll('path, circle, line')).map(
+          (node) => parseFloat(getComputedStyle(node).strokeWidth),
         ),
       );
       return {

@@ -33,7 +33,6 @@ const repo = resolve(import.meta.dirname, '..');
 const worker = 'apps/worker/dsh';
 const web = 'packages/dsh-web-composition';
 const webPatch = `${web}/cordis.patch.yml`;
-const upgradePatchPath = `${web}/cordis.upgrade-deny.patch.yml`;
 const versions = /^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/;
 const digest = /^[a-f0-9]{64}$/;
 const packageName = /^@deepseek-ai\/(?:dsh(?:-[\w-]+)?|cordis(?:-[\w-]+)?)$/;
@@ -910,7 +909,6 @@ async function currentFacts(root) {
     upstream,
     ui,
     patchSource,
-    upgradePatch,
     lock,
     workspace,
     principal,
@@ -924,7 +922,6 @@ async function currentFacts(root) {
     ),
     json(join(root, 'apps/web/app/dsh-upstream/upstream.json')),
     readFile(join(root, webPatch), 'utf8'),
-    readFile(join(root, upgradePatchPath), 'utf8').then(yamlEntries),
     readFile(join(root, 'pnpm-lock.yaml'), 'utf8').then(parse),
     readFile(join(root, 'pnpm-workspace.yaml'), 'utf8').then(parse),
     readFile(join(root, 'packages/d-entry-principal/build.mjs'), 'utf8'),
@@ -1069,7 +1066,6 @@ async function currentFacts(root) {
     ...composition,
     patch,
     patchSha256: sha256(patchSource),
-    upgradePatch,
     outboundApprovals,
     missingPrivateTargets,
     runtime: {
@@ -1399,24 +1395,38 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
     baseline.patch,
     new Map(originalDisabled.map((id) => [id, installedNames.get(id)])),
   );
-  const candidateOverlay = patchChecks(
-    current.upgradePatch ?? baseline.upgradePatch,
-    new Map(upgradeDisabled.map((id) => [id, undefined])),
-  );
-  for (const [id, disabled] of entries(candidateOverlay))
-    if (!disabled)
-      blocks.push({ code: 'required-upgrade-disable-missing', id });
   for (const [id, disabled] of entries(installedPatch))
     if (!disabled)
       blocks.push({ code: 'installed-plugin-disable-missing', id });
 
   const composed = current.composed ?? baseline.profiles;
   const upstream = composed['upstream-default']?.plugins ?? [];
+  const currentPatch = supplied ? current.patch : baseline.patch;
+  const nativeUpgradeRows = new Map(
+    upstream
+      .filter((row) => pluginPath(row) === row.id)
+      .map((row) => [row.id, row.package]),
+  );
+  const requiredUpgradeDisables = patchChecks(
+    currentPatch,
+    new Map(
+      upgradeDisabled
+        // RC.4 requires all 19 rows, even when a native default is off.
+        .filter(
+          (id) => current.version === '0.3.0-rc.4' || nativeUpgradeRows.has(id),
+        )
+        .map((id) => [id, nativeUpgradeRows.get(id)]),
+    ),
+  );
+  for (const [id, disabled] of entries(requiredUpgradeDisables))
+    if (!disabled)
+      blocks.push({ code: 'required-upgrade-disable-missing', id });
+
   const patch = supplied
     ? patchChecks(current.patch, requiredTargets(upstream, legacyTarget))
     : installedPatch;
   const candidateDisables = patchChecks(
-    supplied ? current.patch : baseline.patch,
+    currentPatch,
     requiredTargets(
       upstream,
       (row) => upgradeDisabled.includes(row.id) || deniedPluginSurface(row),
@@ -1650,7 +1660,7 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
     installedDisables: installedPatch,
     requiredDisables: patch,
     candidateDisables,
-    candidateOverlay,
+    requiredUpgradeDisables,
     installedPatchSha256: baseline.patchSha256,
     candidatePatch: supplied ? current.patchEvidence : null,
     upstreamDefaults,
@@ -2334,9 +2344,6 @@ async function candidateFacts(path, baseline, root, evidence) {
         ),
       )
     : undefined;
-  const upgradePatch = workspace
-    ? yamlEntries(await readFile(join(workspace, upgradePatchPath), 'utf8'))
-    : undefined;
   const patchSource = directory ? diskPatch : snapshot?.cordisPatch;
   const patchSha256 = patchSource ? sha256(patchSource) : null;
   const patch = patchSource ? yamlEntries(patchSource) : [];
@@ -2454,7 +2461,6 @@ async function candidateFacts(path, baseline, root, evidence) {
     profiles: snapshot?.profiles ?? {},
     composed: composition.profiles,
     patch,
-    upgradePatch,
     patchEvidence,
     pluginIssues,
     issues,
