@@ -583,7 +583,10 @@ suite('production account idle ownership', () => {
               native,
               toolDefinitions.map((tool) => ({
                 ...tool,
-                version: toolVersions[tool.id],
+                version:
+                  toolVersions[
+                    z.enum(['memory_read', 'memory_remember']).parse(tool.id)
+                  ],
               })),
             );
             for (const tool of memory) definitions.set(tool.name, tool);

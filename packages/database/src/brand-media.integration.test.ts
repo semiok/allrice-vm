@@ -543,7 +543,10 @@ suite('MET-224 s1.3 business storage contract', () => {
             organizationId: context.organizationId,
             ownerId: context.actor.id,
           };
-          const pins: BrandMediaTopic['references'] = [];
+          const pins: Extract<
+            BrandMediaTopic['references'][number],
+            { origin: 'reference' | 'upload' }
+          >[] = [];
           const storage = runtimeFixtureStorage(f.db)!;
           const text = '已核定的参考资料';
           for (let index = 0; index < 50; index++) {
