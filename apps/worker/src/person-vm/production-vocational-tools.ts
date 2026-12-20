@@ -6,6 +6,7 @@ import {
   employeeSkillAuthorTool,
   EmployeeSkillAuthorArgumentsSchema,
   isTeamReturnVocationalTool,
+  DelegatedArtifactReferenceSchema,
   vocationalManagedToolNames,
   vocationalManagedTools,
 } from '@allrice/contracts';
@@ -43,7 +44,7 @@ import type {
   NativeMemoryToolResult,
   NativeRequestObservation,
 } from '../native-web/prompt-observation.js';
-import type { z } from 'zod';
+import { z } from 'zod';
 import { toToolJsonSchema } from '../tool-broker/tool-json-schema.js';
 import {
   dEntryWorkspaceExportArguments,
@@ -1140,28 +1141,22 @@ export async function executeVocationalCall(input: {
       outcome: 'unknown' as const,
       text: 'The result exceeded the delivery limit. Check the original operation before retrying.',
     };
-  const returnFileProofId =
-    returnAction &&
-    tool.ref === 'workspace.document.read' &&
-    result &&
-    typeof result === 'object' &&
-    'source' in result &&
-    result.source &&
-    typeof result.source === 'object' &&
-    'objectId' in result.source &&
-    typeof result.source.objectId === 'string' &&
-    'checksum' in result.source &&
-    typeof result.source.checksum === 'string'
-      ? await db
-          .begin((tx) =>
-            recordDEntryReturnFileProof(
-              tx,
-              returnAction,
-              result.source as { objectId: string; checksum: string },
-            ),
-          )
-          .catch(report('delivery'))
-      : undefined;
+  let returnFileProofId: string | undefined;
+  if (returnAction && tool.ref === 'workspace.document.read') {
+    const source =
+      result && typeof result === 'object' && 'source' in result
+        ? result.source
+        : undefined;
+    const delegated = DelegatedArtifactReferenceSchema.safeParse(source);
+    const selectedFile = delegated.success
+      ? { objectId: delegated.data.id, delegatedReference: true as const }
+      : z.object({ objectId: z.uuid(), checksum: z.string() }).parse(source);
+    returnFileProofId = await db
+      .begin((tx) =>
+        recordDEntryReturnFileProof(tx, returnAction, selectedFile),
+      )
+      .catch(report('delivery'));
+  }
   if (
     returnAction &&
     tool.ref === 'workspace.document.read' &&

@@ -77,6 +77,7 @@ import {
   employeeSkillAuthorTool,
   encodeEmployeeFileMention,
   encodeReferenceShortId,
+  makeObjectKey,
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_VERSION,
   MATERIALS_SCIENCE_PACK_RELEASE_DIGEST,
@@ -125,6 +126,8 @@ import {
   readDEntryDelegationTeam,
   readDEntryBacklogWakeBatch,
   readDEntryTeamReturns,
+  readDEntryDelegatedArtifacts,
+  recordDEntryDelegatedArtifactReferences,
   readDEntryAccountModelPool,
   requireEmployeePanelsAccess,
   setMeIndustryPackEmployees,
@@ -20519,10 +20522,82 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     return { file, fileProof };
   }
 
+  async function seedDelegatedHistoryFile(
+    f: Awaited<ReturnType<typeof setup>>,
+    history: { runId: string; memberIds: string[] },
+  ) {
+    const db = isolated.db;
+    const host = f.initial;
+    const { organizationId, personId } = host;
+    const owner = f.b;
+    const memberRunId = history.memberIds[0]!;
+    const objectId = randomUUID();
+    const versionId = randomUUID();
+    const fileProof = randomUUID();
+    const objectKey = makeObjectKey({
+      organizationId,
+      workspaceId: owner.workspaceId,
+      ownerId: personId,
+      category: 'exports',
+      objectId,
+    });
+    const checksum =
+      'sha256:' +
+      createHash('sha256').update('cross-workspace dependency').digest('hex');
+    await db.begin(async (tx) => {
+      await tx`insert into allrice_storage_objects
+        (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,immutable,state,visibility)
+        values (${objectId},${organizationId},${owner.workspaceId},${personId},${objectKey},
+          'exports','text/plain',26,${checksum},true,'ready','private')`;
+      await tx`insert into allrice_deliverable_versions
+        (id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
+        values(${versionId},${organizationId},${owner.workspaceId},${personId},
+          ${objectId},${versionId},1,${owner.threadId},'cross-workspace.txt','text')`;
+      await tx`insert into allrice_workbench_artifacts
+        (version_id,organization_id,workspace_id,owner_id,run_id,kind,provenance,request_id,request_digest)
+        values(${versionId},${organizationId},${owner.workspaceId},${personId},${memberRunId},'file',
+          ${tx.json({ kind: 'tool_result', runId: memberRunId })},
+          ${'dsh-delivery:' + versionId},${checksum})`;
+      const [delivery] = await readDEntryTeamReturns(tx, host, history.runId);
+      const references = await recordDEntryDelegatedArtifactReferences(
+        tx,
+        host,
+        delivery!,
+        [memberRunId],
+      );
+      const [reference] = references.get(memberRunId)!;
+      const [resolved] = await readDEntryDelegatedArtifacts(tx, f.a, {
+        referenceIds: [reference!.id],
+      });
+      expect(resolved?.object.id).toBe(objectId);
+      const payload = {
+        source: 'dsh-native-tool-operation-v1',
+        kind: 'return-document',
+        ownerId: personId,
+        threadId: f.a.threadId,
+        nativeSessionId: f.a.nativeSessionId,
+        objectId,
+        checksum,
+        fileThreadId: owner.threadId,
+        sourceWorkspaceId: owner.workspaceId,
+        artifactRunId: memberRunId,
+        versionId,
+        referenceId: reference!.id,
+        delegated: resolved!.evidence,
+      };
+      await tx`insert into allrice_run_events (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        select ${fileProof},${organizationId},${f.a.workspaceId},${history.runId},
+          coalesce(max(sequence)+1,0),'harness.native',${tx.json(payload)}
+        from allrice_run_events where run_id=${history.runId}`;
+    });
+    return { file: objectId, fileProof };
+  }
+
   async function seedHistoricalTeamReturn(
     f: Awaited<ReturnType<typeof setup>>,
     active: AbortSignal,
     keepReturnOpen = false,
+    delegatedFile = false,
   ) {
     const db = isolated.db;
     const host = f.initial;
@@ -20561,7 +20636,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const leadAccepted = acceptance(leadArmed);
     expect(await queue.accepted(host, leadArmed, leadAccepted)).toBe(true);
     await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
-      values (${leadPrompt.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+      values (${leadPrompt.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running',${db.json(delegatedFile ? { generation: '4.0' } : {})})`;
     await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
       values (${leadPrompt.id},${db.json({
         employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId },
@@ -20599,7 +20674,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const memberAccepted = acceptance(memberArmed);
     expect(await queue.accepted(host, memberArmed, memberAccepted)).toBe(true);
     await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
-      values (${memberTask.id},${host.organizationId},${f.b.workspaceId},${host.personId},'succeeded','{}')`;
+      values (${memberTask.id},${host.organizationId},${f.b.workspaceId},${host.personId},'succeeded',${db.json(delegatedFile ? { generation: '4.0' } : {})})`;
     await db`update allrice_runs set state='succeeded' where id=${leadPrompt.id}`;
     expect(
       await queue.terminal(
@@ -24512,7 +24587,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     },
   );
 
-  it.for(['membership', 'assignment', 'deployment', 'file'] as const)(
+  it.for([
+    'membership',
+    'assignment',
+    'deployment',
+    'file',
+    'delegated file',
+  ] as const)(
     'fences ordinary Team history at the gateway after first write and before %s delivery',
     { timeout: 45_000 },
     async (revocation, test) => {
@@ -24523,8 +24604,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await openModelGate(test);
       const active = test.signal;
       const { db } = isolated;
+      const crossFile = revocation === 'delegated file';
+      const fileWithdrawal = crossFile || revocation === 'file';
       const { grant, leadPrompt, historyReturn, returnText } =
-        await seedHistoricalTeamReturn(f, active);
+        await seedHistoricalTeamReturn(f, active, false, crossFile);
       const { organizationId, personId } = f.initial;
       const { workspaceId, employeeInstanceId } = f.b;
       const otherColleague = f.c!.employeeInstanceId;
@@ -24541,7 +24624,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
       const ordinary = assistant('Ordinary history that must survive');
       const retained = assistant('Authorized colleague C remains visible');
-      const protectedMessage = assistant(returnText);
+      const fileMarker = 'Cross-workspace document result consumed';
+      const protectedMessage = assistant(
+        crossFile ? returnText + ' ' + fileMarker : returnText,
+      );
       expect(protectedMessage.content).toContainEqual(
         expect.objectContaining({
           type: 'text',
@@ -24564,7 +24650,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const savedFile =
         revocation === 'file'
           ? await seedHistoryFile(f, leadPrompt.id)
-          : undefined;
+          : crossFile
+            ? await seedDelegatedHistoryFile(f, historyReturn)
+            : undefined;
 
       const readPreference: ReadTeamReturnPreference = Object.assign(
         async () => ({ enabled: true, revision: 1 }),
@@ -24634,6 +24722,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           'Authorized colleague C remains visible',
         ])
           expect(firstWrite).toContain(marker);
+        if (crossFile) expect(firstWrite).toContain(fileMarker);
         expect(excludeTeamHistory).not.toHaveBeenCalled();
         const before = gateway.wire.length;
         if (terminal) expect(before).toBeGreaterThan(0);
@@ -24648,6 +24737,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             where id=(select assignment_id from allrice_employee_instances where id=${employeeInstanceId})`;
         else if (revocation === 'deployment')
           await db`update allrice_platform_employee_tenant_assignments set active=false where id=${deployment}`;
+        else if (crossFile && savedFile)
+          await db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${savedFile.file}`;
         else if (savedFile)
           await db`delete from allrice_file_references where object_id=${savedFile.file}`;
         release.resolve();
@@ -24677,8 +24768,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           ]);
         else expect(frames).toEqual([]);
         expect(failure).toMatchObject({ code: 'CONNECTION_CLOSED' });
-        if (revocation === 'file')
-          expect(excludeTeamHistory).not.toHaveBeenCalled();
+        if (fileWithdrawal) expect(excludeTeamHistory).not.toHaveBeenCalled();
         else
           expect(excludeTeamHistory.mock.calls).toEqual([
             [f.a.nativeSessionId, grant, 'returns', historyReturn.runId],
@@ -24687,6 +24777,28 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         release.resolve();
         await gateway.close();
         await pending;
+      }
+
+      if (crossFile && savedFile) {
+        const visible = await db.begin(async (tx) => {
+          const decide = await lockDEntryModelDisclosure(
+            tx,
+            f.initial,
+            f.context.sessionId!,
+            f.a,
+            {
+              sourceNativeSessionId: f.a.nativeSessionId,
+              proofs: [
+                { returnFileProofIds: [savedFile.fileProof] },
+                { teamGrantEpoch: grant, teamHistoryReturns: [historyReturn] },
+              ],
+            },
+            active,
+            Infinity,
+          );
+          return decide();
+        });
+        expect(visible).toEqual([false, true]);
       }
 
       // A fresh provider/Guest connection on the same admitted turn still
@@ -24700,7 +24812,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         excludeTeamHistory,
         history: {
           teamHistorySubjects: [otherColleague],
-          ...(revocation === 'file' && { teamHistoryReturns: [historyReturn] }),
+          ...(fileWithdrawal && { teamHistoryReturns: [historyReturn] }),
         },
       });
       const reconnected = await openModelInboxGateway(
@@ -24711,7 +24823,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           messages: [
             ordinary,
             retained,
-            ...(revocation === 'file' ? [protectedMessage] : []),
+            ...(fileWithdrawal ? [assistant(returnText)] : []),
             followUp('Continue with currently authorized history'),
           ],
           text: 'Legal colleague and ordinary history',
@@ -24747,9 +24859,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const restored = Buffer.concat(reconnected.body).toString();
         expect(restored).toContain('Ordinary history that must survive');
         expect(restored).toContain('Authorized colleague C remains visible');
-        if (revocation === 'file')
-          expect(restored).toContain(protectedTeamResult);
+        if (fileWithdrawal) expect(restored).toContain(protectedTeamResult);
         else expect(restored).not.toContain(protectedTeamResult);
+        if (crossFile) expect(restored).not.toContain(fileMarker);
       } finally {
         await reconnected.close();
       }

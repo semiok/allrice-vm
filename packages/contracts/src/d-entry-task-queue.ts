@@ -10,6 +10,7 @@ import {
 import { createDEntryDelegationToolInput } from './d-entry-delegation-tool.ts';
 import { TimestampSchema, UuidSchema } from './common.ts';
 import { EmployeeAccentColorSchema } from './employee-colors.ts';
+import { DeliveryFormatSchema } from './operations.ts';
 
 export {
   dEntryMemberCancelRecord,
@@ -223,6 +224,25 @@ export { DEntryDelegationToolName } from './d-entry-delegation-tool.ts';
 export const DEntryDelegationToolInputSchema =
   createDEntryDelegationToolInput(z);
 
+/** An address for a sealed Team delivery. The address carries no file authority. */
+export const DelegatedArtifactReferenceSchema = z.strictObject({
+  kind: z.literal('delegated-artifact'),
+  id: UuidSchema,
+  fileName: z.string().min(1).max(255),
+  format: DeliveryFormatSchema,
+});
+export type DelegatedArtifactReference = z.infer<
+  typeof DelegatedArtifactReferenceSchema
+>;
+
+export function delegatedArtifactPreviewPath(
+  reference: Pick<DelegatedArtifactReference, 'id' | 'format'>,
+) {
+  return (
+    '/.allrice-delegated-artifacts/' + reference.id + '.' + reference.format
+  );
+}
+
 export const DEntryDelegationStatusSchema = z.strictObject({
   id: UuidSchema,
   state: DEntryTaskQueueStateSchema,
@@ -230,6 +250,7 @@ export const DEntryDelegationStatusSchema = z.strictObject({
   employeeInstanceId: UuidSchema,
   threadId: UuidSchema,
   result: z.string().max(2048).optional(),
+  delegatedArtifacts: z.array(DelegatedArtifactReferenceSchema).optional(),
 });
 export type DEntryDelegationStatus = z.infer<
   typeof DEntryDelegationStatusSchema

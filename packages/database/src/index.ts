@@ -201,9 +201,15 @@ export { withDEntryDataAction } from './d-entry-data-action.ts';
 export { dEntryFrozenCloudCommandArguments } from './cloud-authority.ts';
 export {
   readDEntryRunInputFile,
+  readDEntryVocationalDocumentFile,
   readDEntryReturnFileProofs,
   recordDEntryReturnFileProof,
 } from './d-entry-operation-files.ts';
+export {
+  readDEntryDelegatedArtifacts,
+  recordDEntryDelegatedArtifactReferences,
+  requireDEntryDelegatedArtifacts,
+} from './team-task/delegated-artifacts.ts';
 export {
   lockDEntryVocationalInputSkills,
   publishDEntryVocationalInputs,

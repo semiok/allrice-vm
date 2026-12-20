@@ -1,0 +1,478 @@
+import {
+  DelegatedArtifactReferenceSchema,
+  StorageObjectSchema,
+  type DEntryEmployeeSessionBinding,
+  type DelegatedArtifactReference,
+} from '@allrice/contracts';
+import type { TransactionSql } from 'postgres';
+import { DataAccessError } from '../data.ts';
+import {
+  currentDEntryDelegationEvidence,
+  lockDEntryTeamEmployees,
+  readDEntryActiveDelegationSessions,
+} from '../d-entry-delegation.ts';
+import {
+  dEntryTeamReturnRequestId,
+  type DEntryTeamReturn,
+} from '../d-entry-team-returns.ts';
+import { readDEntryTeamEpoch } from '../team-task-plugin.ts';
+
+const source = 'dsh-delegated-artifact-v1';
+type Recipient = Pick<
+  DEntryEmployeeSessionBinding,
+  | 'organizationId'
+  | 'personId'
+  | 'vmId'
+  | 'workspaceId'
+  | 'employeeInstanceId'
+  | 'threadId'
+  | 'nativeSessionId'
+>;
+
+type ArtifactEvidence = {
+  source: typeof source;
+  organizationId: string;
+  personId: string;
+  loginSessionId: string;
+  grantEpoch: string;
+  issuerRunId: string;
+  recipientWorkspaceId: string;
+  recipientThreadId: string;
+  recipientNativeSessionId: string;
+  memberTaskId: string;
+  sourceWorkspaceId: string;
+  sourceEmployeeId: string;
+  sourceThreadId: string;
+  sourceNativeSessionId: string;
+  artifactRunId: string;
+  versionId: string;
+  objectId: string;
+  checksum: string;
+  immutable: true;
+};
+
+function evidence(tx: TransactionSql) {
+  return tx`jsonb_build_object(
+    'source', ${source}::text,
+    'organizationId', lead.organization_id,
+    'personId', lead.person_id,
+    'loginSessionId', lead.login_session_id,
+    'grantEpoch', q.input->'teamReturnAuthorization'->>'grantEpoch',
+    'issuerRunId', lead.id,
+    'recipientWorkspaceId', lead.workspace_id,
+    'recipientThreadId', lead.thread_id,
+    'recipientNativeSessionId', lead.native_session_id,
+    'memberTaskId', q.id,
+    'sourceWorkspaceId', q.workspace_id,
+    'sourceEmployeeId', q.employee_instance_id,
+    'sourceThreadId', q.thread_id,
+    'sourceNativeSessionId', q.native_session_id,
+    'artifactRunId', a.run_id,
+    'versionId', v.id,
+    'objectId', o.id,
+    'checksum', o.checksum,
+    'immutable', o.immutable
+  )`;
+}
+
+function officialArtifacts(tx: TransactionSql) {
+  return tx`
+    join allrice_runs completed on completed.id=q.id
+      and completed.organization_id=q.organization_id
+      and completed.workspace_id=q.workspace_id and completed.owner_id=q.person_id
+      and completed.state='succeeded' and completed.visibility='private'
+      and completed.execution_spec->>'generation'='4.0'
+    join allrice_workbench_artifacts a on a.run_id=completed.id
+      and a.organization_id=q.organization_id and a.workspace_id=q.workspace_id
+      and a.owner_id=q.person_id and a.kind in ('file','document')
+      and a.provenance #>> '{scienceBundle,detachedHistory}' is distinct from 'true'
+      and (
+        (a.request_id like 'dsh-delivery:%' and a.provenance->>'kind'='tool_result')
+        or (a.request_id like 'd-entry-data:%' and a.provenance->>'kind'='model_proposal')
+      )
+    join allrice_deliverable_versions v on v.id=a.version_id and v.session_id=q.thread_id
+      and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id
+      and v.owner_id=a.owner_id and v.platform_test_run_id is null
+    join allrice_storage_objects o on o.id=v.object_id
+      and o.organization_id=v.organization_id and o.workspace_id=v.workspace_id
+      and o.owner_id=v.owner_id and o.state='ready' and o.deleted_at is null
+      and o.visibility='private' and o.category in ('exports','artifacts')
+      and o.immutable and o.checksum is not null
+      and (o.retention_until is null or o.retention_until>clock_timestamp())`;
+}
+
+function latestPrivateObject(tx: TransactionSql) {
+  return tx`
+    not exists (select from allrice_deliverable_versions newer
+      where newer.organization_id=v.organization_id and newer.workspace_id=v.workspace_id
+        and newer.series_id=v.series_id and newer.owner_id=v.owner_id and newer.version>v.version)
+    and not exists (select from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
+    and not exists (select from allrice_knowledge_revisions r where r.file_object_id=o.id)
+    and not exists (select from allrice_company_asset_materials m where m.object_id=o.id)
+    and not exists (select from allrice_company_run_assets r where r.material_object_id=o.id)`;
+}
+
+/** Allocate addresses while preparing the relay. The sealed return receipt
+ * is checked separately at every use, including before the first model write. */
+export async function recordDEntryDelegatedArtifactReferences(
+  tx: TransactionSql,
+  host: Pick<Recipient, 'organizationId' | 'personId' | 'vmId'>,
+  delivery: DEntryTeamReturn,
+  memberIds: readonly string[],
+): Promise<Map<string, DelegatedArtifactReference[]>> {
+  const wanted = new Set(memberIds);
+  const eligible = delivery.members.flatMap((member) =>
+    wanted.has(member.id) &&
+    member.workspaceId !== delivery.workspaceId &&
+    member.state === 'succeeded'
+      ? [member.id]
+      : [],
+  );
+  if (!eligible.length) return new Map();
+
+  // Run sequence writers use this existing row fence. Only the exact terminal
+  // issuer can receive new reference events. A retry reuses the same addresses.
+  const [issuer] = await tx`
+    select id from allrice_runs
+    where id=${delivery.runId} and organization_id=${host.organizationId}
+      and workspace_id=${delivery.workspaceId} and owner_id=${host.personId}
+      and visibility='private' and state in ('succeeded','failed')
+      and execution_spec->>'generation'='4.0'
+    for no key update nowait`;
+  if (!issuer) return new Map();
+  const rows = await tx<
+    { id: string; memberTaskId: string; fileName: string; format: string }[]
+  >`
+    with candidates as materialized (
+      select v.id as version_id,v.file_name,v.format,q.id as member_id,${evidence(tx)} as payload
+      from allrice_d_entry_task_queue lead
+      join allrice_d_entry_task_queue q on q.id=any(${eligible}::uuid[])
+        and q.organization_id=lead.organization_id and q.person_id=lead.person_id and q.vm_id=lead.vm_id
+        and q.workspace_id<>lead.workspace_id and q.employee_instance_id<>lead.employee_instance_id
+        and q.login_session_id=lead.login_session_id
+        and q.input->'delegation'->>'runId'=lead.id::text
+        and q.input->'delegation'->>'nativeSessionId'=lead.native_session_id
+        and q.input->'teamReturnAuthorization'=${tx.json(delivery.authorization)}
+        and q.source='delegation' and q.state='succeeded'
+        and q.native_message_id is not null and q.native_receipt_id is not null
+      ${officialArtifacts(tx)}
+      where lead.id=${delivery.runId} and lead.organization_id=${host.organizationId}
+        and lead.person_id=${host.personId} and lead.vm_id=${host.vmId}
+        and lead.workspace_id=${delivery.workspaceId} and lead.thread_id=${delivery.threadId}
+        and lead.native_session_id=${delivery.nativeSessionId}
+        and lead.login_session_id=${delivery.loginSessionId}
+        and lead.source='prompt' and lead.state in ('succeeded','failed')
+        and lead.input->>'teamReturnDismissed' is distinct from 'true'
+        and ${latestPrivateObject(tx)}
+    ), existing as materialized (
+      select event.id,event.payload
+      from allrice_run_events event
+      where event.run_id=${delivery.runId} and event.organization_id=${host.organizationId}
+        and event.workspace_id=${delivery.workspaceId} and event.event_type='harness.native'
+        and event.payload->>'source'=${source}
+    ), added as (
+      insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
+      select ${host.organizationId},${delivery.workspaceId},${delivery.runId},
+        (select coalesce(max(sequence),-1) from allrice_run_events where run_id=${delivery.runId})
+          + row_number() over (order by candidate.version_id),
+        'harness.native',candidate.payload
+      from candidates candidate
+      where not exists (select from existing where existing.payload=candidate.payload)
+      returning id,payload
+    )
+    select events.id,c.member_id as "memberTaskId",c.file_name as "fileName",c.format
+    from candidates c join (
+      select * from existing union all select * from added
+    ) events on events.payload=c.payload
+    order by c.member_id,c.file_name,c.version_id`;
+  const references = new Map<string, DelegatedArtifactReference[]>();
+  for (const { memberTaskId, ...row } of rows) {
+    const reference = DelegatedArtifactReferenceSchema.parse({
+      kind: 'delegated-artifact',
+      ...row,
+    });
+    const previous = references.get(memberTaskId);
+    if (previous) previous.push(reference);
+    else references.set(memberTaskId, [reference]);
+  }
+  return references;
+}
+
+type Lookup =
+  | { referenceIds: readonly string[]; memberTaskIds?: never }
+  | { memberTaskIds: readonly string[]; referenceIds?: never };
+
+type ArtifactRow = {
+  id: string;
+  evidence: ArtifactEvidence;
+  returnRequestId: string;
+  returnTaskId: string;
+  fileName: string;
+  format: string;
+  key: string;
+  sizeBytes: string;
+  mediaType: string;
+  retentionUntil: Date | null;
+};
+
+function readArtifactRows(
+  tx: TransactionSql,
+  recipient: Recipient,
+  lookup: Lookup,
+  loginSessionId: string | undefined,
+  lock: boolean,
+) {
+  const {
+    organizationId,
+    personId,
+    vmId,
+    workspaceId,
+    threadId,
+    nativeSessionId,
+  } = recipient;
+  return tx<ArtifactRow[]>`
+    with refs as materialized (
+      select ref.id,ref.run_id,ref.payload
+      from allrice_run_events ref
+      where ref.organization_id=${organizationId} and ref.workspace_id=${workspaceId}
+        and ref.event_type='harness.native' and ref.payload->>'source'=${source}
+        and ref.payload->>'recipientThreadId'=${threadId}
+        ${
+          lookup.referenceIds
+            ? tx`and ref.id=any(${[...lookup.referenceIds]}::uuid[])`
+            : tx`and ref.run_id in (
+            select (member.input->'delegation'->>'runId')::uuid
+            from allrice_d_entry_task_queue member where member.id=any(${[...lookup.memberTaskIds]}::uuid[])
+              and member.organization_id=${organizationId} and member.person_id=${personId}
+              and member.vm_id=${vmId} and member.source='delegation' and member.state='succeeded'
+              and member.input->'delegation'->>'nativeSessionId'=${nativeSessionId}
+              and pg_input_is_valid(member.input->'delegation'->>'runId','uuid')
+          ) and ref.payload->>'memberTaskId'=any(${[...lookup.memberTaskIds]}::text[])`
+        }
+    )
+    select ref.id,ref.payload as evidence,receipt.request_id as "returnRequestId",
+      receipt.id as "returnTaskId",v.file_name as "fileName",v.format,
+      o.object_key as key,o.size_bytes as "sizeBytes",o.media_type as "mediaType",
+      o.retention_until as "retentionUntil"
+    from refs ref
+    join allrice_d_entry_task_queue lead on lead.id=ref.run_id
+      and lead.organization_id=${organizationId} and lead.person_id=${personId}
+      and lead.vm_id=${vmId} and lead.workspace_id=${workspaceId}
+      and lead.employee_instance_id=${recipient.employeeInstanceId} and lead.thread_id=${threadId}
+      and lead.native_session_id=${nativeSessionId} and lead.source='prompt'
+      and lead.state in ('succeeded','failed') and lead.native_receipt_id is not null
+      and lead.input->>'teamReturnDismissed' is distinct from 'true'
+    join allrice_sessions login on login.id=lead.login_session_id and login.user_id=lead.person_id
+      and login.revoked_at is null and login.expires_at>clock_timestamp()
+      ${loginSessionId ? tx`and login.id=${loginSessionId}` : tx``}
+    join allrice_d_entry_task_queue q on q.id=(ref.payload->>'memberTaskId')::uuid
+      and q.organization_id=lead.organization_id and q.person_id=lead.person_id and q.vm_id=lead.vm_id
+      and q.workspace_id<>lead.workspace_id and q.employee_instance_id<>lead.employee_instance_id
+      and q.login_session_id=lead.login_session_id and q.source='delegation' and q.state='succeeded'
+      and q.native_receipt_id is not null and q.native_message_id is not null
+      and q.input->'delegation'->>'runId'=lead.id::text
+      and q.input->'delegation'->>'nativeSessionId'=lead.native_session_id
+      and q.input ? 'teamReturnAuthorization'
+    join allrice_d_entry_task_queue receipt on receipt.organization_id=lead.organization_id
+      and receipt.person_id=lead.person_id and receipt.vm_id=lead.vm_id
+      and receipt.workspace_id=lead.workspace_id and receipt.employee_instance_id=lead.employee_instance_id
+      and receipt.thread_id=lead.thread_id and receipt.native_session_id=lead.native_session_id
+      and receipt.login_session_id=lead.login_session_id and receipt.source='delegation'
+      and receipt.state in ('running','succeeded','failed','cancelled')
+      and receipt.native_receipt_id is not null and receipt.native_message_id is not null
+      and receipt.input->>'teamReturnToLead'='true'
+      and receipt.input->'teamReturnAuthorization'=q.input->'teamReturnAuthorization'
+      and receipt.input->'delegation'->>'runId'=lead.id::text
+      and receipt.input->'delegation'->>'nativeSessionId'=lead.native_session_id
+      and receipt.input->'delegation'->>'callId'=receipt.request_id
+      and receipt.input->'teamReturnDisclosedMemberIds' ? q.id::text
+    join allrice_chat_sessions recipient_thread on recipient_thread.id=lead.thread_id
+      and recipient_thread.organization_id=lead.organization_id and recipient_thread.workspace_id=lead.workspace_id
+      and recipient_thread.owner_id=lead.person_id and recipient_thread.employee_instance_id=lead.employee_instance_id
+      and recipient_thread.visibility='private' and recipient_thread.archived_at is null
+      and recipient_thread.execution_generation='4.0'
+    join allrice_chat_sessions source_thread on source_thread.id=q.thread_id
+      and source_thread.organization_id=q.organization_id and source_thread.workspace_id=q.workspace_id
+      and source_thread.owner_id=q.person_id and source_thread.employee_instance_id=q.employee_instance_id
+      and source_thread.visibility='private' and source_thread.archived_at is null
+      and source_thread.execution_generation='4.0'
+    join allrice_d_entry_employee_sessions received on received.native_session_id=lead.native_session_id
+      and received.organization_id=lead.organization_id and received.person_id=lead.person_id
+      and received.workspace_id=lead.workspace_id and received.vm_id=lead.vm_id
+      and received.employee_instance_id=lead.employee_instance_id and received.thread_id=lead.thread_id
+      and received.parent_native_session_id is null
+    join allrice_d_entry_employee_sessions submitted on submitted.native_session_id=q.native_session_id
+      and submitted.organization_id=q.organization_id and submitted.person_id=q.person_id
+      and submitted.workspace_id=q.workspace_id and submitted.vm_id=q.vm_id
+      and submitted.employee_instance_id=q.employee_instance_id and submitted.thread_id=q.thread_id
+      and submitted.parent_native_session_id is null
+    ${officialArtifacts(tx)}
+    left join lateral (
+      select p.owner_id,p.organization_id,p.reference_source_id
+      from allrice_workbench_file_policies p
+      where p.object_id=o.id or (p.organization_id=v.organization_id and p.series_id=v.series_id)
+      order by p.object_id limit 1
+      ${lock ? tx`for share of p nowait` : tx``}
+    ) sharing on true
+    left join lateral (
+      select k.status from allrice_knowledge_sources k
+      where k.id=sharing.reference_source_id
+        and k.organization_id=sharing.organization_id and k.publication_kind is not null
+      ${lock ? tx`for share of k nowait` : tx``}
+    ) publication on true
+    where v.id=(ref.payload->>'versionId')::uuid and ref.payload=${evidence(tx)}
+      and (sharing.owner_id is null or (sharing.owner_id=o.owner_id and sharing.organization_id=o.organization_id))
+      and (publication.status is null or publication.status='active')
+      and ${currentDEntryDelegationEvidence(tx, recipient)}
+      and ${latestPrivateObject(tx)}
+    order by q.id,v.id,ref.id
+    ${lock ? tx`for share of login,lead,q,receipt,recipient_thread,source_thread,received,submitted,completed,a,v,o nowait` : tx``}`;
+}
+
+/** An address is resolved only at its receiving root. The durable evidence is
+ * checked against the live disclosure, recipient login, roster and version. */
+export async function readDEntryDelegatedArtifacts(
+  tx: TransactionSql,
+  recipient: Recipient,
+  lookup: Lookup,
+  options: {
+    loginSessionId?: string;
+    lock?: boolean;
+    signal?: AbortSignal;
+  } = {},
+) {
+  const { loginSessionId, lock, signal } = options;
+  if (!(lookup.referenceIds ?? lookup.memberTaskIds).length) return [];
+  signal?.throwIfAborted();
+  const discovered = await readArtifactRows(
+    tx,
+    recipient,
+    lookup,
+    loginSessionId,
+    false,
+  );
+  if (!discovered.length) return [];
+
+  if (lock) {
+    const workspaces = [
+      ...new Set(discovered.map(({ evidence }) => evidence.sourceWorkspaceId)),
+    ].sort();
+    // All native and Office version writers take storage quota first. Pin
+    // those same keys without waiting while the caller holds its own fences.
+    // A fresh snapshot below checks the series heads after acquiring them.
+    const writers = await tx<{ locked: boolean }[]>`
+      select pg_try_advisory_xact_lock_shared(
+        hashtextextended(${recipient.organizationId}::text || ':' || workspace_id::text, 42)) as locked
+      from unnest(${workspaces}::uuid[]) with ordinality as source(workspace_id, position)
+      order by position`;
+    if (writers.some(({ locked }) => !locked))
+      throw Object.assign(
+        new Error('Delegated artifact version is being published'),
+        {
+          code: '55P03',
+        },
+      );
+  }
+
+  const pinned = lock
+    ? await lockDEntryTeamEmployees(
+        tx,
+        recipient,
+        [
+          recipient.employeeInstanceId,
+          ...discovered.map(({ evidence }) => evidence.sourceEmployeeId),
+        ],
+        signal ?? AbortSignal.timeout(1_500),
+        true,
+      )
+    : undefined;
+  if (
+    pinned &&
+    pinned.get(recipient.employeeInstanceId)?.workspaceId !==
+      recipient.workspaceId
+  )
+    return [];
+  const epoch = await readDEntryTeamEpoch(tx, recipient, lock);
+  const rows = lock
+    ? await readArtifactRows(
+        tx,
+        recipient,
+        {
+          referenceIds: discovered.map(({ id }) => id),
+        },
+        loginSessionId,
+        true,
+      )
+    : discovered;
+  const { allowedIds } = await readDEntryActiveDelegationSessions(
+    tx,
+    recipient,
+    [
+      recipient.nativeSessionId,
+      ...rows.map(({ evidence }) => evidence.sourceNativeSessionId),
+    ],
+    signal,
+  );
+  const active = new Set(allowedIds);
+  if (!active.has(recipient.nativeSessionId) || !rows.length) return [];
+
+  const result = [];
+  for (const row of rows) {
+    const { evidence: binding } = row;
+    if (
+      binding.grantEpoch !== epoch ||
+      !active.has(binding.sourceNativeSessionId) ||
+      (pinned &&
+        pinned.get(binding.sourceEmployeeId)?.workspaceId !==
+          binding.sourceWorkspaceId) ||
+      row.returnRequestId !== dEntryTeamReturnRequestId(binding.issuerRunId) ||
+      (row.retentionUntil && row.retentionUntil.getTime() <= Date.now())
+    )
+      continue;
+    result.push({
+      reference: DelegatedArtifactReferenceSchema.parse({
+        kind: 'delegated-artifact',
+        id: row.id,
+        fileName: row.fileName,
+        format: row.format,
+      }),
+      evidence: binding,
+      returnTaskId: row.returnTaskId,
+      object: StorageObjectSchema.parse({
+        id: binding.objectId,
+        organizationId: binding.organizationId,
+        workspaceId: binding.sourceWorkspaceId,
+        ownerId: binding.personId,
+        key: row.key,
+        mediaType: row.mediaType,
+        sizeBytes: Number(row.sizeBytes),
+        checksum: binding.checksum,
+        retentionUntil: row.retentionUntil?.toISOString() ?? null,
+        deletedAt: null,
+        immutable: binding.immutable,
+      }),
+    });
+  }
+  signal?.throwIfAborted();
+  return result;
+}
+
+export async function requireDEntryDelegatedArtifacts(
+  tx: TransactionSql,
+  recipient: Recipient,
+  referenceIds: readonly string[],
+  options: Parameters<typeof readDEntryDelegatedArtifacts>[3],
+) {
+  const ids = [...new Set(referenceIds)];
+  const artifacts = await readDEntryDelegatedArtifacts(
+    tx,
+    recipient,
+    { referenceIds: ids },
+    options,
+  );
+  if (
+    new Set(artifacts.map(({ reference }) => reference.id)).size !== ids.length
+  )
+    throw new DataAccessError('authorization_denied');
+  return artifacts;
+}

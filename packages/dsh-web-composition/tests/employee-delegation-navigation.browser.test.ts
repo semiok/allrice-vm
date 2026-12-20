@@ -1,4 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import {
+  delegatedArtifactPreviewPath,
+  type DelegatedArtifactReference,
+} from '@allrice/contracts';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2298,6 +2302,22 @@ suite(
               const selects: unknown[] = [];
               const teamStatuses: number[] = [];
               let delegationRequests = 0;
+              const delivery: DelegatedArtifactReference = {
+                kind: 'delegated-artifact',
+                id: randomUUID(),
+                format: 'text',
+                fileName: '同事最终交付的跨工作区采购记录核对报告.txt',
+              };
+              const deliveryBytes = Buffer.from('独立交付预览：复核数量 42');
+              let deliveryReads = 0;
+              let deliveryRevoked = false;
+              const deliveryRequests: string[] = [];
+              if (mode === 'cardWorkspaceFallback') {
+                page.on('request', (request) => {
+                  if (/workspaceFiles|account\/rpc/u.test(request.url()))
+                    deliveryRequests.push(new URL(request.url()).pathname);
+                });
+              }
               const pageErrors: string[] = [];
               const failedHttp: string[] = [];
               if (roster) {
@@ -2627,12 +2647,76 @@ suite(
                                 ? 'running'
                                 : 'succeeded',
                             result: receiptMarkdown,
+                            ...(mode === 'cardWorkspaceFallback' &&
+                              !deliveryRevoked && {
+                                delegatedArtifacts: [delivery],
+                              }),
                           },
                         ],
                       },
                     });
                   },
                 );
+                if (mode === 'cardWorkspaceFallback')
+                  await page.route(
+                    '**/api/workspaceFiles/readBytes',
+                    async (route) => {
+                      const { rpcId, payload } = route.request().postDataJSON();
+                      const path = delegatedArtifactPreviewPath(delivery);
+                      expect(payload.args).toEqual({
+                        workspaceFileScopeId: first.nativeSessionId,
+                        path,
+                        options: {},
+                      });
+                      deliveryReads++;
+                      if (deliveryRevoked)
+                        return route.fulfill({
+                          json: {
+                            type: 'server-response',
+                            rpcId,
+                            result: {
+                              ok: false,
+                              error: {
+                                code: 'gateway/forbidden',
+                                message: 'Unavailable',
+                                details: {},
+                              },
+                            },
+                          },
+                        });
+                      const body = new FormData();
+                      body.set(
+                        'bytes-0',
+                        new Blob([new Uint8Array(deliveryBytes)]),
+                      );
+                      body.set(
+                        'metadata',
+                        JSON.stringify({
+                          type: 'server-response',
+                          rpcId,
+                          result: {
+                            ok: true,
+                            value: {
+                              absolutePath: path,
+                              version: delivery.id,
+                              bytes: deliveryBytes.byteLength,
+                              offset: 0,
+                              data: null,
+                              eof: true,
+                            },
+                          },
+                          attachments: [
+                            { path: ['data'], codec: 'bytes', part: 'bytes-0' },
+                          ],
+                        }),
+                      );
+                      const response = new Response(body);
+                      return route.fulfill({
+                        contentType: response.headers.get('content-type')!,
+                        body: Buffer.from(await response.arrayBuffer()),
+                      });
+                    },
+                  );
                 await page.route(
                   '**/api/v1/d-entry/account/rpc',
                   async (route) => {
@@ -3145,6 +3229,72 @@ suite(
                   } else {
                     const main = page.url();
                     await firstComposer.fill('继续保留主会话草稿');
+                    const receipt = page.locator(
+                      `[data-delegation-receipt="${delegationId}"]`,
+                    );
+                    const preview = receipt.getByRole('button', {
+                      name: '预览 ' + delivery.fileName,
+                      exact: true,
+                    });
+                    const summary = receipt.getByRole('button', {
+                      name: /^团队任务/,
+                    });
+                    const beforeExpansion = delegationRequests;
+                    await summary.click();
+                    await preview.waitFor();
+                    expect(delegationRequests).toBe(beforeExpansion + 1);
+                    expect(deliveryReads).toBe(0);
+                    await preview.click();
+                    const contents = page.getByText(deliveryBytes.toString(), {
+                      exact: true,
+                    });
+                    await contents.waitFor().catch(async (cause: unknown) => {
+                      throw Error(
+                        JSON.stringify({
+                          deliveryReads,
+                          deliveryRequests,
+                          pageErrors,
+                          view: (
+                            await page.locator('body').ariaSnapshot()
+                          ).slice(0, 4800),
+                        }),
+                        { cause },
+                      );
+                    });
+                    expect(deliveryReads).toBe(1);
+                    expect(page.url()).toBe(main);
+                    const tab = page.getByRole('tab', {
+                      name: delivery.fileName + ' 关闭',
+                      exact: true,
+                    });
+                    const position = async () =>
+                      (await tab.boundingBox())?.x ?? Infinity;
+                    await expect.poll(position).toBeGreaterThan(200);
+                    await page.setViewportSize({ width: 390, height: 900 });
+                    await contents.waitFor();
+                    await expect.poll(position).toBeLessThan(100);
+                    await page.setViewportSize({ width: 1440, height: 900 });
+                    await expect.poll(position).toBeGreaterThan(200);
+                    deliveryRevoked = true;
+                    const close = tab.getByRole('button', {
+                      name: '关闭',
+                      exact: true,
+                    });
+                    const beforeReopen = deliveryReads;
+                    const beforeWithdrawal = delegationRequests;
+                    await close.click();
+                    await contents.waitFor({ state: 'hidden' });
+                    await preview.click();
+                    await page
+                      .getByText('此交付物已无法查看。', { exact: true })
+                      .waitFor();
+                    expect(await contents.count()).toBe(0);
+                    expect(deliveryReads).toBe(beforeReopen + 1);
+                    await preview.waitFor({ state: 'hidden' });
+                    await expect
+                      .poll(() => delegationRequests)
+                      .toBe(beforeWithdrawal + 1);
+                    await close.click();
                     await link.click();
                     await page
                       .getByText('当前工作区无法在右侧打开这段会话。', {

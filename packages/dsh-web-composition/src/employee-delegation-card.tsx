@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
+import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import {
   Button,
   DisclosureRow,
@@ -12,6 +13,9 @@ import { Button as WorkbenchButton } from '@allrice/ui/workbench';
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client';
 import {
   DEntryDelegationToolName,
+  DelegatedArtifactReferenceSchema,
+  delegatedArtifactPreviewPath,
+  type DelegatedArtifactReference,
   UuidSchema,
   type DEntryDelegationStatus,
   type DEntrySelectionInput,
@@ -24,6 +28,12 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { AssistantMarkdown } from '../../../apps/web/app/chatflow/assistant-markdown';
+import { fileToBase64 } from '../../../apps/web/app/chatflow/chatflow-utils';
+import { NativeDocumentPreview } from '../../../apps/web/app/chatflow/native-document-preview';
+import { DocumentPreviewLoading } from '../../../apps/web/app/chatflow/document-preview-controls';
+import { StatusNotice } from '../../../apps/web/app/chatflow/workbench-panel-alert';
+import type { ArtifactPreview } from '../../../apps/web/lib/chatflow/workbench-model';
+import { EmployeePanelSurface } from './employee-panel-surface';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
@@ -70,6 +80,63 @@ export type DelegationReader = ((
     signal: AbortSignal,
   ): Promise<void>;
 };
+
+const artifactTab = 'allrice-delegated-artifact';
+const artifactResource = 'dsh-resource://' + artifactTab + '/';
+
+function artifactAddress(
+  taskId: string,
+  { id, fileName, format }: DelegatedArtifactReference,
+) {
+  return (
+    artifactResource +
+    [taskId, id, format, fileName].map(encodeURIComponent).join('/')
+  );
+}
+
+function readArtifactAddress(address: string) {
+  if (!address.startsWith(artifactResource)) return;
+  try {
+    const [task, id, format, fileName, ...remaining] = address
+      .slice(artifactResource.length)
+      .split('/')
+      .map(decodeURIComponent);
+    const taskId = UuidSchema.safeParse(task);
+    const reference = DelegatedArtifactReferenceSchema.safeParse({
+      kind: 'delegated-artifact',
+      id,
+      format,
+      fileName,
+    });
+    if (remaining.length || !taskId.success || !reference.success) return;
+    return { taskId: taskId.data, reference: reference.data };
+  } catch {
+    return undefined;
+  }
+}
+
+async function delegatedDocumentPreview(
+  reference: DelegatedArtifactReference,
+  bytes: Uint8Array,
+): Promise<ArtifactPreview> {
+  const { format, fileName } = reference;
+  if (format === 'text' || format === 'markdown' || format === 'json')
+    return {
+      kind: 'text',
+      mediaType: 'text/plain',
+      eof: true,
+      text: new TextDecoder('utf-8', { fatal: true }).decode(bytes),
+    };
+
+  const base64 = await fileToBase64(
+    new File([new Uint8Array(bytes)], fileName),
+  );
+  if (format === 'xlsx') return { kind: 'spreadsheet', format, base64 };
+  if (format === 'html') return { kind: 'html', base64 };
+  if (format === 'png' || format === 'jpeg' || format === 'webp')
+    return { kind: 'image', mediaType: `image/${format}`, base64 };
+  return { kind: 'pdf', base64, converted: format !== 'pdf' };
+}
 
 type ConversationNotice = 'workspace' | 'unavailable';
 type Disclosure = ReturnType<ToolCallViewProps['useDisclosure']>;
@@ -156,6 +223,166 @@ export function bindEmployeeDelegationCard(
     employeeName(target: DEntryDelegationStatus): string | undefined;
   },
 ) {
+  const { selection } = directory;
+  const artifactWithdrawals = new EventTarget();
+
+  function ArtifactPreviewTab({
+    sessionId,
+    useTabInfo,
+    previewContext,
+  }: PropsRuntime<'sidebar.right.pane.tab'> & { previewContext: Context }) {
+    const { tab } = useTabInfo();
+    const address = tab.contentId;
+    const parsed = readArtifactAddress(address);
+    const taskId = parsed?.taskId;
+    const format = parsed?.reference.format;
+    const fileName = parsed?.reference.fileName;
+    const owner = useSyncExternalStore(
+      selection.subscribe,
+      selection.getSnapshot,
+      () => null,
+    );
+    const grant = useSyncExternalStore(
+      read.subscribe ?? subscribeNothing,
+      () => (taskId ? read.getSnapshot?.(taskId) : undefined),
+    );
+    const [retry, setRetry] = useState(0);
+    const [loaded, setLoaded] = useState<{
+      address: string;
+      owner: EmployeeAccountActiveRoot;
+      grant: AbortSignal | undefined;
+      visit: number;
+      view?: ArtifactPreview;
+      failure?: 'denied' | 'temporary';
+    }>();
+    const visit = tab.navigation.revision;
+    const visible = tab.visible;
+    useEffect(() => {
+      const issued = readArtifactAddress(address);
+      if (
+        !issued ||
+        !owner ||
+        !visible ||
+        owner.root.target.nativeSessionId !== sessionId
+      )
+        return;
+      const { reference } = issued;
+      const stop = new AbortController();
+      const active = AbortSignal.any([
+        stop.signal,
+        lifetime,
+        owner.signal,
+        owner.root.signal,
+        tab.signal,
+        ...(grant ? [grant] : []),
+      ]);
+      const key = { address, owner, grant, visit };
+      const isCurrent = () =>
+        !active.aborted && selection.getSnapshot() === owner;
+      const clear = () =>
+        setLoaded((current) =>
+          current?.owner === owner ? undefined : current,
+        );
+      active.addEventListener('abort', clear, { once: true });
+      if (reference.format !== 'zip' && !active.aborted) {
+        void (async () => {
+          const reply = await previewContext.remote.workspaceFiles.readBytes(
+            sessionId,
+            delegatedArtifactPreviewPath(reference),
+            {},
+            active,
+          );
+          if (!reply.ok) throw reply.error;
+          if (
+            reply.value.version !== reference.id ||
+            reply.value.absolutePath !==
+              delegatedArtifactPreviewPath(reference) ||
+            !reply.value.eof
+          )
+            throw Error('Delegated preview changed');
+          const view = await delegatedDocumentPreview(
+            reference,
+            reply.value.data,
+          );
+          if (isCurrent()) setLoaded({ ...key, view });
+        })().catch((error: unknown) => {
+          if (!isCurrent()) return;
+          const denied = sessionHistoryDenied(error);
+          if (denied)
+            artifactWithdrawals.dispatchEvent(
+              new CustomEvent(issued.taskId, { detail: { owner } }),
+            );
+          setLoaded({ ...key, failure: denied ? 'denied' : 'temporary' });
+        });
+      }
+      return () => {
+        active.removeEventListener('abort', clear);
+        stop.abort();
+        clear();
+      };
+    }, [
+      address,
+      grant,
+      owner,
+      previewContext,
+      retry,
+      sessionId,
+      tab.signal,
+      visible,
+      visit,
+    ]);
+
+    if (
+      !visible ||
+      !fileName ||
+      !owner ||
+      lifetime.aborted ||
+      owner.signal.aborted ||
+      owner.root.signal.aborted ||
+      tab.signal.aborted ||
+      grant?.aborted ||
+      owner.root.target.nativeSessionId !== sessionId
+    )
+      return null;
+    const content =
+      loaded?.address === address &&
+      loaded.owner === owner &&
+      loaded.grant === grant &&
+      loaded.visit === visit
+        ? loaded
+        : undefined;
+    return (
+      <EmployeePanelSurface part="body">
+        {format === 'zip' ? (
+          <StatusNotice>此文件不支持预览。</StatusNotice>
+        ) : content?.view ? (
+          <NativeDocumentPreview preview={content.view} fileName={fileName} />
+        ) : content?.failure ? (
+          <StatusNotice tone="danger">
+            {content.failure === 'denied'
+              ? '此交付物已无法查看。'
+              : '暂时无法预览交付物。'}
+            {content.failure === 'temporary' && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setLoaded(undefined);
+                  setRetry((value) => value + 1);
+                }}
+              >
+                重试
+              </Button>
+            )}
+          </StatusNotice>
+        ) : (
+          <DocumentPreviewLoading label="正在读取交付物…" />
+        )}
+      </EmployeePanelSurface>
+    );
+  }
+
   function Receipt({ id, disclosure }: { id: string; disclosure: Disclosure }) {
     const { selection } = directory;
     const owner = useSyncExternalStore(
@@ -174,7 +401,9 @@ export function bindEmployeeDelegationCard(
       read.subscribe ?? subscribeNothing,
       () => read.getSnapshot?.(id),
     );
+    const [artifactRevision, refreshArtifacts] = useState(0);
     const [receipt, setReceipt] = useState<{
+      artifactRevision: number;
       status: DEntryDelegationStatus;
       grant?: AbortSignal;
       observation: AbortSignal | undefined;
@@ -242,6 +471,15 @@ export function bindEmployeeDelegationCard(
         setReceipt(undefined);
         setFailure({ kind: 'denied', observation });
       };
+      const refreshOnWithdrawal = (event: Event) => {
+        if (
+          currentAuthority() &&
+          event instanceof CustomEvent &&
+          event.detail.owner === source
+        )
+          refreshArtifacts((revision) => revision + 1);
+      };
+      artifactWithdrawals.addEventListener(id, refreshOnWithdrawal);
       active.addEventListener('abort', clear, { once: true });
       const offSelection = selection.subscribe(() => {
         if (
@@ -255,6 +493,7 @@ export function bindEmployeeDelegationCard(
         receiptGrant = read.holdTarget?.(latest, active);
         if (receiptGrant)
           setReceipt({
+            artifactRevision,
             status: latest,
             grant: receiptGrant,
             observation,
@@ -271,6 +510,7 @@ export function bindEmployeeDelegationCard(
           latest = current;
           receiptGrant = read.holdTarget?.(current, active) ?? receiptGrant;
           setReceipt({
+            artifactRevision,
             status: current,
             grant: receiptGrant,
             observation,
@@ -296,11 +536,12 @@ export function bindEmployeeDelegationCard(
       return () => {
         off();
         offSelection();
+        artifactWithdrawals.removeEventListener(id, refreshOnWithdrawal);
         active.removeEventListener('abort', clear);
         stop.abort();
         window.clearTimeout(timer);
       };
-    }, [id, observation, owner, readerDirectory, selection]);
+    }, [artifactRevision, id, observation, owner, readerDirectory, selection]);
 
     useEffect(() => {
       if (!currentReceipt || visible) return;
@@ -393,7 +634,10 @@ export function bindEmployeeDelegationCard(
         : !visible && issue === 'temporary'
           ? (['暂时无法查看委派', 'warning'] as const)
           : labels[visible?.state ?? 'queued'];
-    const expandable = !!visible?.result;
+    const files = visible?.delegatedArtifacts ?? [];
+    const artifacts =
+      currentReceipt?.artifactRevision === artifactRevision ? files : [];
+    const expandable = !!visible?.result || files.length > 0;
     return (
       <div className={css.receipt} data-delegation-receipt={id}>
         <DisclosureRow
@@ -401,7 +645,11 @@ export function bindEmployeeDelegationCard(
           title={name ? `${name} · 团队任务` : '团队任务'}
           open={expandable && disclosure.expanded}
           expandable={expandable}
-          onToggle={disclosure.toggle}
+          onToggle={() => {
+            if (!disclosure.expanded && files.length)
+              refreshArtifacts((revision) => revision + 1);
+            disclosure.toggle();
+          }}
           running={dot === 'ongoing'}
           expandOnRowClick
           keepContentWhenOpen
@@ -429,6 +677,38 @@ export function bindEmployeeDelegationCard(
                 text={visible.result}
                 allowRemoteImages={false}
               />
+            </div>
+          )}
+          {artifacts.length > 0 && (
+            <div className={css.markdown}>
+              {artifacts.map((artifact) => (
+                <Button
+                  key={artifact.id}
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  title={artifact.fileName}
+                  aria-label={`预览 ${artifact.fileName}`}
+                  style={{ maxInlineSize: '100%' }}
+                  onClick={() => {
+                    if (
+                      owner &&
+                      selection.getSnapshot() === owner &&
+                      !owner.signal.aborted &&
+                      !currentReceipt?.grant?.aborted &&
+                      canShow(visible!)
+                    )
+                      ctx.sidebarRight.openResource(
+                        artifactAddress(id, artifact),
+                        {
+                          destination: 'sidebar',
+                        },
+                      );
+                  }}
+                >
+                  <span className={css.title}>{artifact.fileName}</span>
+                </Button>
+              ))}
             </div>
           )}
         </DisclosureRow>
@@ -509,6 +789,31 @@ export function bindEmployeeDelegationCard(
       ? status('委派未受理', 'error')
       : status('已查询可委派的同事', 'done');
   }
+
+  ctx.inject(
+    ['sidebarRightTabs', 'sidebarRight', 'remote.workspaceFiles'],
+    (scope) => {
+      scope.effect(() =>
+        scope.sidebarRightTabs.register({
+          id: artifactTab,
+          kind: artifactTab,
+          patterns: [artifactResource + '[\\s\\S]+'],
+          priority: 'extension',
+          canOpen: (address) => Boolean(readArtifactAddress(address)),
+          title: (address) =>
+            readArtifactAddress(address)?.reference.fileName ?? '交付物',
+        }),
+      );
+      scope.slots.inject('sidebar.right.pane.tab', () =>
+        scope.slots.register(
+          { name: 'sidebar.right.pane.tab', key: artifactTab },
+          (props: PropsRuntime<'sidebar.right.pane.tab'>) => (
+            <ArtifactPreviewTab {...props} previewContext={scope} />
+          ),
+        ),
+      );
+    },
+  );
 
   ctx.slots.inject('tool.call.toolview', () =>
     ctx.slots.register(

@@ -4,6 +4,7 @@ import type {
   DEntryGoalMutation,
   DEntryAccountHostKey,
   RequestContext,
+  StorageObject,
 } from '@allrice/contracts';
 import {
   assertDEntryA2WriteOpen,
@@ -15,13 +16,16 @@ import {
   withDEntryBusinessAuthority,
   type DEntryAccountPublicationSource,
 } from '@allrice/database';
+import { LocalStorageAdapter } from '@allrice/storage';
 import { createDEntryEmployeeSessionGate } from '@allrice/d-entry-principal/policy';
 import { createLinkedAbortSignal } from '@allrice/person-vm';
 import type { BusinessTransaction } from '../../person-vm/production-dentry-business.js';
 import type { StageAAccountControlPort } from '../account-runtime.js';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
 import {
+  accountDelegatedPreviewAddress,
   accountPreviewPath,
+  readAccountDelegatedPreview,
   assertAccountPreviewBaseFile,
   type AccountPreviewRequest,
 } from '../account-workspace-preview.js';
@@ -154,6 +158,12 @@ export function createAccountHostDocument(
     ): Promise<
       ReturnType<typeof accountPreviewPath> & {
         sources?: DEntryAccountPublicationSource[];
+        delegated?: {
+          object: StorageObject;
+          address: NonNullable<
+            ReturnType<typeof accountDelegatedPreviewAddress>
+          >;
+        };
       }
     > => {
       assertContext(context);
@@ -191,31 +201,48 @@ export function createAccountHostDocument(
           )
             throw denied();
           const { binding: session } = origin;
-          const result = accountPreviewPath(
-            session.cwd,
+          const address = accountDelegatedPreviewAddress(
             request.path,
             request.baseFile,
           );
-          const employeeId = result.relative.split('/')[0]!;
+          const path = address
+            ? { absolute: request.path, relative: '' }
+            : accountPreviewPath(session.cwd, request.path, request.baseFile);
+          const employeeId = address
+            ? session.employeeInstanceId
+            : path.relative.split('/')[0]!;
           const employeeIds =
             employeeId === session.employeeInstanceId
               ? [session.employeeInstanceId]
               : [session.employeeInstanceId, employeeId].sort();
-          const { sources } = await authorizeDEntryAccountPreviewTransaction(
-            tx,
-            {
-              organizationId: session.organizationId,
-              workspaceId: session.workspaceId,
-              personId: session.personId,
-              loginSessionId: context.sessionId!,
-              rootEmployeeInstanceId: session.employeeInstanceId,
-              rootThreadId: session.threadId,
-              rootNativeSessionId: session.nativeSessionId,
-              employeeIds,
-            },
-            read.signal,
-          );
-          return { ...result, sources };
+          const { sources, object } =
+            await authorizeDEntryAccountPreviewTransaction(
+              tx,
+              {
+                organizationId: session.organizationId,
+                workspaceId: session.workspaceId,
+                personId: session.personId,
+                loginSessionId: context.sessionId!,
+                rootEmployeeInstanceId: session.employeeInstanceId,
+                rootThreadId: session.threadId,
+                rootNativeSessionId: session.nativeSessionId,
+                employeeIds,
+                ...(address && {
+                  delegatedArtifact: {
+                    vmId: session.vmId,
+                    referenceId: address.id,
+                    format: address.format,
+                  },
+                }),
+              },
+              read.signal,
+            );
+          if (address && !object) throw denied();
+          return {
+            ...path,
+            sources,
+            ...(object && address && { delegated: { object, address } }),
+          };
         },
       );
     };
@@ -439,6 +466,30 @@ export function createAccountHostDocument(
           signal,
         );
         if (path.sources) options?.onAuthorized?.(path.sources);
+        if (path.delegated) {
+          const { address, object } = path.delegated;
+          const storage = new LocalStorageAdapter(
+            process.env.ALLRICE_STORAGE_ROOT ?? '.local/storage',
+          );
+          const data = await readAccountDelegatedPreview(
+            request,
+            address,
+            object,
+            storage,
+            signal,
+          );
+          if (options?.verifyAfterRead !== false) {
+            const after = await authorizePreview(
+              context,
+              rootSessionId,
+              request,
+              signal,
+            );
+            if (after.delegated?.object.checksum !== object.checksum)
+              throw denied();
+          }
+          return { absolutePath: path.absolute, data };
+        }
         const read = (
           relative: string,
           mode: AccountPreviewRequest['mode'],

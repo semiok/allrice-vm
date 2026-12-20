@@ -14,6 +14,7 @@ import {
   type DEntryDelegationToolInputSchema,
   DEntryTeamReturnAuthorizationSchema,
   type DEntryDelegationStatus,
+  type DelegatedArtifactReference,
   type DEntryTeamReturnAuthorization,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionBinding,
@@ -38,6 +39,8 @@ import {
   readCurrentWorkspaceWriteContext,
   readDEntryActiveDelegationSessions,
   readDEntryDelegationRoots,
+  readDEntryDelegatedArtifacts,
+  recordDEntryDelegatedArtifactReferences,
   readDEntryEmployeeSessionOrigin,
   readPersonAutomationRoster,
   requireDEntryNativeIdentity,
@@ -706,6 +709,35 @@ export async function readAccountDelegationStatuses(
       } else resolved.set(task.id, { kind: 'ok', result: view.value });
     }
   }
+  const crossWorkspace = rows.flatMap(({ task, recipient, issuer }) =>
+    typeof request !== 'string' &&
+    task.state === 'succeeded' &&
+    recipient.workspaceId !== issuer.workspaceId &&
+    resolved.get(task.id)?.kind === 'ok'
+      ? [task.id]
+      : [],
+  );
+  const delegated = new Map<string, DelegatedArtifactReference[]>();
+  if (crossWorkspace.length) {
+    const issuer = rows[0]!.issuer;
+    const artifacts = await withDatabaseShortRead(
+      signal,
+      (tx, active) =>
+        readDEntryDelegatedArtifacts(
+          tx,
+          { ...host, ...issuer },
+          { memberTaskIds: crossWorkspace },
+          { loginSessionId: context.sessionId, signal: active },
+        ),
+      getDatabase(),
+      { repeatableRead: true },
+    );
+    for (const { reference, evidence } of artifacts) {
+      const refs = delegated.get(evidence.memberTaskId);
+      if (refs) refs.push(reference);
+      else delegated.set(evidence.memberTaskId, [reference]);
+    }
+  }
   for (const { task, issuer, recipient } of rows) {
     const entry = resolved.get(task.id);
     if (!entry || entry.kind === 'dropped') continue;
@@ -723,6 +755,9 @@ export async function readAccountDelegationStatuses(
       employeeInstanceId: task.employee_instance_id,
       threadId: task.thread_id,
       ...(entry.result !== null && { result: entry.result }),
+      ...(delegated.has(task.id) && {
+        delegatedArtifacts: delegated.get(task.id),
+      }),
     });
     roots.set(issuer.threadId, issuer);
     roots.set(recipient.threadId, recipient);
@@ -871,15 +906,66 @@ export async function resolveAccountTeamReturn(
       else authorized.delete(memberId);
     }
   }
+  const crossWorkspace = [...authorized.values()].filter(
+    ({ member }) =>
+      member.state === 'succeeded' &&
+      member.workspaceId !== delivery.workspaceId,
+  );
+  const references = crossWorkspace.length
+    ? await getDatabase().begin(async (tx) => {
+        await tx`set local lock_timeout = '500ms'`;
+        await tx`set local statement_timeout = '1500ms'`;
+        await assertHost?.(signal, tx);
+        if (
+          !(await readContentPrincipal(context, tx, true))?.writable ||
+          !(await matchesDEntryTeamAuthorization(
+            tx,
+            { ...host, ...delivery },
+            authorization,
+            true,
+          ))
+        )
+          throw denied();
+        const employees = await lockDEntryTeamEmployees(
+          tx,
+          host,
+          crossWorkspace.map(({ member }) => member.employeeInstanceId),
+          signal,
+          true,
+        );
+        const { allowedIds } = await readDEntryActiveDelegationSessions(
+          tx,
+          host,
+          crossWorkspace.map(({ member }) => member.nativeSessionId),
+          signal,
+        );
+        const allowed = new Set(allowedIds);
+        return recordDEntryDelegatedArtifactReferences(
+          tx,
+          host,
+          delivery,
+          crossWorkspace.flatMap(({ member }) =>
+            employees.get(member.employeeInstanceId)?.workspaceId ===
+              member.workspaceId && allowed.has(member.nativeSessionId)
+              ? [member.id]
+              : [],
+          ),
+        );
+      })
+    : new Map<string, DelegatedArtifactReference[]>();
   const results = delivery.members.map(({ id }) => {
     const value = authorized.get(id);
-    if (!value) return { status: 'unavailable', result: null };
+    if (!value)
+      return { memberId: undefined, status: 'unavailable', result: null };
     return {
       memberId: id,
       employee: value.root.employeeName,
       status: value.member.state,
       result: resultsByMember.get(id) ?? null,
       task: value.member.description,
+      ...(references.has(id) && {
+        delegatedArtifactIds: references.get(id)!.map(({ id }) => id),
+      }),
       threadId: value.root.threadId,
     };
   });

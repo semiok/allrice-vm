@@ -13,6 +13,8 @@ import {
 import type { DEntryToolOperationClaim } from './d-entry-tool-operation-claim.ts';
 import { RuntimePolicyError } from './runtime-policy-digest.ts';
 import { z } from 'zod';
+import { isDeepStrictEqual } from 'node:util';
+import { readDEntryDelegatedArtifacts } from './team-task/delegated-artifacts.ts';
 
 const queuedContent = z.object({
   request: z.object({
@@ -43,8 +45,10 @@ async function readRunInputSource(
   // A disclosed member's published delivery is useable in the return only
   // within this workspace. The Team authority has pinned these roots.
   if (teamReturn?.memberIds.length) {
-    const [member] = await tx<{ thread_id: string; run_id: string }[]>`
-      select q.thread_id,q.id as run_id from allrice_d_entry_task_queue q
+    const [member] = await tx<
+      { thread_id: string; run_id: string; version_id: string }[]
+    >`
+      select q.thread_id,q.id as run_id,v.id as version_id from allrice_d_entry_task_queue q
       join allrice_workbench_artifacts a on a.run_id=q.id
         and a.organization_id=q.organization_id and a.workspace_id=q.workspace_id and a.owner_id=q.person_id
       join allrice_deliverable_versions v on v.id=a.version_id and v.session_id=q.thread_id
@@ -66,19 +70,25 @@ async function readRunInputSource(
         ),
         threadId: member.thread_id,
         artifactRunId: member.run_id,
+        versionId: member.version_id,
       };
   }
   const object = await readDEntryOperationInputFile(tx, session, input);
   const [output] = await tx<
-    { run_id: string }[]
-  >`select a.run_id from allrice_workbench_artifacts a
+    { run_id: string; version_id: string }[]
+  >`select a.run_id,v.id as version_id from allrice_workbench_artifacts a
     join allrice_deliverable_versions v on v.id=a.version_id and v.session_id=${session.threadId}
       and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id and v.owner_id=a.owner_id
     where a.run_id=any(${[runId, inputRunId]}::uuid[]) and a.organization_id=${session.organizationId}
       and a.workspace_id=${session.workspaceId} and a.owner_id=${session.personId}
       and v.object_id=${object.id} for share of a,v`;
   if (output)
-    return { object, threadId: session.threadId, artifactRunId: output.run_id };
+    return {
+      object,
+      threadId: session.threadId,
+      artifactRunId: output.run_id,
+      versionId: output.version_id,
+    };
   const [task] = await tx<
     { input: unknown; native_message_id: string | null }[]
   >`select input,native_message_id from allrice_d_entry_task_queue
@@ -125,6 +135,56 @@ async function readRunInputSource(
   return { object, threadId: session.threadId, artifactRunId: null };
 }
 
+/** Only the governed Team document tool may use an address from the relay.
+ * The legacy UUID parameter remains the wire slot for both input types. */
+export async function readDEntryVocationalDocumentFile(
+  tx: TransactionSql,
+  runId: string,
+  claim: Pick<
+    DEntryToolOperationClaim,
+    'session' | 'taskId' | 'taskClaimId' | 'teamReturn' | 'loginSessionId'
+  >,
+  input: { objectId: string; checksum?: string },
+) {
+  try {
+    return {
+      ...(await readRunInputSource(tx, runId, claim, input)),
+      delegated: undefined,
+    };
+  } catch (error) {
+    if (
+      !(error instanceof RuntimePolicyError) ||
+      error.code !== 'cloud_input_not_authorized' ||
+      !claim.teamReturn ||
+      claim.session.parentNativeSessionId !== null
+    )
+      throw error;
+    const [artifact] = await readDEntryDelegatedArtifacts(
+      tx,
+      claim.session,
+      { referenceIds: [UuidSchema.parse(input.objectId)] },
+      { loginSessionId: claim.loginSessionId, lock: true },
+    );
+    if (!artifact) throw error;
+    const { evidence, object } = artifact;
+    if (
+      artifact.returnTaskId !== claim.taskId ||
+      evidence.issuerRunId !== claim.teamReturn.issuer.runId ||
+      evidence.grantEpoch !== claim.teamReturn.authorization.grantEpoch ||
+      !claim.teamReturn.memberIds.includes(evidence.memberTaskId) ||
+      (input.checksum !== undefined && input.checksum !== object.checksum)
+    )
+      throw error;
+    return {
+      object,
+      threadId: evidence.sourceThreadId,
+      artifactRunId: evidence.artifactRunId,
+      versionId: evidence.versionId,
+      delegated: artifact,
+    };
+  }
+}
+
 const returnFileSource = {
   source: 'dsh-native-tool-operation-v1',
   kind: 'return-document',
@@ -135,7 +195,7 @@ const returnFileSource = {
 export function recordDEntryReturnFileProof(
   tx: TransactionSql,
   action: DEntryDataAction,
-  input: { objectId: string; checksum: string },
+  input: { objectId: string; checksum?: string; delegatedReference?: true },
 ) {
   const { runId, claim } = action;
   if (!claim.teamReturn)
@@ -147,7 +207,14 @@ export function recordDEntryReturnFileProof(
     action,
     'workspace.document.read',
     async () => {
-      const source = await readRunInputSource(tx, runId, claim, input);
+      const source = await readDEntryVocationalDocumentFile(
+        tx,
+        runId,
+        claim,
+        input,
+      );
+      if (Boolean(source.delegated) !== Boolean(input.delegatedReference))
+        throw new RuntimePolicyError('cloud_input_not_authorized');
       const [receipt] = await tx<{ id: string }[]>`
       insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
       select ${organizationId},${workspaceId},${runId},coalesce(max(sequence)+1,0),'harness.native',
@@ -159,7 +226,13 @@ export function recordDEntryReturnFileProof(
           objectId: source.object.id,
           checksum: source.object.checksum,
           fileThreadId: source.threadId,
+          sourceWorkspaceId: source.object.workspaceId,
           artifactRunId: source.artifactRunId,
+          ...('versionId' in source && { versionId: source.versionId }),
+          ...(source.delegated && {
+            referenceId: source.delegated.reference.id,
+            delegated: source.delegated.evidence,
+          }),
           witnessId: claim.witnessId,
         })}
       from allrice_run_events where run_id=${runId} returning id`;
@@ -178,7 +251,9 @@ export async function readDEntryReturnFileProofs(
   lock = false,
 ) {
   if (!ids.length || session.parentNativeSessionId !== null) return [];
-  const rows = await tx<{ id: string }[]>`
+  const rows = await tx<
+    { id: string; referenceId: string | null; delegated: unknown }[]
+  >`
     with proofs as materialized (
       select event.id,event.organization_id,event.workspace_id,event.payload
       from allrice_run_events event
@@ -191,7 +266,7 @@ export async function readDEntryReturnFileProofs(
           threadId: session.threadId,
           nativeSessionId: session.nativeSessionId,
         })}
-    )
+    ), same_workspace as (
     select event.id from proofs event
     join allrice_storage_objects o on o.id=(event.payload->>'objectId')::uuid
       and o.organization_id=event.organization_id and o.workspace_id=event.workspace_id
@@ -201,7 +276,10 @@ export async function readDEntryReturnFileProofs(
     join allrice_chat_sessions s on s.id=(event.payload->>'fileThreadId')::uuid
       and s.organization_id=o.organization_id and s.workspace_id=o.workspace_id
       and s.owner_id=o.owner_id and s.archived_at is null and s.execution_generation='4.0'
-    where (
+    where event.payload->>'referenceId' is null
+      and (event.payload->>'sourceWorkspaceId' is null
+        or event.payload->>'sourceWorkspaceId'=event.workspace_id::text)
+      and (
         (event.payload->>'artifactRunId' is null and o.category='uploads' and exists (
           select 1 from allrice_file_references f where f.object_id=o.id and f.session_id=s.id
             and f.organization_id=o.organization_id and f.workspace_id=o.workspace_id and f.owner_id=o.owner_id
@@ -211,6 +289,7 @@ export async function readDEntryReturnFileProofs(
           where v.object_id=o.id and v.session_id=s.id and v.owner_id=o.owner_id
             and v.organization_id=o.organization_id and v.workspace_id=o.workspace_id
             and v.platform_test_run_id is null
+            and (event.payload->>'versionId' is null or v.id::text=event.payload->>'versionId')
             and (event.payload->>'artifactRunId' is null or exists (
               select 1 from allrice_workbench_artifacts a where a.version_id=v.id
                 and a.run_id=(event.payload->>'artifactRunId')::uuid
@@ -222,8 +301,31 @@ export async function readDEntryReturnFileProofs(
       and not exists(select 1 from allrice_knowledge_revisions r where r.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
       and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
-    order by o.id,event.id ${lock ? tx`for share of o,s` : tx``}`;
-  return rows.map(({ id }) => id);
+    order by o.id,event.id ${lock ? tx`for share of o,s` : tx``}
+    )
+    select id,null::text as "referenceId",null::jsonb as delegated from same_workspace
+    union all
+    select id,payload->>'referenceId',payload->'delegated' from proofs
+    where pg_input_is_valid(payload->>'referenceId','uuid')`;
+  const refs = rows.flatMap(({ referenceId }) =>
+    referenceId ? [referenceId] : [],
+  );
+  const current = refs.length
+    ? await readDEntryDelegatedArtifacts(
+        tx,
+        session,
+        { referenceIds: [...new Set(refs)] },
+        { lock },
+      )
+    : [];
+  const byId = new Map(
+    current.map(({ reference, evidence }) => [reference.id, evidence]),
+  );
+  return rows.flatMap(({ id, referenceId, delegated }) =>
+    referenceId === null || isDeepStrictEqual(delegated, byId.get(referenceId))
+      ? [id]
+      : [],
+  );
 }
 
 /** Cloud input objects must belong to the admitted thread. A private object

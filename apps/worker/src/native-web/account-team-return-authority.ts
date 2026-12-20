@@ -12,6 +12,7 @@ import {
   DEntryA2WriteFrozenError,
   lockDEntryTeamEmployees,
   readDEntryTeamReturns,
+  requireDEntryDelegatedArtifacts,
   pinDEntryHistoricalTeamAuthority,
   type DEntryTaskClaim,
   type DEntryTeamReturn,
@@ -72,6 +73,7 @@ const teamReturnReport = z.union([
     status: z.enum(['succeeded', 'failed', 'cancelled']),
     task: z.string().nullable(),
     result: z.string().nullable(),
+    delegatedArtifactIds: z.array(z.uuid()).min(1).optional(),
   }),
   z.object({ status: z.literal('unavailable') }),
 ]);
@@ -310,6 +312,50 @@ export async function assertAccountTeamReturn(
   );
   if (!allowRedaction && authorized.length !== memberIds.length)
     throw new AccountTeamReturnRevoked();
+  const reportText = (
+    task.input.request as
+      | {
+          content?: { text?: string }[];
+        }
+      | undefined
+  )?.content?.[0]?.text;
+  if (!allowRedaction && reportText?.startsWith(teamReturnInstruction + '\n')) {
+    const reports = readTeamReturnReport(task).reports;
+    const allowed = new Set(authorized);
+    const ids = reports.flatMap((report) =>
+      'delegationId' in report && allowed.has(report.delegationId)
+        ? (report.delegatedArtifactIds ?? [])
+        : [],
+    );
+    if (ids.length) {
+      const artifacts = await requireDEntryDelegatedArtifacts(
+        tx,
+        binding,
+        ids,
+        { loginSessionId: delivery.loginSessionId, lock: true, signal },
+      );
+      const byId = new Map(
+        artifacts.map(({ reference, evidence, returnTaskId }) => [
+          reference.id,
+          { evidence, returnTaskId },
+        ]),
+      );
+      for (const report of reports) {
+        if (!('delegationId' in report) || !allowed.has(report.delegationId))
+          continue;
+        for (const id of report.delegatedArtifactIds ?? []) {
+          const source = byId.get(id);
+          if (
+            !source ||
+            source.returnTaskId !== task.id ||
+            source.evidence.issuerRunId !== delivery.runId ||
+            source.evidence.memberTaskId !== report.delegationId
+          )
+            throw new AccountTeamReturnRevoked();
+        }
+      }
+    }
+  }
   signal.throwIfAborted();
   return authorized;
 }
@@ -577,6 +623,11 @@ export function readAccountTeamReturnModelText(task: DEntryTaskClaim) {
     const details = [];
     if (item.task) details.push('任务：' + item.task);
     details.push(item.result ? '结果：' + item.result : '暂无可读结果。');
+    if (item.delegatedArtifactIds?.length)
+      details.push(
+        '交付物只读引用（需要正文时，把引用 ID 传给 workspace.document.read 的 objectId；新建成果时不要把引用用作父版本）：' +
+          item.delegatedArtifactIds.join('、'),
+      );
     return [
       name + ' · ' + teamReturnState[item.status],
       ...details.flatMap((line) =>

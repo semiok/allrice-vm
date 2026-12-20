@@ -146,12 +146,30 @@ export async function prepareTeamReply(
             ...(result.retryableIds && { retryableIds: result.retryableIds }),
           });
     if (!view) throw denied();
+    const referenceIds = ('id' in view ? [view] : view.statuses).flatMap(
+      ({ delegatedArtifacts }) =>
+        (delegatedArtifacts ?? []).map(({ id }) => id),
+    );
+    if (
+      referenceIds.length &&
+      (!publishes || !selected?.threadId || !selected.nativeSessionId)
+    )
+      throw denied();
     const sources: DEntryAccountPublicationSource[] = result.roots.map(
       ({ workspaceId, ...root }) => ({
         ...root,
         delegationWorkspaceId: workspaceId,
+        ...(referenceIds.length &&
+          root.threadId === selected?.threadId && {
+            delegatedArtifactIds: referenceIds,
+          }),
       }),
     );
+    if (
+      referenceIds.length &&
+      !sources.some(({ delegatedArtifactIds }) => delegatedArtifactIds)
+    )
+      throw denied();
     if (
       selected &&
       !sources.some((source) => source.threadId === selected.threadId)

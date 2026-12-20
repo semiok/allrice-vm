@@ -11,6 +11,8 @@ import {
   hasDEntryPersonRelease,
   selectDEntryGeneration,
   type DEntryAccountDirectory,
+  type StorageObject,
+  type DeliveryFormat,
   UuidSchema,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
@@ -55,6 +57,7 @@ import { readEmployeeMaterialsSciencePackAuthority } from './science-citation-ga
 import { ScienceReviewBoardError } from './science-review-board-error.ts';
 import { readDEntryTeamAccess } from './team-task-plugin.ts';
 import { lockDEntryModelDisclosure } from './d-entry-team-history.ts';
+import { requireDEntryDelegatedArtifacts } from './team-task/delegated-artifacts.ts';
 
 export const accountPublicationHeader = 'x-allrice-account-publication';
 export const accountInjectedRelayHeader = 'x-allrice-injected-account-relay';
@@ -94,6 +97,7 @@ const sourceSchema = z.object({
   modelSelectionRevision: z.int().nonnegative().nullable().optional(),
   modelRoutes: z.array(modelRouteSchema).optional(),
   a2WriteOpen: z.literal(true).optional(),
+  delegatedArtifactIds: z.array(UuidSchema).min(1).optional(),
   skillFence: z
     .string()
     .regex(/^sha256:[a-f0-9]{64}$/)
@@ -564,9 +568,17 @@ export async function authorizeDEntryAccountPreviewTransaction(
     rootThreadId: string;
     rootNativeSessionId: string;
     employeeIds: readonly string[];
+    delegatedArtifact?: {
+      vmId: string;
+      referenceId: string;
+      format: DeliveryFormat;
+    };
   },
   signal: AbortSignal,
-): Promise<{ sources: DEntryAccountPublicationSource[] }> {
+): Promise<{
+  sources: DEntryAccountPublicationSource[];
+  object?: StorageObject;
+}> {
   const {
     organizationId,
     workspaceId,
@@ -693,6 +705,26 @@ export async function authorizeDEntryAccountPreviewTransaction(
     throw new DEntryA2WriteFrozenError();
 
   const rootEmployee = byId.get(rootEmployeeInstanceId)!;
+  const delegated = input.delegatedArtifact;
+  if (delegated && ids.length !== 1) return deny();
+  const [artifact] = delegated
+    ? await requireDEntryDelegatedArtifacts(
+        tx,
+        {
+          organizationId,
+          workspaceId,
+          personId,
+          vmId: delegated.vmId,
+          employeeInstanceId: rootEmployeeInstanceId,
+          threadId: rootThreadId,
+          nativeSessionId: rootNativeSessionId,
+        },
+        [delegated.referenceId],
+        { loginSessionId, lock: true, signal },
+      )
+    : [];
+  if (delegated && artifact?.reference.format !== delegated.format)
+    return deny();
   const sources: DEntryAccountPublicationSource[] = [
     {
       employeeInstanceId: rootEmployeeInstanceId,
@@ -701,6 +733,7 @@ export async function authorizeDEntryAccountPreviewTransaction(
       threadId: rootThreadId,
       nativeSessionId: rootNativeSessionId,
       a2WriteOpen: true,
+      ...(artifact && { delegatedArtifactIds: [artifact.reference.id] }),
     },
   ];
   for (const id of ids) {
@@ -713,7 +746,7 @@ export async function authorizeDEntryAccountPreviewTransaction(
       a2WriteOpen: true,
     });
   }
-  return { sources };
+  return { sources, ...(artifact && { object: artifact.object }) };
 }
 
 async function lockSources(
@@ -1362,6 +1395,42 @@ export async function publishDEntryAccountOutput(
         if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
         throw error;
       });
+      const delegated = sources.filter(
+        ({ delegatedArtifactIds }) => delegatedArtifactIds,
+      );
+      let delegatedExpiresAt = Infinity;
+      if (delegated.length) {
+        const [recipient] = delegated;
+        if (
+          delegated.length !== 1 ||
+          !owner ||
+          !recipient?.threadId ||
+          !recipient.nativeSessionId ||
+          (recipient.delegationWorkspaceId ?? workspaceId) !== workspaceId ||
+          (delegation && delegation !== 'status')
+        )
+          return deny();
+        const artifacts = await requireDEntryDelegatedArtifacts(
+          tx,
+          {
+            organizationId,
+            workspaceId,
+            personId,
+            vmId: owner.vmId,
+            employeeInstanceId: recipient.employeeInstanceId,
+            threadId: recipient.threadId,
+            nativeSessionId: recipient.nativeSessionId,
+          },
+          recipient.delegatedArtifactIds!,
+          { loginSessionId: scope.loginSessionId, lock: true, signal: active },
+        );
+        for (const { object } of artifacts)
+          if (object.retentionUntil)
+            delegatedExpiresAt = Math.min(
+              delegatedExpiresAt,
+              Date.parse(object.retentionUntil),
+            );
+      }
       for (const source of sources) {
         if (!source.skillFence) continue;
         if (!owner || !source.threadId || delegation)
@@ -1490,6 +1559,7 @@ export async function publishDEntryAccountOutput(
       return {
         publishBefore: login.publishBefore,
         issue,
+        delegatedExpiresAt,
         ...(checkModelDisclosure && { checkModelDisclosure }),
       };
     } catch (error) {
@@ -1501,6 +1571,7 @@ export async function publishDEntryAccountOutput(
   function write({
     publishBefore,
     issue,
+    delegatedExpiresAt,
     checkModelDisclosure,
   }: Awaited<ReturnType<typeof authorize>>) {
     signal.throwIfAborted();
@@ -1511,6 +1582,8 @@ export async function publishDEntryAccountOutput(
     if (now >= Math.min(portal.publishBefore, publishBefore))
       throw Error('D_ENTRY_ACCOUNT_LOGIN_WINDOW_UNCERTAIN');
     if (issue) throw issue;
+    if (delegatedExpiresAt !== undefined && Date.now() >= delegatedExpiresAt)
+      return deny();
     if (portalExpired()) throw new DataAccessError('authentication_required');
     enqueue(checkModelDisclosure?.());
   }
@@ -1529,6 +1602,7 @@ export async function publishDEntryAccountOutput(
       let authority: Awaited<ReturnType<typeof authorize>> = {
         publishBefore: -Infinity,
         issue: undefined,
+        delegatedExpiresAt: Infinity,
       };
       await publishDEntryBrandMediaBootstrap(
         {
