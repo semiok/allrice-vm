@@ -137,9 +137,21 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
     }
   }, 45_000);
 
-  it('distinguishes single-turn interrupt from complete tree drain, closes admission and does not wake on late replies', async () => {
+  it.each([
+    {
+      description: 'drains after the interrupted child has woken its parent',
+      interrupt: true,
+    },
+    {
+      description: 'drains an active tree without ever waking its idle root',
+      interrupt: false,
+    },
+  ])('$description', ({ interrupt }) => checkDrain(interrupt), 45_000);
+
+  async function checkDrain(interrupt: boolean) {
     const hold = gate();
-    const f = await p24Fixture(async (request) => {
+    const f = await p24Fixture(async (request, index) => {
+      if (index > 4) return { text: 'Parent settled.' };
       await hold.promise;
       return {
         text: JSON.stringify(request).includes('hold unrelated')
@@ -158,7 +170,11 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
       await c.call('ready');
       await c.call('create', { id: root });
       await c.call('create', { id: other });
-      await c.call('start', { parentId: root, id: child, text: 'hold child' });
+      await c.call('start', {
+        parentId: root,
+        id: child,
+        text: 'hold child',
+      });
       await c.call('start', {
         parentId: child,
         id: grandchild,
@@ -175,13 +191,48 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
         text: 'hold unrelated',
       });
       await expect.poll(() => f.requests.length, { timeout: 15_000 }).toBe(4);
-      await expect(
-        c.call('interrupt', { parentId: other, id: child }),
-      ).rejects.toThrow();
-      await c.call('interrupt', { parentId: root, id: child });
-      await expect
-        .poll(async () => (await c.snapshot(child)).status)
-        .toBe('idle');
+      if (interrupt) {
+        await expect(
+          c.call('interrupt', { parentId: other, id: child }),
+        ).rejects.toThrow();
+        await c.call('interrupt', { parentId: root, id: child });
+        await expect
+          .poll(async () => (await c.snapshot(root)).observations)
+          .toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                event: 'end',
+                id: child,
+                stopReason: 'aborted',
+              }),
+              expect.objectContaining({ event: 'dispose', id: child }),
+            ]),
+          );
+        expect((await c.snapshot(child)).live).toBe(false);
+        await expect.poll(() => f.requests.length).toBe(5);
+        await c.call('idle', { id: root });
+        expect(f.requests).toHaveLength(5);
+        expect((await c.snapshot(root)).events).toContainEqual(
+          expect.objectContaining({
+            type: 'user/message',
+            data: expect.objectContaining({
+              source: expect.objectContaining({
+                kind: 'subagent-settled',
+                senderSessionId: child,
+              }),
+            }),
+          }),
+        );
+      }
+      const requestsBeforeDrain = f.requests.length;
+      const rootTurnsAndReplies = async () =>
+        (await c.snapshot(root)).events.filter(
+          ({ type }) => type === 'turn/start' || type === 'assistant/message',
+        );
+      const rootBeforeDrain = await rootTurnsAndReplies();
+      expect(rootBeforeDrain.map(({ type }) => type)).toEqual(
+        interrupt ? ['turn/start', 'assistant/message'] : [],
+      );
       expect((await c.snapshot(grandchild)).status).toBe('running');
       expect((await c.snapshot(unrelated)).status).toBe('running');
       const drain = c.call('drain', { id: root });
@@ -207,25 +258,18 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
           text: 'late followup',
         }),
       ).rejects.toThrow();
-      const requestsAtDrain = f.requests.length;
+      expect(f.requests).toHaveLength(requestsBeforeDrain);
       hold.release();
-      // RC.4 can notify the root when its child is interrupted, before the
-      // complete drain. After the drain, only the unrelated tree may wake.
-      await expect.poll(() => f.requests.length).toBe(requestsAtDrain + 1);
+      await expect
+        .poll(async () => (await c.snapshot(other)).events)
+        .toContainEqual(expect.objectContaining({ type: 'assistant/message' }));
       await c.call('idle', { id: other });
-      const afterDrain = f.requests.slice(requestsAtDrain);
+      const afterDrain = f.requests.slice(requestsBeforeDrain);
       expect(afterDrain).toHaveLength(1);
       const wokenRequest = JSON.stringify(afterDrain[0]);
       expect(wokenRequest).toContain('UNRELATED_LATE_REPLY');
       expect(wokenRequest).not.toContain('DRAINED_LATE_REPLY');
-      expect((await c.snapshot(other)).events).toContainEqual(
-        expect.objectContaining({ type: 'assistant/message' }),
-      );
-      expect(
-        (await c.snapshot(root)).events.filter(
-          ({ type }) => type === 'assistant/message',
-        ),
-      ).toEqual([]);
+      expect(await rootTurnsAndReplies()).toEqual(rootBeforeDrain);
       for (const id of [child, grandchild, sibling])
         expect(wokenRequest).not.toContain(id);
       expect((await c.snapshot(root)).status).toBe('idle');
@@ -235,7 +279,7 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
       hold.release();
       await f.close();
     }
-  }, 45_000);
+  }
 
   it('recovers checkpointed inbox work after SIGKILL without treating admission as step adoption', async () => {
     const hold = gate();
