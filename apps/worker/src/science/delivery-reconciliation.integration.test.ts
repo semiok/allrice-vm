@@ -998,6 +998,7 @@ suite(
     async function seedAccountHostFixture(options: {
       readonly enableMaterialsPack: boolean;
       readonly acceptedCursor?: number;
+      readonly deferAssistantAttempt?: boolean;
     }) {
       const { db } = fixture;
       const signal = new AbortController().signal;
@@ -1199,9 +1200,10 @@ suite(
         await tx`insert into allrice_runs
           (id,organization_id,workspace_id,owner_id,state,execution_spec,started_at)
           values (${taskId},${organizationId},${workspaceId},${personId},'running',${tx.json(prompt)},clock_timestamp())`;
-        await tx`insert into allrice_run_events
-          (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
-          values (${executionId},${organizationId},${workspaceId},${taskId},0,'step.started',${tx.json(attempt)})`;
+        if (!options.deferAssistantAttempt)
+          await tx`insert into allrice_run_events
+            (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+            values (${executionId},${organizationId},${workspaceId},${taskId},0,'step.started',${tx.json(attempt)})`;
       });
       await withDEntryBusinessAuthority(
         {
@@ -1254,6 +1256,7 @@ suite(
         nativeRequestId,
         messageId,
         acceptedCursor: Number(acceptedCursor),
+        attempt,
         attemptId,
         cwd,
         storage: runtimeFixtureStorage(db),
@@ -1705,6 +1708,7 @@ suite(
         const env = await seedAccountHostFixture({
           enableMaterialsPack: true,
           acceptedCursor: 0,
+          deferAssistantAttempt: true,
         });
         const guestCwd = process.platform === 'linux' ? deliveryRoot : env.cwd;
         const fakeGuestPath = join(guestCwd, 'fake-doi-report.md');
@@ -1842,11 +1846,74 @@ suite(
         >[number];
         let exchangeNativeDeliveryFor: JournalOwnerEntry['owner']['exchangeNativeDeliveryFor'];
 
-        let emitCallObservation: (
-          step: number,
-          callSequence: number,
-          callId: string,
+        const emitEvent = ctx.emit.bind(ctx) as (
+          name: string,
+          ...args: unknown[]
         ) => void;
+        const callProofs = new Map<
+          string,
+          { callSequence: number; attemptId: string; cursor: number }
+        >();
+        let previousStep: number | undefined;
+        async function emitCallObservation(step: number, callId: string) {
+          if (previousStep !== undefined)
+            session.append('step/end', { turn: 1, step: previousStep });
+          previousStep = step;
+          const { seq: cursor } = session.append('step/start', {
+            turn: 1,
+            step,
+          });
+          const attemptId = `${session.id}:${step}`;
+          // The journal and the Guest capture bind the same assistant start.
+          // The earlier prompt intake cursor cannot identify either tool call.
+          await env.db`insert into allrice_run_events
+            (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+            values (${randomUUID()},${env.organizationId},${env.workspaceId},${env.taskId},
+              ${step - 1},'step.started',${env.db.json({ ...env.attempt, cursor, attemptId })})`;
+          emitEvent('agent/assistant-stream', {
+            agent,
+            frame: { type: 'start', step, turn: 1, attemptId },
+          });
+          const call = {
+            type: 'tool-call' as const,
+            name: 'present',
+            id: ToolCallId(callId),
+            arguments: '{}',
+          };
+          const assistant = session.append(
+            'assistant/message',
+            {
+              turn: 1,
+              step,
+              message: createAssistantMessage({
+                content: [call],
+                source: { provider: 'fixture', model: 'fixture' },
+              }),
+              stream: [],
+            },
+            { surfaceOp: 'append' },
+          );
+          emitEvent('agent/assistant-stream', {
+            agent,
+            frame: {
+              type: 'end',
+              attemptId,
+              outcome: {
+                kind: 'committed',
+                eventType: 'assistant/message',
+                seq: assistant.seq,
+              },
+            },
+          });
+          const { seq: callSequence } = session.append('tool/call', {
+            turn: 1,
+            step,
+            name: call.name,
+            callId: call.id,
+            arguments: call.arguments,
+          });
+          callProofs.set(callId, { callSequence, attemptId, cursor });
+        }
 
         if (process.platform === 'linux') {
           const receive = observeNativeDeliveries(ctx, {
@@ -1855,59 +1922,6 @@ suite(
             current: () => true,
             unwrap: (value: unknown) => value,
           });
-          const emitEvent = ctx.emit.bind(ctx) as (
-            name: string,
-            ...args: unknown[]
-          ) => void;
-          let previousStep: number | undefined;
-          emitCallObservation = (step, _callSequence, callId) => {
-            if (previousStep !== undefined)
-              session.append('step/end', { turn: 1, step: previousStep });
-            previousStep = step;
-            session.append('step/start', { turn: 1, step });
-            emitEvent('agent/assistant-stream', {
-              agent,
-              frame: { type: 'start', step, turn: 1, attemptId: env.attemptId },
-            });
-            const call = {
-              type: 'tool-call' as const,
-              name: 'present',
-              id: ToolCallId(callId),
-              arguments: '{}',
-            };
-            const assistant = session.append(
-              'assistant/message',
-              {
-                turn: 1,
-                step,
-                message: createAssistantMessage({
-                  content: [call],
-                  source: { provider: 'fixture', model: 'fixture' },
-                }),
-                stream: [],
-              },
-              { surfaceOp: 'append' },
-            );
-            emitEvent('agent/assistant-stream', {
-              agent,
-              frame: {
-                type: 'end',
-                attemptId: env.attemptId,
-                outcome: {
-                  kind: 'committed',
-                  eventType: 'assistant/message',
-                  seq: assistant.seq,
-                },
-              },
-            });
-            session.append('tool/call', {
-              turn: 1,
-              step,
-              name: call.name,
-              callId: call.id,
-              arguments: call.arguments,
-            });
-          };
           exchangeNativeDeliveryFor = async (request) => {
             const res = receive(request);
             if (request.action === 'delivery-pending') {
@@ -1957,14 +1971,6 @@ suite(
               ) => void;
             }
           >();
-          const callSeqByCallId = new Map<string, number>();
-          emitCallObservation = (
-            _step: number,
-            callSequence: number,
-            callId: string,
-          ) => {
-            callSeqByCallId.set(callId, callSequence);
-          };
           const uniformUnavailable =
             '交付未能保存到个人交付成果，文件仍在工作区。请重试交付。';
           ctx.on('tools/execute', async (exec, next) => {
@@ -2005,14 +2011,14 @@ suite(
             if (selected.kind !== 'accept') return selected;
             const ticket = randomUUID();
             const callId = String(exec.callId);
+            const proof = callProofs.get(callId);
+            if (!proof) throw Error('Missing a recorded native present call');
             const offer = {
               ticket,
               sessionId: env.address.nativeSessionId,
               turn: 1,
               callId,
-              callSequence: callSeqByCallId.get(callId) ?? 1,
-              attemptId: env.attemptId,
-              cursor: env.acceptedCursor,
+              ...proof,
             };
             const outcome = await new Promise<
               { kind: 'ack' } | { kind: 'reject'; message: string } | null
@@ -2146,7 +2152,7 @@ suite(
             manifestPath,
             initialManifest('10.9999/fake-test-doi'),
           );
-          emitCallObservation(1, 20, 'account-host-fake-doi');
+          await emitCallObservation(1, 'account-host-fake-doi');
           const fakeResult = await executeNativeTool(ctx.tools, {
             name: 'present',
             arguments: {
@@ -2168,7 +2174,7 @@ suite(
 
           // 2. Valid DOI via real present tool -> acknowledged, official deliverable + v1 science bundle persisted!
           await writeFile(manifestPath, initialManifest('10.1063/1.4812323'));
-          emitCallObservation(2, 21, 'account-host-valid-doi');
+          await emitCallObservation(2, 'account-host-valid-doi');
           const validResult = await executeNativeTool(ctx.tools, {
             name: 'present',
             arguments: {
@@ -2335,7 +2341,7 @@ suite(
           const presentRevision = async (step: number, contents: string) => {
             const callId = 'revision-' + step;
             await writeFile(join(deliveryRoot, 'manifest.json'), contents);
-            emitCallObservation(step, 19 + step, callId);
+            await emitCallObservation(step, callId);
             return executeNativeTool(ctx.tools, {
               name: 'present',
               arguments: {

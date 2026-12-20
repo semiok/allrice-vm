@@ -313,6 +313,7 @@ button.trigger.trigger[aria-expanded='true']:not(:disabled) {
   .catalog {
     left: 8px !important;
     right: 8px !important;
+    justify-self: start !important;
     position-try-fallbacks: flip-block !important;
   }
 }

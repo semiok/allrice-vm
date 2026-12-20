@@ -582,6 +582,6 @@ it('keeps one native settings shell and schedules while the real AllRice declara
     html,
     'The composition must install the real AllRice launcher, not a null row',
   ).toContain('aria-label="设置"');
-  expect(html.startsWith('<button ')).toBe(true);
+  expect(html).toMatch(/^<div class="[^"]+"><button [^>]*aria-label="设置"/);
   removeLayout();
 });

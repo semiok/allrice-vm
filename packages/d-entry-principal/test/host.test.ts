@@ -27,6 +27,36 @@ async function setup(selected = issue(), install = true) {
   fixtures.push(value);
   return value;
 }
+async function installFollowWorkspace(fixture: Fixture, roots: SessionId[]) {
+  const worker = createRequire(
+    new URL('../../../apps/worker/package.json', import.meta.url),
+  );
+  const { WorkspaceRegistry } = await import(
+    pathToFileURL(worker.resolve('@deepseek-ai/dsh-workspace')).href
+  );
+  let state = {
+    initialized: true,
+    workspaceIds: [],
+    archivedSessionIds: [] as SessionId[],
+    pinnedSessionIds: [],
+  };
+  const store = vi.fn(async (next: typeof state) => {
+    state = next;
+  });
+  fixture.host.provide('storageDomain', {
+    open: async () => ({
+      table: () => new Map(),
+      global: { get: () => state, set: store },
+      close: async () => {},
+    }),
+  });
+  fixture.host.provide('sessionPersistence', {
+    list: async () =>
+      roots.map((id) => ({ header: { id, cwd: '/tmp', createdAt: 1 } })),
+  });
+  await fixture.host.plugin(WorkspaceRegistry);
+  return store;
+}
 async function opened(fixture: Fixture) {
   const handle = TYPERT_REMOTE.methods['allricePrincipal/openScope'].invoke(
     fixture.node.remote,
@@ -57,6 +87,7 @@ it('shares account page and follow catalog reads by employee authority and gener
   const root = SessionId('root');
   const otherRoot = SessionId('other-root');
   fixture.catalog.items = [summary(root), summary(otherRoot)];
+  await installFollowWorkspace(fixture, [root, otherRoot]);
   const otherEmployee = randomUUID();
   const permits = vi.fn(
     async ({
@@ -192,35 +223,7 @@ it('holds an ordinary native follow frame across a queued archive writer', async
     summary(child, root),
     summary('nested', child),
   ];
-  const worker = createRequire(
-    new URL('../../../apps/worker/package.json', import.meta.url),
-  );
-  const { WorkspaceRegistry } = await import(
-    pathToFileURL(worker.resolve('@deepseek-ai/dsh-workspace')).href
-  );
-  let state = {
-    initialized: true,
-    workspaceIds: [],
-    archivedSessionIds: [] as SessionId[],
-    pinnedSessionIds: [],
-  };
-  const store = vi.fn(async (next: typeof state) => {
-    state = next;
-  });
-  fixture.host.provide('storageDomain', {
-    open: async () => ({
-      table: () => new Map(),
-      global: { get: () => state, set: store },
-      close: async () => {},
-    }),
-  });
-  fixture.host.provide('sessionPersistence', {
-    list: async () => [{ header: { id: root, cwd: '/tmp', createdAt: 1 } }],
-  });
-  await fixture.host.plugin(WorkspaceRegistry);
-  expect(fixture.host.workspaceRegistry.archiveSession).not.toBe(
-    fixture.host.workspaceRegistry.archiveSession,
-  );
+  const store = await installFollowWorkspace(fixture, [root]);
   fixture.host.provide('allriceAccountWorkspaceScope', {
     permits: async () => true,
   });

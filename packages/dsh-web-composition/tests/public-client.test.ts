@@ -15,6 +15,7 @@ import * as ReactDom from 'react-dom';
 import * as Jsx from 'react/jsx-runtime';
 import { renderToStaticMarkup } from 'react-dom/server';
 import * as Primitives from '@deepseek-ai/dsh-client-ui-primitives';
+import * as PrimitivesClient from '@deepseek-ai/dsh-client-ui-primitives/client';
 import ts from 'typescript';
 import { expect, it, vi } from 'vitest';
 import type { ChatSidebarFrame } from '../../../apps/web/app/chatflow/chat-sidebar-frame';
@@ -123,6 +124,7 @@ it('exports the settings binder from the built module-table artifact and shares 
     'react-dom': ReactDom,
     'react/jsx-runtime': Jsx,
     '@deepseek-ai/dsh-client-ui-primitives': Primitives,
+    '@deepseek-ai/dsh-client-ui-primitives/client': PrimitivesClient,
     zod: require('zod'),
   };
   const requested: string[] = [];
@@ -144,6 +146,7 @@ it('exports the settings binder from the built module-table artifact and shares 
   ])
     expect(typeof exports[name], name).toBe('function');
   expect(requested).toContain('@deepseek-ai/dsh-client-ui-primitives');
+  expect(requested).toContain('@deepseek-ai/dsh-client-ui-primitives/client');
   const ctx = { provide: vi.fn() },
     port = {};
   (exports.bindEmployeeSettings as (ctx: object, port: object) => void)(
@@ -253,6 +256,7 @@ it('keeps the installed sidebar frame free of panel action spacing and danger st
     'react-dom': ReactDom,
     'react/jsx-runtime': Jsx,
     '@deepseek-ai/dsh-client-ui-primitives': Primitives,
+    '@deepseek-ai/dsh-client-ui-primitives/client': PrimitivesClient,
     zod: require('zod'),
   };
   const exports = factory!((name) => {

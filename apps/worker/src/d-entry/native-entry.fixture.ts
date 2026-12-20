@@ -242,11 +242,12 @@ export function nativeEntryFixture(preset?: {
     }),
     acquireRoot: vi.fn(() => ({ run: rootCreate, close: rootClose })),
   };
+  const rootBindingRef = randomUUID();
   const root = vi.fn(async () => ({
     identity,
     rootNativeSessionId: 'dsh-root',
     rootOriginDigest: `sha256:${'a'.repeat(64)}`,
-    rootBindingRef: randomUUID(),
+    rootBindingRef,
     vmId: binding.vmId,
   }));
   const deps = {

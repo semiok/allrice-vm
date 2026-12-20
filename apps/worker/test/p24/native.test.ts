@@ -139,9 +139,13 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
 
   it('distinguishes single-turn interrupt from complete tree drain, closes admission and does not wake on late replies', async () => {
     const hold = gate();
-    const f = await p24Fixture(async () => {
+    const f = await p24Fixture(async (request) => {
       await hold.promise;
-      return { text: 'LATE_REPLY' };
+      return {
+        text: JSON.stringify(request).includes('hold unrelated')
+          ? 'UNRELATED_LATE_REPLY'
+          : 'DRAINED_LATE_REPLY',
+      };
     });
     const c = f.launch();
     const root = randomUUID(),
@@ -203,13 +207,17 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
           text: 'late followup',
         }),
       ).rejects.toThrow();
+      const requestsAtDrain = f.requests.length;
       hold.release();
-      // The unrelated tree must still settle and wake its own parent normally.
-      // No model request may come from the drained root or its descendants.
-      await expect.poll(() => f.requests.length).toBe(5);
+      // RC.4 can notify the root when its child is interrupted, before the
+      // complete drain. After the drain, only the unrelated tree may wake.
+      await expect.poll(() => f.requests.length).toBe(requestsAtDrain + 1);
       await c.call('idle', { id: other });
-      expect(f.requests.slice(4)).toHaveLength(1);
-      expect(JSON.stringify(f.requests[4])).toContain('LATE_REPLY');
+      const afterDrain = f.requests.slice(requestsAtDrain);
+      expect(afterDrain).toHaveLength(1);
+      const wokenRequest = JSON.stringify(afterDrain[0]);
+      expect(wokenRequest).toContain('UNRELATED_LATE_REPLY');
+      expect(wokenRequest).not.toContain('DRAINED_LATE_REPLY');
       expect((await c.snapshot(other)).events).toContainEqual(
         expect.objectContaining({ type: 'assistant/message' }),
       );
@@ -219,7 +227,7 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
         ),
       ).toEqual([]);
       for (const id of [child, grandchild, sibling])
-        expect(JSON.stringify(f.requests[4])).not.toContain(id);
+        expect(wokenRequest).not.toContain(id);
       expect((await c.snapshot(root)).status).toBe('idle');
       await c.close();
       expect(await f.logs()).not.toContain('late followup');

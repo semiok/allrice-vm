@@ -81,7 +81,11 @@ ${js}
         const style = document.createElement('style');
         style.dataset.allriceEmployeeSidebar = '';
         const css = ${JSON.stringify(css)};
-        if (typeof CSSStyleSheet.prototype.replaceSync !== 'function') {
+        if (
+          typeof CSSStyleSheet !== 'function' ||
+          typeof CSSStyleSheet.prototype.replaceSync !== 'function' ||
+          !('adoptedStyleSheets' in document)
+        ) {
           style.textContent = css;
           document.head.append(style);
           return () => style.remove();

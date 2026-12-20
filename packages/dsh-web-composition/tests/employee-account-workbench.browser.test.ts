@@ -128,7 +128,10 @@ import {
 } from '../../../apps/worker/src/d-entry/account-workbench-http';
 import { routeDEntryAccountWorkbenchRpc } from '../../../apps/worker/src/d-entry/account-workbench-owner';
 import { createAccountTaskRuntime } from '../../../apps/worker/src/native-web/account-task-runtime';
-import type { DEntryTaskInboxReceipt } from '../../../apps/worker/src/native-web/employee-task-queue';
+import type {
+  DEntryTaskInboxReceipt,
+  DEntryTaskNativeInbox,
+} from '../../../apps/worker/src/native-web/employee-task-queue';
 import {
   buildManagedAccountAssets,
   routeManagedAccountEntry,
@@ -2329,9 +2332,9 @@ suite('Authored Skill cards in the stock DSH AppFrame', () => {
         });
         const turnsBeforeDelegating = await completedTurns.count();
         await send('把复核交给同事。');
-        await expect
-          .poll(() => completedTurns.count())
-          .toBe(turnsBeforeDelegating + 1);
+        await completedTurns.nth(turnsBeforeDelegating).waitFor();
+        expect(await completedTurns.count()).toBe(turnsBeforeDelegating + 1);
+        expect(promptRequests).toBe(3);
         await expandNewestTurn();
         await page
           .getByRole('button', { name: '打开运营助理的会话', exact: true })
@@ -10498,7 +10501,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /选择模型，当前.*Codex OAuth.*High/,
           });
           await selectedModel.waitFor();
-          function startDraftPromptRuntime(beforeSend?: () => Promise<void>) {
+          function startDraftPromptRuntime(
+            beforeSend?: (
+              task: Parameters<DEntryTaskNativeInbox['send']>[0],
+            ) => Promise<void>,
+          ) {
             const accepted = new Map<
               string,
               Extract<DEntryTaskInboxReceipt, { kind: 'accepted' }>
@@ -10532,7 +10539,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 recoveryAuthority: { withCurrent: unexpected },
                 nativeInbox: {
                   async send(task, signal) {
-                    await beforeSend?.();
+                    await beforeSend?.(task);
                     signal.throwIfAborted();
                     await expect(
                       guestRpc('session/prompt', {
@@ -11418,6 +11425,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             delayedPrompt.resolve(requestId);
           };
           await taskQueue.configureAccount(viewerId, 2);
+          const delayedOffer =
+            Promise.withResolvers<
+              Parameters<DEntryTaskNativeInbox['send']>[0]
+            >();
+          const delayedRuntime = startDraftPromptRuntime(async (task) => {
+            expect(task.nativeSessionId).toBe(retirement.nativeSessionId);
+            delayedOffer.resolve(task);
+            throw Error('Fixture lost the native offer response');
+          });
           page.on('request', recordDelayedPost);
           try {
             const nativeEditor = editor(retirement);
@@ -11446,23 +11462,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               'mounted prompt with a delayed native acceptance',
               delayedPrompt.promise,
             );
-            const ticket = await vi.waitFor(async () => {
-              const [row] = await db<{ id: string }[]>`
-                select id from allrice_d_entry_task_queue
-                where request_id=${requestId} and native_session_id=${retirement.nativeSessionId}
-              `;
-              expect(row).toBeDefined();
-              return row!;
-            });
-            const reserved = await taskQueue.reserve(hostKey);
-            if (!reserved)
-              throw Error('Missing the mounted prompt reservation');
-            expect(reserved.id).toBe(ticket.id);
-            const offered = await taskQueue.arm(hostKey, reserved, 'dispatch');
+            const offered = await waitForAccountFixture(
+              'original mounted prompt offer',
+              delayedOffer.promise,
+            );
+            expect(offered.requestId).toBe(requestId);
             if (!offered?.attempt)
               throw Error('Missing the mounted prompt offer');
-            expect(await taskQueue.uncertain(hostKey, offered)).toBe(true);
             expect((await uncertain).status()).toBe(200);
+            expect(
+              await db`select state from allrice_d_entry_task_queue
+                where id=${offered.id} and request_id=${requestId}`,
+            ).toEqual([{ state: 'uncertain' }]);
             await page
               .locator('[data-allrice-first-prompt="checking"]')
               .waitFor();
@@ -11504,6 +11515,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(delayedPosts).toEqual([requestId]);
           } finally {
             page.off('request', recordDelayedPost);
+            await delayedRuntime.close();
             await taskQueue.configureAccount(viewerId, 1);
           }
           await page.evaluate(() => history.back());

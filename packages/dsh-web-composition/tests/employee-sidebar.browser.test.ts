@@ -9,10 +9,12 @@ import {
   type Browser,
   type BrowserContext,
   type Frame,
+  type Locator,
   type Page,
   type Request,
 } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { ICON_SYMBOLS } from '@deepseek-ai/dsh-client-ui-primitives';
 import { startInstalledProfile } from './installed-profile';
 import { employeeDetailsFixture } from '../../../apps/web/test/employee-details-fixture';
 import { documentSession, processSession } from './native-history.mjs';
@@ -23,6 +25,102 @@ import {
   sidebarBaselineHead,
   writeLegacySidebarBaseline,
 } from './legacy-sidebar-baseline';
+
+/** Keep the independent RC.2 layout and use the locked RC.4 artwork for the
+ * five glyphs whose renderer changed. The rest of the screenshot stays exact. */
+async function useInstalledSidebarArtwork(root: Locator) {
+  const glyphs = [
+    [
+      'button[aria-label="查看归档"] svg',
+      'dsw-icon-archive-outline-regular',
+      1,
+    ],
+    [
+      'button[aria-label="自动化任务"] svg',
+      'dsw-icon-clock-outline-regular',
+      1,
+    ],
+    ['button[aria-label="设置"] svg', 'dsw-icon-settings-outline-medium', 1],
+    [
+      '[data-row-key^="workspace:"] svg[width="12"][height="12"]',
+      'dsw-icon-chevron-down-outline-regular',
+      3,
+    ],
+    [
+      'button[aria-label^="查看"][aria-label$="详情"] svg',
+      'dsw-icon-chevron-right-outline-regular',
+      2,
+    ],
+  ] as const;
+  const original = await root.evaluate(
+    (element, definitions) => {
+      const namespace = 'http://www.w3.org/2000/svg';
+      const sprite = document.createElementNS(namespace, 'svg');
+      sprite.setAttribute('aria-hidden', 'true');
+      sprite.setAttribute('data-reference-sidebar-artwork', '');
+      sprite.style.cssText =
+        'position:absolute;width:0;height:0;overflow:hidden';
+      document.body.prepend(sprite);
+      return definitions.map(({ selector, id, markup }) => {
+        const artwork = new DOMParser().parseFromString(
+          markup,
+          'image/svg+xml',
+        ).documentElement;
+        const symbol = document.createElementNS(namespace, 'symbol');
+        symbol.id = 'reference-' + id;
+        for (const { name, value } of artwork.attributes)
+          if (
+            !['xmlns', 'width', 'height', 'class', 'aria-hidden'].includes(name)
+          )
+            symbol.setAttribute(name, value);
+        symbol.append(
+          ...[...artwork.childNodes].map((node) =>
+            document.importNode(node, true),
+          ),
+        );
+        sprite.append(symbol);
+        return [...element.querySelectorAll<SVGSVGElement>(selector)].map(
+          (old) => {
+            const html = old.outerHTML;
+            const svg = document.createElementNS(namespace, 'svg');
+            for (const attr of ['width', 'height', 'class', 'aria-hidden'])
+              if (old.hasAttribute(attr))
+                svg.setAttribute(attr, old.getAttribute(attr)!);
+            svg.setAttribute('data-icon', id);
+            const use = document.createElementNS(namespace, 'use');
+            use.setAttribute('href', '#' + symbol.id);
+            svg.append(use);
+            old.replaceWith(svg);
+            return html;
+          },
+        );
+      });
+    },
+    glyphs.map(([selector, id]) => ({
+      selector,
+      id,
+      markup: ICON_SYMBOLS[id],
+    })),
+  );
+  expect(original.map((nodes) => nodes.length)).toEqual(
+    glyphs.map(([, , size]) => size),
+  );
+  return () =>
+    root.evaluate(
+      (element, groups) => {
+        for (const { selector, nodes } of groups)
+          for (const [index, node] of [
+            ...element.querySelectorAll(selector),
+          ].entries())
+            node.outerHTML = nodes[index]!;
+        document.querySelector('[data-reference-sidebar-artwork]')!.remove();
+      },
+      glyphs.map(([selector], index) => ({
+        selector,
+        nodes: original[index]!,
+      })),
+    );
+}
 
 interface OwnerEvent {
   event: string;
@@ -1792,9 +1890,8 @@ suite('real AllRice sidebar in installed native profiles', () => {
           current,
         ).filter((diff) => !diff.startsWith('root.backgroundColor:'));
 
-        // Independent pinned source, with only the two approved desktop changes.
-        // Keep original captures intact. Suppress just the glyph ink on both
-        // sides and require the exact same glyph box and button label placement.
+        // Keep the raw pinned capture. Compare its layout with the installed
+        // artwork, and suppress only the new create-employee plus ink.
         const oldGlyph = old
           .getByRole('button', { name: '创建员工', exact: true })
           .locator('span[aria-hidden=true]');
@@ -1814,6 +1911,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
             [data-legacy-plus] { visibility:hidden !important; display:block !important; flex:none !important; width:16px !important; height:16px !important; }
           `,
         });
+        const restoreArtwork = await useInstalledSidebarArtwork(old);
         let pinned: Buffer;
         try {
           expect(await oldGlyph.boundingBox()).toEqual(glyphSize);
@@ -1822,6 +1920,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
             animations: 'disabled',
           });
         } finally {
+          await restoreArtwork();
           await pinnedStyle.evaluate((node) => node.remove());
           await oldGlyph.evaluate((node) =>
             node.removeAttribute('data-legacy-plus'),
@@ -2208,7 +2307,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
           pixelComparison: pixelTolerance,
           widths: [1440, 390],
           themes: ['light', 'dark'],
-          baseline: `Actual pre-extraction ChatSidebar/EmployeeSidebar/SidebarSettings sources and layout CSS from ${sidebarBaselineHead}; same deterministic sidebar-data.mjs and measured width. Desktop 1440px compares the pinned layout with the approved DSH sidebar fill and 16px plus box (glyph ink excluded), and independently compares the native host against the same HEAD standalone ChatSidebarFrame with zero differing pixels; 390px asserts the V2 Codex two-page contract.`,
+          baseline: `Actual pre-extraction ChatSidebar/EmployeeSidebar/SidebarSettings sources and layout CSS from ${sidebarBaselineHead}; same deterministic sidebar-data.mjs and measured width. Desktop 1440px compares the pinned layout with the DSH sidebar fill, the 16px create-employee plus box and five installed DSH glyphs, and independently compares the native host against the same HEAD standalone ChatSidebarFrame with zero differing pixels; 390px asserts the V2 Codex two-page contract.`,
           errors,
           legacyRequests,
         },
@@ -2221,7 +2320,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
       `<!doctype html><meta charset="utf-8"><title>MET-276 真实侧栏对照</title>
 <style>body{font:16px system-ui;margin:24px;background:#f3f4f6;color:#111}main{display:flex;gap:24px;align-items:flex-start}img{max-width:100%;border:1px solid #bbb}section{min-width:0}p{max-width:900px}select{font:inherit;margin:12px}</style>
 <h1>MET-276 真实 AllRice Frame/View → 原生 sidebar</h1>
-<p>桌面 1440px 下图展示固定 base ${sidebarBaselineHead} 和当前实现的原始截图。独立像素检查只对齐已批准的 DSH 背景和 16px 加号占位，排除加号笔画。另验同一 HEAD 的独立 ChatSidebarFrame 与原生宿主零像素差。390px 验证 V2 Codex 双页切换（View A 全宽聊天 + View B 全屏侧边栏，底部仅保留单一「设置」入口）。</p>
+<p>桌面 1440px 下图展示固定 base ${sidebarBaselineHead} 和当前实现的原始截图。独立像素检查对齐 DSH 背景、16px 创建员工加号占位与五种已安装版本的 DSH 图标。另验同一 HEAD 的独立 ChatSidebarFrame 与原生宿主零像素差。390px 验证 V2 Codex 双页切换（View A 全宽聊天 + View B 全屏侧边栏，底部仅保留单一「设置」入口）。</p>
 <label>主题<select id="theme"><option>light</option><option>dark</option></select></label>
 <label>列表<select id="expanded"><option value="">预览</option><option value="expanded-">展开其余</option></select></label>
 <main><section><h2>固定 base 的真实 3.x 入口 (1440px)</h2><img id="before"></section><section><h2>原生 sidebar 内实现 (1440px)</h2><img id="after"></section></main>
