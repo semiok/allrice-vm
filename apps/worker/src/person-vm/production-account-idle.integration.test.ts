@@ -197,6 +197,7 @@ suite('production account idle ownership', () => {
     db: ReturnType<typeof database.getDatabase>,
     entry: Entry,
     binding: DEntryEmployeeSessionBinding,
+    issuerEmployeeId: string,
     caller: NonNullable<Awaited<ReturnType<typeof authenticateSession>>>,
     verifyHost: Parameters<typeof readAccountTurnContext>[5],
     signal: AbortSignal,
@@ -217,17 +218,11 @@ suite('production account idle ownership', () => {
           : message,
       ),
     });
-    const issuerEmployee = await createEmployeeInstance(caller, {
-      workspaceId: binding.workspaceId,
-      expectedOwnerId: binding.personId,
-      requestId: randomUUID(),
-      profile: { name: '差分验证委派员工' },
-    });
     const issuerThread = await createChatSession(
       caller,
       {
         workspaceId: binding.workspaceId,
-        employeeInstanceId: issuerEmployee.id,
+        employeeInstanceId: issuerEmployeeId,
         title: '差分验证团队任务',
       },
       { executionGeneration: '4.0' },
@@ -236,21 +231,21 @@ suite('production account idle ownership', () => {
       caller,
       {
         workspaceId: binding.workspaceId,
-        employeeInstanceId: issuerEmployee.id,
+        employeeInstanceId: issuerEmployeeId,
         threadId: issuerThread.id,
       },
       db,
     );
     const issuer: DEntryEmployeeSessionBinding = {
       ...binding,
-      employeeInstanceId: issuerEmployee.id,
+      employeeInstanceId: issuerEmployeeId,
       threadId: issuerThread.id,
       nativeWorkspaceId: randomUUID(),
       nativeSessionId: randomUUID(),
-      cwd: '/work/employees/' + issuerEmployee.id,
+      cwd: '/work/employees/' + issuerEmployeeId,
       preset: {
         agentPreset: dEntryEmployeeAgentPresetId(
-          issuerEmployee.id,
+          issuerEmployeeId,
           issuerIdentity.employeeRevision,
           issuerIdentity.employeeVersionId,
         ),
@@ -821,6 +816,12 @@ suite('production account idle ownership', () => {
         expectedOwnerId: context.actor.id,
         requestId: randomUUID(),
         profile: { name: 'Workbench read fixture' },
+      });
+      const issuerEmployee = await createEmployeeInstance(context, {
+        workspaceId,
+        expectedOwnerId: context.actor.id,
+        requestId: randomUUID(),
+        profile: { name: '差分验证委派员工' },
       });
       const employeeInstanceId = employee.id;
       const thread = await createChatSession(
@@ -1607,6 +1608,7 @@ suite('production account idle ownership', () => {
           trusted,
           entry,
           turnOrigin.binding,
+          issuerEmployee.id,
           context,
           (active, transaction) =>
             native.assertExact(entry, active, true, jobId, {

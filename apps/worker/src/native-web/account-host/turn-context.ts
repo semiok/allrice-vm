@@ -35,7 +35,7 @@ import {
   readAccountModelForRoot,
   readAccountModelChoiceForGuest,
 } from '../account-model-selection.js';
-import { brandMediaTurnSource } from '../account-capabilities/brand-media-wire.js';
+import { brandMediaTurnSource } from './brand-media-grant.js';
 import type { ManagedCarrierOffer } from '../account-capabilities/managed-carrier-wire.js';
 import {
   accountTurnBindingPending,

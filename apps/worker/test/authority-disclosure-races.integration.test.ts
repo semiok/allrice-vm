@@ -22,6 +22,7 @@ import {
   accountAttachmentRequestIdHeader,
   accountPortalDeadlineHeader,
   brandMediaRelease,
+  brandMediaConversationSelector,
   DEntryAccountWorkbenchRootSchema,
   DEntryModelDisclosureSchema,
   type DEntryEmployeeSessionBinding,
@@ -163,7 +164,7 @@ async function runBrandHistoryTurn(input: {
   const { db, context, binding, host, jobId, identity, signal } = input;
   const sessionId = SessionId(binding.nativeSessionId);
   const toolName = accountBrandMediaDescriptor.readTool.name;
-  const prompt = '请读取当前品牌工作台的这篇文章，并告诉我文章标题。';
+  const prompt = `${brandMediaConversationSelector}\n请读取当前品牌工作台的这篇文章，并告诉我文章标题。`;
   const ordinaryReply = '已收到你的品牌工作台查询。';
   const derivedReply = '当前文章标题为 ' + input.privateTitle;
   const store = createDEntryAccountHostStore(db, undefined, {
@@ -263,7 +264,7 @@ async function runBrandHistoryTurn(input: {
       signal,
       verifyWireInput(text, tools) {
         if (!rounds) {
-          expect(text).toContain(prompt);
+          expect(text).toContain(JSON.stringify(prompt).slice(1, -1));
           expect(tools).toEqual(
             expect.arrayContaining([
               expect.objectContaining({ name: toolName }),
@@ -2964,7 +2965,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(allowedHistory.status).toBe(200);
       const allowedText = await allowedHistory.text();
       expect(allowedText).toContain(observedNative.derivedReply);
-      expect(allowedText).toContain(observedNative.prompt);
+      expect(allowedText).toContain(
+        JSON.stringify(observedNative.prompt).slice(1, -1),
+      );
       expect(allowedText).not.toContain(grant);
       const heldHistory = (trial = queueTrial('http-body', historyLogin, true));
       heldHistory.holdAt = 0;
@@ -3025,7 +3028,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
       });
       const wire = JSON.stringify(output);
-      expect(wire).toContain(observedNative.prompt);
+      expect(wire).toContain(
+        JSON.stringify(observedNative.prompt).slice(1, -1),
+      );
       expect(wire).not.toContain(protectedText);
       expect(wire).not.toContain(article.article.id);
       expect(wire).not.toContain(grant);

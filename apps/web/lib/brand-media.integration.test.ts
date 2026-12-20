@@ -24,6 +24,7 @@ import {
   EmployeeDefinitionSchema,
   allRiceToolManifest,
   brandMediaModule,
+  brandMediaConversationSelector,
   brandMediaRelease,
   brandMediaSkillId,
   brandMediaModuleV010,
@@ -3309,7 +3310,7 @@ suite(
       const admitted = await ordinary(
         a,
         aSession.id,
-        '请读取品牌工作台上的选题。',
+        `${brandMediaConversationSelector}\n请读取品牌工作台上的选题。`,
       );
       const worker = await execution(a, admitted);
       const guard = await productionContentGuard(a, admitted, worker);
@@ -3462,9 +3463,12 @@ suite(
       expect(cleanHistory.excludedMessageIds).not.toContain(off.userMessage.id);
       await execution(a, clean);
       await finish(clean.run.id);
-      const other = await ordinary(b, bSession.id, '继续处理我的品牌选题。', [
-        aSession.id,
-      ]);
+      const other = await ordinary(
+        b,
+        bSession.id,
+        `${brandMediaConversationSelector}\n继续处理我的品牌选题。`,
+        [aSession.id],
+      );
       await includesModule(other, true);
       const otherHistory = await readBrandMediaConversationHistory(
         scope(other),
@@ -5078,7 +5082,7 @@ suite(
           a.scope.workspaceId,
           session.id,
           {
-            text: '请在品牌工作台修改这张图片，其他细节不变。',
+            text: `${brandMediaConversationSelector}\n请在品牌工作台修改这张图片，其他细节不变。`,
             clientMessageId: randomUUID(),
           },
         );

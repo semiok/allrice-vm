@@ -89,10 +89,9 @@ export const brandMediaPromptPreamble =
 /** Publication follows the independently registered MET-309 capability. */
 export const brandMediaPluginPublished: boolean = true;
 
-/** A prompt may nominate the installed capability. This flag grants no tool
- * authority and is evaluated only for the current admitted human input. */
+/** Exact first-line capability selector. The selector carries no grant. */
+export const brandMediaConversationSelector = '@brand-media';
+
 export function requestsBrandMedia(text: string) {
-  return /品牌(?:自媒体|工作台|选题|文章|发布记录|排期|资料)|brand[ -]media/iu.test(
-    text,
-  );
+  return text.split('\n', 1)[0]?.trim() === brandMediaConversationSelector;
 }

@@ -1,4 +1,3 @@
-import { requestsBrandMedia } from '@allrice/contracts';
 import type { z as Zod } from 'zod';
 
 export function accountBrandMediaGrantReceipt(z: typeof Zod) {
@@ -15,29 +14,6 @@ export function accountBrandMediaGrantReceipt(z: typeof Zod) {
 export type AccountBrandMediaGrantReceipt = Zod.infer<
   ReturnType<typeof accountBrandMediaGrantReceipt>
 >;
-
-/** Nomination only. The Host reads this from the current admitted prompt
- * and still checks the employee's live binding before offering the tools. */
-export function brandMediaTurnSource(
-  input: Record<string, unknown> | undefined,
-) {
-  if (!input) return;
-  if (input.brandMediaAi !== undefined) return 'page-action';
-  const { request } = input;
-  if (!request || typeof request !== 'object' || !('content' in request))
-    return;
-  const { content } = request;
-  if (
-    Array.isArray(content) &&
-    content.some(
-      (part) =>
-        part?.type === 'text' &&
-        typeof part.text === 'string' &&
-        requestsBrandMedia(part.text),
-    )
-  )
-    return 'read';
-}
 
 // These identifiers are also stored in existing native journals.
 export const brandMediaContextName = 'allrice:brand-media';

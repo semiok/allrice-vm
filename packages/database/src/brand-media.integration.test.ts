@@ -598,15 +598,17 @@ suite('MET-224 s1.3 business storage contract', () => {
               elapsedMs: Math.round(performance.now() - started),
             });
           }
-          const revoked = files.at(-1)!;
-          if (revoked.origin !== 'upload')
-            throw Error('Missing uploaded input');
-          await f.db`update allrice_storage_objects
-          set state='deleted',deleted_at=clock_timestamp()
-          where id=${revoked.file.objectId}`;
+          const last = files.at(-1)!;
+          if (last.origin !== 'upload') throw Error('Missing uploaded input');
           await expect(
             traced.begin((tx) =>
-              assertPinnedBrandMediaSources(tx, context, target, files),
+              assertPinnedBrandMediaSources(tx, context, target, [
+                ...files.slice(0, -1),
+                {
+                  ...last,
+                  file: { ...last.file, checksum: 'sha256:' + '0'.repeat(64) },
+                },
+              ]),
             ),
           ).rejects.toMatchObject({ code: 'source_unavailable' });
         } finally {

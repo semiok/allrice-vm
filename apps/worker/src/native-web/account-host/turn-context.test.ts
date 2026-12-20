@@ -17,7 +17,8 @@ vi.mock('@allrice/database', async (original) => ({
   getDatabase: vi.fn(),
   withDatabaseShortRead: vi.fn(),
 }));
-vi.mock('./brand-media-grant.js', () => ({
+vi.mock('./brand-media-grant.js', async (original) => ({
+  ...(await original<typeof import('./brand-media-grant.js')>()),
   readGuestBrandMediaGrant: vi.fn(),
 }));
 vi.mock('./sessions.js', () => ({
@@ -32,14 +33,31 @@ it.each([
     source: {
       request: { content: [{ type: 'text', text: '请读取品牌选题' }] },
     },
+    brandReads: 0,
+    catalogReads: 1,
+    ai: false,
+  },
+  {
+    source: {
+      request: {
+        content: [{ type: 'text', text: '@brand-media\n请读取品牌选题' }],
+      },
+    },
     brandReads: 1,
     catalogReads: 1,
     ai: false,
   },
   { source: { brandMediaAi: {} }, brandReads: 1, catalogReads: 0, ai: true },
+  {
+    source: { brandMediaAi: {} },
+    brandReads: 1,
+    catalogReads: 0,
+    ai: true,
+    temporary: true,
+  },
 ])(
   'reads BrandMedia grants only for a current nominated source ($brandReads reads)',
-  async ({ source, brandReads, catalogReads, ai }) => {
+  async ({ source, brandReads, catalogReads, ai, temporary }) => {
     const host = {
       organizationId: randomUUID(),
       personId: randomUUID(),
@@ -82,7 +100,10 @@ it.each([
     vi.mocked(readAccountGuestVocational).mockResolvedValue([]);
     vi.mocked(readGuestBrandMediaGrant)
       .mockClear()
-      .mockResolvedValue({ grant: null, ...(ai && { aiRoot: true }) });
+      .mockImplementation(async () => {
+        if (temporary) throw Error('temporary read failure');
+        return { grant: null, ...(ai && { aiRoot: true }) };
+      });
     vi.mocked(prepareAccountGuestVocationalRead).mockClear();
     const adapter: NativeWebModelAdapter = {
       origin: 'http://fixture.invalid',
@@ -117,7 +138,11 @@ it.each([
       await expect(result).resolves.toMatchObject({
         sessionBinding: { vocational: [] },
         brandMediaGrant: brandReads
-          ? { grant: null, ...(ai && { aiRoot: true }) }
+          ? {
+              grant: null,
+              ...(ai && { aiRoot: true }),
+              ...(temporary && { unconfirmed: true }),
+            }
           : null,
       });
       expect(readGuestBrandMediaGrant).toHaveBeenCalledTimes(brandReads);
