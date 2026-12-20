@@ -2972,18 +2972,21 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           .filter(({ event }) => privateRecords.has(event.seq))
           .map(({ event }) => event.type),
       ).toEqual(expect.arrayContaining(['tool/result', 'assistant/message']));
-      expect(observedNative.proof.proofs).toContainEqual({
-        brandMedia: {
-          rootNativeSessionId: root.nativeSessionId,
-          grant,
-          sources: expect.arrayContaining([
-            expect.objectContaining({
-              kind: 'article',
-              id: article.article.id,
-            }),
-          ]),
-        },
-      });
+      expect(observedNative.proof.proofs).toContainEqual(
+        expect.objectContaining({
+          brandMedia: {
+            rootNativeSessionId: root.nativeSessionId,
+            grant,
+            sources: expect.arrayContaining([
+              {
+                kind: 'article',
+                id: article.article.id,
+                revision: article.article.revision,
+              },
+            ]),
+          },
+        }),
+      );
       trial = queueTrial('http-body', historyLogin, false);
       trial.nativeHistory = observedNative;
       const allowedHistory = await readAccountResponse(historyLogin, {}, 'rpc');

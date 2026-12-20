@@ -9,10 +9,10 @@ import LlmRuntime, {
   createUserMessage,
   type UserMessage,
 } from '@deepseek-ai/dsh-llm';
-import {
+import ScheduleService, {
   createEveryScheduleRecord,
-  renderRecurringReminderBatchFraming,
   ScheduleId,
+  type ScheduleTask,
 } from '@deepseek-ai/dsh-schedule';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
@@ -49,6 +49,9 @@ import {
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
   createDEntryTaskQueue,
+  readDEntryTeamReturns,
+  readTeamTaskPluginGrant,
+  withDEntryBusinessAuthority,
   createEmployeeInstance,
   finishDEntryA2Write,
   createSession,
@@ -85,6 +88,12 @@ import {
 import { WebSocket } from 'ws';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import * as database from '../../../../packages/database/src/core/client.ts';
+import { changeTeamTaskPlugin } from '../../../../packages/database/src/team-task-plugin.fixture.ts';
+import {
+  prepareAccountTeamReturn,
+  readAccountTeamReturnModelText,
+  teamReturnInstruction,
+} from '../native-web/account-team-return-authority.js';
 import * as currentEmployees from '../../../../packages/database/src/capabilities/person-vm-scheduled-wake.ts';
 import * as vocationalSkillState from '../../../../packages/database/src/employees/vocational-skill-state.ts';
 import {
@@ -208,16 +217,34 @@ suite('production account idle ownership', () => {
       references: unknown[];
       sql: string[];
       rpc: unknown[];
+      scheduleReceipt?: { messageId: string; scheduledAt: string };
     };
-    const comparableRequest = (request: GatewayModelInput) => ({
-      ...request,
-      // The native loop creates new IDs for system prompts at each opening.
-      messages: request.messages.map((message) =>
-        message.role === 'system'
-          ? { ...message, id: 'request-system-message' }
-          : message,
-      ),
-    });
+    function comparableModel({ model, scheduleReceipt }: Capture) {
+      return model.map((request) => ({
+        ...request,
+        messages: request.messages.map((message) => {
+          if (message.role === 'system')
+            return { ...message, id: 'request-system-message' };
+          if (!scheduleReceipt || message.id !== scheduleReceipt.messageId)
+            return message;
+          return {
+            ...message,
+            id: 'schedule-message',
+            content: message.content.map((block) =>
+              block.type === 'text'
+                ? {
+                    ...block,
+                    text: block.text.replaceAll(
+                      scheduleReceipt.scheduledAt,
+                      'schedule-occurrence-time',
+                    ),
+                  }
+                : block,
+            ),
+          };
+        }),
+      }));
+    }
     const issuerThread = await createChatSession(
       caller,
       {
@@ -260,6 +287,17 @@ suite('production account idle ownership', () => {
       });
       await pinDEntryEmployeeSession(tx, issuer);
     });
+    await changeTeamTaskPlugin(
+      caller,
+      issuerIdentity,
+      { operation: 'install', revision: 0, employeeIds: [issuerEmployeeId] },
+      signal,
+      db,
+    );
+    const teamGrant = await db.begin((tx) =>
+      readTeamTaskPluginGrant(tx, issuer),
+    );
+    if (!teamGrant) throw Error('Missing current Team grant');
     let recording: Capture | undefined;
     const traced = database.createDedicatedDatabase({
       options: {
@@ -325,17 +363,14 @@ suite('production account idle ownership', () => {
         ScheduleId('u5-c-differential-reminder'),
         '定时任务到期，请整理今天的交付。',
         60,
-        Date.UTC(2026, 11, 1),
+        Date.UTC(2099, 11, 1),
         '今日交付',
       );
       const payloads = new Map(
         paths.map((path) => [
           path,
           createUserMessage({
-            source:
-              path === 'schedule'
-                ? ({ kind: 'schedule' } as unknown as UserMessage['source'])
-                : { kind: 'user' },
+            source: { kind: 'user' },
             content: [
               {
                 type: 'text',
@@ -343,9 +378,7 @@ suite('production account idle ownership', () => {
                   chat: '这周有什么值得优先做的？',
                   memory: '记住我每周一整理上周的会议记录。',
                   team: '受理同事委派的整理任务，请汇总当日结果。',
-                  schedule: renderRecurringReminderBatchFraming([
-                    { record: reminder, occurrenceAt: reminder.scheduledAt },
-                  ]),
+                  schedule: reminder.prompt,
                 }[path],
               },
             ],
@@ -399,10 +432,21 @@ suite('production account idle ownership', () => {
               binding,
               command,
               async (tx, root) => {
-                // This matrix supplies the native reminder trigger. Use the
-                // same scoped employee and Host check as an ordinary dispatch.
-                await verifyHost(signal, tx);
-                expect(root).toEqual(binding);
+                await withDEntryBusinessAuthority(
+                  {
+                    address: root,
+                    host: entry.host,
+                    source: {
+                      kind: 'schedule-admission',
+                      occurrenceId: command.requestId,
+                    },
+                  },
+                  signal,
+                  async (scope) => {
+                    expect(scope.origin.session).toEqual(binding);
+                  },
+                  (work) => work(tx),
+                );
               },
               signal,
             ),
@@ -434,6 +478,10 @@ suite('production account idle ownership', () => {
                 ...command,
                 input: {
                   ...command.input,
+                  teamReturnAuthorization: {
+                    grantEpoch: teamGrant,
+                    preferenceRevision: 1,
+                  },
                   delegation: {
                     runId: lead.id,
                     nativeSessionId: issuer.nativeSessionId,
@@ -460,7 +508,8 @@ suite('production account idle ownership', () => {
         const native = new Context();
         const local = await mkdtemp(join(tmpdir(), 'allrice-u5-c-delta-'));
         const sample: Capture = { model: [], references: [], sql: [], rpc: [] };
-        const notice = payloads.get(path)!;
+        let notice = payloads.get(path)!;
+        const markAccepted = deferred();
         try {
           await native.plugin(AgentRegistry).await();
           await native
@@ -556,14 +605,16 @@ suite('production account idle ownership', () => {
                 id: route.model,
                 name: 'Fixture',
               },
-              prepareTeamModelRequest: (request) =>
-                prepare!(request, undefined, undefined, {
+              async prepareTeamModelRequest(request) {
+                if (path === 'schedule') await markAccepted.promise;
+                return prepare!(request, undefined, undefined, {
                   signal,
                   ...(path === 'chat' || path === 'memory'
                     ? { personalMemoryInput: notice.id }
                     : {}),
                   ...(path === 'schedule' && { automationInputId: notice.id }),
-                }),
+                });
+              },
               resolveCallReference: async (selection) => {
                 sample.references.push(selection);
                 return 'r'.repeat(43);
@@ -575,14 +626,67 @@ suite('production account idle ownership', () => {
             agentOptions: route,
           });
 
+          if (path === 'schedule') {
+            const timers = new Map<
+              string,
+              Omit<ScheduleTask, 'deliveryHistory'>
+            >([
+              [
+                reminder.id,
+                {
+                  record: reminder,
+                  target: { kind: 'session', sessionId: agent.id },
+                  status: 'active',
+                  involvedSessionIds: [agent.id],
+                },
+              ],
+            ]);
+            native.provide('storageDomain', {
+              open: async () => ({
+                table: () => ({
+                  entries: () => timers.entries(),
+                  get: (id: string) => timers.get(id),
+                  put: async (id: string, task: ScheduleTask) => {
+                    timers.set(id, structuredClone(task));
+                  },
+                }),
+                close: async () => {},
+              }),
+            } as unknown as Context['storageDomain']);
+            native.on('schedule/resolve-agent', async (id) => {
+              if (id !== agent.id) throw Error('Unexpected reminder target');
+              return agent;
+            });
+            await native.plugin(ScheduleService, {}).await();
+          }
+
           recording = sample;
+          if (path === 'schedule') {
+            const dispatched = await native.schedule.run(
+              { id: reminder.id },
+              signal,
+            );
+            if (!('lastDelivery' in dispatched) || !dispatched.lastDelivery)
+              throw Error('Missing native scheduled delivery');
+            sample.scheduleReceipt = dispatched.lastDelivery;
+            const inbox = agent.session
+              .snapshotEvents()
+              .flatMap((event) =>
+                event.type === 'agent/inbox/spliced' ? event.data.inserted : [],
+              );
+            const delivered = inbox.find(
+              (message) => message.id === dispatched.lastDelivery!.messageId,
+            );
+            if (!delivered || String(delivered.source.kind) !== 'schedule')
+              throw Error('Missing native schedule inbox message');
+            notice = delivered;
+          }
           const { task, leading } = await startTask(path, notice);
           const accepted = await accept(task.id, notice.id);
-          if (path === 'team' || path === 'schedule') {
+          if (path === 'team' || path === 'schedule')
             await guest.readDispatch(binding.nativeSessionId, signal, false);
-          }
-          if (path === 'schedule') agent.followup(notice);
-          else agent.send(notice, 'next-turn', true);
+          markAccepted.resolve();
+          if (path !== 'schedule') agent.send(notice, 'next-turn', true);
           await agent.whenIdle();
           await serving;
           expect(
@@ -595,6 +699,8 @@ suite('production account idle ownership', () => {
             ),
           ).toBe(true);
           if (leading) {
+            await traced`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+              values (${task.id},${entry.host.organizationId},${binding.workspaceId},${binding.personId},'succeeded','{}')`;
             await traced`update allrice_runs set state='succeeded' where id=${leading.armed.id}`;
             expect(
               await tasks.terminal(
@@ -603,6 +709,72 @@ suite('production account idle ownership', () => {
                 'succeeded',
                 leading.receipt.receiptId,
                 leading.receipt,
+              ),
+            ).toBe(true);
+            const [delivery] = await readDEntryTeamReturns(
+              traced,
+              entry.host,
+              leading.armed.id,
+            );
+            if (!delivery) throw Error('Missing original Team return');
+            const returned = await tasks.enqueueTeamReturn(
+              entry.host,
+              delivery,
+              teamReturnInstruction +
+                '\n' +
+                JSON.stringify({
+                  originatingRunId: leading.armed.id,
+                  reports: [
+                    {
+                      delegationId: task.id,
+                      employee: '委派同事',
+                      status: 'succeeded',
+                      task: '整理今日交付',
+                      result: '已核对今日交付',
+                    },
+                  ],
+                }),
+              teamGrant,
+              [task.id],
+              async () => true,
+              signal,
+            );
+            const reserved = await tasks.reserve(entry.host);
+            if (!reserved || reserved.id !== returned.id)
+              throw Error('Missing Team return reservation');
+            const armed = await tasks.arm(entry.host, reserved, 'dispatch');
+            if (!armed?.attempt) throw Error('Missing Team return dispatch');
+            const prepared = await prepareAccountTeamReturn(
+              (work) =>
+                traced.begin((tx) => work(signal, tx)) as ReturnType<
+                  typeof work
+                >,
+              entry.host,
+              issuer,
+              armed,
+              async () => ({ enabled: true, revision: 1 }),
+            );
+            if (!prepared) throw Error('Missing sealed Team report');
+            await traced.begin((tx) => prepared.assertBeforeOffer(tx, signal));
+            expect(
+              readAccountTeamReturnModelText({
+                ...armed,
+                input: {
+                  ...armed.input,
+                  teamReturnDisclosedMemberIds: prepared.history.memberIds,
+                },
+              }),
+            ).toContain('已核对今日交付');
+            const messageId = randomUUID();
+            const receipt = { receiptId: messageId, messageId, cursor: 1 };
+            expect(await tasks.accepted(entry.host, armed, receipt)).toBe(true);
+            expect(
+              await tasks.terminal(
+                entry.host,
+                armed,
+                'succeeded',
+                messageId,
+                receipt,
               ),
             ).toBe(true);
           }
@@ -621,6 +793,7 @@ suite('production account idle ownership', () => {
           }
           return sample;
         } finally {
+          markAccepted.resolve();
           recording = undefined;
           await native.fiber.dispose();
           await rm(local, { recursive: true, force: true });
@@ -650,9 +823,9 @@ suite('production account idle ownership', () => {
           const previous = baseline.get(path);
           if (previous) {
             expect(
-              observed.model.map(comparableRequest),
+              comparableModel(observed),
               `outbound Prompt and tool definitions: ${mode}/${path}`,
-            ).toEqual(previous.model.map(comparableRequest));
+            ).toEqual(comparableModel(previous));
             expect(
               observed.sql.toSorted(),
               `SQL fingerprints and count: ${mode}/${path}`,
@@ -670,7 +843,7 @@ suite('production account idle ownership', () => {
             path,
             modelRequests: observed.model.length,
             modelFingerprint: createHash('sha256')
-              .update(JSON.stringify(observed.model.map(comparableRequest)))
+              .update(JSON.stringify(comparableModel(observed)))
               .digest('hex'),
             toolCount: observed.model[0]?.tools?.length ?? 0,
             sqlCount: observed.sql.length,
