@@ -3,6 +3,8 @@ import type * as Database from '@allrice/database';
 const ports = vi.hoisted(() => ({
   context: vi.fn(),
   file: vi.fn(),
+  derived: vi.fn(),
+  document: vi.fn(),
   stream: vi.fn(),
 }));
 vi.mock('../../../../../../lib/identity/session', () => ({
@@ -11,6 +13,8 @@ vi.mock('../../../../../../lib/identity/session', () => ({
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
   getStoredFile: ports.file,
+  authorizeDEntryDerivedDownload: ports.derived,
+  readArtifactBytes: ports.document,
 }));
 vi.mock('../../../../../../lib/storage/runtime', () => ({
   getStorageAdapter: () => ({ get: ports.stream }),
@@ -39,6 +43,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   ports.context.mockResolvedValue(context);
   ports.file.mockResolvedValue({ object });
+  ports.derived.mockResolvedValue(false);
   ports.stream.mockImplementation(() => new Blob([bytes]).stream());
 });
 it.each([
@@ -105,4 +110,36 @@ it('serves a delivered SVG source as a nosniff text attachment', async () => {
   );
   expect(response.headers.get('x-content-type-options')).toBe('nosniff');
   expect(await response.text()).toBe(source);
+});
+
+it('rechecks a delegated export after its immutable bytes are read', async () => {
+  ports.derived.mockResolvedValue(true);
+  ports.document.mockResolvedValue(bytes);
+  const allowed = await GET(request('fixture.pdf'), params);
+  expect(allowed.status).toBe(200);
+  expect(new Uint8Array(await allowed.arrayBuffer())).toEqual(bytes);
+  expect(ports.derived).toHaveBeenCalledTimes(2);
+
+  ports.derived.mockReset();
+  ports.derived
+    .mockResolvedValueOnce(true)
+    .mockRejectedValueOnce(new DataAccessError('not_found'));
+  const revoked = await GET(request('fixture.pdf'), params);
+  expect(revoked.status).toBe(404);
+  expect(revoked.headers.get('content-disposition')).toBeNull();
+  expect(ports.stream).not.toHaveBeenCalled();
+});
+
+it('rechecks the recipient file authorization after the Office bytes are read', async () => {
+  ports.derived.mockResolvedValue(true);
+  ports.document.mockResolvedValue(bytes);
+  ports.file
+    .mockResolvedValueOnce({ object })
+    .mockRejectedValueOnce(new DataAccessError('authorization_denied'));
+
+  const revoked = await GET(request('fixture.pdf'), params);
+  expect(revoked.status).toBe(403);
+  expect(revoked.headers.get('content-disposition')).toBeNull();
+  expect(ports.document).toHaveBeenCalledTimes(1);
+  expect(ports.derived).toHaveBeenCalledTimes(1);
 });

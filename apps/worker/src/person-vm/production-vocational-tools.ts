@@ -14,6 +14,7 @@ import {
   ArtifactReviewError,
   readDEntryWorkspaceExportRecovery,
   recordDEntryReturnFileProof,
+  recordDEntryWorkspaceExportFileSources,
   browserControlEnabled,
   DataAccessError,
   getDatabase,
@@ -61,6 +62,7 @@ import {
   dEntryBrowserWorkspaceArguments,
   prepareDEntryVocationalBackend,
   skillResourceRejection,
+  workspaceExportRejection,
   vocationalOperationStatus,
   VocationalOperationStatus,
 } from '../tool-broker/d-entry-vocational-backends.js';
@@ -98,6 +100,7 @@ type VocationalAccount = Pick<
 > & {
   attempt: Pick<Account['attempt'], 'delegated'>;
   teamReturnVocational?: Account['teamReturnVocational'];
+  returnFileProofIds?: readonly string[];
 };
 
 const vocationalToolSpecifications: Partial<
@@ -939,6 +942,17 @@ export async function executeVocationalCall(input: {
       },
     };
     if (admission.teamReturn) teamReturnAction = action;
+    if (
+      workspaceExport &&
+      (account.returnFileProofIds?.length || admission.teamReturn)
+    )
+      await recordDEntryWorkspaceExportFileSources(
+        transaction,
+        run.runId,
+        action.claim,
+        account.returnFileProofIds,
+        Boolean(admission.teamReturn),
+      );
     const recovery =
       workspaceExport && !admission.teamReturn
         ? await readDEntryWorkspaceExportRecovery(
@@ -1011,6 +1025,15 @@ export async function executeVocationalCall(input: {
       : db.begin(prepare);
   const dispatch = await prepared.catch((error: unknown) => {
     if (error instanceof DEntryVocationalInputError) return async () => error;
+    if (
+      workspaceExport &&
+      !signal.aborted &&
+      error instanceof RuntimePolicyError &&
+      error.code === 'd_entry_tool_authority_unavailable'
+    ) {
+      const rejection = workspaceExportRejection(error);
+      if (rejection) return async () => rejection;
+    }
     if (error instanceof EmployeeSkillDraftError)
       return async () =>
         new DEntryVocationalInputError(
@@ -1029,7 +1052,7 @@ export async function executeVocationalCall(input: {
   signal.throwIfAborted();
   const result = await dispatch().catch(report('dispatch'));
   if (
-    admission.teamReturn &&
+    workspaceExport &&
     result instanceof DEntryVocationalInputError &&
     result.code === 'EXPORT_AUTHORITY_UNAVAILABLE'
   ) {

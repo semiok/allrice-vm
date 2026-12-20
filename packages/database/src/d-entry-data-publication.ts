@@ -22,7 +22,14 @@ import {
 import { getDatabase } from './core/client.ts';
 import { withRetryableTransaction } from './core/transaction-retries.ts';
 import { registerDEntryDataExport } from './execution/tool-broker.ts';
-import { readDEntryRunInputFile } from './d-entry-operation-files.ts';
+import {
+  readDEntryRunInputFile,
+  delegatedExportRequestSuffix,
+  lockDEntryDerivedFiles,
+  mergeDEntryDerivedFileLineage,
+  recordDEntryDerivedFileLineage,
+} from './d-entry-operation-files.ts';
+import { lockDEntryWorkspaceExportFileSources } from './d-entry-tool-operation.ts';
 import { assertExplicitOutputParent } from './project-output-parent.ts';
 import {
   RuntimePolicyError,
@@ -139,18 +146,25 @@ async function readPublishedData(
     tool,
     publicationPart,
   );
-  const [previous] = await tx<{ version_id: string; request_digest: string }[]>`
+  const [previous, conflicting] = await tx<
+    { version_id: string; request_digest: string }[]
+  >`
     select a.version_id,a.request_digest from allrice_workbench_artifacts a
     join allrice_deliverable_versions v on v.id=a.version_id
       and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id and v.owner_id=a.owner_id
     where a.run_id=${originalRunId} and a.organization_id=${organizationId}
       and a.workspace_id=${workspaceId} and a.owner_id=${personId}
-      and a.request_id=${requestId} and v.session_id=${threadId}
+      and a.request_id=any(${
+        tool === 'workspace.export.create'
+          ? [requestId, requestId + delegatedExportRequestSuffix]
+          : [requestId]
+      }::text[])
+      and v.session_id=${threadId}
     for share of a,v`;
   if (!previous) return;
-  if (previous.request_digest !== requestDigest)
+  if (conflicting || previous.request_digest !== requestDigest)
     throw new RuntimePolicyError('d_entry_export_replay_conflict');
-  return readArtifact(
+  const artifact = await readArtifact(
     tx,
     {
       actor: { type: 'user', id: personId },
@@ -160,6 +174,27 @@ async function readPublishedData(
     threadId,
     previous.version_id,
   );
+  if (tool === 'workspace.export.create')
+    await lockExportParentSources(tx, authority, artifact.object.id);
+  return artifact;
+}
+
+async function lockExportParentSources(
+  tx: TransactionSql,
+  authority: DEntryDataAction,
+  objectId: string | undefined,
+) {
+  if (!objectId) return;
+  const origins = await lockDEntryDerivedFiles(
+    tx,
+    authority.claim.session,
+    [objectId],
+    true,
+    () => {
+      throw new RuntimePolicyError('d_entry_tool_authority_unavailable');
+    },
+  );
+  return origins.get(objectId);
 }
 
 const exportOperationSource = 'dsh-native-workspace-export-v1';
@@ -318,11 +353,13 @@ export async function readDEntryWorkspaceExportRecovery(
     {
       position: number;
       request_digest: string;
+      object_id: string;
     }[]
   >`
-    select p.position,a.request_digest from jsonb_to_recordset(${tx.json(keys)})
+    select p.position,a.request_digest,v.object_id from jsonb_to_recordset(${tx.json(keys)})
       as p("runId" uuid,"requestId" text,position integer)
-    join allrice_workbench_artifacts a on a.run_id=p."runId" and a.request_id=p."requestId"
+    join allrice_workbench_artifacts a on a.run_id=p."runId"
+      and a.request_id in (p."requestId",p."requestId" || ${delegatedExportRequestSuffix})
       and a.organization_id=${organizationId} and a.workspace_id=${workspaceId} and a.owner_id=${personId}
     join allrice_deliverable_versions v on v.id=a.version_id and v.organization_id=a.organization_id
       and v.workspace_id=a.workspace_id and v.owner_id=a.owner_id and v.session_id=${threadId}
@@ -331,6 +368,7 @@ export async function readDEntryWorkspaceExportRecovery(
   const original = candidates[published.position]!;
   if (published.request_digest !== keys[published.position]!.requestDigest)
     throw new RuntimePolicyError('d_entry_export_replay_conflict');
+  await lockExportParentSources(tx, authority, published.object_id);
   await appendWorkspaceExportReceipts(tx, authority, [
     { witness: original, state: 'pending' },
     { witness: original, state: 'readback' },
@@ -441,7 +479,14 @@ export async function stageDEntryNativeData(
         if (isExport) {
           const previous = await readPublishedData(tx, authority, tool);
           if (previous) return previous;
-          await exportParent(tx, authority, contents[0]!.content, false);
+          const { content } = contents[0]!;
+          await lockDEntryWorkspaceExportFileSources(
+            tx,
+            authority.runId,
+            authority.claim,
+          );
+          await exportParent(tx, authority, content, false);
+          await lockExportParentSources(tx, authority, content.parentObjectId);
         }
         for (const { object } of outputs)
           await reserveDEntryToolStorage(tx, object);
@@ -541,6 +586,18 @@ export async function publishDEntryNativeData(
         content,
         tool === 'workspace.project' && !publicationPart,
       );
+      const sources =
+        tool === 'workspace.export.create'
+          ? await lockDEntryWorkspaceExportFileSources(
+              tx,
+              runId,
+              authority.claim,
+            )
+          : undefined;
+      const parent =
+        tool === 'workspace.export.create'
+          ? await lockExportParentSources(tx, authority, content.parentObjectId)
+          : undefined;
       const object = dataObject(authority, requestDigest, content);
       const checksum = object.checksum!;
       if (staged) await promoteDEntryToolStorage(tx, object);
@@ -582,13 +639,28 @@ export async function publishDEntryNativeData(
             runId,
             operationId: null,
             stepId: null,
-          })},${requestId},${requestDigest})`;
+          })},${sources || parent ? requestId + delegatedExportRequestSuffix : requestId},${requestDigest})`;
+      if (sources || parent)
+        await recordDEntryDerivedFileLineage(
+          tx,
+          runId,
+          authority.claim.session,
+          { versionId: version.id, objectId: object.id, checksum },
+          mergeDEntryDerivedFileLineage(
+            parent?.sources,
+            authority.claim.session,
+            sources?.ids,
+          ),
+        );
       await registered?.({ id: version.id, checksum });
       if (exportReceipt)
         await appendWorkspaceExportReceipts(tx, authority, [
           { witness: workspaceExportWitness(authority), state: 'pending' },
         ]);
-      return readArtifact(tx, principal, threadId, version.id);
+      const artifact = await readArtifact(tx, principal, threadId, version.id);
+      sources?.assertCurrent();
+      parent?.assertCurrent();
+      return artifact;
     },
     tool === 'workspace.export.create',
   );

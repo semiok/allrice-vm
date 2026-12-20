@@ -12,6 +12,7 @@ import {
   DEntryA2WriteFrozenError,
   lockDEntryTeamEmployees,
   readDEntryTeamReturns,
+  readDEntryDelegatedArtifactOffer,
   requireDEntryDelegatedArtifacts,
   pinDEntryHistoricalTeamAuthority,
   type DEntryTaskClaim,
@@ -72,6 +73,7 @@ const teamReturnReport = z.union([
     employee: z.string().min(1),
     status: z.enum(['succeeded', 'failed', 'cancelled']),
     task: z.string().nullable(),
+    threadId: z.uuid().optional(),
     result: z.string().nullable(),
     delegatedArtifactIds: z.array(z.uuid()).min(1).optional(),
   }),
@@ -288,12 +290,29 @@ export async function assertAccountTeamReturn(
       throw denied();
     return member;
   });
+  const reportText = (
+    task.input.request as
+      | {
+          content?: { text?: string }[];
+        }
+      | undefined
+  )?.content?.[0]?.text;
+  const reports =
+    !allowRedaction && reportText?.startsWith(teamReturnInstruction + '\n')
+      ? readTeamReturnReport(task).reports
+      : undefined;
+  const pinsRecipient = reports?.some(
+    (item) => 'delegationId' in item && item.delegatedArtifactIds?.length,
+  );
   // Freeze writers can lock each member's own deployment independently
   // from the lead, task and thread. Pin all members in deterministic sorted order.
   const lockedEmployees = await lockCurrentTeamEmployees(
     tx,
     host,
-    selectedMembers.map((member) => member.employeeInstanceId),
+    [
+      ...selectedMembers.map((member) => member.employeeInstanceId),
+      ...(pinsRecipient ? [binding.employeeInstanceId] : []),
+    ],
     signal,
     allowRedaction,
   );
@@ -312,15 +331,7 @@ export async function assertAccountTeamReturn(
   );
   if (!allowRedaction && authorized.length !== memberIds.length)
     throw new AccountTeamReturnRevoked();
-  const reportText = (
-    task.input.request as
-      | {
-          content?: { text?: string }[];
-        }
-      | undefined
-  )?.content?.[0]?.text;
-  if (!allowRedaction && reportText?.startsWith(teamReturnInstruction + '\n')) {
-    const reports = readTeamReturnReport(task).reports;
+  if (reports) {
     const allowed = new Set(authorized);
     const ids = reports.flatMap((report) =>
       'delegationId' in report && allowed.has(report.delegationId)
@@ -332,8 +343,25 @@ export async function assertAccountTeamReturn(
         tx,
         binding,
         ids,
-        { loginSessionId: delivery.loginSessionId, lock: true, signal },
-      );
+        {
+          loginSessionId: delivery.loginSessionId,
+          lock: true,
+          signal,
+          pinnedEmployees: new Map(
+            [...lockedEmployees].map(([id, workspaceId]) => [
+              id,
+              { workspaceId },
+            ]),
+          ),
+        },
+      ).catch((error: unknown) => {
+        if (
+          error instanceof DataAccessError &&
+          error.code === 'authorization_denied'
+        )
+          throw new AccountTeamReturnRevoked();
+        throw error;
+      });
       const byId = new Map(
         artifacts.map(({ reference, evidence, returnTaskId }) => [
           reference.id,
@@ -662,9 +690,58 @@ async function sealAccountTeamReturn(
   if (!authorized) return;
   if (task.attempt?.operation !== 'dispatch')
     throw new DataAccessError('authorization_denied');
-  readTeamReturnReport(task);
+  const report = readTeamReturnReport(task);
+  const disclosed = new Set(authorized);
+  const ids = report.reports.flatMap((member) =>
+    'delegationId' in member && disclosed.has(member.delegationId)
+      ? (member.delegatedArtifactIds ?? [])
+      : [],
+  );
+  const artifacts = ids.length
+    ? await readDEntryDelegatedArtifactOffer(
+        tx,
+        binding,
+        ids,
+        {
+          taskId: task.id,
+          claimId: task.claimId,
+          generation: host.generation,
+          attemptId: task.attempt.attemptId,
+          memberIds: authorized,
+        },
+        { loginSessionId: task.loginSessionId ?? undefined, signal },
+      )
+    : [];
+  const current = new Map(
+    artifacts.map(({ reference, evidence }) => [
+      reference.id,
+      evidence.memberTaskId,
+    ]),
+  );
+  const reports = report.reports.map((member) => {
+    if (!('delegationId' in member) || !member.delegatedArtifactIds)
+      return member;
+    const { delegatedArtifactIds, ...details } = member;
+    const visible = delegatedArtifactIds.filter(
+      (id) =>
+        disclosed.has(member.delegationId) &&
+        current.get(id) === member.delegationId,
+    );
+    return {
+      ...details,
+      ...(visible.length && { delegatedArtifactIds: visible }),
+    };
+  });
+  const reportText = isDeepStrictEqual(reports, report.reports)
+    ? undefined
+    : teamReturnInstruction + '\n' + JSON.stringify({ ...report, reports });
+  const sealed = tx`jsonb_set(input, '{teamReturnDisclosedMemberIds}', ${tx.json(authorized)}::jsonb)`;
   const [updated] = await tx`update allrice_d_entry_task_queue
-    set input=jsonb_set(input, '{teamReturnDisclosedMemberIds}', ${tx.json(authorized)}::jsonb)
+    set input=${
+      reportText
+        ? tx`jsonb_set(${sealed}, '{request,content,0,text}', to_jsonb(${reportText}::text))`
+        : sealed
+    }
     where id=${task.id} and person_id=${host.personId}
       and organization_id=${host.organizationId} and vm_id=${host.vmId}
       and native_session_id=${binding.nativeSessionId} and claim_generation=${host.generation}

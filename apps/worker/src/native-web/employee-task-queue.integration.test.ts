@@ -20770,6 +20770,138 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
   }
 
+  it('carries a cross-workspace file proof through Team forwarding and fences the recipient offer', async (test) => {
+    const { db } = isolated;
+    const f = await setup({ crossWorkspaceColleague: true });
+    await openModelGate(test);
+    const active = test.signal;
+    const host = f.initial;
+    const { queue, grant, historyReturn } = await seedHistoricalTeamReturn(
+      f,
+      active,
+      false,
+      true,
+    );
+    const { file, fileProof } = await seedDelegatedHistoryFile(
+      f,
+      historyReturn,
+    );
+
+    const lead = await f.prompt(f.a);
+    const reserved = (await queue.reserve(host))!;
+    expect(reserved.id).toBe(lead.id);
+    const armed = (await queue.arm(host, reserved, 'dispatch'))!;
+    const receipt = acceptance(armed);
+    expect(await queue.accepted(host, armed, receipt)).toBe(true);
+    await db.begin(async (tx) => {
+      await tx`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+        values (${lead.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+      await tx`insert into allrice_d_entry_business_run_origins (run_id,origin)
+        values (${lead.id},${tx.json({
+          employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId },
+          source: { kind: 'human', loginSessionId: f.context.sessionId },
+        })})`;
+      await tx`update allrice_d_entry_task_queue set input=input || ${tx.json({
+        [dEntryAdmittedTeamIntentKey]: {
+          rootSessionId: f.a.nativeSessionId,
+          enabled: true,
+          preferenceRevision: 1,
+          grantEpoch: grant,
+        },
+      })} where id=${lead.id}`;
+    });
+
+    const wire = reverseRequest.parse({
+      command: 'delegate',
+      generation: host.generation,
+      args: {
+        id: f.a.nativeSessionId,
+        callId: randomUUID(),
+        messageId: receipt.messageId,
+        grantEpoch: grant,
+        preferenceRevision: 1,
+        history: {
+          teamReturns: [historyReturn],
+          returnFileProofIds: [fileProof],
+        },
+        request: {
+          operation: 'delegate',
+          employeeInstanceId: f.b.employeeInstanceId,
+          instructions: '核对已披露的交付物',
+        },
+      },
+    });
+    if (wire.command !== 'delegate')
+      throw Error('Unexpected Team wire command');
+    const sessions: EmployeeSessionNativePort = {
+      ...f.sessionNative,
+      createAuthorized: offerNativeCreation,
+      runtimeArtifact: {
+        runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+        artifactId: 'sha256:' + 'a'.repeat(64),
+      },
+      async create({ workspaceId, agentPreset, sessionId }) {
+        if (!sessionId) throw Error('Expected the reserved member root');
+        f.sessions.set(sessionId, {
+          nativeSessionId: sessionId,
+          parentNativeSessionId: null,
+          nativeWorkspaceId: workspaceId,
+          cwd: '/work/employees/' + f.b.employeeInstanceId,
+          agentPreset,
+          liveAgentPreset: agentPreset,
+          started: false,
+          subagent: false,
+        });
+        return { sessionId, agentPreset };
+      },
+    };
+    const delegate = () =>
+      runAccountTeamDelegation({ host, ...wire.args }, active, {
+        receiver: {
+          enrollEmployee: async () => f.b.nativeWorkspaceId,
+          sessions,
+          opening: new Set(),
+        },
+        enqueue: (root, submission, caller, authorizeIssuer) =>
+          queue.enqueueDelegation(
+            host,
+            { ...host, nativeSessionId: root },
+            submission,
+            caller,
+            authorizeIssuer,
+          ),
+      });
+    const queued = await delegate();
+    if (!('delegationId' in queued))
+      throw Error('Missing forwarded member receipt');
+    const member = (await queue.reserve(host))!;
+    expect(member.id).toBe(queued.delegationId);
+    const dispatch = (await queue.arm(host, member, 'dispatch'))!;
+    expect(dispatch.workspaceId).toBe(f.b.workspaceId);
+    expect(dispatch.input.returnFileProofIds).toEqual([fileProof]);
+    expect(dispatch.input.request).not.toHaveProperty('returnFileProofIds');
+    const verifyOffer = () =>
+      db.begin(async (tx) => {
+        const grant = await readAccountMemberDelegationGrant(
+          tx,
+          host,
+          dispatch,
+          active,
+          true,
+        );
+        expect(grant.assertFileSources).toBeTypeOf('function');
+        grant.assertFileSources?.();
+      });
+    await verifyOffer();
+    await db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${file}`;
+    await expect(verifyOffer()).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await expect(delegate()).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+  });
+
   const modelGateStreamId = 'a5-follow';
 
   async function followModelInWorkbench(

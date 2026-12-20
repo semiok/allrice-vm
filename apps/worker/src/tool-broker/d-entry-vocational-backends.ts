@@ -235,7 +235,7 @@ function boundVocationalOfficeDocument<T extends ParsedDocument>(document: T) {
 
 /** Only known validation failures or confirmed SQL rollbacks reach this
  * mapping. A dropped connection during publication still needs its receipt. */
-function exportRejection(error: unknown) {
+export function workspaceExportRejection(error: unknown) {
   if (
     error instanceof HandlerError &&
     (error.code === 'OFFICE_EXPORT_RENDER_FAILED' ||
@@ -634,7 +634,7 @@ export async function prepareDEntryVocationalBackend(
         },
       ).catch((error: unknown) => {
         if (error instanceof ExportResultUnconfirmed) throw error;
-        throw exportRejection(error) ?? error;
+        throw workspaceExportRejection(error) ?? error;
       });
       const result = {
         versionId: version.id,

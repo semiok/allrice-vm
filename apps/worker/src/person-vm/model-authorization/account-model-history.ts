@@ -1,7 +1,7 @@
 import {
   DEntryA2WriteFrozenError,
   readDEntryMaterialHistory,
-  readDEntryReturnFileProofs,
+  pinDEntryReturnFileProofValidity,
 } from '@allrice/database';
 import type { TeamHistoryReturn } from '../../native-web/account-capabilities/team-history.js';
 import { type BusinessTransaction } from '../production-dentry-business.js';
@@ -52,12 +52,9 @@ export async function assertReturnFileHistory(
   fileProofs: readonly string[] | undefined,
   refuse = denied,
 ) {
-  if (
-    fileProofs &&
-    (await readDEntryReturnFileProofs(tx, root, fileProofs, true)).length !==
-      fileProofs.length
-  )
-    return refuse();
+  if (!fileProofs?.length) return;
+  return (await pinDEntryReturnFileProofValidity(tx, root, fileProofs, refuse))
+    .assertCurrent;
 }
 
 export async function assertSkillModelHistory(

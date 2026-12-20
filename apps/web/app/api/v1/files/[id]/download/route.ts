@@ -1,4 +1,9 @@
-import { DataAccessError, getStoredFile } from '@allrice/database';
+import {
+  authorizeDEntryDerivedDownload,
+  DataAccessError,
+  getStoredFile,
+  readArtifactBytes,
+} from '@allrice/database';
 
 import { getRequestContext } from '../../../../../../lib/identity/session';
 import { storageErrorResponse } from '../../../../../../lib/storage/responses';
@@ -30,7 +35,25 @@ export async function GET(
     const { id } = await route.params;
     const file = await getStoredFile(context, id);
     const name = downloadName(request);
-    return new Response(await getStorageAdapter().get(file.object), {
+    const derived = await authorizeDEntryDerivedDownload(
+      context,
+      id,
+      request.signal,
+    );
+    const storage = getStorageAdapter();
+    const body = derived
+      ? new Uint8Array(await readArtifactBytes(storage, file.object, 8_000_000))
+      : await storage.get(file.object);
+    if (derived) {
+      const current = await getStoredFile(context, id);
+      if (
+        current.object.checksum !== file.object.checksum ||
+        !(await authorizeDEntryDerivedDownload(context, id, request.signal))
+      )
+        throw new DataAccessError('not_found');
+    }
+    request.signal.throwIfAborted();
+    return new Response(body, {
       headers: {
         'Content-Type': file.object.mediaType,
         'Content-Length': String(file.object.sizeBytes),

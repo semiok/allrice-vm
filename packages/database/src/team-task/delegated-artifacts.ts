@@ -3,9 +3,14 @@ import {
   StorageObjectSchema,
   type DEntryEmployeeSessionBinding,
   type DelegatedArtifactReference,
+  type StorageObject,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import { DataAccessError } from '../data.ts';
+import {
+  delegatedExportRequestSuffix,
+  readDEntryDerivedFileAuthorities,
+} from '../d-entry-operation-files.ts';
 import {
   currentDEntryDelegationEvidence,
   lockDEntryTeamEmployees,
@@ -198,9 +203,25 @@ export async function recordDEntryDelegatedArtifactReferences(
   return references;
 }
 
+type ReturnOffer = {
+  taskId: string;
+  claimId: string;
+  generation: string;
+  attemptId: string;
+  memberIds: readonly string[];
+};
+
 type Lookup =
   | { referenceIds: readonly string[]; memberTaskIds?: never }
   | { memberTaskIds: readonly string[]; referenceIds?: never };
+
+type AuthorizedDelegatedArtifact = {
+  reference: DelegatedArtifactReference;
+  evidence: ArtifactEvidence;
+  deadline: number;
+  returnTaskId: string;
+  object: StorageObject;
+};
 
 type ArtifactRow = {
   id: string;
@@ -213,6 +234,7 @@ type ArtifactRow = {
   sizeBytes: string;
   mediaType: string;
   retentionUntil: Date | null;
+  derived: boolean;
 };
 
 function readArtifactRows(
@@ -221,6 +243,7 @@ function readArtifactRows(
   lookup: Lookup,
   loginSessionId: string | undefined,
   lock: boolean,
+  offer?: ReturnOffer,
 ) {
   const {
     organizationId,
@@ -253,7 +276,8 @@ function readArtifactRows(
     select ref.id,ref.payload as evidence,receipt.request_id as "returnRequestId",
       receipt.id as "returnTaskId",v.file_name as "fileName",v.format,
       o.object_key as key,o.size_bytes as "sizeBytes",o.media_type as "mediaType",
-      o.retention_until as "retentionUntil"
+      o.retention_until as "retentionUntil",
+      a.request_id like ${'d-entry-data:%' + delegatedExportRequestSuffix} as derived
     from refs ref
     join allrice_d_entry_task_queue lead on lead.id=ref.run_id
       and lead.organization_id=${organizationId} and lead.person_id=${personId}
@@ -278,14 +302,20 @@ function readArtifactRows(
       and receipt.workspace_id=lead.workspace_id and receipt.employee_instance_id=lead.employee_instance_id
       and receipt.thread_id=lead.thread_id and receipt.native_session_id=lead.native_session_id
       and receipt.login_session_id=lead.login_session_id and receipt.source='delegation'
-      and receipt.state in ('running','succeeded','failed','cancelled')
-      and receipt.native_receipt_id is not null and receipt.native_message_id is not null
+      ${
+        offer
+          ? tx`and receipt.id=${offer.taskId} and receipt.claim_id=${offer.claimId}
+            and receipt.claim_generation=${offer.generation} and receipt.native_attempt_id=${offer.attemptId}
+            and receipt.state='dispatching' and q.id=any(${[...offer.memberIds]}::uuid[])`
+          : tx`and receipt.state in ('running','succeeded','failed','cancelled')
+            and receipt.native_receipt_id is not null and receipt.native_message_id is not null
+            and receipt.input->'teamReturnDisclosedMemberIds' ? q.id::text`
+      }
       and receipt.input->>'teamReturnToLead'='true'
       and receipt.input->'teamReturnAuthorization'=q.input->'teamReturnAuthorization'
       and receipt.input->'delegation'->>'runId'=lead.id::text
       and receipt.input->'delegation'->>'nativeSessionId'=lead.native_session_id
       and receipt.input->'delegation'->>'callId'=receipt.request_id
-      and receipt.input->'teamReturnDisclosedMemberIds' ? q.id::text
     join allrice_chat_sessions recipient_thread on recipient_thread.id=lead.thread_id
       and recipient_thread.organization_id=lead.organization_id and recipient_thread.workspace_id=lead.workspace_id
       and recipient_thread.owner_id=lead.person_id and recipient_thread.employee_instance_id=lead.employee_instance_id
@@ -308,11 +338,10 @@ function readArtifactRows(
       and submitted.parent_native_session_id is null
     ${officialArtifacts(tx)}
     left join lateral (
-      select p.owner_id,p.organization_id,p.reference_source_id
+      select p.object_id,p.owner_id,p.organization_id,p.reference_source_id,p.revision
       from allrice_workbench_file_policies p
       where p.object_id=o.id or (p.organization_id=v.organization_id and p.series_id=v.series_id)
       order by p.object_id limit 1
-      ${lock ? tx`for share of p nowait` : tx``}
     ) sharing on true
     left join lateral (
       select k.status from allrice_knowledge_sources k
@@ -323,25 +352,65 @@ function readArtifactRows(
     where v.id=(ref.payload->>'versionId')::uuid and ref.payload=${evidence(tx)}
       and (sharing.owner_id is null or (sharing.owner_id=o.owner_id and sharing.organization_id=o.organization_id))
       and (publication.status is null or publication.status='active')
+      ${
+        lock
+          ? tx`and (sharing.object_id is null or exists (
+              select from allrice_workbench_file_policies policy
+              where policy.object_id=sharing.object_id and policy.revision=sharing.revision
+                and policy.reference_source_id is not distinct from sharing.reference_source_id
+                and (publication.status is null or publication.status='active')
+              for share of policy nowait
+            ))`
+          : tx``
+      }
       and ${currentDEntryDelegationEvidence(tx, recipient)}
       and ${latestPrivateObject(tx)}
     order by q.id,v.id,ref.id
     ${lock ? tx`for share of login,lead,q,receipt,recipient_thread,source_thread,received,submitted,completed,a,v,o nowait` : tx``}`;
 }
 
-/** An address is resolved only at its receiving root. The durable evidence is
- * checked against the live disclosure, recipient login, roster and version. */
-export async function readDEntryDelegatedArtifacts(
+type ReadOptions = {
+  loginSessionId?: string;
+  lock?: boolean;
+  signal?: AbortSignal;
+  pinnedEmployees?: ReadonlyMap<string, { workspaceId: string }>;
+};
+
+/** An address is resolved only at its receiving root after disclosure. */
+export function readDEntryDelegatedArtifacts(
   tx: TransactionSql,
   recipient: Recipient,
   lookup: Lookup,
-  options: {
-    loginSessionId?: string;
-    lock?: boolean;
-    signal?: AbortSignal;
-  } = {},
+  options: ReadOptions = {},
 ) {
-  const { loginSessionId, lock, signal } = options;
+  return resolveDelegatedArtifacts(tx, recipient, lookup, options);
+}
+
+/** The existing dispatch fence is held. Use this only to trim the report
+ * before the native offer, which does not receive the report or its IDs. */
+export function readDEntryDelegatedArtifactOffer(
+  tx: TransactionSql,
+  recipient: Recipient,
+  ids: readonly string[],
+  offer: ReturnOffer,
+  options: Pick<ReadOptions, 'loginSessionId' | 'signal'>,
+) {
+  return resolveDelegatedArtifacts(
+    tx,
+    recipient,
+    { referenceIds: ids },
+    { ...options, lock: true },
+    offer,
+  );
+}
+
+async function resolveDelegatedArtifacts(
+  tx: TransactionSql,
+  recipient: Recipient,
+  lookup: Lookup,
+  { loginSessionId, lock, signal, pinnedEmployees }: ReadOptions,
+  offer?: ReturnOffer,
+): Promise<AuthorizedDelegatedArtifact[]> {
   if (!(lookup.referenceIds ?? lookup.memberTaskIds).length) return [];
   signal?.throwIfAborted();
   const discovered = await readArtifactRows(
@@ -350,6 +419,7 @@ export async function readDEntryDelegatedArtifacts(
     lookup,
     loginSessionId,
     false,
+    offer,
   );
   if (!discovered.length) return [];
 
@@ -374,18 +444,20 @@ export async function readDEntryDelegatedArtifacts(
       );
   }
 
-  const pinned = lock
-    ? await lockDEntryTeamEmployees(
-        tx,
-        recipient,
-        [
-          recipient.employeeInstanceId,
-          ...discovered.map(({ evidence }) => evidence.sourceEmployeeId),
-        ],
-        signal ?? AbortSignal.timeout(1_500),
-        true,
-      )
-    : undefined;
+  const pinned =
+    pinnedEmployees ??
+    (lock
+      ? await lockDEntryTeamEmployees(
+          tx,
+          recipient,
+          [
+            recipient.employeeInstanceId,
+            ...discovered.map(({ evidence }) => evidence.sourceEmployeeId),
+          ],
+          signal ?? AbortSignal.timeout(1_500),
+          true,
+        )
+      : undefined);
   if (
     pinned &&
     pinned.get(recipient.employeeInstanceId)?.workspaceId !==
@@ -402,6 +474,7 @@ export async function readDEntryDelegatedArtifacts(
         },
         loginSessionId,
         true,
+        offer,
       )
     : discovered;
   const { allowedIds } = await readDEntryActiveDelegationSessions(
@@ -416,9 +489,23 @@ export async function readDEntryDelegatedArtifacts(
   const active = new Set(allowedIds);
   if (!active.has(recipient.nativeSessionId) || !rows.length) return [];
 
+  const inherited = await readDEntryDerivedFileAuthorities(
+    tx,
+    { organizationId: recipient.organizationId, personId: recipient.personId },
+    rows.flatMap(({ derived, evidence }) =>
+      derived ? [evidence.objectId] : [],
+    ),
+    lock,
+  );
   const result = [];
   for (const row of rows) {
     const { evidence: binding } = row;
+    const deadline = Math.min(
+      row.retentionUntil?.getTime() ?? Infinity,
+      row.derived
+        ? (inherited.allowed.get(binding.objectId)?.deadline ?? -Infinity)
+        : Infinity,
+    );
     if (
       binding.grantEpoch !== epoch ||
       !active.has(binding.sourceNativeSessionId) ||
@@ -426,7 +513,7 @@ export async function readDEntryDelegatedArtifacts(
         pinned.get(binding.sourceEmployeeId)?.workspaceId !==
           binding.sourceWorkspaceId) ||
       row.returnRequestId !== dEntryTeamReturnRequestId(binding.issuerRunId) ||
-      (row.retentionUntil && row.retentionUntil.getTime() <= Date.now())
+      Date.now() >= deadline
     )
       continue;
     result.push({
@@ -438,6 +525,7 @@ export async function readDEntryDelegatedArtifacts(
       }),
       evidence: binding,
       returnTaskId: row.returnTaskId,
+      deadline,
       object: StorageObjectSchema.parse({
         id: binding.objectId,
         organizationId: binding.organizationId,

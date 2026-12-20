@@ -1,4 +1,5 @@
 import type { Sql } from 'postgres';
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import {
   type parseReferenceLink,
   type DEntryIdentity,
@@ -19,6 +20,7 @@ import {
 } from './reference-runtime.ts';
 import { readWorkbenchFile } from './workbench-files.ts';
 import { personalWorkbenchOrigins } from './workbench-file-personal.ts';
+import { lockDEntryDerivedFiles } from './d-entry-operation-files.ts';
 import { lockNativeMemoryCodexDispatch } from './employee-memory-runtime.ts';
 
 type Owner = {
@@ -160,6 +162,17 @@ export async function withEmployeeFileMentions<T>(
     if (identity.employeeVersionId !== employeeVersionId)
       throw new DataAccessError('authorization_denied');
     await qualify(identity);
+    const lineage = await lockDEntryDerivedFiles(
+      tx as unknown as Parameters<typeof lockDEntryDerivedFiles>[0],
+      {
+        organizationId: context.organizationId,
+        workspaceId: context.workspaceId,
+        personId: context.actor.id,
+      },
+      targets.flatMap((target) =>
+        target.kind === 'deliverable' ? [target.objectId] : [],
+      ),
+    );
     const files = [];
     for (const target of targets) {
       active.throwIfAborted();
@@ -182,7 +195,18 @@ export async function withEmployeeFileMentions<T>(
     if (dispatch?.codex && !dispatch.transaction)
       await lockNativeMemoryCodexDispatch(tx, dispatch.codex);
     active.throwIfAborted();
-    return body(files, tx, active);
+    const expiresAt = Math.min(
+      ...Array.from(lineage.values(), ({ deadline }) => deadline),
+    );
+    const remaining = expiresAt - Date.now();
+    if (remaining <= 0) throw new DataAccessError('not_found');
+    using retention = Number.isFinite(remaining)
+      ? createLinkedAbortSignal([active], {
+          timeoutMs: Math.min(remaining, 2_147_483_647),
+          timeoutReason: new DataAccessError('not_found'),
+        })
+      : undefined;
+    return await body(files, tx, retention?.signal ?? active);
   }
   if (dispatch?.transaction) return run(dispatch.transaction, signal);
   const db = getDatabase();

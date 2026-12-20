@@ -40,6 +40,7 @@ import {
   readDEntryActiveDelegationSessions,
   readDEntryDelegationRoots,
   readDEntryDelegatedArtifacts,
+  pinDEntryReturnFileProofValidity,
   recordDEntryDelegatedArtifactReferences,
   readDEntryEmployeeSessionOrigin,
   readPersonAutomationRoster,
@@ -207,7 +208,7 @@ export function withAccountTeamDelegationAuthority<T>(
         history.subagentEpoch
     )
       throw denied();
-    const assertCurrent = await lockAccountTeamHistory(
+    const assertHistoryCurrent = await lockAccountTeamHistory(
       tx,
       host,
       binding,
@@ -219,8 +220,22 @@ export function withAccountTeamDelegationAuthority<T>(
         currentLoginSessionId: issuerLoginId,
       },
     );
+    const files = history?.returnFileProofIds?.length
+      ? await pinDEntryReturnFileProofValidity(
+          tx,
+          binding,
+          history.returnFileProofIds,
+          () => {
+            throw denied();
+          },
+        )
+      : undefined;
+    const assertCurrent = () => {
+      active.throwIfAborted();
+      assertHistoryCurrent();
+      files?.assertCurrent();
+    };
     assertCurrent();
-    active.throwIfAborted();
     return assertCurrent;
   };
   return getDatabase()
@@ -1144,6 +1159,11 @@ export function runAccountTeamDelegation(
           requestId,
           input: {
             delegation: issuer.proof,
+            ...(input.history?.returnFileProofIds?.length && {
+              returnFileProofIds: [
+                ...new Set(input.history.returnFileProofIds),
+              ],
+            }),
             teamReturnAuthorization: {
               grantEpoch: input.grantEpoch,
               ...(input.preferenceRevision === undefined
@@ -1160,12 +1180,13 @@ export function runAccountTeamDelegation(
         },
         signal,
         async (tx, binding) => {
-          await requireGrant(tx, binding);
+          const assertCurrent = await requireGrant(tx, binding);
           await assertDEntryA2WriteOpen(tx, root, {
             pinRoot: true,
             publication: 'dispatch',
             signal,
           });
+          assertCurrent();
         },
       );
       return { delegationId: task.id, state: task.state };

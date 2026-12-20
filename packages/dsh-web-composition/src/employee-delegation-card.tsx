@@ -13,7 +13,6 @@ import { Button as WorkbenchButton } from '@allrice/ui/workbench';
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client';
 import {
   DEntryDelegationToolName,
-  DelegatedArtifactReferenceSchema,
   delegatedArtifactPreviewPath,
   type DelegatedArtifactReference,
   UuidSchema,
@@ -83,37 +82,32 @@ export type DelegationReader = ((
 
 const artifactTab = 'allrice-delegated-artifact';
 const artifactResource = 'dsh-resource://' + artifactTab + '/';
+const artifactTitle = '交付物预览';
+const artifactReviewMs = 1500;
 
-function artifactAddress(
-  taskId: string,
-  { id, fileName, format }: DelegatedArtifactReference,
-) {
-  return (
-    artifactResource +
-    [taskId, id, format, fileName].map(encodeURIComponent).join('/')
-  );
+function artifactAddress(taskId: string, referenceId: string) {
+  return artifactResource + taskId + '/' + referenceId;
 }
 
 function readArtifactAddress(address: string) {
   if (!address.startsWith(artifactResource)) return;
-  try {
-    const [task, id, format, fileName, ...remaining] = address
-      .slice(artifactResource.length)
-      .split('/')
-      .map(decodeURIComponent);
-    const taskId = UuidSchema.safeParse(task);
-    const reference = DelegatedArtifactReferenceSchema.safeParse({
-      kind: 'delegated-artifact',
-      id,
-      format,
-      fileName,
-    });
-    if (remaining.length || !taskId.success || !reference.success) return;
-    return { taskId: taskId.data, reference: reference.data };
-  } catch {
-    return undefined;
-  }
+  const [task, reference, ...remaining] = address
+    .slice(artifactResource.length)
+    .split('/');
+  const taskId = UuidSchema.safeParse(task);
+  const referenceId = UuidSchema.safeParse(reference);
+  if (remaining.length || !taskId.success || !referenceId.success) return;
+  return { taskId: taskId.data, referenceId: referenceId.data };
 }
+
+type ArtifactStatus = {
+  owner: EmployeeAccountActiveRoot;
+  references: readonly DelegatedArtifactReference[];
+};
+
+type ArtifactPreviewState =
+  | { kind: 'document'; fileName: string; view: ArtifactPreview }
+  | { kind: 'unsupported' | 'denied' | 'temporary' };
 
 async function delegatedDocumentPreview(
   reference: DelegatedArtifactReference,
@@ -225,6 +219,55 @@ export function bindEmployeeDelegationCard(
 ) {
   const { selection } = directory;
   const artifactWithdrawals = new EventTarget();
+  const artifactStatuses = new EventTarget();
+  const previewTitles = new WeakMap<
+    EmployeeAccountActiveRoot,
+    Map<string, string>
+  >();
+  const titleChanges = new EventTarget();
+
+  function setPreviewTitle(
+    owner: EmployeeAccountActiveRoot,
+    address: string,
+    fileName?: string,
+  ) {
+    let titles = previewTitles.get(owner);
+    if (!titles && fileName) {
+      titles = new Map();
+      previewTitles.set(owner, titles);
+    }
+    if (!titles || titles.get(address) === fileName) return;
+    if (fileName) titles.set(address, fileName);
+    else titles.delete(address);
+    titleChanges.dispatchEvent(new Event(address));
+  }
+
+  function ArtifactPreviewTitle({
+    sessionId,
+    useTabInfo,
+  }: PropsRuntime<'sidebar.right.pane.tab.title'>) {
+    const { tab } = useTabInfo();
+    const { contentId } = tab;
+    const owner = useSyncExternalStore(
+      selection.subscribe,
+      selection.getSnapshot,
+      () => null,
+    );
+    const fileName = useSyncExternalStore(
+      (listener) => {
+        titleChanges.addEventListener(contentId, listener);
+        return () => titleChanges.removeEventListener(contentId, listener);
+      },
+      () =>
+        owner &&
+        !owner.signal.aborted &&
+        !owner.root.signal.aborted &&
+        owner.root.target.nativeSessionId === sessionId
+          ? previewTitles.get(owner)?.get(contentId)
+          : undefined,
+    );
+    return fileName ?? artifactTitle;
+  }
 
   function ArtifactPreviewTab({
     sessionId,
@@ -233,10 +276,7 @@ export function bindEmployeeDelegationCard(
   }: PropsRuntime<'sidebar.right.pane.tab'> & { previewContext: Context }) {
     const { tab } = useTabInfo();
     const address = tab.contentId;
-    const parsed = readArtifactAddress(address);
-    const taskId = parsed?.taskId;
-    const format = parsed?.reference.format;
-    const fileName = parsed?.reference.fileName;
+    const taskId = readArtifactAddress(address)?.taskId;
     const owner = useSyncExternalStore(
       selection.subscribe,
       selection.getSnapshot,
@@ -252,8 +292,7 @@ export function bindEmployeeDelegationCard(
       owner: EmployeeAccountActiveRoot;
       grant: AbortSignal | undefined;
       visit: number;
-      view?: ArtifactPreview;
-      failure?: 'denied' | 'temporary';
+      content: ArtifactPreviewState;
     }>();
     const visit = tab.navigation.revision;
     const visible = tab.visible;
@@ -266,7 +305,7 @@ export function bindEmployeeDelegationCard(
         owner.root.target.nativeSessionId !== sessionId
       )
         return;
-      const { reference } = issued;
+      const { referenceId, taskId } = issued;
       const stop = new AbortController();
       const active = AbortSignal.any([
         stop.signal,
@@ -276,46 +315,101 @@ export function bindEmployeeDelegationCard(
         tab.signal,
         ...(grant ? [grant] : []),
       ]);
+      if (active.aborted) return;
       const key = { address, owner, grant, visit };
+      const operation = new AbortController();
+      const signal = AbortSignal.any([active, operation.signal]);
       const isCurrent = () =>
-        !active.aborted && selection.getSnapshot() === owner;
-      const clear = () =>
+        !signal.aborted && selection.getSnapshot() === owner;
+      let timer: number | undefined;
+      let reference: DelegatedArtifactReference | undefined;
+      const clear = () => {
+        window.clearTimeout(timer);
+        setPreviewTitle(owner, address);
         setLoaded((current) =>
-          current?.owner === owner ? undefined : current,
+          current?.owner === owner && current.address === address
+            ? undefined
+            : current,
         );
-      active.addEventListener('abort', clear, { once: true });
-      if (reference.format !== 'zip' && !active.aborted) {
-        void (async () => {
-          const reply = await previewContext.remote.workspaceFiles.readBytes(
-            sessionId,
-            delegatedArtifactPreviewPath(reference),
-            {},
-            active,
+      };
+      function fail(kind: 'denied' | 'temporary') {
+        if (!isCurrent()) return;
+        operation.abort();
+        clear();
+        setLoaded({ ...key, content: { kind } });
+        if (kind === 'denied')
+          artifactWithdrawals.dispatchEvent(
+            new CustomEvent(taskId, { detail: { owner } }),
           );
-          if (!reply.ok) throw reply.error;
-          if (
-            reply.value.version !== reference.id ||
-            reply.value.absolutePath !==
-              delegatedArtifactPreviewPath(reference) ||
-            !reply.value.eof
-          )
-            throw Error('Delegated preview changed');
-          const view = await delegatedDocumentPreview(
-            reference,
-            reply.value.data,
-          );
-          if (isCurrent()) setLoaded({ ...key, view });
-        })().catch((error: unknown) => {
-          if (!isCurrent()) return;
-          const denied = sessionHistoryDenied(error);
-          if (denied)
-            artifactWithdrawals.dispatchEvent(
-              new CustomEvent(issued.taskId, { detail: { owner } }),
-            );
-          setLoaded({ ...key, failure: denied ? 'denied' : 'temporary' });
-        });
       }
+      const failRead = (error: unknown) =>
+        fail(sessionHistoryDenied(error) ? 'denied' : 'temporary');
+      const observeStatus = (event: Event) => {
+        const { owner: source, references } = (
+          event as CustomEvent<ArtifactStatus>
+        ).detail;
+        if (
+          reference &&
+          source === owner &&
+          !references.some(({ id }) => id === referenceId)
+        )
+          fail('denied');
+      };
+      async function readBytes(file: DelegatedArtifactReference) {
+        const path = delegatedArtifactPreviewPath(file);
+        const reply = await previewContext.remote.workspaceFiles.readBytes(
+          sessionId,
+          path,
+          {},
+          signal,
+        );
+        if (!reply.ok) throw reply.error;
+        if (
+          reply.value.version !== file.id ||
+          reply.value.absolutePath !== path ||
+          !reply.value.eof
+        )
+          throw Error('Delegated preview changed');
+        const view = await delegatedDocumentPreview(file, reply.value.data);
+        if (isCurrent())
+          setLoaded({
+            ...key,
+            content: { kind: 'document', view, fileName: file.fileName },
+          });
+      }
+      async function refresh() {
+        try {
+          const status = await read(taskId, signal);
+          if (!isCurrent()) return;
+          const file = status.delegatedArtifacts?.find(
+            ({ id }) => id === referenceId,
+          );
+          if (
+            status.id !== taskId ||
+            status.state !== 'succeeded' ||
+            directory.isDenied(status) ||
+            !file
+          )
+            return fail('denied');
+
+          if (!reference) {
+            reference = file;
+            setPreviewTitle(key.owner, address, file.fileName);
+            if (file.format === 'zip')
+              setLoaded({ ...key, content: { kind: 'unsupported' } });
+            else void readBytes(file).catch(failRead);
+          }
+          timer = window.setTimeout(refresh, artifactReviewMs);
+        } catch (error) {
+          failRead(error);
+        }
+      }
+
+      active.addEventListener('abort', clear, { once: true });
+      artifactStatuses.addEventListener(taskId, observeStatus);
+      void refresh();
       return () => {
+        artifactStatuses.removeEventListener(taskId, observeStatus);
         active.removeEventListener('abort', clear);
         stop.abort();
         clear();
@@ -334,7 +428,6 @@ export function bindEmployeeDelegationCard(
 
     if (
       !visible ||
-      !fileName ||
       !owner ||
       lifetime.aborted ||
       owner.signal.aborted ||
@@ -349,20 +442,23 @@ export function bindEmployeeDelegationCard(
       loaded.owner === owner &&
       loaded.grant === grant &&
       loaded.visit === visit
-        ? loaded
+        ? loaded.content
         : undefined;
     return (
       <EmployeePanelSurface part="body">
-        {format === 'zip' ? (
+        {content?.kind === 'unsupported' ? (
           <StatusNotice>此文件不支持预览。</StatusNotice>
-        ) : content?.view ? (
-          <NativeDocumentPreview preview={content.view} fileName={fileName} />
-        ) : content?.failure ? (
+        ) : content?.kind === 'document' ? (
+          <NativeDocumentPreview
+            preview={content.view}
+            fileName={content.fileName}
+          />
+        ) : content ? (
           <StatusNotice tone="danger">
-            {content.failure === 'denied'
+            {content.kind === 'denied'
               ? '此交付物已无法查看。'
               : '暂时无法预览交付物。'}
-            {content.failure === 'temporary' && (
+            {content.kind === 'temporary' && (
               <Button
                 type="button"
                 size="sm"
@@ -442,6 +538,13 @@ export function bindEmployeeDelegationCard(
       canShow(currentReceipt.status)
         ? currentReceipt.status
         : undefined;
+    const mayHaveArtifacts =
+      visible?.state === 'succeeded' &&
+      visible.workspaceId !== owner?.root.target.workspaceId;
+    const watchArtifacts = useRef(false);
+    useEffect(() => {
+      watchArtifacts.current = mayHaveArtifacts && disclosure.expanded;
+    }, [mayHaveArtifacts, disclosure.expanded]);
 
     useEffect(() => {
       if (!owner || observation?.aborted) {
@@ -466,8 +569,17 @@ export function bindEmployeeDelegationCard(
       let retry = 1500;
       let receiptGrant: AbortSignal | undefined;
       let latest: DEntryDelegationStatus | undefined;
+      const publishArtifacts = (
+        references: readonly DelegatedArtifactReference[],
+      ) =>
+        artifactStatuses.dispatchEvent(
+          new CustomEvent<ArtifactStatus>(id, {
+            detail: { owner: source, references },
+          }),
+        );
       const clear = () => {
         window.clearTimeout(timer);
+        publishArtifacts([]);
         setReceipt(undefined);
         setFailure({ kind: 'denied', observation });
       };
@@ -481,6 +593,31 @@ export function bindEmployeeDelegationCard(
       };
       artifactWithdrawals.addEventListener(id, refreshOnWithdrawal);
       active.addEventListener('abort', clear, { once: true });
+      const eventSource = ctx.sessions.binding(
+        source.root.target.nativeSessionId as Parameters<
+          typeof ctx.sessions.binding
+        >[0],
+      )?.eventSource;
+      const boundary = () =>
+        eventSource
+          ?.getSnapshot()
+          .entries.findLast(
+            ({ event, type }) =>
+              type === 'event' &&
+              (event.type === 'turn/start' || event.type === 'turn/end'),
+          )?.event.seq;
+      let lastBoundary = boundary();
+      const offEvents = eventSource?.subscribe(() => {
+        const current = boundary();
+        if (current === lastBoundary) return;
+        lastBoundary = current;
+        if (
+          currentAuthority() &&
+          latest?.state === 'succeeded' &&
+          latest.workspaceId !== source.root.target.workspaceId
+        )
+          refreshArtifacts((revision) => revision + 1);
+      });
       const offSelection = selection.subscribe(() => {
         if (
           selection.getSnapshot() !== source ||
@@ -503,6 +640,7 @@ export function bindEmployeeDelegationCard(
       async function refresh() {
         if (!currentAuthority()) return;
         try {
+          const startedAt = lastBoundary;
           const current = await read(id, active);
           if (!currentAuthority() || current.id !== id || receiptGrant?.aborted)
             return;
@@ -516,12 +654,22 @@ export function bindEmployeeDelegationCard(
             observation,
             owner: source,
           });
+          publishArtifacts(current.delegatedArtifacts ?? []);
           setFailure(undefined);
-          retry = 1500;
-          if (terminal.has(current.state)) return;
+          retry = artifactReviewMs;
+          if (terminal.has(current.state) && !watchArtifacts.current) {
+            if (
+              current.state === 'succeeded' &&
+              current.workspaceId !== source.root.target.workspaceId &&
+              startedAt !== lastBoundary
+            )
+              refreshArtifacts((revision) => revision + 1);
+            return;
+          }
         } catch (error) {
           if (!currentAuthority()) return;
           if (sessionHistoryDenied(error)) {
+            publishArtifacts([]);
             latest = undefined;
             setReceipt(undefined);
             setFailure({ kind: 'denied', observation });
@@ -530,11 +678,15 @@ export function bindEmployeeDelegationCard(
           setFailure({ kind: 'temporary', observation });
           retry = Math.min(retry * 2, 15_000);
         }
-        timer = window.setTimeout(refresh, retry);
+        timer = window.setTimeout(() => {
+          if (!latest || !terminal.has(latest.state) || watchArtifacts.current)
+            void refresh();
+        }, retry);
       }
       void refresh();
       return () => {
         off();
+        offEvents?.();
         offSelection();
         artifactWithdrawals.removeEventListener(id, refreshOnWithdrawal);
         active.removeEventListener('abort', clear);
@@ -636,7 +788,10 @@ export function bindEmployeeDelegationCard(
           : labels[visible?.state ?? 'queued'];
     const files = visible?.delegatedArtifacts ?? [];
     const artifacts =
-      currentReceipt?.artifactRevision === artifactRevision ? files : [];
+      currentReceipt?.artifactRevision === artifactRevision &&
+      issue !== 'temporary'
+        ? files
+        : [];
     const expandable = !!visible?.result || files.length > 0;
     return (
       <div className={css.receipt} data-delegation-receipt={id}>
@@ -646,7 +801,7 @@ export function bindEmployeeDelegationCard(
           open={expandable && disclosure.expanded}
           expandable={expandable}
           onToggle={() => {
-            if (!disclosure.expanded && files.length)
+            if (!disclosure.expanded && mayHaveArtifacts)
               refreshArtifacts((revision) => revision + 1);
             disclosure.toggle();
           }}
@@ -699,7 +854,7 @@ export function bindEmployeeDelegationCard(
                       canShow(visible!)
                     )
                       ctx.sidebarRight.openResource(
-                        artifactAddress(id, artifact),
+                        artifactAddress(id, artifact.id),
                         {
                           destination: 'sidebar',
                         },
@@ -800,9 +955,14 @@ export function bindEmployeeDelegationCard(
           patterns: [artifactResource + '[\\s\\S]+'],
           priority: 'extension',
           canOpen: (address) => Boolean(readArtifactAddress(address)),
-          title: (address) =>
-            readArtifactAddress(address)?.reference.fileName ?? '交付物',
+          title: () => artifactTitle,
         }),
+      );
+      scope.slots.inject('sidebar.right.pane.tab.title', () =>
+        scope.slots.register(
+          { name: 'sidebar.right.pane.tab.title', key: artifactTab },
+          ArtifactPreviewTitle,
+        ),
       );
       scope.slots.inject('sidebar.right.pane.tab', () =>
         scope.slots.register(

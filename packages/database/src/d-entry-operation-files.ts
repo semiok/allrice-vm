@@ -2,9 +2,10 @@ import {
   decodeEmployeeFileMention,
   StorageObjectSchema,
   type DEntryEmployeeSessionBinding,
+  type RequestContext,
   UuidSchema,
 } from '@allrice/contracts';
-import type { TransactionSql } from 'postgres';
+import type { Fragment, TransactionSql } from 'postgres';
 import { vocationalInputSource } from './d-entry-vocational-input.ts';
 import {
   withDEntryDataAction,
@@ -15,6 +16,8 @@ import { RuntimePolicyError } from './runtime-policy-digest.ts';
 import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
 import { readDEntryDelegatedArtifacts } from './team-task/delegated-artifacts.ts';
+import { DataAccessError } from './data.ts';
+import { getDatabase, withDatabaseShortRead } from './core/client.ts';
 
 const queuedContent = z.object({
   request: z.object({
@@ -242,17 +245,66 @@ export function recordDEntryReturnFileProof(
   );
 }
 
+const fileProofRootSchema = z.strictObject({
+  organizationId: UuidSchema,
+  personId: UuidSchema,
+  vmId: UuidSchema,
+  workspaceId: UuidSchema,
+  employeeInstanceId: UuidSchema,
+  threadId: UuidSchema,
+  nativeSessionId: z.string().min(1),
+  parentNativeSessionId: z.null(),
+});
+type FileProofRoot = z.infer<typeof fileProofRootSchema>;
+const derivedFileSource = 'dsh-delegated-artifact-export-v1';
+export const delegatedExportRequestSuffix = ':delegated-sources';
+
+export function dEntryDerivedExportObject(
+  tx: TransactionSql,
+  objectId: Fragment,
+) {
+  return tx`exists (
+    select from allrice_deliverable_versions dv
+    join allrice_workbench_artifacts a on a.version_id=dv.id
+      and a.organization_id=dv.organization_id and a.workspace_id=dv.workspace_id
+      and a.owner_id=dv.owner_id
+    where dv.object_id=${objectId}
+      and a.request_id like ${'d-entry-data:%' + delegatedExportRequestSuffix}
+  )`;
+}
+const derivedFileLineage = z
+  .array(
+    z.strictObject({
+      root: fileProofRootSchema,
+      returnFileProofIds: z.array(UuidSchema).min(1),
+    }),
+  )
+  .min(1);
+type DerivedFileLineage = z.infer<typeof derivedFileLineage>;
+
+type DerivedFileScope = {
+  organizationId: string;
+  personId: string;
+  workspaceId?: string | null;
+};
+
 /** Check the exact backing relation and immutable object in one batch.
  * Team and skill lineage are checked independently by their existing fences. */
-export async function readDEntryReturnFileProofs(
+export async function readDEntryReturnFileProofValidity(
   tx: TransactionSql,
-  session: DEntryEmployeeSessionBinding,
+  session: FileProofRoot | DEntryEmployeeSessionBinding,
   ids: readonly string[],
   lock = false,
 ) {
   if (!ids.length || session.parentNativeSessionId !== null) return [];
   const rows = await tx<
-    { id: string; referenceId: string | null; delegated: unknown }[]
+    {
+      id: string;
+      referenceId: string | null;
+      delegated: unknown;
+      retentionUntil: Date | null;
+      derivedObjectId: string | null;
+    }[]
   >`
     with proofs as materialized (
       select event.id,event.organization_id,event.workspace_id,event.payload
@@ -267,7 +319,9 @@ export async function readDEntryReturnFileProofs(
           nativeSessionId: session.nativeSessionId,
         })}
     ), same_workspace as (
-    select event.id from proofs event
+    select event.id,o.retention_until,
+      case when ${dEntryDerivedExportObject(tx, tx`o.id`)} then o.id else null end as derived_object_id
+    from proofs event
     join allrice_storage_objects o on o.id=(event.payload->>'objectId')::uuid
       and o.organization_id=event.organization_id and o.workspace_id=event.workspace_id
       and o.owner_id=${session.personId} and o.checksum=event.payload->>'checksum'
@@ -303,9 +357,10 @@ export async function readDEntryReturnFileProofs(
       and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
     order by o.id,event.id ${lock ? tx`for share of o,s` : tx``}
     )
-    select id,null::text as "referenceId",null::jsonb as delegated from same_workspace
+    select id,null::text as "referenceId",null::jsonb as delegated,
+      retention_until as "retentionUntil",derived_object_id as "derivedObjectId" from same_workspace
     union all
-    select id,payload->>'referenceId',payload->'delegated' from proofs
+    select id,payload->>'referenceId',payload->'delegated',null::timestamptz,null::uuid from proofs
     where pg_input_is_valid(payload->>'referenceId','uuid')`;
   const refs = rows.flatMap(({ referenceId }) =>
     referenceId ? [referenceId] : [],
@@ -318,14 +373,329 @@ export async function readDEntryReturnFileProofs(
         { lock },
       )
     : [];
-  const byId = new Map(
-    current.map(({ reference, evidence }) => [reference.id, evidence]),
+  const byId = new Map(current.map((item) => [item.reference.id, item]));
+  const inherited = await readDEntryDerivedFileAuthorities(
+    tx,
+    session,
+    rows.flatMap(({ derivedObjectId }) =>
+      derivedObjectId ? [derivedObjectId] : [],
+    ),
+    lock,
   );
-  return rows.flatMap(({ id, referenceId, delegated }) =>
-    referenceId === null || isDeepStrictEqual(delegated, byId.get(referenceId))
-      ? [id]
-      : [],
+  return rows.flatMap<{
+    id: string;
+    referenceId: string | null;
+    deadline: number;
+    derived: boolean;
+  }>(({ id, referenceId, delegated, retentionUntil, derivedObjectId }) => {
+    if (referenceId === null) {
+      const upstream = derivedObjectId
+        ? inherited.allowed.get(derivedObjectId)
+        : undefined;
+      if (derivedObjectId && !upstream) return [];
+      return [
+        {
+          id,
+          referenceId,
+          deadline: Math.min(
+            upstream?.deadline ?? Infinity,
+            retentionUntil?.getTime() ?? Infinity,
+          ),
+          derived: Boolean(upstream),
+        },
+      ];
+    }
+    const source = byId.get(referenceId);
+    if (!source || !isDeepStrictEqual(delegated, source.evidence)) return [];
+    return [
+      {
+        id,
+        referenceId,
+        deadline: source.deadline,
+        derived: true,
+      },
+    ];
+  });
+}
+
+export async function pinDEntryReturnFileProofValidity(
+  tx: TransactionSql,
+  root: FileProofRoot | DEntryEmployeeSessionBinding,
+  proofIds: readonly string[],
+  refuse: () => never,
+  lock = true,
+) {
+  const ids = [...new Set(proofIds)];
+  const proofs = await readDEntryReturnFileProofValidity(tx, root, ids, lock);
+  if (proofs.length !== ids.length) return refuse();
+  const deadline = Math.min(...proofs.map((proof) => proof.deadline));
+  const assertCurrent = () => {
+    if (Date.now() >= deadline) return refuse();
+  };
+  assertCurrent();
+  return { proofs, assertCurrent };
+}
+
+export async function readDEntryReturnFileProofs(
+  tx: TransactionSql,
+  session: DEntryEmployeeSessionBinding,
+  ids: readonly string[],
+  lock = false,
+) {
+  const proofs = await readDEntryReturnFileProofValidity(
+    tx,
+    session,
+    ids,
+    lock,
   );
+  const now = Date.now();
+  return proofs.filter(({ deadline }) => now < deadline).map(({ id }) => id);
+}
+
+/** Flatten a revision's inherited sources so later reads have one immutable
+ * lineage record. The source proofs still point to their original roots. */
+export function mergeDEntryDerivedFileLineage(
+  parent: DerivedFileLineage | undefined,
+  session: DEntryEmployeeSessionBinding,
+  ids: readonly string[] | undefined,
+): DerivedFileLineage {
+  const groups = new Map<string, DerivedFileLineage[number]>();
+  for (const source of parent ?? []) {
+    groups.set(source.root.nativeSessionId, source);
+  }
+  if (ids?.length) {
+    const {
+      organizationId,
+      personId,
+      vmId,
+      workspaceId,
+      employeeInstanceId,
+      threadId,
+      nativeSessionId,
+      parentNativeSessionId,
+    } = session;
+    const root = fileProofRootSchema.parse({
+      organizationId,
+      personId,
+      vmId,
+      workspaceId,
+      employeeInstanceId,
+      threadId,
+      nativeSessionId,
+      parentNativeSessionId,
+    });
+    const inherited = groups.get(nativeSessionId);
+    if (inherited && !isDeepStrictEqual(inherited.root, root))
+      throw new DataAccessError('authorization_denied');
+    groups.set(nativeSessionId, {
+      root,
+      returnFileProofIds: [
+        ...new Set([...(inherited?.returnFileProofIds ?? []), ...ids]),
+      ].sort(),
+    });
+  }
+  return [...groups.values()];
+}
+
+/** Called while holding the publishing Run lock, in the transaction that
+ * registers the private version and its immutable storage object. */
+export async function recordDEntryDerivedFileLineage(
+  tx: TransactionSql,
+  runId: string,
+  recipient: DEntryEmployeeSessionBinding,
+  output: { versionId: string; objectId: string; checksum: string },
+  sources: DerivedFileLineage,
+) {
+  if (!sources.length) return;
+  await tx`insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
+    select ${recipient.organizationId},${recipient.workspaceId},${runId},
+      coalesce(max(sequence)+1,0),'harness.native',${tx.json({
+        source: derivedFileSource,
+        ownerId: recipient.personId,
+        threadId: recipient.threadId,
+        ...output,
+        sources,
+      })}
+    from allrice_run_events where run_id=${runId}`;
+}
+
+type DerivedFileAuthority = {
+  sources: DerivedFileLineage;
+  deadline: number;
+  assertCurrent(): void;
+};
+
+export async function readDEntryDerivedFileAuthorities(
+  tx: TransactionSql,
+  scope: DerivedFileScope,
+  objectIds: readonly string[],
+  lock = false,
+) {
+  const allowed = new Map<string, DerivedFileAuthority>();
+  const denied = new Set<string>();
+  if (!objectIds.length) return { allowed, denied };
+  const rows = await tx<
+    {
+      objectId: string;
+      matches: boolean;
+      retentionUntil: Date | null;
+      sources: unknown;
+    }[]
+  >`
+    select o.id as "objectId",o.retention_until as "retentionUntil",
+      (event.id is not null and jsonb_typeof(event.payload->'sources')='array'
+        and o.owner_id=${scope.personId} and o.immutable and o.state='ready' and o.deleted_at is null
+        and event.payload->>'ownerId'=o.owner_id::text
+        and event.payload->>'checksum'=o.checksum
+        and event.payload->>'threadId'=v.session_id::text
+        and event.payload->>'versionId'=v.id::text) as matches,
+      event.payload->'sources' as sources
+    from allrice_storage_objects o
+    join allrice_deliverable_versions v on v.object_id=o.id
+      and v.organization_id=o.organization_id and v.workspace_id=o.workspace_id
+      and v.owner_id=o.owner_id
+    join allrice_workbench_artifacts a on a.version_id=v.id
+      and a.organization_id=v.organization_id and a.workspace_id=v.workspace_id
+      and a.owner_id=v.owner_id
+    left join allrice_run_events event on event.run_id=a.run_id
+      and event.organization_id=a.organization_id and event.workspace_id=a.workspace_id
+      and event.event_type='harness.native' and event.payload->>'source'=${derivedFileSource}
+      and event.payload->>'objectId'=o.id::text
+    where o.id=any(${[...new Set(objectIds)]}::uuid[]) and o.organization_id=${scope.organizationId}
+      and (${scope.workspaceId ?? null}::uuid is null or o.workspace_id=${scope.workspaceId ?? null})
+      and a.request_id like ${'d-entry-data:%' + delegatedExportRequestSuffix}
+    order by o.id,v.id,event.id`;
+  const groups = new Map<
+    string,
+    { root: FileProofRoot; proofIds: Set<string> }
+  >();
+  const outputs = new Map<
+    string,
+    { sources: DerivedFileLineage; retentionDeadline: number }
+  >();
+  for (const row of rows) {
+    const parsed = derivedFileLineage.safeParse(row.sources);
+    if (!row.matches || !parsed.success || outputs.has(row.objectId)) {
+      denied.add(row.objectId);
+      continue;
+    }
+    const sources = parsed.data;
+    outputs.set(row.objectId, {
+      sources,
+      retentionDeadline: row.retentionUntil?.getTime() ?? Infinity,
+    });
+    for (const { root, returnFileProofIds } of sources) {
+      if (
+        root.personId !== scope.personId ||
+        root.organizationId !== scope.organizationId
+      ) {
+        denied.add(row.objectId);
+        break;
+      }
+      const group = groups.get(root.nativeSessionId);
+      if (group) {
+        if (!isDeepStrictEqual(group.root, root)) {
+          denied.add(row.objectId);
+          break;
+        }
+        for (const id of returnFileProofIds) group.proofIds.add(id);
+      } else
+        groups.set(root.nativeSessionId, {
+          root,
+          proofIds: new Set(returnFileProofIds),
+        });
+    }
+  }
+  const active = new Map<string, Map<string, number>>();
+  // Batch all source proof IDs for an original receiving root, picking up
+  // revocations independently so unrelated outputs can still be projected.
+  for (const key of [...groups.keys()].sort()) {
+    const { root, proofIds } = groups.get(key)!;
+    const proofs = await readDEntryReturnFileProofValidity(
+      tx,
+      root,
+      [...proofIds],
+      lock,
+    );
+    active.set(
+      key,
+      new Map(
+        proofs
+          .filter(({ derived }) => derived)
+          .map(({ id, deadline }) => [id, deadline]),
+      ),
+    );
+  }
+  const now = Date.now();
+  for (const [objectId, { sources, retentionDeadline }] of outputs) {
+    if (denied.has(objectId)) continue;
+    const deadline = Math.min(
+      retentionDeadline,
+      ...sources.flatMap(({ root, returnFileProofIds }) =>
+        returnFileProofIds.map(
+          (id) => active.get(root.nativeSessionId)?.get(id) ?? -Infinity,
+        ),
+      ),
+    );
+    if (now >= deadline) denied.add(objectId);
+    else
+      allowed.set(objectId, {
+        sources,
+        deadline,
+        assertCurrent() {
+          if (Date.now() >= deadline) throw new DataAccessError('not_found');
+        },
+      });
+  }
+  return { allowed, denied };
+}
+
+export async function lockDEntryDerivedFiles(
+  tx: TransactionSql,
+  scope: DerivedFileScope,
+  objectIds: readonly string[],
+  lock = true,
+  refuse: () => never = () => {
+    throw new DataAccessError('not_found');
+  },
+) {
+  const { allowed, denied } = await readDEntryDerivedFileAuthorities(
+    tx,
+    scope,
+    objectIds,
+    lock,
+  );
+  if (denied.size) return refuse();
+  return allowed;
+}
+
+/** Ordinary download retains its existing file authorization. Protected
+ * Office exports also require their original sources at each delivery edge. */
+export async function authorizeDEntryDerivedDownload(
+  context: RequestContext,
+  objectId: string,
+  signal: AbortSignal,
+) {
+  const check = await withDatabaseShortRead(
+    signal,
+    async (tx) =>
+      (
+        await lockDEntryDerivedFiles(
+          tx,
+          {
+            organizationId: context.organizationId,
+            workspaceId: context.workspaceId,
+            personId: context.actor.id,
+          },
+          [objectId],
+          false,
+        )
+      ).get(objectId),
+    getDatabase(),
+    { repeatableRead: true },
+  );
+  check?.assertCurrent();
+  return Boolean(check);
 }
 
 /** Cloud input objects must belong to the admitted thread. A private object
@@ -349,9 +719,11 @@ export async function readDEntryOperationInputFile(
       checksum: string;
       retention_until: Date | null;
       immutable: boolean;
+      derived: boolean;
     }[]
   >`
-    select o.id,o.object_key,o.media_type,o.size_bytes,o.checksum,o.retention_until,o.immutable
+    select o.id,o.object_key,o.media_type,o.size_bytes,o.checksum,o.retention_until,o.immutable,
+      ${dEntryDerivedExportObject(tx, tx`o.id`)} as derived
     from allrice_storage_objects o
     join allrice_chat_sessions s on s.id=${scope.threadId}
       and s.organization_id=o.organization_id and s.workspace_id=o.workspace_id
@@ -380,6 +752,10 @@ export async function readDEntryOperationInputFile(
       and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
     for share of o,s`;
   if (!row) throw new RuntimePolicyError('cloud_input_not_authorized');
+  if (row.derived)
+    await lockDEntryDerivedFiles(tx, scope, [row.id], true, () => {
+      throw new RuntimePolicyError('cloud_input_not_authorized');
+    });
   return StorageObjectSchema.parse({
     id: row.id,
     organizationId: scope.organizationId,

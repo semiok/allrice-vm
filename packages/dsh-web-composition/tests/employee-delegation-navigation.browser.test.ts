@@ -2302,7 +2302,7 @@ suite(
               const selects: unknown[] = [];
               const teamStatuses: number[] = [];
               let delegationRequests = 0;
-              const delivery: DelegatedArtifactReference = {
+              let delivery: DelegatedArtifactReference = {
                 kind: 'delegated-artifact',
                 id: randomUUID(),
                 format: 'text',
@@ -2310,7 +2310,15 @@ suite(
               };
               const deliveryBytes = Buffer.from('独立交付预览：复核数量 42');
               let deliveryReads = 0;
+              let deliveryDisclosed = false;
               let deliveryRevoked = false;
+              let delayedPreview:
+                | {
+                    started: PromiseWithResolvers<void>;
+                    release: PromiseWithResolvers<void>;
+                    sent: PromiseWithResolvers<void>;
+                  }
+                | undefined;
               const deliveryRequests: string[] = [];
               if (mode === 'cardWorkspaceFallback') {
                 page.on('request', (request) => {
@@ -2648,6 +2656,7 @@ suite(
                                 : 'succeeded',
                             result: receiptMarkdown,
                             ...(mode === 'cardWorkspaceFallback' &&
+                              deliveryDisclosed &&
                               !deliveryRevoked && {
                                 delegatedArtifacts: [delivery],
                               }),
@@ -2711,10 +2720,19 @@ suite(
                         }),
                       );
                       const response = new Response(body);
-                      return route.fulfill({
-                        contentType: response.headers.get('content-type')!,
-                        body: Buffer.from(await response.arrayBuffer()),
-                      });
+                      const pending = delayedPreview;
+                      if (pending) {
+                        pending.started.resolve();
+                        await pending.release.promise;
+                      }
+                      try {
+                        await route.fulfill({
+                          contentType: response.headers.get('content-type')!,
+                          body: Buffer.from(await response.arrayBuffer()),
+                        });
+                      } finally {
+                        pending?.sent.resolve();
+                      }
                     },
                   );
                 await page.route(
@@ -3241,8 +3259,12 @@ suite(
                     });
                     const beforeExpansion = delegationRequests;
                     await summary.click();
+                    await expect
+                      .poll(() => delegationRequests)
+                      .toBeGreaterThan(beforeExpansion);
+                    expect(await preview.count()).toBe(0);
+                    deliveryDisclosed = true;
                     await preview.waitFor();
-                    expect(delegationRequests).toBe(beforeExpansion + 1);
                     expect(deliveryReads).toBe(0);
                     await preview.click();
                     const contents = page.getByText(deliveryBytes.toString(), {
@@ -3275,26 +3297,76 @@ suite(
                     await expect.poll(position).toBeLessThan(100);
                     await page.setViewportSize({ width: 1440, height: 900 });
                     await expect.poll(position).toBeGreaterThan(200);
-                    deliveryRevoked = true;
-                    const close = tab.getByRole('button', {
-                      name: '关闭',
+                    const readLayout = () =>
+                      page.evaluate(
+                        (sessionId) =>
+                          localStorage.getItem(
+                            'dsh.sidebar-right.v1.' + sessionId,
+                          ),
+                        first.nativeSessionId,
+                      );
+                    await expect.poll(readLayout).toContain(delivery.id);
+                    expect(await readLayout()).not.toContain(delivery.fileName);
+                    expect(await readLayout()).not.toContain(
+                      encodeURIComponent(delivery.fileName),
+                    );
+
+                    const deniedPreview = page.getByText(
+                      '此交付物已无法查看。',
+                      {
+                        exact: true,
+                      },
+                    );
+                    const revokedTab = page.getByRole('tab', {
+                      name: '交付物预览 关闭',
                       exact: true,
                     });
-                    const beforeReopen = deliveryReads;
-                    const beforeWithdrawal = delegationRequests;
-                    await close.click();
-                    await contents.waitFor({ state: 'hidden' });
-                    await preview.click();
-                    await page
-                      .getByText('此交付物已无法查看。', { exact: true })
-                      .waitFor();
-                    expect(await contents.count()).toBe(0);
-                    expect(deliveryReads).toBe(beforeReopen + 1);
+                    deliveryRevoked = true;
+                    await deniedPreview.waitFor();
+                    await tab.waitFor({ state: 'hidden' });
                     await preview.waitFor({ state: 'hidden' });
-                    await expect
-                      .poll(() => delegationRequests)
-                      .toBe(beforeWithdrawal + 1);
-                    await close.click();
+                    await contents.waitFor({ state: 'hidden' });
+                    expect(deliveryReads).toBe(1);
+                    await revokedTab
+                      .getByRole('button', { name: '关闭', exact: true })
+                      .click();
+
+                    delivery = { ...delivery, id: randomUUID() };
+                    deliveryRevoked = false;
+                    const pendingPreview = {
+                      started: Promise.withResolvers<void>(),
+                      release: Promise.withResolvers<void>(),
+                      sent: Promise.withResolvers<void>(),
+                    };
+                    delayedPreview = pendingPreview;
+                    try {
+                      await preview.waitFor();
+                      await preview.click();
+                      await pendingPreview.started.promise;
+                      deliveryRevoked = true;
+                      await deniedPreview.waitFor();
+                      pendingPreview.release.resolve();
+                      await pendingPreview.sent.promise;
+                      await page.evaluate(
+                        () =>
+                          new Promise<void>((resolve) =>
+                            requestAnimationFrame(() =>
+                              requestAnimationFrame(() => resolve()),
+                            ),
+                          ),
+                      );
+                      expect(await contents.count()).toBe(0);
+                      await deniedPreview.waitFor();
+                    } finally {
+                      pendingPreview.release.resolve();
+                      delayedPreview = undefined;
+                    }
+                    await preview.waitFor({ state: 'hidden' });
+                    expect(await firstComposer.textContent()).toBe(
+                      '继续保留主会话草稿',
+                    );
+                    await expect.poll(readLayout).toContain(delivery.id);
+
                     await link.click();
                     await page
                       .getByText('当前工作区无法在右侧打开这段会话。', {
@@ -3310,6 +3382,7 @@ suite(
                         .locator('[data-team-conversation]:visible')
                         .count(),
                     ).toBe(0);
+                    await summary.click();
                     const beforeJump = delegationRequests;
                     await page.route('**/chatflow/4.0?*', (route) =>
                       route.fulfill({
@@ -3332,6 +3405,13 @@ suite(
                       Object.fromEntries(new URL(page.url()).searchParams),
                     ).toEqual(selection);
                     expect(delegationRequests).toBe(beforeJump + 1);
+
+                    await page.unroute('**/chatflow/4.0?*');
+                    await page.goto(main);
+                    await firstComposer.waitFor();
+                    expect(await tab.count()).toBe(0);
+                    expect(await preview.count()).toBe(0);
+                    expect(await contents.count()).toBe(0);
                   }
                   expect(reads.sources.length).toBeGreaterThan(0);
                   expect(new Set(reads.sources)).toEqual(

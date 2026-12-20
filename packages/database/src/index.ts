@@ -203,10 +203,15 @@ export {
   readDEntryRunInputFile,
   readDEntryVocationalDocumentFile,
   readDEntryReturnFileProofs,
+  readDEntryReturnFileProofValidity,
+  pinDEntryReturnFileProofValidity,
+  lockDEntryDerivedFiles,
+  authorizeDEntryDerivedDownload,
   recordDEntryReturnFileProof,
 } from './d-entry-operation-files.ts';
 export {
   readDEntryDelegatedArtifacts,
+  readDEntryDelegatedArtifactOffer,
   recordDEntryDelegatedArtifactReferences,
   requireDEntryDelegatedArtifacts,
 } from './team-task/delegated-artifacts.ts';
@@ -226,6 +231,7 @@ export {
   stageDEntryNativeData,
   type RenderedDEntryData,
 } from './d-entry-data-publication.ts';
+export { recordDEntryWorkspaceExportFileSources } from './d-entry-tool-operation.ts';
 export { executeDEntryProjectWorkspace } from './d-entry-project-workspace.ts';
 export * from './local-browser-grants.ts';
 export * from './local-browser-workspaces.ts';

@@ -25,6 +25,7 @@ import {
 import {
   authenticateSession,
   authorizeDEntryAccountPreviewTransaction,
+  authorizeDEntryDerivedDownload,
   assertDEntryAccountHostWriter,
   assertDEntryNativeDeliveryRun,
   closeDEntryAuthorityFeeds,
@@ -63,6 +64,7 @@ import {
   readDEntryVocationalDocumentFile,
   readDEntryDelegatedArtifacts,
   readDEntryReturnFileProofs,
+  pinDEntryReturnFileProofValidity,
   readSkillDispatchFence,
   matchesSkillDispatchFence,
   RuntimePolicyError,
@@ -71,6 +73,7 @@ import {
   setRuntimePolicyControls,
   updateWorkAutomation,
   withDEntryBusinessAuthority,
+  withEmployeeFileMentions,
   withRetryableTransaction,
   type DEntryTaskClaim,
   type DEntryDataAction,
@@ -121,7 +124,11 @@ import {
   readTeamTaskPluginGrant,
 } from '@allrice/database/team-task-plugin';
 import { changeTeamTaskPlugin } from '../../../../packages/database/src/team-task-plugin.fixture.ts';
-import { assertAccountTeamReturn } from './account-team-return-authority.js';
+import {
+  AccountTeamReturnRevoked,
+  assertAccountTeamReturn,
+  prepareAccountTeamReturn,
+} from './account-team-return-authority.js';
 import {
   readAccountDelegationStatuses,
   resolveAccountTeamReturn,
@@ -3990,7 +3997,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           !candidate.attempt.turn
         )
           throw Error('Missing running member delivery candidate');
-        const count = label === 'S1' ? 50 : 1;
+        const count = label === 'S1' ? 51 : 1;
         const files = Array.from({ length: count }, (_, index) => ({
           path:
             f.b.cwd +
@@ -4100,7 +4107,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         async () => true,
         signal,
       );
-      const { claim, receipt: nativeReceipt } = await admit(returned.id);
+      const reservedReturn = (await queue.reserve(host))!;
+      expect(reservedReturn.id).toBe(returned.id);
+      const claim = (await queue.arm(host, reservedReturn, 'dispatch'))!;
+      const nativeReceipt = acceptance(claim);
       const readStatus = () =>
         readAccountDelegationStatuses(
           host,
@@ -4113,12 +4123,47 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         expect(
           (await readStatus()).statuses[0]!.delegatedArtifacts,
         ).toBeUndefined();
-      // The worker seals the disclosed roster when it inserts the native notice.
-      const input = {
-        ...claim.input,
-        teamReturnDisclosedMemberIds: [member.id],
-      };
-      await db`update allrice_d_entry_task_queue set input=${db.json(input)} where id=${claim.id}`;
+      if (source) {
+        if (label === 'S1') {
+          // An officially delivered file can expire between report capture
+          // and the exact native offer. The other 50 references still publish.
+          await db`update allrice_storage_objects o set retention_until=clock_timestamp()
+            from allrice_deliverable_versions v join allrice_workbench_artifacts a on a.version_id=v.id
+            where a.run_id=${member.id} and v.file_name='report-50.docx' and o.id=v.object_id`;
+        }
+        const offer = await prepareAccountTeamReturn(
+          (use) =>
+            db
+              .begin(async (tx) => ({ value: await use(signal, tx) }))
+              .then(({ value }) => value),
+          host,
+          f.a,
+          claim,
+          async () => ({ enabled: true, revision: 1 }),
+          signal,
+        );
+        expect(offer?.text).toBe('团队任务的结果已返回。');
+      } else {
+        await db`update allrice_d_entry_task_queue
+          set input=jsonb_set(input, '{teamReturnDisclosedMemberIds}', ${db.json([member.id])}::jsonb)
+          where id=${claim.id}`;
+      }
+      if (source)
+        expect(
+          (await readStatus()).statuses[0]!.delegatedArtifacts,
+        ).toBeUndefined();
+      expect(await queue.accepted(host, claim, nativeReceipt)).toBe(true);
+      const [storedReturn] = await db<{ input: typeof claim.input }[]>`
+        select input from allrice_d_entry_task_queue where id=${claim.id}`;
+      if (!storedReturn) throw Error('Missing sealed Team return');
+      const { input } = storedReturn;
+      if (source && label === 'S1') {
+        const request = input.request as { content: { text: string }[] };
+        const report = JSON.parse(
+          request.content[0]!.text.split('\n').slice(1).join('\n'),
+        );
+        expect(report.reports[0].delegatedArtifactIds).toHaveLength(50);
+      }
       const received = source
         ? ((await readStatus()).statuses[0]!.delegatedArtifacts ?? [])
         : [];
@@ -4639,7 +4684,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         ).toBe('%PDF-');
         return { proof, reference, text: document.text as string };
       }
-      async function exerciseDelegatedWithdrawal(proof: string) {
+      async function exerciseDelegatedWithdrawal(
+        proof: string,
+        output: { objectId: string; checksum: string },
+      ) {
         if (!source || !reference) throw Error('Missing received reference');
         const current = () => inspect([reference.id]);
         const lineage = () =>
@@ -4652,6 +4700,65 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           });
         };
         expect(await current()).toHaveLength(1);
+        const mention = (send: () => Promise<void>) =>
+          db.begin((tx) =>
+            withEmployeeFileMentions(
+              f.context,
+              {
+                workspaceId,
+                employeeInstanceId: f.a.employeeInstanceId,
+                threadId: f.a.threadId,
+                employeeVersionId: f.a.preset.employeeVersionId,
+              },
+              [{ kind: 'deliverable', ...output }],
+              signal,
+              async () => {},
+              send,
+              {
+                transaction: tx as unknown as ReturnType<
+                  typeof database.getDatabase
+                >,
+              },
+            ),
+          );
+        const sent = vi.fn(async () => {});
+        expect(
+          await authorizeDEntryDerivedDownload(
+            f.context,
+            output.objectId,
+            signal,
+          ),
+        ).toBe(true);
+        await mention(sent);
+        expect(sent).toHaveBeenCalledTimes(1);
+        await db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${output.objectId}`;
+        await expect(
+          authorizeDEntryDerivedDownload(f.context, output.objectId, signal),
+        ).rejects.toMatchObject({ code: 'not_found' });
+        await expect(mention(sent)).rejects.toMatchObject({
+          code: 'not_found',
+        });
+        expect(sent).toHaveBeenCalledTimes(1);
+        expect(await current()).toHaveLength(1);
+        await db`update allrice_storage_objects set retention_until=null where id=${output.objectId}`;
+
+        const expiry = new Date(Date.now() + 120_000);
+        await db`update allrice_storage_objects set retention_until=${expiry} where id=${source.objectId}`;
+        const expiryError = () => {
+          throw Error('source expired before delivery');
+        };
+        const { proofs, assertCurrent } = await db.begin((tx) =>
+          pinDEntryReturnFileProofValidity(tx, f.a, [proof], expiryError),
+        );
+        expect(proofs[0]?.deadline).toBe(expiry.getTime());
+        try {
+          vi.useFakeTimers({ toFake: ['Date'] });
+          vi.setSystemTime(expiry);
+          expect(assertCurrent).toThrow('source expired before delivery');
+        } finally {
+          vi.useRealTimers();
+        }
+        await db`update allrice_storage_objects set retention_until=null where id=${source.objectId}`;
         const authorizedResponse = await preview(reference.id);
         const finalWrite = vi.fn();
         await db.begin(async (tx) => {
@@ -4703,9 +4810,22 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         ).rejects.toMatchObject({ code: 'authorization_denied' });
         expect(finalWrite).not.toHaveBeenCalled();
         await checkWithdrawn();
+        await expect(
+          authorizeDEntryDerivedDownload(f.context, output.objectId, signal),
+        ).rejects.toMatchObject({ code: 'not_found' });
+        sent.mockClear();
+        await expect(mention(sent)).rejects.toMatchObject({
+          code: 'not_found',
+        });
+        expect(sent).not.toHaveBeenCalled();
         expect(
           (await readStatus()).statuses[0]!.delegatedArtifacts,
         ).toBeUndefined();
+        await expect(
+          db.begin((tx) =>
+            assertAccountTeamReturn(tx, host, f.a, { ...claim, input }, signal),
+          ),
+        ).rejects.toBeInstanceOf(AccountTeamReturnRevoked);
         await db`update allrice_storage_objects set retention_until=null where id=${source.objectId}`;
         expect(await current()).toHaveLength(1);
 
@@ -4747,6 +4867,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
       await first.rejectForgedReturn();
       let otherTenantFile: string | undefined;
       let secondProof: string | undefined;
+      let secondOutput: { objectId: string; checksum: string } | undefined;
       for (const [label, scoped] of [
         ['S1', first],
         ['N1', second],
@@ -4842,6 +4963,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               callId: retry.callId,
             });
             if (label === 'S1') otherTenantFile = artifact.objectId;
+            if (label === 'N1' && delegated)
+              secondOutput = {
+                objectId: artifact.objectId,
+                checksum: artifact.checksum,
+              };
             await scoped.testRevisionRecovery(artifact.objectId);
           } else {
             scoped.confirmedWorkspaceExportCalls.push({
@@ -4911,8 +5037,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
       });
       expect(await first.countPublished()).toBe(5);
       if (crossWorkspace) {
-        expect(secondProof).toBeTypeOf('string');
-        await second.exerciseDelegatedWithdrawal(secondProof!);
+        if (!secondProof || !secondOutput)
+          throw Error('Missing derived Office fixture');
+        await second.exerciseDelegatedWithdrawal(secondProof, secondOutput);
         await second.logout();
       }
     } finally {

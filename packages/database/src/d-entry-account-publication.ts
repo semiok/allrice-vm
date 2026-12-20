@@ -1424,12 +1424,8 @@ export async function publishDEntryAccountOutput(
           recipient.delegatedArtifactIds!,
           { loginSessionId: scope.loginSessionId, lock: true, signal: active },
         );
-        for (const { object } of artifacts)
-          if (object.retentionUntil)
-            delegatedExpiresAt = Math.min(
-              delegatedExpiresAt,
-              Date.parse(object.retentionUntil),
-            );
+        for (const { deadline } of artifacts)
+          delegatedExpiresAt = Math.min(delegatedExpiresAt, deadline);
       }
       for (const source of sources) {
         if (!source.skillFence) continue;
