@@ -1,3 +1,4 @@
+import { employeeMemoryPersonaGuidance } from '@allrice/contracts/native-runtime';
 import { isFixedSessionSchedule } from '../d-entry/schedule-snapshot.js';
 import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc';
 import { createFixtureSession } from '../../test/native-session.fixture.js';
@@ -6065,6 +6066,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               content?: string | { type: string; text?: string }[];
             }[];
           };
+          if (!call.title) {
+            const messages = JSON.stringify(payload.messages);
+            expect(messages).toContain(employeeMemoryPersonaGuidance);
+            expect(messages).not.toContain(
+              'You are an AI agent powered by DeepSeek Harness.',
+            );
+            expect(messages).not.toContain(
+              'The runtime context names the DeepSeek Harness implementation checkout.',
+            );
+            expect(
+              (payload as { tools?: Array<{ name: string }> }).tools?.map(
+                ({ name }) => name,
+              ) ?? [],
+            ).not.toContain('mcp__allrice__memory_remember');
+          }
           const title = scheduled.get(call.sessionId);
           // DSH can append skill reminders with role=user between model steps.
           const lastInput = payload.messages?.findLast(
@@ -14199,6 +14215,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           },
           async *stream(call, input, signal) {
             try {
+              if (call.native.attemptKind === 'assistant') {
+                const messages = JSON.stringify(input.messages);
+                expect(messages).toContain(employeeMemoryPersonaGuidance);
+                expect(messages).not.toContain(
+                  'You are an AI agent powered by DeepSeek Harness.',
+                );
+                expect(messages).not.toContain(
+                  'The runtime context names the DeepSeek Harness implementation checkout.',
+                );
+              }
               if (!call.native.brandMediaAi)
                 expect(
                   input.tools?.map(({ name }) => name) ?? [],

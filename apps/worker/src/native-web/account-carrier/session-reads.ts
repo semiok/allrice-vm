@@ -150,7 +150,11 @@ export function createAccountSessionReads({
     >,
     signal: AbortSignal,
     checkCarrier?: true,
-    options?: { a2WriteOpen?: true; captureSource?: boolean },
+    options?: {
+      a2WriteOpen?: true;
+      captureSource?: boolean;
+      directSubagentIds?: string[];
+    },
   ) {
     const check: [] | [(tx: BusinessTransaction) => Promise<void>] =
       checkCarrier ? [(tx) => native.assertCurrent(context, signal, tx)] : [];
@@ -170,6 +174,9 @@ export function createAccountSessionReads({
         employeeVersionId: facts.identity.employeeVersionId,
         threadId: target.threadId,
         nativeSessionId: facts.rootNativeSessionId,
+        ...(options?.directSubagentIds && {
+          directSubagentIds: options.directSubagentIds,
+        }),
         ...(options?.a2WriteOpen && { a2WriteOpen: true as const }),
       }));
     return facts;
@@ -261,6 +268,7 @@ export function createAccountSessionReads({
         teamSource: hint.signal,
         teamIdentity: sourceProof.identity,
         teamPublication,
+        directSubagentIds: undefined,
       };
     }
     const rootId = origin.rootNativeSessionId;
@@ -275,11 +283,17 @@ export function createAccountSessionReads({
       found,
       origin.rootNativeSessionId,
     );
+    const directSubagentIds =
+      found.parentNativeSessionId === root.nativeSessionId
+        ? [found.nativeSessionId]
+        : undefined;
     const proof = await pin(context, root, signal, checkCarrier, {
       a2WriteOpen,
+      directSubagentIds,
     });
     return {
       proof,
+      directSubagentIds,
       target: found,
       root,
       nativeSessionId: found.nativeSessionId,

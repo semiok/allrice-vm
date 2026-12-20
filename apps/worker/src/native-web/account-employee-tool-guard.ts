@@ -1303,20 +1303,110 @@ export function installAccountEmployeeToolGuard(
         options.antCollab?.permitsTurnTools?.(agent, grant.epoch) !== false
           ? grant.definitions
           : undefined;
+      // Keep prior registry entries mounted for DSH's transcript diff.
+      // The request and execution guards admit only the current return subset.
+      const retainedHuman =
+        teamReturn && !delegated && scope === agent
+          ? publishedHumanSchemas(agent)
+          : [];
+      const retainedReturnProtected: ToolSchema[] = [];
+      const returnDefinitions = new Map<string, ToolDefinition>();
+      if (canRetainReturnProtected) {
+        const headerTools = agent.session?.requestHeader?.()?.tools ?? [];
+        const returnTeamMount = options.antCollab?.mountGrant(agent);
+        const returnTeamLease = options.readReturnToolLease?.(agent, 'team');
+        let returnTeamSignal: AbortSignal | undefined;
+        if (returnTeamMount && !returnTeamMount.signal.aborted) {
+          if (
+            returnTeamLease &&
+            !returnTeamLease.signal.aborted &&
+            !returnTeamLease.mounting?.()
+          ) {
+            // The return lease blocks execution but reports the live epoch
+            // so the native transcript can keep its matching declaration.
+            if (returnTeamLease.epoch === returnTeamMount.epoch)
+              returnTeamSignal = returnTeamLease.signal;
+          } else if (options.antCollab?.returnGrant) {
+            const bounded = AbortSignal.any([
+              active,
+              AbortSignal.timeout(1_500),
+            ]);
+            const liveReturnTeam = await options.antCollab
+              .returnGrant(agent, bounded)
+              .catch(() => {
+                active.throwIfAborted();
+                return undefined;
+              });
+            if (liveReturnTeam?.epoch === returnTeamMount.epoch)
+              returnTeamSignal = liveReturnTeam.signal;
+          } else if (!options.readReturnToolLease && !readToolLease) {
+            returnTeamSignal = returnTeamMount.signal;
+          }
+        }
+        let returnSubagentSignal: AbortSignal | undefined;
+        if (subagents) {
+          const returnSubagentLease = options.readReturnToolLease?.(
+            agent,
+            'subagent',
+          );
+          if (returnSubagentLease && !returnSubagentLease.signal.aborted) {
+            if (returnSubagentLease.epoch !== null)
+              returnSubagentSignal = returnSubagentLease.signal;
+          } else if (signal) {
+            const bounded = AbortSignal.any([
+              signal,
+              AbortSignal.timeout(1_500),
+            ]);
+            const grantEpoch = await subagents
+              .readGrant(agent.id, bounded, undefined, true)
+              .catch(() => {
+                signal.throwIfAborted();
+                return null;
+              });
+            if (grantEpoch) returnSubagentSignal = signal;
+          }
+        }
+        active.throwIfAborted();
+        for (const schema of headerTools) {
+          const { name } = schema;
+          const definition =
+            isAccountAntCollabTool(name) &&
+            returnTeamMount &&
+            !returnTeamMount.signal.aborted &&
+            returnTeamSignal &&
+            !returnTeamSignal.aborted
+              ? returnTeamMount.definitions.get(name)
+              : isSubagentTool(name) &&
+                  returnSubagentSignal &&
+                  !returnSubagentSignal.aborted
+                ? ordinarySubagentDefinition(agent, name)
+                : undefined;
+          if (
+            definition &&
+            ctx.tools.get(name, agent) === definition &&
+            matchesSchema(schema, definition)
+          ) {
+            returnDefinitions.set(name, definition);
+            retainedReturnProtected.push(schema);
+          }
+        }
+      }
       const step = context.toolStep;
       if (
         step?.agent === agent &&
         scope === agent &&
-        (humanTools || returningVocational)
+        (humanTools || returningVocational || canRetainReturnProtected)
       ) {
         active.throwIfAborted();
         const refreshed = ctx.tools
           .getAll(agent)
           .filter(
             (definition) =>
+              returnDefinitions.get(definition.name) === definition ||
               (humanTools && team?.get(definition.name) === definition) ||
-              options.vocational?.definition(agent, definition.name) ===
-                definition,
+              ((humanTools || returningVocational) &&
+                options.vocational?.definition(agent, definition.name) ===
+                  definition),
           );
         refreshAccountPromptToolStep(step, refreshed);
       }
@@ -1338,101 +1428,6 @@ export function installAccountEmployeeToolGuard(
           },
         ];
       });
-      // Keep prior registry entries mounted for DSH's transcript diff.
-      // The request and execution guards admit only the current return subset.
-      const retainedHuman =
-        teamReturn && !delegated && scope === agent
-          ? publishedHumanSchemas(agent)
-          : [];
-      let retainedReturnTeam: readonly ToolSchema[] = [];
-      let retainedReturnSubagent: readonly ToolSchema[] = [];
-      if (canRetainReturnProtected) {
-        const headerTools = agent.session?.requestHeader?.()?.tools ?? [];
-        const returnTeamMount = options.antCollab?.mountGrant(agent);
-        const returnTeamLease = options.readReturnToolLease?.(agent, 'team');
-        let returnTeamGranted = false;
-        if (returnTeamMount && !returnTeamMount.signal.aborted) {
-          if (
-            returnTeamLease &&
-            !returnTeamLease.signal.aborted &&
-            !returnTeamLease.mounting?.()
-          ) {
-            // During teamReturnToLead, watch-tool-grants sends delegationActive:
-            // true (blocked: true) alongside the live team epoch (null on real
-            // revocation). Execution stays blocked by approved() and outbound
-            // stripping; transcript retention checks only live epoch ownership.
-            returnTeamGranted =
-              returnTeamLease.epoch !== null &&
-              returnTeamLease.epoch === returnTeamMount.epoch;
-          } else if (options.antCollab?.returnGrant) {
-            const bounded = AbortSignal.any([
-              active,
-              AbortSignal.timeout(1_500),
-            ]);
-            const liveReturnTeam = await options.antCollab
-              .returnGrant(agent, bounded)
-              .catch(() => {
-                active.throwIfAborted();
-                return undefined;
-              });
-            returnTeamGranted = Boolean(
-              liveReturnTeam &&
-              !liveReturnTeam.signal.aborted &&
-              liveReturnTeam.epoch === returnTeamMount.epoch,
-            );
-          } else if (!options.readReturnToolLease && !readToolLease) {
-            returnTeamGranted = true;
-          }
-        }
-        if (returnTeamGranted && returnTeamMount) {
-          retainedReturnTeam = headerTools.filter((schema) => {
-            if (!isAccountAntCollabTool(schema.name)) return false;
-            const definition = returnTeamMount.definitions.get(schema.name);
-            return Boolean(
-              definition &&
-              ctx.tools.get(schema.name, agent) === definition &&
-              matchesSchema(schema, definition),
-            );
-          });
-        }
-        if (subagents) {
-          let returnSubagentGranted = false;
-          const returnSubagentLease = options.readReturnToolLease?.(
-            agent,
-            'subagent',
-          );
-          if (returnSubagentLease && !returnSubagentLease.signal.aborted) {
-            returnSubagentGranted = returnSubagentLease.epoch !== null;
-          } else if (signal) {
-            const bounded = AbortSignal.any([
-              signal,
-              AbortSignal.timeout(1_500),
-            ]);
-            const grantEpoch = await subagents
-              .readGrant(agent.id, bounded, undefined, true)
-              .catch(() => {
-                signal.throwIfAborted();
-                return null;
-              });
-            returnSubagentGranted = Boolean(grantEpoch);
-          }
-          if (returnSubagentGranted) {
-            retainedReturnSubagent = headerTools.filter((schema) => {
-              if (!isSubagentTool(schema.name)) return false;
-              const definition = ordinarySubagentDefinition(agent, schema.name);
-              return Boolean(
-                definition &&
-                ctx.tools.get(schema.name, agent) === definition &&
-                matchesSchema(schema, definition),
-              );
-            });
-          }
-        }
-      }
-      const retainedReturnProtected = [
-        ...retainedReturnTeam,
-        ...retainedReturnSubagent,
-      ];
       if (signal) {
         if (grant && team) assemblies.set(signal, { agent, ...grant });
         else assemblies.delete(signal);

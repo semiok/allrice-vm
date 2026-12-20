@@ -188,6 +188,15 @@ export function withAccountTeamDelegationAuthority<T>(
       await tx`set local lock_timeout = '500ms'`;
       await tx`set local statement_timeout = '1500ms'`;
       await assertDEntryAccountHostWriter(tx, host, true);
+      const [located] = await tx<{ id: string }[]>`
+        select id from allrice_d_entry_task_queue
+        where person_id=${host.personId} and organization_id=${host.organizationId}
+          and vm_id=${host.vmId} and native_session_id=${id} and source='prompt'
+          and native_message_id=${messageId}
+          and state='running' and claim_generation=${host.generation}`;
+      if (!located) throw denied();
+      const proof = { runId: located.id, nativeSessionId: id, callId };
+      const current = await requireDEntryDelegationIssuer(tx, host, proof);
       const [running] = await tx<
         {
           id: string;
@@ -197,11 +206,7 @@ export function withAccountTeamDelegationAuthority<T>(
         }[]
       >`
         select id,input,request_id as "requestId",login_session_id as "loginSessionId" from allrice_d_entry_task_queue
-        where person_id=${host.personId} and organization_id=${host.organizationId}
-          and vm_id=${host.vmId} and native_session_id=${id} and source='prompt'
-          and native_message_id=${messageId}
-          and state='running' and claim_generation=${host.generation}
-        for share`;
+        where id=${located.id} and native_message_id=${messageId}`;
       if (!running) throw denied();
       const intent = readDEntryAdmittedTeamIntent(running.input, id);
       if (
@@ -211,8 +216,6 @@ export function withAccountTeamDelegationAuthority<T>(
           intent.preferenceRevision !== preferenceRevision)
       )
         throw denied();
-      const proof = { runId: running.id, nativeSessionId: id, callId };
-      const current = await requireDEntryDelegationIssuer(tx, host, proof);
       const issuerLoginId = current.context.sessionId;
       if (!issuerLoginId || issuerLoginId !== running.loginSessionId)
         throw denied();

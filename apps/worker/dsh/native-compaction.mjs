@@ -5,6 +5,66 @@ import { isDeepStrictEqual } from 'node:util';
 const DEFERRED_AUTOMATION_COMPACTION_CODE =
   'ALLRICE_DEFERRED_AUTOMATION_COMPACTION';
 
+function hasSummaryTarget(config, agent) {
+  const { modelPolicies, summarizationProvider } = config;
+  if (
+    !modelPolicies.some((policy) => policy.summarizationProvider !== undefined)
+  )
+    return Boolean(summarizationProvider);
+  const answered = agent.session
+    .snapshotEvents()
+    .findLast(({ type }) => type === 'assistant/message')?.data.message.source;
+  const conversation =
+    answered ?? agent.session.requestHeader()?.config ?? agent.options;
+  const policy = modelPolicies.find(
+    ({ provider, model }) =>
+      provider === conversation.provider && model === conversation.model,
+  );
+  return Boolean(policy?.summarizationProvider ?? summarizationProvider);
+}
+
+export function accountCompactionEngine(Native) {
+  return class AccountCompaction extends Native {
+    async summarize(input, agent, signal) {
+      const selected = agent.model.current();
+      if (
+        !signal ||
+        agent.status !== 'running' ||
+        !selected ||
+        hasSummaryTarget(this.config, agent)
+      )
+        return super.summarize(input, agent, signal);
+
+      // The current turn's admitted selection is the ordinary route this
+      // Guest can prove. Keep explicit maintenance configuration with DSH.
+      // Bind this exchange to the native one-shot so the same envelope is
+      // used in adapter preparation and the durable compaction result.
+      const active = globalThis.AbortSignal.any([signal]);
+      const stop = this.ctx.on(
+        'llm/stream',
+        (request, next) => {
+          if (
+            request.signal === active &&
+            request.sessionId === agent.id &&
+            request.purpose === 'compaction'
+          ) {
+            active.throwIfAborted();
+            request.provider = selected.provider;
+            request.model = selected.model;
+          }
+          return next();
+        },
+        { global: true, prepend: true },
+      );
+      try {
+        return await super.summarize(input, agent, active);
+      } finally {
+        stop();
+      }
+    }
+  };
+}
+
 function extractPreTurnCompactionRange(session, messages) {
   const surfaceNodes = session.surface?.nodes;
   if (!Array.isArray(surfaceNodes) || !surfaceNodes.length) return null;

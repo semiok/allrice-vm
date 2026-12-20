@@ -58,6 +58,8 @@ import { z } from 'zod';
 import { z as storageZod } from 'zod-dsh';
 import { describe, expect, it, vi } from 'vitest';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
+import { employeeMemoryPersonaGuidance } from '@allrice/contracts/native-runtime';
+import { apply as applyAccountPrompt } from './account-system-prompt.js';
 import { createAccountGuestTurnReader } from './account-capabilities/guest-control.js';
 import { accountModelReadFailureHeader } from './account-capabilities/model-wire.js';
 import {
@@ -6470,7 +6472,16 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
   }
 }, 20_000);
 
-it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> human without tool-registry churn while enforcing execution guards and revocation', async () => {
+it.each([
+  { state: 'warm', cold: false },
+  { state: 'cold-resumed', cold: true },
+])(
+  'keeps $state Team return declarations stable without granting execution',
+  checkAccountReturnInventory,
+  20_000,
+);
+
+async function checkAccountReturnInventory({ cold }: { cold: boolean }) {
   const path = await mkdtemp(join(tmpdir(), 'allrice-ant-return-stable-'));
   const ctx = new Context();
   const lifetime = new AbortController();
@@ -6601,7 +6612,10 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
     let leaseController:
       ReadableStreamDefaultController<Uint8Array> | undefined;
     const leaseEncoder = new TextEncoder();
-    const leaseOpened = deferred<void>();
+    let leaseOpened = deferred<void>();
+    const capture = deferred<boolean>();
+    let waitingForColdReturn = false;
+    let preparingColdReturn = false;
     const toolLeases = createAccountToolLeases({
       generation: leaseGeneration,
       z,
@@ -6644,12 +6658,15 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
         });
       },
     });
-    const pushLease = async (frame: {
-      team: string | null;
-      subagent: string | null;
-      delegationActive: boolean;
-      returnSubagent?: string | null;
-    }) => {
+    const pushLease = async (
+      agent: Agent,
+      frame: {
+        team: string | null;
+        subagent: string | null;
+        delegationActive: boolean;
+        returnSubagent?: string | null;
+      },
+    ) => {
       await leaseOpened.promise;
       leaseController!.enqueue(
         leaseEncoder.encode(
@@ -6662,13 +6679,27 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
           }) + '\n',
         ),
       );
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await vi.waitFor(() => {
+        expect(toolLeases.read(agent, 'team')).toMatchObject({
+          epoch: frame.team,
+          blocked: frame.delegationActive,
+        });
+      });
+      await toolLeases.ready(agent, lifetime.signal);
     };
 
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
       admitted: () => new Map([[memoryTool.name, memoryTool]]),
       delegationDepthOf: (agent) => agent.session.header.delegationDepth ?? 0,
-      antCollab: ant,
+      antCollab: {
+        ...ant,
+        // The fixture uses the legacy preference store. The production
+        // admitted-turn path does not mount from that store during idle.
+        async restoreConfiguredTools(agent, signal) {
+          if (!preparingColdReturn)
+            await ant.restoreConfiguredTools(agent, signal);
+        },
+      },
       joinContextSections,
       readToolTurn(sessionId) {
         const agent = ctx.agents.get(sessionId as SessionId);
@@ -6684,7 +6715,7 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
           : toolLeases.read(agent, kind);
       },
       waitForToolLease: async (agent, signal) => {
-        if (!delegationFence.blocks(agent))
+        if (!preparingColdReturn && !delegationFence.blocks(agent))
           await toolLeases.ready(agent, signal);
       },
       readReturnToolLease(agent, kind) {
@@ -6712,6 +6743,26 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
       current: new AsyncLocalStorage(),
       lifetime: lifetime.signal,
     });
+
+    ctx.on(
+      'system-prompt/assemble',
+      (_assembly, context, next) => {
+        if (
+          waitingForColdReturn &&
+          context.toolStep &&
+          context.toolStep.agent === context.agent
+        ) {
+          waitingForColdReturn = false;
+          capture.resolve(
+            context.toolStep?.declarations.some(
+              ({ name }) => name === DEntryDelegationToolName,
+            ) ?? true,
+          );
+        }
+        return next();
+      },
+      { global: true, prepend: true },
+    );
 
     type ToolCallSpec = { id: ToolCallId; name: string; arguments: string };
     let nextCalls: ToolCallSpec[] | undefined;
@@ -6785,9 +6836,14 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
       }),
     );
 
-    const owner = await ctx.agents.create({
+    const setupPersona = (agentCtx: Context) =>
+      applyAccountPrompt(agentCtx, {
+        employeePersonaGuidance: employeeMemoryPersonaGuidance,
+      });
+    let owner = await ctx.agents.create({
       sessionId: id,
       agentOptions: { provider: 'fixture', model: 'model' },
+      setup: setupPersona,
     });
     try {
       // Restore an enabled Team on a cold root. Hold the grant frame until
@@ -6808,7 +6864,7 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
       await leaseOpened.promise;
       expect(ant.mountGrant(owner.agent)).toBeUndefined();
       expect(outboundRequests).toEqual([]);
-      await pushLease({
+      await pushLease(owner.agent, {
         team: activeTeamEpoch,
         subagent: activeSubagentEpoch,
         delegationActive: false,
@@ -6818,23 +6874,45 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
         DEntryDelegationToolName,
       );
       const afterTurn1Seq = owner.agent.session.seq;
-      const turn1HeaderNames = (
-        owner.agent.session.requestHeader()?.tools ?? []
-      )
-        .map(({ name }) => name)
-        .sort();
-      expect(turn1HeaderNames).toEqual(
+      const headerNames = () =>
+        (owner.agent.session.requestHeader()?.tools ?? []).map(
+          ({ name }) => name,
+        );
+      const turn1HeaderNames = headerNames();
+      expect([...turn1HeaderNames].sort()).toEqual(
         [DEntryDelegationToolName, subagentTool.name, memoryTool.name].sort(),
       );
 
-      // Turn 2: teamReturn turn with real production watch-tool-grants frame
-      // (delegationActive: true, subagent: null, returnSubagent: epoch).
-      await pushLease({
+      if (cold) {
+        const prior = owner.agent;
+        await ctx.sessions.flush(prior.session);
+        toolLeases.retire(prior);
+        await ant.restoreFromLease(prior, () => null);
+        await owner.dispose();
+        expect(ctx.agents.get(id)).toBeUndefined();
+        expect(ctx.sessions.get(id)).toBeUndefined();
+        leaseOpened = deferred<void>();
+        owner = await ctx.agents.resume({
+          resumeSessionId: id,
+          agentOptions: { provider: 'fixture', model: 'model' },
+          setup: setupPersona,
+        });
+        expect(owner.agent).not.toBe(prior);
+        expect(headerNames()).toEqual(turn1HeaderNames);
+        expect(ant.mountGrant(owner.agent)).toBeUndefined();
+        toolLeases.watch(owner.agent);
+        await leaseOpened.promise;
+        preparingColdReturn = true;
+        waitingForColdReturn = true;
+      }
+      const returnLease = {
         team: activeTeamEpoch,
         subagent: null,
         returnSubagent: activeSubagentEpoch,
         delegationActive: true,
-      });
+      };
+      if (!cold) await pushLease(owner.agent, returnLease);
+      const beforeReturnRequests = outboundRequests.length;
       const returnScope = randomUUID();
       const returnReqId = randomUUID() as SessionRequestId;
       delegationFence.prepare(id, returnScope, returnReqId, {
@@ -6863,14 +6941,28 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
         'next-turn',
         true,
       );
+      if (cold) {
+        expect(await capture.promise).toBe(false);
+        expect(outboundRequests).toHaveLength(beforeReturnRequests);
+        expect(ant.mountGrant(owner.agent)).toBeUndefined();
+        await pushLease(owner.agent, returnLease);
+        preparingColdReturn = false;
+      }
       await owner.agent.whenIdle();
 
-      // Outbound LLM request during teamReturn must strip Team & Subagent tools.
-      const returnOutboundNames = (outboundRequests.at(-1)?.tools ?? []).map(
-        ({ name }) => name,
-      );
-      expect(returnOutboundNames).not.toContain(DEntryDelegationToolName);
-      expect(returnOutboundNames).not.toContain(subagentTool.name);
+      expect(headerNames()).toEqual(turn1HeaderNames);
+      const returnRequests = outboundRequests.slice(beforeReturnRequests);
+      expect(returnRequests).toHaveLength(2);
+      for (const outbound of returnRequests) {
+        expect(JSON.stringify(outbound.messages)).toContain(
+          employeeMemoryPersonaGuidance,
+        );
+        expect(JSON.stringify(outbound.messages)).not.toContain(
+          'You are an AI agent powered by DeepSeek Harness.',
+        );
+        const names = (outbound.tools ?? []).map(({ name }) => name);
+        for (const tool of turn1HeaderNames) expect(names).not.toContain(tool);
+      }
 
       // Every forbidden tool call during teamReturn must fail at execution guard.
       expect(
@@ -6896,7 +6988,7 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
       expect(humanExecute).not.toHaveBeenCalled();
 
       // Turn 3: next human turn (lease returns to delegationActive: false).
-      await pushLease({
+      await pushLease(owner.agent, {
         team: activeTeamEpoch,
         subagent: activeSubagentEpoch,
         delegationActive: false,
@@ -6927,11 +7019,12 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
       expect(turn3OutboundNames).toContain(DEntryDelegationToolName);
       expect(turn3OutboundNames).toContain(subagentTool.name);
       expect(turn3OutboundNames).toContain(memoryTool.name);
+      expect(headerNames()).toEqual(turn1HeaderNames);
 
       // Turn 4: real Team revocation before a teamReturn crops Team immediately.
       const beforeRevokeSeq = owner.agent.session.seq;
       activeTeamEpoch = null;
-      await pushLease({
+      await pushLease(owner.agent, {
         team: null,
         subagent: null,
         returnSubagent: activeSubagentEpoch,
@@ -6986,4 +7079,4 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
     await ctx.fiber.dispose();
     await rm(path, { recursive: true, force: true });
   }
-}, 20_000);
+}

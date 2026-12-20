@@ -2835,6 +2835,30 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         }),
       );
 
+      const otherAccount = await setup();
+      const otherAccountChild = await db.begin((tx) =>
+        pinDEntryEmployeeSession(tx, {
+          ...otherAccount.root,
+          nativeSessionId: randomUUID(),
+          parentNativeSessionId: otherAccount.root.nativeSessionId,
+          preset: otherAccount.root.preset,
+        }),
+      );
+      const historyLogin = await createSession(personId);
+      const disclosure = {
+        sourceNativeSessionId: directChild.nativeSessionId,
+        proofs: [{ liveLoginIds: [historyLogin.id] }],
+      };
+      const historyRecord = (seq: number, secret: string) => ({
+        type: 'event',
+        event: { seq, time: 1, type: 'assistant/message', data: { secret } },
+      });
+      const protectedPage = {
+        records: [historyRecord(1, 'CHILD_SECRET_HISTORY')],
+        hasMore: false,
+      };
+      const followFrames = new Map<string, object>();
+      const revokeFollow = deferred<void>();
       const stop = new AbortController();
       const guestInvocations: { endpoint: string; args: unknown }[] = [];
       const guestStreams: { endpoint: string; args: unknown }[] = [];
@@ -2893,16 +2917,25 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   active: AbortSignal,
                 ) {
                   guestInvocations.push(call);
+                  const args = call.args as {
+                    frameId?: string;
+                    request?: {
+                      sessionId?: string;
+                      address?: { childSessionId?: string };
+                    };
+                  };
+                  const requestSession =
+                    args.request?.address?.childSessionId ??
+                    args.request?.sessionId;
+                  const protectedChild =
+                    requestSession === directChild.nativeSessionId;
                   if (call.endpoint === 'allrice/follow-publication') {
+                    const frame = followFrames.get(args.frameId!);
+                    if (!frame) throw Error('Unrecognized fixture frame');
+                    followFrames.delete(args.frameId!);
                     return {
                       endpoint: call.endpoint,
-                      value: {
-                        validForMs: 1000,
-                        value: {
-                          type: 'snapshot',
-                          events: ['CHILD_FOLLOW_FRAME'],
-                        },
-                      },
+                      value: { validForMs: 1000, ...frame },
                       attachments: [],
                     };
                   }
@@ -2912,8 +2945,17 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       value: {
                         kind: 'sequenced',
                         asOfSeq: 1,
-                        values: { title: 'Child Title' },
+                        values: {
+                          title: 'Child Title',
+                          todos: ['CHILD_SECRET_PROJECTION'],
+                        },
                       },
+                      ...(protectedChild && {
+                        modelDisclosure: {
+                          ...disclosure,
+                          projections: [[['todos'], 0]],
+                        },
+                      }),
                       attachments: [],
                     };
                   }
@@ -2930,7 +2972,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   }
                   return {
                     endpoint: call.endpoint,
-                    value: childPagePayload,
+                    value: protectedChild ? protectedPage : childPagePayload,
+                    ...(protectedChild && {
+                      modelDisclosure: { ...disclosure, records: [[1, 0]] },
+                    }),
                     attachments: [],
                   };
                 },
@@ -2940,10 +2985,43 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   scopeId: string;
                 }) {
                   guestStreams.push(call);
-                  yield {
-                    scopeId: call.scopeId,
-                    value: { allriceFollowFrame: randomUUID() },
+                  const { request } = call.args as {
+                    request: { address: { childSessionId: string } };
                   };
+                  const frame = (value: unknown, history?: object) => {
+                    const id = randomUUID();
+                    followFrames.set(id, { value, history });
+                    return {
+                      scopeId: call.scopeId,
+                      value: { allriceFollowFrame: id },
+                    };
+                  };
+                  if (
+                    request.address.childSessionId !==
+                    directChild.nativeSessionId
+                  ) {
+                    yield frame({
+                      type: 'snapshot',
+                      events: ['CHILD_FOLLOW_FRAME'],
+                    });
+                    return;
+                  }
+                  yield frame(
+                    {
+                      type: 'snapshot',
+                      records: [historyRecord(1, 'CHILD_FOLLOW_SNAPSHOT')],
+                    },
+                    { ...disclosure, records: [[1, 0]] },
+                  );
+                  yield frame(historyRecord(2, 'CHILD_FOLLOW_INCREMENT'), {
+                    ...disclosure,
+                    frame: 0,
+                  });
+                  await revokeFollow.promise;
+                  yield frame(historyRecord(3, 'CHILD_FOLLOW_REVOKED'), {
+                    ...disclosure,
+                    frame: 0,
+                  });
                 },
                 async *stream() {},
               };
@@ -3106,6 +3184,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       process.env.ALLRICE_WORKER_INTERNAL_URL = origin;
 
       let beforeBrowserWrite: (() => Promise<void>) | undefined;
+      let beforeFollowWrite: (() => Promise<void>) | undefined;
       let webWrites = 0;
       const webServer = new AllRiceHttpServer((request, response) => {
         const url = new URL(request.url!, 'http://' + request.headers.host);
@@ -3147,10 +3226,15 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               async (scope, token, active, write) => {
                 active.throwIfAborted();
                 await beforeBrowserWrite?.();
-                await publishDEntryAccountOutput(scope, token, active, () => {
-                  webWrites++;
-                  write();
-                });
+                await publishDEntryAccountOutput(
+                  scope,
+                  token,
+                  active,
+                  (visibility) => {
+                    webWrites++;
+                    write(visibility);
+                  },
+                );
               },
             ),
           )
@@ -3166,12 +3250,18 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         port: webPort,
         probe: async () => new Response(null, { status: 204 }),
         publishAccount: async (scope, token, active, write) =>
-          stage.run('web', () =>
-            publishDEntryAccountOutput(scope, token, active, () => {
-              webWrites++;
-              write();
-            }),
-          ),
+          stage.run('web', async () => {
+            if (scope.modelDisclosure) await beforeFollowWrite?.();
+            return publishDEntryAccountOutput(
+              scope,
+              token,
+              active,
+              (visibility) => {
+                webWrites++;
+                write(visibility);
+              },
+            );
+          }),
       });
       webServer.dEntryNativeGateway = webGateway;
       webServer.on('upgrade', (_req, sock) => sock.destroy());
@@ -3222,11 +3312,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }),
         });
         const header = res.headers.get(accountPublicationHeader);
-        const proof = header
-          ? DEntryAccountPublicationSchema.parse(
-              JSON.parse(Buffer.from(header, 'base64url').toString('utf8')),
-            )
-          : undefined;
+        const proof = DEntryAccountPublicationSchema.parse(
+          header === 'history'
+            ? (await res.clone().json()).publication
+            : JSON.parse(
+                Buffer.from(header ?? '', 'base64url').toString('utf8'),
+              ),
+        );
         return { res, proof };
       };
 
@@ -3258,7 +3350,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(webRes.status, await webRes.clone().text()).toBe(200);
           expect(webWrites).toBeGreaterThan(writesBefore);
           expect(await webRes.json()).toMatchObject({
-            result: { ok: true, value: childPagePayload },
+            result: {
+              ok: true,
+              value:
+                child === directChild.nativeSessionId
+                  ? protectedPage
+                  : childPagePayload,
+            },
           });
           expect(
             statements.filter(({ query }) =>
@@ -3283,7 +3381,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(directRes.status).toBe(200);
           expect(proof?.sources).toHaveLength(1);
           expect(proof?.sources[0]!.nativeSessionId).toBe(root.nativeSessionId);
-          expect(proof?.sources[0]!.threadId).toBe(root.threadId);
+          expect(proof.sources[0]!.threadId).toBe(root.threadId);
+          if (child === directChild.nativeSessionId) {
+            expect(proof.sources[0]!.directSubagentIds).toEqual([child]);
+            expect(proof.modelDisclosure).toMatchObject(disclosure);
+          } else {
+            expect(proof.sources[0]!.directSubagentIds).toBeUndefined();
+            expect(proof.modelDisclosure).toBeUndefined();
+          }
         }
 
         // 2. Remaining child HTTP read endpoints through REAL Web gateway:
@@ -3303,7 +3408,15 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
         expect(projRes.status, await projRes.clone().text()).toBe(200);
         expect(await projRes.json()).toMatchObject({
-          result: { ok: true, value: { values: { title: 'Child Title' } } },
+          result: {
+            ok: true,
+            value: {
+              values: {
+                title: 'Child Title',
+                todos: ['CHILD_SECRET_PROJECTION'],
+              },
+            },
+          },
         });
         const skillsRes = await webRpcPost('skills/list', {
           request: { sessionId: directChild.nativeSessionId },
@@ -3376,7 +3489,11 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   (frame) =>
                     frame.type === 'item' &&
                     frame.streamId === streamId &&
-                    JSON.stringify(frame).includes('CHILD_FOLLOW_FRAME'),
+                    JSON.stringify(frame).includes(
+                      child === directChild.nativeSessionId
+                        ? 'CHILD_FOLLOW_SNAPSHOT'
+                        : 'CHILD_FOLLOW_FRAME',
+                    ),
                 ),
               ).toBe(true),
             { timeout: 5_000 },
@@ -3385,10 +3502,48 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             allriceFollowPublication: true,
           });
         }
-        expect(webWrites).toBeGreaterThanOrEqual(writesBeforeMux + 2);
+        const directFollowItems = () =>
+          browserFrames.filter(
+            (frame) =>
+              frame.type === 'item' && frame.streamId === 'child-follow-direct',
+          );
+        await vi.waitFor(() =>
+          expect(JSON.stringify(directFollowItems())).toContain(
+            'CHILD_FOLLOW_INCREMENT',
+          ),
+        );
+        beforeFollowWrite = async () => {
+          beforeFollowWrite = undefined;
+          await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${historyLogin.id}`;
+        };
+        revokeFollow.resolve();
+        await vi.waitFor(() => expect(directFollowItems()).toHaveLength(3));
+        expect(directFollowItems().at(-1)).toMatchObject({
+          value: {
+            event: { seq: 3, type: 'plugin:allrice/history-unavailable' },
+          },
+        });
+        expect(JSON.stringify(browserFrames)).not.toContain(
+          'CHILD_FOLLOW_REVOKED',
+        );
+        expect(webWrites).toBeGreaterThanOrEqual(writesBeforeMux + 4);
         const browserWsClosed = once(browserWs, 'close');
         browserWs.close();
         await browserWsClosed;
+
+        // The disclosure login is independent of the viewer login. Check the
+        // same revoked proof on the projection path under the final Web lock.
+        const hiddenProjection = await webRpcPost('session/projections', {
+          request: { sessionId: directChild.nativeSessionId },
+        });
+        expect(hiddenProjection.status).toBe(200);
+        expect(await hiddenProjection.json()).toMatchObject({
+          result: {
+            ok: true,
+            value: { values: { title: 'Child Title', todos: null } },
+          },
+        });
+        await db`update allrice_sessions set revoked_at=null where id=${historyLogin.id}`;
 
         // 4. Negative cases: wrong parent, cross-workspace child, ALL 5 write methods
         //    rejected BEFORE touching Guest!
@@ -3423,6 +3578,20 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             })
           ).status,
         ).toBe(404);
+        const foreignAccount = await webRpcPost('session/events', {
+          request: {
+            address: {
+              kind: 'subagent',
+              childSessionId: otherAccountChild.nativeSessionId,
+              parentSessionId: otherAccount.root.nativeSessionId,
+              mode: 'one-shot',
+            },
+          },
+        });
+        expect(foreignAccount.status).toBe(404);
+        expect(await foreignAccount.text()).not.toContain(
+          'CHILD_SECRET_HISTORY',
+        );
         for (const [writeMethod, writeReq] of [
           [
             'session/prompt',
@@ -3525,6 +3694,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           'CHILD_SECRET_HISTORY',
         );
       } finally {
+        revokeFollow.resolve();
         stop.abort();
         if (previousWorkerUrl === undefined)
           delete process.env.ALLRICE_WORKER_INTERNAL_URL;
