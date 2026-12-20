@@ -1,8 +1,11 @@
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import type { Context } from '@deepseek-ai/cordis';
-import type { ToolSchema } from '@deepseek-ai/dsh-llm';
-import type SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import type { GenerateOptions, ToolSchema } from '@deepseek-ai/dsh-llm';
+import type {
+  default as SystemPrompt,
+  joinContextSections,
+} from '@deepseek-ai/dsh-system-prompt';
 import type { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import type { ToolDefinition, ToolsService } from '@deepseek-ai/dsh-tools';
 
@@ -25,7 +28,10 @@ export function refreshAccountPromptToolStep(
   step: ToolStep,
   definitions: readonly ToolDefinition[],
 ) {
-  if (!definitions.some((definition) => !step.declares(definition))) return;
+  if (!definitions.some((definition) => !step.declares(definition))) {
+    refreshedSteps.delete(step);
+    return;
+  }
   const declared = new Map(step.declarations.map((tool) => [tool.name, tool]));
   for (const definition of definitions)
     declared.set(definition.name, definition);
@@ -137,13 +143,100 @@ export function accountSystemPrompt(
   };
 }
 
+const retiredSections = new Map<
+  string,
+  Parameters<SystemPrompt['getSectionOrder']>[0]
+>([
+  ['harness:identity', 'HARNESS_IDENTITY'],
+  ['harness:source', 'HARNESS_SOURCE'],
+  ['app:web-surface', 'WEB_SURFACE'],
+]);
+
+/** Retained RC.4 journals can still have the upstream blocks in their
+ * additive history. Remove only those attributed sections at model egress. */
+export function withoutLegacyHarnessPrompt(
+  request: GenerateOptions,
+  join: typeof joinContextSections,
+): GenerateOptions {
+  let changed = false;
+  const messages = request.messages.map(
+    (message): GenerateOptions['messages'][number] => {
+      if (
+        message.role === 'system' &&
+        message.source.kind === 'system-prompt' &&
+        message.source.sections
+      ) {
+        const removed = new Set<number>();
+        const sections = message.source.sections.filter((section) => {
+          if (!retiredSections.has(section.name)) return true;
+          if (section.state === 'active') removed.add(section.contentIndex);
+          for (const index of section.noticeIndex ?? []) removed.add(index);
+          return false;
+        });
+        if (sections.length === message.source.sections.length) return message;
+        changed = true;
+        return {
+          ...message,
+          content: message.content.map((block, index) =>
+            removed.has(index) ? { type: 'text', text: '' } : block,
+          ),
+          source: { ...message.source, sections },
+        };
+      }
+      if (
+        message.role === 'user' &&
+        message.id !== undefined &&
+        message.source.kind === 'runtime-context' &&
+        message.source.form === 'snapshot'
+      ) {
+        const sections = message.source.sections.filter(
+          ({ name }) => !retiredSections.has(name),
+        );
+        if (sections.length === message.source.sections.length) return message;
+        changed = true;
+        return {
+          ...message,
+          content: [{ type: 'text', text: join(sections) }],
+          source: { ...message.source, sections },
+        };
+      }
+      return message;
+    },
+  );
+  return changed ? { ...request, messages } : request;
+}
+
 export const inject = ['sessionProjections'];
 
 /** Load the native plugin from the exact Guest CLI installation. */
 export async function apply(
   ctx: Context,
-  config: { cliPath: string; prompt: PromptConfig },
+  config:
+    | { cliPath: string; prompt: PromptConfig }
+    | { employeePersonaGuidance: string },
 ) {
+  if ('employeePersonaGuidance' in config) {
+    await ctx.inject(['systemPrompt'], (scope) => {
+      const prompt = scope.systemPrompt;
+      prompt.section({
+        name: 'allrice:employee-persona-guidance',
+        order: prompt.getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX'),
+        text: `Employee persona takes priority over conversation history. ${config.employeePersonaGuidance}`,
+        interpolate: false,
+      });
+      // Empty replacements retire upstream instructions in a retained session
+      // without adding a system block to a fresh employee session.
+      for (const [name, order] of retiredSections) {
+        prompt.section({
+          name,
+          order: prompt.getSectionOrder(order),
+          text: '',
+          replacement: '',
+        });
+      }
+    });
+    return;
+  }
   const cli = createRequire(config.cliPath);
   const sdk = createRequire(
     cli.resolve('@deepseek-ai/dsh-sdk-minimal/package.json'),

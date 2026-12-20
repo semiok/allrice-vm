@@ -61,9 +61,13 @@ import {
   accountModelReadFailureHeader,
 } from '../account-capabilities/model-wire.js';
 import { readAccountModelForGuest } from '../account-model-selection.js';
+import { accountDelegationRolledBack } from '../account-capabilities/guest-control.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 
-import type { AccountHostDelegate } from './delegation.js';
+import {
+  AccountDelegationAdmissionRetry,
+  type AccountHostDelegate,
+} from './delegation.js';
 import type { AccountHostNative } from './native.js';
 import {
   logBrandMediaAiFailure,
@@ -1307,6 +1311,19 @@ export function createAccountHostCapabilityHandler(
         // Team list queues its reply synchronously under the roster locks.
         if (request.operation !== 'list') publish(receipt);
       } catch (error) {
+        if (
+          error instanceof AccountDelegationAdmissionRetry &&
+          !response.headersSent
+        ) {
+          active.throwIfAborted();
+          if (!response.destroyed && !response.writableEnded)
+            response
+              .writeHead(503, {
+                'x-allrice-account-retry': accountDelegationRolledBack,
+              })
+              .end();
+          return;
+        }
         console.warn('[person-vm] delegation control refused', {
           stage: request.operation === 'list' ? 'roster' : 'admission',
           reason:

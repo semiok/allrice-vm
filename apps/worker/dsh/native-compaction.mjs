@@ -4,6 +4,154 @@ import { isDeepStrictEqual } from 'node:util';
 
 const DEFERRED_AUTOMATION_COMPACTION_CODE =
   'ALLRICE_DEFERRED_AUTOMATION_COMPACTION';
+const deferredAutomationCompaction = Symbol.for(
+  'allrice.deferred-automation-compaction',
+);
+
+class DeferredAutomationCompaction extends Error {
+  constructor(pending) {
+    super('Deferred pre-step compaction until durable turn input is recorded');
+    this[deferredAutomationCompaction] = pending;
+  }
+}
+
+function allowDeferredSwitch(ctx) {
+  return ctx.extend({
+    on(name, listener, options) {
+      if (name !== 'agent/pre-step') return ctx.on(name, listener, options);
+      // Wrap only the native pressure listener. Its switch error is fatal
+      // before entry, so let this exact deferral reach the durable input.
+      return ctx.on(
+        name,
+        async (input, next) => {
+          let entered = false;
+          try {
+            return await listener(input, () => {
+              entered = true;
+              return next();
+            });
+          } catch (error) {
+            const pending = error?.cause?.[deferredAutomationCompaction];
+            if (
+              entered ||
+              error?.failure?.code !== 'MODEL_SWITCH_COMPACTION_FAILED' ||
+              pending?.turn !== input.turn ||
+              pending.sessionId !== input.agent.id
+            )
+              throw error;
+            input.signal.throwIfAborted();
+            pending.switched = true;
+            return next();
+          }
+        },
+        options,
+      );
+    },
+  });
+}
+
+function hasSummaryTarget(config, agent) {
+  const { modelPolicies, summarizationProvider } = config;
+  if (
+    !modelPolicies.some((policy) => policy.summarizationProvider !== undefined)
+  )
+    return Boolean(summarizationProvider);
+  const answered = agent.session
+    .snapshotEvents()
+    .findLast(({ type }) => type === 'assistant/message')?.data.message.source;
+  const conversation =
+    answered ?? agent.session.requestHeader()?.config ?? agent.options;
+  const policy = modelPolicies.find(
+    ({ provider, model }) =>
+      provider === conversation.provider && model === conversation.model,
+  );
+  return Boolean(policy?.summarizationProvider ?? summarizationProvider);
+}
+
+export function accountCompactionEngine(Native) {
+  return class AccountCompaction extends Native {
+    constructor(ctx, config) {
+      super(allowDeferredSwitch(ctx), config);
+    }
+
+    async assertDeferredSwitchPressure(agent, beforeInput, signal) {
+      const { session } = agent;
+      const header = session.requestHeader();
+      const { provider, model, maxTokens } = header.config;
+      const policy = this.config.modelPolicies.find(
+        (target) => target.provider === provider && target.model === model,
+      );
+      const info = await this.ctx.llm.resolveModelInfo(provider, model, signal);
+      signal.throwIfAborted();
+      const window = info.context?.contextWindow;
+      const pressureBudget =
+        window -
+        (maxTokens ?? info.defaultMaxTokens ?? 0) -
+        (policy?.headroomTokens ?? this.config.headroomTokens);
+      const threshold = Math.floor(
+        Math.min(
+          window * (policy?.thresholdRatio ?? this.config.thresholdRatio),
+          pressureBudget,
+        ),
+      );
+      // Native switch pressure prices history before adding turn input.
+      // Price the same history once the deferred checkpoint is present.
+      const measured = this.ctx.tokenMeter.measure(session, header);
+      let historicalTokens = measured.totalTokens;
+      for (const { seq, tokens } of measured.nodes) {
+        if (seq <= beforeInput) continue;
+        const event = session.eventAt(seq);
+        if (
+          event?.type === 'user/message' &&
+          event.data.source.kind !== 'compact-checkpoint'
+        )
+          historicalTokens -= tokens;
+      }
+      if (!(threshold > 0) || historicalTokens >= threshold)
+        throw Error(
+          `Deferred model switch history exceeds the compaction threshold (${historicalTokens} >= ${threshold} tokens)`,
+        );
+    }
+
+    async summarize(input, agent, signal) {
+      const selected = agent.model.current();
+      if (
+        !signal ||
+        agent.status !== 'running' ||
+        !selected ||
+        hasSummaryTarget(this.config, agent)
+      )
+        return super.summarize(input, agent, signal);
+
+      // The current turn's admitted selection is the ordinary route this
+      // Guest can prove. Keep explicit maintenance configuration with DSH.
+      // Bind this exchange to the native one-shot so the same envelope is
+      // used in adapter preparation and the durable compaction result.
+      const active = globalThis.AbortSignal.any([signal]);
+      const stop = this.ctx.on(
+        'llm/stream',
+        (request, next) => {
+          if (
+            request.signal === active &&
+            request.sessionId === agent.id &&
+            request.purpose === 'compaction'
+          ) {
+            active.throwIfAborted();
+            request.provider = selected.provider;
+            request.model = selected.model;
+          }
+          return next();
+        },
+        { global: true, prepend: true },
+      );
+      try {
+        return await super.summarize(input, agent, active);
+      } finally {
+        stop();
+      }
+    }
+  };
+}
 
 function extractPreTurnCompactionRange(session, messages) {
   const surfaceNodes = session.surface?.nodes;
@@ -70,6 +218,23 @@ function resolveDeferredCompactionSpan(session, pending, turn) {
   return { start: surfaceNodes[startIdx], end: surfaceNodes[endIdx] };
 }
 
+function uncompletedSwitch(session, selection) {
+  const matches = (route) =>
+    route.provider === selection.provider && route.model === selection.model;
+  const routed = session.requestHeader()?.config;
+  if (!routed || !matches(routed)) return false;
+  // An RC.4 request header outlives abort, stream failure and cold reopen.
+  // It records the proposal. Look for a same-route answer or a prior route.
+  for (let seq = session.seq - 1; seq >= 0; seq--) {
+    const event = session.eventAt(seq);
+    if (event?.type === 'assistant/message' && !event.data.interrupted)
+      return !matches(event.data.message.source);
+    if (event?.type === 'request/header' && !matches(event.data.header.config))
+      return true;
+  }
+  return false;
+}
+
 /** Defer pre-step pressure compaction for Goal and Schedule (including mixed
  * human+schedule) turns until after DSH appends the durable turn user/message,
  * then execute compaction via DSH's public agent/request-error retry loop so
@@ -84,6 +249,33 @@ export function installDeferredAutomationCompaction(
 ) {
   const deferred = new WeakMap();
   const activeAssistantTurn = new WeakMap();
+  function compactionFor(agent) {
+    const compaction =
+      scope.get('agentPresets')?.serviceFor(agent, 'compaction') ??
+      scope.get('compaction');
+    if (!compaction) throw Error('The active agent has no compaction service');
+    return compaction;
+  }
+  const stopPreStep = scope.on(
+    'agent/pre-step',
+    async ({ agent, modelSelection, signal, turn }, next) => {
+      const session = original(agent.session);
+      const retryingSwitch = uncompletedSwitch(session, modelSelection);
+      const decision = await next();
+      if (!retryingSwitch || decision.kind === 'reject') return decision;
+      signal.throwIfAborted();
+      const pending = deferred.get(session);
+      if (pending?.turn === turn) pending.switched = true;
+      else
+        await compactionFor(agent).assertDeferredSwitchPressure(
+          agent,
+          session.seq - 1,
+          signal,
+        );
+      return decision;
+    },
+    { global: true, prepend: true },
+  );
   const stopAssistantStream = scope.on(
     'agent/assistant-stream',
     ({ agent, frame }) => {
@@ -131,15 +323,20 @@ export function installDeferredAutomationCompaction(
         compactionOpenings.get(session)?.turn === turn
       ) {
         const range = extractPreTurnCompactionRange(session, request.messages);
-        if (range) deferred.set(session, { turn, ...range });
+        const pending = range && {
+          turn,
+          sessionId: session.id,
+          beforeInput: session.seq - 1,
+          ...range,
+          switched: false,
+        };
+        if (pending) deferred.set(session, pending);
         else
           scope.logger?.warn?.(
             'Deferred automation compaction skipped: pre-turn compaction range unavailable',
             { turn },
           );
-        throw Error(
-          'Deferred pre-step compaction until durable turn input is recorded',
-        );
+        throw new DeferredAutomationCompaction(pending);
       }
       if (
         !request.purpose &&
@@ -179,30 +376,30 @@ export function installDeferredAutomationCompaction(
         ? globalThis.AbortSignal.any([reqSignal, lifetime])
         : lifetime;
       if (active.aborted) return undefined;
-      const compaction = scope.get?.('compaction');
-      const origin =
-        compaction &&
-        (await observePromptOrigins(
-          scope,
-          session,
-          session.seq - 1,
-          turn,
-          'compaction',
-          delegations,
-          active,
-          canCompactBeforeStep,
-        ));
+      const compaction = compactionFor(agent);
+      const origin = await observePromptOrigins(
+        scope,
+        session,
+        session.seq - 1,
+        turn,
+        'compaction',
+        delegations,
+        active,
+        canCompactBeforeStep,
+      );
       const span = resolveDeferredCompactionSpan(session, pending, turn);
-      if (
-        compaction &&
-        origin &&
-        (origin.goal || origin.scheduled?.length) &&
-        span
-      ) {
+      if (origin && (origin.goal || origin.scheduled?.length) && span) {
         try {
           await compaction.compactRegion(span.start, span.end, agent, active);
+          if (pending.switched)
+            await compaction.assertDeferredSwitchPressure(
+              agent,
+              pending.beforeInput,
+              active,
+            );
         } catch (error) {
           if (active.aborted) return undefined;
+          if (pending.switched) throw error;
           scope.logger?.warn?.(
             'Deferred automation compaction failed; continuing the turn',
             {
@@ -210,13 +407,17 @@ export function installDeferredAutomationCompaction(
             },
           );
         }
-      }
+      } else if (pending.switched)
+        throw Error(
+          'Deferred model switch lost its durable input or compaction span',
+        );
       if (active.aborted) return undefined;
       return { kind: 'retry' };
     },
     { global: true, prepend: true },
   );
   return () => {
+    stopPreStep();
     stopAssistantStream();
     stopEvents();
     stopDisposed();

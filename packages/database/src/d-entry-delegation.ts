@@ -228,73 +228,133 @@ export function dEntryDelegationDeliveryIds(
   return { requestId, operationId };
 }
 
-/** Only a genuine human turn on the issuing generation can submit work. The
- * accepted task subsequently lives under the recipient and the original login.
- * Takes FOR SHARE on allrice_d_entry_task_queue; callers that also take
- * blocking locks on person_virtual_machines, allrice_d_entry_account_hosts, or
- * allrice_d_entry_task_quotas in the same transaction must acquire them first
- * in canonical order: VM -> Host -> Quotas -> Queue. */
+/** Locate the human issuer without a Queue lock. Hold its current login and
+ * both eligible roots before callers take the Quota and Queue locks. */
+export async function prepareDEntryDelegationIssuer(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  input: DEntryDelegationOrigin,
+  recipient?: DEntryEmployeeSessionBinding,
+) {
+  const origin = DEntryDelegationOriginSchema.parse(input);
+  const deny = () => {
+    throw new DataAccessError('authorization_denied');
+  };
+  const [located] = await tx<{ login_session_id: string }[]>`
+    select login_session_id from allrice_d_entry_task_queue
+    where id=${origin.runId} and native_session_id=${origin.nativeSessionId}
+      and person_id=${host.personId} and organization_id=${host.organizationId}
+      and vm_id=${host.vmId} and source='prompt' and state='running'`;
+  if (!located) return deny();
+  const native = await readDEntryEmployeeSessionOrigin(
+    { ...host, nativeSessionId: origin.nativeSessionId },
+    tx,
+  );
+  if (!native || native.binding.parentNativeSessionId !== null) return deny();
+  const binding = native.binding;
+  if (recipient?.employeeInstanceId === binding.employeeInstanceId)
+    return deny();
+  const context: RequestContext & { sessionId: string } = {
+    actor: { type: 'user', id: host.personId },
+    requestId: origin.runId,
+    sessionId: located.login_session_id,
+    organizationId: host.organizationId,
+    workspaceId: binding.workspaceId,
+    memberships: [],
+    authenticatedAt: new Date().toISOString(),
+  };
+  const roots = recipient ? [binding, recipient] : [binding];
+  const workspaceIds = [...new Set(roots.map((root) => root.workspaceId))];
+  // Pin the same principal rows in writer order for both workspaces at once.
+  const [principal] = await tx`
+    with organization as materialized (
+      select id from allrice_organizations where id=${host.organizationId}
+        and archived_at is null for share nowait
+    ), workspace as materialized (
+      select w.id from organization o join allrice_workspaces w on w.organization_id=o.id
+      where w.id=any(${workspaceIds}::uuid[]) and w.archived_at is null
+      order by w.id for share of w nowait
+    ), person as materialized (
+      select u.id from allrice_users u where u.id=${host.personId} and u.status='active'
+        and (select count(*) from workspace)=${workspaceIds.length} for share of u nowait
+    ), login as materialized (
+      select s.id from person u join allrice_sessions s on s.user_id=u.id
+      where s.id=${context.sessionId} and s.revoked_at is null
+        and s.expires_at>clock_timestamp() for share of s nowait
+    ), memberships as materialized (
+      select m.workspace_id from login, allrice_memberships m
+      where m.organization_id=${host.organizationId} and m.user_id=${host.personId}
+        and m.active and m.role in ('admin','member')
+        and (m.workspace_id is null or m.workspace_id=any(${workspaceIds}::uuid[]))
+      order by m.id for share of m nowait
+    )
+    select login.id from login where (select count(*) from workspace w where exists (
+      select from memberships m where m.workspace_id is null or m.workspace_id=w.id
+    ))=${workspaceIds.length}`;
+  if (!principal) return deny();
+  await lockDEntryDelegationPublicationSources(
+    tx,
+    { ...host, workspaceId: binding.workspaceId },
+    roots.map((root) => ({
+      delegationWorkspaceId: root.workspaceId,
+      employeeInstanceId: root.employeeInstanceId,
+      threadId: root.threadId,
+      nativeSessionId: root.nativeSessionId,
+      nativeWorkspaceId: root.nativeWorkspaceId,
+    })),
+    workspaceIds,
+    false,
+  );
+
+  return {
+    context,
+    binding,
+    async lockQueue() {
+      // Take a fresh snapshot after acquiring the Quota lock. The initial
+      // lookup conveys no authority to act on a cancelled/replaced Run.
+      const [row] = await tx`
+        select q.id from allrice_d_entry_task_queue q
+        join allrice_d_entry_business_run_origins b on b.run_id=q.id
+        join allrice_runs r on r.id=q.id
+        join allrice_sessions login on login.id=q.login_session_id
+          and login.user_id=q.person_id and login.revoked_at is null
+          and login.expires_at>clock_timestamp()
+        where q.id=${origin.runId} and q.native_session_id=${binding.nativeSessionId}
+          and q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+          and q.vm_id=${host.vmId} and q.source='prompt'
+          and q.workspace_id=${binding.workspaceId} and q.thread_id=${binding.threadId}
+          and q.employee_instance_id=${binding.employeeInstanceId}
+          and q.login_session_id=${context.sessionId}
+          and q.native_message_id is not null and q.state='running' and r.state='running'
+          and q.claim_generation=${host.generation} and q.native_generation=${host.generation}
+          and q.claim_instance_id=${host.instanceId} and q.claim_epoch=${host.leaseEpoch}
+          and r.organization_id=q.organization_id and r.owner_id=q.person_id
+          and r.workspace_id=q.workspace_id
+          and b.origin->'source'->>'kind'='human'
+          and b.origin->'source'->>'loginSessionId'=q.login_session_id::text
+          and b.origin->'employee'->>'rootNativeSessionId'=q.native_session_id
+          and b.origin->'employee'->'session'->>'employeeInstanceId'=q.employee_instance_id::text
+          and b.origin->'employee'->'session'->>'threadId'=q.thread_id::text
+        for share of q,r,b nowait`;
+      if (!row) return deny();
+    },
+  };
+}
+
+/** The caller has pinned VM/Host (and Quota when it needs it) before it takes
+ * the issuing Queue lock. */
 export async function requireDEntryDelegationIssuer(
   tx: TransactionSql,
   host: DEntryAccountHostKey,
   input: DEntryDelegationOrigin,
 ) {
-  const origin = DEntryDelegationOriginSchema.parse(input);
-  const [row] = await tx<{ workspace_id: string; login_session_id: string }[]>`
-    select q.workspace_id, q.login_session_id
-    from allrice_d_entry_task_queue q
-    join allrice_d_entry_business_run_origins b on b.run_id=q.id
-    join allrice_runs r on r.id=q.id
-    join allrice_chat_sessions s on s.id=q.thread_id
-    join allrice_employee_instances i on i.id=q.employee_instance_id
-    join allrice_employee_assignments a on a.id=i.assignment_id
-    join allrice_employees e on e.id=a.employee_id
-    where q.id=${origin.runId} and q.native_session_id=${origin.nativeSessionId}
-      and q.person_id=${host.personId} and q.organization_id=${host.organizationId}
-      and q.vm_id=${host.vmId} and q.source='prompt'
-      and q.native_message_id is not null
-      and q.state='running' and r.state='running'
-        and q.claim_generation=${host.generation} and q.native_generation=${host.generation}
-        and q.claim_instance_id=${host.instanceId} and q.claim_epoch=${host.leaseEpoch}
-      and i.owner_id=q.person_id and i.organization_id=q.organization_id
-      and i.workspace_id=q.workspace_id and i.archived_at is null
-      and a.user_id=q.person_id and a.organization_id=q.organization_id
-      and a.workspace_id=q.workspace_id and a.active
-      and e.organization_id=q.organization_id and e.workspace_id=q.workspace_id and e.status='active'
-      and r.organization_id=q.organization_id and r.owner_id=q.person_id
-      and r.workspace_id=q.workspace_id
-      and s.organization_id=q.organization_id and s.workspace_id=q.workspace_id
-      and s.owner_id=q.person_id and s.employee_instance_id=q.employee_instance_id
-      and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
-      and b.origin->'source'->>'kind'='human'
-      and b.origin->'source'->>'loginSessionId'=q.login_session_id::text
-      and b.origin->'employee'->>'rootNativeSessionId'=q.native_session_id
-      and b.origin->'employee'->'session'->>'employeeInstanceId'=q.employee_instance_id::text
-      and b.origin->'employee'->'session'->>'threadId'=q.thread_id::text
-    for share of q,r,b,s,i,a,e`;
-  if (!row) throw new DataAccessError('authorization_denied');
-  const context: RequestContext = {
-    actor: { type: 'user', id: host.personId },
-    requestId: origin.runId,
-    sessionId: row.login_session_id,
-    organizationId: host.organizationId,
-    workspaceId: row.workspace_id,
-    memberships: [],
-    authenticatedAt: new Date().toISOString(),
-  };
-  const native = await readDEntryEmployeeSessionOrigin(
-    { ...host, nativeSessionId: origin.nativeSessionId },
+  const { context, binding, lockQueue } = await prepareDEntryDelegationIssuer(
     tx,
+    host,
+    input,
   );
-  if (
-    !native ||
-    native.binding.parentNativeSessionId !== null ||
-    native.binding.workspaceId !== row.workspace_id ||
-    !(await readContentPrincipal(context, tx, true))?.writable
-  )
-    throw new DataAccessError('authorization_denied');
-  await getEmployeeInstance(context, native.binding.employeeInstanceId, tx);
-  return { context, binding: native.binding };
+  await lockQueue();
+  return { context, binding };
 }
 
 /** The account directory uses alias s for its chat Session row. */

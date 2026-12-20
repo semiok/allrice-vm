@@ -332,6 +332,10 @@ export async function prepareDEntryAccountThread(
     employeeInstanceId: selection.employeeInstanceId,
   };
   return getDatabase().begin(async (tx) => {
+    if (authorizeDelegation && purpose === undefined) {
+      await tx`set local lock_timeout = '500ms'`;
+      await tx`set local statement_timeout = '1500ms'`;
+    }
     await assertDEntryCutoverAdmission(tx, 'account');
     if (
       !(await readContentPrincipal(scope, tx, 'update_user'))?.writable ||

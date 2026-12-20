@@ -58,7 +58,15 @@ import { z } from 'zod';
 import { z as storageZod } from 'zod-dsh';
 import { describe, expect, it, vi } from 'vitest';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
-import { createAccountGuestTurnReader } from './account-capabilities/guest-control.js';
+import { employeeMemoryPersonaGuidance } from '@allrice/contracts/native-runtime';
+import { apply as applyAccountPrompt } from './account-system-prompt.js';
+import {
+  accountDelegationRolledBack,
+  createAccountGuestDelegationTool,
+  createAccountGuestTurnReader,
+  readAccountGuestTeamGrantReceipt,
+} from './account-capabilities/guest-control.js';
+import { installAccountToolFailureBudget } from './account-tool-failure-budget.js';
 import { accountModelReadFailureHeader } from './account-capabilities/model-wire.js';
 import {
   createGuestTurnContext,
@@ -247,6 +255,186 @@ async function loadAccountTeamLoop(ctx: Context, path: string) {
   await ctx.plugin(LlmRuntime).await();
   await ctx.plugin(AgentLoop, {}).await();
 }
+
+it.each([
+  { fault: 'repeated rollback', successAt: 0, unknown: false, steps: 12 },
+  {
+    fault: 'one success between rollback streaks',
+    successAt: 12,
+    unknown: false,
+    steps: 24,
+  },
+  { fault: 'unknown outcome', successAt: 0, unknown: true, steps: 1 },
+])(
+  'enforces the native Team failure budget for $fault',
+  async ({ successAt, unknown, steps }) => {
+    const path = await mkdtemp(join(tmpdir(), 'allrice-delegate-failure-'));
+    const ctx = new Context();
+    const lifetime = new AbortController();
+    const id = SessionId(randomUUID());
+    const epoch = randomUUID();
+    const rpcId = randomUUID() as SessionRequestId;
+    const human = createUserMessage({
+      source: { kind: 'user', rpcId },
+      content: [{ type: 'text', text: 'Delegate this briefing' }],
+    });
+    let modelRequests = 0;
+    let delegationRequests = 0;
+    try {
+      await loadAccountTeamLoop(ctx, path);
+      provideFixtureSessionQuery(ctx);
+      const budget = installAccountToolFailureBudget(ctx);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_url: unknown, init?: RequestInit) => {
+          const { command } = JSON.parse(String(init?.body));
+          if (command === 'read-session')
+            return Response.json({
+              binding: { nativeSessionId: id, parentNativeSessionId: null },
+              peerEmployeeIds: [],
+            });
+          expect(command).toBe('delegate');
+          delegationRequests++;
+          if (unknown) return new Response(null, { status: 502 });
+          if (delegationRequests === successAt)
+            return Response.json({
+              delegationId: randomUUID(),
+              state: 'queued',
+            });
+          return new Response(null, {
+            status: 503,
+            headers: { 'x-allrice-account-retry': accountDelegationRolledBack },
+          });
+        }),
+      );
+      const tool = createAccountGuestDelegationTool(
+        ctx,
+        {
+          host: {
+            personId: randomUUID(),
+            organizationId: randomUUID(),
+            vmId: randomUUID(),
+            instanceId: randomUUID(),
+            leaseEpoch: 1,
+            generation: randomUUID(),
+          },
+          reverseOrigin: 'http://fixture.invalid',
+          secret: 'fixture',
+          egressCapability: 'fixture',
+        },
+        lifetime.signal,
+        z,
+        {
+          readOrigin: (root) =>
+            root === id
+              ? {
+                  signal: lifetime.signal,
+                  rootSessionId: id,
+                  requestId: rpcId,
+                  messageId: human.id,
+                  cursor: 0,
+                }
+              : null,
+          assertAgent(agent, binding) {
+            expect(agent.id).toBe(binding.nativeSessionId);
+          },
+        },
+      )(epoch, 1);
+      ctx.tools.register(tool);
+      const args = JSON.stringify({
+        operation: 'delegate',
+        employeeInstanceId: randomUUID(),
+        instructions: 'Prepare a short briefing',
+      });
+      class RepeatingDelegate extends LlmAdapter {
+        override async resolveModel(provider: string, model: string) {
+          return { provider, id: model, name: model };
+        }
+        override async *stream(request: Parameters<LlmAdapter['stream']>[0]) {
+          expect(++modelRequests).toBeLessThanOrEqual(steps);
+          const agent = ctx.agents.get(id)!;
+          const outbound = budget.projectRequest(agent, request, [epoch]);
+          if (modelRequests > 1)
+            expect(outbound.messages.some(({ role }) => role === 'tool')).toBe(
+              true,
+            );
+          const call = ToolCallId(randomUUID());
+          yield {
+            type: 'block-start' as const,
+            index: 0,
+            blockType: 'tool-call' as const,
+          };
+          yield {
+            type: 'tool-call-delta' as const,
+            index: 0,
+            id: call,
+            name: tool.name,
+            argumentsDelta: args,
+          };
+          yield {
+            type: 'block-end' as const,
+            index: 0,
+            block: {
+              type: 'tool-call' as const,
+              id: call,
+              name: tool.name,
+              arguments: args,
+            },
+          };
+          yield {
+            type: 'finish' as const,
+            reason: { kind: 'tool-calls' as const },
+          };
+        }
+      }
+      ctx.llm.registerAdapter(['fixture'], new RepeatingDelegate());
+      const owner = await ctx.agents.create({
+        sessionId: id,
+        agentOptions: { provider: 'fixture', model: 'model' },
+      });
+      try {
+        owner.agent.send(human, 'next-turn', true);
+        await owner.agent.whenIdle();
+        const events = owner.agent.session.snapshotEvents();
+        expect(modelRequests).toBe(steps);
+        expect(delegationRequests).toBe(unknown ? 2 : steps);
+        expect(events.filter(({ type }) => type === 'step/end')).toHaveLength(
+          steps,
+        );
+        expect(
+          events.flatMap((event) =>
+            event.type === 'tool/result' ? [event.data.message.isError] : [],
+          ),
+        ).toEqual(
+          Array.from(
+            { length: steps },
+            (_, index) => !unknown && index + 1 !== successAt,
+          ),
+        );
+        expect(events.at(-1)).toMatchObject({
+          type: 'turn/end',
+          data: {
+            reason: {
+              kind: 'aborted',
+              reason: {
+                reason: unknown
+                  ? 'TOOL_OUTCOME_UNKNOWN'
+                  : 'ACCOUNT_STEP_NO_PROGRESS',
+              },
+            },
+          },
+        });
+      } finally {
+        await owner.dispose();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      lifetime.abort();
+      await ctx.fiber.dispose();
+      await rm(path, { recursive: true, force: true });
+    }
+  },
+);
 
 function fixture(admittedTurns?: true) {
   const { ctx, control } = teamFixture(admittedTurns);
@@ -6470,7 +6658,16 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
   }
 }, 20_000);
 
-it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> human without tool-registry churn while enforcing execution guards and revocation', async () => {
+it.each([
+  { state: 'warm', cold: false },
+  { state: 'cold-resumed', cold: true },
+])(
+  'keeps $state Team return declarations stable without granting execution',
+  checkAccountReturnInventory,
+  20_000,
+);
+
+async function checkAccountReturnInventory({ cold }: { cold: boolean }) {
   const path = await mkdtemp(join(tmpdir(), 'allrice-ant-return-stable-'));
   const ctx = new Context();
   const lifetime = new AbortController();
@@ -6601,7 +6798,17 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
     let leaseController:
       ReadableStreamDefaultController<Uint8Array> | undefined;
     const leaseEncoder = new TextEncoder();
-    const leaseOpened = deferred<void>();
+    let leaseOpened = deferred<void>();
+    const capture = deferred<boolean>();
+    let waitingForColdReturn = false;
+    let preparingColdReturn = false;
+    let shortRead:
+      | {
+          status: 503 | 'timeout';
+          entered: ReturnType<typeof deferred<void>>;
+          reply: ReturnType<typeof deferred<void>>;
+        }
+      | undefined;
     const toolLeases = createAccountToolLeases({
       generation: leaseGeneration,
       z,
@@ -6644,12 +6851,15 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
         });
       },
     });
-    const pushLease = async (frame: {
-      team: string | null;
-      subagent: string | null;
-      delegationActive: boolean;
-      returnSubagent?: string | null;
-    }) => {
+    const pushLease = async (
+      agent: Agent,
+      frame: {
+        team: string | null;
+        subagent: string | null;
+        delegationActive: boolean;
+        returnSubagent?: string | null;
+      },
+    ) => {
       await leaseOpened.promise;
       leaseController!.enqueue(
         leaseEncoder.encode(
@@ -6662,13 +6872,27 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
           }) + '\n',
         ),
       );
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await vi.waitFor(() => {
+        expect(toolLeases.read(agent, 'team')).toMatchObject({
+          epoch: frame.team,
+          blocked: frame.delegationActive,
+        });
+      });
+      await toolLeases.ready(agent, lifetime.signal);
     };
 
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
       admitted: () => new Map([[memoryTool.name, memoryTool]]),
       delegationDepthOf: (agent) => agent.session.header.delegationDepth ?? 0,
-      antCollab: ant,
+      antCollab: {
+        ...ant,
+        // The fixture uses the legacy preference store. The production
+        // admitted-turn path does not mount from that store during idle.
+        async restoreConfiguredTools(agent, signal) {
+          if (!preparingColdReturn)
+            await ant.restoreConfiguredTools(agent, signal);
+        },
+      },
       joinContextSections,
       readToolTurn(sessionId) {
         const agent = ctx.agents.get(sessionId as SessionId);
@@ -6684,7 +6908,7 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
           : toolLeases.read(agent, kind);
       },
       waitForToolLease: async (agent, signal) => {
-        if (!delegationFence.blocks(agent))
+        if (!preparingColdReturn && !delegationFence.blocks(agent))
           await toolLeases.ready(agent, signal);
       },
       readReturnToolLease(agent, kind) {
@@ -6698,8 +6922,32 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
         return toolLeases.read(agent, kind);
       },
       waitForReturnToolLease: async (agent, signal) => {
-        if (delegationFence.returnHistory(agent))
+        if (delegationFence.returnHistory(agent)) {
+          if (shortRead) throw new AccountToolLeaseUnconfirmedError();
           await toolLeases.ready(agent, signal);
+        }
+      },
+      async readReturnTeamEpoch(agent, signal) {
+        const receipt = await readAccountGuestTeamGrantReceipt(
+          {
+            host: {
+              personId: binding.personId,
+              organizationId: binding.organizationId,
+              vmId: binding.vmId,
+              generation: leaseGeneration,
+              instanceId: randomUUID(),
+              leaseEpoch: 1,
+            },
+            reverseOrigin: 'http://fixture.invalid',
+            egressCapability: 'test',
+            secret: 'test',
+          },
+          lifetime.signal,
+          agent.id,
+          signal,
+          z,
+        );
+        return receipt?.epoch ?? null;
       },
       subagents: {
         authority: subagentAuthority,
@@ -6713,12 +6961,53 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
       lifetime: lifetime.signal,
     });
 
+    ctx.on(
+      'system-prompt/assemble',
+      (_assembly, context, next) => {
+        if (
+          waitingForColdReturn &&
+          context.toolStep &&
+          context.toolStep.agent === context.agent
+        ) {
+          waitingForColdReturn = false;
+          capture.resolve(
+            context.toolStep?.declarations.some(
+              ({ name }) => name === DEntryDelegationToolName,
+            ) ?? true,
+          );
+        }
+        return next();
+      },
+      { global: true, prepend: true },
+    );
+
     type ToolCallSpec = { id: ToolCallId; name: string; arguments: string };
     let nextCalls: ToolCallSpec[] | undefined;
     const outboundRequests: GatewayModelInput[] = [];
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (_url: unknown, init?: RequestInit) => {
+      vi.fn(async (url: unknown, init?: RequestInit) => {
+        if (String(url).endsWith('/v1/account-control')) {
+          if (!shortRead) throw Error('Unexpected short return grant read');
+          expect(JSON.parse(String(init?.body))).toMatchObject({
+            command: 'read-ant-collab-grant',
+            args: { id },
+          });
+          shortRead.entered.resolve();
+          if (shortRead.status === 503) {
+            await shortRead.reply.promise;
+            return new Response(null, { status: 503 });
+          }
+          const signal = init?.signal;
+          if (!signal) throw Error('Missing active grant read deadline');
+          return new Promise<Response>((_resolve, reject) => {
+            if (signal.aborted) reject(signal.reason);
+            else
+              signal.addEventListener('abort', () => reject(signal.reason), {
+                once: true,
+              });
+          });
+        }
         outboundRequests.push(
           JSON.parse(String(init?.body)) as GatewayModelInput,
         );
@@ -6785,9 +7074,14 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
       }),
     );
 
-    const owner = await ctx.agents.create({
+    const setupPersona = (agentCtx: Context) =>
+      applyAccountPrompt(agentCtx, {
+        employeePersonaGuidance: employeeMemoryPersonaGuidance,
+      });
+    let owner = await ctx.agents.create({
       sessionId: id,
       agentOptions: { provider: 'fixture', model: 'model' },
+      setup: setupPersona,
     });
     try {
       // Restore an enabled Team on a cold root. Hold the grant frame until
@@ -6808,7 +7102,7 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
       await leaseOpened.promise;
       expect(ant.mountGrant(owner.agent)).toBeUndefined();
       expect(outboundRequests).toEqual([]);
-      await pushLease({
+      await pushLease(owner.agent, {
         team: activeTeamEpoch,
         subagent: activeSubagentEpoch,
         delegationActive: false,
@@ -6818,31 +7112,108 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
         DEntryDelegationToolName,
       );
       const afterTurn1Seq = owner.agent.session.seq;
-      const turn1HeaderNames = (
-        owner.agent.session.requestHeader()?.tools ?? []
-      )
-        .map(({ name }) => name)
-        .sort();
-      expect(turn1HeaderNames).toEqual(
+      const headerNames = () =>
+        (owner.agent.session.requestHeader()?.tools ?? []).map(
+          ({ name }) => name,
+        );
+      function sendReturn() {
+        const returnScope = randomUUID();
+        const returnReqId = randomUUID() as SessionRequestId;
+        delegationFence.prepare(id, returnScope, returnReqId, {
+          teamEpoch,
+          runId: randomUUID(),
+          preferenceRevision: ant.read(id).revision,
+          memberIds: [randomUUID()],
+        });
+        owner.agent.send(
+          createUserMessage({
+            content: [{ type: 'text', text: teamReturnInstruction }],
+            source: {
+              kind: 'user',
+              rpcId: returnReqId,
+              principal: { kind: 'allrice-d-entry', scopeId: returnScope },
+            } as never,
+          }),
+          'next-turn',
+          true,
+        );
+      }
+      const turn1HeaderNames = headerNames();
+      expect([...turn1HeaderNames].sort()).toEqual(
         [DEntryDelegationToolName, subagentTool.name, memoryTool.name].sort(),
       );
 
-      // Turn 2: teamReturn turn with real production watch-tool-grants frame
-      // (delegationActive: true, subagent: null, returnSubagent: epoch).
-      await pushLease({
+      if (cold) {
+        const prior = owner.agent;
+        await ctx.sessions.flush(prior.session);
+        toolLeases.retire(prior);
+        await ant.restoreFromLease(prior, () => null);
+        await owner.dispose();
+        expect(ctx.agents.get(id)).toBeUndefined();
+        expect(ctx.sessions.get(id)).toBeUndefined();
+        leaseOpened = deferred<void>();
+        owner = await ctx.agents.resume({
+          resumeSessionId: id,
+          agentOptions: { provider: 'fixture', model: 'model' },
+          setup: setupPersona,
+        });
+        expect(owner.agent).not.toBe(prior);
+        expect(headerNames()).toEqual(turn1HeaderNames);
+        expect(ant.mountGrant(owner.agent)).toBeUndefined();
+        toolLeases.watch(owner.agent);
+        await leaseOpened.promise;
+        preparingColdReturn = true;
+        for (const status of [503, 'timeout'] as const) {
+          const outbound = outboundRequests.length;
+          const seq = owner.agent.session.seq;
+          shortRead = {
+            status,
+            entered: deferred<void>(),
+            reply: deferred<void>(),
+          };
+          sendReturn();
+          await shortRead.entered.promise;
+          expect(outboundRequests).toHaveLength(outbound);
+          expect(ant.mountGrant(owner.agent)).toBeUndefined();
+          shortRead.reply.resolve();
+          await owner.agent.whenIdle();
+          expect(
+            owner.agent.session
+              .snapshotEvents()
+              .findLast(({ type }) => type === 'turn/end')?.data,
+          ).toMatchObject({
+            reason: {
+              kind: 'error',
+              error: {
+                message: new AccountToolLeaseUnconfirmedError().message,
+              },
+            },
+          });
+          expect(outboundRequests).toHaveLength(outbound);
+          expect(headerNames()).toEqual(turn1HeaderNames);
+          expect(
+            owner.agent.session
+              .snapshotEvents()
+              .filter(
+                (event) =>
+                  event.seq >= seq &&
+                  (event.type === 'request/header' ||
+                    (event.type === 'developer/message' &&
+                      event.data.message.source.kind === 'tool-registry')),
+              ),
+          ).toEqual([]);
+        }
+        shortRead = undefined;
+        waitingForColdReturn = true;
+      }
+      const returnLease = {
         team: activeTeamEpoch,
         subagent: null,
         returnSubagent: activeSubagentEpoch,
         delegationActive: true,
-      });
-      const returnScope = randomUUID();
-      const returnReqId = randomUUID() as SessionRequestId;
-      delegationFence.prepare(id, returnScope, returnReqId, {
-        teamEpoch,
-        runId: randomUUID(),
-        preferenceRevision: ant.read(id).revision,
-        memberIds: [randomUUID()],
-      });
+      };
+      if (!cold) await pushLease(owner.agent, returnLease);
+      const beforeReturnRequests = outboundRequests.length;
       const teamCallId = ToolCallId(randomUUID());
       const subagentCallId = ToolCallId(randomUUID());
       const memoryCallId = ToolCallId(randomUUID());
@@ -6851,26 +7222,29 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
         { id: subagentCallId, name: subagentTool.name, arguments: '{}' },
         { id: memoryCallId, name: memoryTool.name, arguments: '{}' },
       ];
-      owner.agent.send(
-        createUserMessage({
-          content: [{ type: 'text', text: teamReturnInstruction }],
-          source: {
-            kind: 'user',
-            rpcId: returnReqId,
-            principal: { kind: 'allrice-d-entry', scopeId: returnScope },
-          } as never,
-        }),
-        'next-turn',
-        true,
-      );
+      sendReturn();
+      if (cold) {
+        expect(await capture.promise).toBe(false);
+        expect(outboundRequests).toHaveLength(beforeReturnRequests);
+        expect(ant.mountGrant(owner.agent)).toBeUndefined();
+        await pushLease(owner.agent, returnLease);
+        preparingColdReturn = false;
+      }
       await owner.agent.whenIdle();
 
-      // Outbound LLM request during teamReturn must strip Team & Subagent tools.
-      const returnOutboundNames = (outboundRequests.at(-1)?.tools ?? []).map(
-        ({ name }) => name,
-      );
-      expect(returnOutboundNames).not.toContain(DEntryDelegationToolName);
-      expect(returnOutboundNames).not.toContain(subagentTool.name);
+      expect(headerNames()).toEqual(turn1HeaderNames);
+      const returnRequests = outboundRequests.slice(beforeReturnRequests);
+      expect(returnRequests).toHaveLength(2);
+      for (const outbound of returnRequests) {
+        expect(JSON.stringify(outbound.messages)).toContain(
+          employeeMemoryPersonaGuidance,
+        );
+        expect(JSON.stringify(outbound.messages)).not.toContain(
+          'You are an AI agent powered by DeepSeek Harness.',
+        );
+        const names = (outbound.tools ?? []).map(({ name }) => name);
+        for (const tool of turn1HeaderNames) expect(names).not.toContain(tool);
+      }
 
       // Every forbidden tool call during teamReturn must fail at execution guard.
       expect(
@@ -6896,7 +7270,7 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
       expect(humanExecute).not.toHaveBeenCalled();
 
       // Turn 3: next human turn (lease returns to delegationActive: false).
-      await pushLease({
+      await pushLease(owner.agent, {
         team: activeTeamEpoch,
         subagent: activeSubagentEpoch,
         delegationActive: false,
@@ -6927,11 +7301,12 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
       expect(turn3OutboundNames).toContain(DEntryDelegationToolName);
       expect(turn3OutboundNames).toContain(subagentTool.name);
       expect(turn3OutboundNames).toContain(memoryTool.name);
+      expect(headerNames()).toEqual(turn1HeaderNames);
 
       // Turn 4: real Team revocation before a teamReturn crops Team immediately.
       const beforeRevokeSeq = owner.agent.session.seq;
       activeTeamEpoch = null;
-      await pushLease({
+      await pushLease(owner.agent, {
         team: null,
         subagent: null,
         returnSubagent: activeSubagentEpoch,
@@ -6986,4 +7361,4 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
     await ctx.fiber.dispose();
     await rm(path, { recursive: true, force: true });
   }
-}, 20_000);
+}

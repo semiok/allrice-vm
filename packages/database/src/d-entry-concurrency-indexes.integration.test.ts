@@ -10,6 +10,7 @@ import {
 import { ensureBootstrapPortalPrincipal, createSession } from './identity.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
 import { teamTaskPluginSettingKey } from './team-task-plugin.ts';
+import { readDEntryBacklogWakeBatch } from './d-entry-task-queue/wakeups.ts';
 
 type PlanNode = {
   'Node Type': string;
@@ -873,6 +874,172 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         after.teamReturns.sortNodes,
       );
       expect(before.reserveClaim.sortNodes).toBeGreaterThan(0);
+
+      // Exercise the actual five-second sweep with 25,000 ordinary prompts
+      // and 1,000 completed Team runs that already have a delivery receipt.
+      const seeded = await db<{ id: string; position: string }[]>`
+        with history as (
+          select gen_random_uuid() id, gs position, 'wake-history-' || gs request_id
+          from generate_series(10001, 30000) gs
+        ) insert into allrice_d_entry_task_queue (
+          id,position,dispatch_position,person_id,organization_id,workspace_id,
+          employee_instance_id,thread_id,vm_id,native_session_id,source,request_id,
+          login_session_id,input,state,native_message_id,native_cursor
+        )
+        select id,position,position,${personId},${organizationId},${workspaceId},
+          ${leadEmp.instanceId},${leadEmp.threadId},${vmId},${leadEmp.nativeSessionId},
+          'prompt',request_id,${loginSessionId},
+          jsonb_build_object('builtInDelegation',jsonb_build_object(
+            'kind','built-in','taskId',id,'requestId',request_id,
+            'loginSessionId',${loginSessionId}::uuid,'binding',jsonb_build_object(
+              'personId',${personId}::uuid,'organizationId',${organizationId}::uuid,
+              'workspaceId',${workspaceId}::uuid,'employeeInstanceId',${leadEmp.instanceId}::uuid,
+              'threadId',${leadEmp.threadId}::uuid,'vmId',${vmId}::uuid,
+              'nativeSessionId',${leadEmp.nativeSessionId}::text,'parentNativeSessionId',null))),
+          'succeeded','wake-message-' || position,position
+        from history returning id,position`;
+      await db`
+        insert into allrice_d_entry_task_queue (
+          id,position,dispatch_position,person_id,organization_id,workspace_id,
+          employee_instance_id,thread_id,vm_id,native_session_id,source,request_id,
+          login_session_id,input,state,native_message_id,native_cursor
+        )
+        select gen_random_uuid(),lead.position+slots.n,lead.position+slots.n,
+          lead.person_id,lead.organization_id,lead.workspace_id,
+          case when slots.returned then lead.employee_instance_id else ${colleagueEmp.instanceId}::uuid end,
+          case when slots.returned then lead.thread_id else ${colleagueEmp.threadId}::uuid end,
+          lead.vm_id,case when slots.returned then lead.native_session_id else ${colleagueEmp.nativeSessionId} end,
+          'delegation','wake-delivery-' || (lead.position+slots.n),lead.login_session_id,
+          jsonb_build_object(
+            'delegation',jsonb_build_object('runId',lead.id,'nativeSessionId',lead.native_session_id),
+            'teamReturnAuthorization',jsonb_build_object('kind','built-in','grantEpoch',${grantEpoch}::uuid),
+            'teamReturnToLead',slots.returned),
+          'succeeded','wake-delivery-message-' || (lead.position+slots.n),lead.position+slots.n
+        from allrice_d_entry_task_queue lead
+        cross join (values (20000,false),(21000,true)) as slots(n,returned)
+        where lead.person_id=${personId} and lead.position between 10001 and 11000`;
+      await db`update person_virtual_machines set phase='stopped',egress_receipt=null,
+        stopped_at=clock_timestamp() where person_id=${personId}`;
+      await db`insert into allrice_d_entry_account_hosts (
+        person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,stop_reason,stop_receipt,last_activity_at
+      ) select person_id,organization_id,vm_id,instance_id,lease_epoch,${randomUUID()},'stopped','crash',${randomUUID()},clock_timestamp()
+        from person_virtual_machines where person_id=${personId}`;
+      await db`update allrice_d_entry_task_queue set eligible_at=clock_timestamp()+interval '1 day'
+        where id=${queuedTaskId}`;
+      await db`update allrice_d_entry_task_queue set input=input || '{"teamReturnDismissed":true}'
+        where id=${leadTaskId}`;
+
+      const statements: {
+        connection: number;
+        explain: () => PromiseLike<{ 'QUERY PLAN': unknown }[]>;
+      }[] = [];
+      const traced = database.createDedicatedDatabase(
+        {
+          options: {
+            ...db.options,
+            debug(connection, query, parameters) {
+              if (!query.trimStart().startsWith('select vm.person_id')) return;
+              statements.push({
+                connection,
+                explain: () =>
+                  db.unsafe(
+                    'explain (analyze, buffers, format json) ' + query,
+                    parameters,
+                  ),
+              });
+            },
+          },
+        },
+        { max: 1, lockTimeoutMs: 500, statementTimeoutMs: 60_000 },
+      );
+      async function measureWake(label: string) {
+        await db`analyze allrice_d_entry_task_queue, person_virtual_machines, allrice_d_entry_account_hosts`;
+        const start = statements.length;
+        const started = performance.now();
+        const demand = await readDEntryBacklogWakeBatch(null, traced);
+        const elapsedMs = performance.now() - started;
+        const sample = statements.slice(start);
+        expect(sample).toHaveLength(1);
+        const [plan] = await sample[0]!.explain();
+        const summary = summarizeExplain(plan!['QUERY PLAN']);
+        console.info(
+          'PG backlog wake EXPLAIN',
+          JSON.stringify({
+            label,
+            ordinaryPrompts: 25000,
+            previouslyReturned: 1000,
+            sql: sample.length,
+            connections: new Set(sample.map(({ connection }) => connection))
+              .size,
+            elapsedMs,
+            summary,
+            explain: plan!['QUERY PLAN'],
+          }),
+        );
+        return { demand, summary };
+      }
+
+      try {
+        const empty = await measureWake('zero demand');
+        expect(empty.demand).toEqual([]);
+
+        // Restore the legacy authorization and an active prompt. Two
+        // members of the same built-in Run must yield only one wake.
+        await db`update allrice_d_entry_task_queue set input=input-'teamReturnDismissed'
+          where id=${leadTaskId}`;
+        await db`update allrice_d_entry_task_queue set eligible_at=clock_timestamp()
+          where id=${queuedTaskId}`;
+        const pending = seeded.find(({ position }) => position === '15000')!.id;
+        const failed = seeded.find(({ position }) => position === '15001')!.id;
+        const failedWithoutRun = seeded.find(
+          ({ position }) => position === '15002',
+        )!.id;
+        const wrongParent = seeded.find(
+          ({ position }) => position === '15003',
+        )!.id;
+        await db`update allrice_d_entry_task_queue set state='failed' where id in (${failed},${failedWithoutRun})`;
+        await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,visibility)
+          values(${failed},${organizationId},${workspaceId},${personId},'failed','private')`;
+        await db`
+          insert into allrice_d_entry_task_queue (
+            id,position,dispatch_position,person_id,organization_id,workspace_id,
+            employee_instance_id,thread_id,vm_id,native_session_id,source,request_id,
+            login_session_id,input,state
+          )
+          select gen_random_uuid(),gs+32001,gs+32001,${personId},${organizationId},${workspaceId},
+            ${colleagueEmp.instanceId},${colleagueEmp.threadId},${vmId},${colleagueEmp.nativeSessionId},
+            'delegation','wake-pending-' || gs,${loginSessionId},
+            jsonb_build_object('teamReturnAuthorization',jsonb_build_object('kind','built-in','grantEpoch',${grantEpoch}::uuid),
+              'delegation',jsonb_build_object('runId',run_id,
+                'nativeSessionId',case when run_id=${wrongParent}::uuid then 'foreign' else ${leadEmp.nativeSessionId} end)),
+            'cancelled'
+          from unnest(${[pending, pending, failed, failedWithoutRun, wrongParent]}::uuid[]) with ordinality as member(run_id,gs)`;
+        const sparse = await measureWake('active, legacy and built-in demand');
+        expect(sparse.demand.map(({ position }) => position)).toEqual([
+          '5900',
+          '5902',
+          '15000',
+          '15001',
+        ]);
+        const page = await readDEntryBacklogWakeBatch(
+          { personId, position: '5902' },
+          traced,
+        );
+        expect(page.map(({ position }) => position)).toEqual([
+          '15000',
+          '15001',
+        ]);
+        await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${loginSessionId}`;
+        expect(await readDEntryBacklogWakeBatch(null, traced)).toEqual([]);
+        expect(sparse.summary.indexes).toContain(
+          'allrice_d_entry_task_queue_team_return_lead',
+        );
+        expect(sparse.summary.seqScanTables).not.toContain(
+          'allrice_d_entry_task_queue',
+        );
+      } finally {
+        await traced.end({ timeout: 5 });
+      }
 
       // Every indexed query must execute well below 50ms on 5,000+ rows.
       for (const summary of Object.values(after)) {
