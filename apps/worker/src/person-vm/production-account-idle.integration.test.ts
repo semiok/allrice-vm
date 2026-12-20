@@ -328,19 +328,32 @@ suite('production account idle ownership', () => {
         const body = JSON.parse(Buffer.concat(buffers).toString('utf8'));
         if (request.url === '/v1/account-control') {
           recording?.rpc.push(body);
-          if (
-            body.command !== 'read-turn-prep' &&
-            body.command !== 'read-turn-dispatch'
-          )
-            throw Error('Unexpected capability RPC: ' + body.command);
-          const projection = await readAccountTurnContext(
-            entry,
-            binding,
-            body,
-            'u5-c-differential',
-            signal,
-            verifyHost,
-          );
+          let projection;
+          if (body.command === 'read-brand-media-grant') {
+            expect(body.args.id).toBe(binding.nativeSessionId);
+            projection = await traced.begin(async (tx) => {
+              await verifyHost(signal, tx);
+              return accountBrandMediaGrants.readGuestBrandMediaGrant(
+                tx,
+                binding,
+                { ordinaryRoot: true },
+              );
+            });
+          } else {
+            if (
+              body.command !== 'read-turn-prep' &&
+              body.command !== 'read-turn-dispatch'
+            )
+              throw Error('Unexpected capability RPC: ' + body.command);
+            projection = await readAccountTurnContext(
+              entry,
+              binding,
+              body,
+              'u5-c-differential',
+              signal,
+              verifyHost,
+            );
+          }
           response.writeHead(200, { 'content-type': 'application/json' });
           response.end(JSON.stringify(projection));
           return;
@@ -517,7 +530,10 @@ suite('production account idle ownership', () => {
           id: string,
           phase: 'dispatch',
         ): ReturnType<NativeHumanOrigin>;
-        function brandOrigin(id: string, phase: 'assembly' | 'dispatch') {
+        function brandOrigin(
+          id: string,
+          phase: 'assembly' | 'dispatch',
+        ): AbortSignal | ReturnType<NativeHumanOrigin> {
           if (!brandInput || id !== binding.nativeSessionId || !taskClaim)
             return null;
           if (phase === 'assembly') return signal;
@@ -546,7 +562,8 @@ suite('production account idle ownership', () => {
               expect(agent.session.id).toBe(root.nativeSessionId);
               expect(root).toEqual(binding);
             },
-            readPrep: guest.readPrep,
+            readPrep: (id, signal, model, picker) =>
+              guest.readPrep(id, signal, false, model, picker),
             readDispatch: guest.readDispatch,
             async readLegacyBinding() {
               throw Error('Unexpected legacy Guest prep');
@@ -555,12 +572,6 @@ suite('production account idle ownership', () => {
               throw Error('Unexpected managed Guest claim');
             },
           });
-          native.on(
-            'system-prompt/assemble',
-            (_assembly, scope, next) =>
-              turn.withPrep(scope, next, signal, false),
-            { global: true, prepend: true },
-          );
           if (registered)
             await createAccountGuestBrandMedia(
               native,
@@ -596,6 +607,12 @@ suite('production account idle ownership', () => {
             current: new AsyncLocalStorage(),
             lifetime: signal,
           });
+          native.on(
+            'system-prompt/assemble',
+            (_assembly, scope, next) =>
+              turn.withPrep(scope, next, signal, false),
+            { global: true, prepend: true },
+          );
           if (path === 'memory') {
             const memory: readonly ToolDefinition[] = installNativeMemoryTools(
               native,
