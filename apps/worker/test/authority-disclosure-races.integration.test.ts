@@ -495,12 +495,14 @@ async function runBrandHistoryTurn(input: {
         signal,
       );
       expect(result.attachments).toEqual([]);
+      const followId = randomUUID();
       const stream = principal
         .streamPage(
           {
             kind: 'page',
             scopeId: pageIssue.scopeId,
             endpoint: 'session/follow',
+            followId,
             args: {
               allriceFollowPublication: true,
               request: { address: { kind: 'session', sessionId } },
@@ -512,15 +514,27 @@ async function runBrandHistoryTurn(input: {
       try {
         const snapshot = await stream.next();
         if (snapshot.done) throw Error('Missing native follow snapshot');
-        expect(snapshot.value.value).toMatchObject({ type: 'snapshot' });
+        const offer = snapshot.value.value as { allriceFollowFrame?: string };
+        if (!offer.allriceFollowFrame)
+          throw Error('Missing native follow offer');
+        const pinned = await principal.invokePage(
+          {
+            kind: 'page',
+            scopeId: pageIssue.scopeId,
+            endpoint: 'allrice/follow-publication',
+            args: { followId, frameId: offer.allriceFollowFrame },
+          },
+          signal,
+        );
+        expect(pinned.attachments).toEqual([]);
+        const frame = pinned.value as { value: unknown; history: unknown };
+        expect(frame.value).toMatchObject({ type: 'snapshot' });
         return {
           proof: DEntryModelDisclosureSchema.parse(result.modelDisclosure),
           page: result.value,
           follow: {
-            value: snapshot.value.value,
-            proof: DEntryModelDisclosureSchema.parse(
-              snapshot.value.modelDisclosure,
-            ),
+            value: frame.value,
+            proof: DEntryModelDisclosureSchema.parse(frame.history),
           },
           prompt,
           ordinaryReply,
