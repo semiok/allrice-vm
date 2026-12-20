@@ -380,6 +380,7 @@ export async function fixture(
         >
       ) => ReturnType<NonNullable<ResolvedDEntryNativeOwner['runSchedule']>>)
     | undefined;
+  let readScheduleTask: ResolvedDEntryNativeOwner['readScheduleTask'];
   let readScheduleSnapshot: ResolvedDEntryNativeOwner['readScheduleSnapshot'];
   let prepareScheduleOwner: DEntryNativeDataPort['prepareScheduleOwner'];
   const coldScheduleOwners = new Set<string>();
@@ -433,6 +434,7 @@ export async function fixture(
         return runSchedule
           ? {
               ...owner,
+              readScheduleTask,
               readScheduleSnapshot,
               runSchedule: (...args) =>
                 runSchedule!(identity.employeeInstanceId, ...args),
@@ -759,9 +761,11 @@ export async function fixture(
     },
     setFixtureSchedules(
       read: NonNullable<typeof scheduleDirectory>,
+      readTask: NonNullable<typeof readScheduleTask>,
       invoke: NonNullable<typeof runSchedule>,
     ) {
       scheduleDirectory = read;
+      readScheduleTask = readTask;
       runSchedule = invoke;
     },
     setFixtureScheduleSnapshot(read: NonNullable<typeof readScheduleSnapshot>) {

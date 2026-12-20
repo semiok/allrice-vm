@@ -59,11 +59,25 @@ async function firstPaint(path, sessionHeaders) {
       if (hiddenDepth) hiddenDepth -= 1;
     } else if (tag[3].toLowerCase() !== 'body') {
       // Match attribute names, not prefixes or text inside quoted values.
-      const hidden = [
-        ...tag[4].matchAll(
-          /([^\s=/>]+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/g,
-        ),
-      ].some((attribute) => attribute[1].toLowerCase() === 'hidden');
+      const attributes = new Map(
+        [
+          ...tag[4].matchAll(
+            /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g,
+          ),
+        ].map(([, name, doubleQuoted, singleQuoted, bare]) => [
+          name.toLowerCase(),
+          doubleQuoted ?? singleQuoted ?? bare ?? '',
+        ]),
+      );
+      // The document-wide sprite holds definitions and has no painted box.
+      const hiddenSprite =
+        tag[3].toLowerCase() === 'svg' &&
+        attributes.has('data-dsh-icon-sprite') &&
+        attributes.get('aria-hidden') === 'true' &&
+        attributes.get('width') === '0' &&
+        attributes.get('height') === '0' &&
+        attributes.get('style') === 'position:absolute;overflow:hidden';
+      const hidden = attributes.has('hidden') || hiddenSprite;
       if (!hiddenDepth && !hidden) break;
       // Void elements have no closing tag and must not extend the subtree.
       if (

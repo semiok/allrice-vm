@@ -11402,6 +11402,110 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             releaseLateLookup.resolve();
             await page.unroute(teamRpcUrl, unrecorded);
           }
+
+          // Lose certainty after durable intake, then confirm the same offer.
+          const delayedPrompt = Promise.withResolvers<string>();
+          const delayedPosts: string[] = [];
+          const recordDelayedPost = (call: PlaywrightRequest) => {
+            if (call.url() !== teamRpcUrl || call.method() !== 'POST') return;
+            const data = call.postDataJSON();
+            if (data?.endpoint !== 'session/prompt' || data.promptReceipt)
+              return;
+            const { request } = JSON.parse(data.envelope).payload.args;
+            if (request.sessionId !== retirement.nativeSessionId) return;
+            const requestId = z.string().min(1).parse(request.requestId);
+            delayedPosts.push(requestId);
+            delayedPrompt.resolve(requestId);
+          };
+          await taskQueue.configureAccount(viewerId, 2);
+          page.on('request', recordDelayedPost);
+          try {
+            const nativeEditor = editor(retirement);
+            const attachment = page
+              .locator('[data-composer-card]')
+              .getByText('unrecorded-first-prompt.txt', { exact: true });
+            const originalText = '已入队的首问在确认受理前保留。';
+            await attachment.waitFor();
+            await nativeEditor.fill(originalText);
+            const uncertain = page.waitForResponse(async (reply) => {
+              if (reply.url() !== teamRpcUrl || reply.status() !== 200)
+                return false;
+              const data = reply.request().postDataJSON();
+              if (data?.endpoint !== 'session/prompt') return false;
+              const details = (await reply.json()).result?.error?.details;
+              return (
+                details?.state === 'uncertain' &&
+                details.requestId === delayedPosts[0]
+              );
+            });
+            void uncertain.catch(() => {});
+            await page
+              .getByRole('button', { name: '发送消息', exact: true })
+              .click();
+            const requestId = await waitForAccountFixture(
+              'mounted prompt with a delayed native acceptance',
+              delayedPrompt.promise,
+            );
+            const ticket = await vi.waitFor(async () => {
+              const [row] = await db<{ id: string }[]>`
+                select id from allrice_d_entry_task_queue
+                where request_id=${requestId} and native_session_id=${retirement.nativeSessionId}
+              `;
+              expect(row).toBeDefined();
+              return row!;
+            });
+            const reserved = await taskQueue.reserve(hostKey);
+            if (!reserved)
+              throw Error('Missing the mounted prompt reservation');
+            expect(reserved.id).toBe(ticket.id);
+            const offered = await taskQueue.arm(hostKey, reserved, 'dispatch');
+            if (!offered?.attempt)
+              throw Error('Missing the mounted prompt offer');
+            expect(await taskQueue.uncertain(hostKey, offered)).toBe(true);
+            expect((await uncertain).status()).toBe(200);
+            await page
+              .locator('[data-allrice-first-prompt="checking"]')
+              .waitFor();
+            expect(await nativeEditor.innerText()).toBe(originalText);
+            expect(await attachment.isVisible()).toBe(true);
+
+            await expect(
+              guestRpc('session/prompt', { request: offered.input.request }),
+            ).resolves.toEqual({ accepted: true });
+            const attemptId = offered.attempt.attemptId;
+            const acceptance = {
+              kind: 'accepted' as const,
+              executionId: offered.id,
+              attemptId,
+              receiptId: attemptId,
+              messageId: attemptId,
+              cursor: 1,
+            };
+            expect(await taskQueue.accepted(hostKey, offered, acceptance)).toBe(
+              true,
+            );
+            await expect
+              .poll(() => nativeEditor.innerText(), { timeout: 7_000 })
+              .toBe('');
+            await attachment.waitFor({ state: 'detached' });
+            const nextDraft = '保留迟到回执之后的新草稿。';
+            await nativeEditor.fill(nextDraft);
+            expect(
+              await taskQueue.terminal(
+                hostKey,
+                offered,
+                'succeeded',
+                attemptId,
+                acceptance,
+                1,
+              ),
+            ).toBe(true);
+            expect(await nativeEditor.innerText()).toBe(nextDraft);
+            expect(delayedPosts).toEqual([requestId]);
+          } finally {
+            page.off('request', recordDelayedPost);
+            await taskQueue.configureAccount(viewerId, 1);
+          }
           await page.evaluate(() => history.back());
           await waitForThreadAddress(created.threadId);
           await waitForFocusedRoot(created);

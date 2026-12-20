@@ -4623,23 +4623,101 @@ export function createAccountWorkbenchBrowser(
                   requestRpc(submittedEnvelope, active),
                 );
               const originalRequestId = prompt.requestId;
+              const mountedPromptRoot =
+                !draft && tracked?.requestId === originalRequestId
+                  ? root
+                  : undefined;
               let taskId: string | undefined;
-              function finishPrompt(reply: Response) {
-                if (promptTiming && reply.ok)
-                  void reply
-                    .clone()
-                    .json()
-                    .then((body) => {
-                      if (
-                        body?.type === 'server-response' &&
-                        body.rpcId === envelope.rpcId &&
-                        body.result?.ok === true &&
-                        body.result.value?.accepted === true
-                      )
-                        promptTiming.mark('admission');
-                    })
-                    .catch(() => {});
-                return reply;
+              async function waitForMountedPrompt(root: AccountWorkbenchRoot) {
+                // Keep the native submission open for this request while the
+                // tracker reconciles its durable receipt or native adoption.
+                type Receipt = NonNullable<
+                  ReturnType<typeof firstPrompt.draftReceipt>
+                >;
+                let received!: (receipt: Receipt) => void;
+                const decision = new Promise<Receipt>((resolve) => {
+                  received = resolve;
+                });
+                const observe = () => {
+                  const receipt = firstPrompt.draftReceipt(
+                    root,
+                    originalRequestId,
+                  );
+                  if (receipt) received(receipt);
+                };
+                const stop = firstPrompt.subscribe(observe);
+                try {
+                  observe();
+                  const receipt = await waitForAcknowledgement(
+                    decision,
+                    active,
+                  );
+                  active.throwIfAborted();
+                  if (receipt === 'accepted') promptTiming?.mark('admission');
+                  return Response.json({
+                    type: 'server-response',
+                    rpcId: envelope.rpcId,
+                    result:
+                      receipt === 'accepted'
+                        ? { ok: true, value: { accepted: true } }
+                        : {
+                            ok: false,
+                            error: {
+                              code:
+                                receipt === 'cancelled'
+                                  ? 'gateway/cancelled'
+                                  : 'gateway/unavailable',
+                              message:
+                                receipt === 'cancelled'
+                                  ? 'ENTRY_TASK_CANCELLED'
+                                  : 'ENTRY_PROMPT_NOT_ACCEPTED',
+                              details: {},
+                            },
+                          },
+                  });
+                } finally {
+                  stop();
+                }
+              }
+              async function finishPrompt(reply: Response) {
+                if (!reply.ok || (!promptTiming && !mountedPromptRoot))
+                  return reply;
+                const body = await reply
+                  .clone()
+                  .json()
+                  .catch(() => undefined);
+                active.throwIfAborted();
+                if (
+                  body?.type !== 'server-response' ||
+                  body.rpcId !== envelope.rpcId
+                )
+                  return reply;
+                if (
+                  body.result?.ok === true &&
+                  body.result.value?.accepted === true
+                )
+                  promptTiming?.mark('admission');
+                const error =
+                  body.result?.ok === false ? body.result.error : undefined;
+                if (
+                  !mountedPromptRoot ||
+                  error?.code !== 'gateway/unavailable' ||
+                  error.details?.state !== 'uncertain'
+                )
+                  return reply;
+                const locator = accountPromptPendingSchema.safeParse({
+                  taskId: error.details.taskId,
+                  requestId: error.details.requestId,
+                });
+                if (
+                  !locator.success ||
+                  !locator.data.taskId ||
+                  locator.data.requestId !== originalRequestId ||
+                  (taskId !== undefined && taskId !== locator.data.taskId)
+                )
+                  return reply;
+                void reply.body?.cancel().catch(() => {});
+                return waitForMountedPrompt(mountedPromptRoot);
               }
               function readPending(reply: Response) {
                 return reply.json().then((value: unknown) => {
@@ -4709,64 +4787,8 @@ export function createAccountWorkbenchBrowser(
                 } catch (error) {
                   active.throwIfAborted();
                   if (checking.aborted && discovery.aborted) {
-                    if (
-                      !draft &&
-                      root &&
-                      tracked?.requestId === originalRequestId
-                    ) {
-                      // Stop the bounded RPC reads. The mounted Composer
-                      // retains its native submission until the original
-                      // receipt or a confirmed retirement settles it.
-                      type Receipt = NonNullable<
-                        ReturnType<typeof firstPrompt.draftReceipt>
-                      >;
-                      const receiptRoot = root;
-                      let received!: (receipt: Receipt) => void;
-                      const decision = new Promise<Receipt>((resolve) => {
-                        received = resolve;
-                      });
-                      const observe = () => {
-                        const receipt = firstPrompt.draftReceipt(
-                          receiptRoot,
-                          originalRequestId,
-                        );
-                        if (receipt) received(receipt);
-                      };
-                      const stop = firstPrompt.subscribe(observe);
-                      try {
-                        observe();
-                        const receipt = await waitForAcknowledgement(
-                          decision,
-                          active,
-                        );
-                        active.throwIfAborted();
-                        return finishPrompt(
-                          Response.json({
-                            type: 'server-response',
-                            rpcId: envelope.rpcId,
-                            result:
-                              receipt === 'accepted'
-                                ? { ok: true, value: { accepted: true } }
-                                : {
-                                    ok: false,
-                                    error: {
-                                      code:
-                                        receipt === 'cancelled'
-                                          ? 'gateway/cancelled'
-                                          : 'gateway/unavailable',
-                                      message:
-                                        receipt === 'cancelled'
-                                          ? 'ENTRY_TASK_CANCELLED'
-                                          : 'ENTRY_PROMPT_NOT_ACCEPTED',
-                                      details: {},
-                                    },
-                                  },
-                          }),
-                        );
-                      } finally {
-                        stop();
-                      }
-                    }
+                    if (mountedPromptRoot)
+                      return waitForMountedPrompt(mountedPromptRoot);
                     return Response.json({
                       type: 'server-response',
                       rpcId: envelope.rpcId,

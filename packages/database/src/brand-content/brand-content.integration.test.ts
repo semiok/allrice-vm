@@ -12,6 +12,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { NativeScheduleV2Codec } from '../../../../apps/worker/src/native-schedule-v2-storage.ts';
 import {
   ExecutionContextSchema,
   EmployeeDefinitionSchema,
@@ -1824,7 +1825,7 @@ suite(
       () => {
         let store: ReturnType<typeof createNativeOnceV2SqlStore>;
         let writer: NativeOnceWriter;
-        let codec: import('../../../../apps/worker/src/native-schedule-v2-storage.ts').NativeScheduleV2Codec;
+        let codec: NativeScheduleV2Codec;
         const ready = {
           enabled: true,
           storageReady: true,

@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { TYPERT_REMOTE as ScheduleRemote } from '@deepseek-ai/dsh-schedule/remote';
 import { describe, expect, it, vi } from 'vitest';
 import { createDedicatedDatabase } from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
@@ -172,6 +173,24 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
       const reply = deferred();
       const finished = deferred();
       const id = randomUUID();
+      const root = await f.selectedRoot(f.context, f.selection);
+      if (!root) throw Error('Missing selected schedule root');
+      const sessionId = root.rootNativeSessionId;
+      const task = ScheduleRemote.methods['schedule/view'].result
+        .create()
+        .parse({
+          id,
+          kind: 'at',
+          title: 'Scheduled fixture',
+          prompt: 'Check the fixture.',
+          scheduledAt: '2029-01-01T00:00:00.000Z',
+          target: { kind: 'session', sessionId },
+          involvedSessionIds: [sessionId],
+          status: 'active',
+        });
+      if (!('target' in task)) throw Error('Missing fixture task');
+      const edit = { id, action: 'delete' };
+      f.findRoot.mockResolvedValue(root);
       f.setFixtureSchedules(
         async () => [
           {
@@ -180,8 +199,11 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
             name: 'fixture',
           },
         ],
-        async (_employee, method) => {
-          expect(method).toBe('schedule/delete');
+        async (taskId) => (taskId === id ? task : undefined),
+        async (employee, method, args) => {
+          expect(employee).toBe(f.identity.employeeInstanceId);
+          expect(method).toBe('schedule/edit');
+          expect(args).toEqual({ request: edit, boundSessionId: sessionId });
           entered.resolve();
           await reply.promise;
           if (outcome === 'missing')
@@ -210,8 +232,8 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
       const request = f.invoke(life.scopeId, undefined, {
         selection: f.selection,
         rpcId: randomUUID(),
-        endpoint: 'schedule/delete',
-        payload: { args: { request: { id, sessionId: 'root' } } },
+        endpoint: 'schedule/edit',
+        payload: { args: { request: edit } },
       });
       try {
         await Promise.race([
@@ -382,8 +404,6 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
                   request: {
                     requestId: randomUUID(),
                     childSessionId: 'fixture-child',
-                    parentSessionId: 'fixture-root',
-                    mode: 'continuable',
                     delivery: 'queue',
                     content: [{ type: 'text', text: 'Synthetic preflight' }],
                   },
@@ -404,7 +424,12 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
       const rows = () =>
         db`select disposition from person_vm_admission_permits where permit_id=${permit.permitId}`;
       try {
-        await Promise.race([readStarted.promise, activate]);
+        await Promise.race([
+          readStarted.promise,
+          activate.then(() => {
+            throw Error('Child preflight did not reach the native owner');
+          }),
+        ]);
         controller.abort();
         expect(await rows()).toEqual([{ disposition: 'active' }]);
       } finally {
