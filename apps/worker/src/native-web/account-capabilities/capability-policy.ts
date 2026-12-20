@@ -20,11 +20,13 @@ export type CapabilityHistory = {
  * capability contributes only for its own input and authorization scope. */
 export interface CapabilityPolicy {
   isolates(agent: Agent): boolean;
+  canPrepareOrdinaryTools(agent: Agent): boolean;
   observeTools(input: {
     agent: Agent;
     context: CapabilityToolContext;
     readSignal?: AbortSignal | undefined;
     human: boolean;
+    memory: boolean;
     retain: boolean;
   }): Promise<boolean>;
   permitsTool(agent: Agent, name: string): boolean;

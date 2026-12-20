@@ -14,7 +14,10 @@ export function createBrandMediaPolicy(
 ): CapabilityPolicy {
   return {
     isolates: brand.isAiRoot,
-    async observeTools({ agent, context, readSignal, human, retain }) {
+    canPrepareOrdinaryTools: prepared
+      ? (agent) => !brand.isAiRoot(agent)
+      : brand.isOrdinaryRoot,
+    async observeTools({ agent, context, readSignal, human, memory, retain }) {
       const receipt = prepared?.(context);
       if (prepared && !receipt && !brand.isAiRoot(agent)) return false;
       return brand.observe(
@@ -24,7 +27,7 @@ export function createBrandMediaPolicy(
         receipt,
         readSignal,
         human,
-        human,
+        memory,
       );
     },
     permitsTool: brand.permitsTool,

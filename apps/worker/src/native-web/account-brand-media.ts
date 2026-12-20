@@ -335,6 +335,9 @@ export function createAccountBrandMedia(
 
   return {
     isAiRoot,
+    isOrdinaryRoot(agent: Agent) {
+      return (authority.rootKind?.(agent) ?? 'ordinary') === 'ordinary';
+    },
     hasAssemblyGrant(agent: Agent, signal: AbortSignal | undefined) {
       const observation = signal && assembled.get(signal);
       return observation?.agent === agent && Boolean(observation.grant);

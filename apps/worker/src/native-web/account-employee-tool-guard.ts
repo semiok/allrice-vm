@@ -316,7 +316,7 @@ export function installAccountEmployeeToolGuard(
       agent.session.header.parentSession === undefined &&
       options.delegationDepthOf(agent) === 0 &&
       !goalRound(agent) &&
-      !isolated(agent);
+      capabilities.every((policy) => policy.canPrepareOrdinaryTools(agent));
 
     const prepare = async (agent: Agent, caller: AbortSignal) => {
       const signal = AbortSignal.any([caller, options.lifetime]);
@@ -1030,6 +1030,10 @@ export function installAccountEmployeeToolGuard(
               context,
               readSignal,
               human: initial.human,
+              memory:
+                !initial.automated &&
+                !initial.aiRoot &&
+                initial.turn !== 'mixed',
               retain: retainCapabilityTools,
             })) || changed;
         if (changed) return ctx.systemPrompt.assemble(context);

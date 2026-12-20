@@ -140,10 +140,7 @@ import {
   loadAccountEmployeeToolModules,
 } from '../native-web/account-employee-tool-guard.js';
 import { loadFixtureToolRuntime } from '../../test/native-tool-call.fixture.js';
-import {
-  createProductionNativeMemorySource,
-  productionNativeMemoryToolDefinitions,
-} from './production-native-memory.js';
+import { productionNativeMemoryToolDefinitions } from './production-native-memory.js';
 import { readAccountTurnContext } from '../native-web/account-host/turn-context.js';
 import type {
   AccountHostInput,
@@ -157,6 +154,7 @@ import {
 } from '../native-web/account-runtime.js';
 import { createProductionAccountModel } from './model-authorization/account-model.js';
 import type { AccountNativeModelGuest } from './model-authorization/contracts.js';
+import type { NativeScheduledMessage } from '../native-web/owner.js';
 // @ts-expect-error The sealed native Guest proof reader is JavaScript.
 import {
   installNativeMemoryTools,
@@ -506,11 +504,7 @@ suite('production account idle ownership', () => {
         let opening:
           { attemptId: string; turn: number; cursor: number } | undefined;
         let taskClaim: DEntryTaskClaim | undefined;
-        let scheduledProof: ReturnType<
-          NonNullable<AccountNativeModelGuest['readNativeAttemptFor']>
-        > extends Promise<infer T>
-          ? NonNullable<T>['scheduled']
-          : never;
+        let scheduledProof: NativeScheduledMessage[] | undefined;
         try {
           await native.plugin(AgentRegistry).await();
           await native
@@ -578,16 +572,9 @@ suite('production account idle ownership', () => {
             lifetime: signal,
           });
           if (path === 'memory') {
-            const { toolVersions } = createProductionNativeMemorySource();
             const memory: readonly ToolDefinition[] = installNativeMemoryTools(
               native,
-              toolDefinitions.map((tool) => ({
-                ...tool,
-                version:
-                  toolVersions[
-                    z.enum(['memory_read', 'memory_remember']).parse(tool.id)
-                  ],
-              })),
+              toolDefinitions,
             );
             for (const tool of memory) definitions.set(tool.name, tool);
           }
@@ -801,8 +788,8 @@ suite('production account idle ownership', () => {
                           write();
                         },
                         tx,
-                        (locked, writer, principal) =>
-                          authorized.lockAdmission(writer, locked, principal),
+                        (_locked, writer, principal) =>
+                          authorized.lockAdmission(writer, tx, principal),
                       ),
                     );
                   };
@@ -826,10 +813,7 @@ suite('production account idle ownership', () => {
           });
 
           if (path === 'schedule') {
-            const timers = new Map<
-              string,
-              Omit<ScheduleTask, 'deliveryHistory'>
-            >([
+            const timers = new Map<string, ScheduleTask>([
               [
                 reminder.id,
                 {
