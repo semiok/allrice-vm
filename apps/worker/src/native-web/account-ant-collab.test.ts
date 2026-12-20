@@ -347,10 +347,10 @@ it.each([
         instructions: 'Prepare a short briefing',
       });
       class RepeatingDelegate extends LlmAdapter {
-        async resolveModel(provider: string, model: string) {
+        override async resolveModel(provider: string, model: string) {
           return { provider, id: model, name: model };
         }
-        async *stream(request: Parameters<LlmAdapter['stream']>[0]) {
+        override async *stream(request: Parameters<LlmAdapter['stream']>[0]) {
           expect(++modelRequests).toBeLessThanOrEqual(steps);
           const agent = ctx.agents.get(id)!;
           const outbound = budget.projectRequest(agent, request, [epoch]);
@@ -402,9 +402,9 @@ it.each([
           steps,
         );
         expect(
-          events
-            .filter(({ type }) => type === 'tool/result')
-            .map(({ data }) => data.message.isError),
+          events.flatMap((event) =>
+            event.type === 'tool/result' ? [event.data.message.isError] : [],
+          ),
         ).toEqual(
           Array.from(
             { length: steps },
