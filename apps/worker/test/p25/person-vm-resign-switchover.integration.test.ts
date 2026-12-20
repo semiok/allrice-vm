@@ -1614,10 +1614,58 @@ for (const lane of ['legacy', 'account'] as const) {
             expect(await readLateBirth()).toEqual(storedLateBirth);
             await disks.verifyOffline(disk, signal);
             await disks.verifyOffline(lateDisk, signal);
-            await sql`update person_virtual_machines set disk_retained=false
-              where vm_id=${lateVm} and phase='stopped'`;
             console.info(
               'Verified both account disks after partial and final publication failures',
+            );
+
+            // Both histories remain registered. Capture both disks again
+            // before advancing the shared journal contract.
+            const captured = await capture();
+            const finalManifest = JSON.stringify({
+              schemaVersion: 1,
+              vms: [
+                captured.snapshot,
+                {
+                  ...lateSnapshot,
+                  sourceImage: await dEntrySourceImageIdentity(
+                    disks.poolFiles(lateDisk).image,
+                  ),
+                },
+              ],
+            });
+            await writeFile(manifestPath, finalManifest);
+            const fence = {
+              ...options,
+              operationId: randomUUID(),
+              dEntryRetention: readDEntryNativeRetentionManifest(
+                manifestPath,
+                digest(finalManifest),
+              ),
+            };
+            await expect(
+              applyPersonVmReleaseResign(primary, fence),
+            ).resolves.toMatchObject({ resignedVmCount: 2 });
+            const beforeRefusal = await inspectSeal();
+            const lateBeforeRefusal = await inspectLateSeal();
+            expect(await readNativeJournalContractHighWater(sql)).toMatchObject(
+              {
+                highWater: 1,
+              },
+            );
+            await expect(
+              recordNativeJournalContract({ current: 2, readsFrom: 1 }, sql),
+            ).resolves.toMatchObject({ highWater: 2 });
+            await expect(rollbackPersonVmReleaseResign(fence)).rejects.toThrow(
+              'DSH_NATIVE_JOURNAL_CONTRACT_AHEAD',
+            );
+            expect(await inspectSeal()).toEqual(beforeRefusal);
+            expect(await inspectLateSeal()).toEqual(lateBeforeRefusal);
+            await bootAndRead(next, 2);
+            expect(await inspectSeal()).toEqual(beforeRefusal);
+            expect(await readBirth()).toEqual(storedBirth);
+            expect(await readLateBirth()).toEqual(storedLateBirth);
+            console.info(
+              'Verified a new-generation boot and backup cleanup after journal high-water 2',
             );
           } finally {
             const cleanup = AbortSignal.timeout(30_000);
@@ -1628,32 +1676,6 @@ for (const lane of ['legacy', 'account'] as const) {
               await disks.verifyOffline(lateDisk, cleanup);
             }
           }
-        }
-        if (lane === 'account') {
-          const captured = await capture();
-          const fence = {
-            ...options,
-            operationId: randomUUID(),
-            dEntryRetention: captured.inventory,
-          };
-          await applyPersonVmReleaseResign(primary, fence);
-          const beforeRefusal = await inspectSeal();
-          expect(await readNativeJournalContractHighWater(sql)).toMatchObject({
-            highWater: 1,
-          });
-          await expect(
-            recordNativeJournalContract({ current: 2, readsFrom: 1 }, sql),
-          ).resolves.toMatchObject({ highWater: 2 });
-          await expect(rollbackPersonVmReleaseResign(fence)).rejects.toThrow(
-            'DSH_NATIVE_JOURNAL_CONTRACT_AHEAD',
-          );
-          expect(await inspectSeal()).toEqual(beforeRefusal);
-          await bootAndRead(next, 2);
-          expect(await inspectSeal()).toEqual(beforeRefusal);
-          expect(await readBirth()).toEqual(storedBirth);
-          console.info(
-            'Verified a new-generation boot and backup cleanup after journal high-water 2',
-          );
         }
       } finally {
         process.argv = originalArgv;
