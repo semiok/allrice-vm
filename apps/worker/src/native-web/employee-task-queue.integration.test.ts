@@ -641,11 +641,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     historicalEmployee = false,
     thirdEmployee,
     crossWorkspaceColleague = false,
+    localEmployeeRoot,
   }: {
     productionFence?: boolean;
     historicalEmployee?: boolean;
     thirdEmployee?: string;
     crossWorkspaceColleague?: boolean;
+    localEmployeeRoot?: string;
   } = {}) {
     const { db } = isolated;
     const f = await createRunAuthorityFixture(db, { configure: false });
@@ -735,7 +737,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           })
         ).id;
       const workspace = randomUUID();
-      const cwd = '/work/employees/' + employeeId;
+      const cwd = localEmployeeRoot
+        ? join(localEmployeeRoot, employeeId)
+        : '/work/employees/' + employeeId;
+      if (localEmployeeRoot) await mkdir(cwd, { recursive: true });
       paths.set(workspace, cwd);
       return async () => {
         const thread = await createChatSession(
@@ -4478,7 +4483,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             .plugin(WorkingDirectory, { defaultDirectory: root })
             .await();
           await ctx.plugin(Subagents, {}).await();
-          await ctx.plugin(SpawnInProcess, {}).await();
+          await ctx.plugin(SpawnInProcess, { providerName: 'spawn' }).await();
         }
         await ctx.plugin(RepeatToolReminder, {
           thresholds: [3, 5, 8, 12],
@@ -5961,6 +5966,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         attempts: [] as string[],
       }));
       const scheduled = new Map<string, string>();
+      const deniedBeforePin = new Set<string>();
       const scheduleCalls: string[] = [];
       const references = new Map<
         string,
@@ -6001,11 +6007,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 args.id,
                 active,
               );
-              if (!session)
-                throw Error(
-                  'Unexpected fixture session ' +
-                    JSON.stringify({ args, scheduled: scheduled.has(args.id) }),
-                );
+              if (!session) {
+                // RC.4 may request vocational context while opening a blank
+                // native session, before the Worker commits its PG origin.
+                expect(args).toEqual({
+                  id: expect.any(String),
+                  vocational: true,
+                });
+                expect(scheduled.has(args.id)).toBe(false);
+                deniedBeforePin.add(args.id);
+                response.writeHead(403, { 'content-type': 'application/json' });
+                response.end(JSON.stringify({ code: 'DENIED' }));
+                return;
+              }
               value = await readAccountGuestSession({
                 session: session.binding,
                 request: args,
@@ -6461,6 +6475,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         releaseReply.resolve();
         expect(lostReceipt).toBe(true);
         expect(wireErrors).toEqual([]);
+        expect([...deniedBeforePin].sort()).toEqual(
+          [...scheduled.keys()].sort(),
+        );
         for (const task of tasks.slice(0, 2))
           expect(warnings).toHaveBeenCalledWith(
             '[person-vm] account native inbox result unconfirmed',
@@ -13985,6 +14002,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       const accountReads: { command: string; id: string; vocational?: true }[] =
         [];
+      const deniedBeforePin = new Set<string>();
       const brandRoot: { binding?: DEntryEmployeeSessionBinding } = {};
       let titleReferences = 0;
       let brandRelay: Awaited<ReturnType<typeof openBrandMediaControlFixture>>;
@@ -14697,7 +14715,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               args.id,
               active,
             );
-            if (!target) throw Error('Unknown native session');
+            if (!target) {
+              expect(args).toEqual({
+                id: expect.any(String),
+                vocational: true,
+              });
+              deniedBeforePin.add(args.id);
+              response.writeHead(403, { 'content-type': 'application/json' });
+              response.end(JSON.stringify({ code: 'DENIED' }));
+              return;
+            }
             const value = await readAccountGuestSession({
               session: target.binding,
               request: args,
@@ -15111,16 +15138,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               reasonCode: 'AUTHORIZATION_DENIED',
             },
           );
-          const observed = diagnostics.splice(0);
-          expect(
-            observed,
-            JSON.stringify(
-              observed.map(({ message, cause }) => [
-                message,
-                cause instanceof Error ? cause.message : String(cause),
-              ]),
-            ),
-          ).toHaveLength(1);
+          expect([...deniedBeforePin]).toEqual([session.nativeSessionId]);
+          expect(diagnostics.splice(0)).toMatchObject([
+            { message: 'Isolated native endpoint /v1/reference' },
+          ]);
         } finally {
           warnings.mockRestore();
         }
@@ -22759,10 +22780,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
     const ctx = new Context();
     const directory = await mkdtemp(join(tmpdir(), 'allrice-file-relay-'));
-    const childModelEntered = deferred<void>();
-    const finishChildModel = deferred<void>();
+    const childModelEntered = deferred();
+    const finishChildModel = deferred();
     try {
       await ctx.plugin(AgentRegistry);
+      await ctx.plugin(jsonlPersistence, {
+        root: join(directory, 'sessions'),
+        compression: 'none',
+      });
       await ctx.plugin(SessionStore);
       await ctx.plugin(SessionQuery, []);
       await ctx.plugin(SessionData).await();
@@ -22777,7 +22802,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         .plugin(WorkingDirectory, { defaultDirectory: directory })
         .await();
       await ctx.plugin(Subagents, {}).await();
-      await ctx.plugin(SpawnInProcess, {}).await();
+      await ctx.plugin(SpawnInProcess, { providerName: 'spawn' }).await();
       class FileRelayModel extends LlmAdapter {
         async *stream(request: GenerateOptions) {
           childModelEntered.resolve();
@@ -25449,7 +25474,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   }, 60_000);
 
   it('keeps the live Team return delivery tools and pair through the sealed native observer while fencing the other tools', async (test) => {
-    const f = await setup({ crossWorkspaceColleague: true });
+    const sessionDir = await mkdtemp(
+      join(tmpdir(), 'allrice-team-return-vocational-e2e-'),
+    );
+    test.onTestFinished(() => rm(sessionDir, { recursive: true, force: true }));
+    const f = await setup({
+      crossWorkspaceColleague: true,
+      localEmployeeRoot: join(sessionDir, 'employees'),
+    });
     await openModelGate(test);
     const active = AbortSignal.any([test.signal, AbortSignal.timeout(45_000)]);
     const db = isolated.db;
@@ -25700,10 +25732,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
     // 3. Boot real DSH runtime + real staged production account-guest-control.js
     //    + real allrice-native-web-owner.mjs prompt/delegation observers + GatewayLlmAdapter.
-    const sessionDir = await mkdtemp(
-      join(tmpdir(), 'allrice-team-return-vocational-e2e-'),
-    );
-    test.onTestFinished(() => rm(sessionDir, { recursive: true, force: true }));
     const guestDir = join(sessionDir, 'staged-guest');
     const stagedFiles = await readStageAAccountGuestFiles(guestDir);
     await Promise.all(
@@ -26008,7 +26036,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
 
       await ctx.plugin(Subagents, { maxDepth: 1 }).await();
-      await ctx.plugin(SpawnInProcess, {}).await();
+      await ctx.plugin(SpawnInProcess, { providerName: 'spawn' }).await();
       const cliPath = import.meta.filename;
       await ctx.plugin(terminalPlugin, { cliPath });
       await ctx.plugin(guestControlPlugin, {
@@ -26316,7 +26344,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const owner = await ctx.agents.create({
         sessionId: leadSessionId,
         agentOptions: { provider: 'fixture', model: 'model' },
-        meta: { cwd: sessionDir },
+        meta: { cwd: f.a.cwd },
       });
       try {
         const openPromptObserver = (scopeId: string, requestId: string) => {
