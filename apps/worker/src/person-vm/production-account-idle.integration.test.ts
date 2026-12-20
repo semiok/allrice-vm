@@ -140,7 +140,10 @@ import {
   loadAccountEmployeeToolModules,
 } from '../native-web/account-employee-tool-guard.js';
 import { loadFixtureToolRuntime } from '../../test/native-tool-call.fixture.js';
-import { productionNativeMemoryToolDefinitions } from './production-native-memory.js';
+import {
+  createProductionNativeMemorySource,
+  productionNativeMemoryToolDefinitions,
+} from './production-native-memory.js';
 import { readAccountTurnContext } from '../native-web/account-host/turn-context.js';
 import type {
   AccountHostInput,
@@ -155,7 +158,10 @@ import {
 import { createProductionAccountModel } from './model-authorization/account-model.js';
 import type { AccountNativeModelGuest } from './model-authorization/contracts.js';
 // @ts-expect-error The sealed native Guest proof reader is JavaScript.
-import { readScheduledMessage } from '../../dsh/allrice-native-web-owner.mjs';
+import {
+  installNativeMemoryTools,
+  readScheduledMessage,
+} from '../../dsh/allrice-native-web-owner.mjs';
 import { createProductionAccountIdle } from './production-account-idle.js';
 import * as upgradeFence from './production-upgrade-fence.js';
 import {
@@ -572,24 +578,15 @@ suite('production account idle ownership', () => {
             lifetime: signal,
           });
           if (path === 'memory') {
-            const memory = toolDefinitions.map((tool): ToolDefinition => ({
-              name: 'mcp__allrice__' + tool.id,
-              description: tool.description,
-              parameters: tool.parameters,
-              output: {
-                schema: { type: 'string' },
-                render: (_args, value) => [
-                  { type: 'text', text: String(value) },
-                ],
-              },
-              execute: async () => {
-                throw Error('Unexpected memory execution');
-              },
-            }));
-            for (const tool of memory) {
-              native.tools.register(tool);
-              definitions.set(tool.name, tool);
-            }
+            const { toolVersions } = createProductionNativeMemorySource();
+            const memory: readonly ToolDefinition[] = installNativeMemoryTools(
+              native,
+              toolDefinitions.map((tool) => ({
+                ...tool,
+                version: toolVersions[tool.id],
+              })),
+            );
+            for (const tool of memory) definitions.set(tool.name, tool);
           }
           native.on(
             'agent/assistant-stream',
@@ -1037,6 +1034,11 @@ suite('production account idle ownership', () => {
           expect(sample.references).toHaveLength(1);
           expect(sample.rpc.length).toBeGreaterThan(1);
           expect(sample.sql.length).toBeGreaterThan(0);
+          expect(sample.sql).not.toContainEqual(
+            expect.stringMatching(
+              /allrice_(?:employee_module_bindings|brand_media_)/u,
+            ),
+          );
           if (path === 'memory') {
             const output = JSON.stringify(sample.model);
             expect(output).toContain(toolDefinitions[1]!.description);
