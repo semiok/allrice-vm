@@ -17,6 +17,7 @@ import { z } from 'zod';
 import {
   dEntryAdmittedTeamIntentKey,
   dEntryEmployeeAgentPresetId,
+  DEntryDelegationStatusesSchema,
   DEntryGoalMutationSchema,
   DEntryGoalScopeSchema,
   type DEntryAccountHostKey,
@@ -47,6 +48,8 @@ import {
   publishDEntryAccountOutput,
   publishDEntryAccountHistoryCatalog,
   readDEntryAccountDirectory,
+  readDEntryTeamReturns,
+  recordDEntryDelegatedArtifactReferences,
   readDEntryActiveDelegationSessions,
   readDEntryDelegationTeam,
   readDEntryEmployeeSessionOriginsWithRoots,
@@ -82,7 +85,11 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import { changeSubagentPlugin } from '@allrice/database/subagent-plugin';
-import { teamTaskPluginSettingKey } from '@allrice/database/team-task-plugin';
+import {
+  readDEntryTeamEpoch,
+  teamTaskPluginSettingKey,
+} from '@allrice/database/team-task-plugin';
+import { dEntryTeamReturnRequestId } from '../../../packages/database/src/d-entry-team-returns.ts';
 import { readStageAAccountGuestFiles } from '../src/native-web/account-guest-artifacts.js';
 import type * as GuestControlModule from '../src/native-web/account-guest-control.js';
 import type * as AccountTerminalModule from '../src/native-web/account-terminal-provider.js';
@@ -485,6 +492,124 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         };
       }
 
+      async function publishBulkDeliveries(ids: readonly string[]) {
+        return db.begin(async (tx) => {
+          const loginSessionId = f.context.sessionId!;
+          const checksum = 'sha256:' + 'a'.repeat(64);
+          const authorization = {
+            kind: 'built-in',
+            grantEpoch: await readDEntryTeamEpoch(tx, root),
+          };
+          await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
+            select id,organization_id,workspace_id,person_id,'succeeded','{"generation":"4.0"}'::jsonb
+            from allrice_d_entry_task_queue where id=any(${[...ids]}::uuid[])`;
+          const affected = await tx<{ objectId: string }[]>`
+            with files as materialized (
+              select q.id as run_id,q.workspace_id,q.thread_id,gen_random_uuid() as object_id,
+                gen_random_uuid() as version_id,'team-delivery-' || g.ordinal || '.docx' as file_name
+              from allrice_d_entry_task_queue q cross join generate_series(1,50) as g(ordinal)
+              where q.id=any(${[...ids]}::uuid[])
+            ), objects as (
+              insert into allrice_storage_objects(id,organization_id,workspace_id,owner_id,
+                object_key,category,media_type,size_bytes,checksum,state,visibility,immutable)
+              select object_id,${organizationId},workspace_id,${personId},
+                concat('organizations/',${organizationId}::uuid,'/workspaces/',workspace_id,
+                  '/owners/',${personId}::uuid,'/exports/',object_id),
+                'exports','application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                1,${checksum},'ready','private',true from files returning id
+            ), versions as (
+              insert into allrice_deliverable_versions(id,organization_id,workspace_id,owner_id,
+                object_id,series_id,version,session_id,file_name,format)
+              select f.version_id,${organizationId},f.workspace_id,${personId},f.object_id,
+                f.version_id,1,f.thread_id,f.file_name,'docx'
+              from files f join objects o on o.id=f.object_id returning id
+            ), artifacts as (
+              insert into allrice_workbench_artifacts(version_id,organization_id,workspace_id,
+                owner_id,run_id,kind,provenance,request_id,request_digest)
+              select f.version_id,${organizationId},f.workspace_id,${personId},f.run_id,'document',
+                jsonb_build_object('kind','tool_result','runId',f.run_id),
+                'dsh-delivery:' || f.version_id,${checksum}
+              from files f join versions v on v.id=f.version_id returning version_id
+            )
+            select f.object_id as "objectId" from files f join artifacts a on a.version_id=f.version_id`;
+          expect(affected).toHaveLength(ids.length * 50);
+          const references = new Map<string, string[]>();
+          async function sealedTask(
+            id: string,
+            position: number,
+            source: 'prompt' | 'delegation',
+            requestId: string,
+            input: Parameters<typeof tx.json>[0],
+          ) {
+            await tx`insert into allrice_d_entry_task_queue(id,position,dispatch_position,person_id,
+              organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,
+              source,request_id,login_session_id,input,state,native_attempt_id,native_operation,
+              native_instance_id,native_epoch,native_generation,native_receipt_id,native_message_id,native_cursor)
+              values(${id},${position},${position},${personId},${organizationId},${workspaceId},
+                ${root.employeeInstanceId},${root.threadId},${host.vmId},${root.nativeSessionId},
+                ${source},${requestId},${loginSessionId},${tx.json(input)},'succeeded',gen_random_uuid(),'dispatch',
+                ${host.instanceId},${host.leaseEpoch},${host.generation},${id},${id},1)`;
+          }
+          for (let offset = 0; offset < ids.length; offset += 5) {
+            const members = ids.slice(offset, offset + 5);
+            const runId = randomUUID();
+            const requestId = randomUUID();
+            await sealedTask(runId, 1000 + offset, 'prompt', requestId, {
+              builtInDelegation: {
+                kind: 'built-in',
+                taskId: runId,
+                requestId,
+                binding: root,
+                loginSessionId,
+              },
+            });
+            await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
+              values(${runId},${organizationId},${workspaceId},${personId},'succeeded','{"generation":"4.0"}')`;
+            await tx`update allrice_d_entry_task_queue q
+              set input = q.input || jsonb_build_object(
+                'delegation',jsonb_set(q.input->'delegation','{runId}',to_jsonb(${runId}::text)),
+                'teamReturnAuthorization',${tx.json(authorization)}::jsonb),
+              native_attempt_id=gen_random_uuid(),native_operation='dispatch',native_instance_id=${host.instanceId},
+              native_epoch=${host.leaseEpoch},native_generation=${host.generation},native_receipt_id=q.id::text
+              where q.id=any(${members}::uuid[])`;
+            const [delivery] = await readDEntryTeamReturns(tx, host, runId);
+            if (!delivery) throw Error('Missing bulk Team return');
+            const files = await recordDEntryDelegatedArtifactReferences(
+              tx,
+              host,
+              delivery,
+              members,
+            );
+            for (const member of members) {
+              const artifacts = files.get(member);
+              expect(artifacts).toHaveLength(50);
+              references.set(
+                member,
+                artifacts!.map(({ id }) => id),
+              );
+            }
+            const returnRequestId = dEntryTeamReturnRequestId(runId);
+            await sealedTask(
+              randomUUID(),
+              1001 + offset,
+              'delegation',
+              returnRequestId,
+              {
+                teamReturnToLead: true,
+                teamReturnDisclosedMemberIds: members,
+                teamReturnAuthorization: authorization,
+                delegation: {
+                  runId,
+                  nativeSessionId: root.nativeSessionId,
+                  callId: returnRequestId,
+                },
+              },
+            );
+          }
+          return { references, objectId: affected[0]!.objectId };
+        });
+      }
+
       const loadNext = createRequire(
         new URL('../../web/package.json', import.meta.url),
       );
@@ -647,6 +772,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         };
         let workerRequests = 0;
         let workerStatus: number | undefined;
+        let workerReceiptHeader: unknown;
+        let browserProof: Parameters<Publisher>[0] | undefined;
         let workerWrites = 0;
         let webWrites = 0;
         const webErrors: unknown[] = [];
@@ -672,6 +799,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             workerRequests++;
             response.once('finish', () => {
               workerStatus = response.statusCode;
+              workerReceiptHeader = response.getHeader(
+                accountPublicationHeader,
+              );
             });
             void stage.run('worker', () => handlers!.handle(request, response));
           }),
@@ -716,6 +846,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     else response.end();
                   },
                   async (scope, token, active, write) => {
+                    browserProof = scope;
                     await beforeBrowserWrite?.();
                     await publishDEntryAccountOutput(
                       scope,
@@ -1065,6 +1196,102 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${changed.threadId}`;
         };
         expect((await read({ threadId: root.threadId })).status).toBe(403);
+        // Give the batch 20 disclosed cross-workspace members with 50
+        // immutable deliveries each. Both HTTP hops use their real PG fences.
+        await db`update allrice_chat_sessions set archived_at=null where id=${changed.threadId}`;
+        const crossIds = cards.flatMap(({ id, workspaceId }) =>
+          workspaceId === otherWorkspace ? [id] : [],
+        );
+        const more = await db<{ id: string }[]>`
+          insert into allrice_d_entry_task_queue(position,dispatch_position,person_id,organization_id,
+            workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,source,request_id,
+            login_session_id,input,state,native_message_id,native_cursor)
+          select q.position+100,q.position+100,q.person_id,q.organization_id,q.workspace_id,
+            q.employee_instance_id,q.thread_id,q.vm_id,q.native_session_id,q.source,gen_random_uuid()::text,
+            q.login_session_id,q.input,'succeeded',gen_random_uuid()::text,1
+          from allrice_d_entry_task_queue q where q.id=any(${crossIds}::uuid[])
+          order by q.position returning id`;
+        const bulkRequest = {
+          threadId: root.threadId,
+          statusIds: [...crossIds, ...more.map(({ id }) => id)],
+        };
+        const bulk = await publishBulkDeliveries(bulkRequest.statusIds);
+        statements.length = 0;
+        const bulkResponse = await read(bulkRequest);
+        expect(
+          bulkResponse.status,
+          bulkResponse.ok
+            ? undefined
+            : JSON.stringify({
+                workerStatus,
+                workerReceiptHeader,
+                problem: await bulkResponse.clone().text(),
+                queries: statements.map(({ connection, query }) => [
+                  connection,
+                  query.trimStart().slice(0, 150),
+                ]),
+              }),
+        ).toBe(200);
+        expect(workerReceiptHeader).toBe('delegation');
+        expect(bulkResponse.headers.get(accountPublicationHeader)).toBeNull();
+        const body = await bulkResponse.json();
+        expect(body).not.toHaveProperty('publication');
+        const { statuses } = DEntryDelegationStatusesSchema.parse(body);
+        expect(statuses).toHaveLength(20);
+        for (const status of statuses) {
+          expect(status.delegatedArtifacts?.map(({ id }) => id).sort()).toEqual(
+            [...(bulk.references.get(status.id) ?? [])].sort(),
+          );
+          expect(status.delegatedArtifacts).toHaveLength(50);
+        }
+        const exactIds = [...bulk.references.values()].flat().sort();
+        expect(
+          browserProof?.sources
+            .flatMap(({ delegatedArtifactIds }) => delegatedArtifactIds ?? [])
+            .sort(),
+        ).toEqual(exactIds);
+        const previousHeaderBytes = Buffer.from(
+          JSON.stringify(browserProof),
+        ).toString('base64url').length;
+        expect(previousHeaderBytes).toBeGreaterThan(52_000);
+        console.info(
+          'T3_DELEGATED_ARTIFACT_BODY',
+          JSON.stringify({
+            statuses: statuses.length,
+            references: exactIds.length,
+            previousHeaderBytes,
+            publicationHeader: workerReceiptHeader,
+            ...cost(),
+          }),
+        );
+
+        const writesBeforeRevocation = webWrites;
+        beforeBrowserWrite = async () => {
+          beforeBrowserWrite = undefined;
+          await db`update allrice_storage_objects set retention_until=clock_timestamp()
+            where id=${bulk.objectId}`;
+        };
+        statements.length = 0;
+        const revokedBulk = await read(bulkRequest);
+        expect(
+          workerStatus,
+          workerStatus === 200
+            ? undefined
+            : JSON.stringify({
+                problem: await revokedBulk.clone().text(),
+                queries: statements.map(({ connection, query }) => [
+                  connection,
+                  query.trimStart().slice(0, 150),
+                ]),
+              }),
+        ).toBe(200);
+        expect(workerReceiptHeader).toBe('delegation');
+        expect(revokedBulk.status).toBe(403);
+        const deniedBody = await revokedBulk.text();
+        expect(deniedBody).not.toContain(guestResult);
+        expect(deniedBody).not.toContain('team-delivery-');
+        expect(webWrites).toBe(writesBeforeRevocation);
+
         beforeBrowserWrite = async () => {
           beforeBrowserWrite = undefined;
           await db`update allrice_sessions set expires_at=clock_timestamp()

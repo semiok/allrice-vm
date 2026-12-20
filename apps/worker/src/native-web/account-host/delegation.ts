@@ -537,9 +537,11 @@ export async function readAccountDelegationStatuses(
           request_id: string;
           native_message_id: string | null;
           delegation: unknown;
+          canHaveArtifacts: boolean;
         }[]
       >`select id,state,workspace_id,employee_instance_id,thread_id,native_session_id,
-          request_id,native_message_id,input->'delegation' as delegation
+          request_id,native_message_id,input->'delegation' as delegation,
+          input ? 'teamReturnAuthorization' as "canHaveArtifacts"
         from allrice_d_entry_task_queue q
         where id=any(${ids}::uuid[]) and source='delegation' and vm_id=${host.vmId}
           and organization_id=${host.organizationId} and person_id=${host.personId}
@@ -726,6 +728,7 @@ export async function readAccountDelegationStatuses(
   }
   const crossWorkspace = rows.flatMap(({ task, recipient, issuer }) =>
     typeof request !== 'string' &&
+    task.canHaveArtifacts &&
     task.state === 'succeeded' &&
     recipient.workspaceId !== issuer.workspaceId &&
     resolved.get(task.id)?.kind === 'ok'

@@ -8,6 +8,7 @@ import {
   type WorkbenchFileSharing,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
+import type { readDEntryDerivedFileAuthorities } from './d-entry-operation-files.ts';
 import {
   brandMediaAiDeliveryPattern,
   brandMediaAiObject,
@@ -209,6 +210,27 @@ function evaluateFileAccess(
   };
 }
 
+const denied = { canRead: false, canMaintain: false } as const;
+type FileAccess =
+  | ReturnType<typeof evaluateFileAccess>
+  | (typeof denied & { policy?: undefined; departments: [] });
+
+async function readDerivedOrigins(
+  sql: FilePolicyDatabase,
+  scope: Parameters<typeof readDEntryDerivedFileAuthorities>[1],
+  ids: readonly string[],
+  lock: boolean,
+) {
+  const { readDEntryDerivedFileAuthorities } =
+    await import('./d-entry-operation-files.ts');
+  // Stay on the caller's snapshot and lock scope when one is already held.
+  return 'savepoint' in sql
+    ? readDEntryDerivedFileAuthorities(sql, scope, ids, lock)
+    : sql.begin('isolation level repeatable read read only', (tx) =>
+        readDEntryDerivedFileAuthorities(tx, scope, ids),
+      );
+}
+
 /**
  * Same policy selection and evaluation, on IDs already scoped to the current
  * directory page or its published copies. The caller owns the read snapshot.
@@ -219,20 +241,24 @@ export async function readWorkbenchFilePolicies(
   objectIds: readonly string[],
   lock = false,
 ) {
-  if (!objectIds.length)
-    return new Map<string, ReturnType<typeof evaluateFileAccess>>();
+  const result = new Map<string, FileAccess>();
+  if (!objectIds.length) return result;
+  const { dEntryDerivedExportObject } =
+    await import('./d-entry-operation-files.ts');
   const rows = await tx<
     {
       id: string;
-      policy: WorkbenchFilePolicy;
+      policy: WorkbenchFilePolicy | null;
       publication_status: string | null;
       departments: { id: string; name: string }[];
+      derived: boolean;
     }[]
   >`
     select requested.id, to_jsonb(p) as policy, s.status as publication_status,
-      coalesce(departments.items, '[]'::jsonb) as departments
+      coalesce(departments.items, '[]'::jsonb) as departments,
+      ${dEntryDerivedExportObject(tx, tx`requested.id`)} as derived
     from unnest(${[...objectIds].sort()}::uuid[]) as requested(id)
-    join lateral (${selectFilePolicy(tx, tx`requested.id`, lock ? 'share' : false)}) p on true
+    left join lateral (${selectFilePolicy(tx, tx`requested.id`, lock ? 'share' : false)}) p on true
     left join allrice_knowledge_sources s on s.id=p.reference_source_id
       and s.organization_id=p.organization_id and s.publication_kind is not null
     left join lateral (
@@ -241,17 +267,34 @@ export async function readWorkbenchFilePolicies(
       where d.organization_id=p.organization_id and d.id=any(p.department_ids)
         and d.archived_at is null
     ) departments on true`;
-  return new Map(
-    rows.map((row) => [
-      row.id,
-      evaluateFileAccess(
-        principal,
-        row.policy,
-        row.departments,
-        row.publication_status ?? undefined,
-      ),
-    ]),
-  );
+  const derivedIds = rows.flatMap(({ id, derived }) => (derived ? [id] : []));
+  const lineage = derivedIds.length
+    ? await readDerivedOrigins(
+        tx,
+        {
+          organizationId: principal.organizationId,
+          personId: principal.userId,
+        },
+        derivedIds,
+        lock,
+      )
+    : undefined;
+  const now = Date.now();
+  for (const { id, policy, derived, departments, publication_status } of rows) {
+    if (derived && (lineage?.allowed.get(id)?.deadline ?? -Infinity) <= now)
+      result.set(id, { ...denied, departments: [] });
+    else if (policy)
+      result.set(
+        id,
+        evaluateFileAccess(
+          principal,
+          policy,
+          departments,
+          publication_status ?? undefined,
+        ),
+      );
+  }
+  return result;
 }
 
 function selectOriginReference(
@@ -270,8 +313,9 @@ export async function workbenchOriginFileAccess(
   sql: FilePolicyDatabase,
   lockForWrite = false,
 ) {
-  const denied = { canRead: false, canMaintain: false };
   if (lockForWrite) await readContentPrincipal(context, sql, true);
+  const { dEntryDerivedExportObject } =
+    await import('./d-entry-operation-files.ts');
   // Read policy/identity locks before storage locks throughout this module.
   const current = await workbenchFileAccess(
     context,
@@ -284,11 +328,11 @@ export async function workbenchOriginFileAccess(
       id: string;
       owner_id: string;
       workspace_id: string;
-      visibility: 'private' | 'workspace' | 'organization';
+      derived: boolean;
       brand_media: { ticket: unknown } | null;
     }[]
   >`
-    select o.id,o.owner_id,o.workspace_id,o.visibility,(
+    select o.id,o.owner_id,o.workspace_id,${dEntryDerivedExportObject(sql, sql`o.id`)} as derived,(
       select jsonb_build_object('ticket',q.input->'brandMediaAi')
       from allrice_deliverable_versions v
       join allrice_workbench_artifacts a on a.version_id=v.id
@@ -306,6 +350,26 @@ export async function workbenchOriginFileAccess(
     ${lockForWrite ? sql`for share of o,w` : sql``}
   `;
   if (!origin) return denied;
+  const verifyDerivedOrigin = async (access: {
+    canRead: boolean;
+    canMaintain: boolean;
+  }) => {
+    if (!access.canRead || !origin.derived) return access;
+    if (origin.owner_id !== context.actor.id) return denied;
+    const { allowed } = await readDerivedOrigins(
+      sql,
+      {
+        organizationId: context.organizationId,
+        workspaceId: origin.workspace_id,
+        personId: context.actor.id,
+      },
+      [origin.id],
+      lockForWrite,
+    );
+    return (allowed.get(origin.id)?.deadline ?? -Infinity) > Date.now()
+      ? access
+      : denied;
+  };
   if (origin.brand_media) {
     const { canReadBrandMediaDelivery } =
       await import('./brand-media/delivery-access.ts');
@@ -325,10 +389,10 @@ export async function workbenchOriginFileAccess(
       lockForWrite,
     );
     const owner = principal?.userId === origin.owner_id;
-    return {
+    return verifyDerivedOrigin({
       canRead: owner && current.canRead,
       canMaintain: owner && current.canMaintain,
-    };
+    });
   }
   const [reference] = await sql<
     {
@@ -348,7 +412,10 @@ export async function workbenchOriginFileAccess(
       sql,
       lockForWrite,
     );
-    return { canRead: access.canRead, canMaintain: access.canMaintain };
+    return verifyDerivedOrigin({
+      canRead: access.canRead,
+      canMaintain: access.canMaintain,
+    });
   }
   const principal = await readContentPrincipal(
     { ...context, workspaceId: origin.workspace_id },
@@ -357,10 +424,10 @@ export async function workbenchOriginFileAccess(
   );
   if (!principal) return denied;
   const owner = origin.owner_id === principal.userId;
-  return {
+  return verifyDerivedOrigin({
     canRead: owner,
     canMaintain: owner && principal.writable,
-  };
+  });
 }
 
 function selectReferenceBinding(

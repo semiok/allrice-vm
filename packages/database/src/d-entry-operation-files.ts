@@ -5,7 +5,7 @@ import {
   type RequestContext,
   UuidSchema,
 } from '@allrice/contracts';
-import type { Fragment, TransactionSql } from 'postgres';
+import type { Fragment, Sql, TransactionSql } from 'postgres';
 import { vocationalInputSource } from './d-entry-vocational-input.ts';
 import {
   withDEntryDataAction,
@@ -260,7 +260,7 @@ const derivedFileSource = 'dsh-delegated-artifact-export-v1';
 export const delegatedExportRequestSuffix = ':delegated-sources';
 
 export function dEntryDerivedExportObject(
-  tx: TransactionSql,
+  tx: Sql | TransactionSql,
   objectId: Fragment,
 ) {
   return tx`exists (

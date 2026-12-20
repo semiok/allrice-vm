@@ -55,6 +55,10 @@ import {
   projectServicePreviewTarget,
   readActiveOfficialSkills,
   readDEntryTeamReturns,
+  readWorkbenchDeliverables,
+  readWorkbenchDeliverableIds,
+  readWorkbenchFile,
+  readWorkbenchFileForPortal,
   readOfficialSkillSources,
   requireEmployeePanelsAccess,
   recordDEntryBusinessRunOrigin,
@@ -4722,6 +4726,17 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             ),
           );
         const sent = vi.fn(async () => {});
+        const file = () => readWorkbenchFile(f.context, output.objectId);
+        const portalPreview = () =>
+          readWorkbenchFileForPortal(f.context, output.objectId, 'employee');
+        const directory = () =>
+          readWorkbenchDeliverables(f.context, { workspaceId });
+        const directoryEntry = () =>
+          readWorkbenchDeliverables(f.context, {
+            workspaceId,
+            objectId: output.objectId,
+          });
+        const badge = () => readWorkbenchDeliverableIds(f.context, workspaceId);
         expect(
           await authorizeDEntryDerivedDownload(
             f.context,
@@ -4729,6 +4744,12 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             signal,
           ),
         ).toBe(true);
+        expect((await file()).object).toMatchObject({ id: output.objectId });
+        expect((await portalPreview()).object.id).toBe(output.objectId);
+        expect((await directoryEntry()).files).toMatchObject([
+          { objectId: output.objectId },
+        ]);
+        expect(await badge()).toContain(output.objectId);
         await mention(sent);
         expect(sent).toHaveBeenCalledTimes(1);
         await db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${output.objectId}`;
@@ -4813,6 +4834,24 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         await expect(
           authorizeDEntryDerivedDownload(f.context, output.objectId, signal),
         ).rejects.toMatchObject({ code: 'not_found' });
+        await expect(file()).rejects.toMatchObject({ code: 'not_found' });
+        await expect(portalPreview()).rejects.toMatchObject({
+          code: 'not_found',
+        });
+        await expect(directoryEntry()).rejects.toMatchObject({
+          code: 'not_found',
+        });
+        const files = (await directory()).files;
+        expect(files).not.toContainEqual(
+          expect.objectContaining({ objectId: output.objectId }),
+        );
+        expect(files).toContainEqual(
+          expect.objectContaining({
+            objectId: unrelated.objectId,
+            category: 'upload',
+          }),
+        );
+        expect(await badge()).not.toContain(output.objectId);
         sent.mockClear();
         await expect(mention(sent)).rejects.toMatchObject({
           code: 'not_found',

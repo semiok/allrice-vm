@@ -179,13 +179,13 @@ export function bindBrowserReply(
       | undefined;
   },
   directory?: AccountDirectory,
-  catalogProof?: DEntryAccountPublication,
+  bodyProof?: DEntryAccountPublication,
 ) {
   const { context } = input;
   const encoded = upstream.headers.get(accountPublicationHeader);
   if (!encoded) return;
   const receipt =
-    catalogProof ??
+    bodyProof ??
     DEntryAccountPublicationSchema.parse(
       JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')),
     );
@@ -304,6 +304,11 @@ const privateHeaders = {
 };
 
 const accountRpcEnvelopeOverheadBytes = 2 * 1024 * 1024;
+const accountBodyPublicationSchema = z.strictObject({
+  publication: DEntryAccountPublicationSchema,
+  frame: z.json(),
+});
+
 const maxBufferedAccountRpcBytes =
   accountPreviewMaxBytes + accountRpcEnvelopeOverheadBytes;
 const maxBufferedAccountAttachmentBytes =
@@ -1021,7 +1026,22 @@ export async function controlAccountWorkbench(
           operation,
           fields,
         );
-        const view = await readDEntryWorkerJson(upstream, (value) => {
+        const receipt = upstream.headers.get(accountPublicationHeader);
+        const wrapped =
+          receipt === 'delegation'
+            ? accountBodyPublicationSchema.parse(
+                JSON.parse(
+                  new TextDecoder().decode(
+                    await readBoundedAccountRpcPayload(
+                      upstream,
+                      request.signal,
+                      maxBufferedAccountRpcBytes,
+                    ),
+                  ),
+                ),
+              )
+            : undefined;
+        function readView(value: unknown) {
           if ('id' in fields) return DEntryDelegationStatusSchema.parse(value);
           if (fields.statusIds)
             return DEntryDelegationStatusesSchema.parse(value);
@@ -1038,8 +1058,43 @@ export async function controlAccountWorkbench(
             lead: { ...team.lead, ...omittedMetrics },
             tasks: team.tasks.map((task) => ({ ...task, ...omittedMetrics })),
           };
-        });
-        bindBrowserReply(request, upstream, input, fields);
+        }
+        const view = wrapped
+          ? readView(wrapped.frame)
+          : await readDEntryWorkerJson(upstream, readView);
+        const proof = bindBrowserReply(
+          request,
+          upstream,
+          input,
+          fields,
+          undefined,
+          wrapped?.publication,
+        );
+        const statuses =
+          'statuses' in view ? view.statuses : 'id' in view ? [view] : [];
+        const artifactIds = new Set(
+          statuses.flatMap(({ delegatedArtifacts }) =>
+            (delegatedArtifacts ?? []).map(({ id }) => id),
+          ),
+        );
+        if (wrapped || artifactIds.size) {
+          const sources = proof?.sources.filter(
+            ({ delegatedArtifactIds }) => delegatedArtifactIds,
+          );
+          const [recipient] = sources ?? [];
+          const ids = new Set(recipient?.delegatedArtifactIds);
+          if (
+            !hasDEntryAccountHttpPublication() ||
+            proof?.delegation !== 'status' ||
+            !proof.owner ||
+            sources?.length !== 1 ||
+            !artifactIds.size ||
+            ids.size !== artifactIds.size ||
+            [...artifactIds].some((id) => !ids.has(id)) ||
+            ('threadId' in fields && recipient?.threadId !== fields.threadId)
+          )
+            throw new DataAccessError('authorization_denied');
+        }
         return reply(Response.json(view));
       }
       case 'status': {
@@ -1171,12 +1226,9 @@ export async function controlAccountWorkbench(
                 !hasDEntryAccountHttpPublication())
           )
             throw new DataAccessError('authorization_denied');
-          const { publication, frame } = z
-            .strictObject({
-              publication: DEntryAccountPublicationSchema,
-              frame: z.json(),
-            })
-            .parse(JSON.parse(new TextDecoder().decode(payload)));
+          const { publication, frame } = accountBodyPublicationSchema.parse(
+            JSON.parse(new TextDecoder().decode(payload)),
+          );
           if (
             (receiptKind === 'history') !==
             Boolean(publication.modelDisclosure)
