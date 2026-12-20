@@ -63,6 +63,7 @@ import {
   publishDEntryBrandMediaBootstrap,
   readAccountBrandMediaGrant,
   readDEntryAccountDirectory,
+  readLockedPersonVmEmployeeInstructions,
   readPlatformModelSettings,
   requireEmployeePanelsAccess,
   revokeSession,
@@ -85,6 +86,7 @@ import {
 } from '../../../packages/d-entry-principal/test/host-fixture.js';
 import { createDEntryPrincipalControl } from '../src/d-entry/principal-control.js';
 import * as releasedProfile from '../src/d-entry/released-profile.js';
+import { renderEmployeeInstructions } from '../src/native-web/employee-instructions.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
 import * as productionModel from '../src/person-vm/production-native-model-execution.js';
 import * as gatewayModule from '@allrice/model-gateway';
@@ -723,9 +725,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
           values (${personId},${organizationId},${host.vmId},${host.instanceId},${host.leaseEpoch},
             ${host.generation},'running',${jobId},clock_timestamp())`;
+        const profile = await readLockedPersonVmEmployeeInstructions(
+          tx,
+          identity,
+        );
         await claimDEntryEmployeeSessionRoot(tx, root, {
           ...preset,
-          instructions: 'Fixture only',
+          instructions: renderEmployeeInstructions(profile),
         });
         await pinDEntryEmployeeSession(tx, {
           ...root,

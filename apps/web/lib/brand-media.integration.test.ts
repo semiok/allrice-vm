@@ -3194,7 +3194,6 @@ suite(
           );
           const execution = await resolveEmployeeExecution({
             ...scope,
-            sessionId: session.id,
             runId: sent.run.id,
           });
           const [row] = await f.db<{ prompt_snapshot: unknown }[]>`
@@ -5124,7 +5123,7 @@ suite(
           a.scope.workspaceId,
           session.id,
           {
-            text: '请根据品牌资料画一张图。',
+            text: `${brandMediaConversationSelector}\n请根据品牌资料画一张图。`,
             clientMessageId: randomUUID(),
           },
         );
