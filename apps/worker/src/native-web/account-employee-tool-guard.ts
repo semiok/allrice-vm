@@ -310,7 +310,7 @@ export function installAccountEmployeeToolGuard(
       agent.session.header.parentSession === undefined &&
       options.delegationDepthOf(agent) === 0 &&
       !goalRound(agent) &&
-      !options.brandMedia?.isAiRoot(agent);
+      (options.brandMedia?.isOrdinaryRoot(agent) ?? true);
 
     const prepare = async (agent: Agent, caller: AbortSignal) => {
       const signal = AbortSignal.any([caller, options.lifetime]);

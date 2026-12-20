@@ -349,6 +349,9 @@ export function createAccountBrandMedia(
 
   return {
     isAiRoot,
+    isOrdinaryRoot(agent: Agent) {
+      return (authority.rootKind?.(agent) ?? 'ordinary') === 'ordinary';
+    },
     noteTeamProjection(input: GenerateOptions, projected: GenerateOptions) {
       if (input.messages !== projected.messages)
         beforeTeam.set(projected, input.messages);
