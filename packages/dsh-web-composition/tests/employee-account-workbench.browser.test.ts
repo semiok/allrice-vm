@@ -13,6 +13,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   chromium,
+  errors as playwrightErrors,
   type Page,
   type Locator,
   type APIResponse,
@@ -290,7 +291,10 @@ declare global {
         outcome: string;
       }>;
       inspect(): unknown;
-      inspectSidebar(threadId: string, nativeId: string): unknown;
+      inspectSidebar(
+        threadId: string,
+        nativeId: string,
+      ): { schedule?: { status: string; settled: boolean } };
       generation(): number | null;
     };
     __a6SlowSelection?: {
@@ -11429,6 +11433,49 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '全部', exact: true })
               .click();
           };
+          async function waitForScheduleCatalog(
+            {
+              threadId,
+              nativeSessionId,
+            }: {
+              threadId: string;
+              nativeSessionId: string;
+            },
+            expected: { taskId: string } | { employeeId: string },
+          ) {
+            await page.waitForFunction(
+              ({ threadId, nativeSessionId, expected }) => {
+                const observed = window.__a6Observed?.inspectSidebar(
+                  threadId,
+                  nativeSessionId,
+                ).schedule;
+                if (observed?.status !== 'ready' || !observed.settled)
+                  return false;
+                const view = Reflect.get(
+                  document,
+                  Symbol.for('allrice.d-entry.schedule-directory'),
+                );
+                if ('taskId' in expected)
+                  return (
+                    view?.directory.tasks.some(
+                      (task: { id: string; sessionId: string }) =>
+                        task.id === expected.taskId &&
+                        task.sessionId === nativeSessionId,
+                    ) === true
+                  );
+                return (
+                  view?.catalog?.manager === true &&
+                  view.directory.employees.length > 1 &&
+                  view.directory.employees.some(
+                    (employee: { id: string }) =>
+                      employee.id === expected.employeeId,
+                  )
+                );
+              },
+              { threadId, nativeSessionId, expected },
+              { timeout: 7000 },
+            );
+          }
           const backToSaved = async () => {
             await expandComposerSidebar();
             await clickSidebarSession(/产品策划.*个工作/, created.threadId);
@@ -11796,26 +11843,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await clickSidebarSession(/数据分析.*个工作/, turnRoot.threadId);
             await waitForThreadAddress(turnRoot.threadId);
             await waitForFocusedRoot(turnRoot);
-            // The journal card can arrive before the independently authorized
-            // Schedule catalog. Wait for this exact task and root to be published.
-            await page.waitForFunction(
-              ({ id, sessionId }) =>
-                Reflect.get(
-                  document,
-                  Symbol.for('allrice.d-entry.schedule-directory'),
-                )?.directory.tasks.some(
-                  (task: { id: string; sessionId: string }) =>
-                    task.id === id && task.sessionId === sessionId,
-                ) === true,
-              { id: nativeTask.id, sessionId: turnRoot.nativeSessionId },
-              { timeout: 7000 },
-            );
             const card = page
               .locator('[data-tool="schedule_create"]')
               .filter({ hasText: turnTitle });
             const detail = card.getByRole('button', {
               name: '打开任务详情：' + turnTitle,
             });
+            // Mounting the journal card can start its own native catalog read.
+            // Wait for that read and the authorization for this exact task.
+            await detail.waitFor();
+            await waitForScheduleCatalog(turnRoot, { taskId: nativeTask.id });
             await detail.click();
             const taskPane = page.getByRole('complementary', {
               name: '任务详情',
@@ -12408,22 +12445,69 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const guestBeforeAutomation = await guestSessions();
               const workBeforeAutomation = (await readWorkTree()).counts;
               const urlBeforeAutomation = page.url();
+              // The document can still hold a previous manager's catalog.
+              // Wait for the read started by this mount before using it.
+              const managerCatalog = page.waitForResponse((reply) => {
+                if (reply.url() !== teamRpcUrl || !reply.ok()) return false;
+                const data = reply.request().postDataJSON();
+                return (
+                  data?.endpoint === 'schedule/catalog' &&
+                  JSON.parse(data.envelope).payload.args.includeUnopened ===
+                    true
+                );
+              });
+              void managerCatalog.catch(() => {});
               await openAutomations();
-              await page.waitForFunction(
-                () =>
-                  (Reflect.get(
-                    document,
-                    Symbol.for('allrice.d-entry.schedule-directory'),
-                  )?.directory.employees.length ?? 0) > 1,
-              );
+              await (await managerCatalog).finished();
+              await waitForScheduleCatalog(created, {
+                employeeId: employeeInstanceId,
+              });
               await newAutomation.click();
               await employeePicker.waitFor();
               await page.keyboard.press('Escape');
-              await employeePicker.waitFor({ state: 'hidden' });
+              await employeePicker.waitFor({ state: 'detached' });
+              await waitForScheduleCatalog(created, {
+                employeeId: employeeInstanceId,
+              });
+              const scheduleGeneration = () =>
+                page.evaluate(
+                  () =>
+                    Reflect.get(
+                      document,
+                      Symbol.for('allrice.d-entry.schedule-presentation'),
+                    )?.generation as number | undefined,
+                );
+              const generation = await scheduleGeneration();
+              const employee = employeePicker.getByRole('button', {
+                name: '产品策划',
+                exact: true,
+              });
               await newAutomation.click();
-              await employeePicker
-                .getByRole('button', { name: '产品策划', exact: true })
-                .click();
+              try {
+                await employee.click();
+              } catch (cause) {
+                if (!(cause instanceof playwrightErrors.TimeoutError))
+                  throw cause;
+                const current = await scheduleGeneration();
+                if (
+                  generation === undefined ||
+                  current === undefined ||
+                  current <= generation ||
+                  (await employeePicker.isVisible())
+                )
+                  throw cause;
+                // Revoking the old directory closes its uncommitted picker.
+                // Open a new picker only after the new directory authorizes it.
+                console.info('A8 employee picker directory changed', {
+                  generation,
+                  current,
+                });
+                await waitForScheduleCatalog(created, {
+                  employeeId: employeeInstanceId,
+                });
+                await newAutomation.click();
+                await employee.click();
+              }
               expect(await local.getByRole('textbox').isEditable()).toBe(true);
               expect(page.url()).toBe(urlBeforeAutomation);
               expect(creationAttempts).toEqual([]);
@@ -13394,7 +13478,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await offDraft.getByRole('textbox').fill(offText);
           const offModel = offDraft.getByLabel('选择模型', { exact: true });
           try {
+            // Draft editability precedes the independent model catalog read.
+            // Check that the model is enabled once that read has settled.
+            const modelLoad = performance.now();
+            await offDraft
+              .getByTitle('正在加载模型…', { exact: true })
+              .waitFor({ state: 'hidden' });
             await expect.poll(() => offModel.isEnabled()).toBe(true);
+            console.info('A8 warm draft model catalog ready', {
+              waitMs: Math.round(performance.now() - modelLoad),
+              draftReads,
+            });
           } catch (error) {
             throw Error(
               JSON.stringify({
