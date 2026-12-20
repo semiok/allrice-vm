@@ -1,5 +1,9 @@
 import type { IconProps } from '@deepseek-ai/dsh-client-ui-primitives';
-import type { ComponentType, CSSProperties } from 'react';
+import {
+  useInsertionEffect,
+  type ComponentType,
+  type CSSProperties,
+} from 'react';
 
 // RC.4's public symbol artwork inherits CSS variables at the use site.
 // Retain the regular default for every instance outside these controls.
@@ -23,17 +27,22 @@ export function WorkbenchStrokeIcon({
   size: number;
   stroke?: number;
 }) {
+  useInsertionEffect(() => {
+    const head = document.head;
+    if (head.querySelector('style[data-allrice-workbench-icon-stroke]')) return;
+
+    const stylesheet = document.createElement('style');
+    stylesheet.setAttribute('data-allrice-workbench-icon-stroke', '');
+    stylesheet.textContent = workbenchIconStroke;
+    head.append(stylesheet);
+  }, []);
+
   const style: CSSProperties & { '--workbench-icon-stroke-width': string } = {
     '--workbench-icon-stroke-width': stroke + 'px',
   };
   return (
-    <>
-      <style href="allrice-workbench-icon-stroke" precedence="component">
-        {workbenchIconStroke}
-      </style>
-      <svg width={size} height={size} aria-hidden="true" style={style}>
-        <Icon size={size} />
-      </svg>
-    </>
+    <svg width={size} height={size} aria-hidden="true" style={style}>
+      <Icon size={size} />
+    </svg>
   );
 }
