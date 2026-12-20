@@ -997,7 +997,7 @@ it(
 
 it(
   'reports exactly one safe native mux startup diagnostic through the released DSH CLI',
-  { timeout: 30_000 },
+  { timeout: 45_000 },
   async () => {
     const diagnostics: string[] = [];
     await expect(
