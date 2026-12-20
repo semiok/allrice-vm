@@ -1,5 +1,10 @@
 import { createBrandMediaPolicy } from './account-capabilities/brand-media/policy.js';
 import {
+  createAccountGuestBrandMedia,
+  type BrandMediaOrigin,
+} from './account-capabilities/guest-control.js';
+import { emptyMemoryDigest } from './account-capabilities/memory-frames.js';
+import {
   executeNativeTool,
   loadFixtureToolRuntime,
 } from '../../test/native-tool-call.fixture.js';
@@ -63,6 +68,7 @@ import {
   readAccountToolDisclosure,
 } from './account-capabilities/tool-disclosure.js';
 import {
+  BrandMediaAuthorityUnconfirmed,
   createAccountBrandMedia,
   projectAccountBrandMediaRequest,
 } from './account-brand-media.js';
@@ -182,34 +188,74 @@ it('carries BrandMedia source proof through the sealed journal and withholds leg
       },
       { surfaceOp: 'append' },
     );
+    const materialPin = {
+      kind: 'quote' as const,
+      encoded: encodeEmployeeFileMention({
+        threadId: randomUUID(),
+        label: 'Fixed material',
+        pin: {
+          kind: 'material',
+          sourceId: randomUUID(),
+          revisionId: randomUUID(),
+          revision: 1,
+          checksum: 'sha256:' + 'e'.repeat(64),
+        },
+      }),
+    };
+    publication.record(
+      session.id,
+      { materialHistory: [materialPin] },
+      'assistant',
+      { id: randomUUID(), cursor: derived.seq },
+    );
+    appendPluginRecord(session, accountHistoryRecord, {
+      phase: 'relay',
+      anchor: derived.seq,
+      messageId: randomUUID(),
+      claims: {},
+      modelDisclosure: {
+        brandMedia: { rootNativeSessionId: session.id, grant, sources },
+        materialHistory: [materialPin],
+      },
+    });
     const events = await session.readEvents();
     const rawPage = {
-      cursor: derived.seq,
+      cursor: events.at(-1)!.seq,
       hasMore: false,
       records: events.map((event) => ({ type: 'event', event })),
     };
     const page = await publication.read(session.id, rawPage, signal);
     expect(page).toBeDefined();
-    const internal = events.find(
-      (event) => String(event.type) === 'plugin:allrice/model-disclosure',
-    )!;
+    const internal = events.filter(({ type }) =>
+      [
+        'plugin:allrice/model-disclosure',
+        'plugin:allrice/account-history-proof',
+      ].includes(type),
+    );
+    expect(internal).toHaveLength(4);
     const visibility = page!.proofs.map(({ unconfirmed }) => !unconfirmed);
     const projected = projectDEntryModelHistory(rawPage, page!, visibility);
-    expect(JSON.stringify(projected)).not.toContain(grant);
-    expect(JSON.stringify(projected)).not.toContain(sources[0]!.id);
-    const frame = { type: 'event', event: internal };
-    const disclosure = await publication.read(session.id, frame, signal);
-    expect(disclosure?.proofs).toEqual([{ unconfirmed: true }]);
-    expect(projectDEntryModelHistory(frame, disclosure!, [false])).toEqual({
-      type: 'event',
-      event: {
-        seq: internal.seq,
-        type: 'plugin:allrice/history-unavailable',
-        time: 0,
-        ignorable: true,
-        data: null,
-      },
-    });
+    const publicBytes = JSON.stringify(projected);
+    expect(publicBytes).not.toContain(grant);
+    expect(publicBytes).not.toContain(sources[0]!.id);
+    expect(publicBytes).not.toContain(materialPin.encoded);
+    expect(publicBytes).not.toContain('plugin:allrice/model-disclosure');
+    expect(publicBytes).not.toContain('plugin:allrice/account-history-proof');
+    for (const event of internal) {
+      const frame = { type: 'event', event };
+      const disclosure = await publication.read(session.id, frame, signal);
+      expect(disclosure?.proofs).toEqual([{ unconfirmed: true }]);
+      expect(projectDEntryModelHistory(frame, disclosure!, [false])).toEqual({
+        type: 'event',
+        event: {
+          seq: event.seq,
+          type: 'plugin:allrice/history-unavailable',
+          time: 0,
+          ignorable: true,
+          data: null,
+        },
+      });
+    }
     expect(page?.sourceNativeSessionId).toBe(session.id);
     const bySequence = new Map(page?.records);
     for (const { seq } of [current, summary, checkpoint])
@@ -297,6 +343,286 @@ it('keeps the committed memory input across native steers while BrandMedia requi
   expect(proof.brandMediaOrigin(session.id, 'assembly')).toBeNull();
   expect(proof.brandMediaOrigin(session.id, 'dispatch')).toBeNull();
   expect(proof.personalMemoryInput(session.id)).toBeUndefined();
+});
+
+it('distinguishes unconfirmed grant reads, definitive denial, and cancellation at skill load and dispatch', async () => {
+  const ctx = new Context();
+  const lifetime = new AbortController();
+  const fetchGrant = vi.spyOn(globalThis, 'fetch');
+  try {
+    await loadFixtureSessionServices(ctx);
+    await loadFixtureToolRuntime(ctx);
+    await ctx.plugin(SkillRegistry, {}).await();
+    const session = await createFixtureSession(ctx, SessionId(randomUUID()));
+    const agent = { id: session.id, session } as Agent;
+    Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
+    const message = createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '@brand-media' }],
+    });
+    const brandGrant = 'sha256:' + 'a'.repeat(64);
+    const scope = new AbortController().signal;
+    const origin = ((_id: string, phase: 'assembly' | 'dispatch') =>
+      phase === 'assembly'
+        ? scope
+        : {
+            signal: scope,
+            rootSessionId: session.id,
+            requestId: randomUUID(),
+            messageId: message.id,
+            cursor: 2,
+          }) as BrandMediaOrigin;
+    const brand = await createAccountGuestBrandMedia(
+      ctx,
+      {
+        host: {
+          personId: randomUUID(),
+          organizationId: randomUUID(),
+          vmId: randomUUID(),
+          instanceId: randomUUID(),
+          generation: randomUUID(),
+          leaseEpoch: 1,
+        },
+        secret: 'control-fixture',
+        reverseOrigin: 'https://account-control.invalid',
+        egressCapability: 'fixture',
+        brandMedia: accountBrandMediaDescriptor,
+      },
+      lifetime.signal,
+      () => origin,
+      z,
+    );
+    await brand.observe(agent, scope, true, { grant: brandGrant });
+    fetchGrant
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ grant: brandGrant }));
+    const options = { scope: agent };
+    expect(await ctx.skills.list(options)).toContainEqual(
+      expect.objectContaining({ name: skillName }),
+    );
+    expect(fetchGrant).toHaveBeenCalledTimes(2);
+    fetchGrant.mockClear();
+    fetchGrant
+      .mockRejectedValueOnce(new TypeError('temporary transport failure'))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await expect(ctx.skills.get(skillName, options)).rejects.toBeInstanceOf(
+      BrandMediaAuthorityUnconfirmed,
+    );
+    expect(fetchGrant).toHaveBeenCalledTimes(2);
+    fetchGrant.mockClear();
+    fetchGrant.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    await expect(ctx.skills.get(skillName, options)).resolves.toBeUndefined();
+    expect(fetchGrant).toHaveBeenCalledOnce();
+
+    const request = {
+      provider: 'fixture',
+      model: 'model',
+      sessionId: session.id,
+      signal: scope,
+      messages: [message],
+      tools: [accountBrandMediaDescriptor.readTool],
+    } satisfies GenerateOptions;
+    fetchGrant.mockResolvedValueOnce(Response.json({ grant: brandGrant }));
+    expect((await brand.prepare(request, joinContextSections)).grant).toBe(
+      brandGrant,
+    );
+    const execute = vi.fn(async () => 'released');
+    const denied = vi.fn();
+    const check = (signal = scope) =>
+      brand.execute(agent, scope, signal, execute, denied);
+    fetchGrant.mockClear();
+    fetchGrant
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockRejectedValueOnce(new TypeError('temporary transport failure'));
+    await expect(check()).rejects.toBeInstanceOf(
+      BrandMediaAuthorityUnconfirmed,
+    );
+    expect(fetchGrant).toHaveBeenCalledTimes(2);
+    expect(denied).not.toHaveBeenCalled();
+
+    fetchGrant.mockClear();
+    fetchGrant.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    await expect(check()).rejects.toThrow();
+    expect(fetchGrant).toHaveBeenCalledOnce();
+    expect(denied).toHaveBeenCalledOnce();
+
+    fetchGrant.mockClear();
+    const cancelled = new AbortController();
+    const reason = new DOMException('Stopped by the caller', 'AbortError');
+    fetchGrant.mockImplementationOnce(async () => {
+      cancelled.abort(reason);
+      throw new TypeError('transport closed');
+    });
+    await expect(check(cancelled.signal)).rejects.toBe(reason);
+    expect(fetchGrant).toHaveBeenCalledOnce();
+    expect(execute).not.toHaveBeenCalled();
+  } finally {
+    fetchGrant.mockRestore();
+    lifetime.abort();
+    await ctx.fiber.dispose();
+  }
+});
+
+it('restores current Brand history for an unselected human input and native compaction without restoring its tools', async () => {
+  const ctx = new Context();
+  const lifetime = new AbortController();
+  try {
+    await loadFixtureSessionServices(ctx);
+    const session = await createFixtureSession(ctx, SessionId(randomUUID()));
+    const agent = { id: session.id, session } as Agent;
+    const continued = createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '1' }],
+    });
+    const grant = 'sha256:' + 'a'.repeat(64);
+    let liveGrant: string | null = grant;
+    const article = { kind: 'article', id: randomUUID(), revision: 1 } as const;
+    const readGrant = vi.fn(async () => liveGrant);
+    const read = vi.fn(async () => [article]);
+    const brand = createAccountBrandMedia(
+      ctx,
+      { input: () => continued.id, grant: readGrant, read },
+      lifetime.signal,
+      accountBrandMediaDescriptor,
+    );
+    const policy = createBrandMediaPolicy(brand, () => undefined);
+    const signal = lifetime.signal;
+    const model = { provider: 'fixture', model: 'model' };
+    const reply = createAssistantMessage({
+      source: model,
+      content: [{ type: 'text', text: 'Protected earlier article' }],
+    });
+    session.append('turn/start', { turn: 1 });
+    const step = session.append('step/start', { turn: 1, step: 1 });
+    appendPluginRecord(session, accountHistoryRecord, {
+      phase: 'assistant',
+      anchor: step.seq,
+      claims: {},
+      disclosurePolicy: accountDisclosurePolicy,
+      modelMemoryDigest: emptyMemoryDigest,
+      brandMediaGrant: {
+        sessionId: session.id,
+        grant,
+        version: 1,
+        human: true,
+        replayed: false,
+        history: [article],
+      },
+    });
+    const previous = session.append(
+      'assistant/message',
+      {
+        turn: 1,
+        step: 1,
+        message: reply,
+        stream: [],
+      },
+      { surfaceOp: 'append' },
+    );
+    session.append('step/end', { turn: 1, step: 1 });
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    session.append('turn/start', { turn: 2 });
+    session.append('user/message', continued, { surfaceOp: 'append' });
+    const base = {
+      ...model,
+      signal,
+      sessionId: session.id,
+      messages: [reply, continued],
+      tools: [accountBrandMediaDescriptor.readTool],
+    } satisfies GenerateOptions;
+    const project = (request: GenerateOptions) =>
+      policy.projectHistory({
+        original: request,
+        request,
+        agent,
+        events: session.snapshotEvents(),
+        human: true,
+        join: joinContextSections,
+        signal,
+      });
+    expect(
+      await policy.observeTools({
+        agent,
+        context: { scope: agent, agent, signal },
+        human: true,
+        memory: true,
+        retain: false,
+      }),
+    ).toBe(false);
+    expect(readGrant).not.toHaveBeenCalled();
+    const next = await project(base);
+    expect(next).toMatchObject({
+      request: { messages: [reply, continued], tools: [] },
+      grant,
+      history: [article],
+    });
+    expect(policy.permitsExecution(agent, signal, wire)).toBe(false);
+
+    const compactionId = CompactionId('native-brand-history');
+    const opening = session.append('compaction/start', {
+      compactionId,
+      turn: 2,
+    });
+    const compaction = await project({
+      ...base,
+      purpose: 'compaction',
+      messages: [reply],
+      tools: undefined,
+    });
+    expect(compaction).toMatchObject({
+      request: { messages: [reply] },
+      grant,
+      history: [article],
+    });
+    expect(compaction?.request.tools).toBeUndefined();
+    expect(compaction?.memoryFrames).toBeUndefined();
+    expect(readGrant).toHaveBeenLastCalledWith(
+      agent,
+      expect.any(AbortSignal),
+      'dispatch',
+    );
+
+    appendPluginRecord(session, accountHistoryRecord, {
+      phase: 'compaction',
+      anchor: opening.seq,
+      claims: {},
+      disclosurePolicy: accountDisclosurePolicy,
+      protectedKinds: ['personal-memory'],
+      brandMediaGrant: brandMediaHistoryGrants.get(compaction!.request),
+    });
+    const checkpoint = createUserMessage({
+      source: { kind: 'compact-checkpoint', compactionId },
+      content: [{ type: 'text', text: 'Protected compacted article' }],
+    });
+    const range = { start: previous.seq, end: previous.seq };
+    const summary = session.append('compaction/summary', {
+      compactionId,
+      summary: checkpoint.content,
+      rawOutput: checkpoint.content,
+      shadowedRange: range,
+      shadowedSeqs: [previous.seq],
+      shadowedTokenCount: 1,
+      provider: model.provider,
+      model: model.model,
+      llmStreamCall: true,
+    });
+    session.append('user/message', checkpoint, {
+      sourceEventSeqs: [opening.seq, summary.seq, previous.seq],
+      surfaceOp: { op: 'replace', startSeq: range.start, endSeq: range.end },
+    });
+    session.append('compaction/end', { compactionId, turn: 2 });
+    const compacted = { ...base, messages: [checkpoint, continued] };
+    expect(await project(compacted)).toMatchObject({
+      request: { messages: [checkpoint, continued], tools: [] },
+      grant,
+      history: [article],
+    });
+    liveGrant = null;
+    expect(await project(compacted)).toBeUndefined();
+  } finally {
+    lifetime.abort();
+    await ctx.fiber.dispose();
+  }
 });
 
 it('withdraws the previous BrandMedia listing on an ordinary turn without reading its grant', async () => {

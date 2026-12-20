@@ -50,6 +50,7 @@ export type BrandMediaFrame = {
   memoryDigest?: string;
   scheduled?: true;
   checkpoint?: true;
+  confirmedBrand?: true;
   unproven?: true;
 };
 export type DisclosureKind =
@@ -449,7 +450,7 @@ export function readAccountToolDisclosure(
           disclosurePolicy === accountDisclosurePolicy
         ) {
           const frame = readBrandFrame(brandMediaGrant, brandMedia);
-          if (frame?.branded && frame.history.length) {
+          if (frame?.confirmedBrand) {
             compacting.projected = false;
             compacting.brandFrame = { ...frame, checkpoint: true };
           }
@@ -940,15 +941,16 @@ function readBrandFrame(
     value.human === true &&
     (isEmployeeMaterialHistoryCandidate(history) ||
       (history.length === 0 && value.replayed === false));
+  const confirmedBrand =
+    sameSession &&
+    typeof value.grant === 'string' &&
+    /^sha256:[a-f0-9]{64}$/u.test(value.grant) &&
+    value.human === true;
   return {
     branded: !materialOnly,
     history,
-    sameGrant: Boolean(
-      sameSession &&
-      typeof value.grant === 'string' &&
-      value.grant === scope?.grant &&
-      value.human === true,
-    ),
+    sameGrant: confirmedBrand && value.grant === scope?.grant,
+    ...(confirmedBrand && { confirmedBrand: true as const }),
     replayed: value.replayed === true,
     memoryDigest,
   };

@@ -170,6 +170,8 @@ export function projectAccountBrandMediaRequest(
         allowed &&
         index < currentInput &&
         message.id &&
+        (message.role === 'assistant' ||
+          (message.role === 'user' && source?.kind === 'compact-checkpoint')) &&
         projection.disclosure?.authorized.has(message.id);
       if (
         message.role === 'user' &&

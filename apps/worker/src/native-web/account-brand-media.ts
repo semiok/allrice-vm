@@ -378,7 +378,10 @@ export function createAccountBrandMedia(
       return request.messages.some(({ id }) => {
         const frame = id && brandFrames.get(id);
         return (
-          frame && frame.branded && !frame.unproven && frame.history.length > 0
+          frame &&
+          frame.confirmedBrand &&
+          !frame.unproven &&
+          (frame.memoryDigest !== undefined || frame.checkpoint)
         );
       });
     },
@@ -563,11 +566,11 @@ export function createAccountBrandMedia(
         permitted.delete(request.signal);
         aiApprovals.delete(request.signal);
       }
-      const lostTools = Boolean(past?.restoreFor);
+      const historyOnly = Boolean(past?.restoreFor);
       const assembly = past?.restoreFor
         ? { agent: past.restoreFor, grant: null, human: true, memory: true }
         : !request.purpose && request.signal && assembled.get(request.signal);
-      const aiRoot = !lostTools && assembly && isAiRoot(assembly.agent);
+      const aiRoot = !historyOnly && assembly && isAiRoot(assembly.agent);
       const proof =
         assembly && (assembly.human || aiRoot) ? assembly : undefined;
       const caller = dispatchSignal ?? request.signal;
@@ -581,7 +584,7 @@ export function createAccountBrandMedia(
             )
           : -1;
       const currentInput =
-        lostTools && request.purpose === 'compaction' && input
+        historyOnly && request.purpose === 'compaction' && input
           ? request.messages.length
           : findInput(input);
       const lastUserInput =
@@ -602,7 +605,7 @@ export function createAccountBrandMedia(
         .slice(lastUserInput + 1)
         .some(hasBrandCall);
       const active =
-        !lostTools &&
+        !historyOnly &&
         proof &&
         proof.grant &&
         input &&
@@ -674,7 +677,7 @@ export function createAccountBrandMedia(
       const restoreHistory =
         proof?.human === true && currentInput >= 0 && !automationInputId;
       const retainedGrant =
-        lostTools &&
+        historyOnly &&
         restoreHistory &&
         proof &&
         proof.agent.id === request.sessionId
@@ -735,7 +738,12 @@ export function createAccountBrandMedia(
       // call IDs need only be unique within one assistant message.
       for (const [index, message] of request.messages.entries()) {
         const id = message.id;
-        const frame = id ? disclosure?.brandFrames.get(id) : undefined;
+        const frame =
+          id &&
+          (message.role === 'assistant' ||
+            message.source?.kind === 'compact-checkpoint')
+            ? disclosure?.brandFrames.get(id)
+            : undefined;
         const rejectedBrandFrame = frame?.branded && !frame.sameGrant;
         if (
           message.role === 'assistant' &&
@@ -746,7 +754,10 @@ export function createAccountBrandMedia(
         if (
           id &&
           frame &&
-          (frame.history.length || frame.replayed || frame.unproven)
+          (frame.history.length ||
+            frame.replayed ||
+            frame.unproven ||
+            (historyOnly && frame.confirmedBrand))
         )
           sourceFrames.set(id, frame);
         if (index < currentInput) continue;
@@ -863,7 +874,9 @@ export function createAccountBrandMedia(
       );
       const replayed =
         [...sourceFrames].some(
-          ([id, frame]) => frame.replayed && !withheldFrames.has(id),
+          ([id, frame]) =>
+            (frame.replayed || (frame.checkpoint && frame.confirmedBrand)) &&
+            !withheldFrames.has(id),
         ) ||
         request.messages.some(
           (message, index) =>
@@ -878,7 +891,9 @@ export function createAccountBrandMedia(
         turn.replayed = true;
       }
       const hasSourceHistory = [...sourceFrames].some(
-        ([id, frame]) => !withheldFrames.has(id) && frame.history.length > 0,
+        ([id, frame]) =>
+          !withheldFrames.has(id) &&
+          (frame.history.length > 0 || (historyOnly && frame.confirmedBrand)),
       );
       const hideTransferTools =
         brandDerived ||
@@ -909,7 +924,7 @@ export function createAccountBrandMedia(
         currentInput,
         hideTransferTools,
         {
-          ...(lostTools && { hideReader: true as const }),
+          ...(historyOnly && { hideReader: true as const }),
           automationInputId,
           disclosure: disclosure && { ...disclosure, authorized },
           blockTransfer,
@@ -923,11 +938,15 @@ export function createAccountBrandMedia(
       )
         projectedBrandRequests.add(projected);
       const carried = new Map<string, BrandMediaHistoryProof>();
+      let restoredBrand = false;
       for (const message of projected.messages) {
         const id = message.id;
         if (!id) continue;
+        const frame = sourceFrames.get(id);
+        if (frame?.confirmedBrand && !withheldFrames.has(id))
+          restoredBrand = true;
         const pins =
-          sourceFrames.get(id)?.history ??
+          frame?.history ??
           (authorized.has(id) || currentResults.has(id)
             ? disclosure?.brandSources.get(id)
             : undefined);
@@ -953,7 +972,7 @@ export function createAccountBrandMedia(
       return {
         request: projected,
         ...(historyGrant &&
-          (!lostTools || carriedHistory?.length) && {
+          (!historyOnly || restoredBrand) && {
             grant: historyGrant,
           }),
         ...(carriedHistory && { history: carriedHistory }),

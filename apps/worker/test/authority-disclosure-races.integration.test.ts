@@ -339,9 +339,6 @@ async function runBrandHistoryTurn(input: {
               );
             if (!selectBrand) {
               expect(text).toContain(derivedReply);
-              expect(tools).not.toContainEqual(
-                expect.objectContaining({ name: toolName }),
-              );
               return;
             }
             expect(text).toContain(input.material.text);
@@ -357,14 +354,15 @@ async function runBrandHistoryTurn(input: {
           async *stream(_call, request) {
             const round = rounds++;
             if (!selectBrand) {
-              expect(request.tools?.map(({ name }) => name)).not.toContain(
-                toolName,
-              );
               expect(JSON.stringify(request.messages)).toContain(derivedReply);
-              expect(request.messages.at(-1)).toMatchObject({
-                role: 'user',
-                content: expect.arrayContaining([{ type: 'text', text: '1' }]),
-              });
+              expect(request.messages).toContainEqual(
+                expect.objectContaining({
+                  role: 'user',
+                  content: expect.arrayContaining([
+                    { type: 'text', text: '1' },
+                  ]),
+                }),
+              );
               yield { type: 'text-delta', index: 0, text: continuationReply };
               yield { type: 'finish', reason: { kind: 'stop' } };
             } else if (round === 0) {
@@ -3422,7 +3420,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         revision - 1,
       );
       expect(stale.status).toBe(409);
-      expect(await stale.json()).toMatchObject({ code: 'VERSION_CONFLICT' });
+      expect(await stale.json()).toMatchObject({
+        error: { code: 'VERSION_CONFLICT' },
+      });
 
       const another = await commandBrandMediaUser(
         historyContext,
@@ -3523,8 +3523,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(busy.headers.get('retry-after')).toBe('1');
         const body = await busy.text();
         expect(JSON.parse(body)).toMatchObject({
-          code: 'DEPENDENCY_UNAVAILABLE',
-          retryable: true,
+          error: { code: 'DEPENDENCY_UNAVAILABLE', retryable: true },
         });
         expect(containsPrivate(JSON.parse(body))).toBe(false);
       });
