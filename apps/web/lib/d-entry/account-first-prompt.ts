@@ -14,6 +14,7 @@ export type FirstPrompt = Readonly<{
   confirmedFailure?: true;
 }>;
 export const accountFirstPromptCheckingNoticeDelayMs = 4_000;
+export const accountPromptRetirementNotice = '暂时无法确认任务是否取消。';
 type Pending = {
   root: AccountWorkbenchRoot;
   value: FirstPrompt;
@@ -23,6 +24,7 @@ type Pending = {
   awaitingReceipt?: true;
   signal: AbortSignal;
   checking?: Promise<void>;
+  retiring?: Promise<void>;
   forget(): void;
 };
 
@@ -102,12 +104,17 @@ export async function readAccountPromptReceipt(
     },
   );
   signal.throwIfAborted();
-  if (!response.ok)
-    return { withdrawn: [401, 403, 404, 409, 410].includes(response.status) };
+  if (!response.ok) {
+    const withdrawn = [401, 403, 404, 409, 410].includes(response.status);
+    if (!withdrawn && retireUnrecorded)
+      throw Error('prompt_retirement_unavailable');
+    return { withdrawn };
+  }
   const { receipt } = receiptEnvelope.parse(await response.json());
   signal.throwIfAborted();
   return {
     withdrawn: false,
+    ...(receipt === null && { empty: true as const }),
     ...(receipt?.requestId === requestId && { receipt }),
   };
 }
@@ -218,20 +225,18 @@ export function createAccountFirstPromptTracker(
     const record = records.get(root.signal);
     if (record && !record.signal.aborted) return record;
   }
-  async function readReceipt(
+  function readReceipt(
     root: AccountWorkbenchRoot,
     requestId: string,
     signal: AbortSignal,
     retireUnrecorded = false,
   ) {
-    const { withdrawn, receipt } = await readAccountPromptReceipt(
+    return readAccountPromptReceipt(
       { ...root.target, loginSessionId },
       requestId,
       signal,
       retireUnrecorded,
     );
-    if (withdrawn) tracker.withdraw(root);
-    return receipt;
   }
   const tracker = {
     subscribe(listener: () => void) {
@@ -458,8 +463,10 @@ export function createAccountFirstPromptTracker(
       ]);
       if (signal.aborted) return;
       const checking = readReceipt(root, requestId, signal)
-        .then(async (receipt) => {
-          if (!receipt || signal.aborted || ownsAnotherPrompt()) return;
+        .then(async ({ withdrawn, receipt }) => {
+          if (signal.aborted || ownsAnotherPrompt()) return;
+          if (withdrawn) tracker.withdraw(root);
+          if (!receipt) return;
           if (
             receipt.nativeAccepted &&
             accountFirstPromptReceiptPhase(receipt) !== 'checking'
@@ -478,32 +485,65 @@ export function createAccountFirstPromptTracker(
       retireUnrecorded = false,
     ): Promise<void> {
       const record = get(root);
-      if (!record || record.value.phase !== 'checking')
+      if (!record || record.value.phase !== 'checking' || caller.aborted)
         return Promise.resolve();
-      if (record.checking)
+      if (record.retiring)
         return retireUnrecorded
-          ? record.checking.then(() => tracker.reconcile(root, caller, true))
-          : record.checking;
-      const signal = AbortSignal.any([
-        record.signal,
-        caller,
-        AbortSignal.timeout(4000),
-      ]);
-      record.checking = readReceipt(
-        root,
-        record.value.requestId,
-        signal,
-        retireUnrecorded,
-      )
-        .then((receipt) => {
-          if (!receipt || signal.aborted) return;
-          applyReceipt(record, receipt);
-        })
-        .catch(() => {})
-        .finally(() => {
-          record.checking = undefined;
-        });
-      return record.checking;
+          ? record.retiring
+          : record.retiring.catch(() => {});
+      if (record.checking && !retireUnrecorded) return record.checking;
+      const field = retireUnrecorded ? 'retiring' : 'checking';
+      const waitForRead = retireUnrecorded ? record.checking : undefined;
+      // The tracked submission owns the read. A queue unmount or a switch to
+      // another employee must not cancel a shared read for the same request.
+      const checking = (async () => {
+        if (waitForRead) await waitForRead;
+        if (get(root) !== record || record.value.phase !== 'checking') return;
+        const signal = AbortSignal.any([
+          record.signal,
+          AbortSignal.timeout(4000),
+        ]);
+        try {
+          const { withdrawn, receipt } = await readReceipt(
+            root,
+            record.value.requestId,
+            signal,
+            retireUnrecorded,
+          );
+          if (signal.aborted || get(root) !== record) return;
+          if (withdrawn) tracker.withdraw(root);
+          else if (receipt) applyReceipt(record, receipt);
+        } catch (error) {
+          if (retireUnrecorded && get(root) === record) throw error;
+        }
+      })().finally(() => {
+        record[field] = undefined;
+      });
+      record[field] = checking;
+      return checking;
+    },
+    async reconcileAfterTransport(
+      root: AccountWorkbenchRoot,
+      requestId: string,
+    ) {
+      const record = get(root);
+      if (!record || record.value.requestId !== requestId) return;
+      for (const delay of [0, 1_000, 2_000, 3_000]) {
+        if (get(root) !== record || record.value.phase !== 'checking') return;
+        if (delay) {
+          await new Promise<void>((resolve) => {
+            const finish = () => {
+              clearTimeout(timer);
+              record.signal.removeEventListener('abort', finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, delay);
+            record.signal.addEventListener('abort', finish, { once: true });
+          });
+        }
+        if (get(root) !== record || record.value.phase !== 'checking') return;
+        await tracker.reconcile(root, record.signal);
+      }
     },
   };
   return tracker;

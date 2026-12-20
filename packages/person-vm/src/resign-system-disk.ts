@@ -175,6 +175,26 @@ export function personVmResignSystemDisk(
       await rm(staging, { force: true });
       await syncDiskPoolDirectory(dirname(disk));
     },
+    async discardVerifiedBackup(
+      expected: SystemDiskProof,
+      guard: () => Promise<void>,
+    ) {
+      if (await exists(backup)) {
+        const before = await lstat(backup, { bigint: true });
+        await verify(backup, expected);
+        await guard();
+        signal.throwIfAborted();
+        const after = await lstat(backup, { bigint: true });
+        if (
+          after.dev !== before.dev ||
+          after.ino !== before.ino ||
+          after.ctimeNs !== before.ctimeNs
+        )
+          throw Error('vm_resign_system_disk_identity');
+        await rm(backup);
+      }
+      await syncDiskPoolDirectory(dirname(backup));
+    },
     async discardBackup() {
       await rm(backup, { force: true });
       await syncDiskPoolDirectory(dirname(disk));

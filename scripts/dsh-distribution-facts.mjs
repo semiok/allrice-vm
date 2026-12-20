@@ -89,7 +89,7 @@ export function renderDistributionFacts(distribution, compatibility = {}) {
     );
     assert.ok(
       Number.isSafeInteger(edge.journalContract) &&
-        edge.birthJournalContract < edge.journalContract,
+        edge.birthJournalContract <= edge.journalContract,
     );
     assert.match(edge.replayEvidence, /^sha256:[a-f0-9]{64}$/);
     const key = JSON.stringify([
@@ -136,7 +136,10 @@ export async function nativeSessionReplayDigest(root, edge) {
       }
     }
   }
-  for (const contract of [edge.birthJournalContract, edge.journalContract])
+  for (const contract of new Set([
+    edge.birthJournalContract,
+    edge.journalContract,
+  ]))
     await visit(
       'apps/worker/src/harness/fixtures/dsh-journal-v4/contract-' + contract,
     );

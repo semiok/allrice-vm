@@ -49,6 +49,7 @@ const timestamp = '2026-10-01T00:00:00.000Z';
 
 it('requires a direct, exact-profile journal replay edge and a proven birth', () => {
   const g2 = 'dsh-0.2.1-rc.2-687f282';
+  const rc4 = 'dsh-0.3.0-rc.4-22a53e1';
   const g3 = 'dsh-0.3.0-3333333';
   const g4 = 'dsh-0.4.0-4444444';
   const g5 = 'dsh-0.5.0-5555555';
@@ -65,7 +66,13 @@ it('requires a direct, exact-profile journal replay edge and a proven birth', ()
       journalContract,
       replayEvidence: artifact,
     });
-    const reviews = [edge(g2, g3, 2), edge(g3, g4, 3), edge(g4, g5, 4)];
+    const sameContract = { ...edge(rc4, g3, 2), birthJournalContract: 2 };
+    const reviews = [
+      edge(g2, g3, 2),
+      sameContract,
+      edge(g3, g4, 3),
+      edge(g4, g5, 4),
+    ];
     const check = (
       birthGeneration: string | null,
       runtimeGeneration: string,
@@ -76,6 +83,9 @@ it('requires a direct, exact-profile journal replay edge and a proven birth', ()
         reviews,
       );
     expect(check(g2, g3)).toBe('compatible');
+    expect(check(rc4, g3)).toBe('compatible');
+    expect(check(g3, rc4)).toBe('unreviewed_generation_transition');
+    expect(check(rc4, g4, 3)).toBe('unreviewed_generation_transition');
     expect(check(g3, g4, 3)).toBe('compatible');
     expect(check(g4, g3)).toBe('unreviewed_generation_transition');
     expect(check(g3, g5, 4)).toBe('unreviewed_generation_transition');
@@ -100,7 +110,7 @@ it('requires a direct, exact-profile journal replay edge and a proven birth', ()
           profileId,
           journalContract: 3,
         },
-        [{ ...edge(g3, g4, 3), birthJournalContract: 3 }],
+        [{ ...edge(g3, g4, 3), birthJournalContract: 4 }],
       ),
     ).toBe('unreviewed_generation_transition');
     expect(check(null, g4)).toBe('missing_birth_generation');

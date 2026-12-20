@@ -76,6 +76,7 @@ import {
   checkNativeReleaseCandidate,
   dEntrySourceImageIdentity,
   digestDEntryNativeStorage,
+  inspectPersonVmReleaseRollback,
   planPersonVmReleaseResign,
   rollbackPersonVmReleaseResign,
   verifyActualVmStorage,
@@ -1075,6 +1076,13 @@ for (const lane of ['legacy', 'account'] as const) {
           launchSeal?.workDisk,
         );
         expect(await readBirth()).toEqual(storedBirth);
+        await expect(
+          inspectPersonVmReleaseRollback({
+            ...options,
+            committedPrimary: primary,
+          }),
+        ).resolves.toMatchObject([{ vmId, referenceDigest: digest(oldBytes) }]);
+        expect(await inspectSeal()).toEqual(updated);
 
         // This is the same durable split state as a loss after the catalog
         // commit and before the seal rename. The receipt remains intact.
@@ -1298,6 +1306,12 @@ for (const lane of ['legacy', 'account'] as const) {
           };
           await expect(
             applyPersonVmReleaseResign(primary, stale),
+          ).rejects.toThrow('vm_actual_storage_capture_digest');
+          await expect(
+            inspectPersonVmReleaseRollback({
+              ...stale,
+              committedPrimary: primary,
+            }),
           ).rejects.toThrow('vm_actual_storage_capture_digest');
           await expect(
             rollbackPersonVmReleaseResign({

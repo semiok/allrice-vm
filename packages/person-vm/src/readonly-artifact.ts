@@ -579,13 +579,62 @@ const BASE =
   'docker.io/library/node@sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
 const LEGACY_BASE =
   'docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
-const LEGACY_NODE_VERSION = '22.23.2';
-const LEGACY_DSH_VERSION = '0.2.1-rc.2';
+type ReadonlyDshRelease = Readonly<{
+  dshVersion: string;
+  image: string;
+  rejectsNode: (seal: { nodeVersion?: unknown }) => boolean;
+}>;
+const readonlyDshReleases: readonly ReadonlyDshRelease[] = [
+  {
+    dshVersion: '0.2.1-rc.2',
+    image: LEGACY_BASE,
+    rejectsNode: ({ nodeVersion }) => nodeVersion !== '22.23.2',
+  },
+  {
+    dshVersion: '0.3.0-rc.4',
+    image: BASE,
+    // The upgrade precheck audits the installed release's Node pin here.
+    rejectsNode: (source) => source.nodeVersion !== '24.22.3',
+  },
+];
+const retainedNodeImageUpgrades: ReadonlyArray<{
+  previous: string;
+  next: string;
+  before: string;
+  after: string;
+}> = [
+  {
+    previous: LEGACY_BASE,
+    next: BASE,
+    before: '22.23.2',
+    after: '24.22.3',
+  },
+];
 
-/** The only base migration approved for a retained, separate work disk. */
-export function retainedNodeImageUpgrade(previous: unknown, next: unknown) {
-  if (previous === LEGACY_BASE && next === BASE)
-    return { before: LEGACY_NODE_VERSION, after: '24.22.3' };
+/** Only directed, reviewed base migrations can replace a retained system disk. */
+export function retainedNodeImageUpgrade(
+  previous: unknown,
+  next: unknown,
+  upgrades = retainedNodeImageUpgrades,
+) {
+  const edge = upgrades.find(
+    (entry) => entry.previous === previous && entry.next === next,
+  );
+  if (edge) return { before: edge.before, after: edge.after };
+}
+
+function matchesReadonlyDshRelease(
+  releases: readonly ReadonlyDshRelease[],
+  dshVersion: string,
+  image: string,
+  seal: { nodeVersion?: unknown },
+) {
+  return releases.some(
+    (release) =>
+      release.dshVersion === dshVersion &&
+      release.image === image &&
+      !release.rejectsNode(seal),
+  );
 }
 const MANIFEST_BYTES = 16832328;
 const SANDBOX_BIN_DIRECTORY = 'sandbox-bin';
@@ -981,6 +1030,7 @@ function diskIdentity(stat: BigIntStats) {
  * immutable file identity, so retained starts avoid reading the whole disk. */
 export function createReadonlyDshDiskVerifier(
   dshVersion: string = DSH_INSTALLED_DISTRIBUTION.version,
+  releases = readonlyDshReleases,
 ) {
   const verifyDisk = createReadonlyDiskHashCache();
   return async function verify(
@@ -1006,9 +1056,7 @@ export function createReadonlyDshDiskVerifier(
       if (
         receipt.schemaVersion !== 1 ||
         receipt.platform !== 'linux/arm64' ||
-        (dshVersion === LEGACY_DSH_VERSION
-          ? image !== LEGACY_BASE || source.nodeVersion !== LEGACY_NODE_VERSION
-          : image !== BASE || source.nodeVersion !== '24.22.3') ||
+        !matchesReadonlyDshRelease(releases, dshVersion, image, source) ||
         source.baseImage !== image ||
         source.dshVersion !== dshVersion ||
         source.artifactSha256 !== directory.artifactSha256 ||
@@ -1190,6 +1238,7 @@ export async function verifyReadonlyDshDirectory(
   image: string,
   signal: AbortSignal,
   dshVersion: string = DSH_INSTALLED_DISTRIBUTION.version,
+  releases = readonlyDshReleases,
 ) {
   try {
     const c = checkedReadonlyDshDirectory(input);
@@ -1206,10 +1255,7 @@ export async function verifyReadonlyDshDirectory(
       throw new PersonVmAccountAttestationFailed();
     const descriptor = object(JSON.parse(bytes.toString('utf8')));
     if (
-      (dshVersion === LEGACY_DSH_VERSION
-        ? image !== LEGACY_BASE ||
-          descriptor.nodeVersion !== LEGACY_NODE_VERSION
-        : image !== BASE || descriptor.nodeVersion !== '24.22.3') ||
+      !matchesReadonlyDshRelease(releases, dshVersion, image, descriptor) ||
       descriptor.kind !== 'allrice-dsh-readonly-directory-v2' ||
       descriptor.baseImage !== image ||
       descriptor.hostDirectory !== c.hostDirectory ||
@@ -1539,6 +1585,7 @@ export async function readonlyArtifactReference(
   disk?: ReadonlyDshRuntimeDisk,
   replaceAbsentDisk?: ReadonlyDshRuntimeDisk,
   launch?: SealedLaunch,
+  verified?: (bytes: Buffer) => void,
 ) {
   signal.throwIfAborted();
   try {
@@ -1582,6 +1629,7 @@ export async function readonlyArtifactReference(
       expected,
       backing?.legacyDevice,
     );
+    return raw;
   }
   async function write(
     target: string,
@@ -1642,7 +1690,8 @@ export async function readonlyArtifactReference(
     } else if (create && (await write(path, reference(disk), true))) {
       await syncHome();
     }
-    await check(reference(disk));
+    const bytes = await check(reference(disk));
+    verified?.(bytes);
   } catch (error) {
     if (error instanceof PersonVmAccountAttestationFailed) throw error;
     invalid();

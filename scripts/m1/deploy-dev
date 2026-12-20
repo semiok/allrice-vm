@@ -235,24 +235,37 @@ verify_no_committed_vm_wakes() {
   fi
 }
 
+matches_resign_contract_row() {
+  local expected actual
+  expected=$("$M1_PY" -c 'import json,re,sys
+row=json.load(open(sys.argv[1]))["previousContractRow"]
+assert row=="" or re.fullmatch(r"row:[1-9][0-9]{0,8}",row)
+print(row)' "$INFLIGHT/person-vm-resign.json") || return 1
+  actual=$(contract_row) && [ "$actual" = "$expected" ]
+}
+
 resign_candidate_quiescent() {
-  local contract count
-  contract=$(contract_row) && [ "$contract" = row:1 ] &&
+  local count
+  matches_resign_contract_row &&
     count=$(vm_upgrade_candidates) && [ "$count" = 0 ] &&
     verify_no_committed_vm_wakes
 }
 
 stop_unactivated_resign_candidate() { # plist, release, port
-  local target status pid=""
+  local target status proof pid=""
   target=$("$M1_PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["root"])'     "$INFLIGHT/person-vm-resign.json") || return 1
   [ "$target" = "$2" ] || return 1
-  stop_release_web && resign_candidate_quiescent || return 1
+  matches_resign_contract_row && stop_release_web && resign_candidate_quiescent || return 1
   RELEASE_STOP_ATTEMPTED=1
   RELEASE_STOP_UNCONFIRMED=1
   WEB_SAFE_TO_REOPEN=""
   status=$(job_state "$WORKER_LABEL" "$1" "$2") || return 1
-  if [[ "$status" =~ ^running\ [1-9][0-9]*$ ]]; then pid=${status#running }; fi
-  [ "$(contract_row)" = row:1 ] || return 1
+  if [[ "$status" =~ ^running\ [1-9][0-9]*$ ]]; then
+    pid=${status#running }
+    proof=$(worker_vm_recovery "$2" "$pid") || return 1
+    [[ "$proof" == *' uninstalled' ]] || return 1
+  fi
+  matches_resign_contract_row || return 1
   "$M1_LAUNCHCTL" bootout "gui/$M1_UID/$WORKER_LABEL" || return 1
   wait_for_worker_bootout "$1" "$2" "$3" "$pid" &&
     resign_candidate_quiescent || return 1
@@ -774,15 +787,15 @@ print(d["root"],d["sha"],d["artifactId"],sep="\n")' "$INFLIGHT/person-vm-resign.
 }
 
 restore_launch_plists() {
-  "$M1_PY" - "$INFLIGHT" "$WEB_PLIST" "$WORKER_PLIST" <<'PYTHON'
+  "$M1_PY" - "$INFLIGHT" "${1:-}" "$WEB_PLIST" "$WORKER_PLIST" <<'PYTHON'
 import os, shutil, sys, tempfile
 
-inflight, *targets = sys.argv[1:]
+inflight, prefix, *targets = sys.argv[1:]
 for role, target in zip(("web", "worker"), targets):
     directory = os.path.dirname(target)
     handle, path = tempfile.mkstemp(prefix=".allrice-restore-", dir=directory)
     try:
-        source = os.path.join(inflight, role + ".plist")
+        source = os.path.join(inflight, prefix + role + ".plist")
         with os.fdopen(handle, "wb") as output, open(source, "rb") as saved:
             shutil.copyfileobj(saved, output)
             output.flush()
@@ -807,8 +820,13 @@ restore() {
   local prev; prev=$(sed -n 2p "$INFLIGHT/state" 2>/dev/null) && [ -n "$prev" ] || { say "no saved previous version to restore"; return 1; }
   local why rel phase; rel=$(release_of "$INFLIGHT/worker.plist") || return 1
   phase=$(sed -n 1p "$INFLIGHT/state") || return 1
+  if [ "$phase" = rollback-writing ] || [ "$phase" = rollback-verified ]; then
+    RECOVERY_TARGET=rollback
+    complete_managed_rollback "$phase"
+    return
+  fi
   local managed=0 restored_pair=0 writer_possible=0 operation="" compatibility=0
-  if [ -f "$INFLIGHT/person-vm-resign.json" ]; then
+  if [ -f "$INFLIGHT/person-vm-resign.json" ] && [ ! -f "$INFLIGHT/rollback-worker.plist" ]; then
     managed=1
     operation=$("$M1_PY" -c 'import json,sys,uuid
 d=json.load(open(sys.argv[1]))
@@ -823,6 +841,11 @@ print(op)' "$INFLIGHT/person-vm-resign.json" "$rel" "$prev") || return 1
   recovery_pair "$INFLIGHT/web.plist" "$INFLIGHT/worker.plist" "$prev" && dev_plist_pair || return 1
   if [ "$managed" = 1 ] && { [ "$phase" = resign-writer ] || [ "$phase" = switching ]; }; then
     writer_possible=1
+    if managed_resign_committed; then
+      RECOVERY_TARGET=candidate
+      resume_managed_resign_candidate
+      return
+    fi
     why=$(check_contract_known "$rel") || compatibility=$?
     if [ "$compatibility" = 2 ]; then
       RECOVERY_TARGET=candidate
@@ -843,16 +866,30 @@ print(op)' "$INFLIGHT/person-vm-resign.json" "$rel" "$prev") || return 1
     process=$(job_state "$WORKER_LABEL" "$WORKER_PLIST" "$rel") || return 1
     if [[ "$process" =~ ^running\ [1-9][0-9]*$ ]]; then
       proof=$(worker_vm_recovery "$rel" "${process#running }") || proof=""
-      if { [ "$managed" = 0 ] || [ "$restored_pair" = 1 ]; } && [[ "$proof" == *' host-ready' || "$proof" == *' wake-ready' ]]; then
-        check_migrations_known "$rel" && check_contract_known "$rel" &&
-          resume_restored_web "$prev" "$rel" &&
-          verify_restored_vm_owner "$rel" "$need_wake" "$process"
-        return
+      if [[ "$proof" == *' host-ready' || "$proof" == *' wake-ready' ]]; then
+        if [ "$managed" = 0 ] || [ "$restored_pair" = 1 ]; then
+          check_migrations_known "$rel" && check_contract_known "$rel" &&
+            resume_restored_web "$prev" "$rel" &&
+            verify_restored_vm_owner "$rel" "$need_wake" "$process"
+          return
+        fi
+        # A deployment can stop Web before joining the original Worker's
+        # drain. Keep that exact open boot if the switch never acquired writes.
+        if [ "$phase" = stopping ] &&
+          [ ! -e "$INFLIGHT/person-vm-resign-writing" ] &&
+          [ ! -L "$INFLIGHT/person-vm-resign-writing" ] &&
+          matches_resign_contract_row; then
+          check_migrations_known "$rel" && check_contract_known "$rel" &&
+            verify_restored_vm_owner "$rel" "$need_wake" "$process" managed "${proof%% *}" >/dev/null &&
+            resume_restored_web "$prev" "$rel" &&
+            verify_restored_vm_owner "$rel" "$need_wake" "$process" managed "${proof%% *}" >/dev/null
+          return
+        fi
       fi
     fi
   fi
   local stop_mode=$mode
-  if [ "$mode" = release ] && [ -f "$INFLIGHT/person-vm-resign.json" ]; then
+  if [ "$mode" = release ] && [ "$managed" = 1 ]; then
     stop_mode=resign-restore
   fi
   local stopped=yes
@@ -881,7 +918,16 @@ print(op)' "$INFLIGHT/person-vm-resign.json" "$rel" "$prev") || return 1
     local capture="" capture_digest="" restored recovery=restored allow_no_write=""
     if [ "$managed" = 1 ]; then
       park_plists || return 1
-      if [ "$mode" = restore ] && [ "$phase" = resigning ]; then allow_no_write=yes; fi
+      if [ "$mode" = restore ] && { [ "$phase" = stopping ] || [ "$phase" = snapshot ] || [ "$phase" = resigning ]; }; then
+        allow_no_write=yes
+      fi
+      if [ "$writer_possible" = 1 ] && [ -f "$INFLIGHT/person-vm-resign-writing" ] &&
+        "$M1_PY" -c 'import json,sys; sys.exit("previousContractRow" not in json.load(open(sys.argv[1])))' "$INFLIGHT/person-vm-resign.json"; then
+        if ! prove_resign_rollback "$rel" "$prev" "$art"; then
+          refuse_restore restore-native-retention "$prev" "the previous release could not read all retained native data. Evidence: $BLOG"
+          return 1
+        fi
+      fi
       if ! restored=$(run_managed_resign rollback "$allow_no_write"); then
         refuse_restore restore-person-vm-resign "$prev" "$restored"; return 1
       fi
@@ -972,11 +1018,11 @@ precheck() { # rel sha art log [phase] [previous generation or capture path] [pr
   node_bin=$(release_node_bin "$1") || return 1
   if [ "$phase" = stopped ]; then
     env_args=(ALLRICE_NATIVE_RETENTION_PHASE=stopped)
-    if [ -n "${6:-}" ]; then
-      env_args+=(ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST="$6" ALLRICE_DSH_D_ENTRY_RETENTION_SHA256="$7")
-    fi
   elif [ "$phase" = resign-plan ]; then
     cli_args=(--resign=plan --previous-generation="$6" --previous-root="$7" --previous-sha="$8")
+  fi
+  if { [ "$phase" = stopped ] || [ "$phase" = rollback-preview ]; } && [ -n "${6:-}" ]; then
+    env_args+=(ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST="$6" ALLRICE_DSH_D_ENTRY_RETENTION_SHA256="$7")
   fi
   local from; from=$(( $([ -f "$4" ] && wc -l < "$4" || echo 0) + 1 )) # read only this check's output
   if ( cd "$1" && "$BIN/with-env" worker env "${env_args[@]}" ALLRICE_DSH_NATIVE_ARTIFACT_ID="$3" \
@@ -1029,7 +1075,8 @@ for directory in (inflight, disabled):
     for name in os.listdir(directory):
         if name in ('web.plist', 'worker.plist', 'state', 'worker-exit',
                     'person-vm-resign.json', 'person-vm-resign-writing',
-                    'person-vm-resign-restored'):
+                    'person-vm-resign-restored', 'rollback-web.plist',
+                    'rollback-worker.plist'):
             with open(os.path.join(directory, name), 'rb') as file:
                 os.fsync(file.fileno())
 for directory in (inflight, disabled, agents, os.path.dirname(inflight)):
@@ -1042,12 +1089,14 @@ for directory in (inflight, disabled, agents, os.path.dirname(inflight)):
 PYTHON
 }
 
-record_managed_resign() { # candidate root, sha, artifact, previous generation, previous root, previous sha
+record_managed_resign() { # candidate root, sha, artifact, previous generation, root, sha, artifact, contract row
   "$M1_PY" - "$INFLIGHT/person-vm-resign.json" "$@" <<'PYTHON'
-import json, os, sys, uuid
-path, root, sha, artifact, generation, previous_root, previous_sha = sys.argv[1:]
+import json, os, re, sys, uuid
+path, root, sha, artifact, generation, previous_root, previous_sha, previous_artifact, contract = sys.argv[1:]
+assert contract=="" or re.fullmatch(r"row:[1-9][0-9]{0,8}", contract)
 data = dict(root=root, sha=sha, artifactId=artifact, previousGeneration=generation,
-            previousRoot=previous_root, previousSha=previous_sha, operationId=str(uuid.uuid4()))
+            previousRoot=previous_root, previousSha=previous_sha, previousArtifactId=previous_artifact,
+            previousContractRow=contract, operationId=str(uuid.uuid4()))
 fd = os.open(path+'.tmp', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 with os.fdopen(fd,'w') as file:
     json.dump(data,file)
@@ -1062,7 +1111,73 @@ finally:
 PYTHON
 }
 
-run_managed_resign() { # apply | rollback [allow no-write restore], under deploy lock
+resign_commit_path() {
+  printf '%s/person-vm-resign-committed/%s.json\n' "$STATE" "$(basename "$1")"
+}
+
+publish_managed_resign() { # candidate release, approved capture JSON
+  "$M1_PY" - "$INFLIGHT" "$(resign_commit_path "$1")" "$2" <<'PYTHON'
+import json, os, re, sys, tempfile
+inflight, path, approved = sys.argv[1:]
+with open(os.path.join(inflight, 'person-vm-resign.json')) as file:
+    data = json.load(file)
+with open(os.path.join(inflight, 'person-vm-resign-writing')) as file:
+    assert file.read() == data['operationId'] + '\n'
+capture = json.loads(approved)
+if capture is not None:
+    assert os.path.realpath(capture['path']) == capture['path']
+    assert re.fullmatch(r'sha256:[a-f0-9]{64}', capture['sha256'])
+directory = os.path.dirname(path)
+os.makedirs(directory, mode=0o700, exist_ok=True)
+fd, staged = tempfile.mkstemp(dir=directory)
+with os.fdopen(fd, 'w') as file:
+    json.dump(dict(data, state='committed', capture=capture), file)
+    file.flush()
+    os.fsync(file.fileno())
+os.replace(staged, path)
+for parent in (directory, os.path.dirname(directory)):
+    fd = os.open(parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+PYTHON
+}
+
+managed_resign_committed() { # recovery of a deployment past its durable commit point
+  "$M1_PY" - "$INFLIGHT/person-vm-resign.json" "$STATE/person-vm-resign-committed" <<'PYTHON'
+import json, os, sys
+with open(sys.argv[1]) as file:
+    pending = json.load(file)
+path = os.path.join(sys.argv[2], os.path.basename(pending["root"]) + ".json")
+if not os.path.isfile(path):
+    sys.exit(1)
+with open(path) as file:
+    committed = json.load(file)
+assert committed.pop('state') == 'committed'
+del committed['capture']
+sys.exit(0 if committed == pending else 1)
+PYTHON
+}
+
+managed_rollback_target() { # committed receipt, current release, sha, artifact
+  "$M1_PY" - "$@" <<'PYTHON'
+import json, os, stat, sys, uuid
+path, root, sha, artifact = sys.argv[1:]
+fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd) as file:
+    identity = os.fstat(file.fileno())
+    assert stat.S_ISREG(identity.st_mode) and stat.S_IMODE(identity.st_mode)==0o600
+    assert identity.st_uid==os.getuid() and identity.st_nlink==1 and identity.st_size<=8192
+    data = json.load(file)
+assert data["state"]=="committed" and data["root"]==root and data["sha"]==sha and data["artifactId"]==artifact
+operation = data["operationId"]
+assert str(uuid.UUID(operation, version=4))==operation
+print(data["previousRoot"], data["previousSha"], data["previousArtifactId"], sep="\n")
+PYTHON
+}
+
+run_managed_resign() { # apply | inspect-rollback | rollback [allow no-write restore], under deploy lock
   local action=$1 no_write=${2:-} log=$BLOG target out rel sha art operation cli_args=() node_bin
   if [ "$action" = rollback ] && [ "$no_write" = yes ]; then
     cli_args=(--allow-no-write-restore=yes)
@@ -1092,8 +1207,9 @@ d=json.load(sys.stdin)
 assert d["phase"]=="stopped" and d["operationId"]==sys.argv[2] and d["releaseSha"]==sys.argv[3]
 if sys.argv[1]=="apply":
     assert d["verified"] is True
+    print(json.dumps(d["approvedCapture"]))
 else:
-    assert d["rolledBack"] is True
+    assert d["inspected" if sys.argv[1]=="inspect-rollback" else "rolledBack"] is True
     cap=d["capture"]
     assert type(d["writesAuthorized"]) is bool and type(d["rollbackReadOnly"]) is bool
     if d["rollbackReadOnly"]:
@@ -1253,6 +1369,73 @@ rollback_gate() { # target sha -> dies, before anything stops, when the target c
   die "$reason"
 }
 
+prove_resign_rollback() { # target root, sha, artifact
+  local record proof digest cap why
+  if [ -z "$BLOG" ]; then
+    mkdir -p "$STATE/deploy-logs" || return 1
+    BLOG="$STATE/deploy-logs/rollback-recover-$(date +%Y%m%d-%H%M%S).log"
+  fi
+  if ! record=$(run_managed_resign inspect-rollback); then say "$record"; return 1; fi
+  read -r proof digest cap <<<"$record"
+  [ "$proof" = restored ] || return 1
+  # The target's own reader checks every retained context against the verified
+  # original seal and current journal evidence before the first reverse write.
+  if ! why=$(precheck "$1" "$2" "$3" "$BLOG" rollback-preview "$cap" "$digest"); then
+    say "$why"
+    return 1
+  fi
+  check_migrations_known "$1" && check_contract_known "$1"
+}
+
+complete_managed_rollback() { # recorded phase
+  local phase=$1 current cur_sha cur_art target sha art record proof cap="" digest="" why process boot
+  current=$(release_of "$INFLIGHT/worker.plist") || return 1
+  cur_sha=$(penv "$INFLIGHT/worker.plist" ALLRICE_RELEASE_SHA) || return 1
+  cur_art=$(penv "$INFLIGHT/worker.plist" ALLRICE_DSH_NATIVE_ARTIFACT_ID) || return 1
+  record=$(managed_rollback_target "$INFLIGHT/person-vm-resign.json" "$current" "$cur_sha" "$cur_art") || return 1
+  { IFS= read -r target && IFS= read -r sha && IFS= read -r art; } <<<"$record" || return 1
+  recovery_pair "$INFLIGHT/rollback-web.plist" "$INFLIGHT/rollback-worker.plist" "$sha" &&
+    [ "$(release_of "$INFLIGHT/rollback-worker.plist")" = "$target" ] &&
+    [ "$(penv "$INFLIGHT/rollback-worker.plist" ALLRICE_DSH_NATIVE_ARTIFACT_ID)" = "$art" ] || return 1
+  if [ -z "$BLOG" ]; then
+    mkdir -p "$STATE/deploy-logs" || return 1
+    BLOG="$STATE/deploy-logs/rollback-recover-$(date +%Y%m%d-%H%M%S).log"
+  fi
+  check_migrations_known "$target" && check_contract_known "$target" || return 1
+  if [ "$phase" != rollback-verified ]; then
+    prove_resign_rollback "$target" "$sha" "$art" || return 1
+    inflight_phase rollback-writing && sync_resign_recovery_state || return 1
+    if ! record=$(run_managed_resign rollback); then say "$record"; return 1; fi
+    read -r proof digest cap <<<"$record"
+    [ "$proof" = restored ] || return 1
+    if ! why=$(check_stopped_native "$target" "$sha" "$art" "$cap" "$digest"); then
+      say "$why"
+      return 1
+    fi
+    inflight_phase rollback-verified && sync_resign_recovery_state || return 1
+    if [ -n "$cap" ]; then rm -f -- "$cap" || return 1; fi
+  fi
+  check_migrations_known "$target" && check_contract_known "$target" &&
+    restore_launch_plists rollback- || return 1
+  process=$(job_state "$WORKER_LABEL" "$WORKER_PLIST" "$target") || return 1
+  case "$process" in
+    gone) start_job "$WORKER_LABEL" "$WORKER_PLIST" || return 1 ;;
+    loaded) "$M1_LAUNCHCTL" kickstart "gui/$M1_UID/$WORKER_LABEL" || return 1 ;;
+    running\ *) ;;
+    *) return 1 ;;
+  esac
+  wait_ready "http://127.0.0.1:$(worker_port)/health/ready" "$sha" 180 worker "$target" || return 1
+  process=$(job_state "$WORKER_LABEL" "$WORKER_PLIST" "$target") || return 1
+  [[ "$process" =~ ^running\ [1-9][0-9]*$ ]] || return 1
+  boot=$(wait_for_managed_vm_owner "$target" no "$process") ||
+    { say "$boot"; return 1; }
+  resume_restored_web "$sha" "$target" &&
+    verify_restored_vm_owner "$target" no "$process" managed "$boot" >/dev/null || return 1
+  log_deploy kind rollback fromRelease "$current" fromSha "$cur_sha" fromArtifact "$cur_art" \
+    toRelease "$target" toSha "$sha" toArtifact "$art" managedResign "$(resign_commit_path "$current")" log "$BLOG" || return 1
+  rm -f "$STATE/.previous-release"
+}
+
 rollback() { # [release-dir]
   recovery_pair "$(dev_plist web)" "$(dev_plist worker)" || die "refusing a mismatched Dev configuration" 2
   local cur_rel cur_sha cur_art target="${1:-}"
@@ -1268,8 +1451,23 @@ rollback() { # [release-dir]
   dev_release_config "$target" "$sha" || die "refusing an invalid 4.0 release" 2
   rollback_gate "$target" "$sha"
   mkdir -p "$STATE/deploy-logs"; BLOG="$STATE/deploy-logs/rollback-$(date +%Y%m%d-%H%M%S).log"
-  say "checking that ${sha:0:8} covers the current native references"
-  local why; why=$(precheck "$target" "$sha" "$art" "$BLOG") || die "$why. Dev untouched."
+  local why commit managed="" recorded saved_root saved_sha saved_art
+  commit=$(resign_commit_path "$cur_rel")
+  if [ -e "$commit" ] || [ -L "$commit" ]; then
+    recorded=$(managed_rollback_target "$commit" "$cur_rel" "$cur_sha" "$cur_art") ||
+      die "cannot verify the committed Person VM switch. Dev untouched."
+    { IFS= read -r saved_root && IFS= read -r saved_sha && IFS= read -r saved_art; } <<<"$recorded" ||
+      die "incomplete committed Person VM switch. Dev untouched."
+    if [ "$saved_root" = "$target" ]; then
+      [ "$saved_sha" = "$sha" ] && [ "$saved_art" = "$art" ] ||
+        die "rollback target differs from the committed Person VM switch. Dev untouched."
+      managed=yes
+    fi
+  fi
+  if [ -z "$managed" ]; then
+    say "checking that ${sha:0:8} covers the current native references"
+    why=$(precheck "$target" "$sha" "$art" "$BLOG") || die "$why. Dev untouched."
+  fi
   take_lock || die "deploy lock is held; $("$BIN/deploy-lock" status)" 3
   recovery_pair "$(dev_plist web)" "$(dev_plist worker)" "$cur_sha" || die "refusing a mismatched Dev configuration" 2
   [ "$(release_of)" = "$cur_rel" ] || die "the current release changed while checking; start again"
@@ -1277,7 +1475,22 @@ rollback() { # [release-dir]
   rollback_gate "$target" "$sha" # a deploy that ended meanwhile may have raised either
   say "rolling back to $(basename "$target") (${sha:0:8}); database migrations are not reverted"
   inflight_begin "$cur_sha"
+  if [ "$managed" = yes ]; then
+    [ "$(managed_rollback_target "$commit" "$cur_rel" "$cur_sha" "$cur_art")" = "$recorded" ] ||
+      die "committed Person VM switch changed while checking. Dev untouched."
+    cp -p "$PLIST_STAGE/web.plist" "$INFLIGHT/rollback-web.plist"
+    cp -p "$PLIST_STAGE/worker.plist" "$INFLIGHT/rollback-worker.plist"
+    cp -p "$commit" "$INFLIGHT/person-vm-resign.json"
+    sync_resign_recovery_state || die "could not sync the rollback transaction"
+  fi
   stop_both release || die "services did not stop"
+  if [ "$managed" = yes ]; then
+    park_plists && sync_resign_recovery_state || die "could not park stopped launch agents"
+    complete_managed_rollback stopping || die "managed Person VM rollback could not be verified" 4
+    inflight_end; release_lock
+    say "rolled back; Dev runs ${sha:0:8}"
+    return
+  fi
   why=$(check_stopped_native "$target" "$sha" "$art") || die "$why" 4
   inflight_phase switching
   activate_plists
@@ -1393,8 +1606,17 @@ deploy() {
     log_deploy kind smoke sha "$sha" result NOT_RUN phase precheck out "$smoke_out"
     die "smoke preflight declined while the old release is still running. See $smoke_out/result.json" 4
   fi
-  local down_at boot; down_at=$(date +%s); boot=$(worker_boot)
+  local down_at boot previous_contract="" resign_capture=""
+  down_at=$(date +%s); boot=$(worker_boot)
+  if [ "$resign" = 1 ]; then
+    previous_contract=$(contract_row) || die "cannot read the pre-stop journal contract"
+  fi
   inflight_begin "$cur_sha"
+  if [ "$resign" = 1 ]; then
+    record_managed_resign "$rel" "$sha" "$art" "$previous_generation" "$cur_rel" "$cur_sha" "$cur_art" "$previous_contract" &&
+      sync_resign_recovery_state && matches_resign_contract_row ||
+      die "could not prove the pre-stop journal contract"
+  fi
   say "stopping web and worker"
   stop_both release || die "services did not stop"
   report_after_stop "$boot"
@@ -1402,11 +1624,11 @@ deploy() {
     # Keep logins from loading the old launch agents during an interrupted seal switch.
     park_plists || die "could not park stopped launch agents"
     pre_migrate_snapshot "$(basename "$rel")" "$pending" 1
-    record_managed_resign "$rel" "$sha" "$art" "$previous_generation" "$cur_rel" "$cur_sha" || die "could not save the VM switch transaction"
     inflight_phase resigning
-    sync_resign_recovery_state || die "could not sync the VM switch transaction"
+    sync_resign_recovery_state && matches_resign_contract_row ||
+      die "the journal contract row changed during stop"
     say "replacing retained Person VM seals and running the stopped native check"
-    why=$(run_managed_resign apply) || die "$why" 4
+    resign_capture=$(run_managed_resign apply) || die "$resign_capture" 4
   else
     why=$(check_stopped_native "$rel" "$sha" "$art") || die "$why" 4
     pre_migrate_snapshot "$(basename "$rel")" "$pending" "$snap"
@@ -1445,6 +1667,10 @@ deploy() {
   # Parked configuration may never have been healthy: do not offer it as the default rollback.
   if [ "$cur_active" = 1 ]; then printf '%s\n%s\n' "$cur_rel" "$rel" > "$STATE/.previous-release"
   else rm -f "$STATE/.previous-release"; fi
+  if [ "$resign" = 1 ]; then
+    publish_managed_resign "$rel" "$resign_capture" ||
+      die "could not commit the Person VM switch evidence"
+  fi
   inflight_end; release_lock
   say "Dev now runs ${sha:0:8} (downtime ${downtime}s); lock released"
   prune_releases

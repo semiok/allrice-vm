@@ -914,7 +914,7 @@ describe('native artifact v2: closed runtime boundary', () => {
 
 // Active helper coverage uses synthetic bytes only. The .node file is hashed,
 // never dlopened. The actual ABI prerequisite remains a production root fact.
-async function addNativeHelper(root: string) {
+async function addNativeHelper(root: string, loaderVersion = '0.1.10') {
   const platforms = Object.fromEntries(
     [
       'darwin-arm64',
@@ -926,7 +926,7 @@ async function addNativeHelper(root: string) {
       'win32-arm64-msvc',
       'win32-ia32-msvc',
       'win32-x64-msvc',
-    ].map((name) => ['node-addon-require-builtin-' + name, '0.1.10']),
+    ].map((name) => ['node-addon-require-builtin-' + name, loaderVersion]),
   );
   const host = nativeLoaderPlatformPackage({
     platform: process.platform,
@@ -941,7 +941,7 @@ async function addNativeHelper(root: string) {
   const binary = entry + '/node_modules/' + host;
   await put(root, 'pnpm-workspace.yaml', {
     packageExtensions: {
-      'node-addon-native-custom-loader@0.1.10': {
+      ['node-addon-native-custom-loader@' + loaderVersion]: {
         optionalDependencies: platforms,
       },
     },
@@ -957,11 +957,11 @@ async function addNativeHelper(root: string) {
       entry,
       'node-addon-require-builtin',
       platforms,
-      { 'node-addon-native-custom-loader': '0.1.10' },
-      '0.1.10',
+      { 'node-addon-native-custom-loader': loaderVersion },
+      loaderVersion,
     ],
-    [helper, 'node-addon-native-custom-loader', {}, {}, '0.1.10'],
-    [binary, host, {}, {}, '0.1.10'],
+    [helper, 'node-addon-native-custom-loader', {}, {}, loaderVersion],
+    [binary, host, {}, {}, loaderVersion],
     ['node_modules/' + host, host, {}, {}, '0.1.5'],
   ] as const) {
     await put(root, path + '/package.json', {
@@ -982,6 +982,34 @@ async function addNativeHelper(root: string) {
   );
   return { platforms, host, entry, helper, binary };
 }
+it('measures a fixture loader release only through its registered combination', async () => {
+  const replacement = '0.3.0';
+  const root = await fixture(replacement);
+  const f = await addNativeHelper(root, '0.1.11');
+  const directory = join(root, f.helper, 'node_modules');
+  await mkdir(directory);
+  await symlink(
+    relative(directory, join(root, f.binary)),
+    join(directory, f.host),
+  );
+  await expect(v2(root)).rejects.toThrow('NATIVE_LOADER_UNSUPPORTED');
+  await expect(
+    measureDshNativeArtifact(root, undefined, {
+      schemaVersion: 2,
+      nativeLoaderVersions: new Map([[replacement, '0.1.11']]),
+    }),
+  ).resolves.toMatchObject({
+    content: {
+      installation: {
+        nativeLoaderExtension: {
+          version: '0.1.11',
+          optionalDependencies: f.platforms,
+        },
+      },
+    },
+  });
+});
+
 it('measures the active helper extension and actual helper-local platform edge, and rejects an old public hoist', async () => {
   const root = await fixture();
   const f = await addNativeHelper(root);

@@ -37,7 +37,8 @@ const allowed = [
 if (
   options.size !== allowed.length ||
   allowed.some((key) => !options.has(key)) ||
-  (resign && !['plan', 'apply', 'rollback'].includes(resign))
+  (resign &&
+    !['plan', 'apply', 'inspect-rollback', 'rollback'].includes(resign))
 )
   throw Error('NATIVE_RETENTION_ARGUMENT');
 const root = await realpath(options.get('root'));
@@ -111,6 +112,18 @@ async function readStoppedTransaction() {
     )
   )
     throw Error('NATIVE_RETENTION_RESIGN_OWNER');
+  if (record.state === 'committed') {
+    if (
+      !['inspect-rollback', 'rollback'].includes(resign) ||
+      !Object.hasOwn(record, 'capture') ||
+      (record.capture !== null &&
+        (!record.capture?.path?.startsWith('/') ||
+          !/^sha256:[a-f0-9]{64}$/.test(record.capture?.sha256)))
+    )
+      throw Error('NATIVE_RETENTION_RESIGN_OWNER');
+  } else if (record.state !== undefined) {
+    throw Error('NATIVE_RETENTION_RESIGN_OWNER');
+  }
   return { ...record, directory: dirname(transaction) };
 }
 
@@ -165,13 +178,18 @@ async function authorizeResignWrites(transaction) {
 
 const digest = (bytes) =>
   'sha256:' + createHash('sha256').update(bytes).digest('hex');
-async function publishRestoredCapture(restored, operationId) {
+function configuredCapture() {
+  const path = process.env.ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST;
+  const sha256 = process.env.ALLRICE_DSH_D_ENTRY_RETENTION_SHA256;
+  return path && sha256 ? { path, sha256 } : null;
+}
+
+async function publishRestoredCapture(restored, operationId, capture) {
   if (!restored.length) return null;
-  const approved = process.env.ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST;
-  if (!approved || (await realpath(approved)) !== approved)
+  if (!capture || (await realpath(capture.path)) !== capture.path)
     throw Error('NATIVE_RETENTION_RESIGN_CAPTURE');
-  const bytes = await readFile(approved);
-  if (digest(bytes) !== process.env.ALLRICE_DSH_D_ENTRY_RETENTION_SHA256)
+  const bytes = await readFile(capture.path);
+  if (digest(bytes) !== capture.sha256)
     throw Error('NATIVE_RETENTION_RESIGN_CAPTURE');
   const manifest = JSON.parse(bytes);
   for (const proof of restored) {
@@ -187,7 +205,7 @@ async function publishRestoredCapture(restored, operationId) {
   // The old verifier can read the original journal exports and birth evidence
   // under the same parent. Only the observed backing-file stat changed.
   const path = join(
-    dirname(approved),
+    dirname(capture.path),
     '.resign-rollback-' + operationId + '.json',
   );
   const temporary = path + '.tmp';
@@ -220,6 +238,19 @@ if (
   git('status', '--porcelain=v1', '--untracked-files=normal')
 )
   throw Error('NATIVE_RETENTION_SOURCE');
+const transaction =
+  resign && resign !== 'plan' ? await readStoppedTransaction() : null;
+const committedRollback = transaction?.state === 'committed';
+const capture = committedRollback ? transaction.capture : configuredCapture();
+if (committedRollback) {
+  if (capture) {
+    process.env.ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST = capture.path;
+    process.env.ALLRICE_DSH_D_ENTRY_RETENTION_SHA256 = capture.sha256;
+  } else {
+    delete process.env.ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST;
+    delete process.env.ALLRICE_DSH_D_ENTRY_RETENTION_SHA256;
+  }
+}
 const moduleAt = (path) => import(pathToFileURL(root + path));
 const { installDshNativeArtifact, checkedDshNativeLaunch } = await moduleAt(
   '/apps/worker/dist/harness/dsh-native-artifact.js',
@@ -231,6 +262,7 @@ const {
   checkNativeReleaseCandidate,
   planPersonVmReleaseResign,
   applyPersonVmReleaseResign,
+  inspectPersonVmReleaseRollback,
   rollbackPersonVmReleaseResign,
 } = await moduleAt('/apps/worker/dist/harness/dsh-native-release-check.js');
 const db = await moduleAt('/packages/database/dist/index.js');
@@ -240,8 +272,6 @@ try {
     sourceSha: sha,
     sourceTree: git('rev-parse', 'HEAD^{tree}'),
   };
-  const transaction =
-    resign && resign !== 'plan' ? await readStoppedTransaction() : null;
   const managed = {
     release,
     operationId: transaction?.operationId,
@@ -252,27 +282,58 @@ try {
       sourceSha: transaction?.previousSha ?? options.get('previous-sha'),
     },
   };
-  if (resign === 'rollback') {
+  if (resign === 'rollback' || resign === 'inspect-rollback') {
+    const state = await readFile(join(transaction.directory, 'state'), 'utf8');
+    if (
+      committedRollback &&
+      resign === 'rollback' &&
+      state !== 'rollback-writing\n' + sha + '\n'
+    )
+      throw Error('NATIVE_RETENTION_RESIGN_OWNER');
+    const committedPrimary = committedRollback
+      ? await installDshNativeArtifact({
+          ...release,
+          expectedId: transaction.artifactId,
+        })
+      : undefined;
     const writesAuthorized = await readWritingCheckpoint(transaction);
+    if (
+      resign === 'inspect-rollback' &&
+      !committedRollback &&
+      !writesAuthorized
+    )
+      throw Error('NATIVE_RETENTION_RESIGN_OWNER');
     const rollbackReadOnly =
       !writesAuthorized &&
       noWriteRestore === 'yes' &&
-      (await readFile(join(transaction.directory, 'state'), 'utf8')) ===
-        'resigning\n' + transaction.previousSha + '\n';
-    const restored = await rollbackPersonVmReleaseResign({
+      ['stopping', 'snapshot', 'resigning'].some(
+        (phase) => state === phase + '\n' + transaction.previousSha + '\n',
+      );
+    const reverse =
+      resign === 'inspect-rollback'
+        ? inspectPersonVmReleaseRollback
+        : rollbackPersonVmReleaseResign;
+    const restored = await reverse({
       ...managed,
+      committedPrimary,
       rollbackReadOnly,
     });
     console.log(
       JSON.stringify({
         phase,
-        rolledBack: true,
+        ...(resign === 'inspect-rollback'
+          ? { inspected: true }
+          : { rolledBack: true }),
         writesAuthorized,
         rollbackReadOnly,
         releaseSha: sha,
         operationId: managed.operationId,
         restoredVmCount: restored.length,
-        capture: await publishRestoredCapture(restored, managed.operationId),
+        capture: await publishRestoredCapture(
+          restored,
+          managed.operationId,
+          capture,
+        ),
         databaseWritten: false,
       }),
     );
@@ -297,7 +358,10 @@ try {
       JSON.stringify({
         verified: resign !== 'plan',
         ...(resign === 'plan' && { eligibleForManagedStop: true }),
-        ...(transaction && { operationId: managed.operationId }),
+        ...(transaction && {
+          operationId: managed.operationId,
+          approvedCapture: capture,
+        }),
         phase,
         releaseSha: sha,
         primary,

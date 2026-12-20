@@ -30,6 +30,7 @@ import {
   selectedReadonlyRuntimeDisk,
   verifyReadonlyCommandMemoryDirectory,
   verifyReadonlyDshDirectory,
+  retainedNodeImageUpgrade,
   type ReadonlyDshDirectory,
   type ReadonlyDshRuntimeDisk,
   type PersonVmLaunchProfile,
@@ -134,6 +135,89 @@ it('reads the old Guest seal only with the old DSH and Node image', async () => 
   await expect(
     verifyReadonlyDshDirectory(c, legacyImage, signal()),
   ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+});
+
+it('admits a future Node image only through explicitly registered seal and upgrade fixtures', async () => {
+  const current = await fixture();
+  const next = await fixture();
+  const future = {
+    image: 'docker.io/library/node@sha256:' + 'f'.repeat(64),
+    dshVersion: '0.3.0',
+    nodeVersion: '25.0.0',
+  };
+  const releases = [
+    { image, dshVersion: '0.3.0-rc.4', nodeVersion: '24.22.3' },
+    future,
+  ].map(({ nodeVersion, ...release }) => ({
+    ...release,
+    rejectsNode: (seal: { nodeVersion?: unknown }) =>
+      seal.nodeVersion !== nodeVersion,
+  }));
+  const edges = [
+    {
+      previous: image,
+      next: future.image,
+      before: '24.22.3',
+      after: future.nodeVersion,
+    },
+  ];
+  await next.changeSeal(
+    {
+      baseImage: future.image,
+      nodeVersion: future.nodeVersion,
+      dshVersion: future.dshVersion,
+    },
+    true,
+  );
+  await expect(
+    verifyReadonlyDshDirectory(
+      current.c,
+      image,
+      signal(),
+      releases[0]!.dshVersion,
+      releases,
+    ),
+  ).resolves.toMatchObject({ dshVersion: '0.3.0-rc.4' });
+  await expect(
+    verifyReadonlyDshDirectory(
+      next.c,
+      future.image,
+      signal(),
+      future.dshVersion,
+    ),
+  ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+  await expect(
+    verifyReadonlyDshDirectory(
+      next.c,
+      future.image,
+      signal(),
+      future.dshVersion,
+      releases,
+    ),
+  ).resolves.toMatchObject({ dshVersion: future.dshVersion });
+  await next.changeSeal(
+    {
+      baseImage: future.image,
+      nodeVersion: '24.22.3',
+      dshVersion: future.dshVersion,
+    },
+    true,
+  );
+  await expect(
+    verifyReadonlyDshDirectory(
+      next.c,
+      future.image,
+      signal(),
+      future.dshVersion,
+      releases,
+    ),
+  ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+  expect(retainedNodeImageUpgrade(image, future.image)).toBeUndefined();
+  expect(retainedNodeImageUpgrade(image, future.image, edges)).toEqual({
+    before: '24.22.3',
+    after: future.nodeVersion,
+  });
+  expect(retainedNodeImageUpgrade(future.image, image, edges)).toBeUndefined();
 });
 
 it('verifies the launch-sealed Guest and rejects a different artifact with the same DSH version', async () => {
