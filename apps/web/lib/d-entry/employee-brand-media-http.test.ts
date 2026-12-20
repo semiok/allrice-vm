@@ -1,4 +1,3 @@
-import type * as Contracts from '@allrice/contracts';
 import { randomUUID } from 'node:crypto';
 import { beforeEach, expect, it, vi } from 'vitest';
 import {
@@ -33,13 +32,6 @@ import {
   portalSessionCookieName,
 } from '../portal/session';
 
-const brandPublicationFixture = vi.hoisted(() => ({ published: true }));
-vi.mock('@allrice/contracts', async (original) => ({
-  ...(await original<typeof Contracts>()),
-  get brandMediaPluginPublished() {
-    return brandPublicationFixture.published;
-  },
-}));
 const ports = vi.hoisted(() => ({
   context: vi.fn(),
   panelAccess: vi.fn(),
@@ -142,7 +134,6 @@ function request(
 }
 
 beforeEach(() => {
-  brandPublicationFixture.published = true;
   for (const port of Object.values(ports)) port.mockReset();
   ports.context.mockResolvedValue(context);
   ports.panelAccess.mockResolvedValue(identity);
@@ -158,12 +149,12 @@ beforeEach(() => {
   });
 });
 
-it('refuses offline workspace writes even when a retained binding is current', async () => {
-  brandPublicationFixture.published = false;
+it('rejects cross-origin workspace commands, uploads and exports before business work', async () => {
+  const headers = { origin: 'https://other.example' };
   const writes = await Promise.all([
-    POST(request('', publication), route),
-    exportDeliverable(request('/export', {}), route),
-    upload(request('/files', {}), route),
+    POST(request('', publication, headers), route),
+    exportDeliverable(request('/export', {}, headers), route),
+    upload(request('/files', {}, headers), route),
   ]);
   expect(writes.map(({ status }) => status)).toEqual([403, 403, 403]);
   expect(ports.command).not.toHaveBeenCalled();

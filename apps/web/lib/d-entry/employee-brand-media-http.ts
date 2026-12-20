@@ -92,6 +92,7 @@ async function brandMediaRequest(
     panelEmployeeInstanceId,
     write,
   );
+  if (!write) requirePublishedBrandMedia();
   const expectedLogin = request.headers.get('x-allrice-expected-session-id');
   if (
     !scope.selection.threadId ||
@@ -173,7 +174,7 @@ export async function employeeBrandMediaAi(
 ) {
   try {
     const write = request.method === 'POST';
-    const { current, expectedLogin } = await brandMediaRequest(
+    const { current, assertBinding, expectedLogin } = await brandMediaRequest(
       request,
       route,
       write,
@@ -225,6 +226,7 @@ export async function employeeBrandMediaAi(
       BrandMediaAiRunSchema.parse,
     );
     await current();
+    await assertBinding(request.signal);
     request.signal.throwIfAborted();
     return Response.json(run, { headers: workbenchFileHeaders });
   } catch (error) {

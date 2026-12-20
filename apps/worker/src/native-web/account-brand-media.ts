@@ -1,5 +1,8 @@
 import { inspectNativeSession } from './native-session-observation.js';
-import { projectAccountBrandMediaRequest } from './account-capabilities/history-projection.js';
+import {
+  accountMemoryFrameProjection,
+  projectAccountBrandMediaRequest,
+} from './account-capabilities/history-projection.js';
 import {
   hasSkillName,
   isBrandSkillCall,
@@ -18,11 +21,6 @@ import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
 import type {} from '@deepseek-ai/dsh-tool-skill';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
-import {
-  hasPersonalMemoryInput,
-  selectPersonalMemoryFrames,
-  usesPersonalMemory,
-} from './account-capabilities/memory-frames.js';
 import {
   brandMediaHistoryGrants,
   brandMediaHistoryKey,
@@ -329,28 +327,11 @@ export function createAccountBrandMedia(
     return true;
   }
 
-  // The native loop freezes tool identities immediately after claiming an
-  // input. Stage definitions for the root; only a checked grant selects a
-  // declaration, skill listing, or executable capability for this step.
-  ctx.on(
-    'agent/inbox/claimed',
-    ({ agent, message }) => {
-      if (
-        agent.session.header.parentSession !== undefined ||
-        message.source?.kind !== 'user'
-      )
-        return;
-      const kind = authority.rootKind?.(agent);
-      if (kind !== 'brand-media') mount(agent);
-      if (kind === 'brand-media' || kind === 'unconfirmed') mountWriter(agent);
-    },
-    { global: true },
-  );
-
   return {
     isAiRoot,
-    isOrdinaryRoot(agent: Agent) {
-      return (authority.rootKind?.(agent) ?? 'ordinary') === 'ordinary';
+    hasAssemblyGrant(agent: Agent, signal: AbortSignal | undefined) {
+      const observation = signal && assembled.get(signal);
+      return observation?.agent === agent && Boolean(observation.grant);
     },
     noteTeamProjection(input: GenerateOptions, projected: GenerateOptions) {
       if (input.messages !== projected.messages)
@@ -632,21 +613,18 @@ export function createAccountBrandMedia(
               grant: admitted.grant,
             }
           : undefined;
-      const acceptsMemory = Boolean(
-        assembly &&
-        (assembly.human || assembly.memory) &&
-        assembly.agent.id === request.sessionId &&
-        assembly.agent.session?.header?.parentSession === undefined &&
-        !automationInputId &&
-        (currentInput >= 0 ||
-          hasPersonalMemoryInput(
-            historyInput,
-            assembly.agent,
-            personalMemoryInput,
-          )),
-      );
       const restoreHistory =
-        proof?.human === true && acceptsMemory && currentInput >= 0;
+        proof?.human === true && currentInput >= 0 && !automationInputId;
+      const privacy = accountMemoryFrameProjection({
+        request,
+        originalMessages: historyInput,
+        root: assembly ? assembly.agent : undefined,
+        eligible: Boolean(
+          assembly && (assembly.human || assembly.memory) && !automationInputId,
+        ),
+        currentHumanInput: currentInput >= 0,
+        personalMemoryInput,
+      });
       const history =
         request.sessionId &&
         (automationInputId ||
@@ -702,8 +680,7 @@ export function createAccountBrandMedia(
         if (
           message.role === 'assistant' &&
           rejectedBrandFrame &&
-          ((acceptsMemory && !restoreHistory) ||
-            usesPersonalMemory(frame.memoryDigest))
+          privacy.withholdUnprovedFrame(frame.memoryDigest, restoreHistory)
         )
           withheldFrames.add(message.id);
         if (
@@ -809,9 +786,7 @@ export function createAccountBrandMedia(
       for (const [id, frame] of sourceFrames)
         if (!canRestore(frame) || !current(frame.history))
           withheldFrames.add(id);
-      const memoryFrames = selectPersonalMemoryFrames(
-        request,
-        acceptsMemory,
+      const memoryFrames = privacy.select(
         (id) => disclosure?.brandFrames.get(id)?.memoryDigest,
         withheldFrames,
       );
@@ -916,7 +891,7 @@ export function createAccountBrandMedia(
         request: projected,
         ...(admitted && { grant: admitted.grant }),
         ...(carriedHistory && { history: carriedHistory }),
-        ...(acceptsMemory && { memoryFrames }),
+        ...(privacy.allowed && { memoryFrames }),
       };
     },
   };

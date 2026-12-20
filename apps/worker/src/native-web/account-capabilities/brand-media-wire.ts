@@ -26,14 +26,7 @@ export const historicalBrandTools = [
   'mcp__allrice__brand_media_complete',
 ] as const;
 
-export function canTransferProtectedReply(name: string) {
-  return (
-    name === 'web_search' ||
-    name === 'schedule_create' ||
-    name === 'schedule_edit' ||
-    name === 'schedule_update'
-  );
-}
+export { canTransferProtectedReply } from './capability-policy.js';
 
 export function hasSkillName(args: unknown, skillName: string) {
   return (

@@ -3170,12 +3170,16 @@ export function bindEmployeeAccountWorkbench(
       mountWorkbenchFeatures(features, {
         employeePlugins: {
           loginSessionId: port.loginSessionId,
-          openBrandMedia: port.openBrandMedia,
-          brandMediaReadAuthority: port.brandMediaReadAuthority,
-          onSelectionStarted: port.onSelectionStarted,
           revealingSession: () => committingSelection,
           queries,
         },
+        ...(port.brandMediaReadAuthority && {
+          brandMedia: {
+            openBrandMedia: port.openBrandMedia,
+            brandMediaReadAuthority: port.brandMediaReadAuthority,
+            onSelectionStarted: port.onSelectionStarted,
+          },
+        }),
         team: {
           getDirectory: port.getDirectory,
           principal: port.principal,

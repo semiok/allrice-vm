@@ -1,3 +1,4 @@
+import type { CapabilityPolicy } from './capability-policy.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
@@ -36,15 +37,17 @@ export function selectAccountTool(
     depth(agent: Agent): number;
     permitsInput(agent: Agent, name: string): boolean;
     vocational?: Definitions | undefined;
-    brandMedia?:
-      | (Definitions & { permitsTool(agent: Agent, name: string): boolean })
-      | undefined;
+    capabilities: readonly CapabilityPolicy[];
     hasTeamReturn(agent: Agent): boolean;
     subagent: Definition;
     team?: Definitions | undefined;
   },
 ) {
-  if (policy.brandMedia && !policy.brandMedia.permitsTool(agent, name))
+  if (
+    policy.capabilities.some(
+      (capability) => !capability.permitsTool(agent, name),
+    )
+  )
     return null;
   if (!policy.permitsInput(agent, name)) return null;
   if (requiresRootAgent(name) && policy.depth(agent) > 0) return null;
@@ -56,7 +59,9 @@ export function selectAccountTool(
     (!policy.goalRound(agent) &&
       policy.depth(agent) === 0 &&
       policy.vocational?.definition(agent, name) === definition) ||
-    policy.brandMedia?.definition(agent, name) === definition
+    policy.capabilities.some(
+      (capability) => capability.definition(agent, name) === definition,
+    )
   )
     return { agent, definition, ant: false, subagent: false };
   if (policy.hasTeamReturn(agent)) return null;

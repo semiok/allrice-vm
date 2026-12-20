@@ -1,5 +1,4 @@
 import type { TestContext } from 'vitest';
-import type * as Contracts from '@allrice/contracts';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { on, once } from 'node:events';
@@ -23,12 +22,6 @@ import {
 } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
-// Exercise the preserved BrandMedia implementation in the isolated fixture.
-// Publication and install/enable rejection are covered with the real policy.
-vi.mock('@allrice/contracts', async (original) => ({
-  ...(await original<typeof Contracts>()),
-  brandMediaPluginPublished: true,
-}));
 import { z } from 'zod';
 import { bootInjections } from '@deepseek-ai/dsh-client-modules';
 import {

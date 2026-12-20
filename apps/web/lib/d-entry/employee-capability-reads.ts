@@ -258,6 +258,8 @@ function projectBrandRecords(result: BrandMediaReadResult) {
 }
 
 async function readSavedBrandRecords(scope: Scope, request: Request) {
+  if (!brandMediaPluginPublished)
+    throw new EmployeeModuleError('module_unavailable');
   const query = new URL(request.url).searchParams;
   query.delete('workspaceId');
   query.delete('threadId');

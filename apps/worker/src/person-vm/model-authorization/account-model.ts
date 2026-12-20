@@ -19,6 +19,8 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  accountModelCapabilities,
+  accountModelCapabilitySource,
   assertExactModelAttempt,
   denied,
   type AccountModelSelection,
@@ -30,7 +32,6 @@ import {
   DEntryGoalModelReceiptSchema,
   DEntryTeamReturnAuthorizationSchema,
   DEntryTeamReturnToolAuthoritySchema,
-  isEmployeeMaterialHistoryProof,
   readDEntryAdmittedTeamIntent,
   readBuiltInDelegationEvidence,
   sameDEntryAccountHost,
@@ -339,6 +340,7 @@ export function createProductionAccountModel(
 
     const messages = attempt.scheduled;
     const goalInput = attempt.goal;
+    const capabilities = accountModelCapabilities(wanted);
     const extraPrompts = attempt.prompts.slice(1);
     const hasExtraPrompts = extraPrompts.length > 0;
     const maxTurnPrompts = MAX_ADMITTED_STEERS_PER_TURN + 1;
@@ -357,7 +359,7 @@ export function createProductionAccountModel(
       (goalInput && (messages || parent || attempt.prompts.length)) ||
       attempt.prompts.length > maxTurnPrompts ||
       (hasExtraPrompts &&
-        (goalInput || messages || wanted.brandMediaGrant || wanted.managed)) ||
+        (goalInput || messages || capabilities.grant || wanted.managed)) ||
       (!goalInput && !messages && attempt.prompts.length < 1) ||
       (parent
         ? !allInherited
@@ -366,7 +368,7 @@ export function createProductionAccountModel(
       return denied();
     const prompted = attempt.prompts[0];
     if (
-      wanted.brandMediaGrant &&
+      capabilities.grant &&
       (parent ||
         rootRelay ||
         teamChild ||
@@ -374,7 +376,7 @@ export function createProductionAccountModel(
         messages ||
         !prompted ||
         hasExtraPrompts ||
-        kind !== 'assistant')
+        kind === 'session-title')
     )
       return denied();
     const scheduled = messages?.[0];
@@ -613,7 +615,7 @@ export function createProductionAccountModel(
       if (!hasExtraPrompts) return [];
       if (
         targetTask.source !== 'prompt' ||
-        targetTask.input.brandMediaAi !== undefined ||
+        accountModelCapabilitySource(targetTask.input) !== undefined ||
         targetTask.input.teamReturnToLead === true
       )
         return denied();
@@ -837,7 +839,6 @@ export function createProductionAccountModel(
       }
       return readAttempt(context, signal);
     }
-    const brandMediaAi = task.input.brandMediaAi;
     const specialSource = Boolean(
       task.input.teamReturnToLead ||
       parent ||
@@ -845,42 +846,32 @@ export function createProductionAccountModel(
       messages ||
       goalInput,
     );
-    const materialHistory = !wanted.brandMediaGrant
-      ? wanted.brandMediaHistory
-      : undefined;
-    const acceptsCurrentMaterial =
-      !wanted.brandMediaGrant &&
-      !brandMediaAi &&
+    const capability = await capabilities.prepare({
+      source: accountModelCapabilitySource(task.input),
+      context,
+      identity,
+      session,
+      taskId: exactTaskId,
+      signal: active,
+      human: request.source.kind === 'human',
+      special: specialSource,
+      kind,
+    });
+    const materialHistory = capabilities.material;
+    const admitsMaterialSources =
+      !capability?.isolated &&
       !specialSource &&
-      kind === 'assistant' &&
+      kind !== 'session-title' &&
       task.source === 'prompt' &&
       request.source.kind === 'human';
+    const acceptsCurrentMaterial =
+      admitsMaterialSources && kind === 'assistant';
     if (materialHistory) {
-      if (
-        !acceptsCurrentMaterial ||
-        !materialHistory.every(isEmployeeMaterialHistoryProof)
-      )
-        return denied();
+      if (!admitsMaterialSources) return denied();
       await modules.require(
         { moduleId: 'enterprise-materials', context, identity },
         active,
       );
-    }
-    const modelSourcePolicy =
-      brandMediaAi || wanted.brandMediaGrant
-        ? await import('./account-model-brand.js')
-        : undefined;
-    if (modelSourcePolicy) {
-      await modelSourcePolicy.prepareBrandModelHistory({
-        wanted,
-        brandMediaAi,
-        context,
-        identity,
-        signal: active,
-        human: request.source.kind === 'human',
-        special: specialSource,
-        kind,
-      });
     }
     async function assertTask(
       signal: AbortSignal,
@@ -1007,6 +998,7 @@ export function createProductionAccountModel(
       teamReturnTask !== null ||
       protectTeamHistory ||
       protectMaterialHistory ||
+      capability !== undefined ||
       Boolean(wanted.returnFileProofIds?.length);
     const teamMemberTask =
       task.source === 'delegation' &&
@@ -1020,58 +1012,30 @@ export function createProductionAccountModel(
       pinnedLoginDeadline?: number,
       sources: readonly ModelSourceHistoryProof[] | undefined = materialHistory,
     ) {
-      let assertSourcesCurrent: (() => void) | undefined;
-      // Model authorization owns the optional short transaction. Both
-      // paths pass the same connection through to the source checks.
-      if (brandMediaAi) {
-        if (tx)
-          assertSourcesCurrent = await modelSourcePolicy!.assertBrandAiModel(
-            tx,
-            brandMediaAi,
-            context,
-            session,
-            exactTaskId,
-            signal,
-            true,
-          );
-        else
-          await getDatabase().begin((locked) =>
-            modelSourcePolicy!.assertBrandAiModel(
-              locked,
-              brandMediaAi,
-              context,
-              session,
-              exactTaskId,
-              signal,
-              false,
-            ),
-          );
-      }
+      const checks: (() => void)[] = [];
       const readGrants = async (
         sql: BusinessTransaction,
         active: AbortSignal,
       ) => {
-        if (sources)
-          assertSourcesCurrent = await assertMaterialModelHistory(
-            sql,
-            context,
-            teamEmployee.threadId,
-            sources,
-            active,
-            tx !== undefined,
-            readLockedPrincipal,
-          );
-        else if (wanted.brandMediaGrant)
-          assertSourcesCurrent =
-            (await modelSourcePolicy!.assertBrandModelGrants(
+        const assertCapability = await capability?.assertCurrent(
+          sql,
+          active,
+          tx !== undefined,
+          readLockedPrincipal,
+        );
+        if (assertCapability) checks.push(assertCapability);
+        if (sources?.length)
+          checks.push(
+            await assertMaterialModelHistory(
               sql,
-              wanted,
               context,
-              teamEmployee,
+              teamEmployee.threadId,
+              sources,
               active,
               tx !== undefined,
               readLockedPrincipal,
-            )) ?? assertSourcesCurrent;
+            ),
+          );
         if (wanted.subagentGrantEpoch)
           await assertSubagentGrant(
             sql,
@@ -1083,9 +1047,11 @@ export function createProductionAccountModel(
         await assertTeamGrant(active, sql, tx);
       };
       if (tx) await readGrants(tx, signal);
+      else if (capability?.locksOnRead)
+        await getDatabase().begin((locked) => readGrants(locked, signal));
       else if (
-        wanted.brandMediaGrant ||
-        wanted.brandMediaHistory ||
+        capability ||
+        sources?.length ||
         wanted.subagentGrantEpoch ||
         wanted.teamGrantEpoch
       )
@@ -1165,11 +1131,11 @@ export function createProductionAccountModel(
         }
       }
       const pinned = firstWrite.getStore();
-      if (!assertHistoryCurrent && !pinned) return assertSourcesCurrent;
+      if (!assertHistoryCurrent && !pinned && !checks.length) return;
       return () => {
         pinned?.signal.throwIfAborted();
         assertHistoryCurrent?.();
-        assertSourcesCurrent?.();
+        for (const check of checks) check();
       };
     }
     function withProtectedDelivery(
@@ -1178,6 +1144,9 @@ export function createProductionAccountModel(
       allowSucceededTerminal = false,
       currentMaterial?: readonly ModelSourceHistoryProof[],
     ) {
+      const sourcesProtected = Boolean(
+        capability || materialHistory?.length || currentMaterial?.length,
+      );
       const allowSucceeded = allowSucceededTerminal && kind === 'session-title';
       const sources = currentMaterial
         ? [
@@ -1278,10 +1247,10 @@ export function createProductionAccountModel(
                     deadline,
                     sources,
                   );
-                } else if (!sources?.length)
+                } else if (!sourcesProtected)
                   await lockTaskAdmission(active, tx, allowSucceeded);
               }
-              if (sources?.length && !teamReturnTask && !protectTeamHistory)
+              if (sourcesProtected && !teamReturnTask && !protectTeamHistory)
                 deadline = await lockTaskAdmission(
                   active,
                   tx,
@@ -1302,15 +1271,27 @@ export function createProductionAccountModel(
               if (!running) return denied();
               active.throwIfAborted();
               deadline ??= await readDEntryLoginDispatchDeadline(tx, context);
-              if (sources?.length && !teamReturnTask && !protectTeamHistory)
-                assertCurrent = await assertMaterialModelHistory(
+              if (sourcesProtected && !teamReturnTask && !protectTeamHistory) {
+                const assertCapability = await capability?.assertCurrent(
                   tx,
-                  context,
-                  teamEmployee.threadId,
-                  sources,
                   active,
                   true,
                 );
+                const assertMaterial = sources?.length
+                  ? await assertMaterialModelHistory(
+                      tx,
+                      context,
+                      teamEmployee.threadId,
+                      sources,
+                      active,
+                      true,
+                    )
+                  : undefined;
+                assertCurrent = () => {
+                  assertCapability?.();
+                  assertMaterial?.();
+                };
+              }
               await assertSkillContext(active, tx);
               await assertReturnFileContext(tx);
               active.throwIfAborted();
@@ -1639,7 +1620,7 @@ export function createProductionAccountModel(
       !wanted.teamGrantEpoch &&
       !wanted.teamHistorySubjects &&
       !wanted.teamHistoryReturns &&
-      !wanted.brandMediaGrant;
+      !capability;
     const admitted = new WeakSet<NativeModelBusinessAdmission>();
     const sessionGate = createDEntryEmployeeSessionGate(proofSessions);
 
@@ -1759,7 +1740,7 @@ export function createProductionAccountModel(
       teamReturnTask &&
       origin.kind === 'delegation' &&
       kind === 'assistant' &&
-      !brandMediaAi &&
+      !capability?.isolated &&
       !parent &&
       !rootRelay &&
       !teamRelay &&
@@ -1829,7 +1810,7 @@ export function createProductionAccountModel(
     const readMemoryPrompt =
       kind === 'assistant' &&
       origin.kind === 'human' &&
-      !brandMediaAi &&
+      !capability?.isolated &&
       !messages &&
       !rootRelay &&
       prompted &&
@@ -1859,10 +1840,8 @@ export function createProductionAccountModel(
             loginSessionId: task.loginSessionId,
           }
         : undefined,
-      requiresCompleteModelRequest: Boolean(
-        wanted.brandMediaGrant || wanted.brandMediaHistory,
-      ),
-      brandMediaAi: Boolean(brandMediaAi),
+      ...capability?.nativeFlags,
+      requiresCompleteModelRequest: protectMaterialHistory,
       session,
       root: root.binding,
       rootNativeSessionId: root.binding.nativeSessionId,
@@ -1894,12 +1873,11 @@ export function createProductionAccountModel(
       lockVocationalAdmission,
       lockPluginModelDispatch:
         wanted.managed ||
-        brandMediaAi ||
+        capability ||
         teamReturnTask ||
         teamMemberTask ||
         wanted.teamGrantEpoch ||
-        wanted.brandMediaGrant ||
-        wanted.brandMediaHistory ||
+        materialHistory ||
         wanted.subagentGrantEpoch ||
         wanted.skillHistoryFence ||
         wanted.returnFileProofIds?.length
@@ -1919,7 +1897,8 @@ export function createProductionAccountModel(
           ? withProtectedDelivery
           : undefined,
       withSourceDelivery:
-        (protectMaterialHistory ||
+        (capability ||
+          protectMaterialHistory ||
           wanted.skillHistoryFence ||
           wanted.returnFileProofIds?.length) &&
         !teamReturnTask

@@ -52,6 +52,7 @@ import {
   type BrandMediaWorkspaceMutationResult,
   type BrandMediaWorkspaceReadResult,
   type DEntryIdentity,
+  type DEntryModelDisclosureProof,
   type EmployeeModuleBinding,
   type DEntryAccountWorkbenchRoot,
   type RequestContext,
@@ -2312,6 +2313,61 @@ export async function readAccountBrandMediaGrant(
     if (error instanceof EmployeeModuleError) return null;
     throw error;
   }
+}
+
+type BrandDisclosure = NonNullable<DEntryModelDisclosureProof['brandMedia']>;
+
+export async function lockBrandMediaModelDisclosure(
+  tx: Tx,
+  context: ContentIdentity,
+  root: AccountBrandMediaEmployee & {
+    threadId: string;
+    nativeSessionId: string;
+  },
+  proofs: readonly BrandDisclosure[],
+  signal: AbortSignal,
+) {
+  const scoped = proofs.filter(
+    ({ rootNativeSessionId }) => rootNativeSessionId === root.nativeSessionId,
+  );
+  if (!brandMediaPluginPublished || scoped.length === 0) return () => false;
+
+  const grant = await readAccountBrandMediaGrant(tx, root, true);
+  if (!grant) return () => false;
+  const sources = [
+    ...new Map(
+      scoped
+        .filter((proof) => proof.grant === grant)
+        .flatMap(({ sources }) =>
+          (sources ?? []).map((pin) => [JSON.stringify(pin), pin] as const),
+        ),
+    ).values(),
+  ];
+  const history = await authorizeAccountBrandMediaHistory(
+    tx,
+    context,
+    root,
+    sources,
+    true,
+  );
+  signal.throwIfAborted();
+  const current = new Set(history.allowed.map((pin) => JSON.stringify(pin)));
+
+  return (proof: BrandDisclosure) => {
+    if (
+      proof.rootNativeSessionId !== root.nativeSessionId ||
+      proof.grant !== grant
+    )
+      return false;
+    if (!proof.sources) return true;
+    try {
+      history.assertCurrent?.();
+    } catch (error) {
+      if (!(error instanceof DataAccessError)) throw error;
+      return false;
+    }
+    return proof.sources.every((pin) => current.has(JSON.stringify(pin)));
+  };
 }
 
 async function readBrandMediaToolRecords(

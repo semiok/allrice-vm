@@ -1,13 +1,11 @@
 import { fileURLToPath } from 'node:url';
 import { build } from '../esbuild-browser-fixture';
-import { retainedBrandPublication } from './retained-brand-publication';
 
-export async function buildF0BrowserFixture(retainedBrandFixture = false) {
+export async function buildF0BrowserFixture(mountBrandMedia = false) {
   const result = await build({
     bundle: true,
     write: false,
     outdir: 'f0-fixture',
-    plugins: retainedBrandFixture ? [retainedBrandPublication] : [],
     stdin: {
       resolveDir: fileURLToPath(new URL('../../../../', import.meta.url)),
       contents: `
@@ -17,6 +15,12 @@ export async function buildF0BrowserFixture(retainedBrandFixture = false) {
           const { workbench, profileTransport, retire } = createAccountWorkbenchBrowser(
             bootstrap, loginSessionId, { root: '', bundles: [] }
           );
+          // F0 cases without the feature exercise the ordinary workbench
+          // composition. The published bundle stays identical for both cases.
+          if (!${mountBrandMedia}) {
+            delete workbench.openBrandMedia;
+            delete workbench.brandMediaReadAuthority;
+          }
           window.__ALLRICE_ACCOUNT_WORKBENCH__ = workbench;
           // The installed rc.2 still uses its real native WS. Supply controlled
           // account projection frames to the production browser adapter.

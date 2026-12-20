@@ -3,9 +3,8 @@ import { fileURLToPath } from 'node:url';
 import { build } from './esbuild-browser-fixture';
 import type { Page } from 'playwright-core';
 import { employeeWebKernelOptions } from '../build-web-entry.mjs';
-import { retainedBrandPublication } from './fixtures/retained-brand-publication';
 
-export async function buildManagedAccountAssets(options?: {
+export async function buildManagedAccountAssets(_legacyFixtureOption?: {
   retainedBrandFixture: true;
 }) {
   const kernel = await build({
@@ -14,12 +13,6 @@ export async function buildManagedAccountAssets(options?: {
     entryPoints: ['src/employee-account-entry.ts'],
     outdir: 'managed-fixture-entry',
     format: 'esm',
-    ...(options?.retainedBrandFixture && {
-      plugins: [
-        ...(employeeWebKernelOptions.plugins ?? []),
-        retainedBrandPublication,
-      ],
-    }),
     write: false,
   });
   return new Map(

@@ -22,6 +22,7 @@ import {
   dEntryEmployeeAgentPresetId,
   type DEntryAccountDirectory,
   type DEntryAccountHostKey,
+  type DEntryModelDisclosureProof,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -35,6 +36,7 @@ import {
   assertDEntryBrandMediaCutoverAdmission,
   authenticateSession,
   claimDEntryEmployeeSessionRoot,
+  commandBrandMediaUser,
   createChatSession,
   createDEntryCutoverGateStore,
   createEmployeeInstance,
@@ -45,6 +47,7 @@ import {
   pinDEntryEmployeeSession,
   publishDEntryAccountOutput,
   publishDEntryBrandMediaBootstrap,
+  readAccountBrandMediaGrant,
   readDEntryAccountDirectory,
   requireEmployeePanelsAccess,
   revokeSession,
@@ -54,7 +57,6 @@ import {
   type DEntryAccountPublication,
 } from '@allrice/database';
 import { expect, it, vi } from 'vitest';
-import type * as Contracts from '@allrice/contracts';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import * as database from '../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../packages/database/src/run-authority.fixture.ts';
@@ -74,16 +76,10 @@ import { AccountWorkbenchCarrierLoginDenied } from '../src/native-web/account-au
 import {
   captureDEntryAccountPublicationOwner,
   captureDEntryAccountPublicationSource,
+  captureDEntryModelDisclosure,
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
 } from '../src/d-entry/account-workbench-http.js';
-const brandPublication = vi.hoisted(() => ({ enabled: false }));
-vi.mock('@allrice/contracts', async (original) => ({
-  ...(await original<typeof Contracts>()),
-  get brandMediaPluginPublished() {
-    return brandPublication.enabled;
-  },
-}));
 type Emit = typeof publishDEntryAccountOutput;
 type RealtimeGateway = {
   matches(request: IncomingMessage): boolean;
@@ -163,6 +159,10 @@ type Trial = {
   resume?: ReturnType<typeof deferred<void>>;
   beforeWorkerPublication?: (proof: DEntryAccountPublication) => Promise<void>;
   beforeBrandView?: () => Promise<void>;
+  modelHistory?: {
+    protectedText: string;
+    proof: DEntryModelDisclosureProof;
+  };
   attachmentRequestId?: string;
   closeCode?: number;
   readDirectory?: (
@@ -207,10 +207,7 @@ function queueTrial(
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'orders durable revocation against actual account browser body and mux writes',
   { timeout: 80_000 },
-  async (test) => {
-    test.onTestFinished(() => {
-      brandPublication.enabled = false;
-    });
+  async () => {
     const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     const { db } = fixture;
     const databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
@@ -452,6 +449,35 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           async rpc() {
             trial!.receipts.push({ kind: 'native-start' });
             captureDEntryAccountPublicationSource(() => source);
+            const history = trial!.modelHistory;
+            if (history) {
+              captureDEntryModelDisclosure({
+                sourceNativeSessionId: root.nativeSessionId,
+                proofs: [history.proof],
+                records: [[1, 0]],
+              });
+              return Response.json({
+                type: 'server-response',
+                rpcId: 'portal-directory-fixture',
+                result: {
+                  ok: true,
+                  value: {
+                    records: [
+                      {
+                        type: 'event',
+                        event: {
+                          seq: 1,
+                          time: 1,
+                          type: 'assistant/message',
+                          data: { text: history.protectedText },
+                        },
+                      },
+                    ],
+                    hasMore: false,
+                  },
+                },
+              });
+            }
             return new Response(privateBody, {
               headers: { 'content-type': 'application/json' },
             });
@@ -647,8 +673,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           proof,
           token,
           signal,
-          () => {
-            write();
+          (visibility) => {
+            write(visibility);
             if (ordinal >= 0 && !isScopedDenial(active, proof))
               active.receipts.push({
                 kind: 'handoff',
@@ -2206,7 +2232,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
       // Open the public BrandMedia route against the real Worker and the
       // same isolated PostgreSQL module: revoke the binding before Web E.
-      brandPublication.enabled = true;
       const brandLogin = await createSession(personId);
       const brandContext = await authenticateSession(brandLogin.token, {
         organizationId,
@@ -2478,7 +2503,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         workspaceId,
       });
       if (!viewContext) throw Error('missing BrandMedia view login');
-      await setEmployeeInstanceModuleEnabled(
+      const enabledModule = await setEmployeeInstanceModuleEnabled(
         viewContext,
         {
           workspaceId,
@@ -2516,6 +2541,108 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(await signedOutView.text()).toBe('');
       expect(heldView.receipts).toEqual([{ kind: 'worker-handoff' }]);
       navigation.socket.close();
+
+      const historyLogin = await createSession(personId);
+      const historyContext = await authenticateSession(historyLogin.token, {
+        organizationId,
+        workspaceId,
+      });
+      if (!historyContext) throw Error('missing history login');
+      scope = { ...scope, accountId: randomUUID() };
+      owner = document(historyContext);
+      navigation = await openNavigation(historyLogin);
+
+      const protectedText = 'U5C current brand topic evidence';
+      const { result: topic } = await commandBrandMediaUser(
+        historyContext,
+        {
+          workspaceId,
+          instanceId: employee.id,
+          requestId: randomUUID(),
+          operation: 'topic.add',
+          candidate: { title: protectedText, summary: 'fixture' },
+          sourceRunId: null,
+          publicationPlatform: 'wechat',
+        },
+        db,
+        {
+          identity: { ...identity, threadId: thread.id },
+          bindingRevision: enabledModule.binding.revision,
+          signal: AbortSignal.timeout(4_000),
+        },
+      );
+      if (topic.kind !== 'topic') throw Error('missing protected topic');
+      const grant = await db.begin((tx) =>
+        readAccountBrandMediaGrant(tx, root),
+      );
+      if (!grant) throw Error('missing protected brand binding');
+      const brandMedia = {
+        rootNativeSessionId: root.nativeSessionId,
+        grant,
+        sources: [
+          {
+            kind: 'topic' as const,
+            id: topic.topic.id,
+            revision: topic.topic.revision,
+          },
+        ],
+      };
+      for (const proof of [
+        { brandMedia },
+        { unconfirmed: true as const },
+        { brandMedia: { ...brandMedia, rootNativeSessionId: randomUUID() } },
+      ]) {
+        trial = queueTrial('http-body', historyLogin, false);
+        trial.modelHistory = { proof, protectedText };
+        const response = await readAccountResponse(historyLogin, {}, 'rpc');
+        const body = await response.text();
+        expect(response.status).toBe(200);
+        expect(body.includes(protectedText)).toBe(
+          proof.brandMedia === brandMedia,
+        );
+      }
+      const heldHistory = (trial = queueTrial('http-body', historyLogin, true));
+      heldHistory.holdAt = 0;
+      heldHistory.modelHistory = { proof: { brandMedia }, protectedText };
+      const pendingHistory = readAccountResponse(historyLogin, {}, 'rpc');
+      try {
+        await Promise.race([
+          heldHistory.atGate!.promise,
+          pendingHistory.then(({ status }) => {
+            throw Error('Brand history ended before Web: ' + status);
+          }),
+        ]);
+        expect(
+          heldHistory.receipts.filter(({ kind }) => kind === 'worker-handoff'),
+        ).toEqual([{ kind: 'worker-handoff' }]);
+        await setEmployeeInstanceModuleEnabled(
+          historyContext,
+          {
+            workspaceId,
+            instanceId: employee.id,
+            requestId: randomUUID(),
+            release: brandMediaRelease,
+            expectedRevision: enabledModule.binding.revision,
+            enabled: false,
+          },
+          {
+            identity: { ...identity, threadId: thread.id },
+            signal: AbortSignal.timeout(4_000),
+          },
+          db,
+        );
+      } finally {
+        heldHistory.resume!.resolve();
+      }
+      const historyResponse = await pendingHistory;
+      expect(historyResponse.status).toBe(200);
+      const output = await historyResponse.text();
+      const protectedBytes = output.includes(protectedText)
+        ? Buffer.byteLength(protectedText)
+        : 0;
+      expect(protectedBytes).toBe(0);
+      navigation.socket.close();
+      console.info('[U5-C] Brand history Web release', { protectedBytes });
 
       const result = verifyAuthorityAcceptance(samples);
       expect(result).toHaveLength(10);

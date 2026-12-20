@@ -61,6 +61,17 @@ export function dEntryModelDisclosureProofSchema(z: typeof Zod) {
         .min(1)
         .max(modelSourceHistoryLimit)
         .optional(),
+      brandMedia: z
+        .strictObject({
+          rootNativeSessionId: z.string().min(1).max(256),
+          grant: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
+          sources: z
+            .array(modelSourceHistoryProofSchema(z))
+            .min(1)
+            .max(modelSourceHistoryLimit)
+            .optional(),
+        })
+        .optional(),
       liveLoginIds: z.array(z.uuid()).min(1).optional(),
     })
     .refine(({ teamGrantEpoch, teamHistorySubjects, teamHistoryReturns }) =>

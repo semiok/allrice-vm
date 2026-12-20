@@ -1,3 +1,4 @@
+import { createBrandMediaPolicy } from './account-capabilities/brand-media/policy.js';
 import {
   executeNativeTool,
   loadFixtureToolRuntime,
@@ -8,6 +9,7 @@ import {
 } from '../../test/native-session.fixture.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { URL } from 'node:url';
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
   brandMediaTools,
@@ -37,6 +39,7 @@ import {
 import { createScope } from '@deepseek-ai/dsh-scope';
 import SessionStore, {
   appendPluginRecord,
+  pluginRecordOf,
 } from '@deepseek-ai/dsh-session-store';
 import { SessionId, type SessionSeq } from '@deepseek-ai/dsh-session';
 import SessionData from '@deepseek-ai/dsh-session-data-persisted';
@@ -45,6 +48,8 @@ import SkillRegistry from '@deepseek-ai/dsh-skill';
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { installModelDisclosureHistory } from './account-capabilities/model-disclosure.js';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import { installAccountEmployeeToolGuard } from './account-employee-tool-guard.js';
 import { accountBrandMediaDescriptor } from './account-brand-media-descriptor.js';
@@ -70,6 +75,134 @@ async function loadFixtureSessionServices(ctx: Context) {
 const wire = brandMediaTools[0].dshWireName;
 const { skillName } = accountBrandMediaDescriptor;
 const vocationalWire = 'mcp__allrice__vocational_wechat_article_search';
+
+it('carries BrandMedia source proof through the sealed journal and withholds legacy derivatives without proof', async () => {
+  const ctx = new Context();
+  try {
+    await loadFixtureSessionServices(ctx);
+    provideFixtureSessionQuery(ctx);
+    const session = await createFixtureSession(ctx, SessionId(randomUUID()));
+    const publication = installModelDisclosureHistory(ctx, z, {
+      appendPluginRecord,
+      pluginRecordOf,
+    });
+    const signal = AbortSignal.timeout(5_000);
+    const grant = 'sha256:' + 'a'.repeat(64);
+    const sources = [{ kind: 'topic' as const, id: randomUUID(), revision: 2 }];
+    session.append('turn/start', { turn: 1 });
+    const opening = session.append('step/start', { turn: 1, step: 1 });
+    publication.record(
+      session.id,
+      { brandMediaGrant: grant, brandMediaHistory: sources },
+      'assistant',
+      { id: randomUUID(), cursor: opening.seq },
+    );
+    const model = { provider: 'fixture', model: 'model' };
+    const current = session.append(
+      'assistant/message',
+      {
+        message: createAssistantMessage({
+          source: model,
+          content: [{ type: 'text', text: 'current brand source' }],
+        }),
+        stream: [],
+        turn: 1,
+        step: 1,
+      },
+      { surfaceOp: 'append' },
+    );
+    session.append('step/end', { turn: 1, step: 1 });
+    const compactionId = CompactionId('protected-brand-compact');
+    const compacting = session.append('compaction/start', {
+      compactionId,
+      turn: 1,
+    });
+    publication.record(
+      session.id,
+      { brandMediaGrant: grant, brandMediaHistory: sources },
+      'compaction',
+    );
+    const compactMessage = createUserMessage({
+      source: { kind: 'compact-checkpoint', compactionId },
+      content: [{ type: 'text', text: 'protected brand checkpoint' }],
+    });
+    const range = { start: current.seq, end: current.seq };
+    const summary = session.append('compaction/summary', {
+      compactionId,
+      summary: [...compactMessage.content],
+      rawOutput: [...compactMessage.content],
+      shadowedRange: range,
+      shadowedSeqs: [current.seq],
+      shadowedTokenCount: 1,
+      provider: model.provider,
+      model: model.model,
+      llmStreamCall: true,
+    });
+    const checkpoint = session.append('user/message', compactMessage, {
+      sourceEventSeqs: [compacting.seq, summary.seq, current.seq],
+      surfaceOp: { op: 'replace', startSeq: range.start, endSeq: range.end },
+    });
+    session.append('compaction/end', { compactionId, turn: 1 });
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    session.append('turn/start', { turn: 2 });
+    session.append('step/start', { turn: 2, step: 1 });
+    const unstamped = session.append(
+      'assistant/message',
+      {
+        message: createAssistantMessage({
+          source: model,
+          content: [
+            {
+              type: 'tool-call',
+              id: 'retained-call' as ToolCallId,
+              name: wire,
+              arguments: '{"view":"topics"}',
+            },
+          ],
+        }),
+        stream: [],
+        turn: 2,
+        step: 1,
+      },
+      { surfaceOp: 'append' },
+    );
+    session.append('step/end', { turn: 2, step: 1 });
+    session.append('step/start', { turn: 2, step: 2 });
+    const derived = session.append(
+      'assistant/message',
+      {
+        message: createAssistantMessage({
+          source: model,
+          content: [{ type: 'text', text: 'legacy paraphrase' }],
+        }),
+        stream: [],
+        turn: 2,
+        step: 2,
+      },
+      { surfaceOp: 'append' },
+    );
+    const events = await session.readEvents();
+    const page = await publication.read(
+      session.id,
+      {
+        cursor: derived.seq,
+        hasMore: false,
+        records: events.map((event) => ({ type: 'event', event })),
+      },
+      signal,
+    );
+    expect(page?.sourceNativeSessionId).toBe(session.id);
+    const bySequence = new Map(page?.records);
+    for (const { seq } of [current, summary, checkpoint])
+      expect(page?.proofs[bySequence.get(seq)!]).toMatchObject({
+        brandMedia: { rootNativeSessionId: session.id, grant, sources },
+      });
+    for (const { seq } of [unstamped, derived])
+      expect(page?.proofs[bySequence.get(seq)!]).toEqual({ unconfirmed: true });
+  } finally {
+    await ctx.fiber.dispose();
+  }
+});
 
 it('keeps the committed memory input across native steers while BrandMedia requires one claim', async () => {
   const url = new URL(
@@ -895,7 +1028,7 @@ it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
         );
         installAccountEmployeeToolGuard(ctx, {
           admitted: () => admitted,
-          brandMedia: brand,
+          capabilities: [createBrandMediaPolicy(brand)],
           delegationDepthOf: () => 0,
           readCurrent: async () => ({
             binding: {} as DEntryEmployeeSessionBinding,

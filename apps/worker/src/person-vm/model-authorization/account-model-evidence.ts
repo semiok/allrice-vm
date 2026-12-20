@@ -1,5 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
-import { type BrandMediaHistoryProof } from '@allrice/contracts';
+import {
+  isEmployeeMaterialHistoryProof,
+  type BrandMediaHistoryProof,
+} from '@allrice/contracts';
 import { ModelGatewayError } from '@allrice/model-gateway';
 import type { TeamHistoryReturn } from '../../native-web/account-capabilities/team-history.js';
 import {
@@ -36,6 +39,46 @@ export type AccountModelSelection = {
   skillHistoryFence?: string;
   returnFileProofIds?: readonly string[];
 };
+
+/** Capability fields on the retained Guest wire are source nominations. The
+ * committed task input can independently require an isolated capability. */
+export function accountModelCapabilitySource(input: Record<string, unknown>) {
+  return input.brandMediaAi;
+}
+
+export function accountModelCapabilities(selection: AccountModelSelection) {
+  const grant = selection.brandMediaGrant !== undefined;
+  const material = selection.brandMediaHistory?.filter(
+    isEmployeeMaterialHistoryProof,
+  );
+  const protectedSources =
+    selection.brandMediaHistory?.filter(
+      (pin) => !isEmployeeMaterialHistoryProof(pin),
+    ) ?? [];
+  if (!grant && protectedSources.length) return denied();
+
+  return {
+    grant,
+    material: material?.length ? material : undefined,
+    async prepare(
+      input: Omit<
+        Parameters<
+          typeof import('./account-model-brand.js').prepareBrandModelPolicy
+        >[0],
+        'wanted' | 'sources'
+      >,
+    ) {
+      if (!grant && input.source === undefined) return;
+      const { prepareBrandModelPolicy } =
+        await import('./account-model-brand.js');
+      return prepareBrandModelPolicy({
+        ...input,
+        wanted: selection,
+        sources: protectedSources,
+      });
+    },
+  };
+}
 
 export type AccountModelEvidenceReader = <T>(
   bound: NativeModelBusinessAdmission,

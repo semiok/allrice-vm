@@ -8,6 +8,7 @@ import {
   type DEntryEmployeeSessionBinding,
   type DEntryModelDisclosure,
 } from '@allrice/contracts';
+import { lockBrandMediaModelDisclosure } from './brand-media/server-wiring.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { readDEntryReturnFileProofs } from './d-entry-operation-files.ts';
 import { readDEntryMaterialHistory } from './d-entry-material-history.ts';
@@ -488,6 +489,24 @@ export async function lockDEntryModelDisclosure(
       )
     : undefined;
 
+  const brandProofs = applicable.flatMap(({ brandMedia }) =>
+    brandMedia ? [brandMedia] : [],
+  );
+  const brand = brandProofs.length
+    ? await lockBrandMediaModelDisclosure(
+        tx,
+        {
+          actor: { type: 'user', id: root.personId },
+          organizationId: root.organizationId,
+          workspaceId: root.workspaceId,
+          sessionId: loginSessionId,
+        },
+        root,
+        brandProofs,
+        signal,
+      )
+    : undefined;
+
   return () => {
     const now = performance.now();
     const loginCurrent =
@@ -507,7 +526,8 @@ export async function lockDEntryModelDisclosure(
           team?.authorized.has(report),
         ) &&
         (proof.returnFileProofIds ?? []).every((id) => currentFiles.has(id)) &&
-        (proof.materialHistory ?? []).every((pin) => materials?.allows(pin)),
+        (proof.materialHistory ?? []).every((pin) => materials?.allows(pin)) &&
+        (!proof.brandMedia || brand?.(proof.brandMedia) === true),
     );
   };
 }

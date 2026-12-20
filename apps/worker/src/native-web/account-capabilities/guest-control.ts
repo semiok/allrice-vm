@@ -16,6 +16,11 @@ import type {
   AntCollabPreference,
   createAccountAntCollab,
 } from '../account-ant-collab.js';
+import {
+  registerAccountCapability,
+  type CapabilityToolContext,
+} from './capability-policy.js';
+import type { AccountBrandMediaGrantReceipt } from './brand-media-wire.js';
 import type { AccountBrandMediaDescriptor } from '../account-brand-media.js';
 import {
   createDEntryDelegationToolInput,
@@ -697,6 +702,9 @@ export async function createAccountGuestBrandMedia(
   lifetime: AbortSignal,
   getOrigin: () => BrandMediaOrigin | undefined,
   z: typeof Zod,
+  prepared?: (
+    context: CapabilityToolContext,
+  ) => AccountBrandMediaGrantReceipt | undefined,
 ) {
   const {
     accountBrandMediaUnavailable,
@@ -738,7 +746,7 @@ export async function createAccountGuestBrandMedia(
     active.throwIfAborted();
     return result;
   }
-  return createAccountBrandMedia(
+  const brand = createAccountBrandMedia(
     ctx,
     {
       input: (agent) => requestOrigin(agent.id)?.messageId,
@@ -822,6 +830,9 @@ export async function createAccountGuestBrandMedia(
     lifetime,
     config.brandMedia,
   );
+  const { createBrandMediaPolicy } = await import('./brand-media/policy.js');
+  registerAccountCapability(ctx, createBrandMediaPolicy(brand, prepared));
+  return brand;
 }
 
 export async function readAccountGuestSessionBinding(

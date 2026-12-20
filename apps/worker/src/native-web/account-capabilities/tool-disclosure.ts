@@ -1077,7 +1077,7 @@ export function brandMediaHistoryKey(pin: BrandMediaHistoryProof) {
   return `${pin.kind}:${pin.id}:${pin.revision}`;
 }
 
-function brandMediaResultSources(
+export function brandMediaResultSources(
   content: readonly { type: string; text?: unknown }[],
 ): BrandMediaHistoryProof[] | undefined {
   const first = content[0];

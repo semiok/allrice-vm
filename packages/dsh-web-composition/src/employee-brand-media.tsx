@@ -17,7 +17,10 @@ import {
   type EmployeePluginGrant,
   type EmployeePluginSelection,
 } from './employee-plugin-carrier-authority';
-import type { EmployeePluginCarrier } from './employee-plugin-carrier';
+import type {
+  EmployeePluginCarrier,
+  EmployeePluginRegistration,
+} from './employee-plugin-carrier';
 import {
   employeePluginDirectoryChanged,
   employeePluginGrantChanged,
@@ -129,7 +132,10 @@ export function observeBrandMediaGrant(
   });
 }
 
-export function bindEmployeeBrandMedia(ctx: Context) {
+export function bindEmployeeBrandMedia(
+  ctx: Context,
+  capability?: Pick<EmployeePluginRegistration, 'bootstrap' | 'readAuthority'>,
+) {
   return ctx.inject(['allriceEmployeePluginCarrier'], (native) => {
     native.effect(() => {
       // The main slot can unmount during a transport interruption. Retain
@@ -141,6 +147,7 @@ export function bindEmployeeBrandMedia(ctx: Context) {
           : window.__ALLRICE_ACCOUNT_WORKBENCH__?.loginSessionId;
       return native.allriceEmployeePluginCarrier.register({
         moduleId,
+        ...capability,
         Opening: EmployeeBrandMediaOpening,
         Panel: (panel) => (
           <EmployeeBrandMediaWorkspace

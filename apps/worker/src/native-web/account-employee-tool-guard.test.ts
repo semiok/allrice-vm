@@ -112,6 +112,7 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import { accountGuestProviderProof } from './account-terminal-provider.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
+import { createBrandMediaPolicy } from './account-capabilities/brand-media/policy.js';
 import { createAccountBrandMedia } from './account-brand-media.js';
 import { accountBrandMediaDescriptor } from './account-brand-media-descriptor.js';
 import {
@@ -694,7 +695,7 @@ it('retains Team, Subagent, BrandMedia, and human schemas through a Team return 
   try {
     const prepare = installAccountEmployeeToolGuard(ctx, {
       admitted: () => new Map([[memoryTool.name, memoryTool]]),
-      brandMedia,
+      capabilities: [createBrandMediaPolicy(brandMedia)],
       vocational: {
         definition: (_agent, name) =>
           name === vocationalTool.name ? vocationalTool : undefined,
@@ -1525,7 +1526,9 @@ async function managedFixture(
         ],
         lifetime: lifetime.signal,
         antCollab,
-        brandMedia,
+        ...(brandMedia && {
+          capabilities: [createBrandMediaPolicy(brandMedia)],
+        }),
         readCurrent,
         ...(delegated && {
           readToolTurn: () => 'other' as const,
@@ -6672,7 +6675,7 @@ it.for([
           new Map(inputKind === 'team-return' ? [] : [[name, definition]]),
         readToolTurn: () => (humanTurn ? 'human' : 'other'),
         delegationDepthOf: () => 0,
-        brandMedia,
+        capabilities: [createBrandMediaPolicy(brandMedia)],
         ...(inputKind !== 'legacy-recipient' && {
           appendSkillHistory: (session, record) =>
             appendPluginRecord(session, skillHistoryRecord, record),
