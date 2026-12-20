@@ -13,7 +13,7 @@ import { unstable_doesMiddlewareMatch } from 'next/experimental/testing/server';
 import { getCloneableBody } from 'next/dist/server/body-streams.js';
 import ts from 'typescript';
 import { expect, it } from 'vitest';
-import configureNext from './next.config.js';
+import configureNext from './next.config.mjs';
 import { config as proxyConfig } from './proxy';
 
 const directory = dirname(fileURLToPath(import.meta.url));

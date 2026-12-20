@@ -424,7 +424,7 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
     sourceNativeSessionId: disclosure.sourceNativeSessionId,
     proofs: disclosure.proofs,
     projections: [
-      [['subagent'], 0],
+      [['subagentCatalog', 0], 0],
       [['todos'], 1],
     ],
   };
@@ -437,7 +437,7 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
         key: 'todos',
         val: [{ content: 'withdrawn Team todo', status: 'pending' }],
       },
-      { key: 'subagent', val: { label: 'authorized Team child' } },
+      { key: 'subagentCatalog', val: [{ label: 'authorized Team child' }] },
       { key: 'title', val: 'Ordinary title' },
     ],
   };
@@ -522,14 +522,20 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
   peer.send(
     JSON.stringify({
       peer: publicationPeer,
-      proof: { ...proof, modelDisclosure: controlDisclosure },
+      proof: {
+        ...proof,
+        modelDisclosure: {
+          ...controlDisclosure,
+          projections: [
+            [['subagentCatalog', 1], 0],
+            [['todos'], 1],
+          ],
+        },
+      },
       frame: JSON.stringify({
         type: 'item',
         streamId: 'control',
-        value: {
-          ...projection,
-          changes: projection.changes.filter(({ key }) => key !== 'subagent'),
-        },
+        value: projection,
       }),
     }),
   );

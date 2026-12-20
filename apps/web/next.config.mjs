@@ -50,6 +50,7 @@ const nextConfig = {
   allowedDevOrigins: ['localhost', '127.0.0.1'],
 };
 
+/** @param {string} phase @returns {import('next').NextConfig} */
 export default function configureNext(phase) {
   return phase === PHASE_PRODUCTION_BUILD
     ? {
