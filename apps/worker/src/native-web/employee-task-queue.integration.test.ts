@@ -13995,8 +13995,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         }
         diagnostics.push(new Error(message, { cause }));
       }
-      const accountReads: { command: string; id: string; vocational?: true }[] =
-        [];
+      const accountReads: {
+        command: string;
+        id: string;
+        vocational?: true;
+        deniedBeforePin?: true;
+      }[] = [];
       const deniedBeforePin = new Set<string>();
       const brandRoot: { binding?: DEntryEmployeeSessionBinding } = {};
       let titleReferences = 0;
@@ -14676,11 +14680,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               Buffer.concat(chunks).toString('utf8'),
             );
             accountCommand = command;
-            accountReads.push({
+            const accountRead: (typeof accountReads)[number] = {
               command,
               id: args.id,
               vocational: args.vocational,
-            });
+            };
+            accountReads.push(accountRead);
             if (
               command === 'read-brand-media-grant' ||
               command === 'brand-media-ai' ||
@@ -14716,6 +14721,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 vocational: true,
               });
               deniedBeforePin.add(args.id);
+              accountRead.deniedBeforePin = true;
               response.writeHead(403, { 'content-type': 'application/json' });
               response.end(JSON.stringify({ code: 'DENIED' }));
               return;
@@ -15769,10 +15775,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(titleReferences).toBe(previousTitleReferences);
         expect(diagnostics).toEqual([]);
         expect(stepsByRun.get(ai.id)).toBe(2);
+        expect([...deniedBeforePin]).toEqual([
+          session.nativeSessionId,
+          aiSession.nativeSessionId,
+        ]);
         expect(
           accountReads.filter(
-            ({ id, command, vocational }) =>
+            ({ id, command, vocational, deniedBeforePin }) =>
               id === aiSession.nativeSessionId &&
+              !deniedBeforePin &&
               (vocational ||
                 ['read-ant-collab-grant', 'read-subagent-grant'].includes(
                   command,
@@ -25592,6 +25603,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       select job_id from allrice_d_entry_account_hosts where person_id=${host.personId}`;
     const hostJobId = hostRow!.job_id;
     const leaseSockets: Array<() => void> = [];
+    const reverseFailures: string[] = [];
+    const teamPrep: boolean[] = [];
     let watchedEntry: Entry | undefined;
     const writeRoster = teamListHttp(f);
     const reverse = createServer((request, reply) => {
@@ -25628,6 +25641,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             if (body.command === 'read-turn-dispatch') return json(receipt);
             const [task] = await db<{ input: Record<string, unknown> }[]>`
               select input from allrice_d_entry_task_queue where id=${activeTaskId}`;
+            teamPrep.push(task?.input.builtInDelegation !== undefined);
             const turn = await readAccountGuestSession({
               session: f.a,
               request: { id: f.a.nativeSessionId, vocational: true },
@@ -25692,7 +25706,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               entryStop.abort();
             };
             leaseSockets.push(closeLease);
-            request.once('close', closeLease);
+            reply.once('close', closeLease);
             const job = { jobId: hostJobId };
             const entry = {
               host,
@@ -25712,11 +25726,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               } as unknown as Parameters<typeof streamAccountToolGrants>[0],
               reply,
               AbortSignal.any([active, stop.signal]),
-            ).catch(() => {});
+            ).catch((error: unknown) => {
+              if (!active.aborted && !stop.signal.aborted)
+                reverseFailures.push(String(error));
+            });
             return;
           }
           return json(null, 404);
-        } catch {
+        } catch (error) {
+          reverseFailures.push(String(error));
           if (!reply.headersSent) reply.writeHead(403).end();
         }
       })();
@@ -26092,6 +26110,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         (_assembly, context, next) => ready.withTurnPrep(context, next, active),
         { global: true, prepend: true },
       );
+      const capturedTeam: boolean[] = [];
+      ctx.on(
+        'system-prompt/assemble',
+        (_assembly, context, next) => {
+          capturedTeam.push(
+            context.toolStep?.declarations.some(
+              ({ name }) => name === DEntryDelegationToolName,
+            ) ?? false,
+          );
+          return next();
+        },
+        { global: true, prepend: true },
+      );
 
       const promptFacts = ownerModule.observeNativePrompts(
         ctx,
@@ -26405,6 +26436,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           owner.agent.session.requestHeader()?.tools ?? []
         ).map(({ name }) => name);
         expect(turn1HeaderNames).toContain(marketQuoteTool.name);
+        expect(reverseFailures).toEqual([]);
+        expect(teamPrep).toContain(true);
+        expect(capturedTeam[0]).toBe(true);
         expect(turn1HeaderNames).toContain(DEntryDelegationToolName);
         expect(recordedAdmissions.at(-1)).toMatchObject({
           turnKind: 'human',

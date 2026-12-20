@@ -1220,8 +1220,8 @@ export async function apply(ctx: Context, config: Configuration) {
     waitForToolLease: async (agent, signal) => {
       if (!delegationFence.blocks(agent)) {
         // A completed Team Return can leave its blocked frame in flight.
-        // Wait for the normal authority refresh before assembling human tools.
-        await toolLeases.ready(agent, signal, true);
+        // Start watching before native ToolStep captures a fresh root's tools.
+        await prepareAccountTeamTools(toolLeases, agent, signal);
       }
     },
     readReturnToolLease: (agent, kind) => {
