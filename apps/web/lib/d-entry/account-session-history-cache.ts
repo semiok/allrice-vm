@@ -106,6 +106,7 @@ const pageEvent = z.discriminatedUnion('type', [
   }),
 ]);
 const readOnlyPage = z.strictObject({
+  cursor: seq,
   records: z.array(
     z.strictObject({ type: z.literal('event'), event: pageEvent }),
   ),
@@ -175,7 +176,15 @@ export async function inspectAccountHistoryReply(
     const parsed = pageReply.safeParse(decoded);
     if (!parsed.success || parsed.data.rpcId !== rpcId) return;
     const { value } = parsed.data.result;
-    if (value.records.some(({ event }) => event.seq >= request.beforeSeq))
+    const end = Math.min(value.cursor + 1, request.beforeSeq);
+    const start = end - value.records.length;
+    if (
+      value.cursor !== request.throughSeq ||
+      start < 0 ||
+      (end > 0 && !value.records.length) ||
+      value.hasMore !== start > 0 ||
+      value.records.some(({ event }, index) => event.seq !== start + index)
+    )
       return;
     return {
       kind: 'page',

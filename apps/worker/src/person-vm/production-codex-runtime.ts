@@ -1,10 +1,12 @@
 import { createLinkedAbortSignal } from '@allrice/person-vm';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
 import { credentialKey } from '@deepseek-ai/dsh-credentials';
 import LocalCredentials from '@deepseek-ai/dsh-credentials-local';
 import Llm, { type LlmRuntime } from '@deepseek-ai/dsh-llm';
+import { z } from 'zod';
 import * as PiAi from '@deepseek-ai/dsh-llm-pi-ai';
 import {
   PlatformModelConfigurationSchema,
@@ -39,12 +41,42 @@ const provider = 'openai-codex';
 const credential = credentialKey('llm-pi-ai', provider);
 const oauthEndpoint = 'https://auth.openai.com/oauth/token';
 
-function replayResponse(value: unknown): Record<string, unknown> | undefined {
-  if (!value || typeof value !== 'object' || !('response' in value)) return;
-  const response = value.response;
-  if (!response || typeof response !== 'object' || Array.isArray(response))
+const replayKind = 'allrice-codex-replay-v1';
+const managedReplay = z.object({
+  response: z.object({
+    kind: z.literal(replayKind),
+    generation: z.string(),
+    native: z.unknown(),
+  }),
+  blocks: z.array(z.unknown()).optional(),
+});
+const oauthGrant = z.object({ type: z.literal('oauth'), access: z.string() });
+const codexClaims = z.object({
+  sub: z.string().min(1),
+  'https://api.openai.com/auth': z.object({
+    chatgpt_account_id: z.string().min(1),
+  }),
+});
+
+type ReplayIdentity = { account: string; subject: string };
+type ReplayDispatch = { identity?: ReplayIdentity; confirmed: boolean };
+
+function replayIdentity(access?: string) {
+  const [, claims] = access?.split('.') ?? [];
+  if (!claims) return;
+  try {
+    // These claims identify replay provenance. The provider still authenticates
+    // the actual bearer token, and the transport compares that token below.
+    const value = codexClaims.parse(
+      JSON.parse(Buffer.from(claims, 'base64url').toString('utf8')),
+    );
+    return {
+      account: value['https://api.openai.com/auth'].chatgpt_account_id,
+      subject: value.sub,
+    };
+  } catch {
     return;
-  return response as Record<string, unknown>;
+  }
 }
 
 export function managedCodexModel(model: string) {
@@ -216,6 +248,14 @@ async function openCodexGeneration(
       close,
       modelMetadata: { modelInfo, historicalModels },
       llm: host.llm,
+      async readReplayIdentity(signal: AbortSignal) {
+        signal.throwIfAborted();
+        const grant = await host.credentials.readRecord(credential);
+        signal.throwIfAborted();
+        if (grant?.kind !== 'grant') return;
+        const payload = oauthGrant.safeParse(grant.payload);
+        if (payload.success) return replayIdentity(payload.data.access);
+      },
       assertCurrent,
     };
   } catch (error) {
@@ -261,6 +301,35 @@ export async function createProductionCodexRuntime(
     ? createProductionModelImages(readModelImage)
     : undefined;
   const upstream = createCodexUpstreamTransport(ownerId, oauthEndpoint);
+  const replayDispatch = new AsyncLocalStorage<ReplayDispatch>();
+  const fetchOwned: typeof upstream.fetchOwned = (
+    fetch,
+    request,
+    init,
+    proof,
+  ) => {
+    if (classify(request, init)?.kind === 'model') {
+      const dispatch = replayDispatch.getStore();
+      if (!dispatch) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      if (dispatch.identity) {
+        const headers = new Headers(
+          init?.headers ?? (request instanceof Request ? request.headers : {}),
+        );
+        const bearer = headers
+          .get('authorization')
+          ?.match(/^Bearer (.+)$/i)?.[1];
+        const actual = replayIdentity(bearer);
+        if (
+          dispatch.identity.account !== actual?.account ||
+          dispatch.identity.subject !== actual.subject ||
+          dispatch.identity.account !== headers.get('chatgpt-account-id')
+        )
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        dispatch.confirmed = true;
+      }
+    }
+    return upstream.fetchOwned(fetch, request, init, proof);
+  };
   let generation: Awaited<ReturnType<typeof openCodexGeneration>> | undefined;
   let operations = Promise.resolve();
   const retiring = new Set<Promise<void>>();
@@ -404,15 +473,6 @@ export async function createProductionCodexRuntime(
         .prepareCall(config, operation)
         .finally(releasePrepare);
       operation.throwIfAborted();
-      const replayGeneration = createHash('sha256')
-        .update(
-          JSON.stringify([
-            connectionId,
-            selected.selection.slot,
-            selected.selection.revision,
-          ]),
-        )
-        .digest('base64url');
       return {
         ...prepared,
         async *stream(options) {
@@ -425,49 +485,85 @@ export async function createProductionCodexRuntime(
           try {
             await current(active);
             active.throwIfAborted();
+            const identity = await selected.readReplayIdentity(active);
+            const generation =
+              identity &&
+              createHash('sha256')
+                .update(
+                  JSON.stringify([
+                    connectionId,
+                    selected.selection.slot,
+                    selected.selection.revision,
+                    identity.account,
+                    identity.subject,
+                  ]),
+                )
+                .digest('base64url');
             const messages = options.messages.map((message) => {
               if (
                 message.role !== 'assistant' ||
-                message.source.provider !== provider ||
-                message.source.model !== model
+                message.source.provider !== provider
               )
                 return message;
-              const replay = replayResponse(message.source.replayState);
-              if (!replay || replay.allriceCodexGeneration === replayGeneration)
-                return message;
-              // Older Codex journals do not identify the originating
-              // subscription. Their reasoning requires a proven match.
-              if (
-                replay.allriceCodexGeneration === undefined &&
-                !message.content.some((block) => block.type === 'reasoning')
-              )
-                return message;
+              const replay = message.source.replayState;
+              if (!replay) return message;
+              const envelope = managedReplay.safeParse(replay);
               const source = { ...message.source };
-              delete source.replayState;
+              if (
+                envelope.success &&
+                envelope.data.response.generation === generation
+              )
+                source.replayState = {
+                  ...envelope.data,
+                  response: envelope.data.response.native,
+                };
+              else delete source.replayState;
               return { ...message, source };
             });
-            for await (const chunk of prepared.stream({
+            const dispatch = { identity, confirmed: false };
+            const stream = prepared.stream({
               ...options,
               messages,
               signal: active,
-            })) {
-              if (chunk.type === 'finish' && chunk.replayState) {
-                const response = replayResponse(chunk.replayState);
-                if (response) {
-                  yield {
-                    ...chunk,
-                    replayState: {
-                      ...chunk.replayState,
-                      response: {
-                        ...response,
-                        allriceCodexGeneration: replayGeneration,
-                      },
+            });
+            const owned = {
+              [Symbol.asyncIterator]() {
+                const iterator = replayDispatch.run(dispatch, () =>
+                  stream[Symbol.asyncIterator](),
+                );
+                return {
+                  next: () =>
+                    replayDispatch.run(dispatch, () => iterator.next()),
+                  return: () =>
+                    replayDispatch.run(dispatch, async () =>
+                      iterator.return
+                        ? iterator.return()
+                        : { done: true as const, value: undefined },
+                    ),
+                };
+              },
+            };
+            for await (const chunk of owned) {
+              if (
+                chunk.type === 'finish' &&
+                chunk.replayState &&
+                dispatch.confirmed &&
+                generation
+              ) {
+                // The Host adapter wraps its delegate's opaque response. The
+                // native adapter only ever sees the original, unwrapped value.
+                yield {
+                  ...chunk,
+                  replayState: {
+                    ...chunk.replayState,
+                    response: {
+                      kind: replayKind,
+                      generation,
+                      native: chunk.replayState.response,
                     },
-                  };
-                  continue;
-                }
-              }
-              yield chunk;
+                  },
+                };
+              } else yield chunk;
             }
           } finally {
             release();
@@ -558,7 +654,7 @@ export async function createProductionCodexRuntime(
       };
     },
     transport: {
-      fetchOwned: upstream.fetchOwned,
+      fetchOwned,
       confirmClosed: upstream.confirmClosed,
       close,
       stoppedEvidence: upstream.stoppedEvidence,

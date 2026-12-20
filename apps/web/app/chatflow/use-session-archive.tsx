@@ -155,6 +155,7 @@ export function useSessionArchive({
   >(null);
   const listRequest = useRef<{
     controller: AbortController;
+    refresh: object;
     done: Promise<void>;
   } | null>(null);
   const employeeRequests = useRef(
@@ -230,6 +231,10 @@ export function useSessionArchive({
           )
           .join(',')
     : undefined;
+  const listRefreshKey = filter === 'only' ? refreshKey : undefined;
+  const listRefresh = useRef({ key: listRefreshKey });
+  if (listRefresh.current.key !== listRefreshKey)
+    listRefresh.current = { key: listRefreshKey };
 
   const cancelReads = useCallback(() => {
     listRequest.current?.controller.abort();
@@ -406,13 +411,17 @@ export function useSessionArchive({
       !isCurrentDocument()
     )
       return;
-    if (listRequest.current) return listRequest.current.done;
+    const refresh = listRefresh.current;
+    const previous = listRequest.current;
+    if (previous?.refresh === refresh) return previous.done;
+    previous?.controller.abort();
 
     const controller = new AbortController();
     const current = () =>
       !controller.signal.aborted &&
       isCurrentDocument() &&
-      activeRead.current === readKey;
+      activeRead.current === readKey &&
+      listRefresh.current === refresh;
     setLoading(true);
     setError('');
     const done = (async () => {
@@ -468,7 +477,7 @@ export function useSessionArchive({
         }
       }
     })();
-    listRequest.current = { controller, done };
+    listRequest.current = { controller, refresh, done };
     return done;
   }, [
     canRead,

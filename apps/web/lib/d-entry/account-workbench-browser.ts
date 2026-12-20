@@ -861,11 +861,15 @@ function directoryMateriallyChanged(
 type HistoryFollow = {
   readonly streamId: string;
   readonly authGen: number;
-  readonly reads: Set<AbortController>;
   readonly root: AccountWorkbenchRoot;
   readonly cut: number;
   terminalTurn: number | undefined;
 };
+type HistoryReads = {
+  readonly root: AccountWorkbenchRoot;
+  readonly pending: Set<AbortController>;
+};
+
 const followSnapshot = z.object({
   type: z.literal('snapshot'),
   header: z.object({ id: z.string() }),
@@ -922,6 +926,7 @@ function createNavigationPeer() {
     connectionId: undefined as string | undefined,
     hostGeneration: undefined as string | undefined,
     history: new Map<string, HistoryFollow>(),
+    historyReads: new Map<string, HistoryReads>(),
     sequence: 0,
     taskRecoveryRevision: -1,
     recoveringTaskDirectory: false,
@@ -3484,15 +3489,22 @@ export function createAccountWorkbenchBrowser(
     };
   }
 
+  function cancelHistoryReads(peer: typeof navigationPeer, id: string) {
+    const reads = peer.historyReads.get(id);
+    peer.historyReads.delete(id);
+    for (const read of reads?.pending ?? []) read.abort();
+  }
+
   function dropHistoryFollow(
     peer: typeof navigationPeer,
     id: string,
     streamId?: string,
   ) {
     const follow = peer.history.get(id);
-    if (streamId !== undefined && follow?.streamId !== streamId) return;
+    if (streamId !== undefined && follow && follow.streamId !== streamId)
+      return;
     peer.history.delete(id);
-    for (const read of follow?.reads ?? []) read.abort();
+    cancelHistoryReads(peer, id);
     historyCache.removeWhere(({ nativeSessionId }) => nativeSessionId === id);
   }
 
@@ -3525,15 +3537,15 @@ export function createAccountWorkbenchBrowser(
       page &&
       root === hostRoot &&
       page.throughSeq === follow.cut &&
-      page.beforeSeq <= follow.cut &&
+      page.beforeSeq <= follow.cut + 1 &&
       historyScope(root, peer, follow.authGen);
-    const inFlight = follow && new AbortController();
+    const inFlight = new AbortController();
     const active = AbortSignal.any([
       signal,
       businessReads.signal,
       root.signal,
       peer.controller.signal,
-      ...(inFlight ? [inFlight.signal] : []),
+      inFlight.signal,
       ...(caller ? [caller] : []),
     ]);
     const epoch = historyEpoch;
@@ -3568,29 +3580,38 @@ export function createAccountWorkbenchBrowser(
           },
         );
     }
-    if (follow && inFlight) follow.reads.add(inFlight);
-    let reply: Response;
-    let proof: Awaited<ReturnType<typeof inspectAccountHistoryReply>>;
-    try {
-      reply = await request('rpc', fields, active);
-      if (follow && currentFollow())
-        proof = await inspectAccountHistoryReply(
-          reply,
-          native.rpcId,
-          active,
-          scope && admitted() ? page : undefined,
-        );
-      active.throwIfAborted();
-    } finally {
-      // A denial ends other requests under this follow while remaining
-      // readable by its own caller.
-      if (follow && inFlight) follow.reads.delete(inFlight);
+    const previousReads = peer.historyReads.get(id);
+    const reads =
+      previousReads?.root === root
+        ? previousReads
+        : { root, pending: new Set<AbortController>() };
+    if (reads !== previousReads) {
+      cancelHistoryReads(peer, id);
+      peer.historyReads.set(id, reads);
     }
-    if (proof?.kind === 'denied' && currentFollow())
-      dropHistoryFollow(peer, id);
-    if (proof?.kind === 'page' && scope && pageKey && admitted())
-      historyCache.put(scope, pageKey, proof.result);
-    return reply;
+    reads.pending.add(inFlight);
+    try {
+      const reply = await request('rpc', fields, active);
+      const proof = await inspectAccountHistoryReply(
+        reply,
+        native.rpcId,
+        active,
+        scope && admitted() ? page : undefined,
+      );
+      active.throwIfAborted();
+      if (proof?.kind === 'denied') {
+        // Its own authoritative denial still belongs to this caller.
+        reads.pending.delete(inFlight);
+        if (peer.historyReads.get(id) === reads) dropHistoryFollow(peer, id);
+      }
+      if (proof?.kind === 'page' && scope && pageKey && admitted())
+        historyCache.put(scope, pageKey, proof.result);
+      return reply;
+    } finally {
+      reads.pending.delete(inFlight);
+      if (!reads.pending.size && peer.historyReads.get(id) === reads)
+        peer.historyReads.delete(id);
+    }
   }
   const streamOpen = z
     .object({
@@ -5379,7 +5400,6 @@ export function createAccountWorkbenchBrowser(
                         peer.history.set(follow.sessionId, {
                           streamId: frame.streamId,
                           authGen: ++historyFollowGen,
-                          reads: new Set(),
                           root: follow.root,
                           cut: opened.data.cursor,
                           terminalTurn,

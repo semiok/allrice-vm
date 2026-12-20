@@ -5689,14 +5689,15 @@ it.each([
       kind: 'session',
       sessionId: account.first.nativeSessionId,
     };
-    const value = {
-      hasMore: false,
+    const pageValue = (beforeSeq: number) => ({
+      cursor: 8,
+      hasMore: beforeSeq > 2,
       records: [
         {
           type: 'event',
           event: {
             type: 'agent/inbox/spliced',
-            seq: 1,
+            seq: beforeSeq - 2,
             time: 0,
             data: {
               target: 'next-turn',
@@ -5710,7 +5711,7 @@ it.each([
           type: 'event',
           event: {
             type: 'user/message',
-            seq: 2,
+            seq: beforeSeq - 1,
             time: 0,
             surfaceOp: 'append',
             data: {
@@ -5722,16 +5723,23 @@ it.each([
           },
         },
       ],
-    };
+    });
+    const value = pageValue(5);
     const upstream = fetch;
-    let releaseSlowPage!: () => void;
-    const slowPage = new Promise<void>((resolve) => {
-      releaseSlowPage = resolve;
-    });
-    let onSlowStarted!: (signal: RequestInit['signal']) => void;
-    const slowStarted = new Promise<RequestInit['signal']>((resolve) => {
-      onSlowStarted = resolve;
-    });
+    function pausePage() {
+      let signal!: (value: RequestInit['signal']) => void;
+      let release!: () => void;
+      const started = new Promise<RequestInit['signal']>((resolve) => {
+        signal = resolve;
+      });
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { started, signal, held, release };
+    }
+    const pausedPages = new Map(
+      ['slow', 'slow-after-denial'].map((id) => [id, pausePage()]),
+    );
     const nativeRead = vi.fn(
       async (
         body: {
@@ -5756,14 +5764,20 @@ it.each([
                 },
               });
         }
-        if (body.rpcId === 'slow') {
-          onSlowStarted(signal);
-          await slowPage;
+        const paused = pausedPages.get(body.rpcId);
+        if (paused) {
+          paused.signal(signal);
+          await paused.held;
         }
+        const result = pageValue(body.payload.args.request.beforeSeq);
         return Response.json({
           type: 'server-response',
           rpcId: body.rpcId,
-          result: { ok: true, value },
+          result: {
+            ok: true,
+            value:
+              body.rpcId === 'wrong-cut' ? { ...result, cursor: 7 } : result,
+          },
         });
       },
     );
@@ -5809,9 +5823,9 @@ it.each([
       },
     });
     const page = (rpcId: string, beforeSeq = 5) =>
-      account.transport.fetch('api/session/events', {
+      account.transport.fetch('api/session/page', {
         method: 'POST',
-        body: rpcEnvelope('session/events', rpcId, {
+        body: rpcEnvelope('session/page', rpcId, {
           request: { address, throughSeq: 8, beforeSeq },
         }),
       });
@@ -5831,14 +5845,21 @@ it.each([
       });
       const calls = nativeRead.mock.calls.length;
       expect((await (await page('earlier', 3)).json()).result.value).toEqual(
-        value,
+        pageValue(3),
       );
       expect(nativeRead).toHaveBeenCalledTimes(calls + 1);
+      expect(
+        (await (await page('wrong-cut', 7)).json()).result.value.cursor,
+      ).toBe(7);
+      expect((await (await page('valid-cut', 7)).json()).result.value).toEqual(
+        pageValue(7),
+      );
 
       const pending = expect(page('slow', 6)).rejects.toMatchObject({
         name: 'AbortError',
       });
-      const slowSignal = await slowStarted;
+      const firstPaused = pausedPages.get('slow')!;
+      const slowSignal = await firstPaused.started;
       if (denial === 'same-id-version') {
         account.publishMux(
           socket,
@@ -5874,7 +5895,7 @@ it.each([
         else expect((await denied.json()).result).toMatchObject({ ok: false });
       }
       expect(slowSignal?.aborted).toBe(true);
-      releaseSlowPage();
+      firstPaused.release();
       await pending;
       const prior = nativeRead.mock.calls.length;
       if (denial === 'same-id-version') {
@@ -5887,9 +5908,23 @@ it.each([
           (await (await page('after-denial')).json()).result.value,
         ).toEqual(value);
         expect(nativeRead).toHaveBeenCalledTimes(prior + 1);
+
+        // A denial withdraws the cache proof, even while the physical follow
+        // remains open. A subsequent denial must cancel reads in that gap.
+        const nextPending = expect(
+          page('slow-after-denial', 6),
+        ).rejects.toMatchObject({ name: 'AbortError' });
+        const nextPaused = pausedPages.get('slow-after-denial')!;
+        const gapSignal = await nextPaused.started;
+        const denied = await page('second-denial', 4);
+        if (denial === 'http') expect(denied.status).toBe(403);
+        else expect((await denied.json()).result).toMatchObject({ ok: false });
+        expect(gapSignal?.aborted).toBe(true);
+        nextPaused.release();
+        await nextPending;
       }
     } finally {
-      releaseSlowPage();
+      for (const paused of pausedPages.values()) paused.release();
       account.cancel();
     }
   },

@@ -12469,44 +12469,75 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await waitForScheduleCatalog(created, {
                 employeeId: employeeInstanceId,
               });
-              const scheduleGeneration = () =>
-                page.evaluate(
-                  () =>
-                    Reflect.get(
-                      document,
-                      Symbol.for('allrice.d-entry.schedule-presentation'),
-                    )?.generation as number | undefined,
+              const invalidation = await page.evaluateHandle(() => {
+                const presentation = Symbol.for(
+                  'allrice.d-entry.schedule-presentation',
                 );
-              const generation = await scheduleGeneration();
+                const catalog = Symbol.for(
+                  'allrice.d-entry.schedule-directory',
+                );
+                const changed = 'allrice:d-entry:schedule-directory';
+                const generation = Reflect.get(
+                  document,
+                  presentation,
+                )?.generation;
+                let withdrew: number | undefined;
+                const observe = () => {
+                  const current = Reflect.get(
+                    document,
+                    presentation,
+                  )?.generation;
+                  if (
+                    generation !== undefined &&
+                    current > generation &&
+                    Reflect.get(document, catalog) === null &&
+                    [...document.querySelectorAll('[role="dialog"]')].some(
+                      (dialog) =>
+                        dialog.getClientRects().length > 0 &&
+                        dialog.textContent?.includes('选择员工'),
+                    )
+                  )
+                    withdrew = current;
+                };
+                document.addEventListener(changed, observe, true);
+                return {
+                  read: () => ({ generation, withdrew }),
+                  stop: () =>
+                    document.removeEventListener(changed, observe, true),
+                };
+              });
               const employee = employeePicker.getByRole('button', {
                 name: '产品策划',
                 exact: true,
               });
-              await newAutomation.click();
               try {
+                await newAutomation.click();
                 await employee.click();
               } catch (cause) {
                 if (!(cause instanceof playwrightErrors.TimeoutError))
                   throw cause;
-                const current = await scheduleGeneration();
+                const { generation, withdrew } = await invalidation.evaluate(
+                  (observer) => observer.read(),
+                );
+                // A visible picker closed when its exact directory was
+                // withdrawn. It can reopen only from the new authorization.
                 if (
-                  generation === undefined ||
-                  current === undefined ||
-                  current <= generation ||
+                  withdrew === undefined ||
                   (await employeePicker.isVisible())
                 )
                   throw cause;
-                // Revoking the old directory closes its uncommitted picker.
-                // Open a new picker only after the new directory authorizes it.
                 console.info('A8 employee picker directory changed', {
                   generation,
-                  current,
+                  current: withdrew,
                 });
                 await waitForScheduleCatalog(created, {
                   employeeId: employeeInstanceId,
                 });
                 await newAutomation.click();
                 await employee.click();
+              } finally {
+                await invalidation.evaluate((observer) => observer.stop());
+                await invalidation.dispose();
               }
               expect(await local.getByRole('textbox').isEditable()).toBe(true);
               expect(page.url()).toBe(urlBeforeAutomation);

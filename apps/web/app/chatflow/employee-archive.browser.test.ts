@@ -2087,6 +2087,49 @@ suite('U1 employee archive lifecycle', () => {
     }
   });
 
+  it('supersedes a slow archive read when the authorized directory renames a conversation', async () => {
+    const f = await fixture({ loginScope: true, sessionArchived: true });
+    const oldRead = gate();
+    try {
+      const dialog = f.page.getByRole('dialog', {
+        name: '已归档',
+        exact: true,
+      });
+      await dialog.getByRole('tab', { name: '对话', exact: true }).click();
+      const original = dialog.getByText('保留的员工旧对话', { exact: true });
+      await original.waitFor();
+      f.state.sessionReply = async () => {
+        if (f.state.sessionReads.length === 2) await oldRead.promise;
+        return undefined;
+      };
+      await f.page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await expect.poll(() => f.state.sessionReads.length).toBe(2);
+      const aborted = f.page.waitForEvent('requestfailed', {
+        predicate: (request) =>
+          new URL(request.url()).pathname === '/api/v1/sessions',
+      });
+      void aborted.catch(() => {});
+      const title = '授权目录更新后的归档';
+      f.state.sessionTitles.set(id(1), title);
+      await f.page.evaluate(
+        (rows) => {
+          window.dispatchEvent(
+            new CustomEvent('test-archive-directory', { detail: rows }),
+          );
+        },
+        [{ ...session(17), title, archivedAt: now }],
+      );
+      expect((await aborted).failure()?.errorText).toContain('ERR_ABORTED');
+      await dialog.getByText(title, { exact: true }).waitFor();
+      oldRead.release();
+      await original.waitFor({ state: 'hidden' });
+      expect(f.state.sessionReads).toHaveLength(3);
+    } finally {
+      oldRead.release();
+      await f.close();
+    }
+  });
+
   it('does not reuse rows or pending reads when the viewer signs in again in the same workspace', async () => {
     const f = await fixture({ loginScope: true, sessionArchived: true });
     const oldRead = gate();

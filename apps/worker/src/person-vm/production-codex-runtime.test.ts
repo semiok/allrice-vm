@@ -13,6 +13,7 @@ import Llm, {
   createAssistantMessage,
   createToolResultMessage,
   ReasoningEffortId,
+  type ReplayEnvelope,
 } from '@deepseek-ai/dsh-llm';
 import {
   AttachmentId,
@@ -663,11 +664,13 @@ it('reuses the real Codex SSE connection across turns and replaces it when the s
   }
 }, 15_000);
 
-it('keeps Codex native replay on its subscription revision and preserves tool pairs across changes', async () => {
-  const syntheticAccess = (account: string) =>
+it('keeps native replay within one Codex grant and preserves tool pairs across grant and slot changes', async () => {
+  const syntheticAccess = (account: string, refreshedAt = 0) =>
     'fixture.' +
     Buffer.from(
       JSON.stringify({
+        sub: 'user:' + account,
+        iat: refreshedAt,
         'https://api.openai.com/auth': { chatgpt_account_id: account },
       }),
     ).toString('base64url') +
@@ -768,6 +771,7 @@ it('keeps Codex native replay on its subscription revision and preserves tool pa
       host.transport.confirmClosed,
     ),
   });
+  const reads = vi.spyOn(LocalCredentials.prototype, 'readRecord');
   try {
     const prompt = gateway.input();
     const initial = await gateway.collect(prompt);
@@ -800,58 +804,94 @@ it('keeps Codex native replay on its subscription revision and preserves tool pa
         }),
       ],
     };
-    const replay = async () => {
-      const chunks = await gateway.collect(input);
+    const replay = async (options = input) => {
+      const chunks = await gateway.collect(options);
       expect(chunks.at(-1)).toMatchObject({
         type: 'finish',
         reason: { kind: 'stop' },
       });
       return requests.at(-1)!;
     };
-    const same = await replay();
-    expect(same.input).toContainEqual(
-      expect.objectContaining({ type: 'reasoning', id: 'rs_slot_one' }),
-    );
-    for (const selection of [
-      { slot: 1 as const, revision: '2' },
-      { slot: 2 as const, revision: '3' },
-    ]) {
-      if (selection.slot === 2)
-        await saveSyntheticGrant(undefined, syntheticAccess('slot-two'));
-      state.subscription.mockResolvedValue([selection]);
-      await expect(host.assertCurrent()).rejects.toMatchObject({
-        code: 'AUTHORIZATION_DENIED',
-      });
-      const changed = await replay();
-      expect(changed.account).toBe(
-        selection.slot === 1 ? 'slot-one' : 'slot-two',
-      );
+    function expectNeutral(request: (typeof requests)[number]) {
       expect(
-        changed.input.some(
+        request.input.some(
           ({ type, id }) => type === 'reasoning' || id === 'msg_durable_answer',
         ),
       ).toBe(false);
-      const toolCall = changed.input.find(
+      const toolCall = request.input.find(
         ({ type }) => type === 'function_call',
       );
       expect(toolCall?.call_id).toBeTruthy();
-      expect(changed.input).toContainEqual(
+      expect(request.input).toContainEqual(
         expect.objectContaining({
           type: 'function_call_output',
           call_id: toolCall?.call_id,
           output: 'rice result',
         }),
       );
-      expect(changed.input).toContainEqual(
+      expect(request.input).toContainEqual(
         expect.objectContaining({
           type: 'message',
           content: [expect.objectContaining({ text: 'durable answer' })],
         }),
       );
     }
-    expect(requests).toHaveLength(4);
+    const wrapped = history.source.replayState as ReplayEnvelope;
+    expect(wrapped.response).toMatchObject({ kind: 'allrice-codex-replay-v1' });
+    const legacy = createAssistantMessage({
+      content: history.content,
+      source: {
+        provider: history.source.provider,
+        model: history.source.model,
+        replayState: {
+          ...wrapped,
+          response: (wrapped.response as { native: unknown }).native,
+        },
+      },
+    });
+    expectNeutral(
+      await replay({
+        ...input,
+        messages: [...prompt.messages, legacy, input.messages.at(-1)!],
+      }),
+    );
+    const same = await replay();
+    expect(same.input).toContainEqual(
+      expect.objectContaining({ type: 'reasoning', id: 'rs_slot_one' }),
+    );
+    const [key] = reads.mock.calls[0]!;
+    const replaceGrant = async (access: string) => {
+      const store = reads.mock.contexts.at(-1) as LocalCredentials;
+      await saveSyntheticGrant(undefined, access);
+      await vi.waitFor(async () =>
+        expect(await store.readRecord(key)).toMatchObject({
+          kind: 'grant',
+          payload: { access },
+        }),
+      );
+    };
+    await replaceGrant(syntheticAccess('slot-one', 1));
+    expect((await replay()).input).toContainEqual(
+      expect.objectContaining({ type: 'reasoning', id: 'rs_slot_one' }),
+    );
+    for (const { account, ...selection } of [
+      { account: 'reauthorized', slot: 1 as const, revision: '1' },
+      { account: 'slot-one', slot: 1 as const, revision: '2' },
+      { account: 'slot-two', slot: 2 as const, revision: '3' },
+    ]) {
+      await replaceGrant(syntheticAccess(account));
+      state.subscription.mockResolvedValue([selection]);
+      if (selection.revision !== '1')
+        await expect(host.assertCurrent()).rejects.toMatchObject({
+          code: 'AUTHORIZATION_DENIED',
+        });
+      const changed = await replay();
+      expect(changed.account).toBe(account);
+      expectNeutral(changed);
+    }
+    expect(requests).toHaveLength(7);
     expect([...gateway.store.rows.values()]).toEqual(
-      Array.from({ length: 4 }, () =>
+      Array.from({ length: 7 }, () =>
         expect.objectContaining({
           outcome: 'closed',
           terminal: 'completed',
@@ -860,6 +900,7 @@ it('keeps Codex native replay on its subscription revision and preserves tool pa
       ),
     );
   } finally {
+    reads.mockRestore();
     await Promise.all([gateway.close(), host.close(), closeServer(server)]);
   }
 });

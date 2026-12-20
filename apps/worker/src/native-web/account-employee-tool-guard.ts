@@ -2364,6 +2364,7 @@ export function installAccountEmployeeToolGuard(
               protectGoalHistory ? 'goal' : 'human-tools',
               undefined,
               vocationalReturn ? 'Error: ' + unavailable : undefined,
+              liveEvents ? session : undefined,
             )
           : undefined,
         allowsVocational,

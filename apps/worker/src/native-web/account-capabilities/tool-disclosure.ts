@@ -339,11 +339,12 @@ export function readAccountToolDisclosure(
     protectedInput?(message: UserMessage): boolean;
   },
   teamReturnDenial?: string,
+  session?: Session,
 ): AccountToolDisclosure {
   const deniedCalls =
     teamReturnDenial === undefined
       ? undefined
-      : readDeniedHistory(events, teamReturnDenial).confirmed;
+      : readDeniedHistory(events, teamReturnDenial, session).confirmed;
   const boundaries = new Set<string>();
   const hidden = new Set<string>();
   const projectedReplies = new Set<string>();
