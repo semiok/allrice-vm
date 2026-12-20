@@ -87,7 +87,7 @@ interface NativeInstallationFact {
   distribution: { generation: string; version: string; commit: string };
   nativeLoaderExtension: null | {
     package: 'node-addon-native-custom-loader';
-    version: '0.1.9' | '0.1.10';
+    version: string;
     optionalDependencies: Record<string, string>;
   };
 }
@@ -129,8 +129,14 @@ interface PackageMetadata {
   exports?: unknown;
   imports?: unknown;
 }
+const nativeLoaderVersions: ReadonlyMap<string, string> = new Map([
+  ['0.2.1-rc.2', '0.1.9'],
+  ['0.3.0-rc.4', '0.1.10'],
+]);
+
 export interface DshNativeArtifactMeasurementOptions {
   schemaVersion: 1 | 2;
+  nativeLoaderVersions?: ReadonlyMap<string, string>;
 }
 function fail(reason: string): never {
   throw Error('DSH_NATIVE_ARTIFACT_' + reason);
@@ -545,12 +551,9 @@ export async function measureDshNativeArtifact(
       files: members.sort((a, b) => order(a.path, b.path)),
     };
   };
-  const nativeLoaderVersion =
-    distribution.version === '0.2.1-rc.2'
-      ? '0.1.9'
-      : distribution.version === '0.3.0-rc.4'
-        ? '0.1.10'
-        : undefined;
+  const nativeLoaderVersion = (
+    options.nativeLoaderVersions ?? nativeLoaderVersions
+  ).get(distribution.version);
   const visit = async (path: string): Promise<void> => {
     const cached = packages.has(path);
     observeNative(observer, { kind: 'cache', hit: cached });

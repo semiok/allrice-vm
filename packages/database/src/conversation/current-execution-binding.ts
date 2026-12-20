@@ -94,9 +94,7 @@ export function checkDshGenerationCompatibility(
       review.profileId === profileId &&
       review.journalContract === journalContract &&
       review.birthJournalContract >= journalReadsFrom &&
-      // Existing Worker startup raises 0218's high water before admitting any
-      // writer. A cross-generation replay must prove a strictly newer fence.
-      review.birthJournalContract < journalContract,
+      review.birthJournalContract <= journalContract,
   )
     ? 'compatible'
     : 'unreviewed_generation_transition';

@@ -1,6 +1,7 @@
 import {
   useLayoutEffect,
   useRef,
+  useState,
   useSyncExternalStore,
   type ComponentProps,
   type ComponentType,
@@ -10,8 +11,10 @@ import {
   Button as DshButton,
   IconPaperclipOutlineRegular,
   IconPlusOutlineMedium,
+  Toast,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { DshTextarea } from '../../../apps/web/components/dsh-textarea';
+import { accountPromptRetirementNotice } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import type { DraftGuideInput } from './employee-new-session-guide';
 import { conversationWidthPreference } from './employee-account-navigation-panels';
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
@@ -152,10 +155,11 @@ export function EmployeeSessionDraftView({
   renderGuide(input: DraftGuideInput): ReactNode;
   send(): void;
   checkReceipt?(): void;
-  retireUnrecorded?(): void;
+  retireUnrecorded?(): Promise<void> | undefined;
   overlay?: boolean;
 }) {
   const input = useSyncExternalStore(draft.subscribe, draft.snapshot);
+  const [retirementNotice, setRetirementNotice] = useState(0);
   const field = useRef<HTMLDivElement>(null);
   const controls = useRef<HTMLDivElement>(null);
   const attachments = useRef<HTMLInputElement>(null);
@@ -267,7 +271,16 @@ export function EmployeeSessionDraftView({
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={retireUnrecorded}
+                onClick={() => {
+                  setRetirementNotice(0);
+                  void retireUnrecorded()?.catch(() => {
+                    if (
+                      !draft.signal.aborted &&
+                      draft.snapshot().checkingReceipt
+                    )
+                      setRetirementNotice((sequence) => sequence + 1);
+                  });
+                }}
               >
                 撤销尚未受理的提交
               </DshButton>
@@ -289,6 +302,13 @@ export function EmployeeSessionDraftView({
               ?.focus({ preventScroll: true });
           },
         })
+      )}
+      {input.checkingReceipt && retirementNotice > 0 && (
+        <Toast
+          key={retirementNotice}
+          text={accountPromptRetirementNotice}
+          onDone={() => setRetirementNotice(0)}
+        />
       )}
       <div className={`${css.column} ${css.draftDock}`}>
         {input.failure && (

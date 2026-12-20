@@ -20,6 +20,7 @@ import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account
 import {
   accountFirstPromptCheckingNoticeDelayMs,
   accountFirstPromptDisplayPhase,
+  accountPromptRetirementNotice,
   type AccountFirstPromptTracker,
 } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import { Button, StatusNotice } from '@allrice/ui/workbench';
@@ -728,11 +729,12 @@ export function bindEmployeeAccountTaskQueue(
                     variant="outline"
                     size="sm"
                     onClick={() =>
-                      void firstPrompt.reconcile(
-                        active.root,
-                        active.signal,
-                        true,
-                      )
+                      void firstPrompt
+                        .reconcile(active.root, active.signal, true)
+                        .catch(() => {
+                          if (!active.signal.aborted)
+                            notify?.('error', accountPromptRetirementNotice);
+                        })
                     }
                   >
                     撤销尚未受理的提交

@@ -1173,7 +1173,13 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
                 [ -f "$INFLIGHT/person-vm-resign.json" ] || return 99
                 [ ! -f "$WORKER_PLIST" ] || return 98
                 echo "resign:$1" >> "$TRACE"
-                if [ "$1" = rollback ]; then echo restored; fi
+                if [ "$1" = rollback ] || [ "$1" = inspect-rollback ]; then
+                    echo restored
+                else
+                    "$M1_PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["operationId"])' \
+                        "$INFLIGHT/person-vm-resign.json" > "$INFLIGHT/person-vm-resign-writing"
+                    echo null
+                fi
             }
             verify_managed_resign_startup() {
                 [ "$(contract_row)" = row:1 ] || return 99
@@ -1230,8 +1236,10 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
         reverse = ['stop:resign-restore', 'resign:rollback', 'stopped', 'start:aaaaaaaa']
         for failure, expected, rc in (
             ('none', ['start:bbbbbbbb', 'owner', 'smoke', 'owner'], 0),
-            ('verify', ['stop:restore'] + reverse[1:], 4),
-            ('startup-early', ['start:bbbbbbbb'] + reverse, 1),
+            ('verify', ['stop:restore', 'resign:inspect-rollback',
+                        'rollback-preview'] + reverse[1:], 4),
+            ('startup-early', ['start:bbbbbbbb', reverse[0], 'resign:inspect-rollback',
+                               'rollback-preview'] + reverse[1:], 1),
             ('startup-late', ['start:bbbbbbbb', 'forward'], 1),
             ('boot-before-smoke', ['start:bbbbbbbb', 'owner', 'owner'], 1),
             ('smoke', ['start:bbbbbbbb', 'owner', 'smoke', 'owner', 'forward'], 5),
@@ -1298,14 +1306,29 @@ export async function applyPersonVmReleaseResign(primary, options) {
   trace('apply:writing-authorized');
   return {};
 }
+const restored = [{
+  vmId: '00000000-0000-4000-8000-000000000001',
+  referenceDigest: 'sha256:' + 'f'.repeat(64),
+  sourceImage: { inode: '42', device: '5', size: '13', modifiedNs: '99', changedNs: '100' },
+}];
+function committedEvidence(options) {
+  assert.equal(options.committedPrimary?.artifactId, process.env.ART);
+  assert.match(process.env.ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST, /approved-capture\\.json$/);
+  assert.equal(options.previous.sourceSha, 'a'.repeat(40));
+}
+export async function inspectPersonVmReleaseRollback(options) {
+  committedEvidence(options);
+  trace('inspect:committed');
+  return restored;
+}
 export async function rollbackPersonVmReleaseResign(options) {
-  trace('rollback:' + options.rollbackReadOnly);
-  if (options.rollbackReadOnly) return [];
-  return [{
-    vmId: '00000000-0000-4000-8000-000000000001',
-    referenceDigest: 'sha256:' + 'f'.repeat(64),
-    sourceImage: { inode: '42', device: '5', size: '13', modifiedNs: '99', changedNs: '100' },
-  }];
+  if (options.committedPrimary) {
+    committedEvidence(options);
+    trace('reverse:committed');
+    if (process.env.TEST_REVERSE_INTERRUPT === 'yes')
+      throw Error('interrupted reverse operation');
+  } else trace('rollback:' + options.rollbackReadOnly);
+  return options.rollbackReadOnly ? [] : restored;
 }
 """)
         for args in (
@@ -1323,14 +1346,15 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, readFileSync } from 'node:fs';
 const path = process.env.ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST;
 const bytes = readFileSync(path);
-assert.equal(process.env.ALLRICE_NATIVE_RETENTION_PHASE, 'stopped');
+const phase = process.env.ALLRICE_NATIVE_RETENTION_PHASE ?? 'pre-stop';
+assert(['pre-stop', 'stopped'].includes(phase));
 assert.equal('sha256:' + createHash('sha256').update(bytes).digest('hex'),
   process.env.ALLRICE_DSH_D_ENTRY_RETENTION_SHA256);
 assert.match(path, /\\.resign-rollback-/);
 const vm = JSON.parse(bytes).vms[0];
 assert.equal(vm.sourceImage.modifiedNs, '99');
 assert.equal(vm.referenceDigest, 'sha256:' + 'f'.repeat(64));
-appendFileSync(process.env.TEST_CLI_LOG, 'old-stopped:restored-capture\\n');
+appendFileSync(process.env.TEST_CLI_LOG, 'old-' + phase + ':restored-capture\\n');
 """)
         preload = os.path.join(self.tmp, 'launchd-boundary.cjs')
         # The production process still calls execFileSync and uses the actual
@@ -1376,7 +1400,7 @@ if (process.platform !== 'darwin')
             take_lock
             inflight_begin aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
             park_plists
-            record_managed_resign "$CANDIDATE" "$SHA" "$ART" original-gen "$PREVIOUS" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            record_managed_resign "$CANDIDATE" "$SHA" "$ART" original-gen "$PREVIOUS" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "$ART" row:1
             inflight_phase resigning
             sync_resign_recovery_state
             if run_managed_resign apply 9>&-; then exit 89; fi
@@ -1396,6 +1420,69 @@ if (process.platform !== 'darwin')
             ])
         self.assertFalse(any(p.startswith('.resign-rollback-') for p in os.listdir(self.tmp)))
 
+    def test_independent_managed_rollback_reuses_committed_cli_capture_after_interruption(self):
+        env = self.managed_vm_cli_fixture()
+        result = self.run_dd(r"""
+            mkdir -p "$STATE"
+            BLOG="$STATE/real-cli.log"
+            previous_sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            previous_art=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            job_state() {
+                if [ "$1" = "$WORKER_LABEL" ] && [ -f "$INFLIGHT/target-boot" ]; then
+                    echo 'running 73001'
+                else
+                    echo gone
+                fi
+            }
+            stop_both() { RELEASE_STOP_ATTEMPTED=1; }
+            start_job() {
+                if [ "$1" = "$WORKER_LABEL" ]; then touch "$INFLIGHT/target-boot"; fi
+            }
+            wait_ready() { :; }
+            verify_no_committed_vm_wakes() { :; }
+            worker_vm_recovery() {
+                [ "$1 $2 $3" = "$PREVIOUS 73001 open" ] || return 99
+                echo '661e00de-c0fc-45e6-a1db-bfd158aedad8 host-ready'
+            }
+            take_lock
+            inflight_begin "$previous_sha"
+            park_plists
+            record_managed_resign "$CANDIDATE" "$SHA" "$ART" original-gen "$PREVIOUS" "$previous_sha" "$previous_art" row:2
+            inflight_phase resigning
+            sync_resign_recovery_state
+            approved=$(run_managed_resign apply)
+            stage_plists "$CANDIDATE" "$SHA" "$ART"
+            activate_plists
+            publish_managed_resign "$CANDIDATE" "$approved"
+            log_deploy kind deploy toRelease "$CANDIDATE" toSha "$SHA" toArtifact "$ART" \
+                fromRelease "$PREVIOUS" fromSha "$previous_sha" fromArtifact "$previous_art"
+            printf '%s\n%s\n' "$PREVIOUS" "$CANDIDATE" > "$STATE/.previous-release"
+            inflight_end
+            release_lock
+            # The committed receipt owns the capture even if the operator
+            # changes the environment used by this later rollback invocation.
+            printf '%s\n' 'ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST=/missing-operator-capture' > "$HOME/allrice40-dev/.env"
+            export TEST_REVERSE_INTERRUPT=yes
+            if (rollback ''); then exit 98; fi
+            [ "$(sed -n '1p' "$INFLIGHT/state")" = rollback-writing ]
+            unset TEST_REVERSE_INTERRUPT
+            recover
+            [ ! -e "$INFLIGHT" ]
+        """, FILES + ARCHIVED, CONTRACT='row:2', **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with open(env['TEST_CLI_LOG']) as f:
+            events = f.read().splitlines()
+        self.assertEqual(events[0], 'apply:writing-authorized')
+        self.assertEqual(events[1:4], [
+            'inspect:committed', 'old-pre-stop:restored-capture', 'reverse:committed',
+        ])
+        self.assertEqual(events[-4:], [
+            'inspect:committed', 'old-pre-stop:restored-capture', 'reverse:committed',
+            'old-stopped:restored-capture',
+        ])
+        self.assertEqual(self.read_plist(self.live_plist('worker'))['WorkingDirectory'],
+                         self.initial_release)
+
     def test_managed_vm_unwritten_restore_skips_only_the_stale_capture_gate(self):
         env = self.managed_vm_cli_fixture()
         result = self.run_dd(r"""
@@ -1406,7 +1493,7 @@ if (process.platform !== 'darwin')
             take_lock
             inflight_begin aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
             park_plists
-            record_managed_resign "$CANDIDATE" "$SHA" "$ART" original-gen "$PREVIOUS" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            record_managed_resign "$CANDIDATE" "$SHA" "$ART" original-gen "$PREVIOUS" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "$ART" row:1
             inflight_phase switching
             sync_resign_recovery_state
             read -r kind digest path <<<"$(run_managed_resign rollback yes)"
@@ -1657,6 +1744,46 @@ if (process.platform !== 'darwin')
         self.assertNotIn('UNEXPECTED_', result.stdout)
         self.assertFalse(os.path.exists(state))
 
+    def test_managed_vm_recovery_reopens_web_before_the_first_resign_write(self):
+        state, _ = self.managed_vm_fixture_state()
+        descriptor = os.path.join(state, 'person-vm-resign.json')
+        with open(descriptor) as f:
+            txn = json.load(f)
+        txn['previousContractRow'] = 'row:2'
+        run = r"""
+            take_lock() { :; }
+            job_state() {
+                if [ "$1" = "$WORKER_LABEL" ]; then echo 'running 73001'; else echo gone; fi
+            }
+            worker_vm_recovery() {
+                [ "$2" = 73001 ] || return 99
+                if [ "${3:-}" = open ]; then
+                    echo 'original-host-open' >&2
+                fi
+                echo '661e00de-c0fc-45e6-a1db-bfd158aedad8 host-ready'
+            }
+            stop_both() { echo UNEXPECTED_STOP; return 1; }
+            run_managed_resign() { echo UNEXPECTED_ROLLBACK; return 1; }
+            start_job() { echo "start:$1"; }
+            wait_ready() { echo "ready:$4"; }
+            recover
+        """
+        for contract in ('row:3', 'row:2'):
+            with self.subTest(contract=contract):
+                write(descriptor, json.dumps(txn), 0o600)
+                write(os.path.join(state, 'state'), 'stopping\n' + 'a' * 40 + '\n')
+                result = self.run_dd(run, FILES + ARCHIVED, CONTRACT=contract)
+                if contract == 'row:3':
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn('ready:web', result.stdout)
+                    self.assertTrue(os.path.exists(state))
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn('ready:web', result.stdout)
+                    self.assertEqual(result.stderr.count('original-host-open'), 2)
+                    self.assertNotIn('UNEXPECTED_', result.stdout)
+                    self.assertFalse(os.path.exists(state))
+
     def test_managed_vm_recovery_checks_old_journal_contract_before_reversing_seals(self):
         self.managed_vm_fixture_state()
         os.unlink(os.path.join(self.initial_release, 'packages/database/dist/native-journal-contract-store.js'))
@@ -1672,6 +1799,152 @@ if (process.platform !== 'darwin')
         self.assertIn('not starting', result.stdout)
         self.assertNotIn('UNEXPECTED_', result.stdout)
         self.assert_parked()
+
+    def test_row_two_candidate_can_stop_only_at_the_saved_contract_row(self):
+        trace = os.path.join(self.tmp, 'row-two-stop.trace')
+        result = self.run_dd(r'''
+            mkdir -p "$INFLIGHT"
+            record_managed_resign "$CANDIDATE" "$SHA" "$ART" original-gen "$PREVIOUS" "$SHA" "$ART" row:2
+            stop_release_web() { echo web >> "$TRACE"; }
+            vm_upgrade_candidates() { echo 0; }
+            verify_no_committed_vm_wakes() { :; }
+            job_state() { echo loaded; }
+            test_launchctl() { echo "worker:$1" >> "$TRACE"; }
+            M1_LAUNCHCTL=test_launchctl
+            wait_for_worker_bootout() { :; }
+            stop_unactivated_resign_candidate /fixture/worker.plist "$CANDIDATE" 3312
+            job_state() { echo 'running 73001'; }
+            worker_vm_recovery() { echo '661e00de-c0fc-45e6-a1db-bfd158aedad8 host-ready'; }
+            if stop_unactivated_resign_candidate /fixture/worker.plist "$CANDIDATE" 3312; then exit 98; fi
+            printf row:3 > "$CONTRACT_FILE"
+            if stop_unactivated_resign_candidate /fixture/worker.plist "$CANDIDATE" 3312; then exit 99; fi
+        ''', FILES, CONTRACT='row:2', TRACE=trace,
+            CANDIDATE=self.release(sha='b' * 40), SHA='b' * 40, ART='sha256:' + 'b' * 64,
+            PREVIOUS=self.initial_release)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with open(trace) as f:
+            self.assertEqual(f.read().splitlines(), ['web', 'worker:bootout', 'web'])
+
+    def test_independent_managed_rollback_checks_the_target_before_writing_and_recovers(self):
+        sha, art = 'b' * 40, 'sha256:' + 'b' * 64
+        candidate = self.release(sha=sha)
+        trace = os.path.join(self.tmp, 'independent-rollback.trace')
+        run = r'''
+            mkdir -p "$STATE"
+            stage_plists "$CANDIDATE" "$SHA" "$ART"
+            activate_plists
+            rm -rf -- "$PLIST_STAGE"
+            PLIST_STAGE=""
+            mkdir -p "$INFLIGHT"
+            record_managed_resign "$CANDIDATE" "$SHA" "$ART" original-gen "$PREVIOUS" "$PREV_SHA" "$PREV_ART" row:2
+            "$M1_PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["operationId"])' \
+                "$INFLIGHT/person-vm-resign.json" > "$INFLIGHT/person-vm-resign-writing"
+            publish_managed_resign "$CANDIDATE" null
+            rm -r "$INFLIGHT"
+            printf '%s\n%s\n' "$PREVIOUS" "$CANDIDATE" > "$STATE/.previous-release"
+            log_deploy kind deploy toRelease "$CANDIDATE" toSha "$SHA" toArtifact "$ART" \
+                fromRelease "$PREVIOUS" fromSha "$PREV_SHA" fromArtifact "$PREV_ART"
+            take_lock() { :; }
+            stop_both() { echo "stop:$1" >> "$TRACE"; RELEASE_STOP_ATTEMPTED=1; }
+            job_state() {
+                if [ "$1" = "$WORKER_LABEL" ] && [ -f "$INFLIGHT/rollback-worker-started" ]; then
+                    echo 'running 73001'
+                else
+                    echo gone
+                fi
+            }
+            verify_no_committed_vm_wakes() { :; }
+            vm_upgrade_candidates() { echo 0; }
+            sleep() { :; }
+            worker_vm_recovery() {
+                [ "$1 $2 ${3:-}" = "$PREVIOUS 73001 open" ] || return 98
+                local boot=661e00de-c0fc-45e6-a1db-bfd158aedad8
+                case "$FAIL" in
+                    host-pending) echo "$boot pending"; return ;;
+                    host-uninstalled) echo "$boot uninstalled"; return ;;
+                    host-replaced)
+                        if [ -f "$INFLIGHT/rollback-web-ready" ]; then
+                            boot=93751e00-5220-423e-9ec1-da2c733f562c
+                        fi ;;
+                esac
+                echo "owner:$boot" >> "$TRACE"
+                echo "$boot host-ready"
+            }
+            start_both_on() { echo "restarted:$1" >> "$TRACE"; }
+            start_job() {
+                echo "start:$1" >> "$TRACE"
+                if [ "$1" = "$WORKER_LABEL" ]; then touch "$INFLIGHT/rollback-worker-started"; fi
+            }
+            wait_ready() { :; }
+            resume_restored_web() {
+                echo "web:$1" >> "$TRACE"
+                touch "$INFLIGHT/rollback-web-ready"
+            }
+            precheck() {
+                echo "$5" >> "$TRACE"
+                [ "$1" = "$PREVIOUS" ] || return 98
+                if [ "$5" = rollback-preview ] && [ "$FAIL" = incompatible ]; then
+                    echo 'retained session born under a newer release'
+                    return 1
+                fi
+            }
+            run_managed_resign() {
+                echo "$1" >> "$TRACE"
+                if [ "$1" = rollback ]; then
+                    [ "$(sed -n 1p "$INFLIGHT/state")" = rollback-writing ] || return 98
+                    if [ "$FAIL" = interrupted ]; then
+                        echo 'interrupted disk operation'
+                        return 1
+                    fi
+                fi
+                echo restored
+            }
+            if [ "$FAIL" = interrupted ]; then
+                if (rollback ''); then exit 99; fi
+                [ "$(sed -n 1p "$INFLIGHT/state")" = rollback-writing ]
+                FAIL=none
+                recover
+            elif [[ "$FAIL" = host-* ]]; then
+                if (rollback ''); then exit 97; fi
+                [ "$(sed -n 1p "$INFLIGHT/state")" = rollback-verified ]
+                case "$FAIL" in
+                    host-pending|host-uninstalled) ! grep -q '^web:' "$TRACE" ;;
+                    host-replaced) grep -q 'owner:93751e00-5220-423e-9ec1-da2c733f562c' "$TRACE" ;;
+                esac
+                FAIL=none
+                recover
+            else
+                rollback ''
+            fi
+        '''
+        for failure in ('none', 'incompatible', 'interrupted',
+                        'host-pending', 'host-uninstalled', 'host-replaced'):
+            with self.subTest(failure=failure):
+                self.seed_legacy_plists()
+                write(trace, '')
+                result = self.run_dd(run, FILES + ARCHIVED, CONTRACT='row:2',
+                                     CANDIDATE=candidate, SHA=sha, ART=art, TRACE=trace,
+                                     PREVIOUS=self.initial_release, PREV_SHA='a' * 40,
+                                     PREV_ART='sha256:' + 'a' * 64, FAIL=failure)
+                self.assertEqual(result.returncode, 4 if failure == 'incompatible' else 0,
+                                 result.stdout + result.stderr)
+                with open(trace) as f:
+                    events = f.read().splitlines()
+                self.assertEqual(events[:3], ['stop:release', 'inspect-rollback', 'rollback-preview'])
+                if failure == 'incompatible':
+                    self.assertNotIn('rollback', events)
+                    self.assertEqual(self.read_plist(self.live_plist('worker'))['WorkingDirectory'], candidate)
+                else:
+                    owner = 'owner:661e00de-c0fc-45e6-a1db-bfd158aedad8'
+                    self.assertEqual(events[-3:], [owner, 'web:' + 'a' * 40, owner])
+                    self.assertIn('start:ai.bplabs.allrice40-dev-worker', events)
+                    if failure.startswith('host-'):
+                        self.assertEqual(events.count('rollback'), 1)
+                    self.assertEqual(self.read_plist(self.live_plist('worker'))['WorkingDirectory'],
+                                     self.initial_release)
+                self.assertTrue(os.path.isfile(os.path.join(self.home, 'allrice40-dev/qa',
+                    'person-vm-resign-committed', os.path.basename(candidate) + '.json')))
+                self.assertFalse(os.path.exists(os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight')))
 
     def test_managed_vm_recovery_keeps_services_parked_when_rollback_is_unconfirmed(self):
         state, _ = self.managed_vm_fixture_state()

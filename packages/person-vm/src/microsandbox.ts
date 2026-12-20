@@ -1123,6 +1123,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
               },
         );
     const controls = this.options.readonlyCommandMemoryDirectory;
+    let seal: Buffer | undefined;
     await artifactStep(observe, 'artifactReference', async () => {
       if (controls)
         await verifyReadonlyCommandMemoryDirectory(controls, signal);
@@ -1137,12 +1138,16 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         disk,
         replaceAbsentDisk,
         launch,
+        (bytes) => {
+          seal = bytes;
+        },
       );
     });
     return {
       sandboxSha256: artifact?.sandboxSha256,
       cliSha256: artifact?.cliSha256,
       dshVersion: artifact?.dshVersion,
+      seal,
       disk,
       launch,
     };
@@ -2223,12 +2228,12 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         (durationMs) => ({ phase: 'msbStart', durationMs }),
         timing,
       );
-      await measurePersonVmStartupTiming(
+      const started = await measurePersonVmStartupTiming(
         () => this.assertArtifact(binding, signal, true, web),
         (durationMs) => ({ phase: 'postCreateVerify', durationMs }),
         timing,
       );
-      await this.releaseObsoleteSystemDisk(binding, signal);
+      await this.releaseObsoleteSystemDisk(binding, signal, started);
       return;
     }
 
@@ -2329,30 +2334,33 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       (durationMs) => ({ phase: 'msbStart', durationMs }),
       timing,
     );
-    await measurePersonVmStartupTiming(
+    const started = await measurePersonVmStartupTiming(
       async () => {
         await assertCapacity();
-        const { value: started } = await inspect(active, true);
+        const { value: started, artifact } = await inspect(active, true);
         if (
           !matchesNativeMemory(started.config, memoryMiB) ||
           !matchesNativeMemory(started.active_config, memoryMiB)
         )
           throw new PersonVmError('PROVIDER_FAILED');
         await assertCapacity();
+        return artifact;
       },
       (durationMs) => ({ phase: 'postCreateVerify', durationMs }),
       timing,
     );
-    await this.releaseObsoleteSystemDisk(binding, active);
+    await this.releaseObsoleteSystemDisk(binding, active, started);
     return fence;
   }
   private async releaseObsoleteSystemDisk(
     binding: PersonVmBinding,
     signal: AbortSignal,
+    artifact: Awaited<ReturnType<MicrosandboxPersonVm['artifact']>>,
   ) {
     const highWater = this.options.finalizedJournalHighWater;
     const paths = this.homes.get(binding.vmId);
-    if (!highWater || highWater < 2 || !paths || !this.options.launch?.workDisk)
+    const backing = artifact?.launch?.workDisk?.accountImageReceipt;
+    if (!highWater || highWater < 2 || !paths || !backing || !artifact?.seal)
       return;
     const mount = dirname(paths.config);
     const homeDir = join(mount, 'microsandbox');
@@ -2377,6 +2385,10 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         disk,
         highWater,
         signal,
+        {
+          backing: { volumeUuid: backing.volumeUuid, inode: backing.inode },
+          seal: artifact.seal,
+        },
       );
     } catch {
       if (!signal.aborted)

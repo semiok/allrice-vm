@@ -7,6 +7,7 @@ import {
 import {
   createElement,
   type ComponentProps,
+  useEffect,
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
@@ -287,9 +288,11 @@ export interface EmployeeAccountWorkbenchPort {
     signal: AbortSignal,
     threadId?: string,
     retireUnrecorded?: boolean,
+    requestId?: string,
   ): Promise<
     | {
         threadId: string;
+        requestId: string;
         state: 'checking' | 'accepted' | 'rejected' | 'withdrawn';
       }
     | undefined
@@ -462,9 +465,11 @@ export function bindEmployeeAccountWorkbench(
         authority: AbortSignal;
         preparation?: AbortController;
         recovery?: Promise<void>;
+        retirement?: Promise<void>;
         modelRead?: number;
         modelAccount?: string;
         threadId?: string;
+        requestId?: string;
         receivedCreation?: true;
         opening?: AccountWorkbenchRoot;
         revealing?: boolean;
@@ -709,14 +714,19 @@ export function bindEmployeeAccountWorkbench(
       const draftPanel = 'allrice-new-session-draft' as MainPanelId;
       const retryPanel = 'allrice-session-history-retry' as MainPanelId;
       function reconcileDraft(owner: DraftOwner, retireUnrecorded = false) {
-        if (!owner.view.snapshot().checkingReceipt) return;
-        if (owner.releasePending && owner.opening)
-          void port.firstPrompt?.reconcile(
-            owner.opening,
-            owner.view.signal,
-            retireUnrecorded,
-          );
-        else void recoverDraftReceipt(owner, retireUnrecorded);
+        if (!owner.view.snapshot().checkingReceipt || owner.view.signal.aborted)
+          return;
+        const root = owner.opening;
+        const tracker = port.firstPrompt;
+        if (root && !root.signal.aborted && tracker) {
+          if (tracker.readAuthority(root).aborted) return;
+          if (
+            tracker.read(root)?.requestId === owner.requestId &&
+            owner.requestId
+          )
+            return tracker.reconcile(root, owner.view.signal, retireUnrecorded);
+        }
+        return recoverDraftReceipt(owner, retireUnrecorded);
       }
       function DraftPanel() {
         const owner = useSyncExternalStore(subscribe, () => draft);
@@ -724,6 +734,9 @@ export function bindEmployeeAccountWorkbench(
           subscribeGuideCatalog,
           readGuideCatalog,
         );
+        useEffect(() => {
+          if (owner) void reconcileDraft(owner);
+        }, [owner]);
         if (!owner || owner.view.signal.aborted) return null;
         return createElement(AccountDraftView, {
           key: owner.view.key,
@@ -842,8 +855,7 @@ export function bindEmployeeAccountWorkbench(
             owner.view.focus();
           }
           publish();
-          if (owner.view.snapshot().checkingReceipt && !owner.releasePending)
-            void recoverDraftReceipt(owner);
+          void reconcileDraft(owner);
           return;
         }
         suspendDraft();
@@ -882,28 +894,79 @@ export function bindEmployeeAccountWorkbench(
         void recoverDraftReceipt(next);
       }
 
+      function isVisibleDraft(owner: DraftOwner) {
+        const panel = native.layout.panelInfo.getSnapshot().activePanelId;
+        return (
+          draft === owner &&
+          (panel === draftPanel ||
+            (panel === null &&
+              owner.opening !== undefined &&
+              getSelected()?.root === owner.opening))
+        );
+      }
+
+      function revealAcceptedDraft(owner: DraftOwner, threadId: string) {
+        const visible = isVisibleDraft(owner);
+        const { workspaceId, employeeInstanceId } = owner.view.scope;
+        closeDraft(owner);
+        if (!visible || active.aborted) return;
+        const current = getSelected();
+        if (!current || current.root.target.threadId !== threadId) {
+          void select(
+            { workspaceId, employeeInstanceId, threadId },
+            false,
+            'history',
+          );
+          return;
+        }
+        requestAnimationFrame(() => {
+          if (draft || getSelected() !== current || current.signal.aborted)
+            return;
+          const binding = native.sessions.binding(
+            current.root.target
+              .nativeSessionId as SessionReference['sessionId'],
+          );
+          if (binding) native.conversation.input.for(binding.ctx).focus();
+        });
+      }
+
       function recoverDraftReceipt(
         owner: DraftOwner,
         retireUnrecorded = false,
       ): Promise<void> | undefined {
         if (!port.readDraftReceipt || owner.view.signal.aborted) return;
-        if (owner.recovery)
+        if (owner.retirement)
           return retireUnrecorded
-            ? owner.recovery.then(() => {
-                if (owner.view.snapshot().checkingReceipt)
-                  return recoverDraftReceipt(owner, true);
-              })
-            : owner.recovery;
+            ? owner.retirement
+            : owner.retirement.catch(() => {});
+        if (owner.recovery && !retireUnrecorded) return owner.recovery;
+        const pendingRead = retireUnrecorded ? owner.recovery : undefined;
+        const field = retireUnrecorded ? 'retirement' : 'recovery';
+        const read = port.readDraftReceipt;
         const { view } = owner;
-        owner.recovery = port
-          .readDraftReceipt(
+        owner[field] = (async () => {
+          if (pendingRead) await pendingRead;
+          if (
+            view.signal.aborted ||
+            (retireUnrecorded && !view.snapshot().checkingReceipt)
+          )
+            return;
+          return read(
             view.scope,
             view.signal,
             owner.threadId,
             retireUnrecorded,
-          )
+            owner.requestId,
+          );
+        })()
           .then((receipt) => {
-            if (view.signal.aborted || !receipt) return;
+            if (
+              view.signal.aborted ||
+              !receipt ||
+              (owner.requestId && owner.requestId !== receipt.requestId)
+            )
+              return;
+            owner.requestId = receipt.requestId;
             if (receipt.state === 'withdrawn') {
               const visible = draft === owner;
               closeDraft(owner);
@@ -913,18 +976,7 @@ export function bindEmployeeAccountWorkbench(
             owner.threadId = receipt.threadId;
             owner.receivedCreation = true;
             if (receipt.state === 'accepted') {
-              const visible = draft === owner;
-              closeDraft(owner);
-              if (visible)
-                void select(
-                  {
-                    workspaceId: view.scope.workspaceId,
-                    employeeInstanceId: view.scope.employeeInstanceId,
-                    threadId: receipt.threadId,
-                  },
-                  false,
-                  'history',
-                );
+              revealAcceptedDraft(owner, receipt.threadId);
               return;
             }
             const checking = receipt.state === 'checking';
@@ -935,11 +987,13 @@ export function bindEmployeeAccountWorkbench(
               failure: checking ? undefined : 'prepare',
             });
           })
-          .catch(() => {})
+          .catch((error) => {
+            if (retireUnrecorded && !view.signal.aborted) throw error;
+          })
           .finally(() => {
-            owner.recovery = undefined;
+            owner[field] = undefined;
           });
-        return owner.recovery;
+        return owner[field];
       }
 
       async function loadDraftModels(owner: DraftOwner, fresh = false) {
@@ -1053,6 +1107,7 @@ export function bindEmployeeAccountWorkbench(
         let submission:
           ReturnType<ConversationController['sendSession']> | undefined;
         let submittedRoot: AccountWorkbenchRoot | undefined;
+        let submittedId: string | undefined;
         let promptSettled: Promise<unknown> | undefined;
         let nativeOwnsAttachments = false;
         let attachments: ReturnType<ConversationController['createDrafts']> =
@@ -1193,11 +1248,11 @@ export function bindEmployeeAccountWorkbench(
             receiptArrived = resolve;
             receiptUnavailable = reject;
           });
-          let submittedId: string | undefined;
           queue.observeSubmission(
             submitting,
             (requestId) => {
               submittedId = requestId;
+              owner.requestId = requestId;
               port.prepareDraftPrompt?.(root, requestId, draftModel);
               firstMessageTitles.set(root, firstMessageTitle(text));
               stagingThreads.delete(root.target.threadId);
@@ -1236,7 +1291,10 @@ export function bindEmployeeAccountWorkbench(
           );
           const onReturned = (accepted: boolean) => {
             if (!submittedId) throw Error('Draft prompt unavailable');
-            if (tracker) return receipt;
+            if (tracker) {
+              void tracker.reconcileAfterTransport(root, submittedId);
+              return receipt;
+            }
             return accepted ? ('accepted' as const) : ('rejected' as const);
           };
           const result = await Promise.race([
@@ -1248,17 +1306,7 @@ export function bindEmployeeAccountWorkbench(
           ]);
           if (result !== 'accepted') throw Error('Draft prompt not accepted');
           nativeOwnsAttachments = true;
-          const focused = draft === owner && getSelected() === rootView;
-          closeDraft(owner);
-          if (focused)
-            requestAnimationFrame(() => {
-              if (
-                !draft &&
-                getSelected() === rootView &&
-                !rootView.signal.aborted
-              )
-                native.conversation.input.for(binding.ctx).focus();
-            });
+          revealAcceptedDraft(owner, root.target.threadId);
         } catch {
           if (view.signal.aborted) return;
           if (
@@ -1277,10 +1325,11 @@ export function bindEmployeeAccountWorkbench(
             // The selected native root can retire while its A4 request is
             // still executing. Retain the employee's draft and check that
             // exact request under the current login.
+            owner.opening = undefined;
             view.patch({
-              busy: false,
-              checkingReceipt: false,
-              failure: 'prepare',
+              busy: Boolean(submittedId),
+              checkingReceipt: Boolean(submittedId),
+              failure: submittedId ? undefined : 'prepare',
             });
             void recoverDraftReceipt(owner);
             return;
@@ -2953,12 +3002,11 @@ export function bindEmployeeAccountWorkbench(
           if (
             owner.threadId &&
             owner.view.snapshot().checkingReceipt &&
-            !owner.releasePending &&
             sessions?.some(
               (row) => row.id === owner.threadId && !row.awaitingFirstPrompt,
             )
           )
-            void recoverDraftReceipt(owner);
+            void reconcileDraft(owner);
         }
         refreshSidebarCatalog(
           request?.signal.aborted ? undefined : request?.creationReceipt,
@@ -3050,11 +3098,16 @@ export function bindEmployeeAccountWorkbench(
       const offDraftModels = port.subscribeDraftModelCatalog?.(() => {
         if (draft) void loadDraftModels(draft, true);
       });
+      let mountedSession = nativeSelection.selected();
       const offMounted = nativeSelection.subscribe(() => {
+        const next = nativeSelection.selected();
+        const changed = next !== mountedSession;
+        mountedSession = next;
         if (
+          changed &&
           !committingSelection &&
           draft?.opening &&
-          nativeSelection.selected() !== draft.opening.target.nativeSessionId
+          next !== draft.opening.target.nativeSessionId
         )
           suspendDraft();
         else notify();

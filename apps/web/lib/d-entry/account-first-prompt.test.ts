@@ -517,3 +517,97 @@ it('treats a retired unrecorded prompt as never accepted and ignores a stale rec
   expect(tracker.finish(root, 'original')).toBe(false);
   expect(tracker.begin(root, 'retry', '尚未入队的问题')).toBe(true);
 });
+
+it('coalesces the transport-end read with a remount and ignores replies after login or root loss', async () => {
+  for (const revoke of ['login', 'grant'] as const) {
+    const { tracker, root, grant, login } = fixture();
+    const transport = vi.fn(async () => new Response(null, { status: 503 }));
+    tracker.begin(root, 'original', '保留原始草稿');
+    await tracker.dispatch(root, 'original', 'rpc', transport);
+    tracker.finish(root, 'original');
+    let answerReceipt!: (response: Response) => void;
+    const late = new Promise<Response>((resolve) => {
+      answerReceipt = resolve;
+    });
+    const fetch = vi.fn(() => late);
+    vi.stubGlobal('fetch', fetch);
+    const dock = new AbortController();
+    const pending = tracker.reconcile(root, dock.signal);
+    dock.abort();
+    const remount = tracker.reconcileAfterTransport(root, 'original');
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(tracker.begin(root, 'duplicate', '不能重发')).toBe(false);
+    ({ login, grant })[revoke].abort();
+    answerReceipt(
+      Response.json({
+        receipt: {
+          requestId: 'original',
+          state: 'succeeded',
+          nativeAccepted: true,
+        },
+      }),
+    );
+    await Promise.all([pending, remount]);
+    expect(tracker.draftReceipt(root, 'original')).toBeUndefined();
+    expect(tracker.read(root)).toBeUndefined();
+    expect(transport).toHaveBeenCalledOnce();
+  }
+});
+
+it('checks the exact terminal receipt at transport end even without a queue component', async () => {
+  const { tracker, root, grant } = fixture();
+  const transport = vi.fn(async () => new Response(null, { status: 503 }));
+  tracker.begin(root, 'original', '保留原始草稿');
+  await tracker.dispatch(root, 'original', 'rpc', transport);
+  tracker.finish(root, 'original');
+  const fetch = vi.fn(async () =>
+    Response.json({
+      receipt: {
+        requestId: 'original',
+        state: 'succeeded',
+        nativeAccepted: true,
+      },
+    }),
+  );
+  vi.stubGlobal('fetch', fetch);
+  await tracker.reconcileAfterTransport(root, 'original');
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(
+    '/api/v1/me/native-task-queue?threadId=thread&requestId=original',
+    expect.objectContaining({ method: 'GET' }),
+  );
+  expect(tracker.draftReceipt(root, 'original')).toBe('accepted');
+  expect(transport).toHaveBeenCalledOnce();
+  grant.abort();
+});
+
+it('reports one failed retirement for concurrent clicks without unlocking the original request', async () => {
+  const { tracker, root, grant } = fixture();
+  tracker.begin(root, 'original', '保留原始草稿');
+  await tracker.dispatch(
+    root,
+    'original',
+    'rpc',
+    async () => new Response(null, { status: 503 }),
+  );
+  let answerRetirement!: (response: Response) => void;
+  const reply = new Promise<Response>((resolve) => {
+    answerRetirement = resolve;
+  });
+  const fetch = vi.fn(() => reply);
+  vi.stubGlobal('fetch', fetch);
+  const first = tracker.reconcile(root, grant.signal, true);
+  const duplicate = tracker.reconcile(root, grant.signal, true);
+  expect(first).toBe(duplicate);
+  answerRetirement(new Response(null, { status: 503 }));
+  await expect(first).rejects.toThrow('prompt_retirement_unavailable');
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(
+    '/api/v1/me/native-task-queue?threadId=thread&requestId=original&action=retire-unrecorded',
+    expect.objectContaining({ method: 'POST' }),
+  );
+  expect(tracker.read(root)).toMatchObject({
+    requestId: 'original',
+    phase: 'checking',
+    text: '保留原始草稿',
+  });
+  expect(tracker.begin(root, 'duplicate', '仍不能重发')).toBe(false);
+});

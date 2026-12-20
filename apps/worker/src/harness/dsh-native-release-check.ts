@@ -1583,6 +1583,7 @@ type ManagedResignOptions = {
   previous: Pick<ReleaseSource, 'root' | 'sourceSha'>;
   onPrepared?(): Promise<void>;
   rollbackReadOnly?: boolean;
+  committedPrimary?: ReleasePrimary;
   release: ReleaseSource;
   sql?: ReleaseCheckOptions['sql'];
   dEntryRetention?: SnapshotInventory;
@@ -1846,7 +1847,7 @@ async function verifyResignBaseImage(
 
 async function runStoppedResign(
   options: ManagedResignOptions,
-  action: 'apply' | 'rollback',
+  action: 'apply' | 'rollback' | 'inspect-rollback',
   primary?: ReleasePrimary,
   preparedGroups?: Awaited<ReturnType<typeof readResignInventory>>,
 ) {
@@ -1866,11 +1867,12 @@ async function runStoppedResign(
   };
   await assertPreviousJournal();
   const previous = makeReleaseVmHost(old.configuration, lane);
-  const host = primary
-    ? await readCandidateVmHost(primary.artifactId, options.release, lane)
+  const current = primary ?? options.committedPrimary;
+  const host = current
+    ? await readCandidateVmHost(current.artifactId, options.release, lane)
     : previous;
   if (!host) throw Error('DSH_NATIVE_RESIGN_HOST_REQUIRED');
-  if (primary)
+  if (current)
     assertResignStorageCustody(
       previous.configuration.disk,
       host.configuration.disk,
@@ -2077,14 +2079,24 @@ async function runStoppedResign(
             );
           },
         },
+        ...(options.committedPrimary && {
+          async verifyApplied(reference, mount, backing) {
+            if (scope.lane === 'account')
+              await candidate.verifyAccountLaunch(signal);
+            await candidate.verifyGuest(
+              reference,
+              vm,
+              signal,
+              await measureAccount(reference, mount, backing),
+            );
+          },
+        }),
         ...(action === 'apply' && {
           candidate: {
             controlsHost:
               host.native.readonlyCommandMemoryDirectory.hostDirectory,
-            ...(baseUpgrade && {
-              systemDisk: replacementSystemDisk,
-              rollbackJournalContract: old.journalContract.current,
-            }),
+            rollbackJournalContract: old.journalContract.current,
+            ...(baseUpgrade && { systemDisk: replacementSystemDisk }),
             async prepare(original, mount, backing) {
               if (scope.lane === 'account')
                 await candidate.verifyAccountLaunch(signal);
@@ -2126,9 +2138,27 @@ async function runStoppedResign(
   }
   // Prove the entire fleet before the first writable attachment.
   // Each mutation repeats the relevant checks under its physical lease.
-  for (const group of groups)
-    await transact(group, action === 'apply' ? 'prepare' : 'inspect');
+  const inspections = [];
+  for (const group of groups) {
+    const result = await transact(
+      group,
+      action === 'apply' ? 'prepare' : 'inspect',
+    );
+    if (action === 'inspect-rollback')
+      inspections.push({
+        vmId: group.vm.vmId,
+        referenceDigest: group.vm.referenceDigest,
+        sourceImage: result.sourceImage,
+      });
+  }
   await assertPreviousJournal();
+  if (action === 'inspect-rollback')
+    return {
+      refreshed: new Map(inventory),
+      references: new Map<string, Buffer>(),
+      rolledBack: inspections,
+      resignedVmCount: 0,
+    };
   if (action === 'apply') await options.onPrepared?.();
   const refreshed = new Map(inventory);
   const references = new Map<string, Buffer>();
@@ -2195,6 +2225,12 @@ export async function applyPersonVmReleaseResign(
     },
   );
   return { ...checked, resignedVmCount };
+}
+
+export async function inspectPersonVmReleaseRollback(
+  options: ManagedResignOptions,
+) {
+  return (await runStoppedResign(options, 'inspect-rollback')).rolledBack;
 }
 
 export async function rollbackPersonVmReleaseResign(

@@ -46,6 +46,7 @@ type Receipt = Readonly<{
   workDigest: string;
   original: FileRevision;
   candidate: FileRevision;
+  rollbackJournalContract?: number;
   systemDisk?: {
     original: SystemDiskProof;
     candidate: SystemDiskProof;
@@ -73,6 +74,7 @@ export type PersonVmResignRequest = Readonly<{
     backing: MountedBacking,
   ): Promise<{ storageDigest: string; workDigest: string }>;
   original: { controlsHost: string; verify: VerifySeal };
+  verifyApplied?: VerifySeal;
   candidate?: {
     controlsHost: string;
     systemDisk?: ResignSystemDisk;
@@ -188,112 +190,160 @@ async function hasStaging(...paths: string[]) {
   return found.some(Boolean);
 }
 
-/** Reclaim a verified boot's obsolete rollback files after journal activation. */
+/** Reclaim only operations on the verified seal's ancestry whose rollback
+ * target is excluded by the committed journal fence. Keep the current
+ * same-contract window, even if there are newer receipts on the disk. */
 export async function finalizePersonVmResignSystemDisk(
   home: string,
   nativeName: string,
-  scope: Scope,
+  { vmId, personId, organizationId }: Scope,
   systemDisk: string,
   highWater: number,
   signal: AbortSignal,
+  active: { backing: Backing; seal: Buffer },
 ) {
   if (!Number.isSafeInteger(highWater) || highWater < 2) return;
   const systemDirectory = dirname(systemDisk);
   if (
     systemDisk !== join(home, 'sandboxes', nativeName, 'rootfs.raw') ||
-    (await realpath(systemDirectory)) !== systemDirectory
+    (await realpath(systemDirectory)) !== systemDirectory ||
+    (await realpath(home)) !== home
   )
     return;
   const device = (await lstat(home, { bigint: true })).dev;
-  const pending = join(home, resignSystemDiskPending);
-  if (await hasStaging(pending)) return;
   const activeSealPath = join(home, READONLY_ARTIFACT_REFERENCE);
-  const activeSeal = await privateBytes(
-    activeSealPath,
-    maxSeal,
-    device,
-    signal,
-  );
-  if (!activeSeal) return;
-  const digest = sha(activeSeal);
-  for (const name of await readdir(home)) {
-    const operation = /^\.allrice-dsh-resign-(.*)\.json$/.exec(name)?.[1];
-    if (!operation || !resignOperationId.test(operation)) continue;
-    const receiptPath = join(home, name);
-    const bytes = await privateBytes(
-      receiptPath,
-      maxReceipt,
-      device,
-      signal,
-      true,
-    );
-    if (!bytes) continue;
-    const receipt = JSON.parse(bytes.toString()) as Receipt;
-    const previous = receipt.systemDisk?.rollbackJournalContract;
-    if (
-      receipt.version !== 1 ||
-      receipt.state !== 'prepared' ||
-      receipt.operationId !== operation ||
-      receipt.nativeName !== nativeName ||
-      receipt.scope.vmId !== scope.vmId ||
-      receipt.scope.personId !== scope.personId ||
-      receipt.scope.organizationId !== scope.organizationId ||
-      receipt.candidate.digest !== digest ||
-      receipt.original.digest === digest ||
-      !activeSeal.equals(referenceBytes(receipt.candidate)) ||
-      previous === undefined ||
-      !Number.isSafeInteger(previous) ||
-      previous < 1 ||
-      previous >= highWater
-    )
-      continue;
-    const backup = join(
-      systemDirectory,
-      '.allrice-system-disk-' + operation + '.raw',
-    );
-    if (
-      await hasStaging(
-        backup + '.tmp',
-        receiptPath + '.tmp',
-        receiptPath + '.seal.tmp',
+  const receiptName = /^\.allrice-dsh-resign-(.*)\.json$/;
+  const idle = async () => {
+    const [homeFiles, rootFiles] = await Promise.all([
+      readdir(home),
+      readdir(systemDirectory),
+    ]);
+    return (
+      !homeFiles.includes(resignSystemDiskPending) &&
+      !homeFiles.some(
+        (name) =>
+          name.startsWith('.allrice-dsh-resign-') && name.endsWith('.tmp'),
+      ) &&
+      !rootFiles.some(
+        (name) =>
+          name.startsWith('.allrice-system-disk-') && name.endsWith('.tmp'),
       )
-    )
-      continue;
-    const stat = await lstat(backup, { bigint: true }).catch(
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return null;
-        throw error;
-      },
     );
-    if (stat)
+  };
+  const stillActive = async () =>
+    (await idle()) &&
+    (await privateBytes(activeSealPath, maxSeal, device, signal))?.equals(
+      active.seal,
+    );
+  if (!(await stillActive())) return;
+
+  const receipts: { path: string; receipt: Receipt; bytes: Buffer }[] = [];
+  function verifyScope(bytes: Buffer) {
+    const saved = JSON.parse(bytes.toString('utf8'));
+    requireResign(
+      saved.vmId === vmId &&
+        saved.personId === personId &&
+        saved.organizationId === organizationId,
+      'vm_identity',
+    );
+  }
+  verifyScope(active.seal);
+  for (const name of await readdir(home)) {
+    const operation = receiptName.exec(name)?.[1];
+    if (!operation || !resignOperationId.test(operation)) continue;
+    const path = join(home, name);
+    const bytes = await privateBytes(path, maxReceipt, device, signal);
+    requireResign(bytes, 'receipt_identity');
+    const receipt = JSON.parse(bytes.toString('utf8')) as Receipt;
+    requireResign(
+      receipt.version === 1 &&
+        receipt.state === 'prepared' &&
+        receipt.operationId === operation &&
+        receipt.nativeName === nativeName &&
+        isDeepStrictEqual(receipt.scope, { vmId, personId, organizationId }) &&
+        isDeepStrictEqual(receipt.backing, active.backing),
+      'receipt_identity',
+    );
+    for (const revision of [receipt.original, receipt.candidate]) {
+      verifyScope(referenceBytes(revision));
+      const mounts = resumableMountRecord(revision.mounts);
       requireResign(
-        stat.isFile() &&
-          stat.dev === device &&
-          stat.nlink === 1n &&
-          stat.uid === BigInt(process.getuid?.() ?? -1) &&
-          (stat.mode & 0o022n) === 0n &&
-          stat.size === BigInt(receipt.systemDisk!.original.bytes),
-        'backup_identity',
+        sha(Buffer.from(JSON.stringify(mounts))) === revision.mountDigest,
+        'receipt_digest',
       );
-    signal.throwIfAborted();
+    }
+    receipts.push({ path, receipt, bytes });
+  }
+
+  // A cold VM can skip several boots. Anchor the chain at the actual sealed
+  // bytes and join only matching original/candidate revisions. Equivalent
+  // attempts that were rolled back can share an edge.
+  const chain: (typeof receipts)[] = [];
+  const visited = new Set<string>();
+  for (let seal = active.seal, mounts: string | undefined; ;) {
+    const digest = sha(seal);
+    if (visited.has(digest)) return;
+    visited.add(digest);
+    const links = receipts.filter(
+      ({ receipt }) => receipt.candidate.digest === digest,
+    );
+    if (!links.length) break;
+    const edge = links[0]!.receipt;
     if (
-      (await hasStaging(pending)) ||
-      !(await privateBytes(activeSealPath, maxSeal, device, signal))?.equals(
-        activeSeal,
+      links.some(
+        ({ receipt }) =>
+          !seal.equals(referenceBytes(receipt.candidate)) ||
+          (mounts !== undefined && receipt.candidate.mountDigest !== mounts) ||
+          !isDeepStrictEqual(receipt.original, edge.original) ||
+          !isDeepStrictEqual(receipt.candidate, edge.candidate),
       )
     )
       return;
-    if (stat)
-      await personVmResignSystemDisk(
-        systemDisk,
-        operation,
-        device,
-        signal,
-      ).discardBackup();
-    // Keep the journal until the backup unlink is durable. A later start
-    // can finish cleaning an operation whose backup is already absent.
-    await rm(receiptPath, { force: true });
-    await syncDiskPoolDirectory(home);
+    chain.unshift(links);
+    seal = referenceBytes(edge.original);
+    mounts = edge.original.mountDigest;
+  }
+
+  // Delete ancestors first so a crash cannot remove the only link to a
+  // backup still awaiting cleanup. Both unlinks are safe to repeat.
+  for (const links of chain) {
+    if (
+      links.some(({ receipt }) => {
+        const previous =
+          receipt.systemDisk?.rollbackJournalContract ??
+          receipt.rollbackJournalContract;
+        return (
+          previous === undefined ||
+          !Number.isSafeInteger(previous) ||
+          previous < 1 ||
+          previous >= highWater
+        );
+      })
+    )
+      return;
+    for (const { receipt, path, bytes } of links) {
+      const guard = async () => {
+        signal.throwIfAborted();
+        requireResign(
+          (await stillActive()) &&
+            (await privateBytes(path, maxReceipt, device, signal))?.equals(
+              bytes,
+            ),
+          'retirement_changed',
+        );
+      };
+      await guard();
+      if (receipt.systemDisk)
+        await personVmResignSystemDisk(
+          systemDisk,
+          receipt.operationId,
+          device,
+          signal,
+        ).discardVerifiedBackup(receipt.systemDisk.original, guard);
+      await guard();
+      await rm(path);
+      await syncDiskPoolDirectory(home);
+    }
   }
 }
 
@@ -492,6 +542,10 @@ export function createPersonVmResignSwitchover(
             workDigest,
             original: makeRevision(originalBytes, originalMounts),
             candidate: next,
+            ...(!newSystemDisk &&
+              candidate.rollbackJournalContract !== undefined && {
+                rollbackJournalContract: candidate.rollbackJournalContract,
+              }),
             ...(newSystemDisk && {
               systemDisk: {
                 original:
@@ -595,6 +649,12 @@ export function createPersonVmResignSwitchover(
             : !pending && isNewSeal && isNewMounts
               ? ('applied' as const)
               : ('interrupted' as const);
+        if (input.verifyApplied)
+          await input.verifyApplied(
+            JSON.parse(referenceBytes(intent.candidate).toString('utf8')),
+            mount,
+            custody,
+          );
         if (!writable)
           return {
             status,

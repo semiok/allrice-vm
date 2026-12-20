@@ -3685,31 +3685,72 @@ export function createAccountWorkbenchBrowser(
       draftModelListeners.add(listener);
       return () => draftModelListeners.delete(listener);
     },
-    async readDraftReceipt(selection, caller, threadId, retireUnrecorded) {
+    async readDraftReceipt(
+      selection,
+      caller,
+      threadId,
+      retireUnrecorded,
+      originalRequestId,
+    ) {
       if (!directory.isWorkspace(selection)) return;
-      const active = AbortSignal.any([caller, signal]);
+      const active = AbortSignal.any([caller, signal, businessReads.signal]);
+      const version = () => {
+        const workspace = directory.getDirectory()?.workspace;
+        return (
+          workspace &&
+          employeeChoice(workspace, selection.employeeInstanceId)
+            ?.currentVersion.id
+        );
+      };
+      const expectedVersion = version();
+      if (!expectedVersion) return;
       const scope = draftPromptScope(selection);
-      const saved = await blankIntents.readPendingDraft(
-        scope,
-        active,
-        threadId,
-      );
-      const requestId = saved?.requestId;
-      if (!saved || !requestId) return;
-      const reading = AbortSignal.any([active, AbortSignal.timeout(4000)]);
-      const result = await readAccountPromptReceipt(
-        {
-          threadId: saved.id,
-          personId: viewerId,
-          organizationId,
-          workspaceId,
-          loginSessionId,
-        },
-        requestId,
-        reading,
-        retireUnrecorded,
-      ).catch(() => undefined);
+      const saved = threadId
+        ? await blankIntents.readIntent(scope, threadId, active, true)
+        : await blankIntents.readPendingDraft(scope, active);
+      const pending =
+        saved?.phase === 'sending' || saved?.phase === 'accepted'
+          ? saved
+          : undefined;
+      const id = threadId ?? pending?.id;
+      const requestId = originalRequestId ?? pending?.requestId;
+      if (!id || !requestId || (originalRequestId && !threadId)) return;
       active.throwIfAborted();
+      if (version() !== expectedVersion) return;
+      // A later tab may retire or replace the stored slot while this view
+      // still owns the original request. Authoritative absence permits an
+      // explicit cancellation of that request alone.
+      const canRetire =
+        retireUnrecorded === true && originalRequestId === requestId;
+      const retire =
+        canRetire && pending?.requestId === requestId && pending.id === id;
+      const reading = AbortSignal.any([active, AbortSignal.timeout(4000)]);
+      const read = (withdraw: boolean) =>
+        readAccountPromptReceipt(
+          {
+            threadId: id,
+            personId: viewerId,
+            organizationId,
+            workspaceId,
+            loginSessionId,
+          },
+          requestId,
+          reading,
+          withdraw,
+        );
+      const result = await (async () => {
+        const confirmed = await read(retire);
+        if (!canRetire || retire || confirmed.withdrawn || confirmed.receipt)
+          return confirmed;
+        if (!confirmed.empty) throw Error('prompt_retirement_unavailable');
+        active.throwIfAborted();
+        if (version() !== expectedVersion) return;
+        return read(true);
+      })().catch((error) => {
+        if (retireUnrecorded) throw error;
+      });
+      active.throwIfAborted();
+      if (version() !== expectedVersion) return;
       const receipt = result?.receipt;
       const state = result?.withdrawn
         ? 'withdrawn'
@@ -3721,13 +3762,15 @@ export function createAccountWorkbenchBrowser(
       if (state !== 'checking')
         await blankIntents.change(
           scope,
-          saved.id,
+          id,
           state === 'accepted' ? 'accepted' : 'retired',
           active,
           requestId,
         );
-      if (state === 'accepted') await readDirectory(active);
-      return { threadId: saved.id, state };
+      if (state === 'accepted') await readDirectory(active).catch(() => {});
+      active.throwIfAborted();
+      if (version() !== expectedVersion) return;
+      return { threadId: id, requestId, state };
     },
     async readDraftModelCatalog(args, active) {
       const method = accountDraftModelCatalogEndpoint;

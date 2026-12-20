@@ -2278,6 +2278,7 @@ it.each([
       expect(await workbench.readDraftReceipt!(next.initial, checking)).toEqual(
         {
           threadId: root.target.threadId,
+          requestId,
           state: expected,
         },
       );
@@ -2305,6 +2306,113 @@ it.each([
     }
   },
 );
+
+it('keeps a second browser on the receipt it recovered when the first browser submits again', async () => {
+  const first = fixture(true, false, true, 'draft');
+  const login = first.workbench.loginSessionId!;
+  const root = first.workbench.getDirectory()!.roots[0]!;
+  const { threadId } = root.target;
+  const second = createAccountWorkbenchBrowser(first.bootstrap, login, {
+    root: '',
+    bundles: [],
+  });
+  const tracker = first.workbench.firstPrompt!;
+  const original = crypto.randomUUID();
+  const retry = crypto.randomUUID();
+  const submit = async (requestId: string) => {
+    first.workbench.prepareDraftPrompt!(root, requestId);
+    expect(tracker.begin(root, requestId, '保留原始问题')).toBe(true);
+    await tracker.dispatch(
+      root,
+      requestId,
+      'prompt-rpc',
+      async () => new Response(null, { status: 503 }),
+    );
+    tracker.finish(root, requestId);
+  };
+  const fetchOriginal = fetch;
+  let retired = false;
+  let receiptUnavailable = false;
+  const receipt = vi.fn(async (path: string, init: RequestInit) => {
+    const query = new URL(path, location.origin).searchParams;
+    const id = query.get('requestId');
+    expect(query.get('threadId')).toBe(threadId);
+    expect(new Headers(init.headers).get('x-allrice-expected-session-id')).toBe(
+      login,
+    );
+    if (receiptUnavailable) return new Response(null, { status: 503 });
+    if (init.method === 'POST') {
+      expect(id).toBe(original);
+      expect(query.get('action')).toBe('retire-unrecorded');
+      retired = true;
+    }
+    return Response.json({
+      receipt:
+        retired && id === original
+          ? {
+              requestId: original,
+              state: 'cancelled',
+              nativeAccepted: false,
+              nativeNotAccepted: true,
+            }
+          : null,
+    });
+  });
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
+    path.startsWith('/api/v1/me/native-task-queue?')
+      ? receipt(path, init)
+      : fetchOriginal(path, init),
+  );
+  try {
+    await submit(original);
+    const signal = second.workbench.signal;
+    const read = second.workbench.readDraftReceipt!;
+    const recovered = await read(first.bootstrap.initial, signal);
+    expect(recovered).toEqual({
+      threadId,
+      requestId: original,
+      state: 'checking',
+    });
+
+    await tracker.reconcile(root, first.workbench.signal, true);
+    await submit(retry);
+    expect(tracker.read(root)?.requestId).toBe(retry);
+    receipt.mockClear();
+    receiptUnavailable = true;
+    await expect(
+      read(first.bootstrap.initial, signal, threadId, true, original),
+    ).rejects.toThrow('prompt_retirement_unavailable');
+    expect(receipt).toHaveBeenCalledExactlyOnceWith(
+      '/api/v1/me/native-task-queue?' +
+        new URLSearchParams({ threadId, requestId: original }),
+      expect.objectContaining({ method: 'GET' }),
+    );
+    receiptUnavailable = false;
+    receipt.mockClear();
+    expect(
+      await read(
+        first.bootstrap.initial,
+        signal,
+        recovered!.threadId,
+        true,
+        recovered!.requestId,
+      ),
+    ).toEqual({ threadId, requestId: original, state: 'rejected' });
+    expect(receipt).toHaveBeenCalledExactlyOnceWith(
+      '/api/v1/me/native-task-queue?' +
+        new URLSearchParams({ threadId, requestId: original }),
+      expect.objectContaining({ method: 'GET' }),
+    );
+    expect(await read(first.bootstrap.initial, signal)).toEqual({
+      threadId,
+      requestId: retry,
+      state: 'checking',
+    });
+  } finally {
+    second.profileTransport.cancel();
+    first.cancel();
+  }
+});
 
 it.each([
   { code: dEntrySavedThreadUnavailable, knownThread: true, unavailable: true },

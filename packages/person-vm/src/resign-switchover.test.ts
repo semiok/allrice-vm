@@ -261,6 +261,7 @@ async function setup(rotateBase = false, anotherOperation?: string) {
     request,
     path,
     systemPath,
+    backing,
     systemBackup: join(
       dirname(systemPath),
       '.allrice-system-disk-' + operationId + '.raw',
@@ -271,6 +272,7 @@ async function setup(rotateBase = false, anotherOperation?: string) {
     pending: join(dir, resignSystemDiskPending),
     raw,
     next,
+    reference,
     backup,
     endpointPath,
     replaceCatalog(nextConfig: string, nextOverrides: string | null) {
@@ -452,6 +454,7 @@ it('keeps the system disk backup until the new seal is active and the old journa
       f.systemPath,
       highWater,
       f.request.signal,
+      { backing: f.backing, seal: current },
     );
   await finalize(1);
   expect(await readFile(f.systemBackup)).toEqual(f.originalSystem);
@@ -478,7 +481,7 @@ it('retires the journals of earlier rolled-back attempts after the same sealed g
     code: 'ENOENT',
   });
   const rolledBack = await readFile(f.backup);
-  const finalize = () =>
+  const finalize = async () =>
     finalizePersonVmResignSystemDisk(
       dirname(f.path),
       f.nativeName,
@@ -486,6 +489,7 @@ it('retires the journals of earlier rolled-back attempts after the same sealed g
       f.systemPath,
       2,
       f.request.signal,
+      { backing: f.backing, seal: await readFile(f.path) },
     );
   await finalize();
   expect(await readFile(f.backup)).toEqual(rolledBack);
@@ -500,6 +504,118 @@ it('retires the journals of earlier rolled-back attempts after the same sealed g
     ),
   ).rejects.toMatchObject({ code: 'ENOENT' });
   expect(await readFile(f.path)).toEqual(current);
+});
+
+it.each([1, 2])(
+  'walks two cold VM revisions from contract %i and retains the same-contract rollback window',
+  async (firstContract) => {
+    const operationId = randomUUID();
+    const f = await setup(true, operationId);
+    const first = {
+      ...f.request,
+      candidate: {
+        ...f.request.candidate!,
+        rollbackJournalContract: firstContract,
+      },
+    };
+    await f.runner.apply(first);
+    const middle = await readFile(f.path);
+    const latest = f.reference('ga');
+    const second: PersonVmResignRequest = {
+      ...f.request,
+      operationId,
+      originalDigest: 'sha256:' + digest(middle),
+      original: {
+        controlsHost: '',
+        async verify(value) {
+          expect(value).toEqual(f.next);
+        },
+      },
+      candidate: {
+        controlsHost: '',
+        rollbackJournalContract: 2,
+        async prepare() {
+          return latest;
+        },
+        async verify(value) {
+          expect(value).toEqual(latest);
+        },
+      },
+    };
+    await f.runner.apply(second);
+    const newest = await readFile(f.path);
+    const finalReceipt = join(
+      dirname(f.path),
+      '.allrice-dsh-resign-' + operationId + '.json',
+    );
+    const activeBinding = {
+      ...first.scope,
+      instanceId: randomUUID(),
+      leaseEpoch: 2,
+    };
+    const finalize = (highWater: number, seal = newest) =>
+      finalizePersonVmResignSystemDisk(
+        dirname(f.path),
+        f.nativeName,
+        activeBinding,
+        f.systemPath,
+        highWater,
+        first.signal,
+        { backing: f.backing, seal },
+      );
+
+    const readBackup = () =>
+      readFile(f.systemBackup).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+    const expectedBackup = firstContract === 2 ? f.originalSystem : undefined;
+    await finalize(2, middle);
+    expect(await readBackup()).toEqual(f.originalSystem);
+    await writeFile(finalReceipt + '.seal.tmp', 'unfinished newer operation');
+    await finalize(2);
+    expect(await readBackup()).toEqual(f.originalSystem);
+    await rm(finalReceipt + '.seal.tmp');
+    await finalize(2);
+    expect(await readBackup()).toEqual(expectedBackup);
+    expect(await readFile(finalReceipt)).toBeDefined();
+    await f.runner.rollback(second);
+    expect(await readFile(f.path)).toEqual(middle);
+    expect(await readBackup()).toEqual(expectedBackup);
+    await f.runner.apply(second);
+    // An interruption after the backup unlink leaves its receipt and the successor.
+    if (firstContract === 2) await rm(f.systemBackup);
+    await finalize(3);
+    await finalize(3);
+    await expect(readFile(f.backup)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(finalReceipt)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    expect(await readFile(f.path)).toEqual(newest);
+    expect(
+      (await readFile(f.systemPath)).subarray(0, f.replacementSystem.length),
+    ).toEqual(f.replacementSystem);
+  },
+);
+
+it('rejects a replaced backup with the right filename and size', async () => {
+  const f = await setup(true);
+  await f.runner.apply(f.request);
+  await writeFile(f.systemBackup, Buffer.alloc(f.originalSystem.length, 1));
+  await expect(
+    finalizePersonVmResignSystemDisk(
+      dirname(f.path),
+      f.nativeName,
+      f.request.scope,
+      f.systemPath,
+      2,
+      f.request.signal,
+      { backing: f.backing, seal: await readFile(f.path) },
+    ),
+  ).rejects.toThrow('vm_resign_system_disk_digest');
+  expect(await readFile(f.systemBackup)).toEqual(
+    Buffer.alloc(f.originalSystem.length, 1),
+  );
+  expect(await readFile(f.backup)).toBeDefined();
 });
 
 it('recovers after the catalog commits and the seal rename is interrupted', async () => {
