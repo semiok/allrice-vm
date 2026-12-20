@@ -36,6 +36,7 @@ const ports = vi.hoisted(() => ({
   personalScenes: vi.fn(),
   publishedScenes: vi.fn(),
   modules: vi.fn(),
+  vocationalBindings: vi.fn(),
   brand: vi.fn(),
   begin: vi.fn(),
   thread: vi.fn(),
@@ -57,7 +58,7 @@ vi.mock('@allrice/database', async (original) => ({
   listPersonalSceneSkills: ports.personalScenes,
   listEmployeeSceneSkills: ports.publishedScenes,
   listEmployeeInstanceModules: ports.modules,
-  listVocationalBrandMediaBindings: ports.modules,
+  listVocationalBrandMediaBindings: ports.vocationalBindings,
   readBrandMedia: ports.brand,
   getDatabase: () => ({ begin: ports.begin }),
   authorizeSessionOwner: ports.thread,
@@ -153,7 +154,7 @@ beforeEach(() => {
 });
 
 it('signals workspace loss from either BrandMedia module operation', async () => {
-  ports.admitModule.mockRejectedValue(
+  ports.vocationalBindings.mockRejectedValue(
     new BrandContentError('authority_denied'),
   );
   const origin = 'https://allrice.test';
@@ -201,13 +202,20 @@ it('signals workspace loss from either BrandMedia module operation', async () =>
     expect(reply.status).toBe(403);
     expect(reply.headers.get('x-allrice-panel-access-loss')).toBe('workspace');
   }
+  expect(ports.vocationalBindings).toHaveBeenCalledExactlyOnceWith(context, [
+    instanceId,
+  ]);
   expect(ports.modules).not.toHaveBeenCalled();
   expect(ports.addModule).not.toHaveBeenCalled();
 });
 
 it.each([undefined, true] as const)(
-  'refuses a direct offline install or enable before any binding write (%s)',
+  'refuses a direct install or enable when workspace access is withdrawn (%s)',
   async (enabled) => {
+    ports.authorize
+      .mockResolvedValueOnce(identity)
+      .mockRejectedValue(new DataAccessError('authorization_denied'));
+    ports.principal.mockResolvedValue(null);
     const url =
       `https://allrice.test/api/v1/d-entry/panels/${instanceId}/modules?` +
       new URLSearchParams({
@@ -233,6 +241,7 @@ it.each([undefined, true] as const)(
       params: Promise.resolve({ panelEmployeeInstanceId: instanceId }),
     });
     expect(reply.status).toBe(403);
+    expect(reply.headers.get('x-allrice-panel-access-loss')).toBe('workspace');
     expect(ports.addModule).not.toHaveBeenCalled();
     expect(ports.enableModule).not.toHaveBeenCalled();
   },
@@ -395,14 +404,31 @@ it('reads published workflow metadata through the published source and discards 
   expect(ports.publishedScenes).toHaveBeenLastCalledWith(context, instanceId);
 });
 
-it('hides an installed BrandMedia module without reading its binding', async () => {
+it('lists the published BrandMedia descriptor from a current installation', async () => {
   const reply = await get('modules');
   expect(reply.status).toBe(200);
-  expect(await reply.json()).toEqual({ instanceId, modules: [] });
-  expect(ports.modules).not.toHaveBeenCalled();
+  expect(await reply.json()).toEqual({
+    instanceId,
+    modules: [
+      {
+        displayName: brandMediaModule.displayName,
+        release: brandMediaRelease,
+        revision: binding.revision,
+        employee: {
+          revision: identity.employeeRevision,
+          versionId: identity.employeeVersionId,
+        },
+      },
+    ],
+  });
+  expect(ports.modules.mock.calls).toEqual([
+    [context, target],
+    [context, target],
+  ]);
+  expect(ports.brand).not.toHaveBeenCalled();
 });
 
-it('withholds even the empty directory when the final page identity is revoked', async () => {
+it('withholds the published directory when the final page identity is revoked', async () => {
   ports.authorize
     .mockResolvedValueOnce(identity)
     .mockResolvedValueOnce(identity)
@@ -410,7 +436,8 @@ it('withholds even the empty directory when the final page identity is revoked',
   const reply = await get('modules');
   expect(reply.status).toBe(403);
   expect(await reply.json()).not.toHaveProperty('modules');
-  expect(ports.modules).not.toHaveBeenCalled();
+  expect(ports.modules).toHaveBeenCalledExactlyOnceWith(context, target);
+  expect(ports.brand).not.toHaveBeenCalled();
 });
 
 const savedTopic = {
