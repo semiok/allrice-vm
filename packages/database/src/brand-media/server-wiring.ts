@@ -479,12 +479,25 @@ export async function assertPinnedBrandMediaSources(
     if (checked.has(exact)) continue;
     checked.add(exact);
     const row = plainUploads.get(file.objectId);
-    const fileName = policies.get(file.objectId)?.policy.file_name;
+    const policy = policies.get(file.objectId);
+    const fileName = policy?.policy.file_name;
     if (row) {
+      if (policy?.canRead === false) {
+        // Preserve the ordinary file reader's denial audit and public status.
+        await assertBrandContentFile(
+          tx,
+          context,
+          scope,
+          file,
+          uploadedImages,
+          lock,
+          'brand-media',
+        );
+        throw new DataAccessError('authorization_denied');
+      }
       if (
         row.checksum !== file.checksum ||
-        ('versionId' in file && file.versionId) ||
-        policies.get(file.objectId)?.canRead === false
+        ('versionId' in file && file.versionId)
       )
         fail('source_unavailable');
       if (
