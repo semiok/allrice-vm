@@ -16964,7 +16964,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       );
       active.throwIfAborted();
       getDatabase.mockReturnValue(pool);
-      async function provePoolFree() {
+      async function provePoolFree(checking: AbortSignal) {
+        checking.throwIfAborted();
         const entered = deferred();
         const release = deferred();
         const backends = new Set<number>();
@@ -16981,7 +16982,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         try {
           await waitForPromptFact(
             Promise.race([entered.promise, Promise.all(readers)]),
-            AbortSignal.timeout(1_800),
+            checking,
           );
           expect(backends.size).toBe(poolSize);
         } finally {
@@ -17016,7 +17017,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             );
           },
           async (checking) => {
-            await provePoolFree();
+            await provePoolFree(checking);
             await write(checking);
           },
         ),
@@ -17026,8 +17027,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
       // MET-304 real-PG quantification: remote Guest schedule/catalog, inspect-session,
       // and begin-first-write I/O ALL run completely outside PG transactions and locks.
-      async function assertZeroPgLocksAndIdleTx() {
-        await provePoolFree();
+      async function assertZeroPgLocksAndIdleTx(checking: AbortSignal) {
+        await provePoolFree(checking);
         const appNames = [
           String(db.options.connection.application_name),
           String(pool.options.connection.application_name),
@@ -17076,7 +17077,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             );
           },
           async (checking) => {
-            await assertZeroPgLocksAndIdleTx();
+            await assertZeroPgLocksAndIdleTx(checking);
             await write(checking);
           },
         ),
@@ -17108,7 +17109,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             });
           },
           async (checking) => {
-            await assertZeroPgLocksAndIdleTx();
+            await assertZeroPgLocksAndIdleTx(checking);
             await write(checking);
           },
         ),
@@ -17141,7 +17142,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             );
           },
           async (checking) => {
-            await assertZeroPgLocksAndIdleTx();
+            await assertZeroPgLocksAndIdleTx(checking);
             await write(checking);
           },
         ),
@@ -17452,7 +17453,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               );
             },
             async (checking) => {
-              await assertZeroPgLocksAndIdleTx();
+              await assertZeroPgLocksAndIdleTx(checking);
               await write(checking);
             },
           ),
@@ -17733,7 +17734,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               );
             },
             async (checking) => {
-              await assertZeroPgLocksAndIdleTx();
+              await assertZeroPgLocksAndIdleTx(checking);
               // All 8 schedule advisory locks remain completely uncontested while
               // Guest schedule/catalog I/O is slow outside PG.
               await db.begin(async (tx) => {
@@ -17787,7 +17788,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       cancelCatalog.abort(cancelReason);
       await expect(cancelledDispatch).rejects.toBe(cancelReason);
       slow.waitForCatalog(undefined);
-      await provePoolFree();
+      await provePoolFree(active);
 
       // P1-17 real-PG scheduled compaction check: pre-step compaction resolves
       // /v1/reference/compaction under live schedule authority and fails closed on deletion.

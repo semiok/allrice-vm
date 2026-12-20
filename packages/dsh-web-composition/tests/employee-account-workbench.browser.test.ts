@@ -4832,32 +4832,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             page.locator(`[data-row-key="session:${id}"]`);
           async function clickSidebarSession(name: RegExp, threadId: string) {
             const row = sessionRow(threadId);
-            const collapsed = employeeHeader(name).and(
-              page.locator('[aria-expanded="false"]'),
-            );
-            const target = row.or(collapsed).first();
+            const expandSidebar = page.getByRole('button', {
+              name: '展开侧边栏',
+              exact: true,
+            });
             const deadline = performance.now() + 7_000;
             const remaining = () =>
               Math.max(1, Math.ceil(deadline - performance.now()));
             while (performance.now() < deadline) {
-              const handle = await target.elementHandle({
+              if (await expandSidebar.isVisible())
+                await expandSidebar.click({ timeout: remaining() });
+              // ArrowRight leaves an already expanded group open.
+              if (!(await row.isVisible()))
+                await employeeHeader(name).press('ArrowRight', {
+                  timeout: remaining(),
+                });
+              const handle = await row.elementHandle({
                 timeout: remaining(),
               });
               try {
-                if (
-                  (await handle.getAttribute('data-row-key')) ===
-                  `session:${threadId}`
-                ) {
-                  // A detached handle fails immediately, so we can resolve the
-                  // workspace again if the directory remounts during scrolling.
-                  await handle.click({ timeout: remaining() });
-                  return;
-                }
-                await handle.press('ArrowRight', { timeout: remaining() });
-                await collapsed.waitFor({
-                  state: 'hidden',
-                  timeout: remaining(),
-                });
+                // Resolve the row again when scrolling remounts the directory.
+                await handle.click({ timeout: remaining() });
+                return;
               } catch (error) {
                 if (
                   !(error instanceof Error) ||
@@ -5151,8 +5147,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page.route(receiptUrl, interceptReceipt);
             try {
               if (restoreModel) {
-                // Exercise a settled, existing A session before testing its
-                // explicitly selected model on the new-draft recovery path.
+                // Persist a real message so the native sidebar keeps A visible
+                // when B becomes the selected session.
+                const history = '这条消息属于已有会话 A';
+                expect(
+                  await guestRpc('session/prompt', {
+                    request: {
+                      sessionId: roots[0]!.nativeSessionId,
+                      requestId: randomUUID(),
+                      mode: 'queue',
+                      content: [{ type: 'text', text: history }],
+                    },
+                  }),
+                ).toEqual({ accepted: true });
+                await page.getByText(history, { exact: true }).waitFor();
                 await openSidebar();
                 await clickSidebarSession(
                   /数据分析.*个工作/,
@@ -13872,7 +13880,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const placeholder = (await catalogBox.boundingBox())!;
             const picker = newDraft.getByLabel('选择模型', { exact: true });
             const admitted = await catalogReply;
-            expect(admitted.ok()).toBe(true);
+            expect(
+              admitted.ok(),
+              admitted.ok()
+                ? undefined
+                : `Zero-history model catalog HTTP ${admitted.status()} ${await admitted.text()}`,
+            ).toBe(true);
             await expect.poll(() => picker.isEnabled()).toBe(true);
             expect(await picker.innerText()).toMatch(/GPT-6\.2 Sol.*High/);
             const fields = admitted.request().postDataJSON();
