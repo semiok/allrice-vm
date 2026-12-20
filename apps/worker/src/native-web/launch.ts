@@ -450,6 +450,7 @@ export async function apply(ctx, { cliPath, ...selection }) {
           ...(config.account
             ? [
                 { id: 'system-prompt', disabled: true },
+                { id: 'tools', disabled: true },
                 {
                   insert: [
                     {

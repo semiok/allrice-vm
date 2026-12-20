@@ -115,7 +115,7 @@ it('preserves an unresolved first question and checks its exact receipt without 
   await expect(tracker.dispatch(root, 'original', 'rpc', send)).rejects.toThrow(
     'response lost',
   );
-  expect(tracker.finish(root, 'original')).toBe(true);
+  expect(tracker.finish(root, 'original')).toBe(false);
   expect(tracker.begin(root, 'different', '不可重发')).toBe(false);
   const fetch = vi
     .fn()

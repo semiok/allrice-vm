@@ -34,6 +34,7 @@ import LlmRuntime, {
 } from '@deepseek-ai/dsh-llm';
 import SessionStore, {
   appendPluginRecord,
+  pluginRecordOf,
 } from '@deepseek-ai/dsh-session-store';
 import {
   buildForkSeed,
@@ -65,8 +66,10 @@ import {
 } from './account-capabilities/turn-context.js';
 import {
   accountTurnContextCommands,
+  accountTurnPreparationWire,
   accountTurnProtocolHeader,
 } from './account-capabilities/turn-context-wire.js';
+import { installModelDisclosureHistory } from './account-capabilities/model-disclosure.js';
 import {
   AccountToolLeaseUnconfirmedError,
   createAccountDelegationToolFence,
@@ -84,6 +87,7 @@ import { teamReturnInstruction } from './account-capabilities/native-proof.js';
 import {
   accountHistoryRecord,
   accountTeamResultMeta,
+  isRetainedSessionReference,
 } from './account-capabilities/team-history.js';
 import {
   createAccountAntCollab,
@@ -1466,6 +1470,8 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
       };
       const reads: { command: string; denied: boolean }[] = [];
       let refusePreparation: 403 | 503 | undefined;
+      let refuseClaim = false;
+      const claimReads: string[] = [];
       const reverse = createServer(async (request, response) => {
         try {
           const chunks: Buffer[] = [];
@@ -1474,8 +1480,25 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
             JSON.parse(Buffer.concat(chunks).toString()),
           );
           expect(body.generation).toBe(host.generation);
-          expect(body.args).toMatchObject({ id: memberId, model: true });
           expect(request.url).toBe('/v1/account-control');
+          if (body.command === 'read-turn-dispatch') {
+            expect(body.args).toMatchObject({ id: memberId, model: false });
+            expect(body.args.claim).toBeDefined();
+            claimReads.push(body.args.claim!.requestId);
+            response.writeHead(refuseClaim ? 503 : 200, {
+              'content-type': 'application/json',
+            });
+            response.end(
+              refuseClaim
+                ? '{}'
+                : JSON.stringify({
+                    sessionBinding: { binding, peerEmployeeIds: [] },
+                    modelRoute: null,
+                  }),
+            );
+            return;
+          }
+          expect(body.args).toMatchObject({ id: memberId, model: true });
           expect(body.command).toBe('read-turn-prep');
           reads.push({
             command: body.command,
@@ -1529,14 +1552,38 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
         async readLegacyBinding() {
           throw Error('Unexpected legacy read');
         },
-        async readClaimBinding() {
-          throw Error('Unexpected staged claim');
+        async readClaimBinding({ requestId, scopeId, sessionId }, signal) {
+          const response = await fetch(turnOrigin + '/v1/account-control', {
+            method: 'POST',
+            signal,
+            body: JSON.stringify({
+              generation: host.generation,
+              command: 'read-turn-dispatch',
+              args: {
+                id: sessionId,
+                model: false,
+                picker: true,
+                claim: { requestId, scopeId },
+              },
+            }),
+          });
+          return readAccountTurnClaimBinding(response, signal, z);
         },
       });
       const stopPrep = ctx.on(
         'system-prompt/assemble',
         (_assembly, source, next) => context.withPrep(source, next),
         { global: true, prepend: true },
+      );
+      const stopInsert = ctx.on(
+        'agent/inbox/inserted',
+        ({ agent, message }) => context.inserted(agent, message),
+        { global: true },
+      );
+      const stopClaim = ctx.on(
+        'agent/inbox/claimed',
+        ({ agent, message, turn }) => context.claim(agent, message, turn),
+        { global: true },
       );
       try {
         const rejected = createUserMessage({
@@ -1577,7 +1624,57 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
         expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
           '准备服务暂不可用时的输入。',
         );
+
+        const requestId = randomUUID() as SessionRequestId;
+        const scopeId = randomUUID();
+        const managed = accountTurnPreparationWire(z).candidate.parse({
+          locator: { sessionId: memberId, requestId, scopeId },
+          preparation: {
+            sessionBinding: { binding, peerEmployeeIds: [] },
+            modelRoute: null,
+            brandMediaGrant: null,
+          },
+          authority: {
+            carrier: {
+              version: 2,
+              host,
+              jobId: 'fixture',
+              worker: randomUUID(),
+              adapterId: 'a'.repeat(64),
+              carrier: randomUUID(),
+              offer: 'a'.repeat(43),
+            },
+            taskId: randomUUID(),
+            loginSessionId: randomUUID(),
+            employeeRevision: binding.preset.employeeRevision,
+            employeeVersionId: binding.preset.employeeVersionId,
+            route: null,
+          },
+        });
+        const managedInput = createUserMessage({
+          content: [{ type: 'text', text: '受管首步复核失败的输入。' }],
+          source: {
+            kind: 'user',
+            rpcId: requestId,
+            principal: { kind: 'allrice-d-entry', scopeId, managedTurn: 2 },
+          },
+        });
+        expect(context.stage(agent, managed, lifetime.signal)).toBe(true);
+        refuseClaim = true;
+        agent.followup(managedInput);
+        await agent.whenIdle();
+        expect(claimReads).toEqual([requestId]);
+        expect(calls).toHaveLength(before + 3);
+        expect(agent.inbox.nextTurn).toEqual([]);
+        refuseClaim = false;
+        await send('受管首步复核恢复后的新输入。');
+        expect(calls).toHaveLength(before + 4);
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+          '受管首步复核失败的输入。',
+        );
       } finally {
+        stopInsert();
+        stopClaim();
         stopPrep();
         const closed = once(reverse, 'close');
         reverse.close();
@@ -4452,6 +4549,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
 
     let currentTeamEpoch = teamEpoch;
     let liveMode: 'granted' | 'timeout' = 'granted';
+    const executedEpochs: string[] = [];
     const liveReads = vi.fn(async (rootId: string) => {
       if (rootId !== sessionId) return null;
       if (liveMode === 'timeout')
@@ -4499,6 +4597,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
                 ),
             },
             async execute() {
+              executedEpochs.push(installedEpoch);
               return {
                 colleagues: [{ id: colleagueId, name: secretColleague }],
               };
@@ -4570,10 +4669,13 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
     let nextTool:
       { id: ToolCallId; name: string; arguments: string } | undefined;
     let nextReply = 'ok';
+    let afterModelDispatch: (() => void) | undefined;
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_url, init) => {
         calls.push(JSON.parse(init.body));
+        afterModelDispatch?.();
+        afterModelDispatch = undefined;
         if (nextTool) {
           const call = nextTool;
           nextTool = undefined;
@@ -4780,18 +4882,39 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
           },
         );
         try {
+          const previousCalls = calls.length;
+          const previousExecutions = executedEpochs.length;
+          nextTool = {
+            id: ToolCallId(randomUUID()),
+            name: DEntryDelegationToolName,
+            arguments: '{"operation":"list"}',
+          };
+          afterModelDispatch = () => {
+            expect(downstreamAssembleCount).toBe(1);
+            leaseMode = 'healthy';
+          };
           const rotated = await runTurn(
             'Continue while the Team lease rotates',
           );
-          expect(currentUserInputs(calls.slice(-1))).toEqual([rotated]);
-          expect(downstreamAssembleCount).toBe(1);
+          expect(currentUserInputs(calls.slice(previousCalls))).toEqual([
+            rotated,
+            rotated,
+          ]);
+          expect(downstreamAssembleCount).toBe(2);
           expect(ant.mountGrant(agent)?.epoch).toBe(midRotateEpoch);
-          const teamToolSchema = calls
-            .at(-1)
-            ?.tools?.find(({ name }) => name === DEntryDelegationToolName);
+          const teamToolSchema = calls[previousCalls]?.tools?.find(
+            ({ name }) => name === DEntryDelegationToolName,
+          );
           expect(teamToolSchema?.description).toContain(midRotateEpoch);
+          expect(executedEpochs.slice(previousExecutions)).toEqual([
+            midRotateEpoch,
+          ]);
+          expect(calls.at(-1)?.messages).toContainEqual(
+            expect.objectContaining({ role: 'tool', isError: false }),
+          );
           return rotated;
         } finally {
+          afterModelDispatch = undefined;
           disposeRotateHook();
           records.delete(midRotateEpoch);
           currentTeamEpoch = teamEpoch;
@@ -4808,6 +4931,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       expect(currentUserInputs(calls.slice(beforeColdOutage))).toEqual([
         coldRestored,
         revoked,
+        rotated,
         rotated,
         resumed,
       ]);
@@ -4948,6 +5072,8 @@ it('waits for returnNotices on cold start instead of silently stripping ordinary
     },
   };
   const ordinaryReply = 'ORDINARY_REPLY_MUST_SURVIVE_COLD_START';
+  const oldReference = 'RETAINED_REFERENCE_WITHOUT_CURRENT_AUTHORITY';
+  const derivedReply = 'OLD_REPLY_DERIVED_FROM_THE_REFERENCE';
 
   // Phase 1: Persist an ordinary D-entry turn (64-hex rpcId matching
   // teamReturnNotice shape) + ordinary assistant reply with NO Team usage.
@@ -4969,17 +5095,18 @@ it('waits for returnNotices on cold start instead of silently stripping ordinary
         resolveCallReference: async () => 'a'.repeat(43),
       }),
     );
+    let reply = ordinaryReply;
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => {
         return new Response(
           [
             { type: 'block-start', index: 0, blockType: 'text' },
-            { type: 'text-delta', index: 0, text: ordinaryReply },
+            { type: 'text-delta', index: 0, text: reply },
             {
               type: 'block-end',
               index: 0,
-              block: { type: 'text', text: ordinaryReply },
+              block: { type: 'text', text: reply },
             },
             { type: 'finish', reason: { kind: 'stop' } },
           ]
@@ -5005,6 +5132,38 @@ it('waits for returnNotices on cold start instead of silently stripping ordinary
       true,
     );
     await seedOwner.agent.whenIdle();
+    reply = derivedReply;
+    seedOwner.agent.inject(
+      createUserMessage({
+        source: {
+          kind: 'session-reference',
+          form: 'recall',
+          version: 1,
+          references: [
+            {
+              sessionId: SessionId(randomUUID()),
+              label: 'Legacy source',
+              capturedThroughSeq: 4,
+              compacted: false,
+              originalMessages: 1,
+              retainedMessages: 1,
+              omittedMessages: 0,
+              omittedBytes: 0,
+              truncated: false,
+              inputIndex: 0,
+            },
+          ],
+        } as unknown as Parameters<typeof createUserMessage>[0]['source'],
+        content: [{ type: 'text', text: oldReference }],
+      }),
+    );
+    seedOwner.agent.followup(
+      createUserMessage({
+        source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
+        content: [{ type: 'text', text: 'Apply the earlier source' }],
+      }),
+    );
+    await seedOwner.agent.whenIdle();
     await seedOwner.dispose();
   } finally {
     vi.unstubAllGlobals();
@@ -5017,6 +5176,10 @@ it('waits for returnNotices on cold start instead of silently stripping ordinary
   try {
     await loadAccountTeamLoop(ctx, path);
     provideFixtureSessionQuery(ctx);
+    const disclosure = installModelDisclosureHistory(ctx, z, {
+      appendPluginRecord,
+      pluginRecordOf,
+    });
 
     let knownNotices:
       readonly { requestId: string; messageId: string }[] | undefined;
@@ -5174,6 +5337,66 @@ it('waits for returnNotices on cold start instead of silently stripping ordinary
       expect(JSON.stringify(prepared!.request.messages)).toContain(
         ordinaryReply,
       );
+      expect(JSON.stringify(prepared!.request.messages)).not.toContain(
+        oldReference,
+      );
+      expect(JSON.stringify(prepared!.request.messages)).not.toContain(
+        derivedReply,
+      );
+      const compaction = await prepareTeamModelRequest({
+        provider: 'fixture',
+        model: 'model',
+        sessionId,
+        messages: [...agent.session.deriveMessages()],
+        tools: [],
+        signal: lifetime.signal,
+        purpose: 'compaction',
+      });
+      expect(JSON.stringify(compaction?.request.messages)).toContain(
+        ordinaryReply,
+      );
+      expect(JSON.stringify(compaction?.request.messages)).not.toContain(
+        oldReference,
+      );
+      expect(JSON.stringify(compaction?.request.messages)).not.toContain(
+        derivedReply,
+      );
+      const events = agent.session.snapshotEvents();
+      const retained = events.find(
+        (event) =>
+          event.type === 'user/message' &&
+          isRetainedSessionReference(event.data.source),
+      );
+      const derived = events.find(
+        (event) =>
+          event.type === 'assistant/message' &&
+          event.data.message.content.some(
+            (part) => part.type === 'text' && part.text === derivedReply,
+          ),
+      );
+      expect(retained).toBeDefined();
+      expect(derived).toBeDefined();
+      for (const event of [retained!, derived!])
+        await expect(
+          disclosure.read(sessionId, { event }, lifetime.signal),
+        ).resolves.toMatchObject({
+          sourceNativeSessionId: sessionId,
+          proofs: [{ unconfirmed: true }],
+          frame: 0,
+        });
+      agent.followup(
+        createUserMessage({
+          source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
+          content: [
+            { type: 'text', text: 'Continue without the legacy source' },
+          ],
+        }),
+      );
+      await agent.whenIdle();
+      expect(llmCalls).toHaveLength(1);
+      expect(JSON.stringify(llmCalls[0]?.messages)).toContain(ordinaryReply);
+      expect(JSON.stringify(llmCalls[0]?.messages)).not.toContain(oldReference);
+      expect(JSON.stringify(llmCalls[0]?.messages)).not.toContain(derivedReply);
     } finally {
       await owner.dispose();
     }

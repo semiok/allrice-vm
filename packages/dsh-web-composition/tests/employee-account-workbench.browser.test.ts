@@ -11193,9 +11193,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           const retirementUrl = new URL(page.url());
           retirementUrl.searchParams.set('threadId', retirement.threadId);
-          const unrecordedStarted = Promise.withResolvers<string>();
+          let unrecordedStarted = Promise.withResolvers<string>();
           let unrecordedRequest: string | undefined;
           let canReadRetirement = false;
+          let holdLateLookup = false;
+          const releaseLateLookup = Promise.withResolvers<void>();
+          const invocations: string[] = [];
           const unrecorded = async (route: Route) => {
             const data = route.request().postDataJSON();
             if (data?.endpoint !== 'session/prompt') return route.fallback();
@@ -11205,9 +11208,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (data.promptReceipt) {
               expect(request.requestId).toBe(unrecordedRequest);
               if (canReadRetirement) return route.fallback();
+              if (holdLateLookup) {
+                await releaseLateLookup.promise;
+                await route.abort().catch(() => {});
+                return;
+              }
             } else {
               expect(unrecordedRequest).toBeUndefined();
               unrecordedRequest = z.string().min(1).parse(request.requestId);
+              invocations.push(unrecordedRequest);
               unrecordedStarted.resolve(unrecordedRequest);
             }
             await route.fulfill({ status: 503 });
@@ -11226,7 +11235,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await navigateTo(retirementUrl.href);
             await waitForFocusedRoot(retirement);
             await (await blankQueue).finished();
-            await editor(retirement).fill('撤销这条还未受理的首问。');
+            await openModelChoices();
+            await officialChoice.click();
+            const selectedModel = page.getByRole('button', {
+              name: /选择模型，当前.*OpenAI API.*High/,
+            });
+            await selectedModel.waitFor();
+            const fileName = 'unrecorded-first-prompt.txt';
+            const uploaded = page.waitForResponse(
+              (reply) =>
+                new URL(reply.url()).pathname ===
+                '/api/v1/d-entry/account/attachment',
+            );
+            await page.locator('input[type="file"]').setInputFiles({
+              name: fileName,
+              mimeType: 'text/plain',
+              buffer: Buffer.from('Attachment kept by the native draft'),
+            });
+            expect((await uploaded).status()).toBe(200);
+            const file = page
+              .locator('[data-composer-card]')
+              .getByText(fileName, {
+                exact: true,
+              });
+            await file.waitFor();
+            const promptText = '撤销这条还未受理的首问。';
+            await editor(retirement).fill(promptText);
             await page
               .getByRole('button', { name: '发送消息', exact: true })
               .click();
@@ -11279,7 +11313,54 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               { state: 'cancelled', native_prompt_not_accepted: true },
             ]);
             await expect.poll(() => editor(retirement).isEditable()).toBe(true);
+            expect(await editor(retirement).innerText()).toBe(promptText);
+            await file.waitFor();
+            await selectedModel.waitFor();
+
+            unrecordedStarted = Promise.withResolvers<string>();
+            unrecordedRequest = undefined;
+            canReadRetirement = false;
+            holdLateLookup = true;
+            const lookupExpired = page.waitForEvent('requestfailed', {
+              timeout: 25_000,
+              predicate: (call) => {
+                if (call.url() !== teamRpcUrl || call.method() !== 'POST')
+                  return false;
+                const input = call.postDataJSON();
+                return (
+                  input?.endpoint === 'session/prompt' &&
+                  Boolean(input.promptReceipt) &&
+                  JSON.parse(input.envelope).payload.args.request.requestId ===
+                    unrecordedRequest
+                );
+              },
+            });
+            await page
+              .getByRole('button', { name: '发送消息', exact: true })
+              .click();
+            const lateId = await waitForAccountFixture(
+              'unrecorded native first prompt retry',
+              unrecordedStarted.promise,
+            );
+            expect(lateId).not.toBe(requestId);
+            await lookupExpired;
+            expect(
+              await db`select id from allrice_d_entry_task_queue where request_id=${lateId}`,
+            ).toEqual([]);
+            await retire.click();
+            await retire.waitFor({ state: 'hidden' });
+            expect(
+              await db`select state, native_prompt_not_accepted from allrice_d_entry_task_queue where request_id=${lateId}`,
+            ).toEqual([
+              { state: 'cancelled', native_prompt_not_accepted: true },
+            ]);
+            await expect.poll(() => editor(retirement).isEditable()).toBe(true);
+            expect(await editor(retirement).innerText()).toBe(promptText);
+            await file.waitFor();
+            await selectedModel.waitFor();
+            expect(invocations).toEqual([requestId, lateId]);
           } finally {
+            releaseLateLookup.resolve();
             await page.unroute(teamRpcUrl, unrecorded);
           }
           await page.evaluate(() => history.back());

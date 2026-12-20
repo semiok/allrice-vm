@@ -16,6 +16,7 @@ import { isSubagentTool } from './registry.js';
 import { type AccountTeamHistoryExclusion } from './team-lease-wire.js';
 import {
   combineAccountHistory,
+  isRetainedSessionReference,
   type ActiveAccountTeamReturn,
   type AccountHistoryClaims,
   type AccountHistorySource,
@@ -134,6 +135,8 @@ export function projectTeamModelRequest(
       )
     : request.messages;
   const messages = input.flatMap((message): GenerateOptions['messages'] => {
+    if (message.role === 'user' && isRetainedSessionReference(message.source))
+      return [];
     if (teamHistory) {
       const {
         journal,

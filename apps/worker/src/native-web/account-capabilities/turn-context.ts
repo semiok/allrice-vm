@@ -91,6 +91,25 @@ export const accountTurnBindingMismatch =
   'D_ENTRY_ACCOUNT_TURN_BINDING_MISMATCH';
 export class AccountTurnAdmissionError extends Error {}
 
+async function readTurnAdmission<T>(
+  signal: AbortSignal,
+  read: () => Promise<T>,
+) {
+  try {
+    return await read();
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof AccountTurnAdmissionError) throw error;
+    throw new AccountTurnAdmissionError(
+      error instanceof Error &&
+        error.message === 'D_ENTRY_ACCOUNT_GUEST_REVOKED'
+        ? error.message
+        : 'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+      { cause: error },
+    );
+  }
+}
+
 export async function readAccountTurnRefusal(
   reply: Response,
   z: typeof Zod,
@@ -291,7 +310,9 @@ export function createGuestTurnContext(input: {
   }
 
   async function readCurrentBinding(turn: Turn) {
-    const current = await input.readLegacyBinding(turn.session.id, turn.active);
+    const current = await readTurnAdmission(turn.active, () =>
+      input.readLegacyBinding(turn.session.id, turn.active),
+    );
     assertTurn(turn);
     if (!current)
       throw new AccountTurnAdmissionError('D_ENTRY_ACCOUNT_GUEST_REVOKED');
@@ -309,9 +330,8 @@ export function createGuestTurnContext(input: {
     input.assertCarrier?.(candidate);
     input.assertBinding(turn.agent, binding);
     prepared.verified ??= (async () => {
-      const current = await input.readClaimBinding(
-        candidate.locator,
-        turn.active,
+      const current = await readTurnAdmission(turn.active, () =>
+        input.readClaimBinding(candidate.locator, turn.active),
       );
       if (!isDeepStrictEqual(current, binding))
         throw new AccountTurnAdmissionError(accountTurnBindingMismatch);
@@ -734,22 +754,15 @@ export function createGuestTurnContext(input: {
           : undefined;
       const afterStep = staged ? pushed?.used?.step : undefined;
       const includePicker = staged?.authority.route ? true : undefined;
-      async function readPreparation(includePicker?: true) {
-        try {
-          return await input.readPrep(
+      function readPreparation(includePicker?: true) {
+        return readTurnAdmission(turn.active, () =>
+          input.readPrep(
             turn.session.id,
             turn.active,
             wantsModel,
             ...(includePicker ? ([includePicker] as const) : []),
-          );
-        } catch (error) {
-          turn.active.throwIfAborted();
-          if (error instanceof AccountTurnAdmissionError) throw error;
-          throw new AccountTurnAdmissionError(
-            'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
-            { cause: error },
-          );
-        }
+          ),
+        );
       }
       let receipt =
         afterStep !== undefined

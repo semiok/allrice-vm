@@ -311,7 +311,7 @@ export function createAccountFirstPromptTracker(
       record.finished = true;
       if (record.witnessed && record.value.phase === 'accepted')
         record.forget();
-      return record.value.phase !== 'rejected';
+      return confirmed.get(root.signal) === requestId;
     },
     observed(root: AccountWorkbenchRoot, requestId: string) {
       const record = get(root);

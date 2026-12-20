@@ -157,7 +157,7 @@ export function bindCancelledQueuedPromptConvergence(
       conversation.sendSession) as NonNullable<
       ConversationSendServiceLike['sendSession']
     >;
-    const activeSendRequests = new Set<string>();
+    const activeSendRequests = new Map<string, () => boolean>();
 
     const wrappedPromptGetter = function (this: unknown) {
       const invoke = originalPromptDescriptor.get!.call(this) as (
@@ -172,8 +172,8 @@ export function bindCancelledQueuedPromptConvergence(
             : undefined;
         if (
           typeof requestId === 'string' &&
-          activeSendRequests.has(requestId) &&
-          isCancelledQueuedPromptFailure(result)
+          isCancelledQueuedPromptFailure(result) &&
+          activeSendRequests.get(requestId)?.()
         ) {
           throw new CancelledQueuedPromptError();
         }
@@ -228,7 +228,15 @@ export function bindCancelledQueuedPromptConvergence(
                 throw Error('正在核对首条消息，请稍候。');
               }
               observer?.begin(handle.requestId);
-              activeSendRequests.add(handle.requestId);
+              // A first prompt cancelled before intake still belongs to the
+              // Composer. Only ordinary queue cancellations discard it.
+              activeSendRequests.set(
+                handle.requestId,
+                () =>
+                  !track ||
+                  !root ||
+                  track.draftReceipt(root, handle.requestId) === 'accepted',
+              );
               const snapshot =
                 typeof target.getSnapshot === 'function'
                   ? target.getSnapshot()

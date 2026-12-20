@@ -74,6 +74,7 @@ export type AccountHistoryRecord =
       protectedKinds?: readonly DisclosureKind[];
       disclosurePolicy?: typeof accountDisclosurePolicy;
       modelMemoryDigest?: string;
+      referenceInputsExcluded?: true;
     }
   | {
       phase: 'relay';
@@ -247,6 +248,7 @@ export function readAccountHistoryRecord(
     teamTools,
     subagentTools,
     modelDisclosure,
+    referenceInputsExcluded,
   } = data as Record<string, unknown>;
   const parsed = readClaims(claims);
   if (typeof anchor !== 'number' || !Number.isSafeInteger(anchor) || !parsed)
@@ -269,7 +271,20 @@ export function readAccountHistoryRecord(
       (phase !== 'assistant' || !isOfferedTools(subagentTools)))
   )
     return;
-  return { phase, anchor, claims: parsed, teamTools, subagentTools };
+  return {
+    phase,
+    anchor,
+    claims: parsed,
+    teamTools,
+    subagentTools,
+    ...(referenceInputsExcluded === true && { referenceInputsExcluded }),
+  };
+}
+
+export function isRetainedSessionReference(
+  source: { kind: string } | undefined,
+) {
+  return source?.kind === 'session-reference';
 }
 
 function scopedClaims(claims: AccountHistoryClaims) {
@@ -448,6 +463,7 @@ function journal(
   let lastAssistantSource: AccountHistorySource;
   let initialChildMessage: string | undefined;
   let exposure: AccountHistorySource;
+  let referenceSeen = false;
   let stepAnchor: number | undefined;
   let currentStep: { turn: number; step: number } | undefined;
   let compactionAnchor: number | undefined;
@@ -455,6 +471,8 @@ function journal(
   let stepTeamTools: OfferedTools | undefined;
   let stepSubagentTools: OfferedTools | undefined;
   let compactionProof: AccountHistoryClaims | undefined;
+  let stepReferencesExcluded = false;
+  let compactionReferencesExcluded = false;
   let timedQuestions = false;
   let cursor = 0;
 
@@ -462,6 +480,7 @@ function journal(
     stepProof = undefined;
     stepTeamTools = undefined;
     stepSubagentTools = undefined;
+    stepReferencesExcluded = false;
   }
 
   function discardEarlierRosterResults(step: { turn: number; step: number }) {
@@ -486,14 +505,17 @@ function journal(
         stepProof = record.claims;
         stepTeamTools = record.teamTools;
         stepSubagentTools = record.subagentTools;
+        stepReferencesExcluded = record.referenceInputsExcluded === true;
       }
       if (record.phase === 'relay') {
         const received = relays.get(record.messageId);
         if (received?.anchor === record.anchor && scopedClaims(record.claims))
           received.claims = record.claims;
       }
-      if (record.phase === 'compaction' && record.anchor === compactionAnchor)
+      if (record.phase === 'compaction' && record.anchor === compactionAnchor) {
         compactionProof = record.claims;
+        compactionReferencesExcluded = record.referenceInputsExcluded === true;
+      }
       return;
     }
     switch (event.type) {
@@ -542,10 +564,12 @@ function journal(
       case 'compaction/start':
         compactionAnchor = event.seq;
         compactionProof = undefined;
+        compactionReferencesExcluded = false;
         break;
       case 'compaction/end':
         compactionAnchor = undefined;
         compactionProof = undefined;
+        compactionReferencesExcluded = false;
         break;
       case 'request/header': {
         const tools = Array.isArray(event.data.header.tools)
@@ -557,7 +581,12 @@ function journal(
       case 'assistant/message': {
         const { message, turn, step } = event.data;
         initialChildMessage = undefined;
-        const source = stepProof ? scopedClaims(stepProof) : exposure;
+        const source =
+          referenceSeen && !stepReferencesExcluded
+            ? false
+            : stepProof
+              ? scopedClaims(stepProof)
+              : exposure;
         lastAssistantSource = source;
         reminderSources.clear();
         outputSources.set(event.seq, {
@@ -583,7 +612,12 @@ function journal(
         break;
       }
       case 'assistant/attempt': {
-        const source = stepProof ? scopedClaims(stepProof) : exposure;
+        const source =
+          referenceSeen && !stepReferencesExcluded
+            ? false
+            : stepProof
+              ? scopedClaims(stepProof)
+              : exposure;
         if (hasStreamedText(event.data.stream))
           outputSources.set(event.seq, {
             source,
@@ -729,6 +763,12 @@ function journal(
       }
       case 'user/message': {
         const { data, seq } = event;
+        if (isRetainedSessionReference(data.source)) {
+          referenceSeen = true;
+          exposure = false;
+          remember(data.id, seq, false);
+          break;
+        }
         if (confirmedReturns.has(data.id)) {
           // A recoverable A4 receipt still identifies the original notice
           // when a DSH migration drops an optional model provenance record.
@@ -778,14 +818,16 @@ function journal(
           remember(data.id, seq, source);
         } else if (data.source?.kind === 'compact-checkpoint') {
           const source =
-            compactionProof &&
-            event.sourceEventSeqs?.some((seq) => seq === compactionAnchor)
-              ? scopedClaims(compactionProof)
-              : event.sourceEventSeqs?.reduce<AccountHistorySource>(
-                  (combined, seq) =>
-                    combineAccountHistory(combined, sources.get(seq)),
-                  undefined,
-                );
+            referenceSeen && !compactionReferencesExcluded
+              ? false
+              : compactionProof &&
+                  event.sourceEventSeqs?.some((seq) => seq === compactionAnchor)
+                ? scopedClaims(compactionProof)
+                : event.sourceEventSeqs?.reduce<AccountHistorySource>(
+                    (combined, seq) =>
+                      combineAccountHistory(combined, sources.get(seq)),
+                    undefined,
+                  );
           remember(data.id, seq, source);
           exposure = combineAccountHistory(exposure, source);
         }
@@ -817,6 +859,7 @@ function journal(
         claims,
         ...(teamTools && { teamTools }),
         ...(subagentTools && { subagentTools }),
+        ...(referenceSeen && { referenceInputsExcluded: true }),
       };
     },
     message: (id: string | undefined) =>

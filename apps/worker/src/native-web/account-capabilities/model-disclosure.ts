@@ -44,6 +44,7 @@ import {
   hasQuestionAnswers,
   hasQuestionBatch,
   hasStreamedText,
+  isRetainedSessionReference,
   isTimedAskUserQuestionSchema,
   pendingQuestion,
   readAccountHistoryRecord,
@@ -73,6 +74,7 @@ function recordedProofSchema(z: typeof Zod) {
     proof: dEntryModelDisclosureProofSchema(z),
     relayInputsChecked: z.literal(true).optional(),
     materialInputsChecked: z.literal(true).optional(),
+    referenceInputsExcluded: z.literal(true).optional(),
   });
 }
 type RecordedProof = Zod.infer<ReturnType<typeof recordedProofSchema>>;
@@ -313,6 +315,7 @@ function historyIndex(
   let initialChildMessage: string | undefined;
   let childInput: AttemptEvidence | undefined;
   let consumedRelays: Evidence | undefined;
+  let referenceSeen = false;
   let outlineTurn: number | undefined;
   let outlineNumber = -1;
   let outlineDraft: number | undefined;
@@ -322,9 +325,11 @@ function historyIndex(
   let compaction: number | undefined;
   let compactionProof: Evidence | undefined;
   let compactionCheckedRelays = false;
+  let compactionReferencesExcluded = false;
   let compactionLogins: readonly string[] | undefined;
   let attemptProof: Evidence | undefined;
   let attemptCheckedRelays = false;
+  let attemptReferencesExcluded = false;
   let activeOpening: string | undefined;
   let attemptMaterial: Evidence | undefined;
   let legacyTurnMaterial: Evidence | undefined;
@@ -344,7 +349,10 @@ function historyIndex(
     const proof = attemptCheckedRelays
       ? attemptProof
       : appendEvidence(attemptProof, relayInputs());
-    return appendEvidence(proof, attemptMaterial ?? legacyTurnMaterial);
+    return appendEvidence(
+      appendEvidence(proof, attemptMaterial ?? legacyTurnMaterial),
+      referenceSeen && !attemptReferencesExcluded ? unconfirmed : undefined,
+    );
   }
   function rememberAdoptedMaterial(message: UserMessage) {
     if (legacyTurnMaterial === unconfirmed) return;
@@ -371,6 +379,7 @@ function historyIndex(
     rememberStepProof();
   }
   function currentCompactionProof() {
+    if (referenceSeen && !compactionReferencesExcluded) return unconfirmed;
     if (compaction === undefined || compactionCheckedRelays)
       return compactionProof;
     const relay = relayInputs();
@@ -449,6 +458,7 @@ function historyIndex(
     message: UserMessage,
   ): AttemptEvidence | undefined {
     const { source } = message;
+    if (isRetainedSessionReference(source)) return { evidence: unconfirmed };
     if (source.kind === 'user-question-reply') {
       const ask = questionCalls.get(source.callId);
       return ask === undefined
@@ -573,6 +583,9 @@ function historyIndex(
     get hasLegacyMaterialInput() {
       return Boolean(legacyTurnMaterial?.length);
     },
+    get hasRetainedSessionReference() {
+      return referenceSeen;
+    },
     liveLogins(seq: number) {
       return liveLoginsBySequence.get(seq)?.logins;
     },
@@ -659,6 +672,7 @@ function historyIndex(
         step = event;
         attemptProof = undefined;
         attemptCheckedRelays = false;
+        attemptReferencesExcluded = false;
         activeOpening = undefined;
         attemptMaterial = undefined;
         rememberStepProof();
@@ -673,6 +687,7 @@ function historyIndex(
         compaction = event.seq;
         compactionProof = undefined;
         compactionCheckedRelays = false;
+        compactionReferencesExcluded = false;
         compactionLogins = undefined;
         return;
       }
@@ -700,6 +715,7 @@ function historyIndex(
           proof,
           relayInputsChecked,
           materialInputsChecked,
+          referenceInputsExcluded,
         } = parsed.data;
         const evidence =
           proof.teamGrantEpoch ||
@@ -712,6 +728,7 @@ function historyIndex(
             : [];
         if (kind === 'compaction' && anchor === compaction) {
           compactionCheckedRelays ||= relayInputsChecked === true;
+          compactionReferencesExcluded ||= referenceInputsExcluded === true;
           compactionProof = appendEvidence(compactionProof, evidence);
           compactionLogins = liveLoginIds;
         } else if (kind === 'assistant' && step && step.seq === anchor) {
@@ -729,11 +746,13 @@ function historyIndex(
             if (opening && opening !== activeOpening) {
               activeOpening = opening;
               attemptMaterial = undefined;
+              attemptReferencesExcluded = false;
             }
             attemptProof = appendEvidence(attemptProof, evidence);
             attemptLogins = liveLoginIds;
           }
           attemptCheckedRelays ||= relayInputsChecked === true;
+          attemptReferencesExcluded ||= referenceInputsExcluded === true;
           rememberStepProof();
           if (opening)
             byAttempt.set(opening, {
@@ -903,6 +922,13 @@ function historyIndex(
         );
       }
       switch (event.type) {
+        case 'session/title': {
+          let proof = parentProof;
+          for (const seq of event.data.messageSeqs ?? [])
+            proof = appendEvidence(proof, bySequence.get(seq));
+          remember(event.seq, proof, parentLogins);
+          break;
+        }
         case 'request/header': {
           const tools = event.data.header.tools;
           timedQuestions =
@@ -1191,6 +1217,12 @@ function historyIndex(
         }
         case 'user/message': {
           const { source, id } = event.data;
+          if (isRetainedSessionReference(source)) {
+            referenceSeen = true;
+            remember(event.seq, unconfirmed);
+            rememberStepProof();
+            break;
+          }
           const relayed = explicitRelay(event.data, event.seq);
           const exactCompaction =
             source.kind === 'compact-checkpoint' &&
@@ -1435,7 +1467,8 @@ export function installModelDisclosureHistory(
         (!session ||
           !(
             liveIndex(session).hasProtectedRelayInput ||
-            liveIndex(session).hasLegacyMaterialInput
+            liveIndex(session).hasLegacyMaterialInput ||
+            liveIndex(session).hasRetainedSessionReference
           ))
       )
         return;
@@ -1472,6 +1505,9 @@ export function installModelDisclosureHistory(
         kind,
         // Older model stamps could predate relay input checks.
         relayInputsChecked: true,
+        ...(liveIndex(session).hasRetainedSessionReference && {
+          referenceInputsExcluded: true as const,
+        }),
         ...(materialInputsChecked && {
           materialInputsChecked: true as const,
         }),

@@ -4,7 +4,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ToolSchema } from '@deepseek-ai/dsh-llm';
 import type SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import type { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
+import type { ToolDefinition, ToolsService } from '@deepseek-ai/dsh-tools';
 
 type Assembly = NonNullable<Parameters<SystemPrompt['assemble']>[0]>;
 type PromptConfig = {
@@ -14,10 +14,13 @@ type PromptConfig = {
 
 const toolDeclarations = new WeakMap<Assembly, readonly ToolSchema[]>();
 const assemblySources = new WeakMap<object, object>();
-const refreshedSteps = new WeakSet<ToolStep>();
+const refreshedSteps = new WeakMap<ToolStep, ToolStep>();
 
-/** Refresh only the approved replacements before the prompt or any tool call
- * leaves assembly. The loop retains the original step handle for execution. */
+export function accountPromptToolStep(step: ToolStep): ToolStep {
+  return refreshedSteps.get(step) ?? step;
+}
+
+/** Capture approved replacements without mutating the original loop step. */
 export function refreshAccountPromptToolStep(
   step: ToolStep,
   definitions: readonly ToolDefinition[],
@@ -33,11 +36,21 @@ export function refreshAccountPromptToolStep(
     { getAll: () => [...declared.values()] },
     step.agent,
   );
-  Object.defineProperties(step, {
-    declarations: { configurable: true, get: () => refreshed.declarations },
-    declares: { configurable: true, value: refreshed.declares.bind(refreshed) },
-  });
-  refreshedSteps.add(step);
+  refreshedSteps.set(step, refreshed);
+}
+
+/** Send the same checked step to the native batch service that runs it. */
+export function accountTools(Native: typeof ToolsService): typeof ToolsService {
+  return class AccountTools extends Native {
+    override execute(input: Parameters<ToolsService['execute']>[0]) {
+      const replacement = input.toolStep && refreshedSteps.get(input.toolStep);
+      return super.execute(
+        replacement && replacement.agent === input.agent
+          ? { ...input, toolStep: replacement }
+          : input,
+      );
+    }
+  };
 }
 
 /** Recover the exact input that entered an active native prompt assembly. */
@@ -135,8 +148,14 @@ export async function apply(
   const sdk = createRequire(
     cli.resolve('@deepseek-ai/dsh-sdk-minimal/package.json'),
   );
-  const { default: Native } = (await import(
-    pathToFileURL(sdk.resolve('@deepseek-ai/dsh-system-prompt')).href
-  )) as { default: typeof SystemPrompt };
-  await ctx.plugin(accountSystemPrompt(Native), config.prompt).await();
+  const [{ default: Prompt }, { default: Tools }] = await Promise.all([
+    import(
+      pathToFileURL(sdk.resolve('@deepseek-ai/dsh-system-prompt')).href
+    ) as Promise<{ default: typeof SystemPrompt }>,
+    import(
+      pathToFileURL(sdk.resolve('@deepseek-ai/dsh-tools')).href
+    ) as Promise<{ default: typeof ToolsService }>,
+  ]);
+  await ctx.plugin(accountSystemPrompt(Prompt), config.prompt).await();
+  await ctx.plugin(accountTools(Tools), {}).await();
 }

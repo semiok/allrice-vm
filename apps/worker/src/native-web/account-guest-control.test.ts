@@ -669,7 +669,6 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
       })
       .await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {}).await();
     await ctx.plugin(NativeTools).await();
     vi.spyOn(ctx.sessionProjections, 'stateOf').mockReturnValue(
       binding.preset.agentPreset,
@@ -891,7 +890,6 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
       })
       .await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {}).await();
     await ctx.plugin(NativeTools).await();
     const services = {
       workspaceRegistry: { list: () => [] },
@@ -3087,7 +3085,6 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
       })
       .await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {}).await();
     await ctx.plugin(NativeTools).await();
     vi.spyOn(ctx.sessionProjections, 'stateOf').mockReturnValue(
       binding.preset.agentPreset,

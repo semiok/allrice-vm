@@ -8,7 +8,7 @@
 
 宿主多路由沿用同一适配条目。普通会话通过原生 `agent/request`，维护任务通过原生标题和压缩预设在准备请求前选路。宿主按组织、人和已核原生调用决定获批 provider/model，继续使用统一计量及撤权。宿主按模型能力启用 OpenAI 或 DeepSeek Responses 的托管 Search，公开 DSH 预设关闭独立 Search 并保留 Fetch。没有新增 Guest 帧或模型任务状态机。
 
-MET-309 将同一模型披露门卫适配到 RC.4。DSH 在异步提示词检查前固定 `ToolStep`，继续负责工具身份、系统消息和 Session 写入。账号 profile 在 `apps/worker/src/native-web/account-system-prompt.ts` 复用公开 `SystemPrompt` 服务，在组装结果中发布经过核权的声明。执行和模型发送仍各自检查当前授权。黄金回放覆盖团队返回、工具身份和撤权后的披露。上游提供可在声明提交前异步核权的公开接缝后，删除这一适配。
+MET-309 在账号 profile 通过公开的 `SystemPrompt` 与 `ToolsService` 适配 RC.4 的工具声明和执行。原生 Loop 在异步检查前捕获 `ToolStep`。若租约检查期间，Team 或职业工具发生已授权的恢复或轮换，公开的 `ToolStep.capture()` 创建新的声明快照。公开的 `ToolsService.execute()` 用同一个快照运行对应批次。原生批次继续检查对象身份，AllRice 在模型发送和工具执行前复核当时的授权。上游提供捕获前异步核权的公开接缝后，删除这一适配。
 
 DSH 不拥有 SaaS 当前本人/企业、受管VM instance/epoch、员工release、原生根/子会话与Run/call归属，也不证明每次HTTP retry/授权刷新或跨gateway的每人8路。AllRice在host-only上下文参数位置核现权；消息/header不能选择owner。宿主逐fetch记录实际响应及独立usage；redirect不跟随，缺usage为null；provider最终合成0不能成为计费。账本只单向输出既有RuntimeRunUsage，不添加价格、套餐、余额或第二个扣费权威。
 

@@ -1,5 +1,6 @@
 import { isLiveDirectSubagent } from './account-capabilities/subagent-policy.js';
 import {
+  accountPromptToolStep,
   admitAccountPromptTools,
   refreshAccountPromptToolStep,
 } from './account-system-prompt.js';
@@ -93,6 +94,7 @@ import {
   accountHistoryCovers,
   accountTeamToolHistory,
   combineAccountHistory,
+  isRetainedSessionReference,
   observeAccountTeamHistory,
   type ReadRelayModelDisclosure,
   accountHistoryCheckpoint,
@@ -1320,7 +1322,7 @@ export function installAccountEmployeeToolGuard(
       }
       const declared =
         context.toolStep?.agent === agent
-          ? context.toolStep.declarations
+          ? accountPromptToolStep(context.toolStep).declarations
           : !context.toolStep && scope === agent
             ? ctx.tools.getAll(agent)
             : [];
@@ -2193,6 +2195,12 @@ export function installAccountEmployeeToolGuard(
         !humanCompaction &&
         (turn !== 'human' || request.purpose === 'session-title'));
     const original = request;
+    const messagesWithoutReferences = request.messages.filter(
+      (message) =>
+        message.role !== 'user' || !isRetainedSessionReference(message.source),
+    );
+    if (messagesWithoutReferences.length !== request.messages.length)
+      request = { ...request, messages: messagesWithoutReferences };
     if (!request.purpose) {
       if (
         agent &&
@@ -2217,6 +2225,11 @@ export function installAccountEmployeeToolGuard(
       )
         ? (await inspectNativeSession(ctx, request.sessionId, signal))?.events
         : undefined);
+    const needsReferenceProjection = events?.some(
+      (event) =>
+        event.type === 'user/message' &&
+        isRetainedSessionReference(event.data.source),
+    );
     if (request.signal) protectedMaterialDispatches.delete(request.signal);
     const projectHistory =
       !options.brandMedia && input && options.joinContextSections
@@ -2349,10 +2362,12 @@ export function installAccountEmployeeToolGuard(
         ) ?? outgoing
       );
     }
-    if (!join || (!options.antCollab && !options.subagents))
+    if (!join || (!options.antCollab && !options.subagents)) {
+      if (needsReferenceProjection) throw Error(unavailable);
       return request === original && !agent
         ? undefined
         : { request, completeRequest, projectHistory };
+    }
     if (request.signal && !request.purpose)
       subagentDispatches.delete(request.signal);
     const dispatch =
@@ -2440,6 +2455,7 @@ export function installAccountEmployeeToolGuard(
       readTeamHistory && request.sessionId
         ? await readTeamHistory(request.sessionId, session, signal)
         : undefined;
+    if (needsReferenceProjection && !history) throw Error(unavailable);
     const compactionAgent =
       !special && request.purpose === 'compaction' ? agent : undefined;
     const parentId = agent?.session.header.parentSession;
