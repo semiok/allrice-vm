@@ -3560,9 +3560,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         { ...hostKey, nativeSessionId: id },
                         tx,
                       );
-                      if (!origin || origin.binding.parentNativeSessionId)
+                      if (
+                        !origin ||
+                        origin.binding.parentNativeSessionId !== null
+                      )
                         throw new DataAccessError('authorization_denied');
-                      await assertDEntryA2WriteOpen(tx, origin.session);
+                      await assertDEntryA2WriteOpen(tx, origin.binding);
                     });
                     signal.throwIfAborted();
                   },
