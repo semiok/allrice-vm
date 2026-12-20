@@ -11165,8 +11165,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await backToSaved();
 
           // The mounted blank Session exposes the same exact retirement as
-          // the local draft. Lose the first write before Worker admission.
+          // the local draft. Use a native blank that never received the sidebar
+          // test's synthetic status events, and lose the first write pre-intake.
           const beforeUnrecorded = page.url();
+          const retirement = await addFixtureRoot(
+            created,
+            async () =>
+              (
+                await createChatSession(
+                  context,
+                  {
+                    workspaceId,
+                    employeeInstanceId,
+                    title: dEntryNewSessionTitle,
+                  },
+                  { executionGeneration: '4.0' },
+                )
+              ).id,
+          );
+          await publishFixtureDirectory(browserDirectory());
+          await page.waitForFunction(
+            (id) =>
+              window.__ALLRICE_ACCOUNT_WORKBENCH__
+                ?.getDirectory()
+                ?.roots.some(({ target }) => target.threadId === id),
+            retirement.threadId,
+          );
+          const retirementUrl = new URL(beforeUnrecorded);
+          retirementUrl.searchParams.set('threadId', retirement.threadId);
           const unrecordedStarted = Promise.withResolvers<string>();
           let unrecordedRequest: string | undefined;
           let canReadRetirement = false;
@@ -11174,7 +11200,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const data = route.request().postDataJSON();
             if (data?.endpoint !== 'session/prompt') return route.fallback();
             const { request } = JSON.parse(data.envelope).payload.args;
-            if (request.sessionId !== blank.nativeSessionId)
+            if (request.sessionId !== retirement.nativeSessionId)
               return route.fallback();
             if (data.promptReceipt) {
               expect(request.requestId).toBe(unrecordedRequest);
@@ -11192,15 +11218,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const url = new URL(reply.url());
               return (
                 url.pathname === '/api/v1/me/native-task-queue' &&
-                url.searchParams.get('threadId') === blank.threadId &&
+                url.searchParams.get('threadId') === retirement.threadId &&
                 !url.searchParams.has('requestId') &&
                 reply.status() === 200
               );
             });
-            await navigateTo(blankUrl.href);
-            await waitForFocusedRoot(blank);
+            await navigateTo(retirementUrl.href);
+            await waitForFocusedRoot(retirement);
             await (await blankQueue).finished();
-            await editor(blank).fill('撤销这条还未受理的首问。');
+            await editor(retirement).fill('撤销这条还未受理的首问。');
             await page
               .getByRole('button', { name: '发送消息', exact: true })
               .click();
@@ -11211,7 +11237,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const retire = page
               .locator('[data-allrice-first-prompt="checking"]')
               .getByRole('button', { name: '撤销尚未受理的提交', exact: true });
-            await retire.waitFor({ timeout: 12_000 });
+            await retire.waitFor({ timeout: 12_000 }).catch(async (cause) => {
+              const observed = await page.evaluate(
+                ({ threadId, nativeSessionId }) => {
+                  const account = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+                  const root = account
+                    ?.getDirectory()
+                    ?.roots.find(({ target }) => target.threadId === threadId);
+                  const prompt = root && account?.firstPrompt?.read(root);
+                  return {
+                    phase: prompt?.phase,
+                    sidebar: window.__a6Observed?.inspectSidebar(
+                      threadId,
+                      nativeSessionId,
+                    ),
+                  };
+                },
+                retirement,
+              );
+              throw Error(JSON.stringify(observed), { cause });
+            });
             expect(
               await db`select id from allrice_d_entry_task_queue where request_id=${requestId}`,
             ).toEqual([]);
@@ -11233,7 +11278,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ).toEqual([
               { state: 'cancelled', native_prompt_not_accepted: true },
             ]);
-            await expect.poll(() => editor(blank).isEditable()).toBe(true);
+            await expect.poll(() => editor(retirement).isEditable()).toBe(true);
           } finally {
             await page.unroute(teamRpcUrl, unrecorded);
           }
