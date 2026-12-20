@@ -3033,6 +3033,7 @@ export function createProductionAccountCarrier(
                     checked?.resource.proof ??
                     (await pin(context, streamRoot, child, socket.publication));
                   const teamPublication = checked?.resource.teamPublication;
+                  const directSubagentIds = checked?.resource.directSubagentIds;
                   if (socket.publication)
                     source = teamPublication
                       ? teamPublication.sources
@@ -3041,6 +3042,7 @@ export function createProductionAccountCarrier(
                             ...rootSource(streamRoot),
                             employeeVersionId: facts.identity.employeeVersionId,
                             employeeRevision: facts.identity.employeeRevision,
+                            ...(directSubagentIds && { directSubagentIds }),
                           },
                         ];
                   using team = checked?.resource.teamSource

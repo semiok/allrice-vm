@@ -200,7 +200,78 @@ export function readDEntryBacklogWakeBatch(
     cross join lateral (
       select q.position, q.workspace_id as "workspaceId", q.employee_instance_id as "employeeInstanceId",
         q.thread_id as "threadId", q.login_session_id as "loginSessionId"
-      from allrice_d_entry_task_queue q
+      from (
+        select active.person_id,active.organization_id,active.position,active.workspace_id,
+          active.employee_instance_id,active.thread_id,active.login_session_id
+        from allrice_d_entry_task_queue active
+        where active.person_id=vm.person_id and active.organization_id=vm.organization_id
+          and active.vm_id=vm.vm_id and active.source in ('prompt','delegation')
+          and active.state in ('queued','reserved','dispatching','running','recovering','uncertain')
+          and (active.state<>'queued' or active.eligible_at<=statement_timestamp())
+        union all
+        select distinct lead.person_id,lead.organization_id,lead.position,lead.workspace_id,
+          lead.employee_instance_id,lead.thread_id,lead.login_session_id
+        from lateral (
+          select candidate.* from allrice_d_entry_task_queue candidate
+          where candidate.person_id=vm.person_id and candidate.organization_id=vm.organization_id
+            and candidate.vm_id=vm.vm_id and candidate.source='delegation'
+            and candidate.state in ('succeeded','failed','cancelled')
+            and candidate.input ? 'teamReturnAuthorization'
+            and candidate.input->>'teamReturnToLead' is distinct from 'true'
+            and not exists (
+              select 1 from allrice_d_entry_task_queue delivered
+              where delivered.person_id=candidate.person_id and delivered.organization_id=candidate.organization_id
+                and delivered.vm_id=candidate.vm_id and delivered.source='delegation'
+                and delivered.input->'delegation'->>'runId'=candidate.input->'delegation'->>'runId'
+                and delivered.input->>'teamReturnToLead'='true')
+          -- Discard historical deliveries before looking up their Leads.
+          offset 0
+        ) member
+        cross join lateral (
+          select q.*
+          from allrice_d_entry_task_queue q
+          where q.person_id=member.person_id and q.organization_id=member.organization_id
+            and q.vm_id=member.vm_id and q.source='prompt'
+            and q.state in ('succeeded','failed') and q.native_message_id is not null
+            and q.input->>'teamReturnDismissed' is distinct from 'true'
+            and q.id::text=member.input->'delegation'->>'runId'
+            and q.native_session_id=member.input->'delegation'->>'nativeSessionId'
+            and q.login_session_id=member.login_session_id
+            and q.employee_instance_id<>member.employee_instance_id
+            and (q.state='succeeded' or exists (
+              select 1 from allrice_runs r where r.id=q.id and r.state='failed'
+                and r.owner_id=q.person_id and r.organization_id=q.organization_id
+                and r.workspace_id=q.workspace_id))
+          -- Drive terminal demand from a member, with an indexed exact look-up
+          -- of its Lead. Completed ordinary prompts cannot seed this branch.
+          offset 0
+        ) lead
+        where (
+            (member.input->'teamReturnAuthorization'->>'kind'='built-in'
+              and not (lead.input ? 'admittedTeamIntent')
+              and lead.input->'builtInDelegation' @> jsonb_build_object(
+                'kind','built-in','taskId',lead.id,'requestId',lead.request_id,
+                'loginSessionId',lead.login_session_id,'binding',jsonb_build_object(
+                  'personId',lead.person_id,'organizationId',lead.organization_id,
+                  'workspaceId',lead.workspace_id,'employeeInstanceId',lead.employee_instance_id,
+                  'threadId',lead.thread_id,'vmId',lead.vm_id,
+                  'nativeSessionId',lead.native_session_id,'parentNativeSessionId',null)))
+            or (not (lead.input ? 'builtInDelegation')
+              and member.input->'teamReturnAuthorization'->>'kind' is distinct from 'built-in'
+              and (not (lead.input ? 'admittedTeamIntent') or (
+                lead.input->'admittedTeamIntent'->>'enabled'='true'
+                and lead.input->'admittedTeamIntent'->>'rootSessionId'=lead.native_session_id
+                and lead.input->'admittedTeamIntent'->>'grantEpoch'=member.input->'teamReturnAuthorization'->>'grantEpoch'
+                and lead.input->'admittedTeamIntent'->>'preferenceRevision'=member.input->'teamReturnAuthorization'->>'preferenceRevision'))
+              and exists (select 1 from allrice_settings plugin
+                where plugin.scope_type='user' and plugin.scope_id=lead.person_id
+                  and plugin.key=${'vocational.plugin.' + teamTaskPlugin.id + ':'} || lead.organization_id::text
+                  and plugin.value->>'installed'='true'
+                  and plugin.value->'grants' @> jsonb_build_array(jsonb_build_object(
+                    'workspaceId',lead.workspace_id,'employeeInstanceId',lead.employee_instance_id,
+                    'epoch',member.input->'teamReturnAuthorization'->>'grantEpoch'))))
+          )
+      ) q
       join allrice_sessions login on login.id=q.login_session_id and login.user_id=q.person_id
         and login.revoked_at is null and login.expires_at>statement_timestamp()
       join allrice_chat_sessions thread on thread.id=q.thread_id and thread.owner_id=q.person_id
@@ -215,62 +286,12 @@ export function readDEntryBacklogWakeBatch(
       join allrice_organizations org on org.id=q.organization_id and org.archived_at is null
       join allrice_workspaces workspace on workspace.id=q.workspace_id
         and workspace.organization_id=q.organization_id and workspace.archived_at is null
-      where q.person_id=vm.person_id and q.organization_id=vm.organization_id and q.vm_id=vm.vm_id
-        and q.source in ('prompt','delegation')
-        and (${after?.personId ?? null}::uuid is null or
+      where (${after?.personId ?? null}::uuid is null or
           (q.person_id,q.position)>(${after?.personId ?? null}::uuid,${after?.position ?? null}::bigint))
         and exists (select 1 from allrice_memberships membership
           where membership.user_id=q.person_id and membership.organization_id=q.organization_id
             and membership.active and membership.role in ('admin','member')
             and (membership.workspace_id is null or membership.workspace_id=q.workspace_id))
-        and ((q.state='queued' and q.eligible_at<=statement_timestamp())
-          or q.state in ('reserved','dispatching','running','recovering','uncertain')
-          or (q.source='prompt' and (q.state='succeeded' or (q.state='failed' and exists (
-              select 1 from allrice_runs r where r.id=q.id and r.state='failed'
-                and r.owner_id=q.person_id and r.organization_id=q.organization_id
-                and r.workspace_id=q.workspace_id)))
-            and q.native_message_id is not null
-            and q.input->>'teamReturnDismissed' is distinct from 'true'
-            and exists (select 1 from allrice_d_entry_task_queue member
-              where member.person_id=q.person_id and member.organization_id=q.organization_id
-                and member.vm_id=q.vm_id and member.source='delegation'
-                and member.employee_instance_id<>q.employee_instance_id
-                and member.login_session_id=q.login_session_id
-                and member.state in ('succeeded','failed','cancelled')
-                and member.input->'delegation'->>'runId'=q.id::text
-                and member.input->'delegation'->>'nativeSessionId'=q.native_session_id
-                and member.input ? 'teamReturnAuthorization'
-                and member.input->>'teamReturnToLead' is distinct from 'true'
-                and (
-                  (member.input->'teamReturnAuthorization'->>'kind'='built-in'
-                    and not (q.input ? 'admittedTeamIntent')
-                    and q.input->'builtInDelegation' @> jsonb_build_object(
-                      'kind','built-in','taskId',q.id,'requestId',q.request_id,
-                      'loginSessionId',q.login_session_id,'binding',jsonb_build_object(
-                        'personId',q.person_id,'organizationId',q.organization_id,
-                        'workspaceId',q.workspace_id,'employeeInstanceId',q.employee_instance_id,
-                        'threadId',q.thread_id,'vmId',q.vm_id,
-                        'nativeSessionId',q.native_session_id,'parentNativeSessionId',null)))
-                  or (not (q.input ? 'builtInDelegation')
-                    and member.input->'teamReturnAuthorization'->>'kind' is distinct from 'built-in'
-                    and (not (q.input ? 'admittedTeamIntent') or (
-                      q.input->'admittedTeamIntent'->>'enabled'='true'
-                      and q.input->'admittedTeamIntent'->>'rootSessionId'=q.native_session_id
-                      and q.input->'admittedTeamIntent'->>'grantEpoch'=member.input->'teamReturnAuthorization'->>'grantEpoch'
-                      and q.input->'admittedTeamIntent'->>'preferenceRevision'=member.input->'teamReturnAuthorization'->>'preferenceRevision'))
-                    and exists (select 1 from allrice_settings plugin
-                      where plugin.scope_type='user' and plugin.scope_id=q.person_id
-                        and plugin.key=${'vocational.plugin.' + teamTaskPlugin.id + ':'} || q.organization_id::text
-                        and plugin.value->>'installed'='true'
-                        and plugin.value->'grants' @> jsonb_build_array(jsonb_build_object(
-                          'workspaceId',q.workspace_id,'employeeInstanceId',q.employee_instance_id,
-                          'epoch',member.input->'teamReturnAuthorization'->>'grantEpoch'))))
-                ))
-            and not exists (select 1 from allrice_d_entry_task_queue delivered
-              where delivered.person_id=q.person_id and delivered.organization_id=q.organization_id
-                and delivered.vm_id=q.vm_id and delivered.source='delegation'
-                and delivered.input->'delegation'->>'runId'=q.id::text
-                and delivered.input->>'teamReturnToLead'='true')))
       order by q.position limit 16
     ) demand
     where (${after?.personId ?? null}::uuid is null or vm.person_id>=${after?.personId ?? null}::uuid)

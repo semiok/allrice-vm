@@ -744,6 +744,95 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
     }
   });
 
+  it('lets cancellation take Quota while delegation waits on an issuer employee mutation', async () => {
+    const a = await setupAccount();
+    const lead = await a.createThread('lead');
+    const recipient = await a.createThread('colleague');
+    const issuer = await a.startRunningIssuer(lead);
+    const queuedRequest = randomUUID();
+    const cancellable = await a.queue.enqueuePrompt(
+      a.context,
+      recipient,
+      {
+        requestId: queuedRequest,
+        input: a.promptInput(
+          recipient.nativeSessionId,
+          queuedRequest,
+          '待取消',
+        ),
+      },
+      AbortSignal.timeout(5_000),
+    );
+    const quotaBefore = await a.readQuota();
+    const mutationDb = createDedicatedDatabase(a.db);
+    const delegationDb = createDedicatedDatabase(a.db);
+    const cancelDb = createDedicatedDatabase(a.db);
+    const mutationLocked = deferred();
+    const commitMutation = deferred();
+    const issuerLocated = wrapDbWithQueryPause(delegationDb, (sql) =>
+      sql.includes('select login_session_id from allrice_d_entry_task_queue'),
+    );
+    const mutation = mutationDb.begin(async (tx) => {
+      await tx`update allrice_employee_instances set archived_at=clock_timestamp()
+        where id=${lead.employeeInstanceId}`;
+      mutationLocked.resolve();
+      await commitMutation.promise;
+    });
+    const requestId = randomUUID();
+    const submission = {
+      requestId,
+      input: {
+        ...a.promptInput(recipient.nativeSessionId, requestId, '待授权委派'),
+        delegation: {
+          runId: issuer.id,
+          nativeSessionId: lead.nativeSessionId,
+          callId: randomUUID(),
+        },
+      },
+    };
+    const queueFor = (db: Sql) =>
+      createDEntryTaskQueue(db, createDEntryAccountHostStore(db));
+    let delegation: Promise<unknown> | undefined;
+    try {
+      await raceEnter(mutationLocked.promise, mutation, 'employee write');
+      delegation = queueFor(issuerLocated.db).enqueueDelegation(
+        a.host,
+        recipient,
+        submission,
+        AbortSignal.timeout(5_000),
+      );
+      await raceEnter(issuerLocated.entered, delegation, 'issuer lookup');
+      await expect(
+        queueFor(cancelDb).cancel(a.context, cancellable.id),
+      ).resolves.toBe('cancelled');
+      issuerLocated.release();
+      await expect(delegation).rejects.toMatchObject({ code: '55P03' });
+      commitMutation.resolve();
+      await mutation;
+      await expect(
+        a.queue.enqueueDelegation(
+          a.host,
+          recipient,
+          submission,
+          AbortSignal.timeout(5_000),
+        ),
+      ).rejects.toThrow();
+      expect(await a.readQuota()).toEqual(quotaBefore);
+      expect(
+        await a.db`select id from allrice_d_entry_task_queue where request_id=${requestId}`,
+      ).toEqual([]);
+    } finally {
+      issuerLocated.release();
+      commitMutation.resolve();
+      await Promise.allSettled([mutation, delegation]);
+      await Promise.all(
+        [mutationDb, delegationDb, cancelDb].map((db) =>
+          db.end({ timeout: 5 }),
+        ),
+      );
+    }
+  }, 30_000);
+
   it('linearizes enqueueDelegation x editQueued without 40P01 in both lock arrival orders', async () => {
     const a = await setupAccount();
     const lead = await a.createThread('lead');

@@ -1,5 +1,9 @@
 import { brandMediaPluginPublished } from '@allrice/contracts';
-import { nativeScopedModelPatches } from './model-task-presets.js';
+import { employeeMemoryPersonaGuidance } from '@allrice/contracts/native-runtime';
+import {
+  nativeAccountCompactionPlugins,
+  nativeScopedModelPatches,
+} from './model-task-presets.js';
 import type { ModelRouteKey, ScopedModelRule } from '@allrice/model-gateway';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -278,6 +282,7 @@ export async function prepareNativeWebLaunch(
   );
   const modelOwner = `${directory}/owner-with-model.mjs`;
   const accountModelDefault = `${directory}/account-model-default.mjs`;
+  const accountCompaction = `${directory}/account-compaction.mjs`;
   const searchPlugin = `${directory}/allrice-managed-web-search.mjs`;
   const searchSource = modelAdapter
     ? await readFile(
@@ -311,6 +316,8 @@ export async function prepareNativeWebLaunch(
       },
     },
   ];
+  const managedPersona =
+    config.employeeInstructions !== undefined || config.account !== undefined;
   const goalEnabled = config.account?.goalEnabled === true;
   let accountEntry;
   if (config.account) {
@@ -342,7 +349,17 @@ export async function prepareNativeWebLaunch(
           brandMedia: (await import('./account-brand-media-descriptor.js'))
             .accountBrandMediaDescriptor,
         }),
-        plugins: standard.config.plugins,
+        plugins: [
+          ...nativeAccountCompactionPlugins(
+            standard.config.plugins,
+            accountCompaction,
+          ),
+          {
+            id: 'allrice-employee-persona-guidance',
+            name: `file://${accountModules}/account-system-prompt.js`,
+            config: { employeePersonaGuidance: employeeMemoryPersonaGuidance },
+          },
+        ],
         cliPath: config.cliPath,
         reverseOrigin: modelAdapter.origin,
         ...(modelAdapter.webSearchEnabled && { webSearchEnabled: true }),
@@ -372,7 +389,21 @@ export async function prepareNativeWebLaunch(
     auth,
     files: Object.freeze([
       ...(config.account
-        ? await readStageAAccountGuestFiles(accountModules)
+        ? [
+            ...(await readStageAAccountGuestFiles(accountModules)),
+            {
+              path: accountCompaction,
+              mode: 0o600,
+              contents: `import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { accountCompactionEngine } from './native-compaction.mjs';
+const cli = createRequire(${JSON.stringify(config.cliPath)});
+const require = createRequire(cli.resolve('@deepseek-ai/dsh-web-app/package.json'));
+const { default: BasicCompaction } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-compaction-basic')).href);
+export default accountCompactionEngine(BasicCompaction);
+`,
+            },
+          ]
         : []),
       { path: plugin, contents: ownerSource, mode: 0o600 },
       ...(config.employeeInstructions !== undefined
@@ -458,20 +489,19 @@ export async function apply(ctx, { cliPath, ...selection }) {
                       name: `file://${accountModules}/account-system-prompt.js`,
                       config: {
                         cliPath: config.cliPath,
-                        prompt:
-                          config.employeeInstructions === undefined
-                            ? {}
-                            : {
-                                includeHarnessIdentity: false,
-                                personaPrefix: '',
-                              },
+                        prompt: managedPersona
+                          ? {
+                              includeHarnessIdentity: false,
+                              personaPrefix: '',
+                            }
+                          : {},
                       },
                     },
                   ],
                 },
               ]
             : []),
-          ...(config.employeeInstructions !== undefined
+          ...(managedPersona
             ? [
                 ...(!config.account
                   ? [
@@ -493,7 +523,7 @@ export async function apply(ctx, { cliPath, ...selection }) {
             config: {
               openBrowser: false,
               publicUrl: publicUrl.href,
-              surfaceContext: config.employeeInstructions === undefined,
+              surfaceContext: !managedPersona,
               printUrl: false,
             },
           },

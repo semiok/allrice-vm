@@ -25,6 +25,7 @@ import {
   DEntryA2WriteFrozenError,
   assertDEntryA2WriteOpen,
   assertDEntryAccountHostWriter,
+  databaseErrorCode,
   dEntryDelegationDeliveryIds,
   currentDEntryDelegationEvidence,
   dEntryTeamReturnContext,
@@ -63,6 +64,42 @@ import type { AccountHostInbox } from './inbox.js';
 import { denied, unavailable, type Entry } from './state.js';
 import { noteAccountTeamRosterVerified } from './team-lease.js';
 import { accountDelegationBatchLimit } from './wire.js';
+
+export class AccountDelegationAdmissionRetry extends Error {
+  constructor(cause: unknown) {
+    super('Delegation admission rolled back before enqueue', {
+      cause,
+    });
+  }
+}
+
+function admissionLockRolledBack(error: unknown): boolean {
+  const seen = new Set<object>();
+  while (error && typeof error === 'object' && !seen.has(error)) {
+    if (
+      error instanceof DataAccessError ||
+      error instanceof TeamTaskPluginConflict
+    )
+      return false;
+    if ('code' in error && typeof error.code === 'string')
+      return ['40P01', '55P03', '40001', '57014'].includes(
+        databaseErrorCode(error) ?? '',
+      );
+    seen.add(error);
+    error = 'cause' in error ? error.cause : undefined;
+  }
+  return false;
+}
+
+function rethrowDelegationAdmission(
+  error: unknown,
+  signal: AbortSignal,
+): never {
+  signal.throwIfAborted();
+  if (admissionLockRolledBack(error))
+    throw new AccountDelegationAdmissionRetry(error);
+  throw error;
+}
 
 export function lockAccountTeamDelegationSender(
   tx: EmployeeInboxTransaction,
@@ -188,6 +225,15 @@ export function withAccountTeamDelegationAuthority<T>(
       await tx`set local lock_timeout = '500ms'`;
       await tx`set local statement_timeout = '1500ms'`;
       await assertDEntryAccountHostWriter(tx, host, true);
+      const [located] = await tx<{ id: string }[]>`
+        select id from allrice_d_entry_task_queue
+        where person_id=${host.personId} and organization_id=${host.organizationId}
+          and vm_id=${host.vmId} and native_session_id=${id} and source='prompt'
+          and native_message_id=${messageId}
+          and state='running' and claim_generation=${host.generation}`;
+      if (!located) throw denied();
+      const proof = { runId: located.id, nativeSessionId: id, callId };
+      const current = await requireDEntryDelegationIssuer(tx, host, proof);
       const [running] = await tx<
         {
           id: string;
@@ -197,11 +243,7 @@ export function withAccountTeamDelegationAuthority<T>(
         }[]
       >`
         select id,input,request_id as "requestId",login_session_id as "loginSessionId" from allrice_d_entry_task_queue
-        where person_id=${host.personId} and organization_id=${host.organizationId}
-          and vm_id=${host.vmId} and native_session_id=${id} and source='prompt'
-          and native_message_id=${messageId}
-          and state='running' and claim_generation=${host.generation}
-        for share`;
+        where id=${located.id} and native_message_id=${messageId}`;
       if (!running) throw denied();
       const intent = readDEntryAdmittedTeamIntent(running.input, id);
       if (
@@ -211,8 +253,6 @@ export function withAccountTeamDelegationAuthority<T>(
           intent.preferenceRevision !== preferenceRevision)
       )
         throw denied();
-      const proof = { runId: running.id, nativeSessionId: id, callId };
-      const current = await requireDEntryDelegationIssuer(tx, host, proof);
       const issuerLoginId = current.context.sessionId;
       if (!issuerLoginId || issuerLoginId !== running.loginSessionId)
         throw denied();
@@ -225,6 +265,7 @@ export function withAccountTeamDelegationAuthority<T>(
       });
       return { ...current, proof, issuerLoginId, intent, builtIn };
     })
+    .catch((error: unknown) => rethrowDelegationAdmission(error, signal))
     .then(async (issuer) => {
       if (issuer.builtIn || issuer.intent)
         return issue(issuer, (tx, binding, pinnedHost) =>
@@ -978,11 +1019,10 @@ export function runAccountTeamDelegation(
         operationId,
         signal,
         async (tx) => {
-          // Acquire Host before Queue so thread open follows canonical VM -> Host -> Queue order.
           await assertDEntryAccountHostWriter(tx, host, true);
           await lockSender(tx, signal);
         },
-      );
+      ).catch((error: unknown) => rethrowDelegationAdmission(error, signal));
       const identity = await requireDEntryNativeIdentity(context, selection);
       const nativeWorkspaceId = await receiver.enrollEmployee(
         context,

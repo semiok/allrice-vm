@@ -493,10 +493,12 @@ export function createIntakeMethods(
       tx: TransactionSql,
       binding: DEntryEmployeeSessionBinding,
       requestId: string,
-    ) => Promise<string | null>,
+    ) => Promise<{
+      loginSessionId: string | null;
+      recheckIssuer?: () => Promise<void>;
+    }>,
     signal: AbortSignal,
     teamReturn?: { host: DEntryTaskHost; builtInLeadId?: string },
-    quotaLocked = false,
     guardFirstPrompt = false,
     admittedTeamIntent?: DEntryAdmittedTeamIntent,
     draft?: DraftAdmission,
@@ -517,6 +519,10 @@ export function createIntakeMethods(
     )
       return deny();
     return transaction(async (tx) => {
+      if (source === 'delegation') {
+        await tx`set local lock_timeout = '500ms'`;
+        await tx`set local statement_timeout = '1500ms'`;
+      }
       if (options.requireCutover) {
         const { assertDEntryCutoverAdmission } =
           await import('../d-entry-account-cutover.ts');
@@ -528,7 +534,12 @@ export function createIntakeMethods(
       if (!origin || origin.binding.parentNativeSessionId !== null)
         return deny();
       const binding = origin.binding;
-      const login = await authorize(tx, binding, input.requestId);
+      // Team returns pin the disclosed members before taking VM and Host,
+      // so a busy member session cannot stall unrelated work on the account.
+      const submissionAuthority =
+        source !== 'delegation' || teamReturn
+          ? await authorize(tx, binding, input.requestId)
+          : undefined;
       // Ordered against publication of the physical idle-stop owner. A task
       // that commits first is seen by the stop guard. A later submit retries
       // the same request after the lifecycle owner leaves.
@@ -538,6 +549,8 @@ export function createIntakeMethods(
           and disk_retained and phase<>'deleted' for share`;
       if (!vm) return deny();
       if (vm.lease_owner !== null) throw Error('D_ENTRY_TASK_VM_TRANSITION');
+      const { loginSessionId: login, recheckIssuer } =
+        submissionAuthority ?? (await authorize(tx, binding, input.requestId));
       const [available] = await tx`select s.id from allrice_chat_sessions s
         join allrice_employee_instances e on e.id=s.employee_instance_id
         where s.id=${binding.threadId} and s.organization_id=${binding.organizationId}
@@ -578,7 +591,10 @@ export function createIntakeMethods(
       const stored =
         source === 'prompt' && !draft ? await priorPrompt() : undefined;
       if (stored) return stored;
-      if (!quotaLocked) {
+      if (recheckIssuer) {
+        if ((await lockQuota(tx, binding.personId)) === null) return deny();
+        await recheckIssuer();
+      } else {
         await tx`insert into allrice_d_entry_task_quotas(person_id)
           values (${binding.personId}) on conflict (person_id) do nothing`;
       }
@@ -851,11 +867,10 @@ export function createIntakeMethods(
             tx,
           );
           await authorizeBrandMedia?.(tx, binding);
-          return context.sessionId;
+          return { loginSessionId: context.sessionId };
         },
         signal,
         undefined,
-        false,
         promptOptions?.guardFirstPrompt,
         promptOptions?.admittedTeamIntent,
         promptOptions?.draft,
@@ -880,39 +895,35 @@ export function createIntakeMethods(
         async (tx, binding) => {
           const [
             { assertDEntryAccountHostWriter },
-            { requireDEntryDelegationIssuer },
-            { getEmployeeInstance },
+            { prepareDEntryDelegationIssuer },
           ] = await Promise.all([
             import('../d-entry-account-host.ts'),
             import('../d-entry-delegation.ts'),
-            import('../employees/employee-instances.ts'),
           ]);
-          await assertDEntryAccountHostWriter(tx, host, options.requireCutover);
           if (
             binding.vmId !== host.vmId ||
             binding.organizationId !== host.organizationId ||
             binding.personId !== host.personId
           )
             return deny();
-          // Acquire the account quota lock before locking the issuing queue row
-          // so delegation admission follows VM -> Host -> Quotas -> Queue.
-          if ((await lockQuota(tx, host.personId)) === null) return deny();
-          const issuer = await requireDEntryDelegationIssuer(tx, host, origin);
-          await authorizeIssuer?.(tx, issuer.binding);
-          if (binding.employeeInstanceId === issuer.binding.employeeInstanceId)
-            return deny();
-          const context = {
-            ...issuer.context,
-            workspaceId: binding.workspaceId,
+          await assertDEntryAccountHostWriter(tx, host, options.requireCutover);
+          const issuer = await prepareDEntryDelegationIssuer(
+            tx,
+            host,
+            origin,
+            binding,
+          );
+          return {
+            loginSessionId: issuer.context.sessionId,
+            async recheckIssuer() {
+              await issuer.lockQueue();
+              // Historical Team proofs can take other Queue row locks too.
+              // They run under the same bounded Quota -> Queue order.
+              await authorizeIssuer?.(tx, issuer.binding);
+            },
           };
-          if (!(await readContentPrincipal(context, tx, true))?.writable)
-            return deny();
-          await getEmployeeInstance(context, binding.employeeInstanceId, tx);
-          return context.sessionId;
         },
         signal,
-        undefined,
-        true,
       );
     },
 
@@ -988,8 +999,6 @@ export function createIntakeMethods(
         },
         'delegation',
         async (tx, binding) => {
-          await tx`set local lock_timeout = '500ms'`;
-          await tx`set local statement_timeout = '1500ms'`;
           const [{ assertDEntryA2WriteOpen }, { getEmployeeInstance }] =
             await Promise.all([
               import('../d-entry-a2-write-revocation.ts'),
@@ -1040,7 +1049,7 @@ export function createIntakeMethods(
             disclosedMemberIds,
             signal,
           );
-          return current.loginSessionId;
+          return { loginSessionId: current.loginSessionId };
         },
         signal,
         {
@@ -1049,7 +1058,6 @@ export function createIntakeMethods(
             builtInLeadId: delivery.runId,
           }),
         },
-        false,
         false,
         delivery.admittedTeamIntent ?? undefined,
       );
@@ -1318,7 +1326,7 @@ export function createIntakeMethods(
         'schedule',
         async (tx, binding, requestId) => {
           await authorize(tx, binding, requestId);
-          return null;
+          return { loginSessionId: null };
         },
         signal,
       );

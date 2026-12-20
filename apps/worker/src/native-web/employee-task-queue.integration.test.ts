@@ -1,3 +1,4 @@
+import { employeeMemoryPersonaGuidance } from '@allrice/contracts/native-runtime';
 import { isFixedSessionSchedule } from '../d-entry/schedule-snapshot.js';
 import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc';
 import { createFixtureSession } from '../../test/native-session.fixture.js';
@@ -414,6 +415,7 @@ import {
   runAccountTeamDelegation,
   withAccountTeamDelegationAuthority,
 } from './production-account-control.js';
+import { AccountDelegationAdmissionRetry } from './account-host/delegation.js';
 import {
   createPostgresShortReadPool,
   PersonVmError,
@@ -6065,6 +6067,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               content?: string | { type: string; text?: string }[];
             }[];
           };
+          if (!call.title) {
+            const messages = JSON.stringify(payload.messages);
+            expect(messages).toContain(employeeMemoryPersonaGuidance);
+            expect(messages).not.toContain(
+              'You are an AI agent powered by DeepSeek Harness.',
+            );
+            expect(messages).not.toContain(
+              'The runtime context names the DeepSeek Harness implementation checkout.',
+            );
+            expect(
+              (payload as { tools?: Array<{ name: string }> }).tools?.map(
+                ({ name }) => name,
+              ) ?? [],
+            ).not.toContain('mcp__allrice__memory_remember');
+          }
           const title = scheduled.get(call.sessionId);
           // DSH can append skill reminders with role=user between model steps.
           const lastInput = payload.messages?.findLast(
@@ -14199,6 +14216,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           },
           async *stream(call, input, signal) {
             try {
+              if (call.native.attemptKind === 'assistant') {
+                const messages = JSON.stringify(input.messages);
+                expect(messages).toContain(employeeMemoryPersonaGuidance);
+                expect(messages).not.toContain(
+                  'You are an AI agent powered by DeepSeek Harness.',
+                );
+                expect(messages).not.toContain(
+                  'The runtime context names the DeepSeek Harness implementation checkout.',
+                );
+              }
               if (!call.native.brandMediaAi)
                 expect(
                   input.tools?.map(({ name }) => name) ?? [],
@@ -19103,7 +19130,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     // on Host via pg_blocking_pids, and assert ZERO locks on allrice_d_entry_task_queue
     // (both via pg_locks and via Queue FOR UPDATE NOWAIT). Reverting either line 740 or
     // line 811 causes Tx #2 to lock Queue FOR SHARE before blocking on Host and fails!
-    async function proveTx2LocksHostBeforeQueue(runOp: () => Promise<unknown>) {
+    async function pauseAfterIssuer(runOp: () => Promise<unknown>) {
       const admitted = deferred();
       const continueIssue = deferred();
       const begin = db.begin.bind(db);
@@ -19125,6 +19152,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           );
         }),
       ]);
+      return { pending, continueIssue };
+    }
+    async function proveTx2LocksHostBeforeQueue(runOp: () => Promise<unknown>) {
+      const { pending, continueIssue } = await pauseAfterIssuer(runOp);
       const hostLockHeld = gatewayDeferred<number>();
       const releaseHostLock = deferred();
       const hostWriter = db.begin(async (tx) => {
@@ -19369,7 +19400,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         );
       },
     };
-    const delegatedViaOpenThread = await proveTx2LocksHostBeforeQueue(() =>
+    const delegateToColleague = (instructions: string) =>
       runAccountTeamDelegation(
         {
           host,
@@ -19381,7 +19412,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           request: {
             operation: 'delegate',
             employeeInstanceId: f.c!.employeeInstanceId,
-            instructions: '核对开放线程锁序',
+            instructions,
           },
         },
         active,
@@ -19393,12 +19424,92 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             opening: new Set(),
           },
         },
-      ),
+      );
+    const delegatedViaOpenThread = await proveTx2LocksHostBeforeQueue(() =>
+      delegateToColleague('核对开放线程锁序'),
     );
     expect(delegatedViaOpenThread).toEqual({
       delegationId: expect.any(String),
       state: 'queued',
     });
+
+    for (const resource of ['issuer employee', 'release policy']) {
+      const contested = '核对开放线程的锁等待 ' + resource;
+      const { pending: opening, continueIssue } = await pauseAfterIssuer(() =>
+        delegateToColleague(contested),
+      );
+      const outcome = opening.then(
+        () => null,
+        (error: unknown) => error,
+      );
+      const writerLocked = gatewayDeferred<number>();
+      const releaseWriter = deferred();
+      const blockingWriter = db.begin(async (tx) => {
+        if (resource === 'release policy')
+          await tx`select pg_advisory_xact_lock(hashtextextended(${dEntryReleasePolicyKey},0))`;
+        else
+          await tx`update allrice_employee_instances set updated_at=clock_timestamp() where id=${f.a.employeeInstanceId}`;
+        const [me] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        writerLocked.resolve(me!.pid);
+        await releaseWriter.promise;
+      });
+      let userWriter: Promise<unknown> | undefined;
+      try {
+        const writer = await writerLocked.promise;
+        continueIssue.resolve();
+        let openingPid = 0;
+        await vi.waitFor(
+          async () => {
+            const [waiting] = await db<{ pid: number }[]>`
+            select pid from pg_stat_activity where datname=current_database()
+              and ${writer} = any(pg_blocking_pids(pid))`;
+            expect(waiting?.pid).toBeTypeOf('number');
+            openingPid = waiting!.pid;
+          },
+          { timeout: 350, interval: 10 },
+        );
+        // Keep the writer open while the third transaction waits for the
+        // bounded thread opening to release its NO KEY UPDATE lock.
+        const userWriting = gatewayDeferred<number>();
+        userWriter = db.begin(async (tx) => {
+          await tx`set local lock_timeout='1500ms'`;
+          const [me] = await tx<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          userWriting.resolve(me!.pid);
+          const [updated] =
+            await tx`update allrice_users set updated_at=clock_timestamp()
+            where id=${host.personId} returning id`;
+          expect(updated?.id).toBe(host.personId);
+        });
+        const userPid = await userWriting.promise;
+        await vi.waitFor(
+          async () => {
+            const [waiting] = await db`
+            select ${openingPid} = any(pg_blocking_pids(${userPid})) as blocked`;
+            expect(waiting?.blocked).toBe(true);
+          },
+          { timeout: 350, interval: 10 },
+        );
+        const [failure] = await Promise.all([outcome, userWriter]);
+        expect(failure).toBeInstanceOf(AccountDelegationAdmissionRetry);
+        expect(failure).toMatchObject({ cause: { code: '55P03' } });
+        const { operationId: incompleteThread } = dEntryDelegationDeliveryIds(
+          leadPrompt.id,
+          f.c!.employeeInstanceId,
+          contested,
+        );
+        expect(
+          await db`select id from allrice_chat_sessions where id=${incompleteThread}`,
+        ).toEqual([]);
+      } finally {
+        releaseWriter.resolve();
+        continueIssue.resolve();
+        await Promise.allSettled([blockingWriter, outcome, userWriter]);
+      }
+    }
     await db`update allrice_d_entry_task_queue set input=input - ${dEntryAdmittedTeamIntentKey}::text
       where id=${leadPrompt.id}`;
     await expect(prep()).resolves.not.toHaveProperty('teamIntent');

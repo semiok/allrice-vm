@@ -19,6 +19,7 @@ import type {
   getPropertyDescriptor as NativeGetPropertyDescriptor,
 } from '@deepseek-ai/cordis';
 import type { remoteErrorOf as NativeRemoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
+import { withoutLegacyHarnessPrompt } from './account-system-prompt.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type * as NativeCommands from '@deepseek-ai/dsh-commands';
@@ -1237,6 +1238,16 @@ export async function apply(ctx: Context, config: Configuration) {
     waitForReturnToolLease: async (agent, signal) => {
       if (delegationFence.returnHistory(agent))
         await toolLeases.ready(agent, signal);
+    },
+    async readReturnTeamEpoch(agent, signal) {
+      const receipt = await readAccountGuestTeamGrantReceipt(
+        config,
+        closing.signal,
+        agent.id,
+        signal,
+        z,
+      );
+      return receipt?.epoch ?? null;
     },
     appendAccountHistory: (session, record) =>
       appendPluginRecord(session, accountHistoryRecord, record),
@@ -2752,23 +2763,28 @@ export async function apply(ctx: Context, config: Configuration) {
       signal: AbortSignal,
       input: Parameters<typeof prepareSkillHistory>[2],
     ) {
-      return prepareSkillHistory(request, signal, input, async (ids) => {
-        if (!request.sessionId) return [];
-        const response = await postAccountGuestControl(
-          config,
-          'read-session',
-          { id: request.sessionId, returnFileProofIds: ids },
-          signal,
-        );
-        if (!response.ok) {
-          await response.body?.cancel();
-          return [];
-        }
-        const { returnFileProofIds } = z
-          .object({ returnFileProofIds: z.array(z.uuid()) })
-          .parse(await response.json());
-        return returnFileProofIds;
-      });
+      return prepareSkillHistory(
+        withoutLegacyHarnessPrompt(request, joinContextSections),
+        signal,
+        input,
+        async (ids) => {
+          if (!request.sessionId) return [];
+          const response = await postAccountGuestControl(
+            config,
+            'read-session',
+            { id: request.sessionId, returnFileProofIds: ids },
+            signal,
+          );
+          if (!response.ok) {
+            await response.body?.cancel();
+            return [];
+          }
+          const { returnFileProofIds } = z
+            .object({ returnFileProofIds: z.array(z.uuid()) })
+            .parse(await response.json());
+          return returnFileProofIds;
+        },
+      );
     },
     observeSkillLoadContext,
     recordSkillResource,

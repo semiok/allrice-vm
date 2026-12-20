@@ -13,7 +13,9 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Socket, type AddressInfo } from 'node:net';
+import { z } from 'zod';
 import {
+  dEntryAdmittedTeamIntentKey,
   dEntryEmployeeAgentPresetId,
   DEntryGoalMutationSchema,
   DEntryGoalScopeSchema,
@@ -33,12 +35,14 @@ import {
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
+  createDEntryTaskQueue,
   createEmployeeInstance,
   createSession,
   DEntryAccountHostFenceError,
   DEntryAccountPublicationSchema,
   DEntryAccountPublicationSourceDenied,
   dEntryReleasePolicyKey,
+  dEntryDelegationDeliveryIds,
   pinDEntryEmployeeSession,
   publishDEntryAccountOutput,
   publishDEntryAccountHistoryCatalog,
@@ -52,7 +56,7 @@ import {
 } from '@allrice/database';
 import { WebSocket } from 'ws';
 import { Context } from '@deepseek-ai/cordis';
-import { assembleContextFor } from '@deepseek-ai/dsh-agent';
+import { assembleContextFor, type Agent } from '@deepseek-ai/dsh-agent';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import {
   AttachmentId,
@@ -72,6 +76,7 @@ import {
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import SessionStore from '@deepseek-ai/dsh-session-store';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
@@ -103,6 +108,7 @@ import { admissionFixture } from '../../../packages/egress-gateway/src/admission
 import { deferred } from '../../../packages/model-gateway/src/gateway.fixture.ts';
 import {
   authorizeAccountGuestGoalRound,
+  createAccountGuestDelegationTool,
   postAccountGuestControl,
 } from '../src/native-web/account-capabilities/guest-control.js';
 import { createAccountHostCapabilityHandler } from '../src/native-web/account-host/capabilities.js';
@@ -110,6 +116,7 @@ import { createAccountHostDocument } from '../src/native-web/account-host/docume
 import {
   readAccountDelegationStatus,
   readAccountDelegationStatuses,
+  runAccountTeamDelegation,
 } from '../src/native-web/account-host/delegation.js';
 import { createAccountHostNative } from '../src/native-web/account-host/native.js';
 import { createAccountHostReverseService } from '../src/native-web/account-host/reverse-envelope.js';
@@ -124,7 +131,12 @@ import {
 } from '../src/d-entry/account-workbench-http.js';
 import * as releasedProfile from '../src/d-entry/released-profile.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
+import type { EmployeeInboxTransaction } from '../src/native-web/employee-session-authority.js';
 import { createAccountGoalGuestFixture } from './account-goal-guest.fixture.js';
+import {
+  createFixtureSession,
+  provideFixtureSessionQuery,
+} from './native-session.fixture.js';
 import { fixtureSkillPageAuthority } from './account-skill-page.fixture.js';
 import { createProductionEgressAuthority } from '../src/person-vm/production-egress-authority.js';
 import { bindProductionAccountControl } from '../src/person-vm/production-sources.js';
@@ -199,13 +211,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         requestId: randomUUID(),
         profile: { name: 'Read publication fixture' },
       });
-      if (withColleague)
-        await createEmployeeInstance(context, {
-          expectedOwnerId: personId,
-          workspaceId,
-          requestId: randomUUID(),
-          profile: { name: 'Authorized publication colleague' },
-        });
+      const colleague = withColleague
+        ? await createEmployeeInstance(context, {
+            expectedOwnerId: personId,
+            workspaceId,
+            requestId: randomUUID(),
+            profile: { name: 'Authorized publication colleague' },
+          })
+        : undefined;
       const thread = await createChatSession(
         context,
         {
@@ -339,6 +352,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         native,
         root,
         epoch,
+        colleague,
         fixture,
         service,
         reverse,
@@ -1720,7 +1734,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     });
 
-    async function openAccountEgress(f: Fixture) {
+    async function openAccountEgress(f: Fixture, service = f.service) {
       const active = new AbortController();
       const egress = createProductionEgressAuthority({
         lifetime: active.signal,
@@ -1746,7 +1760,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         policy: { routes: [] },
         services: [
           bindProductionAccountControl(
-            f.service,
+            service,
             {
               registerModelRead: () => () => {},
             },
@@ -1811,6 +1825,313 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         }
       } finally {
         await reverse.close();
+      }
+    });
+
+    it('delivers a known delegation rollback through Host, Egress and Guest while keeping an earlier lost receipt uncertain', async () => {
+      const f = await setup(false, true);
+      const active = AbortSignal.timeout(12_000);
+      const employeeInstanceId = f.colleague!.id;
+      const request = {
+        operation: 'delegate' as const,
+        employeeInstanceId,
+        instructions: 'Prepare a short briefing',
+      };
+      const address = f.root.nativeSessionId as SessionId;
+      const requestId = randomUUID();
+      const human = createUserMessage({
+        source: { kind: 'user', rpcId: requestId as SessionRequestId },
+        content: [{ type: 'text', text: 'Ask a colleague for a briefing' }],
+      });
+      const queue = createDEntryTaskQueue(f.db, f.hostStore);
+      await queue.configureAccount(f.host.personId, 2);
+      const lead = await queue.enqueuePrompt(
+        f.context,
+        f.root,
+        {
+          requestId,
+          input: { text: 'Ask a colleague for a briefing' },
+        },
+        active,
+      );
+      const claims = (await queue.reserve(f.host))!;
+      const armed = (await queue.arm(f.host, claims, 'dispatch'))!;
+      expect(
+        await queue.accepted(f.host, armed, {
+          receiptId: randomUUID(),
+          messageId: human.id,
+          cursor: 7,
+        }),
+      ).toBe(true);
+      await f.db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+        values (${lead.id},${f.host.organizationId},${f.root.workspaceId},${f.host.personId},'running','{}')`;
+      await f.db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+        values (${lead.id},${f.db.json({
+          employee: { session: f.root, rootNativeSessionId: address },
+          source: { kind: 'human', loginSessionId: f.context.sessionId },
+        })})`;
+      await f.db`update allrice_d_entry_task_queue set input=input || ${f.db.json(
+        {
+          [dEntryAdmittedTeamIntentKey]: {
+            rootSessionId: address,
+            enabled: true,
+            preferenceRevision: 1,
+            grantEpoch: f.epoch,
+          },
+        },
+      )} where id=${lead.id}`;
+
+      const enrollEmployee = vi
+        .fn()
+        .mockRejectedValue(Error('Unexpected native creation'));
+      const enqueue = vi
+        .fn()
+        .mockRejectedValue(Error('Unexpected delegation enqueue'));
+      type Ports = Parameters<typeof runAccountTeamDelegation>[2];
+      const receiver: NonNullable<Ports['receiver']> = {
+        enrollEmployee,
+        sessions: {} as NonNullable<Ports['receiver']>['sessions'],
+        opening: new Set(),
+      };
+      let commitWithoutReceipt: (() => Promise<unknown>) | undefined;
+      let issuerLocked = false;
+      let delegateAttempts = 0;
+      const input = {
+        store: f.hostStore,
+        configuration: {},
+      } as AccountHostInput;
+      const handler = createAccountHostCapabilityHandler(
+        input,
+        { entries: f.entries, uploads: new Map() },
+        f.native,
+        async (
+          _entry,
+          id,
+          callId,
+          messageId,
+          grantEpoch,
+          preferenceRevision,
+          args,
+          signal,
+        ) => {
+          delegateAttempts++;
+          if (commitWithoutReceipt) {
+            const commit = commitWithoutReceipt;
+            commitWithoutReceipt = undefined;
+            await commit();
+            throw Error('Fixture unavailable receipt');
+          }
+          const run = () =>
+            runAccountTeamDelegation(
+              {
+                host: f.host,
+                id,
+                callId,
+                messageId,
+                grantEpoch,
+                preferenceRevision,
+                request: args,
+              },
+              signal,
+              { receiver, enqueue, jobId: f.jobId },
+            );
+          if (issuerLocked) return run();
+          const begin = f.db.begin.bind(f.db);
+          const writerLocked = deferred<void>();
+          const releaseWriter = deferred<void>();
+          let writer: Promise<unknown> | undefined;
+          const pause = vi.spyOn(f.db, 'begin').mockImplementationOnce((async (
+            run: (tx: EmployeeInboxTransaction) => Promise<unknown>,
+          ) => {
+            const admitted = await begin(run);
+            writer = begin(async (tx) => {
+              await tx`select pg_advisory_xact_lock(hashtextextended(${dEntryReleasePolicyKey},0))`;
+              writerLocked.resolve();
+              await releaseWriter.promise;
+            });
+            await Promise.race([
+              writerLocked.promise,
+              writer.then(() => {
+                throw Error('Policy writer ended before acquiring its lock');
+              }),
+            ]);
+            return admitted;
+          }) as typeof f.db.begin);
+          const attempt = run();
+          pause.mockRestore();
+          try {
+            return await attempt;
+          } finally {
+            releaseWriter.resolve();
+            await writer;
+          }
+        },
+      );
+      const reverse = await openAccountEgress(
+        f,
+        createAccountHostReverseService(f.entries, f.native, handler),
+      );
+      const ctx = new Context();
+      try {
+        await ctx.plugin(SessionStore).await();
+        const session = await createFixtureSession(ctx, address);
+        provideFixtureSessionQuery(ctx);
+        const callId = ToolCallId(randomUUID());
+        session.append('turn/start', { turn: 1 });
+        session.append('step/start', { turn: 1, step: 1 });
+        session.append('user/message', human, { surfaceOp: 'append' });
+        session.append('tool/call', {
+          turn: 1,
+          step: 1,
+          callId,
+          name: 'delegate_to_colleague',
+          arguments: JSON.stringify(request),
+        });
+        const agent = { id: address, session } as Agent;
+        const tool = createAccountGuestDelegationTool(
+          ctx,
+          reverse.config,
+          active,
+          z,
+          {
+            readOrigin: (id) =>
+              id === address
+                ? {
+                    signal: active,
+                    rootSessionId: address,
+                    requestId,
+                    messageId: human.id,
+                    cursor: session.seq - 1,
+                  }
+                : null,
+            assertAgent(current, binding) {
+              expect(current).toBe(agent);
+              expect(binding.nativeSessionId).toBe(address);
+            },
+          },
+        )(f.epoch, 1);
+        const invocation = { agent, callId, signal: active } as Parameters<
+          typeof tool.execute
+        >[1];
+        await expect(tool.execute(request, invocation)).rejects.toThrow(
+          'D_ENTRY_DELEGATION_RETRYABLE',
+        );
+        expect(delegateAttempts).toBe(1);
+        const queueLocked = deferred<void>();
+        const releaseQueue = deferred<void>();
+        const queueWriter = f.db.begin(async (tx) => {
+          await tx`select id from allrice_d_entry_task_queue where id=${lead.id} for update`;
+          queueLocked.resolve();
+          await releaseQueue.promise;
+        });
+        try {
+          await Promise.race([
+            queueLocked.promise,
+            queueWriter.then(() => {
+              throw Error('Issuer writer ended before acquiring its lock');
+            }),
+          ]);
+          issuerLocked = true;
+          await expect(tool.execute(request, invocation)).rejects.toThrow(
+            'D_ENTRY_DELEGATION_RETRYABLE',
+          );
+          expect(delegateAttempts).toBe(2);
+        } finally {
+          releaseQueue.resolve();
+          issuerLocked = false;
+          await queueWriter;
+        }
+        const { requestId: member, operationId: thread } =
+          dEntryDelegationDeliveryIds(
+            lead.id,
+            employeeInstanceId,
+            request.instructions,
+          );
+        expect(
+          await f.db`select
+          exists(select from allrice_chat_sessions where id=${thread}) as thread,
+          exists(select from allrice_d_entry_task_queue where person_id=${f.host.personId} and request_id=${member}) as queued`,
+        ).toEqual([{ thread: false, queued: false }]);
+
+        const colleague = f.colleague!;
+        const target = {
+          personId: f.host.personId,
+          organizationId: f.host.organizationId,
+          workspaceId: f.root.workspaceId,
+          vmId: f.host.vmId,
+          employeeInstanceId,
+          threadId: thread,
+          nativeWorkspaceId: randomUUID(),
+          cwd: '/work/employees/' + employeeInstanceId,
+        };
+        await createChatSession(
+          f.context,
+          {
+            workspaceId: target.workspaceId,
+            employeeInstanceId,
+            title: 'Delegated briefing',
+          },
+          { executionGeneration: '4.0', sessionId: thread },
+        );
+        const preset = {
+          agentPreset: dEntryEmployeeAgentPresetId(
+            employeeInstanceId,
+            colleague.revision,
+            colleague.source.employeeVersionId,
+          ),
+          employeeRevision: colleague.revision,
+          employeeVersionId: colleague.source.employeeVersionId,
+        };
+        const memberRoot = await f.db.begin(async (tx) => {
+          await claimDEntryEmployeeSessionRoot(tx, target, {
+            ...preset,
+            instructions: 'fixture',
+          });
+          return pinDEntryEmployeeSession(tx, {
+            ...target,
+            nativeSessionId: randomUUID(),
+            parentNativeSessionId: null,
+            preset,
+          });
+        });
+        commitWithoutReceipt = () =>
+          queue.enqueueDelegation(
+            f.host,
+            memberRoot,
+            {
+              requestId: member,
+              input: {
+                delegation: {
+                  runId: lead.id,
+                  nativeSessionId: address,
+                  callId,
+                },
+                teamReturnAuthorization: {
+                  grantEpoch: f.epoch,
+                  preferenceRevision: 1,
+                },
+                request: {
+                  sessionId: memberRoot.nativeSessionId,
+                  requestId: member,
+                  mode: 'queue',
+                  content: [{ type: 'text', text: request.instructions }],
+                },
+              },
+            },
+            active,
+          );
+        await expect(tool.execute(request, invocation)).resolves.toMatchObject({
+          state: 'uncertain',
+        });
+        expect(delegateAttempts).toBe(4);
+        expect(enrollEmployee).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+        expect(
+          await f.db`select count(*)::int as n from allrice_d_entry_task_queue
+          where person_id=${f.host.personId} and request_id=${member}`,
+        ).toEqual([{ n: 1 }]);
+      } finally {
+        await Promise.all([ctx.fiber.dispose(), reverse.close()]);
       }
     });
 
@@ -2835,6 +3156,30 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         }),
       );
 
+      const otherAccount = await setup();
+      const otherAccountChild = await db.begin((tx) =>
+        pinDEntryEmployeeSession(tx, {
+          ...otherAccount.root,
+          nativeSessionId: randomUUID(),
+          parentNativeSessionId: otherAccount.root.nativeSessionId,
+          preset: otherAccount.root.preset,
+        }),
+      );
+      const historyLogin = await createSession(personId);
+      const disclosure = {
+        sourceNativeSessionId: directChild.nativeSessionId,
+        proofs: [{ liveLoginIds: [historyLogin.id] }],
+      };
+      const historyRecord = (seq: number, secret: string) => ({
+        type: 'event',
+        event: { seq, time: 1, type: 'assistant/message', data: { secret } },
+      });
+      const protectedPage = {
+        records: [historyRecord(1, 'CHILD_SECRET_HISTORY')],
+        hasMore: false,
+      };
+      const followFrames = new Map<string, object>();
+      const revokeFollow = deferred<void>();
       const stop = new AbortController();
       const guestInvocations: { endpoint: string; args: unknown }[] = [];
       const guestStreams: { endpoint: string; args: unknown }[] = [];
@@ -2893,16 +3238,25 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   active: AbortSignal,
                 ) {
                   guestInvocations.push(call);
+                  const args = call.args as {
+                    frameId?: string;
+                    request?: {
+                      sessionId?: string;
+                      address?: { childSessionId?: string };
+                    };
+                  };
+                  const requestSession =
+                    args.request?.address?.childSessionId ??
+                    args.request?.sessionId;
+                  const protectedChild =
+                    requestSession === directChild.nativeSessionId;
                   if (call.endpoint === 'allrice/follow-publication') {
+                    const frame = followFrames.get(args.frameId!);
+                    if (!frame) throw Error('Unrecognized fixture frame');
+                    followFrames.delete(args.frameId!);
                     return {
                       endpoint: call.endpoint,
-                      value: {
-                        validForMs: 1000,
-                        value: {
-                          type: 'snapshot',
-                          events: ['CHILD_FOLLOW_FRAME'],
-                        },
-                      },
+                      value: { validForMs: 1000, ...frame },
                       attachments: [],
                     };
                   }
@@ -2912,8 +3266,17 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       value: {
                         kind: 'sequenced',
                         asOfSeq: 1,
-                        values: { title: 'Child Title' },
+                        values: {
+                          title: 'Child Title',
+                          todos: ['CHILD_SECRET_PROJECTION'],
+                        },
                       },
+                      ...(protectedChild && {
+                        modelDisclosure: {
+                          ...disclosure,
+                          projections: [[['todos'], 0]],
+                        },
+                      }),
                       attachments: [],
                     };
                   }
@@ -2930,7 +3293,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   }
                   return {
                     endpoint: call.endpoint,
-                    value: childPagePayload,
+                    value: protectedChild ? protectedPage : childPagePayload,
+                    ...(protectedChild && {
+                      modelDisclosure: { ...disclosure, records: [[1, 0]] },
+                    }),
                     attachments: [],
                   };
                 },
@@ -2940,10 +3306,43 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   scopeId: string;
                 }) {
                   guestStreams.push(call);
-                  yield {
-                    scopeId: call.scopeId,
-                    value: { allriceFollowFrame: randomUUID() },
+                  const { request } = call.args as {
+                    request: { address: { childSessionId: string } };
                   };
+                  const frame = (value: unknown, history?: object) => {
+                    const id = randomUUID();
+                    followFrames.set(id, { value, history });
+                    return {
+                      scopeId: call.scopeId,
+                      value: { allriceFollowFrame: id },
+                    };
+                  };
+                  if (
+                    request.address.childSessionId !==
+                    directChild.nativeSessionId
+                  ) {
+                    yield frame({
+                      type: 'snapshot',
+                      events: ['CHILD_FOLLOW_FRAME'],
+                    });
+                    return;
+                  }
+                  yield frame(
+                    {
+                      type: 'snapshot',
+                      records: [historyRecord(1, 'CHILD_FOLLOW_SNAPSHOT')],
+                    },
+                    { ...disclosure, records: [[1, 0]] },
+                  );
+                  yield frame(historyRecord(2, 'CHILD_FOLLOW_INCREMENT'), {
+                    ...disclosure,
+                    frame: 0,
+                  });
+                  await revokeFollow.promise;
+                  yield frame(historyRecord(3, 'CHILD_FOLLOW_REVOKED'), {
+                    ...disclosure,
+                    frame: 0,
+                  });
                 },
                 async *stream() {},
               };
@@ -3106,6 +3505,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       process.env.ALLRICE_WORKER_INTERNAL_URL = origin;
 
       let beforeBrowserWrite: (() => Promise<void>) | undefined;
+      let beforeFollowWrite: (() => Promise<void>) | undefined;
       let webWrites = 0;
       const webServer = new AllRiceHttpServer((request, response) => {
         const url = new URL(request.url!, 'http://' + request.headers.host);
@@ -3147,10 +3547,15 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               async (scope, token, active, write) => {
                 active.throwIfAborted();
                 await beforeBrowserWrite?.();
-                await publishDEntryAccountOutput(scope, token, active, () => {
-                  webWrites++;
-                  write();
-                });
+                await publishDEntryAccountOutput(
+                  scope,
+                  token,
+                  active,
+                  (visibility) => {
+                    webWrites++;
+                    write(visibility);
+                  },
+                );
               },
             ),
           )
@@ -3166,12 +3571,18 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         port: webPort,
         probe: async () => new Response(null, { status: 204 }),
         publishAccount: async (scope, token, active, write) =>
-          stage.run('web', () =>
-            publishDEntryAccountOutput(scope, token, active, () => {
-              webWrites++;
-              write();
-            }),
-          ),
+          stage.run('web', async () => {
+            if (scope.modelDisclosure) await beforeFollowWrite?.();
+            return publishDEntryAccountOutput(
+              scope,
+              token,
+              active,
+              (visibility) => {
+                webWrites++;
+                write(visibility);
+              },
+            );
+          }),
       });
       webServer.dEntryNativeGateway = webGateway;
       webServer.on('upgrade', (_req, sock) => sock.destroy());
@@ -3222,11 +3633,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }),
         });
         const header = res.headers.get(accountPublicationHeader);
-        const proof = header
-          ? DEntryAccountPublicationSchema.parse(
-              JSON.parse(Buffer.from(header, 'base64url').toString('utf8')),
-            )
-          : undefined;
+        const proof = DEntryAccountPublicationSchema.parse(
+          header === 'history'
+            ? (await res.clone().json()).publication
+            : JSON.parse(
+                Buffer.from(header ?? '', 'base64url').toString('utf8'),
+              ),
+        );
         return { res, proof };
       };
 
@@ -3258,7 +3671,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(webRes.status, await webRes.clone().text()).toBe(200);
           expect(webWrites).toBeGreaterThan(writesBefore);
           expect(await webRes.json()).toMatchObject({
-            result: { ok: true, value: childPagePayload },
+            result: {
+              ok: true,
+              value:
+                child === directChild.nativeSessionId
+                  ? protectedPage
+                  : childPagePayload,
+            },
           });
           expect(
             statements.filter(({ query }) =>
@@ -3283,7 +3702,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(directRes.status).toBe(200);
           expect(proof?.sources).toHaveLength(1);
           expect(proof?.sources[0]!.nativeSessionId).toBe(root.nativeSessionId);
-          expect(proof?.sources[0]!.threadId).toBe(root.threadId);
+          expect(proof.sources[0]!.threadId).toBe(root.threadId);
+          if (child === directChild.nativeSessionId) {
+            expect(proof.sources[0]!.directSubagentIds).toEqual([child]);
+            expect(proof.modelDisclosure).toMatchObject(disclosure);
+          } else {
+            expect(proof.sources[0]!.directSubagentIds).toBeUndefined();
+            expect(proof.modelDisclosure).toBeUndefined();
+          }
         }
 
         // 2. Remaining child HTTP read endpoints through REAL Web gateway:
@@ -3303,7 +3729,15 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
         expect(projRes.status, await projRes.clone().text()).toBe(200);
         expect(await projRes.json()).toMatchObject({
-          result: { ok: true, value: { values: { title: 'Child Title' } } },
+          result: {
+            ok: true,
+            value: {
+              values: {
+                title: 'Child Title',
+                todos: ['CHILD_SECRET_PROJECTION'],
+              },
+            },
+          },
         });
         const skillsRes = await webRpcPost('skills/list', {
           request: { sessionId: directChild.nativeSessionId },
@@ -3376,7 +3810,11 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   (frame) =>
                     frame.type === 'item' &&
                     frame.streamId === streamId &&
-                    JSON.stringify(frame).includes('CHILD_FOLLOW_FRAME'),
+                    JSON.stringify(frame).includes(
+                      child === directChild.nativeSessionId
+                        ? 'CHILD_FOLLOW_SNAPSHOT'
+                        : 'CHILD_FOLLOW_FRAME',
+                    ),
                 ),
               ).toBe(true),
             { timeout: 5_000 },
@@ -3385,10 +3823,48 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             allriceFollowPublication: true,
           });
         }
-        expect(webWrites).toBeGreaterThanOrEqual(writesBeforeMux + 2);
+        const directFollowItems = () =>
+          browserFrames.filter(
+            (frame) =>
+              frame.type === 'item' && frame.streamId === 'child-follow-direct',
+          );
+        await vi.waitFor(() =>
+          expect(JSON.stringify(directFollowItems())).toContain(
+            'CHILD_FOLLOW_INCREMENT',
+          ),
+        );
+        beforeFollowWrite = async () => {
+          beforeFollowWrite = undefined;
+          await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${historyLogin.id}`;
+        };
+        revokeFollow.resolve();
+        await vi.waitFor(() => expect(directFollowItems()).toHaveLength(3));
+        expect(directFollowItems().at(-1)).toMatchObject({
+          value: {
+            event: { seq: 3, type: 'plugin:allrice/history-unavailable' },
+          },
+        });
+        expect(JSON.stringify(browserFrames)).not.toContain(
+          'CHILD_FOLLOW_REVOKED',
+        );
+        expect(webWrites).toBeGreaterThanOrEqual(writesBeforeMux + 4);
         const browserWsClosed = once(browserWs, 'close');
         browserWs.close();
         await browserWsClosed;
+
+        // The disclosure login is independent of the viewer login. Check the
+        // same revoked proof on the projection path under the final Web lock.
+        const hiddenProjection = await webRpcPost('session/projections', {
+          request: { sessionId: directChild.nativeSessionId },
+        });
+        expect(hiddenProjection.status).toBe(200);
+        expect(await hiddenProjection.json()).toMatchObject({
+          result: {
+            ok: true,
+            value: { values: { title: 'Child Title', todos: null } },
+          },
+        });
+        await db`update allrice_sessions set revoked_at=null where id=${historyLogin.id}`;
 
         // 4. Negative cases: wrong parent, cross-workspace child, ALL 5 write methods
         //    rejected BEFORE touching Guest!
@@ -3423,6 +3899,20 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             })
           ).status,
         ).toBe(404);
+        const foreignAccount = await webRpcPost('session/events', {
+          request: {
+            address: {
+              kind: 'subagent',
+              childSessionId: otherAccountChild.nativeSessionId,
+              parentSessionId: otherAccount.root.nativeSessionId,
+              mode: 'one-shot',
+            },
+          },
+        });
+        expect(foreignAccount.status).toBe(404);
+        expect(await foreignAccount.text()).not.toContain(
+          'CHILD_SECRET_HISTORY',
+        );
         for (const [writeMethod, writeReq] of [
           [
             'session/prompt',
@@ -3525,6 +4015,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           'CHILD_SECRET_HISTORY',
         );
       } finally {
+        revokeFollow.resolve();
         stop.abort();
         if (previousWorkerUrl === undefined)
           delete process.env.ALLRICE_WORKER_INTERNAL_URL;

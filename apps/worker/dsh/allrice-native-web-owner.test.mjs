@@ -6,9 +6,10 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { execPath } from 'node:process';
-import { URL } from 'node:url';
+import { URL, pathToFileURL } from 'node:url';
 import { promisify, TextDecoder } from 'node:util';
 import {
   createModelGateway,
@@ -16,6 +17,14 @@ import {
   selectScopedModel,
 } from '@allrice/model-gateway';
 import { Context } from '@deepseek-ai/cordis';
+import Loader from '@deepseek-ai/cordis-plugin-loader';
+import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry';
+import { employeeMemoryPersonaGuidance } from '@allrice/contracts/native-runtime';
+import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
+import {
+  apply as applyAccountPrompt,
+  withoutLegacyHarnessPrompt,
+} from '../src/native-web/account-system-prompt.ts';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import BasicCompaction from '@deepseek-ai/dsh-compaction-basic';
@@ -60,6 +69,7 @@ import {
 } from '../../../packages/model-gateway/src/gateway.fixture.ts';
 import { createOwnedModelTransport } from '../../../packages/model-gateway/src/owned-transport.ts';
 import { findDEntryNativeRunTerminal } from './allrice-native-run-journal.mjs';
+import { accountCompactionEngine } from './native-compaction.mjs';
 import {
   installDeferredAutomationCompaction,
   managedModelRequest,
@@ -2249,6 +2259,378 @@ it('gives ordinary subagents the authenticated root route or an explicit child p
   expect(read).not.toHaveBeenCalled();
 });
 
+it('keeps employee persona guidance on fresh and cold native requests without re-sending retired Harness sections', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'allrice-employee-persona-'));
+  const sessionId = SessionId(randomUUID());
+  const requests = [];
+  const history = 'Earlier human conversation stays available';
+  const instruction = 'Employee profile instructions for this preset';
+  async function run(managed, use) {
+    const ctx = new Context();
+    try {
+      await installNativeSessionRuntime(ctx, dir);
+      await ctx.plugin(AgentLoop, {}).await();
+      class PersonaAdapter extends LlmAdapter {
+        async resolveModel(provider, model) {
+          return {
+            provider,
+            id: model,
+            name: model,
+            context: { contextWindow: 4096 },
+          };
+        }
+        async *stream(request) {
+          requests.push(
+            managed
+              ? withoutLegacyHarnessPrompt(request, joinContextSections)
+              : request,
+          );
+          yield { type: 'block-start', index: 0, blockType: 'text' };
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: { type: 'text', text: 'Reply.' },
+          };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        }
+      }
+      ctx.llm.registerAdapter(['persona-fixture'], new PersonaAdapter());
+      const agentOptions = { provider: 'persona-fixture', model: 'model' };
+      async function setup(agentCtx) {
+        agentCtx.systemPrompt.section({
+          name: 'deployment:persona-prefix',
+          order: agentCtx.systemPrompt.getSectionOrder(
+            'DEPLOYMENT_PERSONA_PREFIX',
+          ),
+          text: instruction,
+        });
+        if (managed) {
+          await applyAccountPrompt(agentCtx, {
+            employeePersonaGuidance: employeeMemoryPersonaGuidance,
+          });
+          return;
+        }
+        for (const name of ['harness:source', 'app:web-surface']) {
+          agentCtx.systemPrompt.section({
+            name,
+            order: 0,
+            text: 'RETIRED_DEVELOPMENT_SECTION',
+          });
+          agentCtx.systemPrompt.context({
+            name,
+            order: 0,
+            text: 'RETIRED_DEVELOPMENT_PATH',
+          });
+        }
+        agentCtx.systemPrompt.context({
+          name: 'fixture:retained-context',
+          order: 1,
+          text: 'RETAINED_CONTEXT',
+        });
+      }
+      await use(ctx, agentOptions, setup);
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  }
+  const send = async (handle, text) => {
+    try {
+      handle.agent.followup(
+        createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text }],
+        }),
+      );
+      await handle.agent.whenIdle();
+      await handle.agent.ctx.sessions.flush(handle.agent.session);
+    } finally {
+      await handle.dispose();
+    }
+  };
+  try {
+    await run(false, async (ctx, agentOptions, setup) => {
+      await send(
+        await ctx.agents.create({ sessionId, agentOptions, setup }),
+        history,
+      );
+    });
+    expect(requests).toHaveLength(1);
+    expect(JSON.stringify(requests[0])).toContain(
+      'You are an AI agent powered by DeepSeek Harness.',
+    );
+    expect(JSON.stringify(requests[0])).toContain('RETIRED_DEVELOPMENT_PATH');
+    await run(true, async (ctx, agentOptions, setup) => {
+      await send(
+        await ctx.agents.resume({
+          resumeSessionId: sessionId,
+          agentOptions,
+          setup,
+        }),
+        'Continue the retained employee conversation',
+      );
+      for (const text of [
+        'Open a new conversation',
+        'Open another with the same employee preset',
+      ]) {
+        await send(
+          await ctx.agents.create({
+            sessionId: SessionId(randomUUID()),
+            agentOptions,
+            setup,
+          }),
+          text,
+        );
+      }
+    });
+    expect(requests).toHaveLength(4);
+    for (const request of requests.slice(1)) {
+      const encoded = JSON.stringify(request.messages);
+      expect(encoded).toContain(instruction);
+      expect(encoded).toContain(employeeMemoryPersonaGuidance);
+      expect(encoded).not.toContain(
+        'You are an AI agent powered by DeepSeek Harness.',
+      );
+      expect(encoded).not.toContain('RETIRED_DEVELOPMENT_');
+    }
+    expect(JSON.stringify(requests[1].messages)).toContain(history);
+    expect(JSON.stringify(requests[1].messages)).toContain('RETAINED_CONTEXT');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);
+
+const openAi = { provider: 'openai', model: 'gpt-6.2-sol' };
+const codex = { provider: 'openai-codex', model: 'gpt-6.2-sol' };
+const retired = { provider: 'openai-codex', model: 'retired-model' };
+const maintenance = { provider: 'openai-codex', model: 'maintenance-model' };
+
+it.each([
+  { name: 'OpenAI to Codex', historical: openAi, selected: codex },
+  { name: 'Codex to OpenAI', historical: codex, selected: openAi },
+  { name: 'retired model', historical: retired, selected: openAi },
+  {
+    name: 'explicit maintenance',
+    historical: openAi,
+    selected: codex,
+    explicit: true,
+  },
+  {
+    name: 'revoked selection',
+    historical: openAi,
+    selected: codex,
+    revoked: true,
+  },
+])(
+  'records the actual summary route and usage on $name',
+  async ({ historical, selected, explicit, revoked }) => {
+    const dir = await mkdtemp(join(tmpdir(), 'allrice-account-compaction-'));
+    const ctx = new Context();
+    const sessionId = SessionId(randomUUID());
+    const issued = [];
+    const outbound = [];
+    const references = new Map();
+    const usage = {
+      inputTokens: 31,
+      outputTokens: 7,
+      cacheReadTokens: 0,
+      totalTokens: 38,
+    };
+    const summaryRoute = explicit ? maintenance : selected;
+    let live = historical;
+    let switching = false;
+    const key = ({ provider, model }) => provider + '/' + model;
+    const routes = [
+      ...new Map(
+        [historical, selected, ...(explicit ? [maintenance] : [])].map(
+          (route) => [key(route), route],
+        ),
+      ).values(),
+    ];
+    try {
+      await installNativeSessionRuntime(ctx, dir);
+      await ctx.plugin(TokenMeter).await();
+      await ctx
+        .plugin(accountCompactionEngine(BasicCompaction), {
+          thresholdRatio: 0.4,
+          headroomTokens: 100,
+          retainTokens: 60,
+          ...(explicit && {
+            summarizationProvider: maintenance.provider,
+            summarizationModel: maintenance.model,
+          }),
+        })
+        .await();
+      await ctx.plugin(AgentLoop, {}).await();
+      const server = createServer((req, res) => {
+        void (async () => {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          const input = JSON.parse(Buffer.concat(chunks).toString());
+          const reference = req.headers['x-allrice-model-call-reference'];
+          const route = references.get(reference);
+          if (!route)
+            throw Error('Missing exact reference at the model boundary');
+          references.delete(reference);
+          expect(input.purpose).toBe(route.purpose);
+          outbound.push(route);
+          const text =
+            input.purpose === 'compaction'
+              ? 'Brief retained summary.'
+              : 'Continue the conversation.';
+          res.writeHead(200, { 'content-type': 'application/x-ndjson' }).end(
+            [
+              { type: 'block-start', index: 0, blockType: 'text' },
+              { type: 'block-end', index: 0, block: { type: 'text', text } },
+              { type: 'usage', usage },
+              { type: 'finish', reason: { kind: 'stop' } },
+            ]
+              .map((frame) => JSON.stringify(frame))
+              .join('\n') + '\n',
+          );
+        })().catch((error) => res.destroy(error));
+      });
+      try {
+        const origin = await listen(server);
+        const registrations = new Map();
+        for (const provider of new Set(routes.map((route) => route.provider))) {
+          const models = routes
+            .filter((route) => route.provider === provider)
+            .map((route) => ({
+              model: route.model,
+              modelInfo: {
+                provider,
+                id: route.model,
+                name: route.model,
+                context: {
+                  contextWindow: key(route) === key(historical) ? 4096 : 1200,
+                },
+                defaultMaxTokens: 120,
+              },
+            }));
+          const dispose = registerManagedGatewayAdapter(ctx.llm, {
+            origin,
+            capability: randomBytes(32).toString('base64url'),
+            route: {
+              provider,
+              ...models[0],
+              models,
+              async resolveCallReference(wanted, signal, purpose) {
+                signal.throwIfAborted();
+                issued.push({
+                  provider: wanted.provider,
+                  model: wanted.model,
+                  purpose,
+                });
+                const expected =
+                  switching && purpose === 'compaction' ? summaryRoute : live;
+                if ((switching && revoked) || key(wanted) !== key(expected))
+                  throw Error('authorization_denied');
+                const reference = randomBytes(32).toString('base64url');
+                references.set(reference, {
+                  provider: wanted.provider,
+                  model: wanted.model,
+                  purpose,
+                });
+                return reference;
+              },
+            },
+          });
+          registrations.set(provider, dispose);
+        }
+        const handle = await ctx.agents.create({
+          sessionId,
+          agentOptions: historical,
+        });
+        const send = async (text) => {
+          handle.agent.followup(
+            createUserMessage({
+              source: { kind: 'user' },
+              content: [{ type: 'text', text }],
+            }),
+          );
+          await handle.agent.whenIdle();
+        };
+        try {
+          await send('Old history: ' + 'alpha '.repeat(340));
+          await send('Keep this recent message: ' + 'beta '.repeat(190));
+          expect(outbound).toHaveLength(2);
+          if (historical === retired) {
+            const modelInfo = await ctx.llm.resolveModelInfo(
+              retired.provider,
+              retired.model,
+            );
+            registrations.get(retired.provider)();
+            registerManagedGatewayAdapter(ctx.llm, {
+              origin,
+              capability: randomBytes(32).toString('base64url'),
+              route: {
+                provider: retired.provider,
+                model: retired.model,
+                models: [],
+                historicalModels: [modelInfo],
+              },
+            });
+          }
+          switching = true;
+          live = selected;
+          handle.agent.model.select(selected);
+          await send('Continue after the model switch.');
+          const events = handle.agent.session.snapshotEvents();
+          const summaries = events.filter(
+            ({ type }) => type === 'compaction/summary',
+          );
+          const failure = JSON.stringify(
+            events.findLast(({ type }) => type === 'turn/end')?.data.reason,
+          );
+          if (revoked) {
+            expect(issued.slice(2), failure).toEqual([
+              { ...selected, purpose: 'compaction' },
+            ]);
+            expect(summaries).toEqual([]);
+            expect(outbound).toHaveLength(2);
+            expect(
+              events.findLast(({ type }) => type === 'turn/end')?.data.reason,
+            ).toMatchObject({
+              kind: 'error',
+              error: { code: 'MODEL_SWITCH_COMPACTION_FAILED' },
+            });
+            return;
+          }
+          expect(issued.slice(2), failure).toEqual([
+            { ...summaryRoute, purpose: 'compaction' },
+            { ...selected, purpose: undefined },
+          ]);
+          expect(outbound).toEqual(issued);
+          expect(references.size).toBe(0);
+          expect(summaries).toHaveLength(1);
+          expect(summaries[0].data).toMatchObject({
+            ...summaryRoute,
+            usage,
+            llmStreamCall: true,
+          });
+          expect(
+            events.findLast(({ type }) => type === 'assistant/message')?.data
+              .message.source,
+          ).toMatchObject(selected);
+          expect(
+            events.findLast(({ type }) => type === 'turn/end')?.data.reason,
+          ).toEqual({
+            kind: 'completed',
+          });
+        } finally {
+          await handle.dispose();
+        }
+      } finally {
+        await closeServer(server);
+      }
+    } finally {
+      await ctx.fiber.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  15_000,
+);
+
 it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal turns through real AgentLoop + BasicCompaction with native A4/A5 convergence', async () => {
   const scheduleMessage = (scheduleId, text = 'Remind me') =>
     createUserMessage({
@@ -2274,6 +2656,8 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
   async function runScenario({
     name,
     largeRuntimeContext = false,
+    isolatedPreset = false,
+    switchTarget,
     sendAutomation,
     onCompactionCall,
     afterRun,
@@ -2285,6 +2669,7 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
     const ctx = new Context();
     const calls = [];
     const compactionOrigins = [];
+    const usage = { inputTokens: 31, outputTokens: 7, totalTokens: 38 };
     let currentSession;
     let delegations;
     let compactionOpenings;
@@ -2294,7 +2679,7 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
           provider,
           id: model,
           name: model,
-          context: { contextWindow: 1200 },
+          context: { contextWindow: model === 'selected' ? 1700 : 1200 },
           defaultMaxTokens: 200,
         };
       }
@@ -2337,6 +2722,7 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
             index: 0,
             block: { type: 'text', text: summary },
           };
+          yield { type: 'usage', usage };
           yield { type: 'finish', reason: { kind: 'stop' } };
           return;
         }
@@ -2354,15 +2740,43 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
     try {
       await installNativeSessionRuntime(ctx, dir);
       await ctx.plugin(TokenMeter).await();
-      await ctx
-        .plugin(BasicCompaction, {
-          auto: true,
-          thresholdRatio: 0.45,
-          headroomTokens: 100,
-          retainTokens: 100,
-        })
-        .await();
       await ctx.plugin(AgentLoop, {}).await();
+      const pressure = {
+        auto: true,
+        thresholdRatio: 0.45,
+        headroomTokens: 100,
+        retainTokens: 100,
+      };
+      if (isolatedPreset) {
+        await ctx.plugin(Loader, { baseUrl: import.meta.url }).await();
+        await ctx.plugin(AgentPresetRegistry, {}).await();
+        const plugin = pathToFileURL(join(dir, 'account-compaction.mjs'));
+        const native = pathToFileURL(
+          createRequire(import.meta.url).resolve(
+            '@deepseek-ai/dsh-compaction-basic',
+          ),
+        );
+        await writeFile(
+          plugin,
+          `import Basic from ${JSON.stringify(native.href)};
+import { accountCompactionEngine } from ${JSON.stringify(new URL('./native-compaction.mjs', import.meta.url).href)};
+export default accountCompactionEngine(Basic);`,
+        );
+        await ctx.agentPresets.register({
+          id: name,
+          name,
+          plugins: [
+            {
+              name: plugin.href,
+              isolate: { compaction: true },
+              config: pressure,
+            },
+          ],
+        });
+      } else
+        await ctx
+          .plugin(accountCompactionEngine(BasicCompaction), pressure)
+          .await();
       ctx.provide('sessionQuery', {
         async observeSession(id) {
           const live = ctx.sessions.get(id);
@@ -2376,7 +2790,10 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
           };
         },
       });
-      ctx.llm.registerAdapter(['fixture'], new FixtureAdapter());
+      ctx.llm.registerAdapter(
+        ['fixture', 'openai', 'openai-codex'],
+        new FixtureAdapter(),
+      );
       delegations = observeDelegatedInputs(ctx);
       compactionOpenings = new WeakMap();
       ctx.on(
@@ -2404,10 +2821,21 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
       );
       const sessionId = SessionId(randomUUID());
       let runtimeContextOn = false;
-      const handle = await ctx.agents.create({
-        sessionId,
-        agentOptions: { provider: 'fixture', model: 'fixture-model' },
-        setup(agentCtx) {
+      const composition = {
+        agentOptions: {
+          provider:
+            switchTarget?.provider === 'openai'
+              ? 'openai-codex'
+              : switchTarget
+                ? 'openai'
+                : 'fixture',
+          model: switchTarget ? 'historical' : 'fixture-model',
+        },
+        async setup(agentCtx) {
+          if (isolatedPreset) await ctx.agentPresets.mount(agentCtx, name);
+          await applyAccountPrompt(agentCtx, {
+            employeePersonaGuidance: employeeMemoryPersonaGuidance,
+          });
           if (largeRuntimeContext) {
             agentCtx.systemPrompt.context({
               name: 'fixture:huge-context',
@@ -2417,10 +2845,17 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
             });
           }
         },
-      });
+      };
+      let handle = await ctx.agents.create({ sessionId, ...composition });
       const { agent } = handle;
       currentSession = agent.session;
       try {
+        if (isolatedPreset) {
+          expect(ctx.get('compaction')).toBeUndefined();
+          expect(
+            ctx.agentPresets.serviceFor(agent, 'compaction'),
+          ).toBeDefined();
+        }
         // Seed 2 turns so Turn 2 pre-step stays below the 450-token pressure
         // threshold while Turn 3 (our automation turn) starts strictly above it.
         agent.send(
@@ -2439,13 +2874,36 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
         calls.length = 0;
         compactionOrigins.length = 0;
         runtimeContextOn = largeRuntimeContext;
+        if (switchTarget) agent.model.select(switchTarget);
         const sent = await sendAutomation(agent);
+        for (const { options, purpose } of calls) {
+          if (purpose === 'assistant')
+            expect(JSON.stringify(options.messages)).toContain(
+              employeeMemoryPersonaGuidance,
+            );
+          expect(JSON.stringify(options.messages)).not.toContain(
+            'You are an AI agent powered by DeepSeek Harness.',
+          );
+        }
         await afterRun({
           agent,
           session: currentSession,
           calls,
           compactionOrigins,
           sent,
+          usage,
+          async reopen() {
+            const previous = handle;
+            await ctx.sessions.flush(previous.agent.session);
+            await previous.dispose();
+            handle = await ctx.agents.resume({
+              resumeSessionId: sessionId,
+              ...composition,
+            });
+            currentSession = handle.agent.session;
+            expect(currentSession).not.toBe(previous.agent.session);
+            return handle.agent;
+          },
         });
       } finally {
         stopDeferred();
@@ -2462,6 +2920,7 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
   await runScenario({
     name: 'pure-schedule',
     largeRuntimeContext: true,
+    isolatedPreset: true,
     async sendAutomation(agent) {
       const msg = scheduleMessage('sched-1', 'Daily digest');
       agent.send(msg, 'next-turn', true);
@@ -2630,6 +3089,145 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
         },
       );
       expect(runTerminal).toMatchObject({ turn, reason: 'completed' });
+    },
+  });
+
+  for (const kind of ['schedule', 'mixed', 'goal']) {
+    const selected = {
+      provider: kind === 'goal' ? 'openai' : 'openai-codex',
+      model: 'selected',
+    };
+    await runScenario({
+      name: 'model-switch-' + kind,
+      isolatedPreset: true,
+      switchTarget: selected,
+      async sendAutomation(agent) {
+        const automation =
+          kind === 'goal'
+            ? goalMessage('switch-goal')
+            : scheduleMessage('switch-schedule');
+        const human =
+          kind === 'mixed'
+            ? humanMessage('switch-human', 'Check status')
+            : null;
+        agent.send(automation, human ? 'next-step' : 'next-turn', !human);
+        if (human) agent.send(human, 'next-turn', true);
+        await agent.whenIdle();
+        return { automation, human };
+      },
+      async afterRun({ session, calls, compactionOrigins, sent, usage }) {
+        const events = session.snapshotEvents();
+        const end = events.findLast(({ type }) => type === 'turn/end');
+        expect(end.data.reason).toEqual({ kind: 'completed' });
+        expect(
+          calls.map(({ options, purpose }) => ({
+            provider: options.provider,
+            model: options.model,
+            purpose,
+          })),
+        ).toEqual([
+          { ...selected, purpose: 'compaction' },
+          { ...selected, purpose: 'assistant' },
+        ]);
+        const summary = events.findLast(
+          ({ type }) => type === 'compaction/summary',
+        );
+        expect(summary.data).toMatchObject({
+          ...selected,
+          usage,
+          llmStreamCall: true,
+        });
+        expect(
+          events.findLast(({ type }) => type === 'assistant/message').data
+            .message.source,
+        ).toMatchObject(selected);
+        for (const input of [sent.automation, sent.human].filter(Boolean)) {
+          const event = events.find(
+            ({ type, data }) => type === 'user/message' && data.id === input.id,
+          );
+          expect(event.seq).toBeLessThan(compactionOrigins[0].cursor);
+          expect(session.surface.nodes).toContain(event.seq);
+        }
+      },
+    });
+  }
+
+  let summaryRefused = true;
+  const selectedAfterFailure = { provider: 'openai-codex', model: 'selected' };
+  await runScenario({
+    name: 'incomplete-model-switch-after-cold-reopen',
+    isolatedPreset: true,
+    switchTarget: selectedAfterFailure,
+    async onCompactionCall() {
+      if (summaryRefused) throw Error('Fixture rejected the summary');
+    },
+    async sendAutomation(agent) {
+      agent.send(scheduleMessage('switch-failure'), 'next-turn', true);
+      await agent.whenIdle();
+    },
+    async afterRun({ agent, calls, reopen }) {
+      expect(agent.session.requestHeader().config).toMatchObject(
+        selectedAfterFailure,
+      );
+      expect(calls.map(({ purpose }) => purpose)).toEqual(['compaction']);
+      expect(
+        agent.session
+          .snapshotEvents()
+          .findLast(({ type }) => type === 'turn/end')?.data.reason.kind,
+      ).toBe('error');
+      // An ordinary human prompt on the still-unanswered route also hits
+      // the strict gate before dispatch, even when DSH ran soft pressure.
+      agent.send(
+        humanMessage('retry-while-warm', 'Continue'),
+        'next-turn',
+        true,
+      );
+      await agent.whenIdle();
+      expect(calls.map(({ purpose }) => purpose)).toEqual([
+        'compaction',
+        'compaction',
+      ]);
+      const cold = await reopen();
+      cold.model.select(selectedAfterFailure);
+      cold.send(scheduleMessage('retry-after-reopen'), 'next-turn', true);
+      await cold.whenIdle();
+      expect(calls.map(({ purpose }) => purpose)).toEqual([
+        'compaction',
+        'compaction',
+        'compaction',
+      ]);
+      expect(
+        cold.session
+          .snapshotEvents()
+          .findLast(({ type }) => type === 'turn/end')?.data.reason.kind,
+      ).toBe('error');
+
+      summaryRefused = false;
+      cold.send(
+        scheduleMessage('retry-after-provider-recovery'),
+        'next-turn',
+        true,
+      );
+      await cold.whenIdle();
+      expect(calls.map(({ purpose }) => purpose)).toEqual([
+        'compaction',
+        'compaction',
+        'compaction',
+        'compaction',
+        'assistant',
+      ]);
+      expect(
+        cold.session
+          .snapshotEvents()
+          .findLast(({ type }) => type === 'turn/end')?.data.reason,
+      ).toEqual({ kind: 'completed' });
+      expect(
+        calls.every(
+          ({ options }) =>
+            options.provider === selectedAfterFailure.provider &&
+            options.model === selectedAfterFailure.model,
+        ),
+      ).toBe(true);
     },
   });
 

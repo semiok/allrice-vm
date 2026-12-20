@@ -20,6 +20,37 @@ function record(config: unknown): Record<string, unknown> {
     : {};
 }
 
+// Native Web owns compaction inside its presets, including grouped entries.
+function mapCompaction(
+  plugins: readonly Entry[],
+  rewrite: (entry: Entry) => Entry,
+) {
+  let changed = false;
+  const updated = plugins.map((entry): Entry => {
+    if (entry.name === '@deepseek-ai/dsh-compaction-basic') {
+      changed = true;
+      return rewrite(entry);
+    }
+    if (!entry.group || !Array.isArray(entry.config)) return entry;
+    const nested = mapCompaction(entry.config, rewrite);
+    changed ||= nested.changed;
+    return nested.changed ? { ...entry, config: nested.plugins } : entry;
+  });
+  return { plugins: updated, changed };
+}
+
+export function nativeAccountCompactionPlugins(
+  plugins: readonly Entry[],
+  modulePath: string,
+) {
+  const result = mapCompaction(plugins, (entry) => ({
+    ...entry,
+    name: `file://${modulePath}`,
+  }));
+  if (!result.changed) throw new PersonVmError('PROVIDER_FAILED');
+  return result.plugins;
+}
+
 export function nativeScopedModelPatches(options: Options) {
   const search = nativeSearchToolPatches(false);
   if (!options.compaction && !options.title) return search;
@@ -44,31 +75,15 @@ export function nativeScopedModelPatches(options: Options) {
     summarizationProvider: options.compaction.provider,
     summarizationModel: options.compaction.model,
   };
-  // Native Web owns compaction inside its presets. Preserve the other
-  // plugins and the search overlay when replacing the preset configuration.
-  function patchCompaction(plugins: readonly Entry[]): {
-    plugins: Entry[];
-    changed: boolean;
-  } {
-    let changed = false;
-    const updated = plugins.map((entry) => {
-      if (entry.name === '@deepseek-ai/dsh-compaction-basic') {
-        changed = true;
-        return { ...entry, config: { ...record(entry.config), ...summarizer } };
-      }
-      if (!entry.group || !Array.isArray(entry.config)) return entry;
-      const nested = patchCompaction(entry.config);
-      changed ||= nested.changed;
-      return { ...entry, config: nested.plugins };
-    });
-    return { plugins: updated, changed };
-  }
   const changedPresets = new Set<string>();
   for (const entry of entries) {
     if (entry.name !== '@deepseek-ai/dsh-agent-preset' || !entry.id) continue;
     const config = record(entry.config);
     if (!Array.isArray(config.plugins)) continue;
-    const result = patchCompaction(config.plugins);
+    const result = mapCompaction(config.plugins, (entry) => ({
+      ...entry,
+      config: { ...record(entry.config), ...summarizer },
+    }));
     if (!result.changed) continue;
     changedPresets.add(entry.id);
     patches.push({
