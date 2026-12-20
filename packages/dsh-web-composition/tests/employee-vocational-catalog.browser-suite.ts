@@ -278,13 +278,16 @@ export function registerVocationalCatalogTests() {
         expect(
           await page.locator('[aria-label="目录分流"]').textContent(),
         ).toBe('ordinary');
-        await all.click();
+        await all.press('Space');
         await expect
           .poll(() => records.textContent())
           .toBe(
             JSON.stringify([{ id: 'first', ids: ['reviewer'], enabled: true }]),
           );
         expect(await all.isChecked()).toBe(true);
+        expect(
+          await all.evaluate((input: HTMLInputElement) => input.indeterminate),
+        ).toBe(false);
         await first.press('ArrowDown');
         expect(await second.getAttribute('aria-selected')).toBe('true');
         const secondPack = page.getByRole('region', { name: '验收行业包二' });

@@ -19,7 +19,6 @@
     "./host/settings-account": "./host/settings-account.mjs",
     "./host/settings-models": "./host/settings-models.mjs",
     "./cordis.patch.yml": "./cordis.patch.yml",
-    "./cordis.upgrade-deny.patch.yml": "./cordis.upgrade-deny.patch.yml",
     "./profile": "./profiles/allrice-web/package.json",
     "./package.json": "./package.json"
   },
@@ -31,7 +30,6 @@
     "src/employee-settings-port.ts",
     "host",
     "cordis.patch.yml",
-    "cordis.upgrade-deny.patch.yml",
     "profiles",
     "README.md"
   ],

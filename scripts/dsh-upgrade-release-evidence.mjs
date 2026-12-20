@@ -46,8 +46,34 @@ const u4ModelPurposes = new Set([
 ]);
 const compare = (left, right, message) =>
   assert.deepEqual(left, right, message);
-const forbiddenProfileModule =
-  /(?:^|[/:_-])(?:cua|computer-use|app-cast|frame-forwarding|action-cards|plugin-recommendations|creation-recommendations|entry-customization|plugin-package-inventory-deepseek)(?:$|[/:_-])/u;
+export const deniedProfileSurfacePatterns = {
+  'computer-use':
+    /\b(?:cua|computer[ -]?(?:use|control|click|screenshot|type)|desktop[ -]?control|frame[ -]?forwarding|shared[ -]?texture|app[ -]?cast|screen[ -]?cast)\b/i,
+  'plugin-installation':
+    /\b(?:action[ -]?cards|(?:creation|plugin)[ -]?recommendations|entry[ -]?customization|plugin[ -]?registry[ -]?probe)\b/i,
+  'plugin-inventory': /\bplugin[ -]?package[ -]?inventory\b/i,
+  'cloud-audio':
+    /\b(?:cloud[ -]?audio|voice[ -]?input|speech[ -]?to[ -]?text|text[ -]?to[ -]?speech|audio[ -]?transcri\w*|speech[ -]?(?:transcribe|configure))\b/i,
+  'remote-pairing':
+    /\b(?:device[ -]?(?:hub|info|pair\w*)|remote[ -]?(?:connection|pair\w*|relay)|cross[ -]?device|authentication[ -]?token|pairing)\b/i,
+};
+const deniedCandidateModule =
+  /\b(?:upstream-skills|skill-office|account-notifications)\b/u;
+
+export function normalizeProfileIdentity(id) {
+  return id
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1-$2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .replace(/[/:_.]/g, '-')
+    .toLowerCase();
+}
+
+function forbiddenProfileEntry(id) {
+  const name = normalizeProfileIdentity(id);
+  return Object.values(deniedProfileSurfacePatterns).some((surface) =>
+    surface.test(name),
+  );
+}
 
 export function summarizeU4ModelTraffic(profile, requests) {
   const groups = new Map();
@@ -262,7 +288,11 @@ export function verifyU4CaptureResult(
     );
     assert(
       graph.capability.knownClientModules.every(
-        (id) => !forbiddenProfileModule.test(id),
+        (id) =>
+          id === '@deepseek-ai/dsh-host-authentication-token' ||
+          (!forbiddenProfileEntry(id) &&
+            (side !== 'candidate' ||
+              !deniedCandidateModule.test(normalizeProfileIdentity(id)))),
       ),
       'forbidden module in effective client graph',
     );
@@ -294,6 +324,23 @@ export function verifyU4CaptureResult(
     verifyU4NativeProbe(receipt.nativeProbe);
     compare(receipt.checks.activeDenied, [], 'forbidden active Profile plugin');
     compare(receipt.checks.toolsDenied, [], 'forbidden tool in Profile');
+  }
+  if (side === 'candidate') {
+    const capability = graph?.capability ?? receipt.capabilities;
+    const tools = (capability.tools ?? []).map(({ name }) => name);
+    const entries = [
+      ...tools,
+      ...(capability.commands ?? []),
+      ...(capability.shortcuts ?? []),
+      ...(capability.rpc ?? []),
+      ...(capability.visibleMcpServers ?? []),
+      ...(capability.internalRequests ?? []),
+    ];
+    assert(
+      !tools.includes('plugin_manager') &&
+        entries.every((id) => !forbiddenProfileEntry(id)),
+      'forbidden capability in effective Profile',
+    );
   }
 }
 

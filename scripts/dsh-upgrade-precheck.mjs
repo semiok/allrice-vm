@@ -22,7 +22,11 @@ import {
   collectPageEndpoints,
 } from './dsh-page-endpoint-inventory.mjs';
 import { source as guestImage } from './person-vm-image/verify.mjs';
-import { verifyU4ReleaseEvidence } from './dsh-upgrade-release-evidence.mjs';
+import {
+  deniedProfileSurfacePatterns,
+  normalizeProfileIdentity,
+  verifyU4ReleaseEvidence,
+} from './dsh-upgrade-release-evidence.mjs';
 import {
   aliasTarget,
   readImporterManifests,
@@ -33,7 +37,6 @@ const repo = resolve(import.meta.dirname, '..');
 const worker = 'apps/worker/dsh';
 const web = 'packages/dsh-web-composition';
 const webPatch = `${web}/cordis.patch.yml`;
-const upgradePatchPath = `${web}/cordis.upgrade-deny.patch.yml`;
 const versions = /^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/;
 const digest = /^[a-f0-9]{64}$/;
 const packageName = /^@deepseek-ai\/(?:dsh(?:-[\w-]+)?|cordis(?:-[\w-]+)?)$/;
@@ -131,38 +134,50 @@ const originalDisabled = [
   'ui-open-in-app',
   'client-hmr',
 ];
-const upgradeDisabled = [
-  'ui-cua',
-  'cua-runtime',
-  'device-hub',
-  'ui-device-info',
-  'remote-connection',
-  'shared-texture',
-  'mcp-manager',
-  'tool-plugin-manager',
-  'action-cards',
-  'client-ui-action-cards',
-  'creation-recommendations',
-  'client-ui-creation-recommendations',
-  'plugin-recommendations',
-  'client-ui-plugin-recommendations',
-  'entry-customization',
-  'plugin-package-inventory-deepseek',
-  'upstream-skills',
-  'skill-office',
-  'ui-account-notifications',
-];
+// RC.4 package identities are independent of the candidate's ID selectors.
+const upgradeDisabled = new Map([
+  ['ui-cua', '@deepseek-ai/dsh-cua'],
+  ['cua-runtime', '@deepseek-ai/dsh-cua/runtime-group'],
+  ['device-hub', '@deepseek-ai/dsh-device-hub'],
+  ['ui-device-info', '@deepseek-ai/dsh-client-ui-device-info'],
+  ['remote-connection', '@deepseek-ai/dsh-client-remote-connection'],
+  ['shared-texture', '@deepseek-ai/dsh-shared-texture'],
+  ['mcp-manager', '@deepseek-ai/dsh-mcp-manager'],
+  ['tool-plugin-manager', '@deepseek-ai/dsh-plugin-manager/tools'],
+  ['action-cards', '@deepseek-ai/dsh-action-cards'],
+  ['client-ui-action-cards', '@deepseek-ai/dsh-client-ui-action-cards'],
+  ['creation-recommendations', '@deepseek-ai/dsh-creation-recommendations'],
+  [
+    'client-ui-creation-recommendations',
+    '@deepseek-ai/dsh-client-ui-creation-recommendations',
+  ],
+  ['plugin-recommendations', '@deepseek-ai/dsh-plugin-recommendations'],
+  [
+    'client-ui-plugin-recommendations',
+    '@deepseek-ai/dsh-client-ui-plugin-recommendations',
+  ],
+  ['entry-customization', '@deepseek-ai/dsh-client-ui-entry-customization'],
+  [
+    'plugin-package-inventory-deepseek',
+    '@deepseek-ai/dsh-plugin-package-inventory-deepseek',
+  ],
+  ['upstream-skills', '@deepseek-ai/dsh-upstream-skills'],
+  ['skill-office', '@deepseek-ai/dsh-skill-office'],
+  [
+    'ui-account-notifications',
+    '@deepseek-ai/dsh-client-ui-account-notifications',
+  ],
+]);
+
+// Ordinary Web catalogs these definitions. They may still expose no active tool.
+const stockPluginToolDefinitions = new Set([
+  'preset-cordis/tool-plugin-manager',
+  'preset-ptc/tool-plugin-manager',
+  'preset-standard/tool-plugin-manager',
+]);
 
 const surfacePatterns = {
-  'computer-use':
-    /\b(?:cua|computer[ -]?use|computer[ -]?control|desktop[ -]?control|frame[ -]?forwarding|shared[ -]?texture|app[ -]?cast|screen[ -]?cast)\b/i,
-  'plugin-installation':
-    /\b(?:action[ -]?cards|(?:creation|plugin)[ -]?recommendations|entry[ -]?customization|plugin[ -]?registry[ -]?probe)\b/i,
-  'plugin-inventory': /\bplugin[ -]?package[ -]?inventory\b/i,
-  'cloud-audio':
-    /\b(?:cloud[ -]?audio|voice[ -]?input|speech[ -]?to[ -]?text|text[ -]?to[ -]?speech|audio[ -]?transcri\w*|speech[ -]?(?:transcribe|configure))\b/i,
-  'remote-pairing':
-    /\b(?:device[ -]?(?:hub|info|pair\w*)|remote[ -]?(?:connection|pair\w*|relay)|cross[ -]?device|authentication[ -]?token|pairing)\b/i,
+  ...deniedProfileSurfacePatterns,
   'log-upload': /\b(?:session[ -]?(?:log|telemetry)|log[ -]?upload)\b/i,
   feedback: /\bfeedback\b/i,
   telemetry:
@@ -177,21 +192,12 @@ const surfacePatterns = {
   'image-data': /\b(?:images?|screenshot\w*)\b/i,
   'updates-resources': /\b(?:update\w*|download\w*|resources?)\b/i,
 };
-const deniedSurfaces = [
-  'computer-use',
-  'cloud-audio',
-  'remote-pairing',
-  'plugin-installation',
-  'plugin-inventory',
-];
+const deniedSurfaces = Object.keys(deniedProfileSurfacePatterns);
 const privateOutboundSurfaces = ['feedback', 'log-upload', 'telemetry'];
 const monitored = [...Object.keys(surfacePatterns), 'other'];
 
 function surfaces(...identities) {
-  const names = identities
-    .join(' ')
-    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
-    .replace(/[_./:]/g, '-');
+  const names = normalizeProfileIdentity(identities.join(' '));
   return Object.keys(surfacePatterns).filter((key) =>
     surfacePatterns[key].test(names),
   );
@@ -910,7 +916,6 @@ async function currentFacts(root) {
     upstream,
     ui,
     patchSource,
-    upgradePatch,
     lock,
     workspace,
     principal,
@@ -924,7 +929,6 @@ async function currentFacts(root) {
     ),
     json(join(root, 'apps/web/app/dsh-upstream/upstream.json')),
     readFile(join(root, webPatch), 'utf8'),
-    readFile(join(root, upgradePatchPath), 'utf8').then(yamlEntries),
     readFile(join(root, 'pnpm-lock.yaml'), 'utf8').then(parse),
     readFile(join(root, 'pnpm-workspace.yaml'), 'utf8').then(parse),
     readFile(join(root, 'packages/d-entry-principal/build.mjs'), 'utf8'),
@@ -1069,7 +1073,6 @@ async function currentFacts(root) {
     ...composition,
     patch,
     patchSha256: sha256(patchSource),
-    upgradePatch,
     outboundApprovals,
     missingPrivateTargets,
     runtime: {
@@ -1109,7 +1112,11 @@ function patchChecks(patch, targets) {
       disabled !== undefined &&
       (!name || !targets.get(id) || name === targets.get(id))
     )
-      states.set(id, disabled === true);
+      states.set(
+        id,
+        disabled === true &&
+          (id !== 'shared-texture' || name === targets.get(id)),
+      );
   return Object.fromEntries(
     [...targets.keys()].sort().map((id) => [id, states.get(id) === true]),
   );
@@ -1399,27 +1406,52 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
     baseline.patch,
     new Map(originalDisabled.map((id) => [id, installedNames.get(id)])),
   );
-  const candidateOverlay = patchChecks(
-    current.upgradePatch ?? baseline.upgradePatch,
-    new Map(upgradeDisabled.map((id) => [id, undefined])),
-  );
-  for (const [id, disabled] of entries(candidateOverlay))
-    if (!disabled)
-      blocks.push({ code: 'required-upgrade-disable-missing', id });
   for (const [id, disabled] of entries(installedPatch))
     if (!disabled)
       blocks.push({ code: 'installed-plugin-disable-missing', id });
 
   const composed = current.composed ?? baseline.profiles;
   const upstream = composed['upstream-default']?.plugins ?? [];
+  const currentPatch = supplied ? current.patch : baseline.patch;
+  const nativeUpgradeRows = new Map(
+    upstream
+      .filter((row) => pluginPath(row) === row.id)
+      .map((row) => [row.id, row.package]),
+  );
+  const upgradePackages = new Set([
+    ...upgradeDisabled.values(),
+    ...[...defaults, ...upstream]
+      .filter((row) => upgradeDisabled.has(row.id) && row.package)
+      .map((row) => row.package),
+  ]);
+  const upgradeTarget = (row) =>
+    upgradeDisabled.has(row.id) ||
+    upgradePackages.has(row.package) ||
+    upgradePackages.has(row.package?.split('/').slice(0, 2).join('/'));
+  const requiredUpgradeDisables = patchChecks(
+    currentPatch,
+    new Map(
+      [...upgradeDisabled]
+        // RC.4 requires all 19 rows, even when a native default is off.
+        .filter(
+          ([id]) =>
+            current.version === '0.3.0-rc.4' || nativeUpgradeRows.has(id),
+        )
+        .map(([id, pkg]) => [id, nativeUpgradeRows.get(id) ?? pkg]),
+    ),
+  );
+  for (const [id, disabled] of entries(requiredUpgradeDisables))
+    if (!disabled)
+      blocks.push({ code: 'required-upgrade-disable-missing', id });
+
   const patch = supplied
     ? patchChecks(current.patch, requiredTargets(upstream, legacyTarget))
     : installedPatch;
   const candidateDisables = patchChecks(
-    supplied ? current.patch : baseline.patch,
+    currentPatch,
     requiredTargets(
       upstream,
-      (row) => upgradeDisabled.includes(row.id) || deniedPluginSurface(row),
+      (row) => upgradeTarget(row) || deniedPluginSurface(row),
     ),
   );
   for (const [id, disabled] of entries(patch))
@@ -1547,6 +1579,8 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
         : []),
     ]) {
       const isConfigured = source === 'configured';
+      const rc2Reference =
+        source === 'reference' && baseline.version === '0.2.1-rc.2';
       const prior = new Set(
         (priorProfile?.plugins ?? []).map((row) => key(row, isConfigured)),
       );
@@ -1570,6 +1604,16 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
             goalAllowed &&
             accountGoalPlugin(name, profile, row)
           );
+        const stockWebDefinition =
+          name === 'web-client' &&
+          isConfigured &&
+          row.id === 'tool-plugin-manager' &&
+          row.package === upgradeDisabled.get(row.id) &&
+          row.state === 'conditional' &&
+          stockPluginToolDefinitions.has(pluginPath(row)) &&
+          containingPreset(pluginPath(row), presets);
+        const upgrade =
+          !rc2Reference && upgradeTarget(row) && !stockWebDefinition;
         const detail = {
           profile: name,
           source,
@@ -1599,6 +1643,12 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
             code: denied ? 'unauthorized-plugin' : 'legacy-plugin-reopened',
             ...detail,
             surface: denied,
+          });
+        else if (upgrade)
+          blocks.push({
+            code: 'required-upgrade-plugin-active',
+            ...detail,
+            path: safeProfileLabel(pluginPath(row)),
           });
         else if (supplied && priorProfile && !prior.has(key(row, isConfigured)))
           reviews.push({ code: 'new-profile-plugin', ...detail });
@@ -1650,7 +1700,7 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
     installedDisables: installedPatch,
     requiredDisables: patch,
     candidateDisables,
-    candidateOverlay,
+    requiredUpgradeDisables,
     installedPatchSha256: baseline.patchSha256,
     candidatePatch: supplied ? current.patchEvidence : null,
     upstreamDefaults,
@@ -2334,9 +2384,6 @@ async function candidateFacts(path, baseline, root, evidence) {
         ),
       )
     : undefined;
-  const upgradePatch = workspace
-    ? yamlEntries(await readFile(join(workspace, upgradePatchPath), 'utf8'))
-    : undefined;
   const patchSource = directory ? diskPatch : snapshot?.cordisPatch;
   const patchSha256 = patchSource ? sha256(patchSource) : null;
   const patch = patchSource ? yamlEntries(patchSource) : [];
@@ -2454,7 +2501,6 @@ async function candidateFacts(path, baseline, root, evidence) {
     profiles: snapshot?.profiles ?? {},
     composed: composition.profiles,
     patch,
-    upgradePatch,
     patchEvidence,
     pluginIssues,
     issues,

@@ -4,7 +4,10 @@ import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createServer, type Server } from 'node:http';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { DshIconSprite } from '../../components/theme/dsh-icon-sprite';
 import type { NativeSubagentSummary } from '@allrice/contracts';
 import { NativeSubagentFixtureFeed } from '../../test/native-subagent-fixture-feed';
 import type {
@@ -89,6 +92,7 @@ suite('workbench icon scale and supported modules', () => {
       write: false,
     });
     assets.set('/layout.css', globals.outputFiles[0]!.contents);
+    const iconSprite = renderToStaticMarkup(createElement(DshIconSprite));
     server = createServer((req, res) => {
       if (feed.handle(req, res)) return;
       const path = new URL(req.url!, origin).pathname;
@@ -108,7 +112,7 @@ suite('workbench icon scale and supported modules', () => {
       );
       res.end(
         asset ??
-          '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/layout.css"><link rel="stylesheet" href="/native-subagent-page.css"><div id="root"></div><script type="module" src="/native-subagent-page.js"></script>',
+          `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/layout.css"><link rel="stylesheet" href="/native-subagent-page.css">${iconSprite}<div id="root"></div><script type="module" src="/native-subagent-page.js"></script>`,
       );
     });
     await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
@@ -137,14 +141,27 @@ suite('workbench icon scale and supported modules', () => {
   // than accepting equal CSS boxes around differently sized drawings.
   const ink = (icon: Locator) =>
     icon.evaluate((element) => {
-      const svg = element as SVGSVGElement;
+      const svg = (element.querySelector('svg[data-icon]') ??
+        element) as SVGSVGElement;
       const box = svg.getBBox();
       const matrix = svg.getScreenCTM()!;
-      const stroke = Math.max(
-        ...Array.from(svg.querySelectorAll('*')).map((node) =>
-          parseFloat(getComputedStyle(node).strokeWidth),
-        ),
+      const reference = svg.querySelector('use')?.getAttribute('href');
+      const artwork = reference
+        ? document.getElementById(reference.slice(1))
+        : svg;
+      if (!artwork || box.width === 0 || box.height === 0)
+        throw new Error('Missing rendered icon artwork');
+      const inheritedStroke = parseFloat(
+        getComputedStyle(svg).getPropertyValue('--workbench-icon-stroke-width'),
       );
+      const stroke = Number.isFinite(inheritedStroke)
+        ? inheritedStroke
+        : Math.max(
+            0,
+            ...Array.from(artwork.querySelectorAll('path, circle, line')).map(
+              (node) => parseFloat(getComputedStyle(node).strokeWidth),
+            ),
+          );
       return {
         width: box.width * matrix.a + stroke,
         height: box.height * matrix.d + stroke,
@@ -342,11 +359,14 @@ suite('workbench icon scale and supported modules', () => {
           for (const button of buttons) {
             const box = (await button.boundingBox())!;
             expect([box.width, box.height]).toEqual([32, 32]);
-            const icon = button.locator('svg');
+            const icon = button.locator('svg').first();
             const iconBox = (await icon.boundingBox())!;
             expect([iconBox.width, iconBox.height]).toEqual([20, 20]);
             measured.push(await ink(icon));
           }
+          expect(
+            await buttons[1]!.locator('svg use').getAttribute('href'),
+          ).toBe('#dsw-icon-folder-open-outline-regular');
           const largestPeer = Math.max(
             ...measured.slice(1).flatMap((size) => [size.width, size.height]),
           );
@@ -403,6 +423,37 @@ suite('workbench icon scale and supported modules', () => {
           console.info(
             `${width}px ${theme}: ${JSON.stringify(measured)}; evidence ${directory}`,
           );
+
+          await page.goto(`${origin}/?workbench&compare&theme=${theme}`);
+          const process = page.getByRole('region', {
+            name: '主过程布局对照（测试）',
+          });
+          const disclosure = process.locator('[data-disclosure-row]').first();
+          await disclosure.waitFor();
+          if ((await disclosure.getAttribute('aria-expanded')) === 'true')
+            await disclosure.press('Enter');
+          const think = disclosure.locator(
+            'svg[data-icon="dsw-icon-think-outline-regular"]',
+          );
+          await page.mouse.move(0, 0);
+          await think.waitFor();
+          expect(await think.locator('use').getAttribute('href')).toBe(
+            '#dsw-icon-think-outline-regular',
+          );
+          const painted = await ink(think);
+          expect(Math.min(painted.width, painted.height)).toBeGreaterThan(0);
+          await disclosure.press('Space');
+          expect(await disclosure.getAttribute('aria-expanded')).toBe('true');
+          const step = process.locator('[data-step-id="tool:comparison"]');
+          await step.waitFor();
+          expect(await step.getAttribute('data-status')).toBe('未成功');
+          await disclosure.press('Enter');
+          expect(await disclosure.getAttribute('aria-expanded')).toBe('false');
+          await step.waitFor({ state: 'hidden' });
+          await page.screenshot({
+            path: join(directory, `process-${width}-${theme}.png`),
+            animations: 'disabled',
+          });
         } finally {
           await page.close();
         }

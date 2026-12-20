@@ -30,7 +30,7 @@
     {
       "source": "packages/client/ui-primitives/src/DisclosureRow.tsx; packages/client/ui-primitives/src/TextShimmer.tsx; packages/client/ui-tool/src/client/tool/components/ToolRow.tsx",
       "target": "apps/web/app/chatflow/work-process.tsx; apps/web/app/chatflow/work-process-step.tsx",
-      "reuse": "Direct public DisclosureRow from 0.2.1-rc.2; existing pinned native process grouping, event pulse and presentation policy. No new private component copy: ToolRow cannot host authorized SaaS material/approval React nodes or shared reading-state aliases, so its public disclosure primitive remains the host seam.",
+      "reuse": "Direct public DisclosureRow and IconThinkOutlineRegular from 0.3.0-rc.4; existing pinned native process grouping, event pulse and presentation policy. No new private component copy: ToolRow cannot host authorized SaaS material/approval React nodes or shared reading-state aliases, so its public disclosure primitive remains the host seam.",
       "productChanges": "User-approved 2026-11-16 rev7: 14px header, 12px/400 gray rows/details, 24px line height and 6px gaps; multiple expanded details grow naturally without inner scrolling. Header keeps total time; per-step seconds and divider are hidden while actionable states remain. Running header uses the actual employee avatar color; latest active row stays gray; each whole row shares the avatar's 1.4s native opacity pulse. Completed header is static gray. Running process can be manually folded. Frozen skill name only; exact call/session identity joins both legacy blocking and timed answered questions inline, preserving unassociated historical receipts. Cloud materials remain in their original step. Empty command interaction wrapper removed and native feedback spacing restored. MET-225 U02; MET-240 912630d9."
     },
     {
@@ -135,6 +135,8 @@
           "version": "0.3.0-rc.4",
           "exports": [
             "Button",
+            "Checkbox",
+            "ZoomControls",
             "CodeBlock",
             "Menu",
             "languageForPath",
@@ -152,6 +154,8 @@
             "IconQuestionOutlineRegular",
             "IconSparkleRegular",
             "IconFolderOpenOutlineRegular",
+            "IconPlusOutlineRegular",
+            "IconEllipsisOutlineRegular",
             "IconDataOutlineRegular",
             "IconRefreshOutlineRegular",
             "Switch",
@@ -436,7 +440,7 @@
       "adaptations": [
         {
           "target": "apps/web/app/chatflow/dsh-upstream/document/image/ImageBody.tsx; native-image-preview.tsx; native-pdf-preview.tsx",
-          "reuse": "Native image/PDF ZoomViewport fit-width, actual-size cap, zoom controls, anchoring and scroll ownership.",
+          "reuse": "Native image/PDF ZoomViewport fit-width, actual-size cap, anchoring and scroll ownership. Use the public 0.3.0-rc.4 ZoomControls fit option.",
           "productChanges": "User-approved deliverable canvas inset reduction: image host supplies optional horizontalInset 16 for native padding 8 per side, while other ImageBody callers retain the native default 24. Delivery PDF/converted Word/PPT supply horizontalInset 12 through the public ZoomViewport injection seat for padding 6 per side. Host CSS aligns PDF/Word/PPT top spacing, including Office image pages, with Markdown/Excel at desktop 12px and mobile 8px; side spacing, native zoom and centering remain unchanged. Markdown/Excel/image outer padding is halved without changing paper content padding or TXT/JSON.",
           "upgradeChecks": "Replay the ImageBody source adapter patch; verify the default horizontalInset and forwarding to native ZoomViewport. Use native-document-preview.browser.test.ts and the current employee-panels browser suite for the mounted document controls and reader.",
           "removalCriteria": "Remove the ImageBody inset source adaptation when native ImageBody exposes an equivalent host sizing prop; keep user-approved host canvas spacing."
@@ -521,18 +525,6 @@
           "sha256": "f4f66954114eb831d09970f4f4e44b75e87a3aa8ba7d233fe16b0be061a80bc2"
         },
         {
-          "source": "packages/client/ui-sidebar-documentpreview/src/client/zoom/ZoomControls.module.css",
-          "target": "apps/web/app/chatflow/dsh-upstream/document/zoom/ZoomControls.module.css",
-          "upstreamSha256": "b73e0fd34444dd0b4ff17e3d5ca595971f2c1c99180538e35a85dd8a33ce2acd",
-          "sha256": "b73e0fd34444dd0b4ff17e3d5ca595971f2c1c99180538e35a85dd8a33ce2acd"
-        },
-        {
-          "source": "packages/client/ui-sidebar-documentpreview/src/client/zoom/ZoomControls.tsx",
-          "target": "apps/web/app/chatflow/dsh-upstream/document/zoom/ZoomControls.tsx",
-          "upstreamSha256": "47b74d6fee777be7cc030b3b8b8b28482f08891a888e6fc68d5fb4a14b8b076a",
-          "sha256": "47b74d6fee777be7cc030b3b8b8b28482f08891a888e6fc68d5fb4a14b8b076a"
-        },
-        {
           "source": "packages/client/ui-sidebar-documentpreview/src/client/zoom/ZoomViewport.module.css",
           "target": "apps/web/app/chatflow/dsh-upstream/document/zoom/ZoomViewport.module.css",
           "upstreamSha256": "597acbd5b4b858bc9712b61b5b2b6300d6a9b085adf075ec840116b484c87840",
@@ -542,9 +534,9 @@
           "source": "packages/client/ui-sidebar-documentpreview/src/client/zoom/ZoomViewport.tsx",
           "target": "apps/web/app/chatflow/dsh-upstream/document/zoom/ZoomViewport.tsx",
           "upstreamSha256": "b7a427c072ae528377aa3740c75ddefae5e9bef9010430e43611649e0b8eb79c",
-          "sha256": "fbd65f91fac87e119c1c9ecacb3c681a708a8995303e618db29cd4ba8420a872",
+          "sha256": "e1ed2edf20ec3991ed6fda98cca930fe590d9456070ccfab4a7539d95f93fb7b",
           "patch": "scripts/dsh-ui-patches/native-document-ZoomViewport.tsx.patch",
-          "patchSha256": "b7b262f3e297f1e47fe250fe2384e3e9ae9d948b8e1ea7e4644077328b411e43"
+          "patchSha256": "632abe02b9933777173603e58df584666113d2a81a6c2e231f2556e576b033bb"
         },
         {
           "source": "packages/client/ui-sidebar-documentpreview/src/client/zoom/locales.ts",

@@ -1,53 +1,48 @@
+import type { IconProps } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
-  ICON_MEDIUM_STROKE,
-  ICON_REGULAR_STROKE,
-  ICON_SYMBOLS,
-  type IconSymbolId,
-} from '@deepseek-ai/dsh-client-ui-primitives';
+  useInsertionEffect,
+  type ComponentType,
+  type CSSProperties,
+} from 'react';
 
-function paths(symbol: IconSymbolId) {
-  return Array.from(
-    ICON_SYMBOLS[symbol].matchAll(/<path\b[^>]*\sd="([^"]+)"/g),
-    ([, data]) => data!,
-  );
-}
+// RC.4's public symbol artwork inherits CSS variables at the use site.
+// Retain the regular default for every instance outside these controls.
+const workbenchIconStroke = `
+  :where(symbol[stroke-width="1"]:is(
+    #dsw-icon-search-outline-regular,
+    #dsw-icon-folder-open-outline-regular,
+    #dsw-icon-plus-outline-regular
+  )) {
+    stroke-width: var(--workbench-icon-stroke-width, 1px);
+  }
+`;
 
-const icons = {
-  search: paths('dsw-icon-search-outline-regular'),
-  folder: paths('dsw-icon-folder-open-outline-regular'),
-  more: paths('dsw-icon-ellipsis-outline-regular'),
-  plus: paths('dsw-icon-plus-outline-regular'),
-};
-
-/** Render the approved panel glyphs at the workbench's original stroke scale. */
-export function WorkbenchInlineIcon({
-  icon,
+/** Preserve the existing weight and use the public icon for the drawing. */
+export function WorkbenchStrokeIcon({
+  icon: Icon,
   size,
-  className,
+  stroke = size / 16,
 }: {
-  icon: keyof typeof icons;
+  icon: ComponentType<IconProps>;
   size: number;
-  className?: string;
+  stroke?: number;
 }) {
-  const filled = icon === 'more';
+  useInsertionEffect(() => {
+    const head = document.head;
+    if (head.querySelector('style[data-allrice-workbench-icon-stroke]')) return;
+
+    const stylesheet = document.createElement('style');
+    stylesheet.setAttribute('data-allrice-workbench-icon-stroke', '');
+    stylesheet.textContent = workbenchIconStroke;
+    head.append(stylesheet);
+  }, []);
+
+  const style: CSSProperties & { '--workbench-icon-stroke-width': string } = {
+    '--workbench-icon-stroke-width': stroke + 'px',
+  };
   return (
-    <svg
-      width={size}
-      height={size}
-      className={className}
-      viewBox="0 0 16 16"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      aria-hidden="true"
-      strokeWidth={filled ? ICON_MEDIUM_STROKE : ICON_REGULAR_STROKE}
-    >
-      {icons[icon].map((data) =>
-        filled ? (
-          <path key={data} d={data} fill="currentColor" />
-        ) : (
-          <path key={data} d={data} stroke="currentColor" />
-        ),
-      )}
+    <svg width={size} height={size} aria-hidden="true" style={style}>
+      <Icon size={size} />
     </svg>
   );
 }
