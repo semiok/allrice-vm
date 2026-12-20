@@ -3565,6 +3565,51 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(containsPrivate(JSON.parse(body))).toBe(false);
       });
 
+      const fixed = await commandBrandMediaUser(
+        historyContext,
+        {
+          workspaceId,
+          instanceId: employee.id,
+          requestId: randomUUID(),
+          operation: 'article.references',
+          articleId: secondId,
+          expectedRevision: second.result.article.revision + 1,
+          references: [reference.pin],
+        },
+        db,
+        {
+          identity: { ...identity, threadId: thread.id },
+          bindingRevision: revision,
+          signal: stop.signal,
+        },
+      );
+      if (fixed.result.kind !== 'article') throw Error('Missing fixed article');
+      const sourceArticle = {
+        view: 'article',
+        articleId: secondId,
+      };
+      const admittedArticle = await readPanel(workspacePanel, sourceArticle);
+      expect(admittedArticle.status).toBe(200);
+      expect(await admittedArticle.json()).toMatchObject({
+        article: { references: [reference.pin] },
+      });
+      await reference.revoke();
+      const withdrawnArticle = await readPanel(workspacePanel, sourceArticle);
+      expect(withdrawnArticle.status).toBe(409);
+      expect(withdrawnArticle.headers.get('x-allrice-brand-media-reason')).toBe(
+        'source_unavailable',
+      );
+      const withdrawnBody = await withdrawnArticle.text();
+      expect(JSON.parse(withdrawnBody)).toMatchObject({
+        error: { code: 'CONFLICT', retryable: false },
+      });
+      for (const privateValue of [
+        fixed.result.article.title,
+        secondId,
+        reference.pin.revisionId,
+        reference.text,
+      ])
+        expect(withdrawnBody).not.toContain(privateValue);
       const readerCases = [
         { path: panel, query: { view: 'topics' }, marker: '"view":"topics"' },
         {

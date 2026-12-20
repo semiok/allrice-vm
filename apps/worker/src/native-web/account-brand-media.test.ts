@@ -478,7 +478,8 @@ it('restores current Brand history for an unselected human input and native comp
     let liveGrant: string | null = grant;
     const article = { kind: 'article', id: randomUUID(), revision: 1 } as const;
     const readGrant = vi.fn(async () => liveGrant);
-    const read = vi.fn(async () => [article]);
+    let readable: readonly BrandMediaHistoryProof[] = [article];
+    const read = vi.fn(async () => readable);
     const brand = createAccountBrandMedia(
       ctx,
       { input: () => continued.id, grant: readGrant, read },
@@ -583,44 +584,130 @@ it('restores current Brand history for an unselected human input and native comp
       'dispatch',
     );
 
-    const compactionProof = {
-      phase: 'compaction',
-      anchor: opening.seq,
-      claims: {},
-      disclosurePolicy: accountDisclosurePolicy,
-      protectedKinds: ['personal-memory'],
-      brandMediaGrant: brandMediaHistoryGrants.get(compaction!.request),
-    } as const;
-    appendPluginRecord(session, accountHistoryRecord, compactionProof);
-    const checkpoint = createUserMessage({
-      source: { kind: 'compact-checkpoint', compactionId },
-      content: [{ type: 'text', text: 'Protected compacted article' }],
-    });
-    const range = { start: previous.seq, end: previous.seq };
-    const summary = session.append('compaction/summary', {
+    function commitCheckpoint(
+      compactionId: CompactionId,
+      anchor: SessionSeq,
+      source: SessionSeq,
+      title: string,
+      receipt: ReturnType<typeof brandMediaHistoryGrants.get>,
+    ) {
+      const compactionProof = {
+        phase: 'compaction',
+        anchor,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        protectedKinds: ['personal-memory'],
+        brandMediaGrant: receipt,
+      } as const;
+      appendPluginRecord(session, accountHistoryRecord, compactionProof);
+      const checkpoint = createUserMessage({
+        source: { kind: 'compact-checkpoint', compactionId },
+        content: [{ type: 'text', text: title }],
+      });
+      const range = { start: source, end: source };
+      const summary = session.append('compaction/summary', {
+        compactionId,
+        summary: checkpoint.content,
+        rawOutput: checkpoint.content,
+        shadowedRange: range,
+        shadowedSeqs: [source],
+        shadowedTokenCount: 1,
+        provider: model.provider,
+        model: model.model,
+        llmStreamCall: true,
+      });
+      session.append('user/message', checkpoint, {
+        sourceEventSeqs: [anchor, summary.seq, source],
+        surfaceOp: { op: 'replace', startSeq: range.start, endSeq: range.end },
+      });
+      session.append('compaction/end', { compactionId, turn: 2 });
+      return checkpoint;
+    }
+    const firstReceipt = brandMediaHistoryGrants.get(compaction!.request);
+    const checkpoint = commitCheckpoint(
       compactionId,
-      summary: checkpoint.content,
-      rawOutput: checkpoint.content,
-      shadowedRange: range,
-      shadowedSeqs: [previous.seq],
-      shadowedTokenCount: 1,
-      provider: model.provider,
-      model: model.model,
-      llmStreamCall: true,
-    });
-    session.append('user/message', checkpoint, {
-      sourceEventSeqs: [opening.seq, summary.seq, previous.seq],
-      surfaceOp: { op: 'replace', startSeq: range.start, endSeq: range.end },
-    });
-    session.append('compaction/end', { compactionId, turn: 2 });
+      opening.seq,
+      previous.seq,
+      'Protected compacted article',
+      firstReceipt,
+    );
     const compacted = { ...base, messages: [checkpoint, continued] };
     expect(await project(compacted)).toMatchObject({
       request: { messages: [checkpoint, continued], tools: [] },
       grant,
       history: [article],
     });
+    const edited = { kind: 'article', id: randomUUID(), revision: 1 } as const;
+    const material = {
+      kind: 'quote',
+      encoded: encodeEmployeeFileMention({
+        threadId: randomUUID(),
+        label: '固定参考资料',
+        pin: {
+          kind: 'material',
+          sourceId: randomUUID(),
+          revisionId: randomUUID(),
+          revision: 1,
+          checksum: 'sha256:' + 'c'.repeat(64),
+        },
+      }),
+    } as const;
+    const anotherReply = createAssistantMessage({
+      source: model,
+      content: [{ type: 'text', text: '另一个稿件和固定资料' }],
+    });
+    const otherStep = session.append('step/start', { turn: 2, step: 1 });
+    const other = session.append(
+      'assistant/message',
+      {
+        turn: 2,
+        step: 1,
+        message: anotherReply,
+        stream: [],
+      },
+      { surfaceOp: 'append' },
+    );
+    expect(other.seq).toBeGreaterThan(otherStep.seq);
+    session.append('step/end', { turn: 2, step: 1 });
+    const extra = CompactionId('native-mixed-source-history');
+    const started = session.append('compaction/start', {
+      compactionId: extra,
+      turn: 2,
+    });
+    const mixed = commitCheckpoint(
+      extra,
+      started.seq,
+      other.seq,
+      '不可拆分的组合摘要',
+      {
+        ...firstReceipt!,
+        history: [edited, material],
+      },
+    );
+    const combined = { ...base, messages: [checkpoint, mixed, continued] };
+    readable = [article, edited, material];
+    expect(await project(combined)).toMatchObject({
+      request: { messages: combined.messages },
+      grant,
+      history: [article, edited, material],
+    });
+    for (const remaining of [
+      [article, { ...edited, revision: 2 }, material],
+      [article, edited],
+    ]) {
+      readable = remaining;
+      const projected = await project(combined);
+      expect(projected).toMatchObject({
+        request: { messages: [checkpoint, continued], tools: [] },
+        grant,
+        history: [article],
+      });
+      expect(brandMediaHistoryGrants.get(projected!.request)?.history).toEqual([
+        article,
+      ]);
+    }
     liveGrant = null;
-    expect(await project(compacted)).toBeUndefined();
+    expect(await project(combined)).toBeUndefined();
   } finally {
     lifetime.abort();
     await ctx.fiber.dispose();

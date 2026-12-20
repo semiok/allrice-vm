@@ -52,9 +52,11 @@ import {
   uploadWorkbenchFile,
   watchDEntryNativeAuthority,
   WorkbenchFileError,
+  throwBrandMediaSourceError,
 } from '@allrice/database';
 import { apiProblem } from '../api-error-response';
 import { brandMediaErrorResponse } from '../brand-media/responses';
+import { pgConcurrencyErrorResponse } from '../execution/responses';
 import { getStorageAdapter } from '../storage/runtime';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import {
@@ -185,7 +187,9 @@ export async function readBrandMediaPanelJson(
     sources: [],
     brandMediaPanel: {
       async read(tx, signal) {
-        const result = await readCurrent(tx, { ...access, signal });
+        const result = await readCurrent(tx, { ...access, signal }).catch(
+          throwBrandMediaSourceError,
+        );
         return {
           body: JSON.stringify(result.data),
           assertCurrent: result.assertCurrent,
@@ -193,14 +197,17 @@ export async function readBrandMediaPanelJson(
       },
       async error(cause) {
         const response =
-          cause instanceof DOMException && cause.name === 'TimeoutError'
+          pgConcurrencyErrorResponse(cause, { lockUnavailable: true }) ??
+          (cause instanceof DOMException && cause.name === 'TimeoutError'
             ? apiProblem({
                 status: 503,
                 code: 'DEPENDENCY_UNAVAILABLE',
                 message: '品牌自媒体暂未能确认本次结果，请刷新后核对。',
                 retryable: true,
               })
-            : errorResponse(cause);
+            : errorResponse(cause));
+        for (const [header, value] of Object.entries(workbenchFileHeaders))
+          response.headers.set(header, value);
         const { status } = response;
         if (status === 503) response.headers.set('retry-after', '1');
         return {

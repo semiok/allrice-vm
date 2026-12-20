@@ -941,10 +941,9 @@ export function createAccountBrandMedia(
       let restoredBrand = false;
       for (const message of projected.messages) {
         const id = message.id;
-        if (!id) continue;
+        if (!id || withheldFrames.has(id)) continue;
         const frame = sourceFrames.get(id);
-        if (frame?.confirmedBrand && !withheldFrames.has(id))
-          restoredBrand = true;
+        if (frame?.confirmedBrand) restoredBrand = true;
         const pins =
           frame?.history ??
           (authorized.has(id) || currentResults.has(id)

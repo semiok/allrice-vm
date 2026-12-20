@@ -190,6 +190,13 @@ export function projectAccountBrandMediaRequest(
       )
         return [];
       if (
+        message.role === 'user' &&
+        source?.kind === 'compact-checkpoint' &&
+        message.id &&
+        projection.withheldFrames?.has(message.id)
+      )
+        return [];
+      if (
         request.purpose === 'compaction' &&
         !projection.disclosure &&
         message.role === 'user' &&

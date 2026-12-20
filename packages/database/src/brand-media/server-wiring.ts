@@ -660,24 +660,26 @@ async function transaction<T>(
       snapshot ? { mode: 'isolation level repeatable read' } : {},
     );
   } catch (error) {
-    // Translate only known core source failures. Database/programming errors
-    // keep their original identity and surface as 500, never a false conflict.
-    if (error instanceof ReferenceRuntimeError) fail('source_unavailable');
-    if (
-      error instanceof BrandContentError &&
-      [
-        'source_unavailable',
-        'source_changed',
-        'source_reference_invalid',
-      ].includes(error.code)
-    )
-      fail(
-        error.code as
-          'source_unavailable' | 'source_changed' | 'source_reference_invalid',
-      );
-    throw error;
+    throwBrandMediaSourceError(error);
   }
 }
+
+/** Preserve the same source errors for an owned transaction and the final
+ * browser reader, which already runs in the publication transaction. */
+export function throwBrandMediaSourceError(error: unknown): never {
+  if (error instanceof ReferenceRuntimeError) fail('source_unavailable');
+  if (error instanceof BrandContentError) {
+    const { code } = error;
+    if (
+      code === 'source_unavailable' ||
+      code === 'source_changed' ||
+      code === 'source_reference_invalid'
+    )
+      fail(code);
+  }
+  throw error;
+}
+
 /** Reuse the existing immutable request ledger and its canonical digest. The
  * namespace is shared by add and business commands, so request reuse cannot
  * accidentally execute another operation. Authority is fixed by this entry. */
