@@ -187,6 +187,7 @@ import type {
   SessionControlFrame,
   SessionFollowFrame,
   SessionRequestId,
+  SessionWireEvent,
 } from '@deepseek-ai/dsh-api-session-controller/types';
 import LlmRuntime, {
   HarnessError,
@@ -28175,18 +28176,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
       if (cut?.kind !== 'sequenced')
         throw Error('Missing the steered projection');
-      const page = NativeSession.methods['session/events'].result
-        .create()
-        .parse({
-          records: (await session.readEvents()).map((event) => ({
-            type: 'event',
-            event,
-          })),
-          cursor: todo.seq,
-          hasMore: false,
-        });
       const baseline = {
-        records: page.records,
+        // Keep the native journal references until the Host encodes the page.
+        records: (await session.readEvents()).map((event) => ({
+          type: 'event' as const,
+          event: event as unknown as SessionWireEvent,
+        })),
         projections: { asOfSeq: cut.asOfSeq, values: cut.values },
       };
       for (const endpoint of [
