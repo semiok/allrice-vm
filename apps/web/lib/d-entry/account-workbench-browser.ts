@@ -4291,7 +4291,14 @@ export function createAccountWorkbenchBrowser(
       const { workspaceId, employeeInstanceId, threadId } = root.target;
       const target = { workspaceId, employeeInstanceId, threadId };
       initialRestoration = false;
-      pendingAddress = { root, replace };
+      // A replacement mux must confirm an interrupted selection before it
+      // publishes the address. Keep that intent bound to this root and URL.
+      pendingAddress = {
+        root,
+        replace,
+        expectedHref: location.href,
+        requiresConfirmation: true,
+      };
       return focusSelection(target, options);
     },
   };

@@ -1712,8 +1712,8 @@ describe('account workbench browser focus', () => {
       publishMux(replacement, crypto.randomUUID());
       expect(reads.aborted).toBe(false);
       expect(workbench.queryReadAuthority?.()).toBe(reads);
-      const models = modelCatalog();
       await vi.waitFor(() => expect(pending).toHaveLength(2));
+      const models = modelCatalog();
       const denied = vi.fn();
       const off = workbench.subscribeFocusFailure?.(denied);
       if (outcome === 'denied') {
@@ -1737,6 +1737,23 @@ describe('account workbench browser focus', () => {
       off?.();
     },
   );
+
+  it('does not retry an interrupted selection after the address moves', async () => {
+    const f = fixture();
+    const interrupted = expect(f.commit(f.next)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    f.socket().close(1006);
+    f.pending[0]!.acknowledge();
+    await interrupted;
+    location.hash = 'newer-address';
+    f.publishMux(f.mux(), crypto.randomUUID());
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(f.pending).toHaveLength(1);
+    expect(f.workbench.isHostSelectionCurrent?.(f.next)).toBe(false);
+    expect(history.pushState).not.toHaveBeenCalled();
+    expect(history.replaceState).not.toHaveBeenCalled();
+  });
 
   it('rejects a previous selection after archive and restore before its first native projection', async () => {
     const { first, next, pending, workbench, open, publishDirectory } = fixture(
