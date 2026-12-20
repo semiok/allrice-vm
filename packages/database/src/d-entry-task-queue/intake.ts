@@ -534,8 +534,10 @@ export function createIntakeMethods(
       if (!origin || origin.binding.parentNativeSessionId !== null)
         return deny();
       const binding = origin.binding;
+      // Team returns pin the disclosed members before taking VM and Host,
+      // so a busy member session cannot stall unrelated work on the account.
       const submissionAuthority =
-        source !== 'delegation'
+        source !== 'delegation' || teamReturn
           ? await authorize(tx, binding, input.requestId)
           : undefined;
       // Ordered against publication of the physical idle-stop owner. A task
@@ -547,11 +549,6 @@ export function createIntakeMethods(
           and disk_retained and phase<>'deleted' for share`;
       if (!vm) return deny();
       if (vm.lease_owner !== null) throw Error('D_ENTRY_TASK_VM_TRANSITION');
-      if (teamReturn) {
-        const { assertDEntryAccountHostWriter } =
-          await import('../d-entry-account-host.ts');
-        await assertDEntryAccountHostWriter(tx, teamReturn.host, false, true);
-      }
       const { loginSessionId: login, recheckIssuer } =
         submissionAuthority ?? (await authorize(tx, binding, input.requestId));
       const [available] = await tx`select s.id from allrice_chat_sessions s
@@ -564,6 +561,11 @@ export function createIntakeMethods(
             = ${accountBrandMediaRoot(tx)}
         for share of s,e`;
       if (!available) return deny();
+      if (teamReturn) {
+        const { assertDEntryAccountHostWriter } =
+          await import('../d-entry-account-host.ts');
+        await assertDEntryAccountHostWriter(tx, teamReturn.host, false, true);
+      }
       const priorPrompt = async () => {
         const [prior] = await tx<
           {
