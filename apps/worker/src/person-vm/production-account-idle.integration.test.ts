@@ -14,13 +14,13 @@ import ScheduleService, {
   ScheduleId,
   type ScheduleTask,
 } from '@deepseek-ai/dsh-schedule';
-import { SessionId } from '@deepseek-ai/dsh-session';
+import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionStore from '@deepseek-ai/dsh-session-store';
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { z } from 'zod';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, IncomingMessage, ServerResponse } from 'node:http';
 import {
@@ -50,7 +50,8 @@ import {
   createDEntryCutoverGateStore,
   createDEntryTaskQueue,
   readDEntryTeamReturns,
-  withDEntryBusinessAuthority,
+  withDEntryAccountFirstModelDispatch,
+  type DEntryTaskClaim,
   createEmployeeInstance,
   finishDEntryA2Write,
   createSession,
@@ -151,6 +152,10 @@ import {
   createStageAAccountRuntime,
   type StageAAccountGuestControl,
 } from '../native-web/account-runtime.js';
+import { createProductionAccountModel } from './model-authorization/account-model.js';
+import type { AccountNativeModelGuest } from './model-authorization/contracts.js';
+// @ts-expect-error The sealed native Guest proof reader is JavaScript.
+import { readScheduledMessage } from '../../dsh/allrice-native-web-owner.mjs';
 import { createProductionAccountIdle } from './production-account-idle.js';
 import * as upgradeFence from './production-upgrade-fence.js';
 import {
@@ -259,7 +264,6 @@ suite('production account idle ownership', () => {
       {
         workspaceId: binding.workspaceId,
         employeeInstanceId: issuerEmployeeId,
-        threadId: issuerThread.id,
       },
       db,
     );
@@ -294,10 +298,9 @@ suite('production account idle ownership', () => {
       signal,
       db,
     );
-    const teamGrant = await db.begin((tx) =>
-      readTeamTaskPluginGrant(tx, issuer),
-    );
-    if (!teamGrant) throw Error('Missing current Team grant');
+    const granted = await db.begin((tx) => readTeamTaskPluginGrant(tx, issuer));
+    if (!granted) throw Error('Missing current Team grant');
+    const teamGrant = granted;
     let recording: Capture | undefined;
     const traced = database.createDedicatedDatabase({
       options: {
@@ -309,6 +312,7 @@ suite('production account idle ownership', () => {
     });
     const replace = vi.spyOn(database, 'getDatabase').mockReturnValue(traced);
     let serving: Promise<void> | undefined;
+    const modelWrites = new Map<string, (write: () => void) => Promise<void>>();
     const failures: unknown[] = [];
     const server = createServer((request, response) => {
       serving = (async () => {
@@ -336,10 +340,18 @@ suite('production account idle ownership', () => {
         }
         expect(request.url).toBe('/v1/stream');
         recording?.model.push(body);
-        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
-        response.end(
-          JSON.stringify({ type: 'finish', reason: { kind: 'stop' } }) + '\n',
+        const reference = String(
+          request.headers['x-allrice-model-call-reference'],
         );
+        const publish = modelWrites.get(reference);
+        if (!publish || !modelWrites.delete(reference))
+          throw Error('Missing one-use A5 reference');
+        await publish(() => {
+          response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+          response.end(
+            JSON.stringify({ type: 'finish', reason: { kind: 'stop' } }) + '\n',
+          );
+        });
       })().catch((failure: unknown) => {
         failures.push(failure);
         response.destroy();
@@ -363,7 +375,7 @@ suite('production account idle ownership', () => {
         ScheduleId('u5-c-differential-reminder'),
         '定时任务到期，请整理今天的交付。',
         60,
-        Date.UTC(2099, 11, 1),
+        Date.now(),
         '今日交付',
       );
       const payloads = new Map(
@@ -426,32 +438,6 @@ suite('production account idle ownership', () => {
         const content = notice.content[0];
         if (content?.type !== 'text') throw Error('Missing DSH prompt text');
         const command = commandFor(binding, content.text);
-        if (path === 'schedule') {
-          return {
-            task: await tasks.enqueueSchedule(
-              binding,
-              command,
-              async (tx, root) => {
-                await withDEntryBusinessAuthority(
-                  {
-                    address: root,
-                    host: entry.host,
-                    source: {
-                      kind: 'schedule-admission',
-                      occurrenceId: command.requestId,
-                    },
-                  },
-                  signal,
-                  async (scope) => {
-                    expect(scope.origin.session).toEqual(binding);
-                  },
-                  (work) => work(tx),
-                );
-              },
-              signal,
-            ),
-          };
-        }
         if (path === 'team') {
           const lead = await tasks.enqueuePrompt(
             caller,
@@ -508,8 +494,17 @@ suite('production account idle ownership', () => {
         const native = new Context();
         const local = await mkdtemp(join(tmpdir(), 'allrice-u5-c-delta-'));
         const sample: Capture = { model: [], references: [], sql: [], rpc: [] };
-        let notice = payloads.get(path)!;
+        let notice: UserMessage = payloads.get(path)!;
         const markAccepted = deferred();
+        const adapterId = randomBytes(32).toString('hex');
+        let opening:
+          { attemptId: string; turn: number; cursor: number } | undefined;
+        let taskClaim: DEntryTaskClaim | undefined;
+        let scheduledProof: ReturnType<
+          NonNullable<AccountNativeModelGuest['readNativeAttemptFor']>
+        > extends Promise<infer T>
+          ? NonNullable<T>['scheduled']
+          : never;
         try {
           await native.plugin(AgentRegistry).await();
           await native
@@ -596,6 +591,163 @@ suite('production account idle ownership', () => {
               definitions.set(tool.name, tool);
             }
           }
+          native.on(
+            'agent/assistant-stream',
+            ({ agent, frame }) => {
+              if (
+                frame.type === 'start' &&
+                agent.id === binding.nativeSessionId
+              ) {
+                opening = {
+                  attemptId: frame.attemptId,
+                  turn: frame.turn,
+                  cursor: agent.session.seq - 1,
+                };
+              }
+            },
+            { global: true },
+          );
+          const nativeModel: AccountNativeModelGuest = {
+            nativeInstanceId: randomUUID(),
+            modelAdapterId: adapterId,
+            revoked: signal,
+            async readNativeAttemptFor(
+              _context,
+              address,
+              checking,
+              _purpose,
+              current,
+            ) {
+              await current?.(checking);
+              sample.rpc.push({
+                request: 'observe native model attempt',
+                address,
+              });
+              const session = native.sessions.get(
+                SessionId(binding.nativeSessionId),
+              );
+              if (!opening || !session) return null;
+              if (
+                !session
+                  .snapshotEvents()
+                  .some(
+                    (event) =>
+                      event.type === 'user/message' &&
+                      event.data.id === notice.id,
+                  )
+              )
+                return null;
+              const prompt = taskClaim?.attempt && {
+                sessionId: binding.nativeSessionId,
+                messageId: notice.id,
+                requestId: taskClaim.requestId,
+                scopeId: taskClaim.attempt.attemptId,
+                turn: opening.turn,
+              };
+              if (!prompt && !scheduledProof) return null;
+              return {
+                id: opening.attemptId,
+                turn: opening.turn,
+                kind: 'assistant',
+                cursor: SessionSeq(opening.cursor),
+                sourceTurn: opening.turn,
+                rootSessionId: binding.nativeSessionId,
+                recipient: recipientForCurrentAttempt!,
+                delegated: false,
+                inheritedPromptIndexes: [],
+                prompts: prompt ? [prompt] : [],
+                promptIds: prompt ? [prompt.requestId] : [],
+                scheduled: scheduledProof,
+                observation: null,
+              };
+            },
+            async withNativeModelFirstWrite(address, expected, active, write) {
+              const observed = await nativeModel.readNativeAttemptFor(
+                caller,
+                address,
+                active,
+              );
+              expect(observed).toEqual(expected);
+              await write(active);
+            },
+            scheduleWriteGuard(id, ids, lifetime = signal) {
+              expect(id).toBe(binding.nativeSessionId);
+              expect([...ids]).toEqual([reminder.id]);
+              let current = true;
+              const unwatch = native.on('schedule/changed', () => {
+                current = false;
+              });
+              lifetime.addEventListener('abort', unwatch, { once: true });
+              return () => current && !lifetime.aborted;
+            },
+            async readScheduleCatalog(verify, checking) {
+              await verify(checking);
+              sample.rpc.push({ request: 'read native schedule catalog' });
+              return native.schedule.catalog();
+            },
+            async readScheduleDelivery() {
+              return undefined;
+            },
+            async readScheduleDeliveries() {
+              return new Map();
+            },
+            async readManagedModelImageFor() {
+              throw Error('No image was selected in this differential');
+            },
+          };
+          let recipientForCurrentAttempt: string | undefined;
+          const authorizeModel = createProductionAccountModel({
+            runJournalOwners: () => [],
+            async currentModel(_vm, active, tx) {
+              if (tx) await verifyHost(active, tx);
+              else await traced.begin((locked) => verifyHost(active, locked));
+              return {
+                key: entry.host,
+                guest: nativeModel,
+                sessions: {
+                  async inspect(id) {
+                    sample.rpc.push({ request: 'inspect native session', id });
+                    const current = native.agents.get(SessionId(id));
+                    if (!current) throw Error('Missing current native Session');
+                    return {
+                      nativeSessionId: current.id,
+                      parentNativeSessionId: null,
+                      nativeWorkspaceId: binding.nativeWorkspaceId,
+                      cwd: binding.cwd,
+                      agentPreset: binding.preset.agentPreset,
+                      liveAgentPreset: binding.preset.agentPreset,
+                      started: true,
+                      subagent: false,
+                    };
+                  },
+                  async create() {
+                    throw Error('The fixture root already exists');
+                  },
+                  async ensurePreset() {},
+                  async selectBlankPreset() {
+                    throw Error('The fixture root has adopted input');
+                  },
+                },
+                async readAcceptedMessage(id, messageId) {
+                  sample.rpc.push({
+                    request: 'read native inbox acceptance',
+                    id,
+                    messageId:
+                      messageId === notice.id ? 'current-message' : messageId,
+                  });
+                  const first = native.sessions
+                    .get(SessionId(id))
+                    ?.snapshotEvents()
+                    .find(
+                      (event) =>
+                        event.type === 'agent/inbox/spliced' &&
+                        event.data.inserted.some(({ id }) => id === messageId),
+                    );
+                  return first ? { messageId, cursor: first.seq } : null;
+                },
+              };
+            },
+          });
           native.llm.registerAdapter(
             ['fixture'],
             new GatewayLlmAdapter(origin + '/v1/stream', 'e'.repeat(43), {
@@ -615,9 +767,56 @@ suite('production account idle ownership', () => {
                   ...(path === 'schedule' && { automationInputId: notice.id }),
                 });
               },
-              resolveCallReference: async (selection) => {
+              async resolveCallReference(selection, checking) {
                 sample.references.push(selection);
-                return 'r'.repeat(43);
+                recipientForCurrentAttempt =
+                  randomBytes(32).toString('base64url');
+                const authorized = await authorizeModel(
+                  entry.host,
+                  {
+                    sessionId: selection.sessionId,
+                    adapterId,
+                    recipient: recipientForCurrentAttempt,
+                    ...(selection.brandMediaGrant && {
+                      brandMediaGrant: selection.brandMediaGrant,
+                    }),
+                  },
+                  'assistant',
+                  checking,
+                );
+                expect(authorized.scheduledOnly).toBe(path === 'schedule');
+                expect(authorized.toolDelegation).toBe(path === 'team');
+                const reference = randomBytes(32).toString('base64url');
+                modelWrites.set(reference, async (write) => {
+                  const publish = async () => {
+                    await traced.begin((tx) =>
+                      withDEntryAccountFirstModelDispatch(
+                        authorized.scheduledOnly
+                          ? undefined
+                          : authorized.context,
+                        binding,
+                        checking,
+                        async (assertLogin) => {
+                          assertLogin?.();
+                          write();
+                        },
+                        tx,
+                        (locked, writer, principal) =>
+                          authorized.lockAdmission(writer, locked, principal),
+                      ),
+                    );
+                  };
+                  const writeCurrent = () =>
+                    authorized.withTeamFirstWrite?.(checking, publish) ??
+                    publish();
+                  if (authorized.withPreparedScheduleWrite)
+                    await authorized.withPreparedScheduleWrite(
+                      checking,
+                      writeCurrent,
+                    );
+                  else await writeCurrent();
+                });
+                return reference;
               },
             }),
           );
@@ -634,10 +833,21 @@ suite('production account idle ownership', () => {
               [
                 reminder.id,
                 {
-                  record: reminder,
+                  record: createEveryScheduleRecord(
+                    reminder.id,
+                    reminder.prompt,
+                    60,
+                    Date.now() - 59_500,
+                    reminder.title,
+                  ),
                   target: { kind: 'session', sessionId: agent.id },
                   status: 'active',
                   involvedSessionIds: [agent.id],
+                  deliveryHistory: {
+                    records: [],
+                    earlierRecordsUnavailable: false,
+                    earlierRecordsPruned: false,
+                  },
                 },
               ],
             ]);
@@ -662,43 +872,83 @@ suite('production account idle ownership', () => {
 
           recording = sample;
           if (path === 'schedule') {
-            const dispatched = await native.schedule.run(
-              { id: reminder.id },
-              signal,
-            );
-            if (!('lastDelivery' in dispatched) || !dispatched.lastDelivery)
-              throw Error('Missing native scheduled delivery');
-            sample.scheduleReceipt = dispatched.lastDelivery;
+            await expect
+              .poll(
+                async () => {
+                  const [row] = await native.schedule.catalog();
+                  sample.scheduleReceipt = row?.lastDelivery;
+                  return sample.scheduleReceipt ?? null;
+                },
+                { timeout: 5_000 },
+              )
+              .not.toBeNull();
             const inbox = agent.session
               .snapshotEvents()
               .flatMap((event) =>
                 event.type === 'agent/inbox/spliced' ? event.data.inserted : [],
               );
             const delivered = inbox.find(
-              (message) => message.id === dispatched.lastDelivery!.messageId,
+              (message) => message.id === sample.scheduleReceipt!.messageId,
             );
             if (!delivered || String(delivered.source.kind) !== 'schedule')
               throw Error('Missing native schedule inbox message');
             notice = delivered;
-          }
-          const { task, leading } = await startTask(path, notice);
-          const accepted = await accept(task.id, notice.id);
-          if (path === 'team' || path === 'schedule')
+            const proof = readScheduledMessage(delivered);
+            if (!proof) throw Error('Missing native schedule proof');
+            scheduledProof = [proof];
             await guest.readDispatch(binding.nativeSessionId, signal, false);
-          markAccepted.resolve();
-          if (path !== 'schedule') agent.send(notice, 'next-turn', true);
-          await agent.whenIdle();
+            markAccepted.resolve();
+            await agent.whenIdle();
+            const [adopted] = await tasks.readActiveAttempts(entry.host);
+            if (!adopted || adopted.requestId !== delivered.id)
+              throw Error('A5 did not adopt the native schedule delivery');
+            const cursor = agent.session
+              .snapshotEvents()
+              .find(
+                (event) =>
+                  event.type === 'agent/inbox/spliced' &&
+                  event.data.inserted.some(({ id }) => id === delivered.id),
+              )?.seq;
+            if (cursor === undefined)
+              throw Error('Missing adopted schedule cursor');
+            expect(
+              await tasks.terminal(
+                entry.host,
+                adopted,
+                'succeeded',
+                proof.digest,
+                {
+                  receiptId: proof.digest,
+                  messageId: delivered.id,
+                  cursor,
+                },
+              ),
+            ).toBe(true);
+          }
+          const started =
+            path === 'schedule' ? undefined : await startTask(path, notice);
+          const task = started?.task;
+          const leading = started?.leading;
+          if (task) {
+            const accepted = await accept(task.id, notice.id);
+            taskClaim = accepted.armed;
+            if (path === 'team')
+              await guest.readDispatch(binding.nativeSessionId, signal, false);
+            agent.send(notice, 'next-turn', true);
+            await agent.whenIdle();
+            expect(
+              await tasks.terminal(
+                entry.host,
+                accepted.armed,
+                'succeeded',
+                accepted.receipt.receiptId,
+                accepted.receipt,
+              ),
+            ).toBe(true);
+          }
           await serving;
-          expect(
-            await tasks.terminal(
-              entry.host,
-              accepted.armed,
-              'succeeded',
-              accepted.receipt.receiptId,
-              accepted.receipt,
-            ),
-          ).toBe(true);
-          if (leading) {
+          if (leading && !task) throw Error('Missing Team member task');
+          if (leading && task) {
             await traced`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
               values (${task.id},${entry.host.organizationId},${binding.workspaceId},${binding.personId},'succeeded','{}')`;
             await traced`update allrice_runs set state='succeeded' where id=${leading.armed.id}`;
@@ -778,14 +1028,14 @@ suite('production account idle ownership', () => {
               ),
             ).toBe(true);
           }
-          expect(failures).toEqual([]);
+          if (failures.length) throw failures[0];
           expect(agent.session.snapshotEvents().at(-1)).toMatchObject({
             type: 'turn/end',
             data: { reason: { kind: 'completed' } },
           });
           expect(sample.model).toHaveLength(1);
           expect(sample.references).toHaveLength(1);
-          expect(sample.rpc).toHaveLength(1);
+          expect(sample.rpc.length).toBeGreaterThan(1);
           expect(sample.sql.length).toBeGreaterThan(0);
           if (path === 'memory') {
             const output = JSON.stringify(sample.model);

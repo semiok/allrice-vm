@@ -23,6 +23,7 @@ import {
   accountPortalDeadlineHeader,
   brandMediaRelease,
   brandMediaConversationSelector,
+  encodeEmployeeFileMention,
   DEntryAccountWorkbenchRootSchema,
   DEntryModelDisclosureSchema,
   type DEntryEmployeeSessionBinding,
@@ -84,11 +85,14 @@ import {
 import { createDEntryPrincipalControl } from '../src/d-entry/principal-control.js';
 import * as releasedProfile from '../src/d-entry/released-profile.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
+import * as productionModel from '../src/person-vm/production-native-model-execution.js';
+import * as gatewayModule from '@allrice/model-gateway';
 import { createProductionPersonVmAuthority } from '../src/person-vm/production-authority.js';
 import { PersonVmError } from '@allrice/person-vm';
 import { accountBrandMediaDescriptor } from '../src/native-web/account-brand-media-descriptor.js';
 import { withAccountPromptScope } from '../src/native-web/account-prompt-scope.js';
 import { setupNativeWebFixture } from '../src/native-web/owner.native.fixture.js';
+import { publishBrandMediaReference } from './account-brand-media-reference.fixture.js';
 import { openBrandMediaControlFixture } from './account-brand-media-control.fixture.js';
 import { openBrandMediaModelFixture } from './account-brand-media-model.fixture.js';
 import { AccountWorkbenchCarrierLoginDenied } from '../src/native-web/account-authority-cache.js';
@@ -164,12 +168,14 @@ async function runBrandHistoryTurn(input: {
   identity: DEntryIdentity;
   privateTitle: string;
   articleId: string;
+  material: { mention: string; text: string };
   signal: AbortSignal;
 }) {
   const { db, context, binding, host, jobId, identity, signal } = input;
   const sessionId = SessionId(binding.nativeSessionId);
   const toolName = accountBrandMediaDescriptor.readTool.name;
-  const prompt = `${brandMediaConversationSelector}\n请读取当前品牌工作台的这篇文章，并告诉我文章标题。`;
+  const question = `${brandMediaConversationSelector}\n请结合我选的资料读取这篇品牌文章，并告诉我文章标题。`;
+  const prompt = question + '\n' + input.material.mention;
   const ordinaryReply = '已收到你的品牌工作台查询。';
   const derivedReply = '当前文章标题为 ' + input.privateTitle;
   const store = createDEntryAccountHostStore(db, undefined, {
@@ -260,51 +266,93 @@ async function runBrandHistoryTurn(input: {
       await fixture.owner.createRootFor(context, { sessionId }, signal),
     ).toMatchObject({ ok: true, value: { sessionId } });
     let rounds = 0;
-    model = await openBrandMediaModelFixture({
-      context,
-      host,
-      binding,
-      runId: task.id,
-      fixture,
-      cleanup,
-      origin,
-      signal,
-      verifyWireInput(text, tools) {
-        if (!rounds) {
-          expect(text).toContain(JSON.stringify(prompt).slice(1, -1));
-          expect(tools).toEqual(
-            expect.arrayContaining([
-              expect.objectContaining({ name: toolName }),
-            ]),
-          );
-        } else {
-          expect(text).toContain(input.privateTitle);
-        }
-      },
-      async *stream(_call, request) {
-        if (rounds++ === 0) {
-          expect(request.tools?.map(({ name }) => name)).toContain(toolName);
-          yield { type: 'text-delta', index: 0, text: ordinaryReply };
-          yield {
-            type: 'tool-call-delta',
-            index: 1,
-            id: ToolCallId(randomUUID()),
-            name: toolName,
-            argumentsDelta: JSON.stringify({
-              view: 'article',
-              articleId: input.articleId,
-            }),
-          };
-          yield { type: 'finish', reason: { kind: 'tool-calls' } };
-        } else {
-          expect(JSON.stringify(request.messages)).toContain(
-            input.privateTitle,
-          );
-          yield { type: 'text-delta', index: 0, text: derivedReply };
-          yield { type: 'finish', reason: { kind: 'stop' } };
-        }
-      },
-    });
+    // The AI fixture does not ordinarily need current @file input preparation.
+    // Pass through the same installed reference preparer as the production Worker.
+    type Attach = ReturnType<
+      typeof productionModel.createProductionNativeModelExecution
+    >['attach'];
+    let prepare: Awaited<ReturnType<Attach>>['prepareReferences'];
+    const makeModel = productionModel.createProductionNativeModelExecution;
+    const installModel = vi
+      .spyOn(productionModel, 'createProductionNativeModelExecution')
+      .mockImplementation(() => {
+        const original = makeModel();
+        return {
+          ...original,
+          async attach(...args) {
+            const installed = await original.attach(...args);
+            prepare = installed.prepareReferences;
+            return installed;
+          },
+        };
+      });
+    const makeGateway = gatewayModule.createModelGateway;
+    const routeGateway = vi
+      .spyOn(gatewayModule, 'createModelGateway')
+      .mockImplementation((options) =>
+        makeGateway({
+          ...options,
+          prepareReferences(...args) {
+            if (!prepare)
+              throw Error('The native file source is not installed');
+            return prepare(...args);
+          },
+        }),
+      );
+    try {
+      model = await openBrandMediaModelFixture({
+        context,
+        host,
+        binding,
+        runId: task.id,
+        fixture,
+        cleanup,
+        origin,
+        signal,
+        verifyWireInput(text, tools) {
+          expect(text).toContain(input.material.text);
+          if (!rounds) {
+            expect(text).toContain(JSON.stringify(question).slice(1, -1));
+            expect(tools).toEqual(
+              expect.arrayContaining([
+                expect.objectContaining({ name: toolName }),
+              ]),
+            );
+          } else {
+            expect(text).toContain(input.privateTitle);
+          }
+        },
+        async *stream(_call, request) {
+          if (rounds++ === 0) {
+            expect(request.tools?.map(({ name }) => name)).toContain(toolName);
+            yield { type: 'text-delta', index: 0, text: ordinaryReply };
+            yield {
+              type: 'tool-call-delta',
+              index: 1,
+              id: ToolCallId(randomUUID()),
+              name: toolName,
+              argumentsDelta: JSON.stringify({
+                view: 'article',
+                articleId: input.articleId,
+              }),
+            };
+            yield { type: 'finish', reason: { kind: 'tool-calls' } };
+          } else {
+            expect(JSON.stringify(request.messages)).toContain(
+              input.privateTitle,
+            );
+            expect(JSON.stringify(request.messages)).toContain(
+              input.material.text,
+            );
+            yield { type: 'text-delta', index: 0, text: derivedReply };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          }
+        },
+      });
+    } finally {
+      routeGateway.mockRestore();
+      installModel.mockRestore();
+    }
     const issue = {
       scopeId: armed.attempt.attemptId,
       access: 'execute' as const,
@@ -503,6 +551,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     const { db, databaseUrl } = fixture;
     if (!databaseUrl) throw Error('Missing isolated authority feed database');
     vi.stubEnv('DATABASE_URL', databaseUrl);
+    vi.stubEnv('ALLRICE_STORAGE_ROOT', fixture.storageRoot);
     const databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
     const stop = new AbortController();
     const peers = new Set<WsClient>();
@@ -2948,6 +2997,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(response.status).toBe(200);
         expect(body).not.toContain(protectedText);
       }
+      const reference = await publishBrandMediaReference(
+        fixture,
+        historyContext,
+      );
+      const [pinned] = await db<{ checksum: string; revision: number }[]>`
+        select o.checksum, r.revision from allrice_knowledge_revisions r
+        join allrice_storage_objects o on o.id=r.file_object_id
+        where r.id=${reference.pin.revisionId}`;
+      if (!pinned) throw Error('Missing exact @file source');
       const observedNative = await runBrandHistoryTurn({
         db,
         context: historyContext,
@@ -2957,6 +3015,19 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         identity: { ...identity, threadId: thread.id },
         privateTitle: protectedText,
         articleId: article.article.id,
+        material: {
+          text: reference.text,
+          mention: encodeEmployeeFileMention({
+            threadId: thread.id,
+            label: reference.fileName,
+            pin: {
+              kind: 'material',
+              sourceId: reference.pin.sourceId,
+              revisionId: reference.pin.revisionId,
+              ...pinned,
+            },
+          }),
+        },
         signal: AbortSignal.any([stop.signal, AbortSignal.timeout(40_000)]),
       });
       const raw = TYPERT_REMOTE.methods['session/events'].result
