@@ -13,7 +13,10 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Socket, type AddressInfo } from 'node:net';
+import type { TransactionSql } from 'postgres';
+import { z } from 'zod';
 import {
+  dEntryAdmittedTeamIntentKey,
   dEntryEmployeeAgentPresetId,
   DEntryGoalMutationSchema,
   DEntryGoalScopeSchema,
@@ -33,12 +36,14 @@ import {
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
+  createDEntryTaskQueue,
   createEmployeeInstance,
   createSession,
   DEntryAccountHostFenceError,
   DEntryAccountPublicationSchema,
   DEntryAccountPublicationSourceDenied,
   dEntryReleasePolicyKey,
+  dEntryDelegationDeliveryIds,
   pinDEntryEmployeeSession,
   publishDEntryAccountOutput,
   publishDEntryAccountHistoryCatalog,
@@ -52,7 +57,7 @@ import {
 } from '@allrice/database';
 import { WebSocket } from 'ws';
 import { Context } from '@deepseek-ai/cordis';
-import { assembleContextFor } from '@deepseek-ai/dsh-agent';
+import { assembleContextFor, type Agent } from '@deepseek-ai/dsh-agent';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import {
   AttachmentId,
@@ -72,6 +77,7 @@ import {
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import SessionStore from '@deepseek-ai/dsh-session-store';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
@@ -103,6 +109,7 @@ import { admissionFixture } from '../../../packages/egress-gateway/src/admission
 import { deferred } from '../../../packages/model-gateway/src/gateway.fixture.ts';
 import {
   authorizeAccountGuestGoalRound,
+  createAccountGuestDelegationTool,
   postAccountGuestControl,
 } from '../src/native-web/account-capabilities/guest-control.js';
 import { createAccountHostCapabilityHandler } from '../src/native-web/account-host/capabilities.js';
@@ -110,6 +117,7 @@ import { createAccountHostDocument } from '../src/native-web/account-host/docume
 import {
   readAccountDelegationStatus,
   readAccountDelegationStatuses,
+  runAccountTeamDelegation,
 } from '../src/native-web/account-host/delegation.js';
 import { createAccountHostNative } from '../src/native-web/account-host/native.js';
 import { createAccountHostReverseService } from '../src/native-web/account-host/reverse-envelope.js';
@@ -125,6 +133,10 @@ import {
 import * as releasedProfile from '../src/d-entry/released-profile.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
 import { createAccountGoalGuestFixture } from './account-goal-guest.fixture.js';
+import {
+  createFixtureSession,
+  provideFixtureSessionQuery,
+} from './native-session.fixture.js';
 import { fixtureSkillPageAuthority } from './account-skill-page.fixture.js';
 import { createProductionEgressAuthority } from '../src/person-vm/production-egress-authority.js';
 import { bindProductionAccountControl } from '../src/person-vm/production-sources.js';
@@ -199,13 +211,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         requestId: randomUUID(),
         profile: { name: 'Read publication fixture' },
       });
-      if (withColleague)
-        await createEmployeeInstance(context, {
-          expectedOwnerId: personId,
-          workspaceId,
-          requestId: randomUUID(),
-          profile: { name: 'Authorized publication colleague' },
-        });
+      const colleague = withColleague
+        ? await createEmployeeInstance(context, {
+            expectedOwnerId: personId,
+            workspaceId,
+            requestId: randomUUID(),
+            profile: { name: 'Authorized publication colleague' },
+          })
+        : undefined;
       const thread = await createChatSession(
         context,
         {
@@ -339,6 +352,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         native,
         root,
         epoch,
+        colleague,
         fixture,
         service,
         reverse,
@@ -1720,7 +1734,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     });
 
-    async function openAccountEgress(f: Fixture) {
+    async function openAccountEgress(f: Fixture, service = f.service) {
       const active = new AbortController();
       const egress = createProductionEgressAuthority({
         lifetime: active.signal,
@@ -1746,7 +1760,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         policy: { routes: [] },
         services: [
           bindProductionAccountControl(
-            f.service,
+            service,
             {
               registerModelRead: () => () => {},
             },
@@ -1811,6 +1825,219 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         }
       } finally {
         await reverse.close();
+      }
+    });
+
+    it('delivers a known delegation rollback through Host, Egress and Guest while keeping an earlier lost receipt uncertain', async () => {
+      const f = await setup(false, true);
+      const active = AbortSignal.timeout(12_000);
+      const employeeInstanceId = f.colleague!.id;
+      const request = {
+        operation: 'delegate' as const,
+        employeeInstanceId,
+        instructions: 'Prepare a short briefing',
+      };
+      const address = f.root.nativeSessionId as SessionId;
+      const requestId = randomUUID();
+      const human = createUserMessage({
+        source: { kind: 'user', rpcId: requestId as SessionRequestId },
+        content: [{ type: 'text', text: 'Ask a colleague for a briefing' }],
+      });
+      const queue = createDEntryTaskQueue(f.db, f.hostStore);
+      await queue.configureAccount(f.host.personId, 2);
+      const lead = await queue.enqueuePrompt(
+        f.context,
+        f.root,
+        {
+          requestId,
+          input: { text: 'Ask a colleague for a briefing' },
+        },
+        active,
+      );
+      const claims = (await queue.reserve(f.host))!;
+      const armed = (await queue.arm(f.host, claims, 'dispatch'))!;
+      expect(
+        await queue.accepted(f.host, armed, {
+          executionId: lead.id,
+          attemptId: armed.attempt!.attemptId,
+          kind: 'accepted',
+          receiptId: randomUUID(),
+          messageId: human.id,
+          cursor: 7,
+        }),
+      ).toBe(true);
+      await f.db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+        values (${lead.id},${f.host.organizationId},${f.root.workspaceId},${f.host.personId},'running','{}')`;
+      await f.db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+        values (${lead.id},${f.db.json({
+          employee: { session: f.root, rootNativeSessionId: address },
+          source: { kind: 'human', loginSessionId: f.context.sessionId },
+        })})`;
+      await f.db`update allrice_d_entry_task_queue set input=input || ${f.db.json(
+        {
+          [dEntryAdmittedTeamIntentKey]: {
+            rootSessionId: address,
+            enabled: true,
+            preferenceRevision: 1,
+            grantEpoch: f.epoch,
+          },
+        },
+      )} where id=${lead.id}`;
+
+      const enrollEmployee = vi
+        .fn()
+        .mockRejectedValue(Error('Unexpected native creation'));
+      const enqueue = vi
+        .fn()
+        .mockRejectedValue(Error('Unexpected delegation enqueue'));
+      type Ports = Parameters<typeof runAccountTeamDelegation>[2];
+      const receiver: NonNullable<Ports['receiver']> = {
+        enrollEmployee,
+        sessions: {} as NonNullable<Ports['receiver']>['sessions'],
+        opening: new Set(),
+      };
+      let loseNext = false;
+      let delegateAttempts = 0;
+      const input = {
+        store: f.hostStore,
+        configuration: {},
+      } as AccountHostInput;
+      const handler = createAccountHostCapabilityHandler(
+        input,
+        { entries: f.entries, uploads: new Map() },
+        f.native,
+        async (
+          _entry,
+          id,
+          callId,
+          messageId,
+          grantEpoch,
+          preferenceRevision,
+          args,
+          signal,
+        ) => {
+          delegateAttempts++;
+          if (loseNext) {
+            loseNext = false;
+            throw Error('Fixture unavailable receipt');
+          }
+          const begin = f.db.begin.bind(f.db);
+          const writerLocked = deferred<void>();
+          const releaseWriter = deferred<void>();
+          let writer: Promise<unknown> | undefined;
+          const pause = vi.spyOn(f.db, 'begin').mockImplementationOnce((async (
+            run: (tx: TransactionSql) => Promise<unknown>,
+          ) => {
+            const admitted = await begin(run);
+            writer = begin(async (tx) => {
+              await tx`select pg_advisory_xact_lock(hashtextextended(${dEntryReleasePolicyKey},0))`;
+              writerLocked.resolve();
+              await releaseWriter.promise;
+            });
+            await Promise.race([
+              writerLocked.promise,
+              writer.then(() => {
+                throw Error('Policy writer ended before acquiring its lock');
+              }),
+            ]);
+            return admitted;
+          }) as typeof f.db.begin);
+          const attempt = runAccountTeamDelegation(
+            {
+              host: f.host,
+              id,
+              callId,
+              messageId,
+              grantEpoch,
+              preferenceRevision,
+              request: args,
+            },
+            signal,
+            {
+              receiver,
+              enqueue,
+              jobId: f.jobId,
+            },
+          );
+          pause.mockRestore();
+          try {
+            return await attempt;
+          } finally {
+            releaseWriter.resolve();
+            await writer;
+          }
+        },
+      );
+      const reverse = await openAccountEgress(
+        f,
+        createAccountHostReverseService(f.entries, f.native, handler),
+      );
+      const ctx = new Context();
+      try {
+        await ctx.plugin(SessionStore).await();
+        const session = await createFixtureSession(ctx, address);
+        provideFixtureSessionQuery(ctx);
+        const callId = ToolCallId(randomUUID());
+        session.append('turn/start', { turn: 1 });
+        session.append('step/start', { turn: 1, step: 1 });
+        session.append('user/message', human, { surfaceOp: 'append' });
+        session.append('tool/call', {
+          turn: 1,
+          step: 1,
+          callId,
+          name: 'delegate_to_colleague',
+          arguments: JSON.stringify(request),
+        });
+        const agent = { id: address, session } as Agent;
+        const tool = createAccountGuestDelegationTool(
+          ctx,
+          reverse.config,
+          active,
+          z,
+          {
+            readOrigin: (id) =>
+              id === address
+                ? {
+                    signal: active,
+                    rootSessionId: address,
+                    requestId,
+                    messageId: human.id,
+                    cursor: session.seq - 1,
+                  }
+                : null,
+            assertAgent(current, binding) {
+              expect(current).toBe(agent);
+              expect(binding.nativeSessionId).toBe(address);
+            },
+          },
+        )(f.epoch, 1);
+        const invocation = { agent, callId, signal: active } as Parameters<
+          typeof tool.execute
+        >[1];
+        await expect(tool.execute(request, invocation)).resolves.toMatchObject({
+          state: 'retryable',
+        });
+        expect(delegateAttempts).toBe(1);
+        loseNext = true;
+        await expect(tool.execute(request, invocation)).resolves.toMatchObject({
+          state: 'uncertain',
+        });
+        expect(delegateAttempts).toBe(3);
+        expect(enrollEmployee).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+        const { requestId: member, operationId: thread } =
+          dEntryDelegationDeliveryIds(
+            lead.id,
+            employeeInstanceId,
+            request.instructions,
+          );
+        expect(
+          await f.db`select
+          exists(select from allrice_chat_sessions where id=${thread}) as thread,
+          exists(select from allrice_d_entry_task_queue where person_id=${f.host.personId} and request_id=${member}) as queued`,
+        ).toEqual([{ thread: false, queued: false }]);
+      } finally {
+        await Promise.all([ctx.fiber.dispose(), reverse.close()]);
       }
     });
 

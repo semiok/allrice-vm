@@ -893,6 +893,8 @@ export async function readAccountGuestVocationalTools(
   return session.tools;
 }
 
+export const accountDelegationRolledBack = 'delegation-thread-rolled-back';
+
 export function createAccountGuestDelegationTool(
   ctx: Context,
   config: AccountGuestReverse,
@@ -1041,6 +1043,19 @@ export function createAccountGuestDelegationTool(
           }
         }
         await response?.body?.cancel().catch(() => {});
+        if (
+          request.operation === 'delegate' &&
+          response?.status === 503 &&
+          response.headers.get('x-allrice-account-retry') ===
+            accountDelegationRolledBack
+        ) {
+          if (attempt > 0) break;
+          return {
+            state: 'retryable',
+            message:
+              'This attempt did not enqueue the delegation. Retry the same request once the conversation is available.',
+          };
+        }
         if (response && response.status < 500) {
           if (attempt === 0) throw refuse('AUTHORITY_DENIED');
           break;

@@ -25,6 +25,7 @@ import {
   DEntryA2WriteFrozenError,
   assertDEntryA2WriteOpen,
   assertDEntryAccountHostWriter,
+  databaseErrorCode,
   dEntryDelegationDeliveryIds,
   currentDEntryDelegationEvidence,
   dEntryTeamReturnContext,
@@ -63,6 +64,32 @@ import type { AccountHostInbox } from './inbox.js';
 import { denied, unavailable, type Entry } from './state.js';
 import { noteAccountTeamRosterVerified } from './team-lease.js';
 import { accountDelegationBatchLimit } from './wire.js';
+
+export class AccountDelegationThreadRetry extends Error {
+  constructor(cause: unknown) {
+    super('Delegation thread preparation rolled back before enqueue', {
+      cause,
+    });
+  }
+}
+
+function threadLockRolledBack(error: unknown): boolean {
+  const seen = new Set<object>();
+  while (error && typeof error === 'object' && !seen.has(error)) {
+    if (
+      error instanceof DataAccessError ||
+      error instanceof TeamTaskPluginConflict
+    )
+      return false;
+    if ('code' in error && typeof error.code === 'string')
+      return ['40P01', '55P03', '40001', '57014'].includes(
+        databaseErrorCode(error) ?? '',
+      );
+    seen.add(error);
+    error = 'cause' in error ? error.cause : undefined;
+  }
+  return false;
+}
 
 export function lockAccountTeamDelegationSender(
   tx: EmployeeInboxTransaction,
@@ -981,14 +1008,15 @@ export function runAccountTeamDelegation(
         operationId,
         signal,
         async (tx) => {
-          // The thread writer already pins the user. Bound every subsequent
-          // lock, including capability checks and the recipient thread write.
-          await tx`set local lock_timeout = '500ms'`;
-          await tx`set local statement_timeout = '1500ms'`;
           await assertDEntryAccountHostWriter(tx, host, true);
           await lockSender(tx, signal);
         },
-      );
+      ).catch((error: unknown) => {
+        signal.throwIfAborted();
+        if (threadLockRolledBack(error))
+          throw new AccountDelegationThreadRetry(error);
+        throw error;
+      });
       const identity = await requireDEntryNativeIdentity(context, selection);
       const nativeWorkspaceId = await receiver.enrollEmployee(
         context,
