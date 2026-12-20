@@ -3509,8 +3509,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const firstId = article.article.id;
       const secondId = second.result.article.id;
       await db`update allrice_brand_media_articles
-        set state='scheduled',timezone='UTC',
-            created_at=case when id=${firstId}::uuid then timestamptz '2030-03-01' else timestamptz '2030-03-02' end,
+        set state='scheduled',timezone='UTC',revision=revision+1,
             planned_at=case when id=${firstId}::uuid then timestamptz '2030-04-01' else timestamptz '2030-04-02' end
         where id=any(${[firstId, secondId]}::uuid[])`;
       const topics = [topic.topic.id, another.result.topic.id];
