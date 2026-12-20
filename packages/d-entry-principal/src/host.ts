@@ -1473,7 +1473,7 @@ class PrincipalService extends TypertRemoteService {
       | {
           readModelDisclosure?(
             id: SessionId,
-            value: JsonValue,
+            value: unknown,
             signal: AbortSignal,
             cursor?: DEntryModelFollowCursor,
           ): Promise<DEntryModelDisclosure | undefined>;
@@ -1485,7 +1485,7 @@ class PrincipalService extends TypertRemoteService {
   }
   async readModelDisclosure(
     id: SessionId,
-    value: JsonValue,
+    value: unknown,
     signal: AbortSignal,
     cursor?: DEntryModelFollowCursor,
   ): Promise<JsonValue | undefined> {
@@ -2542,13 +2542,13 @@ class PrincipalService extends TypertRemoteService {
               'Invalid Session history cut',
               {},
             );
-          // The scoped native invocation resolved this exact address before
-          // producing the page. Observe disclosure for the same Session.
+          // Encoding copies the records. Keep the original immutable event
+          // references so disclosure can verify the journal that produced them.
           modelDisclosure = await this.readModelDisclosure(
             address.kind === 'session'
               ? address.sessionId
               : address.childSessionId,
-            encoded.value,
+            value,
             active,
           );
           active.throwIfAborted();

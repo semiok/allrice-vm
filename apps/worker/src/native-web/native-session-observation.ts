@@ -19,6 +19,7 @@ export async function inspectNativeSession(
     );
   return {
     source: cut.source,
+    cursor: cut.cursor,
     meta: cut.header,
     events: cut.events,
     inheritedEventCount: cut.inheritedEventCount,

@@ -5,7 +5,7 @@ import {
 } from '../../test/native-tool-call.fixture.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -257,7 +257,7 @@ async function loadAccountTeamLoop(ctx: Context, path: string) {
   await ctx.plugin(AgentLoop, {}).await();
 }
 
-it('reuses a prepared native disclosure index until the JSONL revision changes', async () => {
+it('reuses a prepared disclosure index and rejects a page from a replaced JSONL revision', async () => {
   const path = await mkdtemp(join(tmpdir(), 'allrice-prepared-disclosure-'));
   const ctx = new Context();
   const id = SessionId(randomUUID());
@@ -270,7 +270,7 @@ it('reuses a prepared native disclosure index until the JSONL revision changes',
       appendPluginRecord,
       pluginRecordOf: readRecord,
     });
-    const proofs = [randomUUID(), randomUUID()];
+    const proofs = [randomUUID(), randomUUID()] as const;
     const teamGrantEpoch = randomUUID();
     const source = { provider: 'deepseek', model: 'fixture' };
     async function appendReply(turn: number) {
@@ -306,8 +306,18 @@ it('reuses a prepared native disclosure index until the JSONL revision changes',
           },
           { surfaceOp: 'append' },
         );
+        const page = {
+          cursor: reply.seq,
+          hasMore: reply.seq > 0,
+          records: [{ type: 'event', event: reply }],
+        };
         session.append('step/end', { turn, step: 1 });
         session.append('turn/end', { turn, reason: { kind: 'completed' } });
+        const liveHistory = await disclosure.read(id, page, active);
+        expect(JSON.stringify(liveHistory)).toContain(proofs[turn - 1]);
+        const liveCalls = vi.mocked(readRecord).mock.calls.length;
+        expect(await disclosure.read(id, page, active)).toEqual(liveHistory);
+        expect(readRecord).toHaveBeenCalledTimes(liveCalls);
         expect(await ctx.sessions.flush(session)).toBe(true);
         return reply.seq;
       } finally {
@@ -317,18 +327,60 @@ it('reuses a prepared native disclosure index until the JSONL revision changes',
     }
     const first = await appendReply(1);
     expect(ctx.sessions.get(id)).toBeUndefined();
-    const read = (seq: number) =>
-      disclosure.read(id, { records: [{ event: { seq } }] }, active);
-    const original = await read(first);
+    async function nativePage(seq: number) {
+      using cut = await ctx.sessionQuery.observeSession(id, {
+        projectionMode: 'none',
+      });
+      expect(cut.source).toBe('prepared');
+      return {
+        cursor: cut.cursor,
+        hasMore: seq > 0,
+        records: [{ type: 'event', event: cut.events[seq] }] as const,
+      };
+    }
+    const readPage = (page: Awaited<ReturnType<typeof nativePage>>) =>
+      disclosure.read(id, page, active);
+    const firstPage = await nativePage(first);
+    const original = await readPage(firstPage);
     expect(JSON.stringify(original)).toContain(proofs[0]);
     expect(readRecord).toHaveBeenCalled();
     const calls = vi.mocked(readRecord).mock.calls.length;
-    expect(await read(first)).toEqual(original);
+    expect(await readPage(await nativePage(first))).toEqual(original);
     expect(readRecord).toHaveBeenCalledTimes(calls);
+
     const second = await appendReply(2);
-    expect(JSON.stringify(await read(second))).toContain(proofs[1]);
-    expect(await read(first)).toEqual(original);
-    expect(vi.mocked(readRecord).mock.calls.length).toBeGreaterThan(calls);
+    expect(JSON.stringify(await readPage(await nativePage(second)))).toContain(
+      proofs[1],
+    );
+    const oldPage = await nativePage(first);
+    expect(await readPage(oldPage)).toEqual(original);
+    const callsAfterAppend = vi.mocked(readRecord).mock.calls.length;
+    expect(callsAfterAppend).toBeGreaterThan(calls);
+
+    // Replace only the proof outside this page, keeping its body and cursor
+    // byte-for-byte equal. Rename changes the persistence revision atomically.
+    const stored = await ctx.sessionPersistence.stat(id);
+    const location = stored?.location;
+    if (location?.kind !== 'jsonl') throw Error('Missing native Session log');
+    const replacementProof = randomUUID();
+    const log = await readFile(location.path, 'utf8');
+    expect(log).toContain(proofs[0]);
+    const replacement = location.path + '.replacement';
+    await writeFile(replacement, log.replace(proofs[0], replacementProof));
+    await rename(replacement, location.path);
+    expect((await ctx.sessionPersistence.stat(id))?.revision).not.toBe(
+      stored?.revision,
+    );
+    const currentPage = await nativePage(first);
+    expect(currentPage).toEqual(oldPage);
+    expect(currentPage.records[0].event).not.toBe(oldPage.records[0].event);
+    await expect(readPage(oldPage)).rejects.toThrow(
+      'Native Session history source changed during disclosure',
+    );
+    expect(readRecord).toHaveBeenCalledTimes(callsAfterAppend);
+    const current = JSON.stringify(await readPage(currentPage));
+    expect(current).toContain(replacementProof);
+    expect(current).not.toContain(proofs[0]);
   } finally {
     await ctx.fiber.dispose();
     await rm(path, { recursive: true, force: true });
