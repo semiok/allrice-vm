@@ -204,12 +204,11 @@ import ToolResultPruner, {
   PRUNE_MARKER,
 } from '@deepseek-ai/dsh-compaction-tool-result-pruner';
 import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
+import LocalFileSystem from '@deepseek-ai/dsh-fs-local';
 import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
-import Subagents, {
-  SubagentRunId,
-  type SubagentResult,
-} from '@deepseek-ai/dsh-subagent';
+import Subagents from '@deepseek-ai/dsh-subagent';
+import * as SpawnInProcess from '@deepseek-ai/dsh-subagent-spawn-in-process';
 import UserQuestions from '@deepseek-ai/dsh-user-questions';
 import SessionQuery from '@deepseek-ai/dsh-session-query';
 import * as RepeatToolReminder from '@deepseek-ai/dsh-repeat-tool-reminder';
@@ -238,6 +237,7 @@ import ToolRuntime, {
   type ToolDispatchExecution,
 } from '@deepseek-ai/dsh-tools';
 import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
+import WorkingDirectory from '@deepseek-ai/dsh-working-directory';
 import {
   afterAll,
   beforeAll,
@@ -3506,6 +3506,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const line = '/goal ' + objective;
       let guestFixture:
         Awaited<ReturnType<typeof createAccountGoalGuestFixture>> | undefined;
+      let closeFailure: unknown;
       const runtime: ReturnType<typeof createAccountGoalRuntime> =
         createAccountGoalRuntime({
           host,
@@ -3538,10 +3539,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             }
             if (command === 'goal-close' && guestFixture) {
               expect(args).toEqual({ scope, disposition: 'natural' });
-              return guestFixture.guest.close({
-                scope,
-                disposition: 'natural',
-              });
+              try {
+                return await guestFixture.guest.close({
+                  scope,
+                  disposition: 'natural',
+                });
+              } catch (error) {
+                closeFailure = error;
+                throw error;
+              }
             }
             throw Error(`Unexpected Goal command ${command}`);
           },
@@ -3568,6 +3574,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const goal = ctx.goals.get(agent)!;
         lifecycle.status = 'running';
         session.append('turn/start', { turn: 1 });
+        session.append('step/start', { turn: 1, step: 1 });
         const message = createUserMessage({
           content: [{ type: 'text', text: goal.objective }],
           source: {
@@ -3616,6 +3623,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           content: [{ type: 'text', text: marker }],
           source: { provider: 'openai-codex', model: 'fixture' },
         });
+        session.append('step/end', { turn: 1, step: 1 });
+        session.append('step/start', { turn: 1, step: 2 });
         session.append(
           'assistant/message',
           {
@@ -3627,11 +3636,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           },
           { surfaceOp: 'append' },
         );
+        session.append('step/end', { turn: 1, step: 2 });
         session.append('turn/end', { turn: 1, reason });
         lifecycle.status = 'idle';
         expect(ctx.goals.get(agent)).toMatchObject({ phase: 'complete' });
         const [activation] = await queue.listGoalActivations(host);
         await runtime.observe(signal, true);
+        expect(closeFailure).toBeUndefined();
 
         const [row] = await db`
         select source,state,native_receipt_id,native_message_id,native_cursor,claim_id
@@ -4461,6 +4472,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await ctx.plugin(NativeTools).await();
         await ctx.plugin(LlmRuntime);
         await ctx.plugin(AgentLoop, {});
+        if (scenario === 'child owner') {
+          await ctx.plugin(LocalFileSystem, { cwd: root }).await();
+          await ctx
+            .plugin(WorkingDirectory, { defaultDirectory: root })
+            .await();
+          await ctx.plugin(Subagents, {}).await();
+          await ctx.plugin(SpawnInProcess, {}).await();
+        }
         await ctx.plugin(RepeatToolReminder, {
           thresholds: [3, 5, 8, 12],
           include: [name],
@@ -4632,35 +4651,38 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           agentOptions: { provider: 'fixture', model: 'test' },
         });
         if (scenario === 'goal owner' || scenario === 'child owner') {
-          const child =
-            scenario === 'child owner' &&
-            (
-              await ctx.agents.create({
-                sessionId: SessionId(randomUUID()),
-                meta: {
-                  cwd: root,
-                  parentSession: agent.id,
-                  origin: 'subagent',
+          const content = [
+            { type: 'text' as const, text: 'Autonomous lookup' },
+          ];
+          let driver = agent;
+          if (scenario === 'child owner') {
+            const activation = await ctx.subagents.startActivation({
+              provider: 'spawn',
+              label: 'Fixture lookup',
+              delivery: 'caller',
+              parent: agent,
+              prompt: content,
+              signal: test.signal,
+            });
+            void activation.result.catch(() => {});
+            const child = ctx.agents.get(activation.childId);
+            if (!child) throw Error('Missing live child activation');
+            driver = child;
+          } else {
+            driver.send(
+              createUserMessage({
+                source: {
+                  kind: 'goal',
+                  goalId: GoalId(randomUUID()),
+                  revision: 1,
+                  round: 1,
                 },
-                agentOptions: { provider: 'fixture', model: 'test' },
-              })
-            ).agent;
-          const driver = child || agent;
-          driver.send(
-            createUserMessage({
-              source: child
-                ? { kind: 'user' }
-                : {
-                    kind: 'goal',
-                    goalId: GoalId(randomUUID()),
-                    revision: 1,
-                    round: 1,
-                  },
-              content: [{ type: 'text', text: 'Autonomous lookup' }],
-            }),
-            'next-turn',
-            true,
-          );
+                content,
+              }),
+              'next-turn',
+              true,
+            );
+          }
           await waitForPromptFact(thirdTool.promise, test.signal);
           const rename = vi.fn(() =>
             driver.session.append('session/title', {
@@ -5979,7 +6001,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 args.id,
                 active,
               );
-              if (!session) throw Error('Unexpected fixture session');
+              if (!session)
+                throw Error(
+                  'Unexpected fixture session ' +
+                    JSON.stringify({ args, scheduled: scheduled.has(args.id) }),
+                );
               value = await readAccountGuestSession({
                 session: session.binding,
                 request: args,
@@ -15085,7 +15111,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               reasonCode: 'AUTHORIZATION_DENIED',
             },
           );
-          expect(diagnostics.splice(0)).toHaveLength(1);
+          const observed = diagnostics.splice(0);
+          expect(
+            observed,
+            JSON.stringify(
+              observed.map(({ message, cause }) => [
+                message,
+                cause instanceof Error ? cause.message : String(cause),
+              ]),
+            ),
+          ).toHaveLength(1);
         } finally {
           warnings.mockRestore();
         }
@@ -22058,7 +22093,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             .snapshotEvents()
             .map((event) => ({ type: 'event', event })),
           cursor: session.seq - 1,
-          throughSeq: session.seq - 1,
           hasMore: false,
         });
       const baseline = { records, projections };
@@ -22094,7 +22128,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         entered.promise,
         inFlight.then(() => {
           throw Error(
-            'The real native control feed skipped the Web write gate',
+            'The real native control feed skipped the Web write gate ' +
+              JSON.stringify(
+                browser.map((frame) => {
+                  const { type, value, error } = JSON.parse(frame);
+                  return [
+                    type,
+                    value?.type,
+                    value?.seq,
+                    frame.includes(restricted),
+                    error?.code,
+                    error?.message,
+                  ];
+                }),
+              ),
           );
         }),
       ]);
@@ -22433,7 +22480,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).claim(target, turn);
   }
 
-  it('clips native PTC repeat notices at the write gate while retaining a later ordinary same-tool notice', async (test) => {
+  it('keeps nested PTC quiet and clips protected model-direct repeat notices while retaining a later ordinary same-tool notice', async (test) => {
     const f = await setup({ crossWorkspaceColleague: true });
     await openModelGate(test);
     const { signal } = test;
@@ -22573,7 +22620,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         cursor: protectedStep.seq,
       });
       say(2);
-      const notices = await execute(2, 'run_code', {
+      const nestedNotices = await execute(2, 'run_code', {
         code: 'fixture',
         description: 'fixture',
       });
@@ -22582,6 +22629,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           .snapshotEvents()
           .filter(({ type }) => type === 'tool/ptc-dispatch'),
       ).toHaveLength(12);
+      // RC.4 only emits repeat notices for model-direct calls. Exercise that
+      // native source at the same protected cut after checking nested PTC.
+      expect(nestedNotices).toEqual([]);
+      restorePresentation();
+      agent.ctx.tools.setRoot(new NativeTools.NativeToolRegistry());
+      const notices: UserMessage[] = [];
+      for (let i = 0; i < 12; i++)
+        notices.push(...(await execute(2, 'lookup', { query: restricted })));
       const detailed = notices.filter((notice) =>
         JSON.stringify(notice).includes(restricted),
       );
@@ -22602,7 +22657,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       agent.inbox.splice('next-turn', 0, 1, []);
       agent.inbox.splice('next-step', 0, 0, [detailed[2]!]);
       session.append('step/end', { turn: 1, step: 2 });
-      await restorePresentation();
       session.append('step/start', { turn: 1, step: 3 });
       say(3);
       for (let i = 0; i < 5; i++) {
@@ -22622,6 +22676,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           records: session
             .snapshotEvents()
             .map((event) => ({ type: 'event', event })),
+          cursor: session.seq - 1,
           hasMore: false,
         });
       const read = (
@@ -22702,23 +22757,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         signal: AbortSignal,
       ): Promise<SkillInputAdmission | undefined>;
     };
-    const require = createRequire(import.meta.url);
-    const { createAgentMessage, createSettlementMessage } = (await import(
-      new URL(
-        'types/continuation-messages.js',
-        pathToFileURL(require.resolve('@deepseek-ai/dsh-subagent')),
-      ).href
-    )) as {
-      createAgentMessage(
-        agent: Agent,
-        content: ReturnType<typeof text>,
-      ): UserMessage;
-      createSettlementMessage(
-        id: SessionId,
-        result: SubagentResult,
-      ): UserMessage;
-    };
     const ctx = new Context();
+    const directory = await mkdtemp(join(tmpdir(), 'allrice-file-relay-'));
+    const childModelEntered = deferred<void>();
+    const finishChildModel = deferred<void>();
     try {
       await ctx.plugin(AgentRegistry);
       await ctx.plugin(SessionStore);
@@ -22730,6 +22772,30 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await ctx.plugin(NativeTools).await();
       await ctx.plugin(LlmRuntime);
       await ctx.plugin(AgentLoop, {});
+      await ctx.plugin(LocalFileSystem, { cwd: directory }).await();
+      await ctx
+        .plugin(WorkingDirectory, { defaultDirectory: directory })
+        .await();
+      await ctx.plugin(Subagents, {}).await();
+      await ctx.plugin(SpawnInProcess, {}).await();
+      class FileRelayModel extends LlmAdapter {
+        async *stream(request: GenerateOptions) {
+          childModelEntered.resolve();
+          await waitForPromptFact(
+            finishChildModel.promise,
+            request.signal ?? signal,
+          );
+          yield { type: 'block-start', index: 0, blockType: 'text' } as const;
+          yield { type: 'text-delta', index: 0, text: privateText } as const;
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: { type: 'text', text: privateText },
+          } as const;
+          yield { type: 'finish', reason: { kind: 'stop' } } as const;
+        }
+      }
+      ctx.llm.registerAdapter([model.provider], new FileRelayModel());
       const history = installModelDisclosureHistory(ctx, z, {
         appendPluginRecord,
         pluginRecordOf,
@@ -22762,23 +22828,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         (session, proof) =>
           appendPluginRecord(session, skillHistoryRecord, proof),
       );
-      const parentHandle = await ctx.agents.create({ sessionId: id });
+      const parentHandle = await ctx.agents.create({
+        sessionId: id,
+        meta: { cwd: f.a.cwd },
+        agentOptions: model,
+      });
       const parent = parentHandle.agent;
       const childId = SessionId(randomUUID());
-      const runId = SubagentRunId(randomUUID());
-      const childHandle = await ctx.agents.create({
-        sessionId: childId,
-        meta: { parentSession: id, origin: 'subagent' },
-        setup(_ctx, agent) {
-          agent.session.append('subagent/descriptor', {
-            version: 3,
-            mode: 'continuable',
-            provider: 'spawn',
-            label: 'File relay child',
-          });
-        },
-      });
-      const child = childHandle.agent;
       const childBinding = await isolated.db.begin((tx) =>
         pinDEntryEmployeeSession(tx, {
           ...f.a,
@@ -22807,7 +22863,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
       function claim(agent: Agent, turn: number) {
         agent.session.append('turn/start', { turn });
-        const messages = claimNativeInbox(agent, 'next-turn', turn);
+        const messages = [
+          ...claimNativeInbox(agent, 'next-turn', turn),
+          ...claimNativeInbox(agent, 'next-step', turn),
+        ];
         const step = agent.session.append('step/start', { turn, step: 1 });
         for (const message of messages)
           agent.session.append('user/message', message, {
@@ -22881,70 +22940,71 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         cursor: parentStep.seq,
       });
       reply(parent, 1, 'Start the child');
-      await authority.execute(parent, epoch, 'subagent', async () => {
-        ctx.emit('subagent/start', {
-          parentSessionId: id,
-          id: childId,
-          runId,
-          provider: 'spawn',
-          local: true,
-        });
-        child.inbox.splice('next-turn', 0, 0, [
-          createUserMessage({
-            source: { kind: 'user' },
-            content: text(privateText),
+      const activation = await authority.execute(
+        parent,
+        epoch,
+        'subagent',
+        () =>
+          ctx.subagents.startActivation({
+            delivery: 'parent',
+            provider: 'spawn',
+            label: 'File relay child',
+            parent,
+            childId,
+            cwd: directory,
+            prompt: text(privateText),
+            signal,
           }),
-        ]);
-        parent.session.append('subagent/catalog', {
-          version: 0,
-          mode: 'continuable',
-          childId,
-          childCreatedAt: child.session.header.createdAt,
-          label: 'File relay child',
-        });
-      });
+      );
+      void activation.result.catch(() => {});
       end(parent, 1);
-      const childStep = claim(child, 1);
+      await waitForPromptFact(childModelEntered.promise, signal);
+      const child = ctx.agents.get(childId);
+      if (!child) throw Error('Missing live file relay child');
+      const childStep = child.session
+        .snapshotEvents()
+        .findLast(({ type }) => type === 'step/start');
+      if (!childStep) throw Error('Missing native child step');
       const childRequest = await prepare(child, childBinding);
       expect(childRequest.returnFileProofIds).toEqual([fileProof]);
       history.record(childId, childRequest, 'assistant', {
         id: randomUUID(),
         cursor: childStep.seq,
       });
-      reply(child, 1, privateText);
-      const childName = 'File relay child';
-      const agentMessage = createAgentMessage(
-        child,
-        childName,
-        text(privateText),
+      // Hold the root's driver until both real native deliveries are queued.
+      const { relayId, settledId, rootStep } = await parent.runMaintenance(
+        async () => {
+          const relayId = await ctx.subagents.sendMessage(
+            child,
+            parent.id,
+            text(privateText),
+            { signal },
+          );
+          finishChildModel.resolve();
+          const childResult = await waitForPromptFact(
+            activation.result,
+            signal,
+          );
+          expect(childResult).toMatchObject({
+            stopReason: 'completed',
+            output: text(privateText),
+          });
+          const settled = parent.inbox.nextTurn.find(
+            ({ source }) =>
+              source.kind === 'subagent-settled' &&
+              source.senderSessionId === childId,
+          );
+          if (!settled) throw Error('Missing native child settlement');
+          return { relayId, settledId: settled.id, rootStep: claim(parent, 2) };
+        },
       );
-      const settled = createSettlementMessage(childId, childName, {
-        stopReason: 'completed',
-        output: text(privateText),
-      });
-      parent.inbox.append('next-turn', agentMessage);
-      end(child, 1);
-      await childHandle.dispose();
-      parent.inbox.append('next-step', settled);
-      ctx.emit('subagent/end', {
-        parentSessionId: id,
-        id: childId,
-        runId,
-        provider: 'spawn',
-        local: true,
-        stopReason: 'completed',
-        lastAssistantMessage: text(privateText),
-      });
-      const rootStep = claim(parent, 2);
       const permitted = await prepare(parent, f.a);
-      expect(permitted.admitted?.ids).toEqual(
-        new Set([agentMessage.id, settled.id]),
-      );
+      expect(permitted.admitted?.ids).toEqual(new Set([relayId, settledId]));
       expect(permitted.returnFileProofIds).toEqual([fileProof]);
       expect(permitted.request.messages).toEqual(
         expect.arrayContaining([
-          expect.objectContaining({ id: agentMessage.id }),
-          expect.objectContaining({ id: settled.id }),
+          expect.objectContaining({ id: relayId }),
+          expect.objectContaining({ id: settledId }),
         ]),
       );
       history.record(id, permitted, 'assistant', {
@@ -23040,7 +23100,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       });
       await parentHandle.dispose();
     } finally {
+      finishChildModel.resolve();
       await ctx.fiber.dispose();
+      await rm(directory, { recursive: true, force: true });
     }
   }, 60_000);
 
@@ -25853,6 +25915,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await ctx.plugin(NativeTools).await();
       await ctx.plugin(LlmRuntime);
       await ctx.plugin(AgentLoop, {});
+      await ctx.plugin(LocalFileSystem, { cwd: sessionDir }).await();
+      await ctx
+        .plugin(WorkingDirectory, { defaultDirectory: sessionDir })
+        .await();
       const origStateOf = ctx.sessionProjections.stateOf.bind(
         ctx.sessionProjections,
       );
@@ -25878,7 +25944,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           },
         },
         shellEnv: { collect: () => ({}) },
-        workingDirectory: { ensure: async () => f.a.cwd },
         sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) },
         storageDomain: {
           async open() {
@@ -25906,13 +25971,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               sessionIds: [leadSessionId],
             },
           ],
-        },
-        subagents: {
-          getProvider: () => ({
-            name: 'spawn',
-            capabilities: { depthLimit: true },
-          }),
-          resolveMaxDepth: () => 1,
         },
         sessionController: {
           async inspect(targetId: SessionId) {
@@ -25945,10 +26003,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         'sessionController',
         'sessionQuery',
       ]) {
-        if (name !== 'subprocess' && !ctx.get(name))
+        if (name !== 'subprocess' && name !== 'subagents' && !ctx.get(name))
           ctx.provide(name, services[name as keyof typeof services] ?? {});
       }
 
+      await ctx.plugin(Subagents, { maxDepth: 1 }).await();
+      await ctx.plugin(SpawnInProcess, {}).await();
       const cliPath = import.meta.filename;
       await ctx.plugin(terminalPlugin, { cliPath });
       await ctx.plugin(guestControlPlugin, {
@@ -26256,7 +26316,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const owner = await ctx.agents.create({
         sessionId: leadSessionId,
         agentOptions: { provider: 'fixture', model: 'model' },
-        meta: { cwd: f.a.cwd },
+        meta: { cwd: sessionDir },
       });
       try {
         const openPromptObserver = (scopeId: string, requestId: string) => {
@@ -26302,11 +26362,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           true,
         );
         await owner.agent.whenIdle();
-        expect(
-          owner.agent.session
-            .snapshotEvents()
-            .findLast(({ type }) => type === 'turn/end')?.data,
-        ).toMatchObject({ reason: { kind: 'completed' } });
+        const leadOutcome = owner.agent.session
+          .snapshotEvents()
+          .findLast(({ type }) => type === 'turn/end')?.data;
+        expect(leadOutcome, JSON.stringify(leadOutcome)).toMatchObject({
+          reason: { kind: 'completed' },
+        });
         const afterTurn1Seq = owner.agent.session.seq;
         const turn1HeaderNames = (
           owner.agent.session.requestHeader()?.tools ?? []

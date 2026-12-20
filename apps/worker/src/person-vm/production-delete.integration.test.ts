@@ -1176,7 +1176,7 @@ suite(
         const proving = deferred<void>();
         const finish = deferred<void>();
         try {
-          const binding = await f.ready(await f.openTicket());
+          const binding = await f.ready(await f.openTicket(), undefined, 8_000);
           const healthy = await f.leaseRowVersion();
           f.proof.mockImplementationOnce(
             async (_context, _identity, active) => {

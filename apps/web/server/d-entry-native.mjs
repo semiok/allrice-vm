@@ -20,6 +20,7 @@ import {
   accountMuxSeatStream,
   accountMuxStreamLimit,
   accountPortalDeadlineHeader,
+  dEntryProjectionChanges,
   DEntryMountSchema,
   DEntryIdentityResultSchema,
   DEntryModelDisclosureSchema,
@@ -1309,22 +1310,28 @@ export function createDEntryNativeGateway({
                 if (proof.modelDisclosure) {
                   const value = item?.value;
                   const owner = modelDisclosure.sourceNativeSessionId;
-                  const key =
-                    value?.type === 'projection' &&
-                    value.sessionId === owner &&
-                    isDEntryModelProjectionKey(value.key)
-                      ? value.key
+                  const keys =
+                    value?.type === 'projection' && value.sessionId === owner
+                      ? new Set(
+                          dEntryProjectionChanges
+                            .parse(value.changes)
+                            .map(({ key }) => key)
+                            .filter(isDEntryModelProjectionKey),
+                        )
                       : value?.type === 'rows' &&
                           Array.isArray(value.jobs) &&
                           value.jobs.every((job) => job?.owner === owner)
-                        ? 'jobs'
+                        ? new Set(['jobs'])
                         : undefined;
                   if (
                     values.length !== 1 ||
-                    key === undefined ||
+                    keys === undefined ||
                     !modelDisclosure.projections?.length ||
+                    modelDisclosure.frame !== undefined ||
+                    modelDisclosure.assistantStream !== undefined ||
+                    modelDisclosure.records !== undefined ||
                     modelDisclosure.projections.some(
-                      ([path]) => path[0] !== key,
+                      ([path]) => !keys.has(path[0]),
                     )
                   )
                     throw Error('D_ENTRY_PUBLICATION_SCOPE');
