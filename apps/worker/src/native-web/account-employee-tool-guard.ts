@@ -1418,23 +1418,20 @@ export function installAccountEmployeeToolGuard(
           throw new AccountToolLeaseUnconfirmedError();
         for (const schema of headerTools) {
           const { name } = schema;
-          const definition =
+          const definition = ctx.tools.get(name, agent);
+          if (!definition || !matchesSchema(schema, definition)) continue;
+          // Team and Subagent can share a name. Check which live grant owns
+          // the registered definition before retaining its historical schema.
+          const retainedTeam =
             isAccountAntCollabTool(name) &&
-            returnTeamMount &&
-            !returnTeamMount.signal.aborted &&
-            returnTeamSignal &&
-            !returnTeamSignal.aborted
-              ? returnTeamMount.definitions.get(name)
-              : isSubagentTool(name) &&
-                  returnSubagentSignal &&
-                  !returnSubagentSignal.aborted
-                ? ordinarySubagentDefinition(agent, name)
-                : undefined;
-          if (
-            definition &&
-            ctx.tools.get(name, agent) === definition &&
-            matchesSchema(schema, definition)
-          ) {
+            returnTeamSignal?.aborted === false &&
+            returnTeamMount?.signal.aborted === false &&
+            returnTeamMount.definitions.get(name) === definition;
+          const retainedSubagent =
+            isSubagentTool(name) &&
+            returnSubagentSignal?.aborted === false &&
+            ordinarySubagentDefinition(agent, name) === definition;
+          if (retainedTeam || retainedSubagent) {
             returnDefinitions.set(name, definition);
             retainedReturnProtected.push(schema);
           }
