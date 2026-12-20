@@ -3447,7 +3447,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         'not_found',
       );
       expect(await missing.json()).toMatchObject({
-        code: 'RESOURCE_NOT_FOUND',
+        error: { code: 'RESOURCE_NOT_FOUND' },
       });
 
       const stale = await readPanel(
