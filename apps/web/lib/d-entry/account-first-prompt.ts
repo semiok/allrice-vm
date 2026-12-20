@@ -126,7 +126,10 @@ export function createAccountFirstPromptTracker(
 ) {
   const records = new Map<AbortSignal, Pending>();
   const confirmed = new WeakMap<AbortSignal, string>();
-  const cancelled = new WeakMap<AbortSignal, string>();
+  const retired = new WeakMap<
+    AbortSignal,
+    { requestId: string; outcome: 'cancelled' | 'rejected' }
+  >();
   const authority = new WeakMap<AbortSignal, AbortController>();
   function owner(root: AccountWorkbenchRoot) {
     let current = authority.get(root.signal);
@@ -146,9 +149,15 @@ export function createAccountFirstPromptTracker(
     void recordBlank(record, 'accepted');
     return true;
   }
-  function retire(record: Pending) {
+  function retire(
+    record: Pending,
+    outcome: 'cancelled' | 'rejected' = 'cancelled',
+  ) {
     if (get(record.root) !== record) return;
-    cancelled.set(record.root.signal, record.value.requestId);
+    retired.set(record.root.signal, {
+      requestId: record.value.requestId,
+      outcome,
+    });
     if (!confirmed.has(record.root.signal)) void recordBlank(record, 'retired');
     record.forget();
   }
@@ -190,7 +199,8 @@ export function createAccountFirstPromptTracker(
     if (receipt.requestId !== record.value.requestId) return;
     const accepted = receipt.nativeAccepted && noteAcceptance(record);
     const phase = accountFirstPromptReceiptPhase(receipt);
-    if (!phase) retire(record);
+    if (!phase)
+      retire(record, receipt.nativeNotAccepted ? 'rejected' : 'cancelled');
     else if (
       receipt.state === 'uncertain' ||
       receipt.state === 'recovering' ||
@@ -236,7 +246,8 @@ export function createAccountFirstPromptTracker(
     },
     draftReceipt(root: AccountWorkbenchRoot, requestId: string) {
       if (confirmed.get(root.signal) === requestId) return 'accepted' as const;
-      if (cancelled.get(root.signal) === requestId) return 'cancelled' as const;
+      const retirement = retired.get(root.signal);
+      if (retirement?.requestId === requestId) return retirement.outcome;
       const current = get(root)?.value;
       if (current?.requestId === requestId && current.phase === 'rejected')
         return 'rejected' as const;
@@ -331,7 +342,7 @@ export function createAccountFirstPromptTracker(
       root: AccountWorkbenchRoot,
       receipt: z.infer<typeof DEntryFirstPromptSchema>,
     ) {
-      if (cancelled.get(root.signal) === receipt.requestId) return;
+      if (retired.get(root.signal)?.requestId === receipt.requestId) return;
       let record = get(root);
       if (
         (!record ||

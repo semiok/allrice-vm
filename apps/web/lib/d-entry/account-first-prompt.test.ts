@@ -480,3 +480,31 @@ it('distinguishes a confirmed cancellation from rejection and allows a fresh att
   expect(tracker.read(root)).toBeUndefined();
   expect(tracker.begin(root, 'retry', '新首问')).toBe(true);
 });
+
+it('treats a retired unrecorded prompt as never accepted and ignores a stale receipt', async () => {
+  const { tracker, root } = fixture();
+  expect(tracker.begin(root, 'original', '尚未入队的问题')).toBe(true);
+  await tracker.dispatch(
+    root,
+    'original',
+    'rpc',
+    async () => new Response(null, { status: 503 }),
+  );
+  tracker.restore(root, {
+    requestId: 'original',
+    text: '尚未入队的问题',
+    state: 'cancelled',
+    nativeAccepted: false,
+    nativeNotAccepted: true,
+  });
+  expect(tracker.draftReceipt(root, 'original')).toBe('rejected');
+  tracker.restore(root, {
+    requestId: 'original',
+    text: '尚未入队的问题',
+    state: 'queued',
+    nativeAccepted: false,
+  });
+  expect(tracker.read(root)).toBeUndefined();
+  expect(tracker.finish(root, 'original')).toBe(false);
+  expect(tracker.begin(root, 'retry', '尚未入队的问题')).toBe(true);
+});

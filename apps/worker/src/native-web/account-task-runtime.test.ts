@@ -298,18 +298,25 @@ describe('promptAcceptanceRpcResult', () => {
     ).toBeUndefined();
   });
 
-  it('reports a definite pre-inbox refusal for first-prompt draft recovery', () => {
-    expect(
-      promptAcceptanceRpcResult({
-        nativeAccepted: false,
-        nativeNotAccepted: true,
-        state: 'failed',
-      }),
-    ).toMatchObject({
-      ok: false,
-      error: { message: 'ENTRY_PROMPT_NOT_ACCEPTED' },
-    });
-  });
+  it.each(['failed', 'cancelled'] as const)(
+    'reports definite non-acceptance for first-prompt draft recovery when %s',
+    (state) => {
+      expect(
+        promptAcceptanceRpcResult({
+          nativeAccepted: false,
+          nativeNotAccepted: true,
+          state,
+        }),
+      ).toEqual({
+        ok: false,
+        error: {
+          code: 'gateway/unavailable',
+          message: 'ENTRY_PROMPT_NOT_ACCEPTED',
+          details: {},
+        },
+      });
+    },
+  );
 
   it('keeps an unknown native offer tied to its original task and request', () => {
     const locator = { taskId: randomUUID(), requestId: randomUUID() };

@@ -1147,7 +1147,12 @@ for (const lane of ['legacy', 'account'] as const) {
           if (highWater === 2) {
             expect(
               (await readdir(join(mount, 'microsandbox'))).filter((name) =>
-                /^\.allrice-(?:system-disk|dsh-resign)-/.test(name),
+                name.startsWith('.allrice-dsh-resign-'),
+              ),
+            ).toEqual([]);
+            expect(
+              (await readdir(dirname(legacyRaw(mount, sandbox)))).filter(
+                (name) => name.startsWith('.allrice-system-disk-'),
               ),
             ).toEqual([]);
           }

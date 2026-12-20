@@ -158,6 +158,15 @@ export function promptAcceptanceRpcResult(
 ) {
   if (receipt.nativeAccepted)
     return { ok: true as const, value: { accepted: true as const } };
+  if (receipt.nativeNotAccepted)
+    return {
+      ok: false as const,
+      error: {
+        code: 'gateway/unavailable',
+        message: 'ENTRY_PROMPT_NOT_ACCEPTED',
+        details: {},
+      },
+    };
   if (receipt.state === 'cancelled')
     return {
       ok: false as const,
@@ -182,9 +191,7 @@ export function promptAcceptanceRpcResult(
       ok: false as const,
       error: {
         code: 'gateway/unavailable',
-        message: receipt.nativeNotAccepted
-          ? 'ENTRY_PROMPT_NOT_ACCEPTED'
-          : 'ENTRY_ACTION_UNAVAILABLE',
+        message: 'ENTRY_ACTION_UNAVAILABLE',
         details: {},
       },
     };
