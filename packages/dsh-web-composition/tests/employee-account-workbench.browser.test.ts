@@ -63,6 +63,7 @@ import type {
 import * as releasedProfile from '../../../apps/worker/src/d-entry/released-profile';
 import {
   accountPublicationHeader,
+  assertDEntryA2WriteOpen,
   assertDEntryAccountHostReader,
   assertDEntryBrandMediaCutoverAdmission,
   authenticateSession,
@@ -3554,13 +3555,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     signal: AbortSignal,
                   ) {
                     signal.throwIfAborted();
-                    if (
-                      id !== roots[0]!.nativeSessionId &&
-                      !explicitCreates.some(
-                        (root) => root.nativeSessionId === id,
-                      )
-                    )
-                      throw Error('Unexpected fixture upload root');
+                    await db.begin(async (tx) => {
+                      const origin = await readDEntryEmployeeSessionOrigin(
+                        { ...hostKey, nativeSessionId: id },
+                        tx,
+                      );
+                      if (!origin || origin.binding.parentNativeSessionId)
+                        throw new DataAccessError('authorization_denied');
+                      await assertDEntryA2WriteOpen(tx, origin.session);
+                    });
+                    signal.throwIfAborted();
                   },
                   async uploadAttachment(
                     _login: typeof context,
@@ -11262,11 +11266,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             await selectedModel.waitFor();
             const fileName = 'unrecorded-first-prompt.txt';
-            const uploaded = page.waitForResponse(
-              (reply) =>
-                new URL(reply.url()).pathname ===
-                '/api/v1/d-entry/account/attachment',
-            );
+            const uploaded = page.waitForResponse((reply) => {
+              const url = new URL(reply.url());
+              return (
+                url.pathname === '/api/v1/d-entry/account/attachment' &&
+                url.searchParams.get('sessionId') === retirement.nativeSessionId
+              );
+            });
             await page.locator('input[type="file"]').setInputFiles({
               name: fileName,
               mimeType: 'text/plain',
