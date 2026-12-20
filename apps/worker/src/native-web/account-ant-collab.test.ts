@@ -387,6 +387,98 @@ it('reuses a prepared disclosure index and rejects a page from a replaced JSONL 
   }
 });
 
+it('uses the same disclosure cut before and after the Session becomes cold', async () => {
+  const path = await mkdtemp(join(tmpdir(), 'allrice-page-disclosure-cut-'));
+  const ctx = new Context();
+  const id = SessionId(randomUUID());
+  const active = new AbortController().signal;
+  try {
+    await loadAccountTeamLoop(ctx, path);
+    await ctx.plugin(SessionQuery, []).await();
+    const readRecord = vi.fn(pluginRecordOf) as typeof pluginRecordOf;
+    const disclosure = installModelDisclosureHistory(ctx, z, {
+      appendPluginRecord,
+      pluginRecordOf: readRecord,
+    });
+    const data = await ctx.sessionData.create(id);
+    const session = ctx.sessions.prepare(data, { mode: 'create' });
+    const leave = ctx.sessions.enter(session);
+    const teamEpoch = randomUUID();
+    const teamSubject = randomUUID();
+    const relay = createUserMessage({
+      source: {
+        kind: 'agent-message',
+        form: 'relay',
+        senderSessionId: SessionId(randomUUID()),
+      },
+      content: [{ type: 'text', text: 'Protected relay' }],
+    });
+    const page = (
+      cursor: number,
+      event: Awaited<ReturnType<typeof session.readEvents>>[number],
+    ) => ({
+      cursor,
+      hasMore: event.seq > 0,
+      records: [{ type: 'event', event }],
+    });
+    let original: Awaited<ReturnType<typeof disclosure.read>>;
+    let firstSeq: number;
+    try {
+      await data.flush();
+      ctx.sessions.announce(session);
+      const queued = session.append('agent/inbox/spliced', {
+        target: 'next-turn',
+        start: 0,
+        removedCount: 0,
+        inserted: [relay],
+      });
+      firstSeq = queued.seq;
+      appendPluginRecord(session, accountHistoryRecord, {
+        phase: 'relay',
+        anchor: queued.seq,
+        messageId: relay.id,
+        claims: { teamEpoch, teamSubjects: [teamSubject] },
+        modelDisclosure: null,
+      });
+      original = await disclosure.read(id, page(queued.seq, queued), active);
+      expect(original?.proofs).toMatchObject([{ unconfirmed: true }]);
+      expect(
+        (await disclosure.read(id, page(session.seq - 1, queued), active))
+          ?.proofs,
+      ).toMatchObject([
+        { teamGrantEpoch: teamEpoch, teamHistorySubjects: [teamSubject] },
+      ]);
+      expect(await ctx.sessions.flush(session)).toBe(true);
+    } finally {
+      leave();
+      await data.close();
+    }
+    expect(ctx.sessions.get(id)).toBeUndefined();
+    using cut = await ctx.sessionQuery.observeSession(id, {
+      projectionMode: 'none',
+    });
+    expect(cut.source).toBe('prepared');
+    const current = cut.events[firstSeq];
+    if (!current) throw Error('Missing persisted relay');
+    expect(
+      (await disclosure.read(id, page(cut.cursor, current), active))?.proofs,
+    ).toMatchObject([
+      { teamGrantEpoch: teamEpoch, teamHistorySubjects: [teamSubject] },
+    ]);
+    expect(await disclosure.read(id, page(firstSeq, current), active)).toEqual(
+      original,
+    );
+    const calls = vi.mocked(readRecord).mock.calls.length;
+    expect(await disclosure.read(id, page(firstSeq, current), active)).toEqual(
+      original,
+    );
+    expect(readRecord).toHaveBeenCalledTimes(calls);
+  } finally {
+    await ctx.fiber.dispose();
+    await rm(path, { recursive: true, force: true });
+  }
+});
+
 it.each([
   { fault: 'repeated rollback', successAt: 0, unknown: false, steps: 12 },
   {

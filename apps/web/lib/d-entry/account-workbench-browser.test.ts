@@ -5689,40 +5689,34 @@ it.each([
       kind: 'session',
       sessionId: account.first.nativeSessionId,
     };
+    const identity = account.result(account.first).identity;
+    const principal = {
+      kind: 'allrice-d-entry',
+      scopeId: crypto.randomUUID(),
+      identity,
+      managedTurn: 2,
+    };
+    const messages = Array.from({ length: 8 }, (_, seq) => ({
+      type: 'event',
+      event: {
+        type: 'user/message',
+        seq,
+        time: 0,
+        surfaceOp: 'append',
+        data: {
+          role: 'user',
+          id: crypto.randomUUID(),
+          source: { kind: 'user', rpcId: crypto.randomUUID(), principal },
+          content: [{ type: 'text', text: '历史纯文本' }],
+        },
+      },
+    }));
+    // With maxMessages=1 and a cut immediately after a user message, the
+    // native paginator starts the page at that message's sequence.
     const pageValue = (beforeSeq: number) => ({
       cursor: 8,
-      hasMore: beforeSeq > 2,
-      records: [
-        {
-          type: 'event',
-          event: {
-            type: 'agent/inbox/spliced',
-            seq: beforeSeq - 2,
-            time: 0,
-            data: {
-              target: 'next-turn',
-              start: 0,
-              removedCount: 1,
-              inserted: [],
-            },
-          },
-        },
-        {
-          type: 'event',
-          event: {
-            type: 'user/message',
-            seq: beforeSeq - 1,
-            time: 0,
-            surfaceOp: 'append',
-            data: {
-              role: 'user',
-              id: 'past-user-message',
-              source: { kind: 'user' },
-              content: [{ type: 'text', text: '历史纯文本' }],
-            },
-          },
-        },
-      ],
+      hasMore: beforeSeq > 1,
+      records: [messages[beforeSeq - 1]!],
     });
     const value = pageValue(5);
     const upstream = fetch;
@@ -5740,6 +5734,38 @@ it.each([
     const pausedPages = new Map(
       ['slow', 'slow-after-denial'].map((id) => [id, pausePage()]),
     );
+    const bodyReads = new Map<
+      string,
+      { signal: RequestInit['signal']; close(): void }
+    >();
+    function streamingResponse(
+      rpcId: string,
+      signal: RequestInit['signal'],
+      contentType: string,
+      head: string,
+      tail: string,
+    ) {
+      const encode = new TextEncoder();
+      let closed = false;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encode.encode(head));
+          bodyReads.set(rpcId, {
+            signal,
+            close() {
+              if (closed) return;
+              closed = true;
+              controller.enqueue(encode.encode(tail));
+              controller.close();
+            },
+          });
+        },
+        cancel() {
+          closed = true;
+        },
+      });
+      return new Response(body, { headers: { 'content-type': contentType } });
+    }
     const nativeRead = vi.fn(
       async (
         body: {
@@ -5749,6 +5775,34 @@ it.each([
         },
         signal: RequestInit['signal'],
       ) => {
+        if (body.rpcId === 'streaming-page') {
+          const value = pageValue(body.payload.args.request.beforeSeq);
+          const record = structuredClone(value.records[0]!);
+          record.event.data.content = [
+            { type: 'text', text: 'x'.repeat(280 * 1024) },
+          ];
+          const json = JSON.stringify({
+            type: 'server-response',
+            rpcId: body.rpcId,
+            result: { ok: true, value: { ...value, records: [record] } },
+          });
+          return streamingResponse(
+            body.rpcId,
+            signal,
+            'application/json',
+            json.slice(0, -8),
+            json.slice(-8),
+          );
+        }
+        if (body.rpcId === 'streaming-attachment')
+          return streamingResponse(
+            body.rpcId,
+            signal,
+            'multipart/form-data; boundary=history',
+            '--history\r\nContent-Disposition: form-data; name="file"; filename="image.png"\r\nContent-Type: image/png\r\n\r\n' +
+              'x'.repeat(20 * 1024),
+            '\r\n--history--\r\n',
+          );
         if (
           body.payload.args.request.beforeSeq === 4 ||
           body.method === 'session/attachment'
@@ -5770,14 +5824,54 @@ it.each([
           await paused.held;
         }
         const result = pageValue(body.payload.args.request.beforeSeq);
+        if (body.rpcId === 'wrong-writer') {
+          const record = structuredClone(result.records[0]!);
+          record.event.data.source.principal.identity.personId =
+            crypto.randomUUID();
+          result.records = [record];
+        }
+        let value: unknown = result;
+        if (body.rpcId === 'wrong-cut') value = { ...result, cursor: 7 };
+        if (body.rpcId.startsWith('model-output')) {
+          value = {
+            ...result,
+            records: [
+              {
+                type: 'event',
+                event: {
+                  type: 'assistant/message',
+                  seq: body.payload.args.request.beforeSeq - 1,
+                  time: 0,
+                  surfaceOp: 'append',
+                  data: {
+                    turn: 1,
+                    step: 1,
+                    stream: [],
+                    message: {
+                      id: 'model-output',
+                      role: 'assistant',
+                      source: {
+                        kind: 'model',
+                        provider: 'fixture',
+                        model: 'plain',
+                      },
+                      content: [
+                        {
+                          type: 'text',
+                          text: 'Model output without inline grant metadata',
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+          };
+        }
         return Response.json({
           type: 'server-response',
           rpcId: body.rpcId,
-          result: {
-            ok: true,
-            value:
-              body.rpcId === 'wrong-cut' ? { ...result, cursor: 7 } : result,
-          },
+          result: { ok: true, value },
         });
       },
     );
@@ -5826,7 +5920,14 @@ it.each([
       account.transport.fetch('api/session/page', {
         method: 'POST',
         body: rpcEnvelope('session/page', rpcId, {
-          request: { address, throughSeq: 8, beforeSeq },
+          request: { address, throughSeq: 8, beforeSeq, maxMessages: 1 },
+        }),
+      });
+    const attachment = (rpcId: string) =>
+      account.transport.fetch('api/session/attachment', {
+        method: 'POST',
+        body: rpcEnvelope('session/attachment', rpcId, {
+          request: { sessionId: address.sessionId, attachmentId: 'image' },
         }),
       });
     try {
@@ -5855,6 +5956,27 @@ it.each([
         pageValue(7),
       );
 
+      const modelPage = (await (await page('model-output-first', 2)).json())
+        .result.value;
+      const modelCalls = nativeRead.mock.calls.length;
+      expect(
+        (await (await page('model-output-repeat', 2)).json()).result.value,
+      ).toEqual(modelPage);
+      expect(nativeRead).toHaveBeenCalledTimes(modelCalls + 1);
+
+      const pageCalls = nativeRead.mock.calls.length;
+      await (await page('wrong-writer', 8)).json();
+      expect(
+        (await (await page('valid-writer', 8)).json()).result.value,
+      ).toEqual(pageValue(8));
+      expect(nativeRead).toHaveBeenCalledTimes(pageCalls + 2);
+
+      const largePage = await page('streaming-page', 6);
+      const image = await attachment('streaming-attachment');
+      const bodyResults = [
+        largePage.json().catch((error: unknown) => error),
+        image.formData().catch((error: unknown) => error),
+      ];
       const pending = expect(page('slow', 6)).rejects.toMatchObject({
         name: 'AbortError',
       });
@@ -5895,6 +6017,11 @@ it.each([
         else expect((await denied.json()).result).toMatchObject({ ok: false });
       }
       expect(slowSignal?.aborted).toBe(true);
+      for (const body of bodyReads.values())
+        expect(body.signal?.aborted).toBe(true);
+      for (const body of bodyReads.values()) body.close();
+      for (const result of await Promise.all(bodyResults))
+        expect(result).toMatchObject({ name: 'AbortError' });
       firstPaused.release();
       await pending;
       const prior = nativeRead.mock.calls.length;
@@ -5925,6 +6052,7 @@ it.each([
       }
     } finally {
       for (const paused of pausedPages.values()) paused.release();
+      for (const body of bodyReads.values()) body.close();
       account.cancel();
     }
   },

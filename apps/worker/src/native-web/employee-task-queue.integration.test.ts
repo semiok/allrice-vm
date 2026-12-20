@@ -21845,6 +21845,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       });
       child.append('user/message', initial, { surfaceOp: 'append' });
       const childPage = {
+        cursor: child.seq - 1,
+        hasMore: false,
         records: child
           .snapshotEvents()
           .map((event) => ({ type: 'event', event })),
@@ -23204,7 +23206,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const name = 'ordinary_lookup';
       const callId = ToolCallId(randomUUID());
       const args = '{}';
-      parent.session.append(
+      const ordinaryReply = parent.session.append(
         'assistant/message',
         {
           turn: 2,
@@ -23244,7 +23246,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await history.read(
           id,
           {
-            records: [{ event: allowedCall }, { event: allowedResult }],
+            cursor: allowedResult.seq,
+            hasMore: ordinaryReply.seq > 0,
+            records: [ordinaryReply, allowedCall, allowedResult].map(
+              (event) => ({
+                type: 'event',
+                event,
+              }),
+            ),
           },
           signal,
         ),
@@ -24069,6 +24078,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             ): Promise<void>;
           };
           const page = {
+            cursor: session.seq - 1,
             records: session
               .snapshotEvents()
               .map((event) => ({ type: 'event', event })),

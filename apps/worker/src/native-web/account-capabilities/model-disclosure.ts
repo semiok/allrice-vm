@@ -1377,7 +1377,10 @@ export function installModelDisclosureHistory(
   // revision. Cache journal evidence only. Publication still checks current grants.
   const preparedIndexes = new WeakMap<
     readonly SessionEvent[],
-    ReturnType<typeof historyIndex>
+    {
+      full?: ReturnType<typeof historyIndex>;
+      page?: { cursor: number; index: ReturnType<typeof historyIndex> };
+    }
   >();
   ctx.on(
     'session/event',
@@ -1605,20 +1608,32 @@ export function installModelDisclosureHistory(
         const snapshot = await inspectNativeSession(ctx, id, signal);
         assertPageSource(snapshot.events, snapshot.cursor, firstSeq);
         const prepared = snapshot.source === 'prepared';
-        const cached = prepared
-          ? preparedIndexes.get(snapshot.events)
+        const cut =
+          page && page.cursor < snapshot.cursor ? page.cursor : undefined;
+        const retained = prepared
+          ? (preparedIndexes.get(snapshot.events) ?? {})
           : undefined;
+        const cached =
+          cut === undefined
+            ? retained?.full
+            : retained?.page && retained.page.cursor === cut
+              ? retained.page.index
+              : undefined;
         index =
           cached ??
           buildIndex(
-            !prepared && page
-              ? snapshot.events.slice(0, page.cursor + 1)
-              : snapshot.events,
+            cut === undefined
+              ? snapshot.events
+              : snapshot.events.slice(0, cut + 1),
             snapshot.inheritedEventCount,
             snapshot.meta.origin,
             id,
           );
-        if (prepared && !cached) preparedIndexes.set(snapshot.events, index);
+        if (retained && !cached) {
+          if (cut === undefined) retained.full = index;
+          else retained.page = { cursor: cut, index };
+          preparedIndexes.set(snapshot.events, retained);
+        }
       }
       signal.throwIfAborted();
       const proofs: DEntryModelDisclosureProof[] = [];
