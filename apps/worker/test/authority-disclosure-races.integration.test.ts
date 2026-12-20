@@ -186,36 +186,26 @@ async function runBrandHistoryTurn(input: {
     requireCutover: true,
   });
   const queue = createDEntryTaskQueue(db, store, { requireCutover: true });
-  const requestId = randomUUID();
-  const request = {
-    sessionId,
-    requestId,
-    mode: 'queue' as const,
-    content: [{ type: 'text' as const, text: prompt }],
-  };
-  const task = await queue.enqueuePrompt(
-    context,
-    binding,
-    { requestId, input: { request } },
-    signal,
-  );
-  const claimed = await queue.reserve(host);
-  if (!claimed || claimed.id !== task.id) throw Error('Missing A4 claim');
-  const armed = await queue.arm(host, claimed, 'dispatch');
-  if (!armed?.attempt) throw Error('Missing A4 attempt');
   const relay = await openBrandMediaControlFixture(host, store, db, jobId);
   const cleanup: (() => Promise<void>)[] = [() => relay.close()];
   const roots: string[] = [];
-  let model: Awaited<ReturnType<typeof openBrandMediaModelFixture>> | undefined;
-  const accepted = deferred<void>();
-  const referenceArrived = deferred<void>();
+  let turn:
+    | {
+        accepted: ReturnType<typeof deferred<void>>;
+        referenceArrived: ReturnType<typeof deferred<void>>;
+        model: Awaited<ReturnType<typeof openBrandMediaModelFixture>>;
+      }
+    | undefined;
   const errors: unknown[] = [];
   const server = createServer((req, res) => {
-    if (req.url === '/v1/reference') referenceArrived.resolve();
+    const current = turn;
+    if (req.url === '/v1/reference') current?.referenceArrived.resolve();
     const serve =
       req.url === '/v1/account-control'
         ? relay.handle(req, res)
-        : accepted.promise.then(() => model!.handle(req, res));
+        : current
+          ? current.accepted.promise.then(() => current.model.handle(req, res))
+          : Promise.reject(Error('Model call outside the current turn'));
     void serve.catch((error: unknown) => {
       errors.push(error);
       res.destroy(error instanceof Error ? error : undefined);
@@ -243,6 +233,7 @@ async function runBrandHistoryTurn(input: {
         accountHostKey: host,
         accountControlSecret: relay.secret,
         accountBrandMedia: 'production-control',
+        nativeMemoryEnabled: true,
         accountVocationalControl: true,
         accountSubagentControl: true,
         identity,
@@ -269,163 +260,223 @@ async function runBrandHistoryTurn(input: {
     expect(
       await fixture.owner.createRootFor(context, { sessionId }, signal),
     ).toMatchObject({ ok: true, value: { sessionId } });
-    let rounds = 0;
-    // The AI fixture does not ordinarily need current @file input preparation.
-    // Pass through the same installed reference preparer as the production Worker.
-    type Attach = ReturnType<
-      typeof productionModel.createProductionNativeModelExecution
-    >['attach'];
-    let prepare: Awaited<ReturnType<Attach>>['prepareReferences'];
-    const makeModel = productionModel.createProductionNativeModelExecution;
-    const installModel = vi
-      .spyOn(productionModel, 'createProductionNativeModelExecution')
-      .mockImplementation(() => {
-        const original = makeModel();
-        return {
-          ...original,
-          async attach(...args) {
-            const installed = await original.attach(...args);
-            prepare = installed.prepareReferences;
-            return installed;
-          },
-        };
-      });
-    const makeGateway = gatewayModule.createModelGateway;
-    const routeGateway = vi
-      .spyOn(gatewayModule, 'createModelGateway')
-      .mockImplementation((options) =>
-        makeGateway({
-          ...options,
-          prepareReferences(...args) {
-            if (!prepare)
-              throw Error('The native file source is not installed');
-            return prepare(...args);
-          },
-        }),
-      );
-    try {
-      model = await openBrandMediaModelFixture({
+    const continuationReply = '第 1 篇是 ' + input.privateTitle;
+    async function runTurn(text: string, selectBrand: boolean) {
+      const requestId = randomUUID();
+      const request = {
+        sessionId,
+        requestId,
+        mode: 'queue' as const,
+        content: [{ type: 'text' as const, text }],
+      };
+      const task = await queue.enqueuePrompt(
         context,
-        host,
         binding,
-        runId: task.id,
-        fixture,
-        cleanup,
-        origin,
+        { requestId, input: { request } },
         signal,
-        verifyWireInput(text, tools) {
-          expect(text).toContain(input.material.text);
-          if (!rounds) {
-            expect(text).toContain(JSON.stringify(question).slice(1, -1));
-            expect(tools).toEqual(
-              expect.arrayContaining([
-                expect.objectContaining({ name: toolName }),
-              ]),
-            );
-          } else {
-            expect(text).toContain(input.privateTitle);
-          }
-        },
-        async *stream(_call, request) {
-          if (rounds++ === 0) {
-            expect(request.tools?.map(({ name }) => name)).toContain(toolName);
-            yield { type: 'text-delta', index: 0, text: ordinaryReply };
-            yield {
-              type: 'tool-call-delta',
-              index: 1,
-              id: ToolCallId(randomUUID()),
-              name: toolName,
-              argumentsDelta: JSON.stringify({
-                view: 'article',
-                articleId: input.articleId,
-              }),
-            };
-            yield { type: 'finish', reason: { kind: 'tool-calls' } };
-          } else {
-            expect(JSON.stringify(request.messages)).toContain(
-              input.privateTitle,
-            );
-            expect(JSON.stringify(request.messages)).toContain(
-              input.material.text,
-            );
-            yield { type: 'text-delta', index: 0, text: derivedReply };
-            yield { type: 'finish', reason: { kind: 'stop' } };
-          }
-        },
-      });
-    } finally {
-      routeGateway.mockRestore();
-      installModel.mockRestore();
-    }
-    const issue = {
-      scopeId: armed.attempt.attemptId,
-      access: 'execute' as const,
-      identity,
-      root: {
-        nativeSessionId: sessionId,
-        rootOriginDigest: 'fixture-native-brand-source',
-        rootBindingRef: 'fixture-owner-root',
-      },
-    };
-    const ack = await withAccountPromptScope(
-      fixture.owner,
-      issue,
-      context,
-      requestId,
-      { memory: false },
-      signal,
-      async (principal, observer, markAccepted) => {
-        await principal.invoke(
-          {
-            endpoint: 'session/prompt',
-            scopeId: issue.scopeId,
-            args: TYPERT_REMOTE.methods['session/prompt']
-              .input({ strict: true })
-              .create()
-              .parse({ request }),
-          },
-          signal,
-        );
-        markAccepted();
-        const messageId = await observer.readInsertedMessageId(signal);
-        if (!messageId) throw Error('Missing Guest inbox evidence');
-        await Promise.race([
-          referenceArrived.promise,
-          observer.settled.then((outcome) => {
-            throw Error(
-              'Native prompt ended before reference issuance: ' + outcome,
-            );
+      );
+      const claimed = await queue.reserve(host);
+      if (!claimed || claimed.id !== task.id) throw Error('Missing A4 claim');
+      const armed = await queue.arm(host, claimed, 'dispatch');
+      if (!armed?.attempt) throw Error('Missing A4 attempt');
+      let rounds = 0;
+      const accepted = deferred<void>();
+      const referenceArrived = deferred<void>();
+      // The AI fixture does not ordinarily need current @file input preparation.
+      // Pass through the same installed reference preparer as the production Worker.
+      type Attach = ReturnType<
+        typeof productionModel.createProductionNativeModelExecution
+      >['attach'];
+      let prepare: Awaited<ReturnType<Attach>>['prepareReferences'];
+      const makeModel = productionModel.createProductionNativeModelExecution;
+      const installModel = vi
+        .spyOn(productionModel, 'createProductionNativeModelExecution')
+        .mockImplementation(() => {
+          const original = makeModel();
+          return {
+            ...original,
+            async attach(...args) {
+              const installed = await original.attach(...args);
+              prepare = installed.prepareReferences;
+              return installed;
+            },
+          };
+        });
+      const makeGateway = gatewayModule.createModelGateway;
+      const routeGateway = vi
+        .spyOn(gatewayModule, 'createModelGateway')
+        .mockImplementation((options) =>
+          makeGateway({
+            ...options,
+            prepareReferences(...args) {
+              if (!prepare)
+                throw Error('The native file source is not installed');
+              return prepare(...args);
+            },
           }),
-        ]);
-        const proof = await fixture.owner.readNativeAttemptFor(
-          context,
-          { kind: 'session', sessionId },
-          signal,
         );
-        if (!proof) throw Error('Missing Guest occurrence evidence');
-        const receipt = {
-          receiptId: messageId,
-          messageId,
-          cursor: proof.cursor,
-        };
-        expect(await queue.accepted(host, armed, receipt)).toBe(true);
+      let model;
+      try {
+        model = await openBrandMediaModelFixture({
+          context,
+          host,
+          binding,
+          runId: task.id,
+          fixture,
+          cleanup,
+          origin,
+          signal,
+          verifyWireInput(text, tools) {
+            const memory = [
+              'mcp__allrice__memory_read',
+              'mcp__allrice__memory_remember',
+            ];
+            if (rounds === 0)
+              expect(tools).toEqual(
+                expect.arrayContaining(
+                  memory.map((name) => expect.objectContaining({ name })),
+                ),
+              );
+            if (!selectBrand) {
+              expect(text).toContain(derivedReply);
+              expect(tools).not.toContainEqual(
+                expect.objectContaining({ name: toolName }),
+              );
+              return;
+            }
+            expect(text).toContain(input.material.text);
+            if (rounds === 0) {
+              expect(text).toContain(JSON.stringify(question).slice(1, -1));
+              expect(tools).toContainEqual(
+                expect.objectContaining({ name: toolName }),
+              );
+            } else {
+              expect(text).toContain(input.privateTitle);
+            }
+          },
+          async *stream(_call, request) {
+            const round = rounds++;
+            if (!selectBrand) {
+              expect(request.tools?.map(({ name }) => name)).not.toContain(
+                toolName,
+              );
+              expect(JSON.stringify(request.messages)).toContain(derivedReply);
+              expect(request.messages.at(-1)).toMatchObject({
+                role: 'user',
+                content: expect.arrayContaining([{ type: 'text', text: '1' }]),
+              });
+              yield { type: 'text-delta', index: 0, text: continuationReply };
+              yield { type: 'finish', reason: { kind: 'stop' } };
+            } else if (round === 0) {
+              expect(request.tools?.map(({ name }) => name)).toContain(
+                toolName,
+              );
+              yield { type: 'text-delta', index: 0, text: ordinaryReply };
+              yield {
+                type: 'tool-call-delta',
+                index: 1,
+                id: ToolCallId(randomUUID()),
+                name: toolName,
+                argumentsDelta: JSON.stringify({
+                  view: 'article',
+                  articleId: input.articleId,
+                }),
+              };
+              yield { type: 'finish', reason: { kind: 'tool-calls' } };
+            } else {
+              expect(JSON.stringify(request.messages)).toContain(
+                input.privateTitle,
+              );
+              expect(JSON.stringify(request.messages)).toContain(
+                input.material.text,
+              );
+              yield { type: 'text-delta', index: 0, text: derivedReply };
+              yield { type: 'finish', reason: { kind: 'stop' } };
+            }
+          },
+        });
+      } finally {
+        routeGateway.mockRestore();
+        installModel.mockRestore();
+      }
+      turn = { accepted, referenceArrived, model };
+      const issue = {
+        scopeId: armed.attempt.attemptId,
+        access: 'execute' as const,
+        identity,
+        root: {
+          nativeSessionId: sessionId,
+          rootOriginDigest: 'fixture-native-brand-source',
+          rootBindingRef: 'fixture-owner-root',
+        },
+      };
+      try {
+        const ack = await withAccountPromptScope(
+          fixture.owner,
+          issue,
+          context,
+          requestId,
+          { memory: true },
+          signal,
+          async (principal, observer, markAccepted) => {
+            await principal.invoke(
+              {
+                endpoint: 'session/prompt',
+                scopeId: issue.scopeId,
+                args: TYPERT_REMOTE.methods['session/prompt']
+                  .input({ strict: true })
+                  .create()
+                  .parse({ request }),
+              },
+              signal,
+            );
+            markAccepted();
+            const messageId = await observer.readInsertedMessageId(signal);
+            if (!messageId) throw Error('Missing Guest inbox evidence');
+            await Promise.race([
+              referenceArrived.promise,
+              observer.settled.then((outcome) => {
+                throw Error(
+                  'Native prompt ended before reference issuance: ' + outcome,
+                );
+              }),
+            ]);
+            const proof = await fixture.owner.readNativeAttemptFor(
+              context,
+              { kind: 'session', sessionId },
+              signal,
+            );
+            if (!proof) throw Error('Missing Guest occurrence evidence');
+            const receipt = {
+              receiptId: messageId,
+              messageId,
+              cursor: proof.cursor,
+            };
+            expect(await queue.accepted(host, armed, receipt)).toBe(true);
+            accepted.resolve();
+            return { kind: 'accepted', settled: observer.settled, receipt };
+          },
+        );
+        await expect(ack.settled).resolves.toBe('ended');
+        expect(errors).toEqual([]);
+        expect(rounds).toBe(selectBrand ? 2 : 1);
+        await model.finish();
+        expect(
+          await queue.terminal(
+            host,
+            armed,
+            'succeeded',
+            ack.receipt.receiptId,
+            ack.receipt,
+          ),
+        ).toBe(true);
+      } finally {
         accepted.resolve();
-        return { kind: 'accepted', settled: observer.settled, receipt };
-      },
-    );
-    await expect(ack.settled).resolves.toBe('ended');
-    expect(errors).toEqual([]);
-    expect(rounds).toBe(2);
-    await model.finish();
-    expect(
-      await queue.terminal(
-        host,
-        armed,
-        'succeeded',
-        ack.receipt.receiptId,
-        ack.receipt,
-      ),
-    ).toBe(true);
+      }
+      return issue;
+    }
+    await runTurn(prompt, true);
+    const issue = await runTurn('1', false);
     const pageIssue = {
       ...issue,
       scopeId: randomUUID(),
@@ -446,18 +497,46 @@ async function runBrandHistoryTurn(input: {
         signal,
       );
       expect(result.attachments).toEqual([]);
-      return {
-        proof: DEntryModelDisclosureSchema.parse(result.modelDisclosure),
-        page: result.value,
-        prompt,
-        ordinaryReply,
-        derivedReply,
-      };
+      const stream = principal
+        .streamPage(
+          {
+            kind: 'page',
+            scopeId: pageIssue.scopeId,
+            endpoint: 'session/follow',
+            args: {
+              allriceFollowPublication: true,
+              request: { address: { kind: 'session', sessionId } },
+            },
+          },
+          signal,
+        )
+        [Symbol.asyncIterator]();
+      try {
+        const snapshot = await stream.next();
+        if (snapshot.done) throw Error('Missing native follow snapshot');
+        expect(snapshot.value.value).toMatchObject({ type: 'snapshot' });
+        return {
+          proof: DEntryModelDisclosureSchema.parse(result.modelDisclosure),
+          page: result.value,
+          follow: {
+            value: snapshot.value.value,
+            proof: DEntryModelDisclosureSchema.parse(
+              snapshot.value.modelDisclosure,
+            ),
+          },
+          prompt,
+          ordinaryReply,
+          derivedReply,
+          continuationReply,
+        };
+      } finally {
+        await stream.return?.();
+      }
     } finally {
       await reader.close();
     }
   } finally {
-    accepted.resolve();
+    turn?.accepted.resolve();
     if (server.listening) await closeServer(server);
     for (const close of cleanup.reverse()) await close();
     await Promise.all(
@@ -495,9 +574,11 @@ type Trial = {
   resume?: ReturnType<typeof deferred<void>>;
   beforeWorkerPublication?: (proof: DEntryAccountPublication) => Promise<void>;
   beforeBrandView?: () => Promise<void>;
+  beforePanelWrite?: () => void;
   nativeHistory?: {
     proof: DEntryModelDisclosure;
     page: unknown;
+    follow: { value: unknown; proof: DEntryModelDisclosure };
   };
   modelHistory?: {
     protectedText: string;
@@ -902,6 +983,28 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const running = trial!;
               running.receipts.push({ kind: 'native-start' });
               const streamId = input.streamId;
+              if (
+                input.endpoint === 'session/follow' &&
+                running.nativeHistory
+              ) {
+                const { value, proof } = running.nativeHistory.follow;
+                await socket.send(
+                  JSON.stringify({ type: 'item', streamId, value }),
+                  undefined,
+                  socket.signal,
+                  undefined,
+                  [source],
+                  streamId,
+                  proof,
+                );
+                await socket.sendBatch!(
+                  [JSON.stringify({ type: 'end', streamId })],
+                  socket.signal,
+                  [source],
+                  streamId,
+                );
+                continue;
+              }
               // Exercise the actual Worker/Web claim protocol. The isolated
               // Guest archive holder itself is exercised in host.test.ts.
               const sendDelta = (ordinal: number) =>
@@ -1029,6 +1132,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ) => {
         if (proof.brandMediaPanel) {
           const active = trial!;
+          active.beforePanelWrite?.();
           if (active.atGate) {
             active.atGate.resolve();
             await active.resume!.promise;
@@ -3047,16 +3151,117 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const raw = TYPERT_REMOTE.methods['session/events'].result
         .create()
         .parse(observedNative.page);
-      if (!observedNative.proof.records)
-        throw Error('Missing seq-level Guest history proof');
-      const privateRecords = new Set(
-        observedNative.proof.records.map(([seq]) => seq),
-      );
-      expect(
-        raw.records
-          .filter(({ event }) => privateRecords.has(event.seq))
-          .map(({ event }) => event.type),
-      ).toEqual(expect.arrayContaining(['tool/result', 'assistant/message']));
+      const internalTypes = [
+        'plugin:allrice/model-disclosure',
+        'plugin:allrice/account-history-proof',
+      ];
+      const privateMarkers = [
+        protectedText,
+        observedNative.ordinaryReply,
+        observedNative.derivedReply,
+        observedNative.continuationReply,
+        article.article.id,
+        topic.topic.id,
+        reference.text,
+        grant,
+      ];
+      const containsPrivate = (value: unknown, markers = privateMarkers) => {
+        const bytes = JSON.stringify(value);
+        return markers.some((marker) => bytes.includes(marker));
+      };
+      type RawRecords = {
+        records: Array<{
+          type: string;
+          event: {
+            type: string;
+            seq: number;
+            data: unknown;
+          };
+        }>;
+      };
+      function assertRawHistory(
+        original: RawRecords,
+        projected: RawRecords,
+        revoked: boolean,
+      ) {
+        const expected = original.records.filter(
+          ({ event }) =>
+            internalTypes.includes(event.type) ||
+            (revoked && containsPrivate(event.data)),
+        );
+        expect(expected.map(({ event }) => event.type)).toContain(
+          internalTypes[0],
+        );
+        if (revoked)
+          expect(expected.map(({ event }) => event.type)).toEqual(
+            expect.arrayContaining(['tool/result', 'assistant/message']),
+          );
+        expect(projected.records.map(({ event }) => event.seq)).toEqual(
+          original.records.map(({ event }) => event.seq),
+        );
+        let protectedBytes = 0;
+        for (const { event: originalEvent } of expected) {
+          const event = projected.records.find(
+            ({ event }) => event.seq === originalEvent.seq,
+          )?.event;
+          expect(event).toEqual({
+            seq: originalEvent.seq,
+            type: 'plugin:allrice/history-unavailable',
+            time: 0,
+            ignorable: true,
+            data: null,
+          });
+          if (event?.data != null)
+            protectedBytes += Buffer.byteLength(JSON.stringify(event.data));
+        }
+        expect(protectedBytes).toBe(0);
+        expect(
+          containsPrivate(
+            projected,
+            revoked
+              ? [...privateMarkers, ...internalTypes]
+              : [...internalTypes, grant],
+          ),
+        ).toBe(false);
+        return protectedBytes;
+      }
+      async function readFollow() {
+        const peer = await openNavigation(historyLogin);
+        try {
+          trial = queueTrial('ws-mux', historyLogin, false);
+          trial.nativeHistory = observedNative;
+          const opened = once(peer.socket, 'message', {
+            signal: AbortSignal.timeout(5_000),
+          });
+          peer.socket.send(
+            JSON.stringify({
+              type: 'open',
+              streamId: 'brand-follow',
+              endpoint: 'session/follow',
+              payload: {
+                args: {
+                  request: {
+                    address: {
+                      kind: 'session',
+                      sessionId: root.nativeSessionId,
+                    },
+                  },
+                },
+              },
+            }),
+          );
+          const [bytes] = await opened;
+          const frame = JSON.parse(bytes.toString());
+          expect(frame).toMatchObject({
+            type: 'item',
+            streamId: 'brand-follow',
+            value: { type: 'snapshot' },
+          });
+          return frame.value as RawRecords;
+        } finally {
+          peer.socket.close();
+        }
+      }
       expect(observedNative.proof.proofs).toContainEqual(
         expect.objectContaining({
           brandMedia: {
@@ -3081,7 +3286,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(allowedText).toContain(
         JSON.stringify(observedNative.prompt).slice(1, -1),
       );
-      expect(allowedText).not.toContain(grant);
+      expect(allowedText).toContain(observedNative.continuationReply);
+      assertRawHistory(raw, JSON.parse(allowedText).result.value, false);
+      const rawFollow = observedNative.follow.value as RawRecords;
+      const allowedFollow = await readFollow();
+      expect(JSON.stringify(allowedFollow)).toContain(
+        observedNative.continuationReply,
+      );
+      assertRawHistory(rawFollow, allowedFollow, false);
       const foreign = await createRunAuthorityFixture(db, { configure: false });
       const foreignLogin = await createSession(foreign.user);
       const foreignRead = await readAccountResponse(foreignLogin, {}, 'rpc');
@@ -3126,47 +3338,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const historyResponse = await pendingHistory;
       expect(historyResponse.status).toBe(200);
       const output = await historyResponse.json();
-      expect(output).toEqual({
+      expect(output).toMatchObject({
         type: 'server-response',
         rpcId: 'portal-directory-fixture',
-        result: {
-          ok: true,
-          value: {
-            ...raw,
-            records: raw.records.map(({ event, ...record }) => ({
-              ...record,
-              event: privateRecords.has(event.seq)
-                ? {
-                    seq: event.seq,
-                    type: 'plugin:allrice/history-unavailable',
-                    time: 0,
-                    ignorable: true,
-                    data: null,
-                  }
-                : event,
-            })),
-          },
-        },
+        result: { ok: true },
       });
       const wire = JSON.stringify(output);
       expect(wire).toContain(
         JSON.stringify(observedNative.prompt).slice(1, -1),
       );
-      expect(wire).not.toContain(protectedText);
-      expect(wire).not.toContain(article.article.id);
-      expect(wire).not.toContain(grant);
-      const protectedBytes = output.result.value.records
-        .filter(({ event }: { event: { seq: number } }) =>
-          privateRecords.has(event.seq),
-        )
-        .map(({ event }: { event: { data: unknown } }) => event.data)
-        .reduce(
-          (bytes: number, data: unknown) =>
-            bytes +
-            (data === null ? 0 : Buffer.byteLength(JSON.stringify(data))),
-          0,
-        );
-      expect(protectedBytes).toBe(0);
+      expect(wire).toContain('"text":"1"');
+      const protectedBytes = assertRawHistory(raw, output.result.value, true);
+      const withdrawnFollow = await readFollow();
+      expect(JSON.stringify(withdrawnFollow)).toContain('"text":"1"');
+      assertRawHistory(rawFollow, withdrawnFollow, true);
       navigation.socket.close();
       console.info('[U5-C] Brand history Web release', { protectedBytes });
 
@@ -3189,6 +3374,161 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         );
       let revision = (await setBrand(enabledModule.binding.revision + 1, true))
         .binding.revision;
+      const readPanel = (
+        path: string,
+        query: Record<string, string | undefined>,
+        expectedRevision = revision,
+      ) => {
+        const url = new URL(path, origin);
+        url.searchParams.set('threadId', thread.id);
+        url.searchParams.set('workspaceId', workspaceId);
+        for (const [key, value] of Object.entries(query))
+          if (value !== undefined) url.searchParams.set(key, value);
+        return fetch(url, {
+          signal: AbortSignal.timeout(5_000),
+          headers: {
+            origin,
+            cookie: 'allrice_session=' + historyLogin.token,
+            'x-allrice-expected-session-id': historyLogin.id,
+            'x-allrice-expected-viewer-id': personId,
+            'x-allrice-organization-id': organizationId,
+            'x-allrice-workspace-id': workspaceId,
+            'x-allrice-module-binding-revision': String(expectedRevision),
+            'x-allrice-employee-revision': String(identity.employeeRevision),
+            'x-allrice-employee-version-id': identity.employeeVersionId,
+          },
+        });
+      };
+      const workspacePanel = panel + '/workspace';
+      trial = queueTrial('http-body', historyLogin, false);
+      const missing = await readPanel(workspacePanel, {
+        view: 'article',
+        articleId: randomUUID(),
+      });
+      expect(missing.status).toBe(404);
+      expect(missing.headers.get('x-allrice-brand-media-reason')).toBe(
+        'not_found',
+      );
+      expect(await missing.json()).toMatchObject({
+        code: 'RESOURCE_NOT_FOUND',
+      });
+
+      const stale = await readPanel(
+        workspacePanel,
+        {
+          view: 'article',
+          articleId: article.article.id,
+        },
+        revision - 1,
+      );
+      expect(stale.status).toBe(409);
+      expect(await stale.json()).toMatchObject({ code: 'VERSION_CONFLICT' });
+
+      const another = await commandBrandMediaUser(
+        historyContext,
+        {
+          workspaceId,
+          instanceId: employee.id,
+          requestId: randomUUID(),
+          operation: 'topic.add',
+          candidate: {
+            title: 'Second scheduled brand article',
+            summary: 'fixture',
+          },
+          sourceRunId: null,
+          publicationPlatform: 'wechat',
+        },
+        db,
+        {
+          identity: { ...identity, threadId: thread.id },
+          bindingRevision: revision,
+          signal: stop.signal,
+        },
+      );
+      if (another.result.kind !== 'topic') throw Error('Missing second topic');
+      const second = await commandBrandMediaUser(
+        historyContext,
+        {
+          workspaceId,
+          instanceId: employee.id,
+          requestId: randomUUID(),
+          operation: 'article.start',
+          topicId: another.result.topic.id,
+          expectedRevision: another.result.topic.revision,
+          requirements: 'Second draft',
+          references: [],
+        },
+        db,
+        {
+          identity: { ...identity, threadId: thread.id },
+          bindingRevision: revision,
+          signal: stop.signal,
+        },
+      );
+      if (second.result.kind !== 'article')
+        throw Error('Missing second article');
+      const firstId = article.article.id;
+      const secondId = second.result.article.id;
+      await db`update allrice_brand_media_articles
+        set state='scheduled',timezone='UTC',
+            created_at=case when id=${firstId}::uuid then timestamptz '2030-03-01' else timestamptz '2030-03-02' end,
+            planned_at=case when id=${firstId}::uuid then timestamptz '2030-04-01' else timestamptz '2030-04-02' end
+        where id=any(${[firstId, secondId]}::uuid[])`;
+      const topics = [topic.topic.id, another.result.topic.id];
+      await db.begin(async (hold) => {
+        await hold`select id from allrice_brand_media_topics
+          where id=any(${topics}::uuid[]) order by id for share`;
+        // Both writers reach the final gate before proceeding. An exclusive
+        // topic pin would fail with the two existing share locks held here.
+        const atWriter = (trial = queueTrial('http-body', historyLogin, true));
+        const bothReady = deferred<void>();
+        let arrivals = 0;
+        atWriter.beforePanelWrite = () => {
+          if (++arrivals === 2) bothReady.resolve();
+        };
+        const reading = Promise.all([
+          readPanel(workspacePanel, { view: 'articles' }),
+          readPanel(workspacePanel, {
+            view: 'calendar',
+            month: '2030-04',
+            timezone: 'UTC',
+          }),
+        ]);
+        try {
+          await Promise.race([
+            bothReady.promise,
+            reading.then(() => {
+              throw Error('List and calendar did not both reach Web');
+            }),
+          ]);
+        } finally {
+          atWriter.resume!.resolve();
+        }
+        const [list, calendar] = await reading;
+        expect([list.status, calendar.status]).toEqual([200, 200]);
+        const ids = async (response: Response) =>
+          (await response.json()).items.map(({ id }: { id: string }) => id);
+        expect(await ids(list)).toEqual([secondId, firstId]);
+        expect(await ids(calendar)).toEqual([firstId, secondId]);
+      });
+
+      trial = queueTrial('http-body', historyLogin, false);
+      await db.begin(async (hold) => {
+        await hold`select id from allrice_brand_media_topics where id=${topics[0]!} for update`;
+        const busy = await readPanel(workspacePanel, {
+          view: 'article',
+          articleId: firstId,
+        });
+        expect(busy.status).toBe(503);
+        expect(busy.headers.get('retry-after')).toBe('1');
+        const body = await busy.text();
+        expect(JSON.parse(body)).toMatchObject({
+          code: 'DEPENDENCY_UNAVAILABLE',
+          retryable: true,
+        });
+        expect(containsPrivate(JSON.parse(body))).toBe(false);
+      });
+
       const readerCases = [
         { path: panel, query: { view: 'topics' }, marker: '"view":"topics"' },
         {
@@ -3208,25 +3548,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
       ];
       for (const [index, { path, query, marker }] of readerCases.entries()) {
-        const url = new URL(path, origin);
-        url.searchParams.set('threadId', thread.id);
-        url.searchParams.set('workspaceId', workspaceId);
-        for (const [key, value] of Object.entries(query))
-          if (value !== undefined) url.searchParams.set(key, value);
-        const read = () =>
-          fetch(url, {
-            headers: {
-              origin,
-              cookie: 'allrice_session=' + historyLogin.token,
-              'x-allrice-expected-session-id': historyLogin.id,
-              'x-allrice-expected-viewer-id': personId,
-              'x-allrice-organization-id': organizationId,
-              'x-allrice-workspace-id': workspaceId,
-              'x-allrice-module-binding-revision': String(revision),
-              'x-allrice-employee-revision': String(identity.employeeRevision),
-              'x-allrice-employee-version-id': identity.employeeVersionId,
-            },
-          });
+        const read = () => readPanel(path, query);
         trial = queueTrial('http-body', historyLogin, false);
         const allowed = await read();
         expect(allowed.status, path).toBe(200);

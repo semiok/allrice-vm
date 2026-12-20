@@ -46,16 +46,26 @@ export function createBrandMediaPolicy(
       original,
       request,
       agent,
+      events,
+      human,
       join,
       automationInputId,
       personalMemoryInput,
       signal,
     }) {
       if (!agent || automationInputId) return;
-      if (
+      const historyOnly = Boolean(
         prepared &&
         !brand.isAiRoot(agent) &&
-        !brand.hasAssemblyGrant(agent, request.signal)
+        (!brand.hasAssemblyGrant(agent, request.signal) || request.purpose),
+      );
+      if (
+        historyOnly &&
+        (!human ||
+          request.purpose === 'session-title' ||
+          agent.session.header.parentSession !== undefined ||
+          !events ||
+          !brand.hasRestorableHistory(request, events))
       )
         return;
       brand.noteTeamProjection(original, request);
@@ -65,6 +75,7 @@ export function createBrandMediaPolicy(
         automationInputId,
         signal,
         personalMemoryInput,
+        events && { events, ...(historyOnly && { restoreFor: agent }) },
       );
       return !prepared || history.grant ? history : undefined;
     },

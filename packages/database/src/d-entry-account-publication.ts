@@ -153,7 +153,18 @@ const DEntryAccountHttpPublicationSchema =
   DEntryAccountPublicationSchema.extend({
     pageHistory: DEntryPageHistoryPublicationSchema.optional(),
     brandMediaPanel: z
-      .custom<BrandMediaPanelRead>((read) => typeof read === 'function')
+      .strictObject({
+        read: z.custom<BrandMediaPanelRead>(
+          (read) => typeof read === 'function',
+        ),
+        error: z.custom<
+          (cause: unknown) => Promise<{
+            status: number;
+            headers: Record<string, string>;
+            body: string | null;
+          }>
+        >((map) => typeof map === 'function'),
+      })
       .optional(),
     scienceCitation: z
       .strictObject({
@@ -1338,7 +1349,7 @@ export async function publishDEntryAccountOutput(
           publishBefore: login.publishBefore,
           issue: undefined,
           checkModelDisclosure: undefined,
-          brandMediaResponse: await brandMediaPanel(tx, active),
+          brandMediaResponse: await brandMediaPanel.read(tx, active),
         };
       }
       if (citation) {

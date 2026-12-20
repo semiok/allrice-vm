@@ -169,7 +169,7 @@ export function projectAccountBrandMediaRequest(
       const authorizedReply =
         allowed &&
         index < currentInput &&
-        message.role === 'assistant' &&
+        message.id &&
         projection.disclosure?.authorized.has(message.id);
       if (
         message.role === 'user' &&
@@ -454,8 +454,11 @@ function hasBrandRecord(event: SessionEvent) {
   return hasHistoricalBrandProof(record.data.brandMediaGrant);
 }
 
-function hasRecordedBrandHistory(events: readonly SessionEvent[]) {
-  return events.some(
+const recordedBrandHistory = new WeakMap<readonly SessionEvent[], boolean>();
+export function hasRecordedBrandHistory(events: readonly SessionEvent[]) {
+  const checked = recordedBrandHistory.get(events);
+  if (checked !== undefined) return checked;
+  const found = events.some(
     (event) =>
       hasBrandRecord(event) ||
       (event.type === 'assistant/message' &&
@@ -464,6 +467,8 @@ function hasRecordedBrandHistory(events: readonly SessionEvent[]) {
       (event.type === 'tool/call' &&
         historicalBrandTools.some((name) => name === event.data.name)),
   );
+  recordedBrandHistory.set(events, found);
+  return found;
 }
 
 /** Apply the existing personal-memory policy to the frames a source policy

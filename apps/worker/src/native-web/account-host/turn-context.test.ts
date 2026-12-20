@@ -47,6 +47,46 @@ it.each([
     catalogReads: 1,
     ai: false,
   },
+  {
+    source: {
+      request: {
+        content: [
+          { type: 'text', text: '请总结这段引用：\n' },
+          { type: 'text', text: '@brand-media\n引用示例' },
+        ],
+      },
+    },
+    brandReads: 0,
+    catalogReads: 1,
+    ai: false,
+  },
+  {
+    source: {
+      request: {
+        content: [
+          { type: 'image', id: 'attached' },
+          { type: 'text', text: '@brand-media\n附件引用' },
+        ],
+      },
+    },
+    brandReads: 0,
+    catalogReads: 1,
+    ai: false,
+  },
+  {
+    source: {
+      request: {
+        content: [
+          { type: 'text', text: '@brand-' },
+          { type: 'text', text: 'media\n请读取品牌选题' },
+          { type: 'image', id: 'attached' },
+        ],
+      },
+    },
+    brandReads: 1,
+    catalogReads: 1,
+    ai: false,
+  },
   { source: { brandMediaAi: {} }, brandReads: 1, catalogReads: 0, ai: true },
   {
     source: { brandMediaAi: {} },

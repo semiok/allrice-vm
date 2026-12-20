@@ -309,6 +309,7 @@ function historyIndex(
   sessionId: SessionId,
 ) {
   const bySequence = new Map<number, Evidence>();
+  const internalProofSequences = new Set<number>();
   const liveLoginsBySequence = new Map<
     number,
     { logins: readonly string[]; turnStart: number | undefined }
@@ -626,7 +627,11 @@ function historyIndex(
     }
   }
   return {
-    bySequence,
+    publicationEvidence(seq: number) {
+      return internalProofSequences.has(seq)
+        ? unconfirmed
+        : bySequence.get(seq);
+    },
     get hasProtectedHistory() {
       return bySequence.size > 0;
     },
@@ -757,19 +762,10 @@ function historyIndex(
         return;
       }
       if (record?.type === modelDisclosureRecord) {
-        const raw = record.data;
-        // Proofs authorize downstream output; their payloads are private
-        // journal data even while the output is authorized.
-        if (
-          raw &&
-          typeof raw === 'object' &&
-          'proof' in raw &&
-          raw.proof &&
-          typeof raw.proof === 'object' &&
-          'brandMedia' in raw.proof
-        )
-          remember(event.seq, unconfirmed);
-        const parsed = recordedProof.safeParse(raw);
+        // Internal proof events are never a client payload. Their sequence
+        // remains available even if the source they describe is publishable.
+        internalProofSequences.add(event.seq);
+        const parsed = recordedProof.safeParse(record.data);
         if (!parsed.success) return;
         const {
           anchor,
@@ -858,14 +854,8 @@ function historyIndex(
         }
         return;
       }
-      if (
-        record?.type === accountHistoryRecord &&
-        record.data &&
-        typeof record.data === 'object' &&
-        'brandMediaGrant' in record.data &&
-        hasHistoricalBrandProof(record.data.brandMediaGrant)
-      )
-        remember(event.seq, unconfirmed);
+      if (record?.type === accountHistoryRecord)
+        internalProofSequences.add(event.seq);
       const earlier = readAccountHistoryRecord(event);
       if (earlier) {
         const { anchor, claims, phase } = earlier;
@@ -1823,7 +1813,7 @@ export function installModelDisclosureHistory(
       // the source proof and the browser's current login.
       const whole = frame.event
         ? position(
-            index.bySequence.get(frame.event.seq),
+            index.publicationEvidence(frame.event.seq),
             cursorState && index.liveLogins(frame.event.seq),
           )
         : position(attempt?.evidence, attempt?.liveLoginIds);
@@ -1935,7 +1925,7 @@ export function installModelDisclosureHistory(
       }
       const records = frame.records?.flatMap(({ event }) => {
         const source = position(
-          index.bySequence.get(event.seq),
+          index.publicationEvidence(event.seq),
           index.liveLoginsAt(event.seq, snapshotCut),
         );
         return source === undefined

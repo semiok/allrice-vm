@@ -53,6 +53,7 @@ import {
   watchDEntryNativeAuthority,
   WorkbenchFileError,
 } from '@allrice/database';
+import { apiProblem } from '../api-error-response';
 import { brandMediaErrorResponse } from '../brand-media/responses';
 import { getStorageAdapter } from '../storage/runtime';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
@@ -182,12 +183,32 @@ export async function readBrandMediaPanelJson(
     loginSessionId: context.sessionId,
     portalExpiresAt,
     sources: [],
-    async brandMediaPanel(tx, signal) {
-      const result = await readCurrent(tx, { ...access, signal });
-      return {
-        body: JSON.stringify(result.data),
-        assertCurrent: result.assertCurrent,
-      };
+    brandMediaPanel: {
+      async read(tx, signal) {
+        const result = await readCurrent(tx, { ...access, signal });
+        return {
+          body: JSON.stringify(result.data),
+          assertCurrent: result.assertCurrent,
+        };
+      },
+      async error(cause) {
+        const response =
+          cause instanceof DOMException && cause.name === 'TimeoutError'
+            ? apiProblem({
+                status: 503,
+                code: 'DEPENDENCY_UNAVAILABLE',
+                message: '品牌自媒体暂未能确认本次结果，请刷新后核对。',
+                retryable: true,
+              })
+            : errorResponse(cause);
+        const { status } = response;
+        if (status === 503) response.headers.set('retry-after', '1');
+        return {
+          status,
+          headers: Object.fromEntries(response.headers),
+          body: status === 401 || status === 403 ? null : await response.text(),
+        };
+      },
     },
   });
   return Response.json(null, {

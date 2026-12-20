@@ -1,6 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { ModelSourceHistoryProof } from '@allrice/contracts';
@@ -51,6 +52,8 @@ export interface CapabilityPolicy {
     original: GenerateOptions;
     request: GenerateOptions;
     agent: Agent | undefined;
+    events?: readonly SessionEvent[] | undefined;
+    human: boolean;
     join: typeof joinContextSections;
     automationInputId?: string | undefined;
     personalMemoryInput?: string | undefined;

@@ -24,6 +24,9 @@ import {
   BrandMediaImagesSchema,
   BrandMediaFileSchema,
   BrandMediaToolReadSchema,
+  ObjectKeySchema,
+  ReferenceSelectionSchema,
+  type ReferenceSelection,
   BrandMediaUserCommandSchema,
   BrandMediaWorkspaceCommandSchema,
   BrandMediaWorkspaceContextSchema,
@@ -56,6 +59,7 @@ import {
   type EmployeeModuleBinding,
   type DEntryAccountWorkbenchRoot,
   type RequestContext,
+  type StorageObject,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
 import type { DEntryBusinessScope } from '../d-entry-business-authority.ts';
@@ -76,6 +80,7 @@ import {
   readWorkbenchFilePolicies,
   scienceReceiptSchemaReady,
   workbenchOriginFileAccess,
+  type StorageObjectRow,
 } from '../workbench-file-access.ts';
 import { businessDeliverablePredicate } from '../workbench-file-personal.ts';
 import { employeeAccessTransaction } from '../employees/employee-access-cancellation.ts';
@@ -98,11 +103,10 @@ import {
   BrandContentError,
   brandContentDigest,
 } from '../brand-content/rules.ts';
-import {
-  ReferenceRuntimeError,
-  readReferenceSelection,
-} from '../reference-runtime.ts';
+import { ReferenceRuntimeError } from '../reference-runtime.ts';
 import { readReferenceHistorySources } from '../d-entry-material-history.ts';
+import { referenceStorageObject } from '../reference-library.ts';
+import { referenceReadCapabilities } from '../reference-image.ts';
 import {
   applyBrandMediaUserCommand,
   iterateBrandMediaCalendarIds,
@@ -272,20 +276,36 @@ async function assertImages(
   images: BrandMediaArticle['images'],
   lock = true,
 ) {
-  for (const image of images) {
+  const uploads = images.flatMap((image) =>
+    'origin' in image ? [{ origin: image.origin, file: image.file }] : [],
+  );
+  if (uploads.length)
+    await assertPinnedBrandMediaSources(
+      tx,
+      context,
+      scope,
+      uploads,
+      undefined,
+      {
+        lock,
+        uploadedImages: true,
+      },
+    );
+  const versioned = images.filter(
+    (image): image is Exclude<typeof image, { origin: 'upload' }> =>
+      !('origin' in image),
+  );
+  for (const image of versioned)
     await holdFileAuthority(tx, context, scope, image.file, lock);
-    if ('origin' in image)
-      await assertBrandMediaUpload(tx, scope, image.file, lock, true);
-  }
-  // Media types, exact versions and generated-operation receipts remain core.
+  // Exact versions and generated-operation receipts remain core.
   await assertBrandContentImages(
     tx,
     context,
     scope,
-    images.map((image, index) => ({
+    versioned.map((image, index) => ({
       file: image.file,
       sourceKind: image.source,
-      operationId: 'operationId' in image ? image.operationId : undefined,
+      operationId: image.operationId,
       slotKey: String(index),
       caption: '',
     })),
@@ -316,12 +336,22 @@ export async function assertPinnedBrandMediaSources(
   scope: BrandMediaScope,
   references: BrandMediaTopic['references'],
   published: ReadonlySet<string> = new Set(),
+  { lock = true, loadWritingMaterial = false, uploadedImages = false } = {},
 ) {
-  if (!references.length) return;
+  const selections = new Map<
+    string,
+    { selection: ReferenceSelection; text: boolean }
+  >();
+  const stored = new Map<
+    string,
+    { object: StorageObject; fileName?: string }
+  >();
+  const result = { selections, stored };
+  if (!references.length) return result;
   const principal = await readContentPrincipal(
     { ...context, workspaceId: scope.workspaceId },
     tx,
-    true,
+    lock,
   );
   if (
     !principal ||
@@ -342,12 +372,32 @@ export async function assertPinnedBrandMediaSources(
       scope,
       referenceIds,
       [],
-      true,
+      lock,
     );
     const physical = await tx<
-      { id: string; source: string; publication: boolean }[]
+      {
+        id: string;
+        source: string;
+        publication: boolean;
+        revision: number;
+        file_name: string;
+        description: string;
+        definition: unknown;
+        digest: string;
+        ownership: unknown;
+        checksum: string;
+        size_bytes: number | string;
+        text_ready: boolean;
+      }[]
     >`
       select r.id, s.id as source, s.publication_kind is not null as publication
+        ${
+          loadWritingMaterial
+            ? tx`,r.revision,r.file_name,r.description,r.definition,r.checksum as digest,s.ownership,
+            o.checksum,o.size_bytes,exists(select 1 from allrice_knowledge_processing p
+              where p.revision_id=r.id and p.state='ready') as text_ready`
+            : tx``
+        }
       from allrice_knowledge_revisions r
       join allrice_knowledge_sources s on s.id=r.knowledge_source_id
       join allrice_storage_objects o on o.id=r.file_object_id
@@ -368,19 +418,40 @@ export async function assertPinnedBrandMediaSources(
         (published.has(revisionId) && !row.publication)
       )
         throw new ReferenceRuntimeError();
+      if (loadWritingMaterial && published.has(revisionId))
+        selections.set(revisionId, {
+          selection: ReferenceSelectionSchema.parse({
+            sourceId,
+            revisionId,
+            revision: row.revision,
+            fileName: row.file_name,
+            purpose: row.description,
+            digest: row.digest,
+            checksum: row.checksum,
+            ownership: row.ownership,
+          }),
+          text: referenceReadCapabilities({
+            publication: row.publication,
+            available: true,
+            textReady: row.text_ready,
+            definition: row.definition,
+            checksum: row.checksum,
+            sizeBytes: Number(row.size_bytes),
+          }).text,
+        });
     }
   }
 
-  if (!fileIds.length) return;
+  if (!fileIds.length) return result;
   const policies = await readWorkbenchFilePolicies(
     tx,
     principal,
     fileIds,
-    true,
+    lock,
   );
   const receipts = await scienceReceiptSchemaReady(tx);
-  const plain = await tx<{ id: string; checksum: string }[]>`
-    select o.id,o.checksum
+  const plain = await tx<StorageObjectRow[]>`
+    select ${loadWritingMaterial ? tx`o.*` : tx`o.id,o.checksum,o.media_type`}
     from allrice_storage_objects o join allrice_workspaces w on w.id=o.workspace_id
     where o.id=any(${fileIds}::uuid[]) and o.organization_id=${scope.organizationId}
       and o.owner_id=${scope.ownerId} and o.workspace_id=${scope.workspaceId}
@@ -399,32 +470,55 @@ export async function assertPinnedBrandMediaSources(
           and s.draft_object_id=o.id and s.deliverable_version_id is null)`
           : tx``
       }
-    order by o.id for share of o,w nowait`;
-  const plainUploads = new Map(plain.map(({ id, checksum }) => [id, checksum]));
+    order by o.id ${lock ? tx`for share of o,w nowait` : tx``}`;
+  const plainUploads = new Map(plain.map((row) => [row.id, row]));
+  const checked = new Set<string>();
   for (const pin of files) {
     const { file } = pin;
-    if (plainUploads.has(file.objectId)) {
+    const exact = JSON.stringify(pin);
+    if (checked.has(exact)) continue;
+    checked.add(exact);
+    const row = plainUploads.get(file.objectId);
+    const fileName = policies.get(file.objectId)?.policy.file_name;
+    if (row) {
       if (
-        plainUploads.get(file.objectId) !== file.checksum ||
+        row.checksum !== file.checksum ||
         ('versionId' in file && file.versionId) ||
         policies.get(file.objectId)?.canRead === false
       )
         fail('source_unavailable');
+      if (
+        uploadedImages &&
+        !['image/png', 'image/jpeg'].includes(row.media_type)
+      )
+        fail('source_reference_invalid');
+      if (loadWritingMaterial)
+        stored.set(file.objectId, {
+          object: {
+            ...referenceStorageObject(row),
+            key: ObjectKeySchema.parse(row.object_key),
+          },
+          fileName,
+        });
       continue;
     }
-    await holdFileAuthority(tx, context, scope, file, true);
-    await assertBrandContentFile(
+    // Versioned and generated files keep the core recursive provenance rule.
+    await holdFileAuthority(tx, context, scope, file, lock);
+    const item = await assertBrandContentFile(
       tx,
       context,
       scope,
       file,
-      false,
-      true,
+      uploadedImages,
+      lock,
       'brand-media',
     );
     if (pin.origin === 'upload')
-      await assertBrandMediaUpload(tx, scope, file, true);
+      await assertBrandMediaUpload(tx, scope, file, lock, uploadedImages);
+    if (loadWritingMaterial)
+      stored.set(file.objectId, { object: item.object, fileName });
   }
+  return result;
 }
 
 async function assertReferences(
@@ -434,33 +528,14 @@ async function assertReferences(
   references: BrandMediaTopic['references'],
   lock = true,
 ) {
-  if (lock)
-    return assertPinnedBrandMediaSources(tx, context, scope, references);
-  for (const pin of references) {
-    if (pin.origin === 'file' || pin.origin === 'upload') {
-      await holdFileAuthority(tx, context, scope, pin.file, lock);
-      await assertBrandContentFile(
-        tx,
-        context,
-        scope,
-        pin.file,
-        false,
-        lock,
-        'brand-media',
-      );
-      if (pin.origin === 'upload')
-        await assertBrandMediaUpload(tx, scope, pin.file, lock);
-    } else {
-      const selected = await readReferenceSelection(
-        { ...context, workspaceId: scope.workspaceId },
-        pin.revisionId,
-        tx,
-        lock,
-      );
-      if (selected.selection.sourceId !== pin.sourceId)
-        fail('source_reference_invalid');
-    }
-  }
+  await assertPinnedBrandMediaSources(
+    tx,
+    context,
+    scope,
+    references,
+    undefined,
+    { lock },
+  );
 }
 async function assertSourceRun(
   tx: Tx,
@@ -509,10 +584,28 @@ export async function assertArticle(
   scope: BrandMediaScope,
   article: BrandMediaArticle,
   lock = true,
+  topicReferences?: BrandMediaTopic['references'],
 ) {
-  await assertReferences(tx, context, scope, article.references, lock);
-  const topic = await readTopic(tx, scope, article.topicId, false);
-  await assertReferences(tx, context, scope, topic.references, lock);
+  const references =
+    topicReferences ??
+    (await readTopic(tx, scope, article.topicId, false)).references;
+  await assertReferences(
+    tx,
+    context,
+    scope,
+    [...article.references, ...references],
+    lock,
+  );
+  await assertArticleFiles(tx, context, scope, article, lock);
+}
+
+async function assertArticleFiles(
+  tx: Tx,
+  context: BrandContentIdentity,
+  scope: BrandMediaScope,
+  article: BrandMediaArticle,
+  lock: boolean,
+) {
   if (article.body) {
     await holdFileAuthority(tx, context, scope, article.body, lock);
     await assertBrandContentFile(
@@ -1024,12 +1117,38 @@ const pageAiArticle = (tx: Tx, scope: BrandMediaScope) => tx`
       )
   )`;
 
+async function readBrandMediaTopicPins(
+  tx: Tx,
+  scope: BrandMediaScope,
+  ids: readonly string[],
+  lock: boolean,
+) {
+  if (!ids.length) return new Map<string, never>();
+  const rows = await tx<
+    { id: string; revision: number; reference_pins: unknown }[]
+  >`select id,revision,reference_pins from allrice_brand_media_topics
+    where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+      and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}
+      and id=any(${[...new Set(ids)]}::uuid[])
+    order by id ${lock ? tx`for share nowait` : tx``}`;
+  return new Map(
+    rows.map(({ id, revision, reference_pins }) => [
+      id,
+      {
+        revision,
+        references: BrandMediaReferencesSchema.parse(reference_pins),
+      },
+    ]),
+  );
+}
+
 async function readAuthorizedBrandMedia(
   tx: Tx,
   context: BrandContentIdentity,
   scope: BrandMediaScope,
   input: BrandMediaReadInput,
   workspace: boolean,
+  publishing = false,
 ) {
   const topics = pageAiTopic(tx, scope);
   const articles = pageAiArticle(tx, scope);
@@ -1047,20 +1166,99 @@ async function readAuthorizedBrandMedia(
         and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}`;
     return row?.found === true;
   }
-  const result = await readBrandMediaRecords(tx, scope, input, workspace, {
+  async function checkArticle(
+    article: BrandMediaArticle,
+    references?: BrandMediaTopic['references'],
+  ) {
+    return canReadBrandMediaListItem(
+      () => assertArticle(tx, context, scope, article, false, references),
+      () =>
+        hasPageAiSource('allrice_brand_media_articles', articles, article.id),
+    );
+  }
+  const options = {
     topicPredicate: workspace ? undefined : tx`not (${topics})`,
     articlePredicate: workspace ? undefined : tx`not (${articles})`,
+  };
+  // The raw page supplies its topic IDs before resource checks. Initial
+  // filtering is a snapshot read. The writer pins only the visible result.
+  if (publishing && input.view !== 'topics') {
+    const raw = (selection: typeof input) =>
+      readBrandMediaRecords(tx, scope, selection, workspace, options);
+    const topicPins = (items: readonly BrandMediaArticle[]) =>
+      readBrandMediaTopicPins(
+        tx,
+        scope,
+        items.map(({ topicId }) => topicId),
+        false,
+      );
+    const eligible = (
+      article: BrandMediaArticle,
+      found: Awaited<ReturnType<typeof topicPins>>,
+    ) => {
+      const topic = found.get(article.topicId);
+      if (!topic) fail('not_found');
+      return checkArticle(article, topic.references);
+    };
+    const first = await raw(input);
+    if (first.view === 'article') {
+      const topic = (await topicPins([first.article])).get(
+        first.article.topicId,
+      );
+      if (!topic) fail('not_found');
+      await assertArticle(
+        tx,
+        context,
+        scope,
+        first.article,
+        false,
+        topic.references,
+      );
+      return first;
+    }
+    if (first.view === 'calendar') {
+      const found = await topicPins(first.items);
+      const items = [];
+      for (const article of first.items)
+        if (await eligible(article, found)) items.push(article);
+      return { view: 'calendar' as const, items };
+    }
+    if (input.view !== 'articles' || first.view !== 'articles')
+      fail('not_found');
+    const items: BrandMediaArticle[] = [];
+    const pageSize = 100;
+    for (let page = first; ;) {
+      const found = await topicPins(page.items);
+      for (const article of page.items) {
+        if (items.length === pageSize) break;
+        if (await eligible(article, found)) items.push(article);
+      }
+      if (items.length === pageSize) {
+        const last = items[pageSize - 1]!;
+        const hasMore = page.nextCursor || page.items.at(-1)?.id !== last.id;
+        return {
+          view: 'articles' as const,
+          items,
+          nextCursor: hasMore
+            ? { id: last.id, createdAt: last.createdAt }
+            : null,
+        };
+      }
+      if (!page.nextCursor)
+        return { view: 'articles' as const, items, nextCursor: null };
+      const next = await raw({ ...input, cursor: page.nextCursor });
+      if (next.view !== 'articles') fail('not_found');
+      page = next;
+    }
+  }
+  const result = await readBrandMediaRecords(tx, scope, input, workspace, {
+    ...options,
     canReadTopic: (topic) =>
       canReadBrandMediaListItem(
         () => assertResult(tx, context, scope, { kind: 'topic', topic }, false),
         () => hasPageAiSource('allrice_brand_media_topics', topics, topic.id),
       ),
-    canReadArticle: (article) =>
-      canReadBrandMediaListItem(
-        () => assertArticle(tx, context, scope, article, false),
-        () =>
-          hasPageAiSource('allrice_brand_media_articles', articles, article.id),
-      ),
+    canReadArticle: (article) => checkArticle(article),
   });
   if (result.view === 'article')
     await assertArticle(tx, context, scope, result.article, false);
@@ -1129,7 +1327,14 @@ async function readBrandMediaSnapshot(
     ? BrandMediaWorkspaceReadResultSchema
     : BrandMediaReadResultSchema;
   const result = readSchema.parse(
-    await readAuthorizedBrandMedia(tx, context, scope, input, workspace),
+    await readAuthorizedBrandMedia(
+      tx,
+      context,
+      scope,
+      input,
+      workspace,
+      publishing,
+    ),
   );
   if (
     workspace &&
@@ -1172,48 +1377,56 @@ export async function readDEntryBrandMediaForPublication(
       else objects.add(pin.file.objectId);
     }
   };
-  const topics = new Map<string, number>();
-  const articles = new Map<string, number>();
-  if (result.view === 'topics') {
-    for (const topic of result.items) {
-      topics.set(topic.id, topic.revision);
-      await assertResult(tx, context, scope, { kind: 'topic', topic }, true);
-      pins(topic.references);
-    }
-  } else {
-    for (const article of result.view === 'article'
-      ? [result.article]
-      : result.items) {
-      articles.set(article.id, article.revision);
-      const topic = await readTopic(tx, scope, article.topicId);
-      topics.set(topic.id, topic.revision);
-      await assertArticle(tx, context, scope, article, true);
-      pins(article.references);
-      pins(topic.references);
-      if (article.body) objects.add(article.body.objectId);
-      for (const { file } of article.images) objects.add(file.objectId);
-    }
-  }
-  const scopeFilter = tx`organization_id=${scope.organizationId} and
-    workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId} and
-    instance_id=${scope.instanceId}`;
-  const pinnedTopics = topics.size
+  const visibleTopics = result.view === 'topics' ? result.items : [];
+  const visibleArticles =
+    result.view === 'topics'
+      ? []
+      : result.view === 'article'
+        ? [result.article]
+        : result.items;
+  const topicIds = [
+    ...visibleTopics.map(({ id }) => id),
+    ...visibleArticles.map(({ topicId }) => topicId),
+  ];
+  // Every panel pins topics and articles by primary key regardless of its
+  // presentation order. A contended pin returns the public retryable result.
+  const pinnedTopics = await readBrandMediaTopicPins(tx, scope, topicIds, true);
+  const pinnedArticles = visibleArticles.length
     ? await tx<{ id: string; revision: number }[]>`
-      select id,revision from allrice_brand_media_topics where ${scopeFilter}
-        and id=any(${[...topics.keys()]}::uuid[]) order by id for share nowait`
+       select id,revision from allrice_brand_media_articles
+       where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+         and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}
+         and id=any(${visibleArticles.map(({ id }) => id)}::uuid[])
+       order by id for share nowait`
     : [];
-  const pinnedArticles = articles.size
-    ? await tx<{ id: string; revision: number }[]>`
-      select id,revision from allrice_brand_media_articles where ${scopeFilter}
-        and id=any(${[...articles.keys()]}::uuid[]) order by id for share nowait`
-    : [];
+  const articleVersions = new Map(
+    pinnedArticles.map(({ id, revision }) => [id, revision]),
+  );
   if (
-    pinnedTopics.length !== topics.size ||
-    pinnedArticles.length !== articles.size ||
-    pinnedTopics.some(({ id, revision }) => topics.get(id) !== revision) ||
-    pinnedArticles.some(({ id, revision }) => articles.get(id) !== revision)
+    pinnedTopics.size !== new Set(topicIds).size ||
+    visibleTopics.some(
+      ({ id, revision }) => pinnedTopics.get(id)?.revision !== revision,
+    ) ||
+    visibleArticles.some(
+      ({ id, revision }) => articleVersions.get(id) !== revision,
+    )
   )
     fail('version_conflict');
+
+  const references = [
+    ...[...pinnedTopics.values()].flatMap(({ references }) => references),
+    ...visibleArticles.flatMap(({ references }) => references),
+  ];
+  await assertPinnedBrandMediaSources(tx, context, scope, references);
+  pins(references);
+  for (const { sourceRunId } of visibleTopics)
+    if (sourceRunId !== null)
+      await assertSourceRun(tx, context, scope, sourceRunId);
+  for (const article of visibleArticles) {
+    await assertArticleFiles(tx, context, scope, article, true);
+    if (article.body) objects.add(article.body.objectId);
+    for (const { file } of article.images) objects.add(file.objectId);
+  }
   const assertCurrent = await readBrandMediaSourceDeadline(
     tx,
     [...objects],

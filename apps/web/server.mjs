@@ -171,7 +171,7 @@ export function handleDEntryBrowserHttp(
           response.statusCode !== 204)
       );
     }
-    function fail(error, scope) {
+    function fail(error, scope, panelProblem) {
       if (response.destroyed || response.writableEnded) return;
       stop.abort();
       if (response.headersSent) {
@@ -238,7 +238,8 @@ export function handleDEntryBrowserHttp(
       }
       writeNative(() => {
         response.statusMessage = undefined;
-        nativeHead(status, {
+        nativeHead(panelProblem?.status ?? status, {
+          ...panelProblem?.headers,
           'cache-control': 'private, no-store',
           ...(panelAccessLoss && {
             'x-allrice-panel-access-loss': panelAccessLoss,
@@ -246,7 +247,7 @@ export function handleDEntryBrowserHttp(
           ...(packDisabled && { [scienceReviewPackDisabledHeader]: '1' }),
           ...(citationRecheck && status === 503 && { 'retry-after': '1' }),
         });
-        nativeEnd();
+        nativeEnd(panelProblem?.body ?? undefined);
       });
     }
     async function claimNavigation(scope) {
@@ -311,7 +312,13 @@ export function handleDEntryBrowserHttp(
           if (notifyDrain && ready && !response.destroyed)
             response.emit('drain');
         })
-        .catch((error) => fail(error, scope));
+        .catch(async (error) => {
+          const panelProblem =
+            scope?.brandMediaPanel &&
+            !(error instanceof DEntryAccountBrowserRevoked) &&
+            (await scope.brandMediaPanel.error(error).catch(() => undefined));
+          fail(error, scope, panelProblem || undefined);
+        });
     }
     response.writeHead = (code, reason, headers) => {
       if (issuing) return nativeHead(code, reason, headers);

@@ -31,23 +31,18 @@ import {
   writeDEntryToolStorage,
 } from '../d-entry-tool-storage.ts';
 import { allocateWorkbenchFileName } from '../workbench-file-name.ts';
-import { readWorkbenchFilePolicy } from '../workbench-file-access.ts';
 import { DataAccessError } from '../data.ts';
-import { assertBrandContentFile } from '../brand-content/authority.ts';
 import {
   BrandContentError,
   brandContentDigest,
 } from '../brand-content/rules.ts';
 import {
   ReferenceRuntimeError,
-  readReferenceSelection,
   retrieveReferenceKnowledgeInTransaction,
 } from '../reference-runtime.ts';
 import {
   assertArticle,
-  assertBrandMediaUpload,
   assertPinnedBrandMediaSources,
-  holdFileAuthority,
   requireDEntryBrandMediaReadAccess,
   requireDEntryBrandMediaWriteAccess,
   type DEntryBrandMediaAccess,
@@ -273,6 +268,7 @@ async function pinBrandMediaAiSources(
   context: RequestContext,
   ticket: BrandMediaAiTicket,
   usesWritingMaterial: boolean,
+  lock = true,
 ) {
   const { sources } = ticket;
   if (!sources) return;
@@ -293,65 +289,8 @@ async function pinBrandMediaAiSources(
           )
         : [],
     ),
+    { lock },
   );
-}
-
-async function resolveWritingSources(
-  tx: TransactionSql,
-  context: RequestContext,
-  scope: BrandMediaScope,
-  sources: NonNullable<BrandMediaAiTicket['sources']>,
-  usesWritingMaterial: boolean,
-  lock: boolean,
-) {
-  const readFile = async (
-    file: Parameters<typeof assertBrandContentFile>[3],
-    lock: boolean,
-  ) => {
-    await holdFileAuthority(tx, context, scope, file, lock);
-    return assertBrandContentFile(
-      tx,
-      context,
-      scope,
-      file,
-      false,
-      lock,
-      'brand-media',
-    );
-  };
-  const body = sources.body
-    ? (await readFile(sources.body, lock)).object
-    : undefined;
-  async function readPin(
-    pin: BrandMediaArticle['references'][number],
-    usedAsMaterial: boolean,
-    lock: boolean,
-  ) {
-    if (pin.origin !== 'reference') {
-      const file = await readFile(pin.file, lock);
-      if (pin.origin === 'upload')
-        await assertBrandMediaUpload(tx, scope, pin.file, lock);
-      return { file };
-    }
-    const reference = await readReferenceSelection(
-      context,
-      pin.revisionId,
-      tx,
-      lock,
-    );
-    if (
-      (usedAsMaterial && !reference.publication) ||
-      reference.selection.sourceId !== pin.sourceId
-    )
-      throw new BrandMediaError('source_reference_invalid');
-    return { reference };
-  }
-  const references: Awaited<ReturnType<typeof readPin>>[] = [];
-  for (const pin of sources.references)
-    references.push(await readPin(pin, usesWritingMaterial, lock));
-  for (const pin of sources.topicReferences ?? [])
-    await readPin(pin, false, lock);
-  return { body, references };
 }
 
 async function writingMaterial(
@@ -361,27 +300,35 @@ async function writingMaterial(
   sources: NonNullable<BrandMediaAiTicket['sources']>,
   query: string,
 ) {
-  const { body, references } = await resolveWritingSources(
+  const published = new Set(
+    sources.references.flatMap((pin) =>
+      pin.origin === 'reference' ? [pin.revisionId] : [],
+    ),
+  );
+  const { selections: resolved, stored } = await assertPinnedBrandMediaSources(
     tx,
     context,
     scope,
-    sources,
-    true,
-    true,
+    [
+      ...sources.references,
+      ...(sources.topicReferences ?? []),
+      ...(sources.body
+        ? [{ origin: 'file' as const, file: sources.body }]
+        : []),
+    ],
+    published,
+    { loadWritingMaterial: true },
   ).catch((error: unknown) => {
     if (error instanceof ReferenceRuntimeError)
       throw new BrandMediaError('source_unavailable');
     throw error;
   });
-  if (
-    references.some(
-      ({ reference }) => reference && !reference.readCapabilities.text,
-    )
-  )
-    throw new BrandMediaError('source_text_unavailable');
-  const selections = references.flatMap(({ reference }) =>
-    reference?.readCapabilities.text ? [reference.selection] : [],
-  );
+  const selections = sources.references.flatMap((pin) => {
+    if (pin.origin !== 'reference') return [];
+    const current = resolved.get(pin.revisionId);
+    if (!current?.text) throw new BrandMediaError('source_text_unavailable');
+    return [current.selection];
+  });
   const excerpts: KnowledgeRetrievalResult[] = [];
   for (let start = 0; start < selections.length; start += 3) {
     const matches = await retrieveReferenceKnowledgeInTransaction(
@@ -404,22 +351,20 @@ async function writingMaterial(
     )
   )
     throw new BrandMediaError('source_text_unavailable');
+  const body = sources.body
+    ? stored.get(sources.body.objectId)?.object
+    : undefined;
+  if (sources.body && !body) throw new BrandMediaError('source_unavailable');
   return {
     sources,
     body,
     excerpts,
-    files: await Promise.all(
-      references.flatMap(({ file }) =>
-        file
-          ? [
-              readWorkbenchFilePolicy(file.object.id, tx).then((policy) => ({
-                ...file,
-                fileName: policy?.file_name,
-              })),
-            ]
-          : [],
-      ),
-    ),
+    files: sources.references.flatMap((pin) => {
+      if (pin.origin === 'reference') return [];
+      const file = stored.get(pin.file.objectId);
+      if (!file) throw new BrandMediaError('source_unavailable');
+      return [file];
+    }),
   };
 }
 
@@ -691,7 +636,6 @@ function rows(tx: TransactionSql, scope: BrandMediaScope, revision?: number) {
 async function projectReadable(
   tx: TransactionSql,
   context: RequestContext,
-  scope: BrandMediaScope,
   row: TaskRow,
   assertSources: (() => void)[] | undefined,
 ) {
@@ -701,10 +645,13 @@ async function projectReadable(
   const { sources } = ticket;
   try {
     if (sources) {
-      if (assertSources)
-        await pinBrandMediaAiSources(tx, context, ticket, false);
-      else
-        await resolveWritingSources(tx, context, scope, sources, false, false);
+      await pinBrandMediaAiSources(
+        tx,
+        context,
+        ticket,
+        false,
+        Boolean(assertSources),
+      );
       if (assertSources) {
         const assertCurrent = await readBrandMediaAiSourceDeadline(tx, ticket);
         if (assertCurrent) assertSources.push(assertCurrent);
@@ -793,9 +740,7 @@ async function readBrandMediaAiSnapshot(
     }
     const result = [];
     for (const row of entries)
-      result.push(
-        await projectReadable(tx, context, scope, row, assertSources),
-      );
+      result.push(await projectReadable(tx, context, row, assertSources));
     access.signal.throwIfAborted();
     return result;
   }

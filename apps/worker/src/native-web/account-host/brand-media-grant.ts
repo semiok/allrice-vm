@@ -33,14 +33,15 @@ export function brandMediaTurnSource(
   if (!request || typeof request !== 'object' || !('content' in request))
     return;
   const { content } = request;
-  if (
-    Array.isArray(content) &&
-    content.some(
-      (part) =>
-        part?.type === 'text' &&
-        typeof part.text === 'string' &&
-        requestsBrandMedia(part.text),
-    )
-  )
-    return 'read';
+  if (!Array.isArray(content)) return;
+  // Text parts can split one line. Once an attachment or line ending is
+  // encountered, later parts cannot nominate the capability.
+  let firstLine = '';
+  for (const part of content) {
+    if (part?.type !== 'text' || typeof part.text !== 'string') break;
+    const end = part.text.indexOf('\n');
+    firstLine += end === -1 ? part.text : part.text.slice(0, end);
+    if (end !== -1) break;
+  }
+  if (requestsBrandMedia(firstLine)) return 'read';
 }

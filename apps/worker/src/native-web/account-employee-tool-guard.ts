@@ -2295,6 +2295,8 @@ export function installAccountEmployeeToolGuard(
                 original,
                 request: outgoing,
                 agent,
+                events,
+                human: visibility.human || humanCompaction,
                 join,
                 ...input,
               });

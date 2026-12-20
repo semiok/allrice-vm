@@ -759,40 +759,59 @@ export async function createAccountGuestBrandMedia(
             : requestOrigin(agent.id)?.signal;
         if (!rootKinds.has(agent)) rootKinds.set(agent, 'unconfirmed');
         const active = AbortSignal.any([signal, claimed ?? signal, lifetime]);
-        try {
-          let value = prepared;
-          if (prepared?.aiRoot) rootKinds.set(agent, 'brand-media');
-          if (!value || value.unconfirmed) {
-            const checking = prepared?.unconfirmed
-              ? AbortSignal.any([active, AbortSignal.timeout(1_200)])
-              : active;
-            const response = await postAccountGuestControl(
-              config,
-              'read-brand-media-grant',
-              { id: agent.id },
-              checking,
-            );
-            if (!response.ok) {
-              await response.body?.cancel();
-              logAccountBrandMediaUnavailable('grant-http', response.status);
-              if (prepared?.unconfirmed && response.status >= 500)
-                throw new BrandMediaAuthorityUnconfirmed();
-              return null;
-            }
-            value = grantReceipt.parse(await response.json());
+        if (prepared?.aiRoot) rootKinds.set(agent, 'brand-media');
+
+        const read = async (): Promise<AccountBrandMediaGrantReceipt> => {
+          const checking = AbortSignal.any([active, AbortSignal.timeout(750)]);
+          const response = await postAccountGuestControl(
+            config,
+            'read-brand-media-grant',
+            { id: agent.id },
+            checking,
+          );
+          if (!response.ok) {
+            await response.body?.cancel();
+            logAccountBrandMediaUnavailable('grant-http', response.status);
+            if ([401, 403, 404].includes(response.status))
+              return { grant: null };
+            throw new BrandMediaAuthorityUnconfirmed();
           }
-          active.throwIfAborted();
-          const { grant, aiRoot } = value;
-          rootKinds.set(agent, aiRoot ? 'brand-media' : 'ordinary');
-          return claimed ? grant : null;
-        } catch (error) {
-          active.throwIfAborted();
-          if (prepared?.unconfirmed) throw new BrandMediaAuthorityUnconfirmed();
-          if (!(error instanceof TypeError || error instanceof SyntaxError))
-            throw error;
-          logAccountBrandMediaUnavailable('grant-http');
-          return null;
+          const receipt = grantReceipt.parse(await response.json());
+          checking.throwIfAborted();
+          if (receipt.unconfirmed) throw new BrandMediaAuthorityUnconfirmed();
+          return receipt;
+        };
+        const unresolved = (error: unknown) =>
+          error instanceof BrandMediaAuthorityUnconfirmed ||
+          error instanceof TypeError ||
+          error instanceof SyntaxError ||
+          error instanceof z.ZodError ||
+          (error instanceof DOMException && error.name === 'TimeoutError');
+
+        let value = prepared;
+        if (!value || value.unconfirmed) {
+          try {
+            value = await read();
+          } catch (error) {
+            active.throwIfAborted();
+            if (!unresolved(error)) throw error;
+            try {
+              value = await read();
+            } catch (retryError) {
+              active.throwIfAborted();
+              if (!unresolved(retryError)) throw retryError;
+              throw new BrandMediaAuthorityUnconfirmed();
+            }
+          }
         }
+        active.throwIfAborted();
+        const { grant, aiRoot } = value;
+        // Only a positive root classification can advance an unknown kind.
+        // An isolated AI root remains isolated when a live grant is denied.
+        if (aiRoot) rootKinds.set(agent, 'brand-media');
+        else if (rootKinds.get(agent) !== 'brand-media')
+          rootKinds.set(agent, 'ordinary');
+        return claimed ? grant : null;
       },
       rootKind: (agent) =>
         rootKinds.get(agent) ??
