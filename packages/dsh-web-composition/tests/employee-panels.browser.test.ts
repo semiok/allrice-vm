@@ -114,6 +114,30 @@ const settle = (page: Page) =>
         requestAnimationFrame(() => requestAnimationFrame(() => done())),
       ),
   );
+
+async function advanceNativePanelsEntry(page: Page) {
+  const entry = await page.waitForFunction(() => {
+    if (window.__allricePanelsIntegration || window.__allricePanelsReference)
+      return true;
+    return [...document.querySelectorAll('button')].find((button) =>
+      /^(Continue|继续)$/.test(button.textContent?.trim() ?? ''),
+    );
+  });
+  try {
+    await entry.asElement()?.click();
+  } catch (error) {
+    // A valid launch cookie can finish booting while this exact button is
+    // being clicked. The caller still waits for the initialized native view.
+    if (
+      !(error instanceof Error) ||
+      !error.message.includes('Element is not attached to the DOM')
+    )
+      throw error;
+  } finally {
+    await entry.dispose();
+  }
+}
+
 const catalogResponse = (page: Page, kind: Kind, state: PanelsState) =>
   state === 'loading' || (kind !== 'materials' && kind !== 'files')
     ? Promise.resolve()
@@ -704,11 +728,7 @@ suite('installed native employee panels with synthetic business owner', () => {
     );
     await page.route('**/api/v1/**', businessRoute);
     await page.goto(host.authUrl);
-    const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
-    await proceed
-      .waitFor({ state: 'visible', timeout: 5000 })
-      .catch(() => undefined);
-    if (await proceed.isVisible()) await proceed.click();
+    await advanceNativePanelsEntry(page);
     await page.waitForFunction(
       () =>
         window.__allricePanelsIntegration?.evidence().nativeInputReady &&
@@ -1522,17 +1542,7 @@ suite('installed native employee panels with synthetic business owner', () => {
               // tab. Put its renderer in front before waiting for native paint.
               await baseline.bringToFront();
               await baseline.goto(referenceUrl.href);
-              await baseline.waitForFunction(
-                () =>
-                  !!window.__allricePanelsReference ||
-                  [...document.querySelectorAll('button')].some((button) =>
-                    /^(Continue|继续)$/.test(button.textContent?.trim() ?? ''),
-                  ),
-              );
-              const proceed = baseline.getByRole('button', {
-                name: /^(Continue|继续)$/,
-              });
-              if (await proceed.isVisible()) await proceed.click();
+              await advanceNativePanelsEntry(baseline);
               await baseline.waitForFunction(
                 () =>
                   window.__allricePanelsReference?.evidence().retainedReady &&
