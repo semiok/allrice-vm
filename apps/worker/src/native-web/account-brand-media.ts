@@ -194,6 +194,17 @@ export function createAccountBrandMedia(
   >();
   const isAiRoot = (agent: Agent) =>
     authority.rootKind?.(agent) === 'brand-media';
+  function takeListing(agent: Agent, signal?: AbortSignal) {
+    if (signal) {
+      assembled.delete(signal);
+      permitted.delete(signal);
+      aiApprovals.delete(signal);
+      protectedContext.delete(signal);
+    }
+    const previous = listening.get(agent)?.grant;
+    listening.delete(agent);
+    return previous;
+  }
   function currentListing(agent: Agent) {
     const current = listening.get(agent);
     return current?.signal?.aborted ? undefined : current;
@@ -335,6 +346,14 @@ export function createAccountBrandMedia(
 
   return {
     isAiRoot,
+    withdrawTools(
+      agent: Agent,
+      signal: AbortSignal | undefined,
+      retain: boolean,
+    ) {
+      if (takeListing(agent, signal)) catalog.get(agent)?.invalidate();
+      if (!retain) readerPublished.delete(agent);
+    },
     isOrdinaryRoot(agent: Agent) {
       return (authority.rootKind?.(agent) ?? 'ordinary') === 'ordinary';
     },
@@ -372,18 +391,12 @@ export function createAccountBrandMedia(
       human = true,
       memory = false,
     ) {
-      if (signal) {
-        assembled.delete(signal);
-        permitted.delete(signal);
-        aiApprovals.delete(signal);
-      }
       const readSignal = assemblySignal ?? signal;
       const active = readSignal
         ? AbortSignal.any([readSignal, lifetime])
         : lifetime;
       active.throwIfAborted();
-      const previous = listening.get(agent)?.grant;
-      listening.delete(agent);
+      const previous = takeListing(agent, signal);
       const initialKind = authority.rootKind?.(agent);
       const aiRoot = initialKind === 'brand-media';
       const rootMemory =

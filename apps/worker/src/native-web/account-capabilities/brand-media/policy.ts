@@ -19,7 +19,10 @@ export function createBrandMediaPolicy(
       : brand.isOrdinaryRoot,
     async observeTools({ agent, context, readSignal, human, memory, retain }) {
       const receipt = prepared?.(context);
-      if (prepared && !receipt && !brand.isAiRoot(agent)) return false;
+      if (prepared && !receipt && !brand.isAiRoot(agent)) {
+        brand.withdrawTools(agent, context.signal, retain);
+        return false;
+      }
       return brand.observe(
         agent,
         context.signal,

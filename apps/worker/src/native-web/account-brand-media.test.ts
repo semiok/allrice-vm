@@ -299,6 +299,53 @@ it('keeps the committed memory input across native steers while BrandMedia requi
   expect(proof.personalMemoryInput(session.id)).toBeUndefined();
 });
 
+it('withdraws the previous BrandMedia listing on an ordinary turn without reading its grant', async () => {
+  const ctx = new Context();
+  const lifetime = new AbortController();
+  try {
+    await loadFixtureSessionServices(ctx);
+    await loadFixtureToolRuntime(ctx);
+    await ctx.plugin(SkillRegistry, {}).await();
+    const session = await createFixtureSession(ctx, SessionId(randomUUID()));
+    const agent = { id: session.id, session } as Agent;
+    Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
+    const grant = vi.fn(async () => 'sha256:' + 'a'.repeat(64));
+    const brand = createAccountBrandMedia(
+      ctx,
+      { input: () => undefined, grant, read: vi.fn() },
+      lifetime.signal,
+      accountBrandMediaDescriptor,
+    );
+    const branded = new AbortController().signal;
+    const ordinary = new AbortController().signal;
+    const receipt = { grant: await grant() };
+    const policy = createBrandMediaPolicy(brand, ({ signal }) =>
+      signal === branded ? receipt : undefined,
+    );
+    const observe = (signal: AbortSignal) =>
+      policy.observeTools({
+        agent,
+        context: { scope: agent, agent, signal },
+        human: true,
+        memory: true,
+        retain: false,
+      });
+    expect(await observe(branded)).toBe(true);
+    expect(await ctx.skills.list({ scope: agent })).toEqual([
+      expect.objectContaining({ name: skillName }),
+    ]);
+    grant.mockClear();
+    expect(await observe(ordinary)).toBe(false);
+    expect(branded.aborted).toBe(false);
+    expect(policy.definition(agent, wire)).toBeUndefined();
+    expect(await ctx.skills.list({ scope: agent })).toEqual([]);
+    expect(grant).not.toHaveBeenCalled();
+  } finally {
+    lifetime.abort();
+    await ctx.fiber.dispose();
+  }
+});
+
 it.for([
   'delegation',
   'team return',
