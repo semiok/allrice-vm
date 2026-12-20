@@ -45,6 +45,7 @@ import {
   assertDEntryBrandMediaCutoverAdmission,
   authenticateSession,
   claimDEntryEmployeeSessionRoot,
+  closeDEntryAuthorityFeeds,
   commandBrandMediaUser,
   createChatSession,
   createDEntryCutoverGateStore,
@@ -83,7 +84,6 @@ import {
 import { createDEntryPrincipalControl } from '../src/d-entry/principal-control.js';
 import * as releasedProfile from '../src/d-entry/released-profile.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
-import * as modelExecution from '../src/person-vm/production-native-model-execution.js';
 import { createProductionPersonVmAuthority } from '../src/person-vm/production-authority.js';
 import { PersonVmError } from '@allrice/person-vm';
 import { accountBrandMediaDescriptor } from '../src/native-web/account-brand-media-descriptor.js';
@@ -260,32 +260,6 @@ async function runBrandHistoryTurn(input: {
       await fixture.owner.createRootFor(context, { sessionId }, signal),
     ).toMatchObject({ ok: true, value: { sessionId } });
     let rounds = 0;
-    const makeExecution = modelExecution.createProductionNativeModelExecution;
-    const dispatchDiagnostics = vi
-      .spyOn(modelExecution, 'createProductionNativeModelExecution')
-      .mockImplementation(() => {
-        const execution = makeExecution();
-        return {
-          ...execution,
-          authority: {
-            ...execution.authority,
-            async assertDeliveryObserved(...args) {
-              try {
-                await execution.authority.assertDeliveryObserved?.(...args);
-              } catch (cause) {
-                console.info(
-                  '[U5-C] initial model authority failure',
-                  cause instanceof Error ? cause.stack : typeof cause,
-                );
-                throw cause;
-              }
-            },
-          },
-        };
-      });
-    cleanup.push(async () => {
-      dispatchDiagnostics.mockRestore();
-    });
     model = await openBrandMediaModelFixture({
       context,
       host,
@@ -522,8 +496,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'orders durable revocation against actual account browser body and mux writes',
   { timeout: 120_000 },
   async () => {
-    const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
-    const { db } = fixture;
+    const fixture = await createRuntimeFixtureDatabase({
+      ownDatabase: true,
+      ownSchemaOnly: true,
+    });
+    const { db, databaseUrl } = fixture;
+    if (!databaseUrl) throw Error('Missing isolated authority feed database');
+    vi.stubEnv('DATABASE_URL', databaseUrl);
     const databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
     const stop = new AbortController();
     const peers = new Set<WsClient>();
@@ -3015,6 +2994,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         JSON.stringify(observedNative.prompt).slice(1, -1),
       );
       expect(allowedText).not.toContain(grant);
+      const foreign = await createRunAuthorityFixture(db, { configure: false });
+      const foreignLogin = await createSession(foreign.user);
+      const foreignRead = await readAccountResponse(foreignLogin, {}, 'rpc');
+      expect([401, 403]).toContain(foreignRead.status);
+      const foreignBody = await foreignRead.text();
+      expect(foreignBody).not.toContain(protectedText);
+      expect(foreignBody).not.toContain(article.article.id);
+      expect(foreignBody).not.toContain(grant);
       const heldHistory = (trial = queueTrial('http-body', historyLogin, true));
       heldHistory.holdAt = 0;
       heldHistory.nativeHistory = observedNative;
@@ -3201,6 +3188,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       if (web) await closeServer(web);
       if (worker) await closeServer(worker);
       databaseMock.mockRestore();
+      await closeDEntryAuthorityFeeds();
       vi.unstubAllEnvs();
       await fixture.close();
     }
