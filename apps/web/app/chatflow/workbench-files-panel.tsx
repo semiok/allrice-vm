@@ -10,6 +10,7 @@ import {
 } from 'react';
 import { SelectField } from '../../components/select-field';
 import { SearchField } from '../../components/search-field';
+import { WorkbenchStrokeIcon } from '../../components/workbench-inline-icon';
 import {
   UuidSchema,
   type ReferenceRevision,
@@ -916,7 +917,7 @@ function FileMenu({
             disabled={disabled}
             onClick={onUse}
           >
-            <IconPlusOutlineRegular size={15} />
+            <WorkbenchStrokeIcon icon={IconPlusOutlineRegular} size={15} />
           </IconButton>
         </span>
       </Tooltip>

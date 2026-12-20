@@ -141,7 +141,8 @@ suite('workbench icon scale and supported modules', () => {
   // than accepting equal CSS boxes around differently sized drawings.
   const ink = (icon: Locator) =>
     icon.evaluate((element) => {
-      const svg = element as SVGSVGElement;
+      const svg = (element.querySelector('svg[data-icon]') ??
+        element) as SVGSVGElement;
       const box = svg.getBBox();
       const matrix = svg.getScreenCTM()!;
       const reference = svg.querySelector('use')?.getAttribute('href');
@@ -150,12 +151,17 @@ suite('workbench icon scale and supported modules', () => {
         : svg;
       if (!artwork || box.width === 0 || box.height === 0)
         throw new Error('Missing rendered icon artwork');
-      const stroke = Math.max(
-        0,
-        ...Array.from(artwork.querySelectorAll('path, circle, line')).map(
-          (node) => parseFloat(getComputedStyle(node).strokeWidth),
-        ),
+      const inheritedStroke = parseFloat(
+        getComputedStyle(svg).getPropertyValue('--workbench-icon-stroke-width'),
       );
+      const stroke = Number.isFinite(inheritedStroke)
+        ? inheritedStroke
+        : Math.max(
+            0,
+            ...Array.from(artwork.querySelectorAll('path, circle, line')).map(
+              (node) => parseFloat(getComputedStyle(node).strokeWidth),
+            ),
+          );
       return {
         width: box.width * matrix.a + stroke,
         height: box.height * matrix.d + stroke,
@@ -353,7 +359,7 @@ suite('workbench icon scale and supported modules', () => {
           for (const button of buttons) {
             const box = (await button.boundingBox())!;
             expect([box.width, box.height]).toEqual([32, 32]);
-            const icon = button.locator('svg');
+            const icon = button.locator('svg').first();
             const iconBox = (await icon.boundingBox())!;
             expect([iconBox.width, iconBox.height]).toEqual([20, 20]);
             measured.push(await ink(icon));

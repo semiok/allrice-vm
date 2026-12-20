@@ -2208,10 +2208,27 @@ suite('installed native employee panels with synthetic business owner', () => {
                 expect(negative.accepted, prefix + ' ' + reason).toBe(false);
               }
               if (prefix === '1440-light-denied-materials') {
-                expect(rasterControls?.actual.searchIcon).toBeTruthy();
-                expect(rasterControls?.actual.searchIcon).toEqual(
-                  rasterControls?.expected.searchIcon,
+                const expectedIcon = rasterControls?.expected.searchIcon;
+                expect(expectedIcon).toBeTruthy();
+                expect(rasterControls?.actual.searchIcon).toMatchObject({
+                  x: expectedIcon!.x,
+                  y: expectedIcon!.y,
+                  width: expectedIcon!.width,
+                  height: expectedIcon!.height,
+                });
+                const searchIcon = '[data-search-field] > svg';
+                const nativeUse = body(page, kind).locator(
+                  searchIcon +
+                    ' > svg[data-icon="dsw-icon-search-outline-regular"] > use',
                 );
+                expect(await nativeUse.getAttribute('href')).toBe(
+                  '#dsw-icon-search-outline-regular',
+                );
+                expect(
+                  await body(baseline, kind)
+                    .locator(searchIcon + ' > path')
+                    .count(),
+                ).toBe(2);
                 // Keep the panel and search field geometry fixed while moving
                 // the very SVG whose rasterized edge can legitimately vary.
                 const shiftedIcon = await body(page, kind).screenshot({

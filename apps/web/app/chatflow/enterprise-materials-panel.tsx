@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from 'react';
 import { SearchField } from '../../components/search-field';
+import { WorkbenchStrokeIcon } from '../../components/workbench-inline-icon';
 import type { z } from 'zod';
 import {
   ReferencePublicationQuerySchema,
@@ -743,7 +744,11 @@ export function EnterpriseMaterialsPanel(props: {
     const reason = quoteUnavailable(r);
     return iconAction(
       '引用到对话',
-      <IconPlusOutlineRegular size={inList ? 15 : 16} />,
+      inList ? (
+        <WorkbenchStrokeIcon icon={IconPlusOutlineRegular} size={15} />
+      ) : (
+        <IconPlusOutlineRegular size={16} />
+      ),
       () => void quote(r),
       Boolean(reason),
       inList ? nativeFiles.tool : undefined,

@@ -1,4 +1,5 @@
 'use client';
+
 import {
   useCallback,
   useEffect,
@@ -17,6 +18,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { z } from 'zod';
 import { workbenchJson } from '../../lib/chatflow/workbench-model';
+import { WorkbenchStrokeIcon } from '../../components/workbench-inline-icon';
 import css from './workbench-modules.module.css';
 const workbenchModules = ['files', 'materials'] as const;
 export type WorkbenchModule = (typeof workbenchModules)[number];
@@ -47,7 +49,13 @@ export function WorkbenchIcon({
   strokeWidth?: number;
 }) {
   if (kind === 'files')
-    return <IconFolderOpenOutlineRegular size={size} className={css.glyph} />;
+    return (
+      <WorkbenchStrokeIcon
+        icon={IconFolderOpenOutlineRegular}
+        size={size}
+        stroke={1.75}
+      />
+    );
   if (kind === 'schedule')
     return <IconClockOutlineRegular size={size} className={css.glyph} />;
   if (kind === 'panel')
