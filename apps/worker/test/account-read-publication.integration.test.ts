@@ -2348,15 +2348,20 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           },
         },
-        sessionController: {
-          async inspect(id: SessionId) {
+        sessionQuery: {
+          async observeSession(id: SessionId) {
             const events = sessionLogs.get(id);
             if (!events) {
               const err = Error('Missing session');
               err.name = 'ApiSessionNotFound';
               throw err;
             }
-            return { events, inheritedEventCount: SessionLogOffset(0) };
+            return {
+              header: { id },
+              events,
+              inheritedEventCount: SessionLogOffset(0),
+              [Symbol.dispose]() {},
+            };
           },
         },
         shellEnv: { collect: () => ({}) },

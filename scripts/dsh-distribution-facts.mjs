@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import { join, relative, resolve, sep } from 'node:path';
-import { dshClientSourceAliases } from '../apps/web/dsh-client-source-entries.ts';
+import { dshClientSourceAliases } from '../apps/web/dsh-client-source-entries.mjs';
 import { NATIVE_JOURNAL_CONTRACT } from '../packages/contracts/src/native-journal-contract.ts';
 
 /** One installed composition. */

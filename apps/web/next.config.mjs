@@ -1,9 +1,9 @@
-import type { NextConfig } from 'next';
 import { PHASE_PRODUCTION_BUILD } from 'next/constants.js';
 
-import { dshClientSourceAliases } from './dsh-client-source-entries';
+import { dshClientSourceAliases } from './dsh-client-source-entries.mjs';
 
-const nextConfig: NextConfig = {
+/** @type {import('next').NextConfig} */
+const nextConfig = {
   poweredByHeader: false,
   compress: true,
   experimental: {
@@ -50,7 +50,7 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: ['localhost', '127.0.0.1'],
 };
 
-export default function configureNext(phase: string): NextConfig {
+export default function configureNext(phase) {
   return phase === PHASE_PRODUCTION_BUILD
     ? {
         ...nextConfig,

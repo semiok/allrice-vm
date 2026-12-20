@@ -334,6 +334,12 @@ window.__ModuleLoader__.load({
           { name: 'shell.overlay', id: 'controlled-owner-status' },
           OwnerStatus,
         );
+        const creationManagement = {
+          scopeId: 'created-employee-details',
+          headers: {},
+          onEmployeeChanged() {},
+          onSessionChanged() {},
+        };
         bindEmployeeSidebar(ctx, {
           getSnapshot: () => current,
           subscribe: (listener) => {
@@ -375,14 +381,7 @@ window.__ModuleLoader__.load({
               : () => record('create-employee');
           },
           get management() {
-            return createdEmployee
-              ? {
-                  scopeId: 'created-employee-details',
-                  headers: {},
-                  onEmployeeChanged() {},
-                  onSessionChanged() {},
-                }
-              : undefined;
+            return createdEmployee ? creationManagement : undefined;
           },
           openArchive: () => {
             record('open-archive');

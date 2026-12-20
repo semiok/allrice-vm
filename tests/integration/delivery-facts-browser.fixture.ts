@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { expect } from 'vitest';
 import type { WorkbenchArtifact } from '@allrice/contracts';
+import { build } from '../../packages/dsh-web-composition/tests/esbuild-browser-fixture.js';
 
 export async function verifyDeliveryBrowser(input: {
   sessionId: string;
@@ -18,8 +19,6 @@ export async function verifyDeliveryBrowser(input: {
   http: (request: Request) => Promise<Response>;
   releasePreview?: () => void;
 }) {
-  const require = createRequire(import.meta.url),
-    { build } = createRequire(require.resolve('tsx'))('esbuild');
   const built = await build({
     entryPoints: ['apps/web/test/delivery-facts-page.tsx'],
     bundle: true,
@@ -30,7 +29,6 @@ export async function verifyDeliveryBrowser(input: {
     splitting: true,
     entryNames: 'app',
     jsx: 'automatic',
-    loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
     define: { 'process.env.NODE_ENV': '"development"' },
   });
   const assets = new Map<string, Uint8Array>(

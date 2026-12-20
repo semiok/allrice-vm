@@ -1,4 +1,4 @@
-import { dshClientSourceAliases } from '../apps/web/dsh-client-source-entries.ts';
+import { dshClientSourceAliases } from '../apps/web/dsh-client-source-entries.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';

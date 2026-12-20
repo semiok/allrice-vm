@@ -929,7 +929,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               res,
               async () => {
                 // Run Next.js's real compression middleware inside
-                // handleDEntryBrowserHttp, mirroring production next.config.ts
+                // handleDEntryBrowserHttp, mirroring production next.config.mjs
                 // (compress: true).
                 await new Promise<void>((resolve) =>
                   compressMiddleware(req, res, resolve),

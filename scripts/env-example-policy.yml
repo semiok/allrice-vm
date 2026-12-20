@@ -98,7 +98,7 @@ auditSources:
   apps/worker/src/harness/dsh-egress-environment.ts: 315fc969e7e880f139ea06e3be3c8208e0f411fb6fa760e583bbccb6aefa5594
   apps/worker/src/harness/dsh-native-artifact.ts: 2de7117adc81cf58f6b0e0c115e20750a16d1a1e50ccea4bcfb3d2403cdfbb92
   apps/worker/src/index.ts: 86818446b5ea37d7ee6bd09713c41d82c8e547a390557113bc6826ee4fca66be
-  packages/dsh-web-composition/build.mjs: d9c52bde61281dfe209578aa91dbe78640385d9764dcd0e2d1b26ae6423e7bda
+  packages/dsh-web-composition/build.mjs: 8ebe700b4050b355bd5eff648c76004edfe4126483b101dfb308aeff8529cc29
   packages/dsh-web-composition/build-web-entry.mjs: 80a0c1bd79bc22fb63fadd1196004cb32694d54dbc55717bf70c67c78245ec2e
   packages/contracts/src/project-resolution-script.ts: d4261249ef18115e6293d804a0d14a770e2c0df5b14a5a6db133444dd76ff9ee
   packages/contracts/src/runtime-feature-flags.ts: 9545293314ee45ed2d42dd9393a50123fad67250c4454346c341d0955bb200f9

@@ -929,7 +929,10 @@ async function currentFacts(root) {
     readFile(join(root, 'pnpm-workspace.yaml'), 'utf8').then(parse),
     readFile(join(root, 'packages/d-entry-principal/build.mjs'), 'utf8'),
     readFile(join(root, 'packages/person-vm/src/readonly-artifact.ts'), 'utf8'),
-    readFile(join(root, 'apps/web/next.config.ts'), 'utf8'),
+    optional(readFile(join(root, 'apps/web/next.config.mjs'), 'utf8')).then(
+      (config) =>
+        config ?? readFile(join(root, 'apps/web/next.config.ts'), 'utf8'),
+    ),
     collectPrivateDshImports(root),
     root === repo
       ? guestImage

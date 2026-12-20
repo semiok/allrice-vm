@@ -2,7 +2,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 import { defineConfig } from 'vitest/config';
-import { dshClientSourceAliases } from './apps/web/dsh-client-source-entries.ts';
+import { dshClientSourceAliases } from './apps/web/dsh-client-source-entries.mjs';
 import { testTags } from './scripts/ci-integration-tests.mjs';
 import { principalFixtureTransform } from './packages/d-entry-principal/test/fixture-transform.js';
 

@@ -105,12 +105,12 @@ export default function Page() { return <><WorkbenchGallery/><QueryProbe/></> }
     JSON.stringify({ name: 'workbench-next-fixture', private: true }),
   );
   await copyFile(
-    join(web, 'next.config.ts'),
-    join(directory, 'next.config.ts'),
+    join(web, 'next.config.mjs'),
+    join(directory, 'next.config.mjs'),
   );
   await copyFile(
-    join(web, 'dsh-client-source-entries.ts'),
-    join(directory, 'dsh-client-source-entries.ts'),
+    join(web, 'dsh-client-source-entries.mjs'),
+    join(directory, 'dsh-client-source-entries.mjs'),
   );
   await copyFile(
     join(web, 'tsconfig.next-build.json'),

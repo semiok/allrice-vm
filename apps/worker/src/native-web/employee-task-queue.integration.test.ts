@@ -22057,6 +22057,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           records: session
             .snapshotEvents()
             .map((event) => ({ type: 'event', event })),
+          cursor: session.seq - 1,
+          throughSeq: session.seq - 1,
           hasMore: false,
         });
       const baseline = { records, projections };
@@ -22471,7 +22473,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           const lookup = spec.bindings?.[0]?.functions.lookup;
           if (!lookup) throw Error('Missing native PTC dispatch binding');
           for (let i = 0; i < 12; i++) await lookup({ query: restricted });
-          return { logs: [], value: 'Fixture finished' };
+          return { output: [], value: 'Fixture finished' };
         },
       };
       ctx.provide('ptcRuntime', runtime as unknown as Context['ptcRuntime']);
@@ -22910,8 +22912,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         cursor: childStep.seq,
       });
       reply(child, 1, privateText);
-      const agentMessage = createAgentMessage(child, text(privateText));
-      const settled = createSettlementMessage(childId, {
+      const childName = 'File relay child';
+      const agentMessage = createAgentMessage(
+        child,
+        childName,
+        text(privateText),
+      );
+      const settled = createSettlementMessage(childId, childName, {
         stopReason: 'completed',
         output: text(privateText),
       });

@@ -1489,6 +1489,7 @@ suite('installed native employee panels with synthetic business owner', () => {
             const prefix = `${width}-${theme}-${value}-${kind}`;
             try {
               const start = requests.length;
+              await page.bringToFront();
               await changeState(value);
               await open(kind);
               if (value === 'denied' && kind === 'files') {
@@ -1517,64 +1518,61 @@ suite('installed native employee panels with synthetic business owner', () => {
               const referenceUrl = new URL(referenceHost.origin);
               for (const [key, value] of query)
                 referenceUrl.searchParams.set(key, value);
+              // The native click above can leave the reference in a background
+              // tab. Put its renderer in front before waiting for native paint.
+              await baseline.bringToFront();
+              await baseline.goto(referenceUrl.href);
+              await baseline.waitForFunction(
+                () =>
+                  !!window.__allricePanelsReference ||
+                  [...document.querySelectorAll('button')].some((button) =>
+                    /^(Continue|继续)$/.test(button.textContent?.trim() ?? ''),
+                  ),
+              );
+              const proceed = baseline.getByRole('button', {
+                name: /^(Continue|继续)$/,
+              });
+              if (await proceed.isVisible()) await proceed.click();
+              await baseline.waitForFunction(
+                () =>
+                  window.__allricePanelsReference?.evidence().retainedReady &&
+                  window.__allricePanelsReference.evidence().sessionId !== null,
+              );
+              // Public native Escape clears the transient child catalog.
+              // Never delete/hide its DOM or bypass an obstructed click.
+              const trigger = baseline.getByRole('button', {
+                name: '1 个子智能体',
+                exact: true,
+              });
+              const initial = {
+                expanded: await trigger.getAttribute('aria-expanded'),
+                trees: await baseline
+                  .getByRole('tree', {
+                    name: '子智能体会话',
+                    includeHidden: true,
+                  })
+                  .count(),
+              };
+              await writeFile(
+                join(artifacts, `${prefix}-reference-initial-catalog.json`),
+                JSON.stringify(initial, null, 2),
+              );
+              await trigger.press('Escape');
+              await baseline
+                .getByRole('tree', {
+                  name: '子智能体会话',
+                  includeHidden: true,
+                })
+                .waitFor({ state: 'detached' });
+              expect(await trigger.getAttribute('aria-expanded')).toBe('false');
+
+              // The reference does not mount the panel body before open().
               await Promise.all([
                 catalogResponse(baseline, kind, value),
-                (async () => {
-                  await baseline.goto(referenceUrl.href);
-                  await baseline.waitForFunction(
-                    () =>
-                      !!window.__allricePanelsReference ||
-                      [...document.querySelectorAll('button')].some((button) =>
-                        /^(Continue|继续)$/.test(
-                          button.textContent?.trim() ?? '',
-                        ),
-                      ),
-                  );
-                  const proceed = baseline.getByRole('button', {
-                    name: /^(Continue|继续)$/,
-                  });
-                  if (await proceed.isVisible()) await proceed.click();
-                  await baseline.waitForFunction(
-                    () =>
-                      window.__allricePanelsReference?.evidence()
-                        .retainedReady &&
-                      window.__allricePanelsReference.evidence().sessionId !==
-                        null,
-                  );
-                  // Public native Escape clears the transient child catalog.
-                  // Never delete/hide its DOM or bypass an obstructed click.
-                  const trigger = baseline.getByRole('button', {
-                    name: '1 个子智能体',
-                    exact: true,
-                  });
-                  const initial = {
-                    expanded: await trigger.getAttribute('aria-expanded'),
-                    trees: await baseline
-                      .getByRole('tree', {
-                        name: '子智能体会话',
-                        includeHidden: true,
-                      })
-                      .count(),
-                  };
-                  await writeFile(
-                    join(artifacts, `${prefix}-reference-initial-catalog.json`),
-                    JSON.stringify(initial, null, 2),
-                  );
-                  await trigger.press('Escape');
-                  await baseline
-                    .getByRole('tree', {
-                      name: '子智能体会话',
-                      includeHidden: true,
-                    })
-                    .waitFor({ state: 'detached' });
-                  expect(await trigger.getAttribute('aria-expanded')).toBe(
-                    'false',
-                  );
-                  await baseline.evaluate(
-                    (opened) => window.__allricePanelsReference!.open(opened),
-                    opened,
-                  );
-                })(),
+                baseline.evaluate(
+                  (opened) => window.__allricePanelsReference!.open(opened),
+                  opened,
+                ),
               ]);
               await body(baseline, kind).waitFor({ state: 'visible' });
               await contentReady(baseline, kind, value);
@@ -1625,6 +1623,7 @@ suite('installed native employee panels with synthetic business owner', () => {
               await page.mouse.move(pointer.point.x, pointer.point.y);
               await baseline.mouse.move(pointer.point.x, pointer.point.y);
               for (const view of [page, baseline]) {
+                await view.bringToFront();
                 await view.evaluate(async () => {
                   if (document.activeElement instanceof HTMLElement)
                     document.activeElement.blur();
