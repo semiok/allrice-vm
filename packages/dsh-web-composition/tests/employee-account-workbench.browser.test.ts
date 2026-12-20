@@ -4832,8 +4832,46 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             page.locator(`[data-row-key="session:${id}"]`);
           async function clickSidebarSession(name: RegExp, threadId: string) {
             const row = sessionRow(threadId);
-            if (!(await row.isVisible())) await employeeHeader(name).click();
-            await row.click();
+            const collapsed = employeeHeader(name).and(
+              page.locator('[aria-expanded="false"]'),
+            );
+            const target = row.or(collapsed).first();
+            const deadline = performance.now() + 7_000;
+            const remaining = () =>
+              Math.max(1, Math.ceil(deadline - performance.now()));
+            while (performance.now() < deadline) {
+              const handle = await target.elementHandle({
+                timeout: remaining(),
+              });
+              try {
+                if (
+                  (await handle.getAttribute('data-row-key')) ===
+                  `session:${threadId}`
+                ) {
+                  // A detached handle fails immediately, so we can resolve the
+                  // workspace again if the directory remounts during scrolling.
+                  await handle.click({ timeout: remaining() });
+                  return;
+                }
+                await handle.press('ArrowRight', { timeout: remaining() });
+                await collapsed.waitFor({
+                  state: 'hidden',
+                  timeout: remaining(),
+                });
+              } catch (error) {
+                if (
+                  !(error instanceof Error) ||
+                  !error.message.includes(
+                    'Element is not attached to the DOM',
+                  ) ||
+                  performance.now() >= deadline
+                )
+                  throw error;
+              } finally {
+                await handle.dispose();
+              }
+            }
+            throw Error(`Sidebar session ${threadId} did not stay mounted`);
           }
           const waitForThreadAddress = (threadId: string) =>
             page.waitForURL(
