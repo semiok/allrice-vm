@@ -11467,7 +11467,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               delayedOffer.promise,
             );
             expect(offered.requestId).toBe(requestId);
-            if (!offered?.attempt)
+            if (!offered.attempt)
               throw Error('Missing the mounted prompt offer');
             expect((await uncertain).status()).toBe(200);
             expect(
@@ -11477,7 +11477,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page
               .locator('[data-allrice-first-prompt="checking"]')
               .waitFor();
-            expect(await nativeEditor.innerText()).toBe(originalText);
+            const lockedEditor = page.locator(
+              `[data-conversation-session="${retirement.nativeSessionId}"] [data-composer-input]`,
+            );
+            expect(await lockedEditor.innerText()).toBe(originalText);
+            expect(
+              await lockedEditor.evaluate(
+                (element) => (element as HTMLElement).isContentEditable,
+              ),
+            ).toBe(false);
             expect(await attachment.isVisible()).toBe(true);
 
             await expect(
