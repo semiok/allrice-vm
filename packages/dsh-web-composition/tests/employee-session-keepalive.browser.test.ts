@@ -7,6 +7,7 @@ import { chromium } from 'playwright-core';
 import { expect, it, vi } from 'vitest';
 import type { createAccountBlankIntents } from '../../../apps/web/lib/d-entry/account-workbench-browser';
 import type { AccountWorkbenchDirectory } from '../../../apps/web/lib/d-entry/account-workbench';
+import { openSessionPanel, subagentPanel } from './child-pane.browser-cases';
 import { startInstalledProfile } from './installed-profile';
 import { deliveryName } from './native-history.mjs';
 
@@ -155,7 +156,8 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             },
             signal: grants[i]!.signal,
           }));
-          const first = roots[0]!.target;
+          let hostSelection = roots[0]!;
+          const first = hostSelection.target;
           let directory: AccountWorkbenchDirectory = {
             roots,
             workspace: {
@@ -234,12 +236,19 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               listeners.add(listener);
               return () => listeners.delete(listener);
             },
-            async openThread(selection) {
+            isHostSelectionCurrent(target) {
+              return (
+                hostSelection.target === target && !hostSelection.signal.aborted
+              );
+            },
+            async openThread(selection, options) {
+              options.signal.throwIfAborted();
               const chosen = directory.roots.find(
                 ({ target }) => target.threadId === selection.threadId,
               );
               if (!chosen || chosen.signal.aborted)
                 throw Error('Unknown fixture root');
+              hostSelection = chosen;
               return chosen.target.threadId;
             },
           };
@@ -1034,10 +1043,9 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           name: '智能体团队',
           exact: true,
         });
-        const childAction = teamHeader.getByRole('button', {
-          name: '1 个子智能体',
-          exact: true,
-        });
+        const activityToggle = teamHeader.locator(
+          '[data-session-panel-toggle]',
+        );
         const filesAction = teamHeader.getByRole('button', {
           name: '交付成果',
           exact: true,
@@ -1051,25 +1059,37 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           .first();
         const headerActions = [
           teamAction,
-          childAction,
+          activityToggle,
           filesAction,
           materialsAction,
           cornerAction,
         ];
         await Promise.all(headerActions.map((action) => action.waitFor()));
+        await expect
+          .poll(() => teamHeader.locator('nav').innerText())
+          .toBe(seeds[15]!.title);
+        await page.evaluate(() => document.fonts.ready.then(() => undefined));
         const actionPositions = () =>
           Promise.all(headerActions.map((action) => action.boundingBox()));
         const coldActions = await actionPositions();
+        const coldTitle = await teamHeader.locator('nav').innerText();
         expect(await loading.isVisible()).toBe(true);
         teamHistory.resolve();
         await history(15);
-        expect(await actionPositions()).toEqual(coldActions);
-        await childAction.click();
-        await page
-          .getByRole('tree', { name: '子智能体会话' })
-          .getByRole('treeitem')
-          .first()
-          .click();
+        expect(
+          await actionPositions(),
+          JSON.stringify({
+            coldTitle,
+            currentTitle: await teamHeader.locator('nav').innerText(),
+          }),
+        ).toEqual(coldActions);
+        await openSessionPanel(page);
+        const childRows = subagentPanel(page).locator('[data-activity-row]');
+        await expect.poll(() => childRows.count()).toBe(1);
+        expect(await childRows.first().getAttribute('data-activity-row')).toBe(
+          childId,
+        );
+        await childRows.first().locator(':scope > button').first().click();
         const child = page.locator('[data-sidebar-chat]:visible');
         await child
           .getByRole('button', { name: '重试', exact: true })
@@ -1103,11 +1123,12 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             ),
           )
           .toEqual({});
-        const [parked] = await page.evaluate(() =>
-          window.__sessionKeepalive.live(),
-        );
-        expect(parked).toBeDefined();
-        const parkedId = seeds[parked!]!.sessionId;
+        await expect
+          .poll(() => page.evaluate(() => window.__sessionKeepalive.live()))
+          .toEqual([]);
+        const parked = 14;
+        await expect.poll(background).toContain(parked);
+        const parkedId = seeds[parked]!.sessionId;
         await expect
           .poll(() =>
             page.evaluate(
@@ -1118,7 +1139,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           .toBe('open');
         await page.evaluate(
           (index) => window.__sessionKeepaliveFixture.revoke(index),
-          parked!,
+          parked,
         );
         await expect
           .poll(() =>
@@ -1133,17 +1154,31 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         ).length;
         await page.evaluate(
           (index) => window.__sessionKeepaliveFixture.regrant(index),
-          parked!,
+          parked,
         );
-        await show(parked!);
-        await history(parked!);
+        await show(parked);
+        await history(parked);
         expect(followOpens.filter((id) => id === parkedId)).toHaveLength(
           parkedFollows + 1,
         );
         const priorFollows = followOpens.filter(
           (id) => id === withdrawnParent,
         ).length;
-        await page.evaluate(() => window.__sessionKeepaliveFixture.regrant(15));
+        await page.evaluate(async () => {
+          window.__sessionKeepaliveFixture.regrant(15);
+          await new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          );
+        });
+        expect(followOpens.filter((id) => id === withdrawnParent)).toHaveLength(
+          priorFollows,
+        );
+        expect(
+          await page.evaluate(
+            (id) => window.__sessionKeepalive.retained(id),
+            childId,
+          ),
+        ).toEqual({});
         await show(15);
         await history(15);
         expect(followOpens.filter((id) => id === withdrawnParent)).toHaveLength(
@@ -1247,7 +1282,13 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await expect
           .poll(() => glyphStyle(backGlyph))
           .toEqual(await glyphStyle(panelGlyph));
-        expect(await backGlyph.getAttribute('viewBox')).toBe('0 0 16 16');
+        const chevron = 'dsw-icon-chevron-left-outline-regular';
+        expect(await backGlyph.locator('use').getAttribute('href')).toBe(
+          '#' + chevron,
+        );
+        const artwork = page.locator('symbol[id="' + chevron + '"]');
+        expect(await artwork.getAttribute('viewBox')).toBe('1 1 14 14');
+        expect(await artwork.locator('path').getAttribute('d')).toBeTruthy();
         await back.click();
         await page.getByRole('dialog', { name: '任务与历史' }).waitFor();
         expect(

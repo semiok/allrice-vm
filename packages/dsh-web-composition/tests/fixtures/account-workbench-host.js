@@ -347,14 +347,19 @@ export function apply(
           );
           const parent = 'session-00000000-0000-4000-8000-000000000036';
           const document = 'session-00000000-0000-4000-8000-000000000038';
+          const parentTitle = '带有原生子智能体的会话';
           await example.attachSession(parent);
           await example.attachSession(document);
+          await ctx.sessionController.rename({
+            sessionId: parent,
+            title: parentTitle,
+          });
           await publish('keepalive.json', [
             ...sessions,
             {
               sessionId: parent,
               workspaceId: example.id,
-              title: '带有原生子智能体的会话',
+              title: parentTitle,
               text: '请核对三条销售记录，计算合计，并简要说明结果。',
             },
             {
