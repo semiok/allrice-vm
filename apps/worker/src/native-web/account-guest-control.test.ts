@@ -1,5 +1,8 @@
 import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
-import { createDetachedFixtureSession } from '../../test/native-session.fixture.js';
+import {
+  createDetachedFixtureSession,
+  createFixtureSession,
+} from '../../test/native-session.fixture.js';
 import { mountFixtureSessionController } from '../../test/native-session-controller.fixture.js';
 import { nativeDispatchInboxOutcome } from './account-capabilities/native-proof.js';
 import { getEventListeners, once } from 'node:events';
@@ -18,7 +21,10 @@ import {
 } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
-import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
+import {
+  agentPresetProjectionDefinition,
+  type PresetDefinition,
+} from '@deepseek-ai/dsh-agent-preset-registry';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import { GatewayLlmAdapter } from '@allrice/model-gateway';
@@ -76,6 +82,12 @@ import {
   accountTurnProtocolHeader,
   accountTurnProtocolUnconfirmed,
 } from './account-capabilities/turn-context-wire.js';
+import {
+  accountToolLeaseClock,
+  accountToolLeaseContent,
+  accountToolLeaseMs,
+  type AccountToolLeaseFrame,
+} from './account-capabilities/team-lease-wire.js';
 import type { createGuestTurnContext } from './account-capabilities/turn-context.js';
 import type { createAccountVocationalTools } from './account-capabilities/registry.js';
 import type { NativeWebModelAdapter } from './launch.js';
@@ -802,7 +814,9 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
   }
 });
 
-it('withholds ask_user_question and exit_plan_mode in the staged production Guest even when preset plugins include them', async () => {
+it('withholds ask_user_question and exit_plan_mode in the staged production Guest even when preset plugins include them', async ({
+  signal,
+}) => {
   const directory = await mkdtemp(join(tmpdir(), 'allrice-account-ask-gate-'));
   const ctx = new Context();
   const host = {
@@ -830,29 +844,53 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
       agentPreset: 'fixture-preset',
     },
   } satisfies DEntryEmployeeSessionBinding;
-  const agent = {
-    id: binding.nativeSessionId,
-    options: {},
-    session: await createDetachedFixtureSession(
-      buildSessionHeader(SessionId(binding.nativeSessionId), {
-        cwd: binding.cwd,
-      }),
-    ),
-  } as unknown as Agent;
-  const childId = SessionId(randomUUID());
-  const child = {
-    id: childId,
-    options: { subagentDepth: 1 },
-    session: await createDetachedFixtureSession(
-      buildSessionHeader(childId, {
-        cwd: binding.cwd,
-        parentSession: SessionId(binding.nativeSessionId),
-        origin: 'subagent',
-        delegationDepth: 1,
-      }),
-    ),
-  } as unknown as Agent;
   const secret = 'b'.repeat(64);
+  const leaseRoots: string[] = [];
+  // The staged Guest now opens its authority stream on the first root
+  // preview. Answer it through the same HTTP contract as the Host.
+  const reverse = createServer((request, reply) => {
+    let body = '';
+    request.setEncoding('utf8');
+    request.on('data', (chunk: string) => {
+      body += chunk;
+    });
+    request.once('end', () => {
+      try {
+        const { command, args, generation } = JSON.parse(body);
+        if (
+          request.method !== 'POST' ||
+          request.url !== '/v1/account-control' ||
+          request.headers.authorization !== 'Bearer fixture' ||
+          request.headers['x-allrice-account-control'] !== secret ||
+          command !== 'watch-tool-grants' ||
+          generation !== host.generation ||
+          args.id !== binding.nativeSessionId
+        ) {
+          reply.writeHead(403).end();
+          return;
+        }
+        leaseRoots.push(args.id);
+        const clock = performance.now();
+        const { nativeSessionId, parentNativeSessionId, cwd, preset } = binding;
+        const snapshot = {
+          type: 'snapshot',
+          generation,
+          binding: { nativeSessionId, parentNativeSessionId, cwd, preset },
+          expiresAt: clock + accountToolLeaseMs,
+          team: null,
+          subagent: null,
+          delegationActive: false,
+        } satisfies AccountToolLeaseFrame;
+        reply.writeHead(200, {
+          'content-type': accountToolLeaseContent,
+          [accountToolLeaseClock]: String(clock),
+        });
+        reply.write(JSON.stringify(snapshot) + '\n');
+      } catch {
+        reply.writeHead(400).end();
+      }
+    });
+  });
   const askUserQuestion = vi.fn();
   const registeredPresets: PresetDefinition[] = [];
   const routes = new Map<string, (request: Request) => Promise<Response>>();
@@ -869,6 +907,10 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
         : []),
     ]);
   try {
+    reverse.listen(0, '127.0.0.1');
+    await once(reverse, 'listening');
+    const address = reverse.address();
+    if (!address || typeof address === 'string') throw Error('Missing port');
     await stageAccountGuest(directory);
     const require = createRequire(import.meta.url);
     const terminal = require(
@@ -879,7 +921,30 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     ) as typeof ProductionGuest;
 
     await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionStore).await();
     await ctx.plugin(SessionProjectionRegistry).await();
+    await ctx.sessionProjections.register(agentPresetProjectionDefinition);
+    const rootId = SessionId(binding.nativeSessionId);
+    const agent = {
+      id: rootId,
+      options: {},
+      session: await createFixtureSession(ctx, rootId, {
+        meta: { cwd: binding.cwd, agentPreset: binding.preset.agentPreset },
+      }),
+    } as unknown as Agent;
+    const childId = SessionId(randomUUID());
+    const child = {
+      id: childId,
+      options: { subagentDepth: 1 },
+      session: await createFixtureSession(ctx, childId, {
+        meta: {
+          cwd: binding.cwd,
+          parentSession: rootId,
+          origin: 'subagent',
+          delegationDepth: 1,
+        },
+      }),
+    } as unknown as Agent;
     const accountPrompt = require(
       join(directory, 'account-system-prompt.js'),
     ) as typeof AccountSystemPrompt;
@@ -970,7 +1035,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
         { name: '@deepseek-ai/dsh-tool-skill' },
       ],
       cliPath,
-      reverseOrigin: 'http://127.0.0.1:1',
+      reverseOrigin: 'http://127.0.0.1:' + address.port,
       secret,
       egressCapability: 'fixture',
       attachmentUploadMaxBytes: 1024,
@@ -989,7 +1054,6 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     expect(ctx.tools.get('exit_plan_mode')).toBeUndefined();
 
     // Root and child subagent model tool catalogs omit both and stay stably ordered.
-    const signal = new AbortController().signal;
     const rootFirst = (
       await ctx.systemPrompt.assemble({ scope: agent, agent, signal })
     ).tools.map(({ name }) => name);
@@ -998,6 +1062,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     ).tools.map(({ name }) => name);
     expect(rootFirst).toEqual(rootSecond);
     expect(rootFirst).toEqual(['bash', 'skill', 'todo_write']);
+    expect(leaseRoots).toEqual([binding.nativeSessionId]);
 
     const childFirst = (
       await ctx.systemPrompt.assemble({ scope: child, agent: child, signal })
@@ -1057,8 +1122,17 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
       value: { toolPrompt: 'account-employee-tool-prompt-v24' },
     });
   } finally {
-    await ctx.fiber.dispose();
-    await rm(directory, { recursive: true, force: true });
+    try {
+      await ctx.fiber.dispose();
+    } finally {
+      if (reverse.listening) {
+        const closed = once(reverse, 'close');
+        reverse.close();
+        reverse.closeAllConnections();
+        await closed;
+      }
+      await rm(directory, { recursive: true, force: true });
+    }
   }
 });
 

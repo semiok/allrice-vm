@@ -2720,6 +2720,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   ) {
     const body: Buffer[] = [];
     const writerBackends = new Set<number>();
+    const providerReceived = deferred();
+    const peerWriteCommitted = deferred();
     const resources: (() => Promise<void>)[] = [];
     async function close() {
       const failures: unknown[] = [];
@@ -2776,6 +2778,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const server = createServer((request, reply) => {
         request.on('data', (chunk: Buffer) => body.push(chunk));
         request.once('end', () => {
+          providerReceived.resolve();
           reply.writeHead(200, { 'content-type': 'text/event-stream' });
           reply.end(
             'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
@@ -2794,7 +2797,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           accountModelSelection: undefined,
         },
       );
-      const withPeerRoute: typeof withRoute = (
+      const withPeerRoute: typeof withRoute = async (
         selected,
         active,
         authority,
@@ -2804,7 +2807,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ) => {
         expect(database.getDatabase()).toBe(pool);
         expect(transaction).toBeUndefined();
-        return withAccountModelDispatchTransaction(
+        await withAccountModelDispatchTransaction(
           true,
           active,
           transaction,
@@ -2839,6 +2842,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             );
           },
         );
+        peerWriteCommitted.resolve();
       };
       const gateway = await gatewayFixture({
         nextBinding: () => call,
@@ -2915,6 +2919,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         wire,
         body,
         writerBackends,
+        firstWrite: Promise.all([
+          providerReceived.promise,
+          peerWriteCommitted.promise,
+        ]),
         async prepare(caller: AbortSignal) {
           const content = Buffer.from(
             JSON.stringify({
@@ -3110,6 +3118,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const operations: Promise<unknown>[] = [];
       const startup = new AbortController();
       const active = AbortSignal.any([caller, startup.signal]);
+      let completed: Promise<unknown> | undefined;
       try {
         const siblingGateway = await openModelInboxGateway(
           sibling,
@@ -3136,12 +3145,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await scenario(async (active) => {
           const writes = peers.map((peer) => peer.collect(false, active));
           operations.push(...writes);
-          await Promise.all(writes);
+          completed = Promise.all(writes);
+          // Wait for the provider body and the committed PostgreSQL write
+          // inside the barrier. Join the full streams after the Guest resumes.
+          const firstWrites = Promise.all(peers.map((peer) => peer.firstWrite));
+          await Promise.race([firstWrites, completed.then(() => firstWrites)]);
           for (const peer of peers) {
             expect(peer.body.length).toBeGreaterThan(0);
             expect(peer.writerBackends.size).toBe(1);
           }
         });
+        if (!completed) throw Error('The peer streams did not start');
+        await completed;
       } finally {
         startup.abort();
         const closing = peers.map((peer) => peer.close());
@@ -17461,15 +17476,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
       // MET-304 scale check (8 scheduleIds vs 1 scheduleId):
       // Out-of-PG Guest RPCs (1 catalog + 1 inspect, 0 in-tx Guest RPCs) and
-      // in-tx Host proof reads (8) stay strictly O(1) regardless of schedule
+      // in-tx Host proof reads (1) stay strictly O(1) regardless of schedule
       // count, with 0 idle_in_tx, 0 advisory locks during slow Guest I/O, and
-      // pgTx < 250ms. (Existing out-of-boundary single-row `lockAccountSchedule`
-      // in `production-account-schedules.ts` executes N <= 64 bounded advisory
-      // lock statements inside PG and is tracked for follow-up batching.)
+      // pgTx < 250ms.
       {
         getDatabase.mockReturnValue(db);
         const scaleHost = await setup();
         const scaleSchedule = scheduleModelMessage(scaleHost.a, 25, 8);
+        expect(scaleSchedule.native.scheduleIds).toHaveLength(8);
         getDatabase.mockReturnValue(pool);
         const scaleEntry = {
           host: scaleHost.initial,
@@ -17696,15 +17710,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               // Guest schedule/catalog I/O is slow outside PG.
               await db.begin(async (tx) => {
                 await tx`set local lock_timeout = '50ms'`;
-                for (const id of [...scaleSchedule.native.scheduleIds].sort()) {
-                  await lockAccountSchedule(
+                expect(
+                  await lockAccountSchedules(
                     tx,
                     scaleCall.vm,
                     scaleCall.native.sessionId,
-                    id,
+                    scaleSchedule.native.scheduleIds,
                     true,
-                  );
-                }
+                  ),
+                ).toBe(true);
               });
               await write(checking);
             },
