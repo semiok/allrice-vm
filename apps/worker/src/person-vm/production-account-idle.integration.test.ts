@@ -50,7 +50,6 @@ import {
   createDEntryCutoverGateStore,
   createDEntryTaskQueue,
   readDEntryTeamReturns,
-  readTeamTaskPluginGrant,
   withDEntryBusinessAuthority,
   createEmployeeInstance,
   finishDEntryA2Write,
@@ -89,6 +88,7 @@ import { WebSocket } from 'ws';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { changeTeamTaskPlugin } from '../../../../packages/database/src/team-task-plugin.fixture.ts';
+import { readTeamTaskPluginGrant } from '../../../../packages/database/src/team-task-plugin.ts';
 import {
   prepareAccountTeamReturn,
   readAccountTeamReturnModelText,
