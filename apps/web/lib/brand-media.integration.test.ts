@@ -3214,6 +3214,7 @@ suite(
         }
       }
       try {
+        await recording`select 1`;
         const uninstalled = await snapshot();
         expect(uninstalled.sql.length).toBeGreaterThan(0);
         expect(uninstalled.sql).not.toContainEqual(
@@ -3338,7 +3339,7 @@ suite(
       const laterWithBrandMedia = await ordinary(
         b,
         bSession.id,
-        '先了解品牌工作台的用法。',
+        `${brandMediaConversationSelector}\n先了解品牌工作台的用法。`,
       );
       await includesModule(laterWithBrandMedia, true);
       expect(

@@ -83,6 +83,7 @@ import {
 import { createDEntryPrincipalControl } from '../src/d-entry/principal-control.js';
 import * as releasedProfile from '../src/d-entry/released-profile.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
+import * as modelExecution from '../src/person-vm/production-native-model-execution.js';
 import { createProductionPersonVmAuthority } from '../src/person-vm/production-authority.js';
 import { PersonVmError } from '@allrice/person-vm';
 import { accountBrandMediaDescriptor } from '../src/native-web/account-brand-media-descriptor.js';
@@ -259,6 +260,32 @@ async function runBrandHistoryTurn(input: {
       await fixture.owner.createRootFor(context, { sessionId }, signal),
     ).toMatchObject({ ok: true, value: { sessionId } });
     let rounds = 0;
+    const makeExecution = modelExecution.createProductionNativeModelExecution;
+    const dispatchDiagnostics = vi
+      .spyOn(modelExecution, 'createProductionNativeModelExecution')
+      .mockImplementation(() => {
+        const execution = makeExecution();
+        return {
+          ...execution,
+          authority: {
+            ...execution.authority,
+            async assertDeliveryObserved(...args) {
+              try {
+                await execution.authority.assertDeliveryObserved?.(...args);
+              } catch (cause) {
+                console.info(
+                  '[U5-C] initial model authority failure',
+                  cause instanceof Error ? cause.stack : typeof cause,
+                );
+                throw cause;
+              }
+            },
+          },
+        };
+      });
+    cleanup.push(async () => {
+      dispatchDiagnostics.mockRestore();
+    });
     model = await openBrandMediaModelFixture({
       context,
       host,
