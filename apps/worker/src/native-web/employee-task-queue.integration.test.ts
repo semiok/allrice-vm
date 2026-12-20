@@ -15814,20 +15814,42 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
         const finalHistory = await transcript();
-        // The loaded Schedule plugin extends the native source discriminator.
+        const { isNativeScheduleChangeNotice } = (await import(
+          new URL('../../dsh/native-input-origin.mjs', import.meta.url).href
+        )) as {
+          isNativeScheduleChangeNotice(message: UserMessage): boolean;
+        };
+        const insertedScheduleMessages = finalHistory.flatMap((event) =>
+          event.type === 'agent/inbox/spliced'
+            ? event.data.inserted.filter(
+                ({ source }) => String(source.kind) === 'schedule',
+              )
+            : [],
+        );
+        const changeNotices = insertedScheduleMessages.filter(
+          isNativeScheduleChangeNotice,
+        );
+        expect(changeNotices).toHaveLength(1);
+        const [deletionNotice] = changeNotices;
+        expect(deletionNotice!.content).toEqual([
+          {
+            type: 'text',
+            text: expect.stringContaining(
+              '\nchange: deleted\nschedule_id_json: ' +
+                JSON.stringify(scheduled!.id),
+            ),
+          },
+        ]);
         expect(
-          finalHistory.flatMap((event) =>
-            event.type === 'agent/inbox/spliced'
-              ? event.data.inserted
-                  .filter(({ source }) => String(source.kind) === 'schedule')
-                  .map(({ id }) => id)
-              : [],
-          ),
+          insertedScheduleMessages
+            .filter(({ id }) => id !== deletionNotice!.id)
+            .map(({ id }) => id),
         ).toEqual(deliveryIds);
         expect(
           finalHistory.flatMap((event) =>
             event.type === 'user/message' &&
-            String(event.data.source.kind) === 'schedule'
+            String(event.data.source.kind) === 'schedule' &&
+            event.data.id !== deletionNotice!.id
               ? [event.data.id]
               : [],
           ),
