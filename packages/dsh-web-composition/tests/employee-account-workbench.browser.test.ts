@@ -11072,7 +11072,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               '立即执行',
               '执行位置',
               '更多任务操作',
-              '清理已结束任务',
+              '清除全部已结束任务',
             ])
               expect(
                 await automationPanel
@@ -11089,6 +11089,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .locator('button[aria-haspopup="menu"][aria-label=""]:visible')
                 .count(),
             ).toBe(0);
+            const targetSelector = automationPanel.locator(
+              'fieldset button[aria-haspopup="menu"]:has(> span:first-child:empty)',
+            );
+            expect(await targetSelector.count()).toBe(1);
+            expect(await targetSelector.isVisible()).toBe(false);
+            await automationPanel
+              .getByRole('button', { name: '自动化任务操作', exact: true })
+              .click();
+            const taskActions = page.getByRole('menu').filter({
+              has: page.getByRole('menuitem', {
+                name: '删除任务',
+                exact: true,
+              }),
+            });
+            await taskActions.waitFor();
+            expect(
+              await taskActions.getByRole('menuitem').allTextContents(),
+            ).toEqual(['删除任务']);
+            await page.keyboard.press('Escape');
+            await taskActions.waitFor({ state: 'hidden' });
             const label = '仍未保存的编辑';
             await editedTask.fill(label);
             holdRefresh = true;

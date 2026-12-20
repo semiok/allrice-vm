@@ -482,7 +482,7 @@ it('distinguishes a confirmed cancellation from rejection and allows a fresh att
 });
 
 it('treats a retired unrecorded prompt as never accepted and ignores a stale receipt', async () => {
-  const { tracker, root } = fixture();
+  const { tracker, root, grant } = fixture();
   expect(tracker.begin(root, 'original', '尚未入队的问题')).toBe(true);
   await tracker.dispatch(
     root,
@@ -490,13 +490,22 @@ it('treats a retired unrecorded prompt as never accepted and ignores a stale rec
     'rpc',
     async () => new Response(null, { status: 503 }),
   );
-  tracker.restore(root, {
-    requestId: 'original',
-    text: '尚未入队的问题',
-    state: 'cancelled',
-    nativeAccepted: false,
-    nativeNotAccepted: true,
-  });
+  const fetch = vi.fn(async () =>
+    Response.json({
+      receipt: {
+        requestId: 'original',
+        state: 'cancelled',
+        nativeAccepted: false,
+        nativeNotAccepted: true,
+      },
+    }),
+  );
+  vi.stubGlobal('fetch', fetch);
+  await tracker.reconcile(root, grant.signal, true);
+  expect(fetch).toHaveBeenCalledWith(
+    expect.stringContaining('requestId=original&action=retire-unrecorded'),
+    expect.objectContaining({ method: 'POST' }),
+  );
   expect(tracker.draftReceipt(root, 'original')).toBe('rejected');
   tracker.restore(root, {
     requestId: 'original',
