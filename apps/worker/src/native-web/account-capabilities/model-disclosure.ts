@@ -752,9 +752,10 @@ function historyIndex(
 
       // Private envelopes never reach the browser. Keep this marker
       // separate from the lineage used to authorize their derived output.
+      const eventType: string = event.type;
       if (
-        event.type === modelDisclosureRecord ||
-        event.type === accountHistoryRecord
+        eventType === modelDisclosureRecord ||
+        eventType === accountHistoryRecord
       )
         internalProofSequences.add(event.seq);
       const record = readPluginRecord(event);
