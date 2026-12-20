@@ -13,7 +13,6 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Socket, type AddressInfo } from 'node:net';
-import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
 import {
   dEntryAdmittedTeamIntentKey,
@@ -132,6 +131,7 @@ import {
 } from '../src/d-entry/account-workbench-http.js';
 import * as releasedProfile from '../src/d-entry/released-profile.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
+import type { EmployeeInboxTransaction } from '../src/native-web/employee-session-authority.js';
 import { createAccountGoalGuestFixture } from './account-goal-guest.fixture.js';
 import {
   createFixtureSession,
@@ -1858,9 +1858,6 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const armed = (await queue.arm(f.host, claims, 'dispatch'))!;
       expect(
         await queue.accepted(f.host, armed, {
-          executionId: lead.id,
-          attemptId: armed.attempt!.attemptId,
-          kind: 'accepted',
           receiptId: randomUUID(),
           messageId: human.id,
           cursor: 7,
@@ -1926,7 +1923,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const releaseWriter = deferred<void>();
           let writer: Promise<unknown> | undefined;
           const pause = vi.spyOn(f.db, 'begin').mockImplementationOnce((async (
-            run: (tx: TransactionSql) => Promise<unknown>,
+            run: (tx: EmployeeInboxTransaction) => Promise<unknown>,
           ) => {
             const admitted = await begin(run);
             writer = begin(async (tx) => {
