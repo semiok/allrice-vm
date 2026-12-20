@@ -494,8 +494,8 @@ it('restores current Brand history for an unselected human input and native comp
     });
     session.append('turn/start', { turn: 1 });
     const step = session.append('step/start', { turn: 1, step: 1 });
-    appendPluginRecord(session, accountHistoryRecord, {
-      phase: 'assistant',
+    const assistantProof = {
+      phase: 'assistant' as const,
       anchor: step.seq,
       claims: {},
       disclosurePolicy: accountDisclosurePolicy,
@@ -508,7 +508,8 @@ it('restores current Brand history for an unselected human input and native comp
         replayed: false,
         history: [article],
       },
-    });
+    };
+    appendPluginRecord(session, accountHistoryRecord, assistantProof);
     const previous = session.append(
       'assistant/message',
       {
@@ -582,14 +583,15 @@ it('restores current Brand history for an unselected human input and native comp
       'dispatch',
     );
 
-    appendPluginRecord(session, accountHistoryRecord, {
-      phase: 'compaction',
+    const compactionProof = {
+      phase: 'compaction' as const,
       anchor: opening.seq,
       claims: {},
       disclosurePolicy: accountDisclosurePolicy,
-      protectedKinds: ['personal-memory'],
+      protectedKinds: ['personal-memory'] as const,
       brandMediaGrant: brandMediaHistoryGrants.get(compaction!.request),
-    });
+    };
+    appendPluginRecord(session, accountHistoryRecord, compactionProof);
     const checkpoint = createUserMessage({
       source: { kind: 'compact-checkpoint', compactionId },
       content: [{ type: 'text', text: 'Protected compacted article' }],

@@ -3183,12 +3183,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         reference.text,
         grant,
       ];
+      const proofMarkers = [...internalTypes, grant];
       const containsPrivate = (value: unknown, markers = privateMarkers) => {
-        const bytes = JSON.stringify(value);
+        const bytes = JSON.stringify(value) ?? '';
         return markers.some((marker) => bytes.includes(marker));
       };
       type RawRecords = {
-        records: Array<{
+        records: ReadonlyArray<{
           type: string;
           event: {
             type: string;
@@ -3236,14 +3237,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(
           containsPrivate(
             projected,
-            revoked
-              ? [...privateMarkers, ...internalTypes]
-              : [...internalTypes, grant],
+            revoked ? [...privateMarkers, ...internalTypes] : proofMarkers,
           ),
         ).toBe(false);
         return protectedBytes;
       }
-      async function readFollow() {
+      const readFollow = async () => {
         const previous = { scope, owner };
         scope = { ...scope, accountId: randomUUID() };
         owner = document(historyContext);
@@ -3298,7 +3297,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           peer.close();
           ({ scope, owner } = previous);
         }
-      }
+      };
       expect(observedNative.proof.proofs).toContainEqual(
         expect.objectContaining({
           brandMedia: {
