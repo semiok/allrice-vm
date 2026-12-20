@@ -388,7 +388,7 @@ async function runBrandHistoryTurn(input: {
           scopeId: pageIssue.scopeId,
           endpoint: 'session/events',
           args: {
-            request: { address: { kind: 'session', sessionId }, limit: 100 },
+            request: { address: { kind: 'session', sessionId } },
           },
         },
         signal,
