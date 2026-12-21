@@ -6143,15 +6143,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           }
           async function holdBrandPanelOpening(employeeId: string) {
-            const requested = Promise.withResolvers<void>();
+            const requested = Promise.withResolvers<PlaywrightRequest>();
             const release = Promise.withResolvers<void>();
             const events = (url: URL) =>
               url.pathname ===
               `/api/v1/d-entry/panels/${employeeId}/brand-media/workspace/events`;
             const hold = async (route: Route) => {
-              if (!route.request().headers()['x-allrice-expected-session-id'])
+              const request = route.request();
+              if (!request.headers()['x-allrice-expected-session-id'])
                 return route.fallback();
-              requested.resolve();
+              requested.resolve(request);
               await release.promise;
               await route.fallback().catch(() => {});
             };
@@ -9445,6 +9446,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
               await waitForFocusedRoot(pendingB);
+              lastBrandCheckpoint = 'same-employee-brand-opening';
               await invalidateBrandPanelLease(pendingB.employeeInstanceId);
               const stableOpening = await holdBrandPanelOpening(
                 pendingB.employeeInstanceId,
@@ -9458,7 +9460,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               try {
                 await openDetails('数据分析');
                 await brandShortcut.click();
-                await waitForAccountFixture(
+                const authorityRequest = await waitForAccountFixture(
                   'the same employee opening with its current Host receipt',
                   stableOpening.requested,
                 );
@@ -9466,7 +9468,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(await brandWorkspace.isVisible()).toBe(false);
                 await draft.waitFor();
                 await stableOpening.release();
-                await brandWorkspace.waitFor();
+                // Start the panel wait after the held grant stream reaches the
+                // browser. The workspace may also need a fresh calendar read.
+                const authorityReply = await waitForAccountFixture(
+                  'the released BrandMedia authority stream',
+                  authorityRequest.response(),
+                  15_000,
+                );
+                expect(authorityReply?.status()).toBe(200);
+                expect(authorityReply?.headers()['content-type']).toMatch(
+                  /^text\/event-stream/,
+                );
+                await brandWorkspace.waitFor({ timeout: 20_000 });
                 expect(stableSelects).toBe(0);
                 await brandWorkspace
                   .getByRole('button', { name: '返回聊天' })
