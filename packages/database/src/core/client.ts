@@ -277,7 +277,7 @@ function shortReadStartupRecovery(options: Database['options']) {
   return createShortReadStartupRecovery(options, (endpoint) => {
     const index = endpoints.indexOf(endpoint);
     if (index === -1) return;
-    return withColdRetirementProbe({
+    const observerOptions = {
       ...options,
       host: [options.host[index]!],
       port: [options.port[index]!],
@@ -293,13 +293,15 @@ function shortReadStartupRecovery(options: Database['options']) {
       },
       onclose: undefined,
       onparameter: undefined,
+      onnotify: undefined,
       connection: {
         ...options.connection,
         application_name: 'allrice-short-read-observer',
         idle_session_timeout: 1_500,
         search_path: 'pg_catalog',
       },
-    });
+    };
+    return withColdRetirementProbe(observerOptions);
   });
 }
 
@@ -358,7 +360,7 @@ function createShortReadPool(
       startupFences,
       purpose,
       readerStartup,
-      recoverBackend: purpose ? undefined : shortReadStartupRecovery(options),
+      ...(!purpose && shortReadStartupRecovery(options)),
     },
   );
 }

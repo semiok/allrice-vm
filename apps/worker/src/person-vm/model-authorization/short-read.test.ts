@@ -88,7 +88,9 @@ it('leaves a full short-read queue without adding a retry outside the pool', asy
 it('retires a failed dial, cancels a new handshake, and fences reads while closing', async () => {
   const owner = new AbortController();
   const sockets = new Set<Socket>();
-  const server = createServer({ allowHalfOpen: true }, (socket) => {
+  // A reader can retire with FIN. The fixture must close its writable half
+  // after EOF so the socket's close event reflects that retirement.
+  const server = createServer((socket) => {
     sockets.add(socket);
     socket.on('error', () => {});
     socket.once('close', () => sockets.delete(socket));

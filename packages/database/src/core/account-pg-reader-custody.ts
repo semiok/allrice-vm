@@ -14,7 +14,10 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import type { PostgresStartupFence } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  type PostgresStartupFence,
+} from '@allrice/person-vm';
 import type postgres from 'postgres';
 import {
   childrenExited,
@@ -223,7 +226,7 @@ async function proveLocalRetirement(
 // for as long as that fence exists, with no roster entry or on-disk receipt.
 const observedStartups = new WeakMap<
   PostgresStartupFence,
-  Backend & Pick<Proof, 'server' | 'principal'>
+  Backend & Pick<Proof, 'server' | 'principal' | 'direct'>
 >();
 
 export function createShortReadStartupRecovery(
@@ -232,17 +235,32 @@ export function createShortReadStartupRecovery(
 ) {
   // At most one independent observer is live for this reader pool.
   let inspecting = Promise.resolve();
-  return (fence: PostgresStartupFence) => {
+  async function inspect(
+    fence: PostgresStartupFence,
+    signal: AbortSignal | undefined,
+    observeOnly: boolean,
+  ) {
     const probe = withEndpointProbe(fence.endpoint);
-    if (!probe) return Promise.resolve(false);
+    if (!probe || signal?.aborted) return false;
     const port =
       Number(/^\["127\.0\.0\.1",(\d+)\]$/.exec(fence.endpoint)?.[1]) ||
       undefined;
+    using link = createLinkedAbortSignal(signal ? [signal] : [], {
+      timeoutMs: 3_000,
+    });
+    const active = link.signal;
+    function localPostmaster(proof: Proof) {
+      if (fence.clientPort && port && proof.direct)
+        return sampleLocalPostmaster(port, proof.pid, active).catch(
+          () => undefined,
+        );
+    }
     const recovery = inspecting
       .then(async () => {
-        const active = AbortSignal.timeout(3_000);
+        active.throwIfAborted();
         return probe(active, async (query) => {
           const prior = observedStartups.get(fence);
+          if (observeOnly && prior) return true;
           const target = prior
             ? { backends: [prior], applicationName: fence.applicationName }
             : {
@@ -262,21 +280,30 @@ export function createShortReadStartupRecovery(
           const proof = await read();
           if (prior)
             return (
-              prior.server === proof.server &&
               prior.principal === proof.principal &&
-              proof.retired
+              proof.retired &&
+              (prior.server === proof.server ||
+                (prior.direct &&
+                  isRestartedPostmaster(prior.server, proof) &&
+                  !!(await localPostmaster(proof))))
             );
           if (isBackend(proof.tagged)) {
-            observedStartups.set(fence, {
+            const witness = {
               ...proof.tagged,
               server: proof.server,
               principal: proof.principal,
-            });
-            return false;
+              direct: false,
+            };
+            observedStartups.set(fence, witness);
+            // Verify the local listener on both sides of a restart. A
+            // forwarded localhost connection can also report a loopback address.
+            witness.direct = !!(await localPostmaster(proof));
+            return observeOnly;
           }
           // Absence from pg_stat_activity alone does not prove that an
           // out-of-process listener has finished forwarding startup.
           if (
+            observeOnly ||
             !fence.clientPort ||
             !proof.direct ||
             !proof.retired ||
@@ -289,7 +316,19 @@ export function createShortReadStartupRecovery(
       })
       .catch(() => false);
     inspecting = recovery.then(() => {});
-    return recovery;
+    return await recovery;
+  }
+  return {
+    observeBackend(fence: PostgresStartupFence, signal: AbortSignal) {
+      return inspect(fence, signal, true);
+    },
+    recoverBackend(
+      fence: PostgresStartupFence,
+      _confirmed?: string,
+      signal?: AbortSignal,
+    ) {
+      return inspect(fence, signal, false);
+    },
   };
 }
 
@@ -707,18 +746,24 @@ export function createAccountPgReaderCustody(
       const { server, principal, pid, started, retired } = row;
       return JSON.stringify({ server, principal, pid, started, retired });
     },
-    async recover(fence: PostgresStartupFence, confirmed?: string) {
+    async recover(
+      fence: PostgresStartupFence,
+      confirmed?: string,
+      signal?: AbortSignal,
+    ) {
       if (
         inspecting ||
         stopped.signal.aborted ||
+        signal?.aborted ||
         (!confirmed &&
           (!fence.clientPort || !port || process.platform !== 'darwin'))
       )
         return false;
-      const active = AbortSignal.any([
-        stopped.signal,
-        AbortSignal.timeout(3_000),
-      ]);
+      using link = createLinkedAbortSignal(
+        signal ? [stopped.signal, signal] : [stopped.signal],
+        { timeoutMs: 3_000 },
+      );
+      const active = link.signal;
       inspecting = true;
       try {
         if (!receipt) await ready(active);
