@@ -7,7 +7,10 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
 import * as PrincipalHost from '@allrice/d-entry-principal/host';
 import { TYPERT_REMOTE } from '@allrice/d-entry-principal/remote';
-import type { DEntryModelFollowCursor } from '@allrice/contracts';
+import type {
+  DEntryModelDisclosure,
+  DEntryModelFollowCursor,
+} from '@allrice/contracts';
 import type { DEntryScopeIssue } from '../src/types.js';
 import {
   hostFixture,
@@ -464,7 +467,7 @@ it('holds an ordinary native follow frame across a queued archive writer', async
 
   const followId = randomUUID();
   const scopeId = fixture.selected.scopeId;
-  const disclosure = {
+  const disclosure: DEntryModelDisclosure = {
     sourceNativeSessionId: root,
     proofs: [
       { teamGrantEpoch: randomUUID(), teamHistorySubjects: [randomUUID()] },
@@ -477,7 +480,7 @@ it('holds an ordinary native follow frame across a queued archive writer', async
       _value: unknown,
       _signal: AbortSignal,
       cursor?: DEntryModelFollowCursor,
-    ) => {
+    ): Promise<DEntryModelDisclosure | undefined> => {
       if (cursor) {
         expect(cursor.attempt).toBeUndefined();
         cursor.attempt = {
@@ -515,6 +518,44 @@ it('holds an ordinary native follow frame across a queued archive writer', async
     expect.any(AbortSignal),
     undefined,
   );
+  readModelDisclosure
+    .mockResolvedValueOnce({
+      sourceNativeSessionId: root,
+      proofs: [{ unconfirmed: true }],
+      projections: [[['title'], 0]],
+    })
+    .mockResolvedValueOnce(undefined);
+  projections
+    .mockResolvedValueOnce({
+      kind: 'sequenced',
+      asOfSeq: 71,
+      values: { title: 'Protected fallback' },
+    })
+    .mockResolvedValueOnce({
+      kind: 'sequenced',
+      asOfSeq: 72,
+      values: { title: 'User title' },
+    });
+  const readTitle = () =>
+    TYPERT_REMOTE.methods['allricePrincipal/invokeScoped'].invoke(
+      fixture.node.remote,
+      {
+        call: {
+          kind: 'page',
+          scopeId,
+          endpoint: 'session/projections',
+          args: { request: { sessionId: root } },
+        },
+      },
+    );
+  expect(await readTitle()).toMatchObject({
+    ok: true,
+    value: { value: { values: { title: null } } },
+  });
+  expect(await readTitle()).toMatchObject({
+    ok: true,
+    value: { value: { values: { title: 'User title' } } },
+  });
   const handle = TYPERT_REMOTE.methods['allricePrincipal/streamScoped'].invoke(
     fixture.node.remote,
     {
@@ -598,7 +639,7 @@ it('holds an ordinary native follow frame across a queued archive writer', async
     ok: true,
     value: { value: null },
   });
-  expect(projections).toHaveBeenCalledTimes(6);
+  expect(projections).toHaveBeenCalledTimes(8);
   await close(control, controlFrames);
 });
 

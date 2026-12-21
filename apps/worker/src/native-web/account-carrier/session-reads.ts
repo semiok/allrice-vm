@@ -27,6 +27,7 @@ import {
 
 import {
   catalogProjectionValues,
+  catalogSessionTitles,
   nativeSessionList,
   type NativeSessionRow,
   sameActivityParent,
@@ -334,6 +335,7 @@ export function createAccountSessionReads({
   ): Promise<{
     parents: ReadonlyMap<string, AccountRoot>;
     children: ReturnType<typeof subagentActivityRow>[];
+    titles: ReadonlyMap<string, string>;
     value: {
       items: Array<NativeSessionRow | ReturnType<typeof subagentActivityRow>>;
     };
@@ -397,6 +399,7 @@ export function createAccountSessionReads({
     const visible = new Map(
       latest.roots.map((root) => [root.nativeSessionId, root]),
     );
+    const titles = catalogSessionTitles(latest);
     const children = attached.filter((row) =>
       sameActivityParent(
         parents.get(row.parentSessionId),
@@ -406,6 +409,7 @@ export function createAccountSessionReads({
     return {
       parents: visible,
       children,
+      titles,
       value: {
         items: [
           ...items.flatMap((row) => {
@@ -417,7 +421,10 @@ export function createAccountSessionReads({
                     ...row,
                     projections: {
                       ...projections,
-                      values: catalogProjectionValues(projections.values),
+                      values: catalogProjectionValues(
+                        projections.values,
+                        titles.get(row.sessionId),
+                      ),
                     },
                   },
                 ]

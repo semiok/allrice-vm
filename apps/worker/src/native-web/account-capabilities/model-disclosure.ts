@@ -1025,7 +1025,11 @@ function historyIndex(
             event.data.source?.kind !== 'user' &&
             Boolean(
               proof?.some(
-                ({ returnFileProofIds }) => returnFileProofIds?.length,
+                ({ returnFileProofIds, materialHistory }) =>
+                  returnFileProofIds?.length ||
+                  materialHistory?.some(
+                    (source) => source.kind === 'quote' && source.derived,
+                  ),
               ),
             );
           titles.push({ seq: event.seq, protected: protectedTitle });

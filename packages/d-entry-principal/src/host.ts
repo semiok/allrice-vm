@@ -52,6 +52,7 @@ import {
   UuidSchema,
   dEntryMemberCancelRecord,
   isDEntryModelProjectionKey,
+  projectDEntryModelHistory,
   type DEntryIdentity,
   type DEntryMemberCancelRecord,
   type DEntryModelDisclosure,
@@ -2566,6 +2567,24 @@ class PrincipalService extends TypertRemoteService {
             active,
           );
           active.throwIfAborted();
+          if (modelDisclosure) {
+            const disclosure =
+              DEntryModelDisclosureSchema.parse(modelDisclosure);
+            const protectedTitles = disclosure.projections?.filter(
+              ([path, index]) =>
+                path[0] === 'title' && disclosure.proofs[index]?.unconfirmed,
+            );
+            // Title synchronization also reads this internal Page response.
+            // A protected fallback title must never reach the business catalog.
+            if (protectedTitles?.length)
+              encoded.value = z.json().parse(
+                projectDEntryModelHistory(
+                  encoded.value,
+                  { ...disclosure, projections: protectedTitles },
+                  disclosure.proofs.map((proof) => !proof.unconfirmed),
+                ),
+              );
+          }
         }
         return {
           kind: 'page',

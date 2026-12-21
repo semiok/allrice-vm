@@ -257,14 +257,37 @@ export function projectAccountJobRows(
   });
 }
 
-export function catalogProjectionValues<T extends object>(values: T) {
+export function catalogSessionTitles({
+  roots,
+  workspace,
+}: Pick<DEntryAccountDirectory, 'roots' | 'workspace'>) {
+  const titles = new Map(
+    workspace.sessions.map(({ id, title }) => [id, title]),
+  );
+  return new Map(
+    roots.flatMap(({ nativeSessionId, threadId }) => {
+      const title = titles.get(threadId);
+      return title ? [[nativeSessionId, title] as const] : [];
+    }),
+  );
+}
+
+export function catalogProjectionValues<T extends object>(
+  values: T,
+  title?: string,
+) {
   // A catalog can span multiple roots. The exact session's follow and
   // projection entry points carry the source proof for model-derived values.
   if (!dEntryModelProjectionKeys.some((key) => Object.hasOwn(values, key)))
     return values;
   const catalog = { ...values };
   for (const key of dEntryModelProjectionKeys)
-    Reflect.deleteProperty(catalog, key);
+    if (
+      key !== 'title' ||
+      title === undefined ||
+      Reflect.get(values, key) !== title
+    )
+      Reflect.deleteProperty(catalog, key);
   return catalog;
 }
 
@@ -273,7 +296,10 @@ export function catalogProjectionValues<T extends object>(values: T) {
 export function projectAccountCatalog(
   endpoint: string,
   value: unknown,
-  directory: Pick<DEntryAccountDirectory, 'roots'>,
+  directory: Pick<DEntryAccountDirectory, 'roots'> &
+    Partial<Pick<DEntryAccountDirectory, 'workspace'>> & {
+      titles?: ReadonlyMap<string, string>;
+    },
   usesManagedModel?: (sessionId: string) => boolean,
   delegationSessions?: ReadonlySet<string>,
   checkedModelBaseline = false,
@@ -320,10 +346,19 @@ export function projectAccountCatalog(
   const hasSession = (id: unknown) =>
     typeof id === 'string' && allowedSessions.has(id);
   const frame = jsonObject.parse(value);
-  function catalogProjections(projection: JsonValue) {
+  let titles = directory.titles;
+  function catalogProjections(projection: JsonValue, sessionId: unknown) {
     const block = jsonObject.parse(projection);
     const values = jsonObject.parse(block.values);
-    const catalog = catalogProjectionValues(values);
+    if (!titles && typeof values.title === 'string' && directory.workspace)
+      titles = catalogSessionTitles({
+        roots: directory.roots,
+        workspace: directory.workspace,
+      });
+    const catalog = catalogProjectionValues(
+      values,
+      typeof sessionId === 'string' ? titles?.get(sessionId) : undefined,
+    );
     if (catalog === values) return projection;
     return {
       ...block,
@@ -332,7 +367,10 @@ export function projectAccountCatalog(
   }
   function catalogRow(row: Record<string, JsonValue>) {
     return row.projections
-      ? { ...row, projections: catalogProjections(row.projections) }
+      ? {
+          ...row,
+          projections: catalogProjections(row.projections, row.sessionId),
+        }
       : row;
   }
   if (
@@ -392,7 +430,7 @@ export function projectAccountCatalog(
             .map(([id, raw]) => {
               const projection = checkedModelBaseline
                 ? raw
-                : catalogProjections(raw);
+                : catalogProjections(raw, id);
               if (!usesManagedModel?.(id)) return [id, projection];
               const snapshot = jsonObject.parse(projection);
               const values = jsonObject.parse(snapshot.values);

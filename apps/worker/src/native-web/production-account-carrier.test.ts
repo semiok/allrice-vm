@@ -1383,6 +1383,47 @@ describe('account browser directory', () => {
     ).toBeUndefined();
   });
 
+  it('keeps catalog titles only when the business directory confirms the same title', () => {
+    const id = root.nativeSessionId;
+    const directory = {
+      ...allowed,
+      titles: new Map([[id, 'Renamed in account']]),
+    };
+    const readTitle = (title: string) =>
+      projectAccountCatalog(
+        'session/list',
+        {
+          items: [
+            {
+              sessionId: id,
+              projections: { kind: 'sequenced', asOfSeq: 3, values: { title } },
+            },
+          ],
+        },
+        directory,
+      );
+    expect(readTitle('Renamed in account')).toEqual({
+      items: [
+        {
+          sessionId: id,
+          projections: {
+            kind: 'sequenced',
+            asOfSeq: 3,
+            values: { title: 'Renamed in account' },
+          },
+        },
+      ],
+    });
+    expect(readTitle('Protected fallback')).toEqual({
+      items: [
+        {
+          sessionId: id,
+          projections: { kind: 'sequenced', asOfSeq: 3, values: {} },
+        },
+      ],
+    });
+  });
+
   it('retains native model history while managed roots use the Worker selection', () => {
     const id = root.nativeSessionId;
     const lastUsed = {

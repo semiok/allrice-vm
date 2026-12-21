@@ -1877,7 +1877,10 @@ export function createProductionAccountCarrier(
                             projectAccountCatalog(
                               'session/list',
                               result.value,
-                              { roots: [...sidebar!.parents.values()] },
+                              {
+                                roots: [...sidebar!.parents.values()],
+                                titles: sidebar!.titles,
+                              },
                               undefined,
                               peers,
                             ),
@@ -1982,7 +1985,7 @@ export function createProductionAccountCarrier(
                             projectAccountCatalog(
                               'session/list',
                               result.value,
-                              { roots },
+                              { roots, titles: sidebar.titles },
                               undefined,
                               peers,
                             ),
