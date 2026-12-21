@@ -8,6 +8,7 @@ import {
 } from '@allrice/database/team-task-plugin';
 import {
   DEntryDelegationOriginSchema,
+  dEntryDelegatedFileRequestId,
   readDEntryAdmittedTeamIntent,
   readBuiltInDelegationEvidence,
   DEntryDelegationStatusSchema,
@@ -41,6 +42,7 @@ import {
   readDEntryDelegationRoots,
   readDEntryDelegatedArtifacts,
   pinDEntryReturnFileProofValidity,
+  readDEntryReturnFileProofValidity,
   recordDEntryDelegatedArtifactReferences,
   readDEntryEmployeeSessionOrigin,
   readPersonAutomationRoster,
@@ -363,7 +365,7 @@ export async function readAccountDelegationStatus(
         thread_id: string;
         request_id: string;
         native_message_id: string | null;
-        input: { delegation: unknown };
+        input: { delegation: unknown; returnFileProofIds?: unknown };
       }[]
     >`
         select q.id,q.state,q.native_session_id,q.workspace_id,q.employee_instance_id,
@@ -408,6 +410,20 @@ export async function readAccountDelegationStatus(
           ${forTeamReturn ? tx`` : tx`for share`}`;
       if (!thread) throw denied();
     }
+    const files = z
+      .array(z.uuid())
+      .optional()
+      .parse(row.input.returnFileProofIds);
+    if (files?.length)
+      await pinDEntryReturnFileProofValidity(
+        tx,
+        issuer.binding,
+        files,
+        () => {
+          throw denied();
+        },
+        !forTeamReturn,
+      );
     return row;
   }
   async function read() {
@@ -467,6 +483,7 @@ export type AccountDelegationStatuses = {
   statuses: DEntryDelegationStatus[];
   roots: DEntryDelegationReadRoot[];
   retryableIds?: string[];
+  fileSources?: ReadonlyMap<string, readonly string[]>;
 };
 
 export type AccountDelegationBatchItem = {
@@ -538,10 +555,12 @@ export async function readAccountDelegationStatuses(
           native_message_id: string | null;
           delegation: unknown;
           canHaveArtifacts: boolean;
+          returnFileProofIds: string[] | null;
         }[]
       >`select id,state,workspace_id,employee_instance_id,thread_id,native_session_id,
           request_id,native_message_id,input->'delegation' as delegation,
-          input ? 'teamReturnAuthorization' as "canHaveArtifacts"
+          input ? 'teamReturnAuthorization' as "canHaveArtifacts",
+          input->'returnFileProofIds' as "returnFileProofIds"
         from allrice_d_entry_task_queue q
         where id=any(${ids}::uuid[]) and source='delegation' and vm_id=${host.vmId}
           and organization_id=${host.organizationId} and person_id=${host.personId}
@@ -564,7 +583,7 @@ export async function readAccountDelegationStatuses(
         ],
         'status',
       );
-      return tasks.flatMap((task) => {
+      const current = tasks.flatMap((task) => {
         const issuer = roots.get(issuers.get(task.id)!);
         const recipient = roots.get(task.native_session_id);
         if (
@@ -580,6 +599,43 @@ export async function readAccountDelegationStatuses(
           return [];
         return [{ task, issuer, recipient }];
       });
+      const protectedRows = current.filter(
+        ({ task }) => task.returnFileProofIds?.length,
+      );
+      if (!protectedRows.length) return current;
+      const allowed = new Set<string>();
+      const issuersWithFiles = new Map<
+        DEntryDelegationReadRoot,
+        typeof protectedRows
+      >();
+      for (const row of protectedRows) {
+        const group = issuersWithFiles.get(row.issuer);
+        if (group) group.push(row);
+        else issuersWithFiles.set(row.issuer, [row]);
+      }
+      for (const [issuer, rows] of issuersWithFiles) {
+        const pins = new Set(
+          (
+            await readDEntryReturnFileProofValidity(
+              tx,
+              { ...host, ...issuer, parentNativeSessionId: null },
+              [
+                ...new Set(
+                  rows.flatMap(({ task }) => task.returnFileProofIds ?? []),
+                ),
+              ],
+            )
+          )
+            .filter(({ deadline }) => Date.now() < deadline)
+            .map(({ id }) => id),
+        );
+        for (const { task } of rows)
+          if (task.returnFileProofIds?.every((id) => pins.has(id)))
+            allowed.add(task.id);
+      }
+      return current.filter(
+        ({ task }) => !task.returnFileProofIds?.length || allowed.has(task.id),
+      );
     },
   );
   signal.throwIfAborted();
@@ -587,6 +643,7 @@ export async function readAccountDelegationStatuses(
   const cache = ports.cache;
   const statuses: DEntryDelegationStatus[] = [];
   const roots = new Map<string, DEntryDelegationReadRoot>();
+  const fileSources = new Map<string, string[]>();
   let firstRetry: { reason: unknown } | undefined;
   const retryableIds: string[] = [];
   type Row = (typeof rows)[number];
@@ -779,6 +836,12 @@ export async function readAccountDelegationStatuses(
     });
     roots.set(issuer.threadId, issuer);
     roots.set(recipient.threadId, recipient);
+    if (task.returnFileProofIds?.length) {
+      const previous = fileSources.get(issuer.threadId) ?? [];
+      fileSources.set(issuer.threadId, [
+        ...new Set([...previous, ...task.returnFileProofIds]),
+      ]);
+    }
     statuses.push(status);
   }
   if (!statuses.length) throw firstRetry ? firstRetry.reason : denied();
@@ -786,6 +849,7 @@ export async function readAccountDelegationStatuses(
     statuses,
     roots: [...roots.values()],
     ...(retryableIds.length && { retryableIds }),
+    ...(fileSources.size && { fileSources }),
   };
 }
 
@@ -841,7 +905,22 @@ export async function resolveAccountTeamReturn(
         allowedIds,
         'status',
       );
-      return { grantEpoch, roots };
+      const files = new Map(
+        (
+          await readDEntryReturnFileProofValidity(
+            tx,
+            { ...host, ...delivery, parentNativeSessionId: null },
+            [
+              ...new Set(
+                members.flatMap(
+                  ({ returnFileProofIds }) => returnFileProofIds ?? [],
+                ),
+              ),
+            ],
+          )
+        ).map(({ id, deadline }) => [id, deadline]),
+      );
+      return { grantEpoch, roots, files };
     },
     getDatabase(),
     { repeatableRead: true },
@@ -864,6 +943,9 @@ export async function resolveAccountTeamReturn(
     members.flatMap((member) => {
       const root = snapshot.roots.get(member.nativeSessionId);
       return root &&
+        (member.returnFileProofIds ?? []).every(
+          (id) => Date.now() < (snapshot.files.get(id) ?? -Infinity),
+        ) &&
         root.workspaceId === member.workspaceId &&
         root.employeeInstanceId === member.employeeInstanceId &&
         root.threadId === member.threadId
@@ -1096,11 +1178,15 @@ export function runAccountTeamDelegation(
         { ...issuer.context, workspaceId: target.workspaceId },
         target.workspaceId,
       );
-      const { requestId, operationId } = dEntryDelegationDeliveryIds(
+      const deliveryIds = dEntryDelegationDeliveryIds(
         issuer.proof.runId,
         target.employeeInstanceId,
         request.instructions,
       );
+      const { operationId } = deliveryIds;
+      const requestId = input.history?.returnFileProofIds?.length
+        ? dEntryDelegatedFileRequestId(operationId)
+        : deliveryIds.requestId;
       // Both callers have pinned the VM and Host before touching the sender's
       // running Queue row. Pin the original grant in the transaction that writes.
       const lockSender = async (
@@ -1165,7 +1251,7 @@ export function runAccountTeamDelegation(
             ...(input.history?.returnFileProofIds?.length && {
               returnFileProofIds: [
                 ...new Set(input.history.returnFileProofIds),
-              ],
+              ].sort(),
             }),
             teamReturnAuthorization: {
               grantEpoch: input.grantEpoch,
@@ -1190,6 +1276,7 @@ export function runAccountTeamDelegation(
             signal,
           });
           assertCurrent();
+          return assertCurrent;
         },
       );
       return { delegationId: task.id, state: task.state };

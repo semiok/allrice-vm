@@ -73,6 +73,7 @@ import {
   DEntryGoalMutationSchema,
   DEntryGoalScopeSchema,
   dEntryAdmittedTeamIntentKey,
+  dEntryDelegatedFileProofId,
   employeeSkillAuthorRef,
   employeeSkillAuthorTool,
   encodeEmployeeFileMention,
@@ -127,6 +128,7 @@ import {
   readDEntryBacklogWakeBatch,
   readDEntryTeamReturns,
   readDEntryDelegatedArtifacts,
+  readDEntryEmployeeSessionOrigin,
   recordDEntryDelegatedArtifactReferences,
   readDEntryAccountModelPool,
   requireEmployeePanelsAccess,
@@ -20893,6 +20895,147 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         grant.assertFileSources?.();
       });
     await verifyOffer();
+    const memberReceipt = acceptance(dispatch);
+    expect(await queue.accepted(host, dispatch, memberReceipt)).toBe(true);
+    const receiver = (
+      await db.begin((tx) =>
+        readDEntryEmployeeSessionOrigin(
+          { ...host, nativeSessionId: dispatch.nativeSessionId },
+          tx,
+        ),
+      )
+    )?.binding;
+    const forwarded = dEntryDelegatedFileProofId(dispatch.requestId);
+    if (!receiver || !forwarded) throw Error('Missing forwarded root or proof');
+    const recipientModel = await modelInbox(
+      { ...f, sessionNative: sessions },
+      receiver,
+      {
+        active,
+        accepted: { requestId: dispatch.requestId, receipt: memberReceipt },
+        history: { returnFileProofIds: [forwarded] },
+      },
+    );
+    expect(recipientModel.admission.returnFileProofIds).toEqual([forwarded]);
+    expect(recipientModel.admission.requiresCompleteModelRequest).toBe(true);
+    const message = createUserMessage({
+      source: {
+        kind: 'user',
+        rpcId: dispatch.requestId as SessionRequestId,
+        principal: { kind: 'allrice-d-entry', scopeId: randomUUID() },
+      },
+      content: [{ type: 'text', text: '核对已披露的交付物' }],
+    });
+    const ctx = new Context();
+    test.onTestFinished(() => ctx.fiber.dispose());
+    await ctx.plugin(SessionStore);
+    ctx.provide('tokenMeter', { estimateMessage: () => 1 });
+    const history = installModelDisclosureHistory(ctx, z, {
+      appendPluginRecord,
+      pluginRecordOf,
+    });
+    const sessionId = SessionId(receiver.nativeSessionId);
+    const native = await createFixtureSession(ctx, sessionId, {});
+    native.append('turn/start', { turn: 1 });
+    const frame = {
+      event: native.append('user/message', message, { surfaceOp: 'append' }),
+    };
+    const disclosure = await history.read(sessionId, frame, active);
+    if (!disclosure) throw Error('Missing native forwarding disclosure');
+    expect(disclosure.proofs[disclosure.frame!]?.returnFileProofIds).toEqual([
+      forwarded,
+    ]);
+    const gateway = await openModelInboxGateway(
+      recipientModel,
+      undefined,
+      undefined,
+      { messages: [message] },
+    );
+    try {
+      await gateway.run(false, active);
+      expect(Buffer.concat(gateway.body).toString()).toContain(
+        '核对已披露的交付物',
+      );
+    } finally {
+      await gateway.close();
+    }
+    const historyVerdict = async (expireAfterPin?: Date) =>
+      db.begin(async (tx) => {
+        const check = await lockDEntryModelDisclosure(
+          tx,
+          host,
+          f.context.sessionId!,
+          receiver,
+          { ...disclosure, proofs: [...disclosure.proofs, {}] },
+          active,
+          Infinity,
+        );
+        expect(check()).toEqual([true, true]);
+        if (expireAfterPin) {
+          vi.useFakeTimers({ toFake: ['Date'] });
+          vi.setSystemTime(expireAfterPin);
+          try {
+            expect(
+              JSON.stringify(
+                projectDEntryModelHistory(
+                  frame,
+                  disclosure,
+                  check().slice(0, -1),
+                ),
+              ),
+            ).not.toContain('核对已披露的交付物');
+            return check();
+          } finally {
+            vi.useRealTimers();
+          }
+        }
+        return check();
+      });
+    const expires = new Date(Date.now() + 120_000);
+    await db`update allrice_storage_objects set retention_until=${expires} where id=${file}`;
+    expect(await historyVerdict(expires)).toEqual([false, true]);
+    await db.begin(async (tx) => {
+      const check = await recipientModel.admission.lockPluginModelDispatch!(
+        active,
+        tx,
+      );
+      expect(check).toBeTypeOf('function');
+      check!();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(expires.getTime());
+      try {
+        expect(check).toThrow();
+      } finally {
+        clock.mockRestore();
+      }
+    });
+    const originalDebug = db.options.debug;
+    const clock = vi.spyOn(Date, 'now');
+    const deliverTerminal = vi.fn(async () => {});
+    let crossedDeadline = false;
+    db.options.debug = (_connection, sql) => {
+      // The delivery transaction restores its SQL budget after the last
+      // source read. Move only the process clock across retention at that edge.
+      if (
+        sql.includes("set_config('transaction_timeout'") &&
+        sql.includes("set_config('lock_timeout', '500ms', true)")
+      ) {
+        crossedDeadline = true;
+        clock.mockReturnValue(expires.getTime());
+      }
+    };
+    try {
+      await expect(
+        recipientModel.admission.withDelegationDelivery!(
+          active,
+          deliverTerminal,
+        ),
+      ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+      expect(crossedDeadline).toBe(true);
+      expect(deliverTerminal).not.toHaveBeenCalled();
+    } finally {
+      db.options.debug = originalDebug;
+      clock.mockRestore();
+    }
     await db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${file}`;
     await expect(verifyOffer()).rejects.toMatchObject({
       code: 'authorization_denied',

@@ -1,5 +1,8 @@
 import {
   decodeEmployeeFileMention,
+  dEntryDelegatedFileProofId,
+  dEntryDelegatedFileRequestId,
+  DEntryTeamReturnAuthorizationSchema,
   StorageObjectSchema,
   type DEntryEmployeeSessionBinding,
   type RequestContext,
@@ -18,6 +21,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { readDEntryDelegatedArtifacts } from './team-task/delegated-artifacts.ts';
 import { DataAccessError } from './data.ts';
 import { getDatabase, withDatabaseShortRead } from './core/client.ts';
+import {
+  currentDEntryDelegationEvidence,
+  lockDEntryTeamEmployees,
+  readDEntryActiveDelegationSessions,
+} from './d-entry-delegation.ts';
+import { matchesDEntryTeamAuthorization } from './team-task-plugin.ts';
 
 const queuedContent = z.object({
   request: z.object({
@@ -288,6 +297,144 @@ type DerivedFileScope = {
   workspaceId?: string | null;
 };
 
+type ReturnFileProof = {
+  id: string;
+  referenceId: string | null;
+  deadline: number;
+  derived: boolean;
+};
+
+/** The queued delegation is the receipt from the sender to the new root.
+ * Follow only its admitted file IDs, using the issuing root as their scope. */
+async function readForwardedReturnFileProofs(
+  tx: TransactionSql,
+  session: FileProofRoot | DEntryEmployeeSessionBinding,
+  ids: readonly string[],
+  lock: boolean,
+): Promise<ReturnFileProof[]> {
+  if (!ids.length) return [];
+  const { organizationId, personId, vmId } = session;
+  const rows = await tx<
+    {
+      requestId: string;
+      root: FileProofRoot;
+      authorization: unknown;
+      ids: unknown;
+      expiresAt: Date;
+    }[]
+  >`
+    select q.request_id as "requestId", q.input->'returnFileProofIds' as ids,
+      q.input->'teamReturnAuthorization' as authorization, login.expires_at as "expiresAt",
+      jsonb_build_object('organizationId',lead.organization_id,'personId',lead.person_id,
+        'vmId',lead.vm_id,'workspaceId',lead.workspace_id,'employeeInstanceId',lead.employee_instance_id,
+        'threadId',lead.thread_id,'nativeSessionId',lead.native_session_id,'parentNativeSessionId',null) as root
+    from allrice_d_entry_task_queue q
+    join allrice_d_entry_task_queue lead on lead.id=case
+        when pg_input_is_valid(q.input->'delegation'->>'runId','uuid')
+        then (q.input->'delegation'->>'runId')::uuid end
+      and lead.organization_id=q.organization_id and lead.person_id=q.person_id and lead.vm_id=q.vm_id
+      and lead.native_session_id=q.input->'delegation'->>'nativeSessionId' and lead.source='prompt'
+      and lead.login_session_id=q.login_session_id and lead.native_message_id is not null
+      and lead.position<q.position and lead.state<>'cancelled'
+    join allrice_sessions login on login.id=q.login_session_id and login.user_id=q.person_id
+      and login.revoked_at is null and login.expires_at>clock_timestamp()
+    join allrice_d_entry_employee_sessions issuer on issuer.native_session_id=lead.native_session_id
+      and issuer.organization_id=lead.organization_id and issuer.person_id=lead.person_id
+      and issuer.vm_id=lead.vm_id and issuer.workspace_id=lead.workspace_id
+      and issuer.employee_instance_id=lead.employee_instance_id and issuer.thread_id=lead.thread_id
+      and issuer.parent_native_session_id is null
+    join allrice_chat_sessions thread on thread.id=issuer.thread_id and thread.archived_at is null
+    where q.person_id=${personId} and q.organization_id=${organizationId} and q.vm_id=${vmId}
+      and q.workspace_id=${session.workspaceId} and q.thread_id=${session.threadId}
+      and q.employee_instance_id=${session.employeeInstanceId} and q.native_session_id=${session.nativeSessionId}
+      and q.source='delegation' and q.input->>'teamReturnToLead' is distinct from 'true'
+      and q.request_id=any(${ids.map(dEntryDelegatedFileRequestId)}::text[])
+      and q.input ? 'returnFileProofIds' and q.input ? 'teamReturnAuthorization'
+      and ((q.native_receipt_id is not null and q.native_message_id is not null
+        and q.state in ('running','succeeded','failed'))
+        ${lock ? tx`` : tx`or (q.state='dispatching' and q.native_attempt_id is not null)`})
+      and ${currentDEntryDelegationEvidence(tx, session)}
+    order by q.id ${lock ? tx`for share of login,lead,q,issuer,thread nowait` : tx``}`;
+  if (!rows.length) return [];
+  const pinned = lock
+    ? await lockDEntryTeamEmployees(
+        tx,
+        session,
+        [
+          session.employeeInstanceId,
+          ...rows.map(({ root }) => root.employeeInstanceId),
+        ],
+        AbortSignal.timeout(1_500),
+        true,
+      )
+    : undefined;
+  const { allowedIds } = await readDEntryActiveDelegationSessions(tx, session, [
+    session.nativeSessionId,
+    ...rows.map(({ root }) => root.nativeSessionId),
+  ]);
+  const allowed = new Set(allowedIds);
+  if (
+    !allowed.has(session.nativeSessionId) ||
+    (pinned &&
+      pinned.get(session.employeeInstanceId)?.workspaceId !==
+        session.workspaceId)
+  )
+    return [];
+  const result: ReturnFileProof[] = [];
+  const groups = new Map<string, (typeof rows)[number][]>();
+  for (const row of rows) {
+    const group = groups.get(row.root.nativeSessionId);
+    if (group) group.push(row);
+    else groups.set(row.root.nativeSessionId, [row]);
+  }
+  for (const group of groups.values()) {
+    const { root, authorization } = group[0]!;
+    const grant = DEntryTeamReturnAuthorizationSchema.safeParse(authorization);
+    if (
+      !grant.success ||
+      !allowed.has(root.nativeSessionId) ||
+      (pinned &&
+        pinned.get(root.employeeInstanceId)?.workspaceId !==
+          root.workspaceId) ||
+      !(await matchesDEntryTeamAuthorization(tx, root, grant.data, lock))
+    )
+      continue;
+    const candidates = group.flatMap((row) => {
+      const proofIds = z.array(UuidSchema).min(1).safeParse(row.ids);
+      const id = dEntryDelegatedFileProofId(row.requestId);
+      return id &&
+        proofIds.success &&
+        isDeepStrictEqual(row.authorization, authorization)
+        ? [{ id, ids: proofIds.data, deadline: row.expiresAt.getTime() }]
+        : [];
+    });
+    const proofs = new Map(
+      (
+        await readDEntryReturnFileProofValidity(
+          tx,
+          root,
+          [...new Set(candidates.flatMap(({ ids }) => ids))],
+          lock,
+        )
+      ).map(({ id, deadline }) => [id, deadline]),
+    );
+    for (const candidate of candidates) {
+      const deadline = Math.min(
+        candidate.deadline,
+        ...candidate.ids.map((id) => proofs.get(id) ?? -Infinity),
+      );
+      if (Date.now() < deadline)
+        result.push({
+          id: candidate.id,
+          referenceId: null,
+          deadline,
+          derived: true,
+        });
+    }
+  }
+  return result;
+}
+
 /** Check the exact backing relation and immutable object in one batch.
  * Team and skill lineage are checked independently by their existing fences. */
 export async function readDEntryReturnFileProofValidity(
@@ -295,7 +442,7 @@ export async function readDEntryReturnFileProofValidity(
   session: FileProofRoot | DEntryEmployeeSessionBinding,
   ids: readonly string[],
   lock = false,
-) {
+): Promise<ReturnFileProof[]> {
   if (!ids.length || session.parentNativeSessionId !== null) return [];
   const rows = await tx<
     {
@@ -382,40 +529,43 @@ export async function readDEntryReturnFileProofValidity(
     ),
     lock,
   );
-  return rows.flatMap<{
-    id: string;
-    referenceId: string | null;
-    deadline: number;
-    derived: boolean;
-  }>(({ id, referenceId, delegated, retentionUntil, derivedObjectId }) => {
-    if (referenceId === null) {
-      const upstream = derivedObjectId
-        ? inherited.allowed.get(derivedObjectId)
-        : undefined;
-      if (derivedObjectId && !upstream) return [];
+  const direct = rows.flatMap<ReturnFileProof>(
+    ({ id, referenceId, delegated, retentionUntil, derivedObjectId }) => {
+      if (referenceId === null) {
+        const upstream = derivedObjectId
+          ? inherited.allowed.get(derivedObjectId)
+          : undefined;
+        if (derivedObjectId && !upstream) return [];
+        return [
+          {
+            id,
+            referenceId,
+            deadline: Math.min(
+              upstream?.deadline ?? Infinity,
+              retentionUntil?.getTime() ?? Infinity,
+            ),
+            derived: Boolean(upstream),
+          },
+        ];
+      }
+      const source = byId.get(referenceId);
+      if (!source || !isDeepStrictEqual(delegated, source.evidence)) return [];
       return [
         {
           id,
           referenceId,
-          deadline: Math.min(
-            upstream?.deadline ?? Infinity,
-            retentionUntil?.getTime() ?? Infinity,
-          ),
-          derived: Boolean(upstream),
+          deadline: source.deadline,
+          derived: true,
         },
       ];
-    }
-    const source = byId.get(referenceId);
-    if (!source || !isDeepStrictEqual(delegated, source.evidence)) return [];
-    return [
-      {
-        id,
-        referenceId,
-        deadline: source.deadline,
-        derived: true,
-      },
-    ];
-  });
+    },
+  );
+  const forwarded = ids.filter((id) => id[14] === '8');
+  if (!forwarded.length) return direct;
+  return [
+    ...direct,
+    ...(await readForwardedReturnFileProofs(tx, session, forwarded, lock)),
+  ];
 }
 
 export async function pinDEntryReturnFileProofValidity(
@@ -694,7 +844,8 @@ export async function authorizeDEntryDerivedDownload(
     getDatabase(),
     { repeatableRead: true },
   );
-  check?.assertCurrent();
+  if (check && Date.now() >= check.deadline)
+    throw new DataAccessError('not_found');
   return Boolean(check);
 }
 

@@ -29,6 +29,7 @@ export type { AccountModelEvidenceReader } from './account-model-evidence.js';
 
 import {
   DEntryDelegationOriginSchema,
+  dEntryDelegatedFileProofId,
   DEntryGoalModelReceiptSchema,
   DEntryTeamReturnAuthorizationSchema,
   DEntryTeamReturnToolAuthoritySchema,
@@ -100,6 +101,7 @@ import {
   readAccountTeamReturnModelText,
 } from '../../native-web/account-team-return-authority.js';
 import { NativePromptReprepare } from '../../native-web/employee-session-authority.js';
+import { readAccountMemberDelegationGrant } from '../../native-web/account-host/tasks.js';
 import { sameManagedRecipient } from '../native-model-turn/managed-stream.js';
 import type {
   AccountModelAdmissionStage,
@@ -994,16 +996,28 @@ export function createProductionAccountModel(
       wanted.teamHistorySubjects?.length || wanted.teamHistoryReturns?.length,
     );
     const protectMaterialHistory = Boolean(materialHistory?.length);
+    const teamMemberTask =
+      task.source === 'delegation' &&
+      !teamReturnTask &&
+      task.input.teamReturnAuthorization !== undefined;
+    const forwardedFiles =
+      teamMemberTask && acceptedTask.input.returnFileProofIds !== undefined;
+    const forwardedProof = forwardedFiles
+      ? dEntryDelegatedFileProofId(acceptedTask.requestId)
+      : undefined;
+    if (
+      forwardedProof &&
+      kind !== 'session-title' &&
+      !wanted.returnFileProofIds?.includes(forwardedProof)
+    )
+      return denied();
     const protectedDisclosure =
       teamReturnTask !== null ||
       protectTeamHistory ||
       protectMaterialHistory ||
       capability !== undefined ||
+      forwardedFiles ||
       Boolean(wanted.returnFileProofIds?.length);
-    const teamMemberTask =
-      task.source === 'delegation' &&
-      !teamReturnTask &&
-      task.input.teamReturnAuthorization !== undefined;
     const assertSubagentGrant = createAccountSubagentModelCheck();
     async function assertPluginGrants(
       signal: AbortSignal,
@@ -1104,6 +1118,9 @@ export function createProductionAccountModel(
                   mutationVersion: pinned.teamMutationVersion,
                   signal: pinned.signal,
                 },
+            false,
+            undefined,
+            (check) => checks.push(check),
           );
           if (members && verifyTeamReturnHistory) {
             const { teamEpoch, runId } = accountTeamReturnHistoryProof(
@@ -1145,7 +1162,10 @@ export function createProductionAccountModel(
       currentMaterial?: readonly ModelSourceHistoryProof[],
     ) {
       const sourcesProtected = Boolean(
-        capability || materialHistory?.length || currentMaterial?.length,
+        capability ||
+        materialHistory?.length ||
+        currentMaterial?.length ||
+        wanted.returnFileProofIds?.length,
       );
       const allowSucceeded = allowSucceededTerminal && kind === 'session-title';
       const sources = currentMaterial
@@ -1293,7 +1313,10 @@ export function createProductionAccountModel(
                 };
               }
               await assertSkillContext(active, tx);
-              await assertReturnFileContext(tx);
+              const assertFilesCurrent = await assertReturnFileContext(
+                active,
+                tx,
+              );
               active.throwIfAborted();
               remainingMs();
               // A published frame's commit receipt has its original
@@ -1305,6 +1328,7 @@ export function createProductionAccountModel(
               assertCurrent?.();
               if (performance.now() >= deadline) return denied();
               remainingMs();
+              assertFilesCurrent?.();
               publish();
             }
           };
@@ -1417,16 +1441,33 @@ export function createProductionAccountModel(
     ) {
       await lockTaskAdmission(signal, tx, false);
     }
-    const assertReturnFileContext = (
+    async function assertReturnFileContext(
+      signal: AbortSignal,
       tx: BusinessTransaction,
       refuse = denied,
-    ) =>
-      assertReturnFileHistory(
+    ) {
+      const forwarded =
+        forwardedFiles && !forwardedProof
+          ? await readAccountMemberDelegationGrant(
+              tx,
+              key,
+              acceptedTask,
+              signal,
+              true,
+            )
+          : undefined;
+      const check = await assertReturnFileHistory(
         tx,
         root.binding,
         wanted.returnFileProofIds,
         refuse,
       );
+      if (!forwarded && !check) return;
+      return () => {
+        forwarded?.assertFileSources?.();
+        check?.();
+      };
+    }
     const assertSkillContext = (
       signal: AbortSignal,
       tx: BusinessTransaction,
@@ -1462,14 +1503,16 @@ export function createProductionAccountModel(
         await assertFirstWriteRecipient(signal, tx);
       // The Guest's catalog result is only a proposal. Compare it while
       // holding the relevant SQL locks through the existing socket gate.
-      if (phase === 'first-write') {
-        await assertSkillContext(signal, tx);
-        await assertReturnFileContext(tx);
-      }
-      if (!pinned) return assertCurrent;
+      if (phase === 'first-write') await assertSkillContext(signal, tx);
+      const assertFilesCurrent =
+        phase === 'first-write'
+          ? await assertReturnFileContext(signal, tx)
+          : undefined;
+      if (!pinned && !assertFilesCurrent) return assertCurrent;
       return () => {
-        pinned.signal.throwIfAborted();
+        pinned?.signal.throwIfAborted();
         assertCurrent?.();
+        assertFilesCurrent?.();
       };
     }
     async function lockAdmission(
@@ -1798,7 +1841,7 @@ export function createProductionAccountModel(
                   );
                 };
                 await assertSkillContext(active, tx, refuse);
-                await assertReturnFileContext(tx, refuse);
+                (await assertReturnFileContext(active, tx, refuse))?.();
                 guest.revoked.throwIfAborted();
                 taskRuntimeRevoked?.throwIfAborted();
               };
@@ -1842,8 +1885,14 @@ export function createProductionAccountModel(
         : undefined,
       ...capability?.nativeFlags,
       requiresCompleteModelRequest: Boolean(
-        protectMaterialHistory || capability?.requiresCompleteModelRequest,
+        protectMaterialHistory ||
+        capability?.requiresCompleteModelRequest ||
+        forwardedFiles ||
+        wanted.returnFileProofIds?.length,
       ),
+      ...(wanted.returnFileProofIds?.length && {
+        returnFileProofIds: wanted.returnFileProofIds,
+      }),
       session,
       root: root.binding,
       rootNativeSessionId: root.binding.nativeSessionId,

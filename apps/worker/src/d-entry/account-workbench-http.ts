@@ -1837,7 +1837,8 @@ export function createDEntryAccountWorkbenchHandlers(
           await publishJson(login, accountId, active, result.body, {
             ...result.authority,
             ...(result.authority.sources.some(
-              ({ delegatedArtifactIds }) => delegatedArtifactIds?.length,
+              ({ delegatedArtifactIds, returnFileProofIds }) =>
+                delegatedArtifactIds?.length || returnFileProofIds?.length,
             ) && { receiptKind: 'delegation' }),
             assertLive: result.assertCurrent,
           });

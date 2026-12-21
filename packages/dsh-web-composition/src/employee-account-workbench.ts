@@ -34,7 +34,6 @@ import {
   accountStartupSelectionSchema,
   type AccountStartupSelection,
   type DEntrySelectionInput,
-  type DEntryDelegationStatus,
   type DEntryDelegationTeam,
   type DEntryAccountWorkbenchRoot,
   type AccountTeamAccess,
@@ -42,6 +41,7 @@ import {
   type AccountDraftModelCatalogInput,
   type DEntryDraftModel,
 } from '@allrice/contracts';
+import type { DelegationReader } from './employee-delegation-card';
 import {
   employeeChoice,
   employeeChoices,
@@ -363,10 +363,7 @@ export interface EmployeeAccountWorkbenchPort {
       focused?: true;
     },
   ): Promise<BrandMediaOpeningSeed>;
-  readDelegation?(
-    id: string,
-    signal: AbortSignal,
-  ): Promise<DEntryDelegationStatus>;
+  readDelegation?: DelegationReader;
   retainTeamHistory?(
     source: DEntryAccountWorkbenchRoot,
     nativeSessionId: string,

@@ -10,7 +10,7 @@ import {
 } from '@allrice/contracts';
 import { lockBrandMediaModelDisclosure } from './brand-media/server-wiring.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
-import { readDEntryReturnFileProofs } from './d-entry-operation-files.ts';
+import { readDEntryReturnFileProofValidity } from './d-entry-operation-files.ts';
 import { readDEntryMaterialHistory } from './d-entry-material-history.ts';
 import { readDEntryTeamEpoch } from './team-task-plugin.ts';
 import { DataAccessError } from './data.ts';
@@ -38,7 +38,11 @@ type HistoricalMember = Omit<
   DEntryTeamReturn['members'][number],
   'description'
 >;
-type HistoryAuthority = { deadline: number; loginSessionId: string };
+type HistoryAuthority = {
+  deadline: number;
+  loginSessionId: string;
+  fileDeadline: number;
+};
 const disclosedMemberIds = z.array(z.uuid());
 
 async function readHistoricalReturns(
@@ -141,7 +145,8 @@ async function readHistoricalReturns(
       select id, workspace_id as "workspaceId", employee_instance_id as "employeeInstanceId",
         thread_id as "threadId", native_session_id as "nativeSessionId", state,
         login_session_id as "loginSessionId", input->'delegation'->>'runId' as "runId",
-        input->'teamReturnAuthorization' as authorization
+        input->'teamReturnAuthorization' as authorization,
+        input->'returnFileProofIds' as "returnFileProofIds"
       from allrice_d_entry_task_queue
       where id=any(${memberIds}::uuid[]) and person_id=${host.personId}
         and organization_id=${host.organizationId} and vm_id=${host.vmId}
@@ -319,13 +324,39 @@ export async function pinDEntryHistoricalTeamAuthority(
     candidates.flatMap(({ members }) => members),
     signal,
   );
+  const fileDeadlines = new Map(
+    (
+      await readDEntryReturnFileProofValidity(
+        tx,
+        root,
+        [
+          ...new Set(
+            candidates.flatMap(({ members }) =>
+              members.flatMap(
+                ({ returnFileProofIds }) => returnFileProofIds ?? [],
+              ),
+            ),
+          ),
+        ],
+        true,
+      )
+    ).map(({ id, deadline }) => [id, deadline]),
+  );
   const authorized = new Map<DEntryTeamHistoryProof, HistoryAuthority>();
   const frozen = new Set<DEntryTeamHistoryProof>();
   for (const { report, members, deadline, loginSessionId } of candidates) {
     const verdicts = members.map(({ id }) => decisions.get(id));
     if (verdicts.includes(undefined)) continue;
+    const fileDeadline = Math.min(
+      ...members.flatMap(({ returnFileProofIds }) =>
+        (returnFileProofIds ?? []).map(
+          (id) => fileDeadlines.get(id) ?? -Infinity,
+        ),
+      ),
+    );
+    if (Date.now() >= fileDeadline) continue;
     if (verdicts.includes('frozen')) frozen.add(report);
-    else authorized.set(report, { deadline, loginSessionId });
+    else authorized.set(report, { deadline, loginSessionId, fileDeadline });
   }
   signal.throwIfAborted();
   return {
@@ -462,8 +493,10 @@ export async function lockDEntryModelDisclosure(
       applicable.flatMap(({ returnFileProofIds }) => returnFileProofIds ?? []),
     ),
   ];
-  const currentFiles = new Set(
-    await readDEntryReturnFileProofs(tx, root, files, true),
+  const currentFiles = new Map(
+    (await readDEntryReturnFileProofValidity(tx, root, files, true)).map(
+      ({ id, deadline }) => [id, deadline],
+    ),
   );
   const materialHistory = [
     ...new Map(
@@ -509,6 +542,7 @@ export async function lockDEntryModelDisclosure(
 
   return () => {
     const now = performance.now();
+    const wallTime = Date.now();
     const loginCurrent =
       team?.currentLoginDeadline === undefined ||
       now < team.currentLoginDeadline;
@@ -522,10 +556,14 @@ export async function lockDEntryModelDisclosure(
         (proof.teamHistorySubjects ?? []).every(
           (id) => currentSubjects.has(id) && !team?.frozenSubjects.has(id),
         ) &&
-        (proof.teamHistoryReturns ?? []).every((report) =>
-          team?.authorized.has(report),
+        (proof.teamHistoryReturns ?? []).every(
+          (report) =>
+            wallTime <
+            (team?.authorized.get(report)?.fileDeadline ?? -Infinity),
         ) &&
-        (proof.returnFileProofIds ?? []).every((id) => currentFiles.has(id)) &&
+        (proof.returnFileProofIds ?? []).every(
+          (id) => wallTime < (currentFiles.get(id) ?? -Infinity),
+        ) &&
         (proof.materialHistory ?? []).every((pin) => materials?.allows(pin)) &&
         (!proof.brandMedia || brand?.(proof.brandMedia) === true),
     );

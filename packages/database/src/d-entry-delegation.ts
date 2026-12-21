@@ -1061,7 +1061,8 @@ export async function readDEntryDelegationTeamMembers(
             )`
           : tx`false`
       } as "canCancel",
-      left(coalesce(q.input->'request'->'content'->0->>'text',''),1000) as description
+      left(case when q.input ? 'returnFileProofIds' then ''
+        else coalesce(q.input->'request'->'content'->0->>'text','') end,1000) as description
     from allrice_d_entry_task_queue q
     join allrice_d_entry_employee_sessions n on n.thread_id=q.thread_id
       and n.native_session_id=q.native_session_id and n.vm_id=q.vm_id

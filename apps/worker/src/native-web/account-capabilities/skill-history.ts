@@ -1,4 +1,5 @@
 import { isTeamReturnVocationalToolName } from '../account-delegation-wire.js';
+import { dEntryDelegatedFilePromptProof } from './model-disclosure-wire.js';
 import type { Session } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -927,8 +928,11 @@ function indexSkillHistory(
             );
             break;
           }
-          case 'user':
+          case 'user': {
+            const proof = dEntryDelegatedFilePromptProof(source);
+            if (proof) attach(message.id, [returnFileHistoryPrefix + proof]);
             break;
+          }
           case 'user-question-reply':
             // The answer packet also contains the model's original questions.
             attach(message.id, questions.get(source.callId) ?? fallback());

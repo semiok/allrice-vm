@@ -175,7 +175,9 @@ async function readPublishedData(
     previous.version_id,
   );
   if (tool === 'workspace.export.create')
-    await lockExportParentSources(tx, authority, artifact.object.id);
+    (
+      await lockExportParentSources(tx, authority, artifact.object.id)
+    )?.assertCurrent();
   return artifact;
 }
 
@@ -368,11 +370,16 @@ export async function readDEntryWorkspaceExportRecovery(
   const original = candidates[published.position]!;
   if (published.request_digest !== keys[published.position]!.requestDigest)
     throw new RuntimePolicyError('d_entry_export_replay_conflict');
-  await lockExportParentSources(tx, authority, published.object_id);
+  const sources = await lockExportParentSources(
+    tx,
+    authority,
+    published.object_id,
+  );
   await appendWorkspaceExportReceipts(tx, authority, [
     { witness: original, state: 'pending' },
     { witness: original, state: 'readback' },
   ]);
+  sources?.assertCurrent();
   return original;
 }
 
@@ -476,20 +483,30 @@ export async function stageDEntryNativeData(
       authority,
       tool,
       async () => {
+        let assertFilesCurrent: (() => void) | undefined;
         if (isExport) {
           const previous = await readPublishedData(tx, authority, tool);
           if (previous) return previous;
           const { content } = contents[0]!;
-          await lockDEntryWorkspaceExportFileSources(
+          const sources = await lockDEntryWorkspaceExportFileSources(
             tx,
             authority.runId,
             authority.claim,
           );
           await exportParent(tx, authority, content, false);
-          await lockExportParentSources(tx, authority, content.parentObjectId);
+          const parent = await lockExportParentSources(
+            tx,
+            authority,
+            content.parentObjectId,
+          );
+          assertFilesCurrent = () => {
+            sources?.assertCurrent();
+            parent?.assertCurrent();
+          };
         }
         for (const { object } of outputs)
           await reserveDEntryToolStorage(tx, object);
+        assertFilesCurrent?.();
       },
       true,
     );

@@ -480,7 +480,7 @@ export async function assertPinnedBrandMediaSources(
     checked.add(exact);
     const row = plainUploads.get(file.objectId);
     const policy = policies.get(file.objectId);
-    const fileName = policy?.policy.file_name;
+    const fileName = policy?.policy?.file_name;
     if (row) {
       if (policy?.canRead === false) {
         // Preserve the ordinary file reader's denial audit and public status.

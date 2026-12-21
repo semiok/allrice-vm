@@ -124,7 +124,7 @@ export async function recordDEntryWorkspaceExportFileSources(
             )`
         ).map(({ id }) => id)
       : []);
-  const { proofs, assertCurrent } = await pinDEntryReturnFileProofValidity(
+  const { assertCurrent } = await pinDEntryReturnFileProofValidity(
     tx,
     session,
     ids,
@@ -132,17 +132,14 @@ export async function recordDEntryWorkspaceExportFileSources(
       throw denied();
     },
   );
-  const delegatedProofs = proofs
-    .filter(({ derived }) => derived)
-    .map(({ id }) => id)
-    .sort();
+  const fileProofs = [...new Set(ids)].sort();
   if (recorded) {
-    if (JSON.stringify(recorded) !== JSON.stringify(delegatedProofs))
+    if (JSON.stringify(recorded) !== JSON.stringify(fileProofs))
       throw new RuntimePolicyError('d_entry_export_replay_conflict');
     assertCurrent();
     return;
   }
-  if (!delegatedProofs.length) return;
+  if (!fileProofs.length) return;
   assertCurrent();
   await tx`
     insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
@@ -154,9 +151,10 @@ export async function recordDEntryWorkspaceExportFileSources(
         argumentsDigest,
         threadId: session.threadId,
         nativeSessionId: session.nativeSessionId,
-        returnFileProofIds: delegatedProofs,
+        returnFileProofIds: fileProofs,
       })}
     from allrice_run_events where run_id=${runId}`;
+  assertCurrent();
 }
 
 /** Called under the same transaction as reservation or final publication. */

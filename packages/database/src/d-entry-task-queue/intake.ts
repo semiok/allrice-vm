@@ -495,7 +495,7 @@ export function createIntakeMethods(
       requestId: string,
     ) => Promise<{
       loginSessionId: string | null;
-      recheckIssuer?: () => Promise<void>;
+      recheckIssuer?: () => Promise<void | (() => void)>;
     }>,
     signal: AbortSignal,
     teamReturn?: { host: DEntryTaskHost; builtInLeadId?: string },
@@ -591,9 +591,10 @@ export function createIntakeMethods(
       const stored =
         source === 'prompt' && !draft ? await priorPrompt() : undefined;
       if (stored) return stored;
+      let assertIssuerCurrent: void | (() => void) = undefined;
       if (recheckIssuer) {
         if ((await lockQuota(tx, binding.personId)) === null) return deny();
-        await recheckIssuer();
+        assertIssuerCurrent = await recheckIssuer();
       } else {
         await tx`insert into allrice_d_entry_task_quotas(person_id)
           values (${binding.personId}) on conflict (person_id) do nothing`;
@@ -758,6 +759,7 @@ export function createIntakeMethods(
           kind: 'ready',
           taskId: inserted.id,
         });
+        assertIssuerCurrent?.();
         return inserted;
       }
       if (source === 'prompt') {
@@ -776,6 +778,7 @@ export function createIntakeMethods(
               : tx`input=${tx.json(admittedInput)}`
           }`;
       if (!prior) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
+      assertIssuerCurrent?.();
       return prior;
     });
   }
@@ -885,7 +888,7 @@ export function createIntakeMethods(
       authorizeIssuer?: (
         tx: TransactionSql,
         issuer: DEntryEmployeeSessionBinding,
-      ) => Promise<void>,
+      ) => Promise<void | (() => void)>,
     ) {
       const origin = DEntryDelegationOriginSchema.parse(input.input.delegation);
       return enqueue(
@@ -919,7 +922,7 @@ export function createIntakeMethods(
               await issuer.lockQueue();
               // Historical Team proofs can take other Queue row locks too.
               // They run under the same bounded Quota -> Queue order.
-              await authorizeIssuer?.(tx, issuer.binding);
+              return authorizeIssuer?.(tx, issuer.binding);
             },
           };
         },

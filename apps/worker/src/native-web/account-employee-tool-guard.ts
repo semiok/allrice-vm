@@ -1854,9 +1854,42 @@ export function installAccountEmployeeToolGuard(
         );
         const source = journal.message(assistant?.id);
         if (source === false) throw Error(unavailable);
-        if (!source) return dispatch();
+        // Read the disclosure of the committed assistant that owns this
+        // call. The Team journal alone does not include file provenance.
+        const args = exec.arguments;
+        const readDisclosure = options.readRelayModelDisclosure;
+        const writing =
+          args &&
+          typeof args === 'object' &&
+          'operation' in args &&
+          args.operation === 'delegate';
+        const assistantRecord =
+          readDisclosure && committed && writing
+            ? access.agent.session
+                .snapshotEvents()
+                .findLast(
+                  (event) =>
+                    event.type === 'assistant/message' &&
+                    event.data.message.id === committed.id,
+                )
+            : undefined;
+        if (writing && readDisclosure && !assistantRecord)
+          throw Error(unavailable);
+        const disclosure = assistantRecord
+          ? readDisclosure?.(access.agent.session, assistantRecord.seq)
+          : undefined;
+        if (disclosure?.unconfirmed) throw Error(unavailable);
+        const fileProofs = disclosure?.returnFileProofIds;
+        if (!source && !fileProofs?.length) return dispatch();
         return accountTeamToolHistory.run(
-          { agent: access.agent, callId: exec.callId, source },
+          {
+            agent: access.agent,
+            callId: exec.callId,
+            source: {
+              ...source,
+              ...(fileProofs?.length && { returnFileProofIds: fileProofs }),
+            },
+          },
           dispatch,
         );
       };

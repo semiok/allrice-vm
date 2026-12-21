@@ -10,6 +10,7 @@ import { DataAccessError } from '../data.ts';
 import {
   delegatedExportRequestSuffix,
   readDEntryDerivedFileAuthorities,
+  readDEntryReturnFileProofValidity,
 } from '../d-entry-operation-files.ts';
 import {
   currentDEntryDelegationEvidence,
@@ -250,6 +251,7 @@ type ArtifactRow = {
   mediaType: string;
   retentionUntil: Date | null;
   derived: boolean;
+  forwardedFileProofIds: string[] | null;
 };
 
 function readArtifactRows(
@@ -363,6 +365,7 @@ function readArtifactRows(
       v.file_name as "fileName",v.format,
       o.object_key as key,o.size_bytes as "sizeBytes",o.media_type as "mediaType",
       o.retention_until as "retentionUntil",
+      q.input->'returnFileProofIds' as "forwardedFileProofIds",
       a.request_id like ${'d-entry-data:%' + delegatedExportRequestSuffix} as derived
     from refs ref
     join disclosures disclosed on (disclosed.issuer).id=ref.run_id and (disclosed.member).id=ref.member_id
@@ -414,7 +417,13 @@ export function readDEntryDelegatedArtifacts(
   lookup: Lookup,
   options: ReadOptions = {},
 ) {
-  return resolveDelegatedArtifacts(tx, recipient, lookup, options);
+  return resolveDelegatedArtifacts(
+    tx,
+    recipient,
+    lookup,
+    options.lock,
+    options,
+  );
 }
 
 /** The existing dispatch fence is held. Use this only to trim the report
@@ -430,7 +439,8 @@ export function readDEntryDelegatedArtifactOffer(
     tx,
     recipient,
     { referenceIds: ids },
-    { ...options, lock: true },
+    true,
+    options,
     offer,
   );
 }
@@ -439,7 +449,8 @@ async function resolveDelegatedArtifacts(
   tx: TransactionSql,
   recipient: Recipient,
   lookup: Lookup,
-  { loginSessionId, lock, signal, pinnedEmployees }: ReadOptions,
+  lock: boolean | undefined,
+  { loginSessionId, signal, pinnedEmployees }: Omit<ReadOptions, 'lock'>,
   offer?: ReturnOffer,
 ): Promise<AuthorizedDelegatedArtifact[]> {
   if (!(lookup.referenceIds ?? lookup.memberTaskIds).length) return [];
@@ -528,11 +539,30 @@ async function resolveDelegatedArtifacts(
     ),
     lock,
   );
+  const forwarded = new Map(
+    (
+      await readDEntryReturnFileProofValidity(
+        tx,
+        { ...recipient, parentNativeSessionId: null },
+        [
+          ...new Set(
+            rows.flatMap(
+              ({ forwardedFileProofIds }) => forwardedFileProofIds ?? [],
+            ),
+          ),
+        ],
+        lock,
+      )
+    ).map(({ id, deadline }) => [id, deadline]),
+  );
   const result = [];
   for (const row of rows) {
     const { evidence: binding } = row;
     const deadline = Math.min(
       row.retentionUntil?.getTime() ?? Infinity,
+      ...(row.forwardedFileProofIds ?? []).map(
+        (id) => forwarded.get(id) ?? -Infinity,
+      ),
       row.derived
         ? (inherited.allowed.get(binding.objectId)?.deadline ?? -Infinity)
         : Infinity,

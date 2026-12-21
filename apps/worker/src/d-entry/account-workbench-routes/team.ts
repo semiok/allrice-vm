@@ -151,7 +151,7 @@ export async function prepareTeamReply(
         (delegatedArtifacts ?? []).map(({ id }) => id),
     );
     if (
-      referenceIds.length &&
+      (referenceIds.length || result.fileSources?.size) &&
       (!publishes || !selected?.threadId || !selected.nativeSessionId)
     )
       throw denied();
@@ -159,6 +159,9 @@ export async function prepareTeamReply(
       ({ workspaceId, ...root }) => ({
         ...root,
         delegationWorkspaceId: workspaceId,
+        ...(result.fileSources?.get(root.threadId) && {
+          returnFileProofIds: [...result.fileSources.get(root.threadId)!],
+        }),
         ...(referenceIds.length &&
           root.threadId === selected?.threadId && {
             delegatedArtifactIds: referenceIds,

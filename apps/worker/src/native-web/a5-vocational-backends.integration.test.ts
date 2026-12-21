@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   BrowserProfileSchema,
+  brandMediaRelease,
   encodeEmployeeFileMention,
   vocationalManagedTools,
   BrowserObservationSchema,
@@ -20,9 +21,9 @@ import {
   type BrowserObservation,
   cloudPlatform,
   cloudToolchainImageV1,
-  type StorageObject,
 } from '@allrice/contracts';
 import {
+  addEmployeeInstanceModule,
   authenticateSession,
   authorizeDEntryAccountPreviewTransaction,
   authorizeDEntryDerivedDownload,
@@ -67,6 +68,7 @@ import {
   readDEntryRunInputFile,
   readDEntryVocationalDocumentFile,
   readDEntryDelegatedArtifacts,
+  readAccountBrandMediaGrant,
   readDEntryReturnFileProofs,
   pinDEntryReturnFileProofValidity,
   readSkillDispatchFence,
@@ -82,6 +84,8 @@ import {
   type DEntryTaskClaim,
   type DEntryDataAction,
 } from '@allrice/database';
+import { listPersonalEmployeeMemories } from '../../../../packages/database/src/employee-memory-management.ts';
+import { insertEmployeeMemoryPair } from '../../../../packages/database/src/workspace/employee-memory-mutation.ts';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import { LocalStorageAdapter } from '@allrice/storage';
 import { Document, Packer, Paragraph } from 'docx';
@@ -1844,12 +1848,20 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   realBegin,
                   db,
                   options,
-                )) as StorageObject;
-                expect(current).toMatchObject({
+                )) as Awaited<
+                  ReturnType<typeof readDEntryVocationalDocumentFile>
+                >;
+                expect(current.object).toMatchObject({
                   id: word.objectId,
                   checksum: wordRow!.checksum,
                 });
-                return { ...current, checksum: `sha256:${'f'.repeat(64)}` };
+                return {
+                  ...current,
+                  object: {
+                    ...current.object,
+                    checksum: `sha256:${'f'.repeat(64)}`,
+                  },
+                };
               }) as typeof db.begin);
               return stream;
             });
@@ -3727,8 +3739,16 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     () => testTeamReturns(true),
     60_000,
   );
+  it(
+    'keeps Brand Media and personal memory independent of a revoked cross-workspace Office export on a later human turn',
+    () => testTeamReturns(true, true),
+    60_000,
+  );
 
-  async function testTeamReturns(crossWorkspace: boolean) {
+  async function testTeamReturns(
+    crossWorkspace: boolean,
+    humanFollowUp = false,
+  ) {
     const gates = [
       'ALLRICE_CLOUD_RUNNER_ENABLED',
       'ALLRICE_RUNTIME_POLICY_ENABLED',
@@ -4882,6 +4902,285 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           (await readStatus()).statuses[0]!.delegatedArtifacts,
         ).toBeUndefined();
       }
+      async function exerciseHumanFollowUp(proof: string) {
+        if (!source || !reference)
+          throw Error('Missing received Office source');
+        const identity = {
+          organizationId,
+          workspaceId,
+          personId,
+          employeeInstanceId: f.a.employeeInstanceId,
+          employeeVersionId: f.a.preset.employeeVersionId,
+          employeeRevision: f.a.preset.employeeRevision,
+          threadId: f.a.threadId,
+        };
+        await addEmployeeInstanceModule(
+          f.context,
+          {
+            workspaceId,
+            instanceId: identity.employeeInstanceId,
+            release: brandMediaRelease,
+            requestId: randomUUID(),
+          },
+          db,
+          { identity, signal },
+        );
+        const brandGrant = () =>
+          db.begin((tx) => readAccountBrandMediaGrant(tx, f.a));
+        const brand = await brandGrant();
+        expect(brand).toMatch(/^sha256:/u);
+        const [employeeRow] = await db<{ employee_id: string }[]>`
+          select a.employee_id from allrice_employee_instances i
+          join allrice_employee_assignments a on a.id=i.assignment_id
+          where i.id=${identity.employeeInstanceId}`;
+        if (!employeeRow) throw Error('Missing memory owner');
+        const memory = {
+          summary: '个人记忆组合回归',
+          details: '仅保存到当前员工的个人记忆',
+        };
+        await db.begin((tx) =>
+          insertEmployeeMemoryPair(
+            tx,
+            f.context,
+            {
+              organizationId,
+              workspaceId,
+              ownerId: personId,
+              instanceId: identity.employeeInstanceId,
+              employeeId: employeeRow.employee_id,
+            },
+            memory,
+            {
+              sourceType: 'user',
+              sourceId: null,
+              sourceLabel: 'fixture owner confirmed',
+              trust: 'user_confirmed',
+              lifecycleState: 'durable',
+              confidence: 1,
+              memoryClass: 'work_note',
+            },
+          ),
+        );
+        const memories = () =>
+          listPersonalEmployeeMemories(
+            f.context,
+            workspaceId,
+            identity.employeeInstanceId,
+          );
+        const memoryBefore = await memories();
+        expect(memoryBefore.active).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ summary: memory.summary }),
+          ]),
+        );
+
+        await db`update allrice_runs set state='succeeded' where id=${runId}`;
+        expect(
+          await queue.terminal(
+            host,
+            claim,
+            'succeeded',
+            nativeReceipt.receiptId,
+            nativeReceipt,
+          ),
+        ).toBe(true);
+        const requestId = randomUUID();
+        const instructions = '用同事的跨区交付物生成 Word 文档';
+        const followUp = await queue.enqueuePrompt(
+          f.context,
+          f.a,
+          {
+            requestId,
+            input: {
+              request: {
+                requestId,
+                sessionId: nativeSessionId,
+                mode: 'queue',
+                content: [{ type: 'text', text: instructions }],
+              },
+            },
+          },
+          signal,
+        );
+        const next = await admit(followUp.id);
+        await startRun(followUp.id, { kind: 'human', context: f.context });
+        const execution = { runId: followUp.id, executionId: randomUUID() };
+        const nativeAttemptId = randomUUID();
+        const human = {
+          kind: 'ordinary-human-message' as const,
+          sequence: next.receipt.cursor,
+          digest: runtimePolicyDigest(instructions),
+          occurrence: {
+            requestId,
+            messageId: next.receipt.messageId,
+            sessionId: nativeSessionId,
+            turn: 3,
+            scopeId: randomUUID(),
+          },
+        };
+        const tool = declared.find(
+          ({ ref }) => ref === 'workspace.export.create',
+        )!;
+        const admitted = await prepareVocationalAdmission(
+          {
+            ...account,
+            teamReturnVocational: undefined,
+            returnFileProofIds: [proof],
+            memoryPrompt: { revoked: signal, register() {} },
+            vocationalSource: {
+              ...account.vocationalSource,
+              taskId: followUp.id,
+              taskClaimId: next.claim.claimId,
+            },
+            execution,
+          },
+          {
+            request: null,
+            human,
+            proofState: 'adopted',
+            vocationalToolVersions: vocationalTools
+              .filter(({ ref }) => skill.requiredToolRefs.includes(ref))
+              .map(({ name, version }) => ({ name, version })),
+          },
+          signal,
+        );
+        if (!admitted)
+          throw Error('Missing Office admission for the human turn');
+        const request = {
+          source: 'dsh-native-execution-evidence-v1' as const,
+          kind: 'request' as const,
+          b: followUp.id,
+          executionId: execution.executionId,
+          gatewayCallId: randomUUID(),
+          nativeAttemptId,
+          nativeCursor: next.receipt.cursor,
+          turn: 3,
+          adoptedModelConfiguration: null,
+          contributingRequestIds: [requestId],
+          managedTools: admitted.declarations,
+          human,
+        };
+        await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+          values(${execution.executionId},${organizationId},${workspaceId},${followUp.id},0,'step.started',${db.json(
+            {
+              source: 'dsh-native-attempt',
+              sessionId: nativeSessionId,
+              parentSessionId: null,
+              attemptId: nativeAttemptId,
+              kind: 'assistant',
+              turn: 3,
+              cursor: next.receipt.cursor,
+              vmInstanceId: host.instanceId,
+              leaseEpoch: host.leaseEpoch,
+              contributingRequestIds: [requestId],
+            },
+          )}),(${randomUUID()},${organizationId},${workspaceId},${followUp.id},1,'harness.native',${db.json(request)})`;
+        let seq = next.receipt.cursor;
+        const invocation = (
+          fileName: string,
+          confirmedCalls: string[] = [],
+        ) => {
+          const callId = randomUUID();
+          const fact = {
+            attemptId: nativeAttemptId,
+            human,
+            assistantSequence: ++seq,
+            sequence: ++seq,
+            name: tool.name,
+            callId,
+            executionSessionRef: nativeSessionId,
+            executionParentRef: null,
+            dispatch: {
+              kind: 'sealed-handler' as const,
+              version: tool.version,
+            },
+            confirmedWorkspaceExportCalls: confirmedCalls.map((id) => ({
+              turn: 3,
+              callId: id,
+            })),
+          };
+          return {
+            callId,
+            run: () =>
+              executeVocationalCall({
+                admission: admitted,
+                receipt: {
+                  run: {
+                    runId: followUp.id,
+                    organizationId,
+                    workspaceId,
+                    ownerId: personId,
+                  },
+                  request,
+                },
+                fact,
+                args: { format: 'docx', fileName, content: title },
+                workerId: randomUUID(),
+                storageRoot,
+                signal,
+              }),
+          };
+        };
+        const original = invocation('follow-up');
+        const exported = await original.run();
+        expect(exported.outcome).toBe('result');
+        const output = JSON.parse(exported.text) as {
+          objectId: string;
+          versionId: string;
+        };
+        expect(
+          await authorizeDEntryDerivedDownload(
+            f.context,
+            output.objectId,
+            signal,
+          ),
+        ).toBe(true);
+        const repeated = await original.run();
+        expect(repeated.text).toContain(output.versionId);
+        const unknown = invocation('follow-up');
+        expect((await unknown.run()).text).toContain(output.versionId);
+        const previewBefore = await preview(reference.id);
+        const deliver = vi.fn();
+        const put = LocalStorageAdapter.prototype.put;
+        const revoke = vi
+          .spyOn(LocalStorageAdapter.prototype, 'put')
+          .mockImplementationOnce(async function (
+            this: LocalStorageAdapter,
+            ...args
+          ) {
+            await put.apply(this, args);
+            await db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${source.objectId}`;
+          });
+        try {
+          expect(
+            await invocation('revoked-before-register', [
+              original.callId,
+              unknown.callId,
+            ]).run(),
+          ).toMatchObject({
+            outcome: 'rejected',
+            code: 'EXPORT_AUTHORITY_UNAVAILABLE',
+          });
+          expect(revoke).toHaveBeenCalledOnce();
+        } finally {
+          revoke.mockRestore();
+        }
+        await expect(
+          publishPreview(previewBefore.sources, deliver),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+        expect(deliver).not.toHaveBeenCalled();
+        await expect(
+          authorizeDEntryDerivedDownload(f.context, output.objectId, signal),
+        ).rejects.toMatchObject({ code: 'not_found' });
+        const afterWithdrawal = await unknown.run();
+        expect(afterWithdrawal.text).not.toContain(output.versionId);
+        expect(afterWithdrawal.text).not.toContain(title);
+        expect(
+          await db`select version_id from allrice_workbench_artifacts where run_id=${followUp.id}`,
+        ).toEqual([{ version_id: output.versionId }]);
+        expect(await brandGrant()).toBe(brand);
+        expect(await memories()).toEqual(memoryBefore);
+      }
       return {
         call,
         countPublished,
@@ -4889,6 +5188,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         reference,
         exerciseDelegatedRead,
         exerciseDelegatedWithdrawal,
+        exerciseHumanFollowUp,
         verifyBatchBudget,
         logout: () => revokeSession(f.login.token),
         revokeSkill,
@@ -4901,6 +5201,13 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
       };
     }
     try {
+      if (humanFollowUp) {
+        const combined = await startReturn('brand-memory-office');
+        const dependency = await combined.exerciseDelegatedRead();
+        if (!dependency) throw Error('Missing combined file proof');
+        await combined.exerciseHumanFollowUp(dependency.proof);
+        return;
+      }
       const first = await startReturn('S1');
       const second = await startReturn('N1');
       await first.rejectForgedReturn();

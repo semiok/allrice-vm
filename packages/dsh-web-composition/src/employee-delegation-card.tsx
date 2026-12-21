@@ -68,6 +68,10 @@ export type DelegationReader = ((
 ) => Promise<DEntryDelegationStatus>) & {
   subscribe?: (listener: () => void) => () => void;
   getSnapshot?: (id: string) => AbortSignal;
+  getArtifactsSnapshot?: (
+    taskId: string,
+  ) => ReadonlyMap<string, { readonly signal: AbortSignal }> | undefined;
+  withdrawArtifact?(taskId: string, referenceId: string): void;
   holdTarget?(
     target: DEntryDelegationStatus,
     signal: AbortSignal,
@@ -323,6 +327,7 @@ export function bindEmployeeDelegationCard(
         !signal.aborted && selection.getSnapshot() === owner;
       let timer: number | undefined;
       let reference: DelegatedArtifactReference | undefined;
+      let fileGrant: AbortSignal | undefined;
       const clear = () => {
         window.clearTimeout(timer);
         setPreviewTitle(owner, address);
@@ -342,8 +347,13 @@ export function bindEmployeeDelegationCard(
             new CustomEvent(taskId, { detail: { owner } }),
           );
       }
-      const failRead = (error: unknown) =>
-        fail(sessionHistoryDenied(error) ? 'denied' : 'temporary');
+      const withdraw = () => fail('denied');
+      const failRead = (error: unknown) => {
+        if (!isCurrent()) return;
+        if (!sessionHistoryDenied(error)) return fail('temporary');
+        withdraw();
+        read.withdrawArtifact?.(taskId, referenceId);
+      };
       const observeStatus = (event: Event) => {
         const { owner: source, references } = (
           event as CustomEvent<ArtifactStatus>
@@ -393,6 +403,10 @@ export function bindEmployeeDelegationCard(
             return fail('denied');
 
           if (!reference) {
+            const grants = read.getArtifactsSnapshot?.(taskId);
+            fileGrant = grants?.get(referenceId)?.signal;
+            if (grants && (!fileGrant || fileGrant.aborted)) return withdraw();
+            fileGrant?.addEventListener('abort', withdraw, { once: true });
             reference = file;
             setPreviewTitle(key.owner, address, file.fileName);
             if (file.format === 'zip')
@@ -410,6 +424,7 @@ export function bindEmployeeDelegationCard(
       void refresh();
       return () => {
         artifactStatuses.removeEventListener(taskId, observeStatus);
+        fileGrant?.removeEventListener('abort', withdraw);
         active.removeEventListener('abort', clear);
         stop.abort();
         clear();
@@ -496,6 +511,10 @@ export function bindEmployeeDelegationCard(
     const observation = useSyncExternalStore(
       read.subscribe ?? subscribeNothing,
       () => read.getSnapshot?.(id),
+    );
+    const artifactGrants = useSyncExternalStore(
+      read.subscribe ?? subscribeNothing,
+      () => read.getArtifactsSnapshot?.(id),
     );
     const [artifactRevision, refreshArtifacts] = useState(0);
     const [receipt, setReceipt] = useState<{
@@ -585,6 +604,7 @@ export function bindEmployeeDelegationCard(
       };
       const refreshOnWithdrawal = (event: Event) => {
         if (
+          !read.getArtifactsSnapshot &&
           currentAuthority() &&
           event instanceof CustomEvent &&
           event.detail.owner === source
@@ -786,7 +806,9 @@ export function bindEmployeeDelegationCard(
         : !visible && issue === 'temporary'
           ? (['暂时无法查看委派', 'warning'] as const)
           : labels[visible?.state ?? 'queued'];
-    const files = visible?.delegatedArtifacts ?? [];
+    const files = (visible?.delegatedArtifacts ?? []).filter(
+      ({ id }) => !artifactGrants || artifactGrants.has(id),
+    );
     const artifacts =
       currentReceipt?.artifactRevision === artifactRevision &&
       issue !== 'temporary'

@@ -255,6 +255,9 @@ export {
   dEntryModelDisclosureProofSchema,
   dEntryModelProjectionKeys,
   modelSourceHistoryLimit,
+  dEntryDelegatedFilePromptProof,
+  dEntryDelegatedFileProofId,
+  dEntryDelegatedFileRequestId,
   isDEntryModelProjectionKey,
   type DEntryModelProjectionKey,
 } from './d-entry-model-disclosure-wire.ts';

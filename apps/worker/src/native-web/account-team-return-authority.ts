@@ -13,6 +13,7 @@ import {
   lockDEntryTeamEmployees,
   readDEntryTeamReturns,
   readDEntryDelegatedArtifactOffer,
+  readDEntryReturnFileProofValidity,
   requireDEntryDelegatedArtifacts,
   pinDEntryHistoricalTeamAuthority,
   type DEntryTaskClaim,
@@ -213,6 +214,7 @@ export async function assertAccountTeamReturn(
   preference?: VerifiedTeamReturnPreference,
   allowRedaction = false,
   lockedDelivery?: DEntryTeamReturn,
+  pinFileSources?: (assertCurrent: () => void) => void,
 ) {
   if (task.input.teamReturnToLead !== true) return;
   const denied = () => new DataAccessError('authorization_denied');
@@ -298,6 +300,7 @@ export async function assertAccountTeamReturn(
       | undefined
   )?.content?.[0]?.text;
   const reports =
+    // r1-exempt(own-text): The Host writes this fixed marker when it seals a Team return.
     !allowRedaction && reportText?.startsWith(teamReturnInstruction + '\n')
       ? readTeamReturnReport(task).reports
       : undefined;
@@ -321,7 +324,7 @@ export async function assertAccountTeamReturn(
       ? [member.id]
       : [],
   );
-  const authorized = await assertDEntryTeamReturnDisclosures(
+  const currentMembers = await assertDEntryTeamReturnDisclosures(
     tx,
     host,
     delivery,
@@ -329,6 +332,37 @@ export async function assertAccountTeamReturn(
     signal,
     true,
   );
+  const currentIds = new Set(currentMembers);
+  const fileDeadlines = new Map(
+    (
+      await readDEntryReturnFileProofValidity(
+        tx,
+        binding,
+        [
+          ...new Set(
+            selectedMembers.flatMap((member) =>
+              currentIds.has(member.id)
+                ? (member.returnFileProofIds ?? [])
+                : [],
+            ),
+          ),
+        ],
+        true,
+      )
+    ).map(({ id, deadline }) => [id, deadline]),
+  );
+  const now = Date.now();
+  let fileDeadline = Infinity;
+  const authorized = currentMembers.filter((id) => {
+    const deadline = Math.min(
+      ...(membersById.get(id)?.returnFileProofIds ?? []).map(
+        (proof) => fileDeadlines.get(proof) ?? -Infinity,
+      ),
+    );
+    if (now >= deadline) return false;
+    fileDeadline = Math.min(fileDeadline, deadline);
+    return true;
+  });
   if (!allowRedaction && authorized.length !== memberIds.length)
     throw new AccountTeamReturnRevoked();
   if (reports) {
@@ -368,6 +402,8 @@ export async function assertAccountTeamReturn(
           { evidence, returnTaskId },
         ]),
       );
+      for (const { deadline } of artifacts)
+        fileDeadline = Math.min(fileDeadline, deadline);
       for (const report of reports) {
         if (!('delegationId' in report) || !allowed.has(report.delegationId))
           continue;
@@ -384,6 +420,11 @@ export async function assertAccountTeamReturn(
       }
     }
   }
+  const assertFileSources = () => {
+    if (Date.now() >= fileDeadline) throw new AccountTeamReturnRevoked();
+  };
+  assertFileSources();
+  if (fileDeadline !== Infinity) pinFileSources?.(assertFileSources);
   signal.throwIfAborted();
   return authorized;
 }
@@ -523,15 +564,20 @@ export async function lockAccountTeamHistory(
   for (const id of uniqueSubjects)
     if (!activeSubjects.has(id)) recordRevocation('subjects', id);
 
-  const deadlines: { runId: string; deadline: number }[] = [];
+  const deadlines: { runId: string; deadline: number; fileDeadline: number }[] =
+    [];
   const historyLogins = new Set<string>();
   for (const report of reports) {
     if (frozen.has(report)) continue;
     const authority = authorized.get(report);
     if (!authority) recordRevocation('returns', report.runId);
     else {
-      if (currentLoginDeadline === undefined)
-        deadlines.push({ runId: report.runId, deadline: authority.deadline });
+      deadlines.push({
+        runId: report.runId,
+        deadline:
+          currentLoginDeadline === undefined ? authority.deadline : Infinity,
+        fileDeadline: authority.fileDeadline,
+      });
       historyLogins.add(authority.loginSessionId);
     }
   }
@@ -551,12 +597,14 @@ export async function lockAccountTeamHistory(
   }
   return () => {
     const now = performance.now();
+    const wallTime = Date.now();
     if (transactionDeadline !== undefined && now >= transactionDeadline)
       return deny();
     if (currentLoginDeadline !== undefined && now >= currentLoginDeadline)
       return deny();
-    for (const { runId, deadline } of deadlines)
-      if (now >= deadline) recordRevocation('returns', runId);
+    for (const { runId, deadline, fileDeadline } of deadlines)
+      if (now >= deadline || wallTime >= fileDeadline)
+        recordRevocation('returns', runId);
     if (rejected) return deny();
   };
 }

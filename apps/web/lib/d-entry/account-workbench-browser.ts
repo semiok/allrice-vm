@@ -1063,6 +1063,7 @@ export function createAccountWorkbenchBrowser(
     string,
     { stop: AbortController; signal: AbortSignal }
   >();
+  const delegationArtifacts = new Map<string, Map<string, AbortController>>();
   const observedDelegationTasks = new Set<string>();
   const pendingTeamRosters = new Map<Promise<void>, ReadonlySet<string>>();
   type DirectoryFlight = {
@@ -1087,6 +1088,7 @@ export function createAccountWorkbenchBrowser(
     stop: AbortController;
     signal: AbortSignal;
     waiters: Map<string, Set<DelegationWaiter>>;
+    withdrawnArtifacts: Set<string>;
   };
   const queuedDelegations = new Map<boolean, DelegationBatch>();
   const delegationRequests = new Map<string, DelegationBatch>();
@@ -3078,6 +3080,10 @@ export function createAccountWorkbenchBrowser(
     delegationRequests.clear();
     unavailableDelegations.clear();
     delegationGrants.clear();
+    for (const artifacts of delegationArtifacts.values())
+      for (const grant of artifacts.values())
+        grant.abort(delegationUnavailable);
+    delegationArtifacts.clear();
     observedDelegationTasks.clear();
     pendingTeamRosters.clear();
     delegationDirectoryReads.clear();
@@ -3152,9 +3158,36 @@ export function createAccountWorkbenchBrowser(
       unavailableDelegations.add(id);
       delegationGrants.get(id)?.stop.abort(delegationUnavailable);
       delegationGrants.delete(id);
+      for (const grant of delegationArtifacts.get(id)?.values() ?? [])
+        grant.abort(delegationUnavailable);
+      delegationArtifacts.delete(id);
       changed = true;
     }
     if (changed) delegationListeners.forEach((notify) => notify());
+  }
+
+  function reconcileDelegationArtifacts(
+    taskId: string,
+    ids: readonly string[],
+    admit: boolean,
+  ) {
+    const current = delegationArtifacts.get(taskId);
+    const next = new Map<string, AbortController>();
+    for (const id of ids) {
+      const grant = current?.get(id);
+      if (grant) next.set(id, grant);
+      else if (admit) next.set(id, new AbortController());
+    }
+    if (
+      current?.size === next.size &&
+      [...next.keys()].every((id) => current.has(id))
+    )
+      return;
+    if (!current && !next.size) return;
+    delegationArtifacts.set(taskId, next);
+    for (const [id, grant] of current ?? [])
+      if (!next.has(id)) grant.abort(delegationUnavailable);
+    delegationListeners.forEach((notify) => notify());
   }
 
   let delegationWritable = directory.getDirectory()?.workspace.writable;
@@ -3259,6 +3292,12 @@ export function createAccountWorkbenchBrowser(
       );
       // The requests can travel together. A denial takes effect immediately,
       // while a positive status waits for any active roster's withdrawals.
+      for (const view of statuses)
+        reconcileDelegationArtifacts(
+          view.id,
+          view.delegatedArtifacts?.map(({ id }) => id) ?? [],
+          false,
+        );
       if (statuses.length && pendingTeamRosters.size)
         await waitForAcknowledgement(
           Promise.all(pendingTeamRosters.keys()),
@@ -3267,6 +3306,15 @@ export function createAccountWorkbenchBrowser(
       assertDelegationSelection(root, active);
       for (const view of statuses) {
         if (unavailableDelegations.has(view.id)) continue;
+        if (view.delegatedArtifacts)
+          view.delegatedArtifacts = view.delegatedArtifacts.filter(
+            ({ id }) => !batch.withdrawnArtifacts.has(id),
+          );
+        reconcileDelegationArtifacts(
+          view.id,
+          view.delegatedArtifacts?.map(({ id }) => id) ?? [],
+          true,
+        );
         observedDelegationTasks.add(view.id);
         result.set(view.id, view);
       }
@@ -3320,6 +3368,7 @@ export function createAccountWorkbenchBrowser(
             stop,
             signal: active,
             waiters: new Map<string, Set<DelegationWaiter>>(),
+            withdrawnArtifacts: new Set<string>(),
           };
           active.throwIfAborted();
           queuedDelegations.set(knownReceipt, next);
@@ -4156,6 +4205,20 @@ export function createAccountWorkbenchBrowser(
         return () => delegationListeners.delete(listener);
       },
       getSnapshot: delegationGrant,
+      getArtifactsSnapshot(id: string) {
+        return delegationArtifacts.get(id.toLowerCase());
+      },
+      withdrawArtifact(taskId: string, referenceId: string) {
+        taskId = taskId.toLowerCase();
+        delegationRequests.get(taskId)?.withdrawnArtifacts.add(referenceId);
+        const current = delegationArtifacts.get(taskId);
+        if (current?.has(referenceId))
+          reconcileDelegationArtifacts(
+            taskId,
+            [...current.keys()].filter((id) => id !== referenceId),
+            false,
+          );
+      },
       holdTarget(target: DEntryDelegationStatus, caller: AbortSignal) {
         const root = knownRoot(target);
         if (root) directory.holdRoot(root, caller);

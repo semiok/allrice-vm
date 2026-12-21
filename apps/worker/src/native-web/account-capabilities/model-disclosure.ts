@@ -35,6 +35,7 @@ import type {} from '@deepseek-ai/dsh-user-approval';
 import type { z as Zod } from 'zod';
 import { DEntryDelegationToolName } from '../account-delegation-wire.js';
 import {
+  dEntryDelegatedFilePromptProof,
   dEntryModelDisclosureProofSchema,
   dEntryModelProjectionKeys,
   isDEntryModelProjectionKey,
@@ -512,6 +513,8 @@ function historyIndex(
     message: UserMessage,
   ): AttemptEvidence | undefined {
     const { source } = message;
+    const forwarded = dEntryDelegatedFilePromptProof(source);
+    if (forwarded) return { evidence: [{ returnFileProofIds: [forwarded] }] };
     if (isRetainedSessionReference(source)) return { evidence: unconfirmed };
     if (source.kind === 'user-question-reply') {
       const ask = questionCalls.get(source.callId);

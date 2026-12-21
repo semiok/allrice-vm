@@ -38,6 +38,7 @@ export type DEntryTeamReturn = {
     requestId?: string;
     messageId?: string | null;
     description: string | null;
+    returnFileProofIds?: string[] | null;
     authorization: DEntryTeamReturnAuthorization | null;
     state: Extract<DEntryTaskQueueState, 'succeeded' | 'failed' | 'cancelled'>;
   }[];
@@ -92,7 +93,9 @@ export function readDEntryTeamReturns(
         'requestId', member.request_id, 'messageId', member.native_message_id,
         'description', member.input->'request'->'content'->0->>'text',
         'authorization', member.input->'teamReturnAuthorization'
-      ) order by member.position) as members
+      ) || case when member.input ? 'returnFileProofIds'
+        then jsonb_build_object('returnFileProofIds',member.input->'returnFileProofIds')
+        else '{}'::jsonb end order by member.position) as members
     from allrice_d_entry_task_queue lead
     left join allrice_settings plugin on plugin.scope_type='user' and plugin.scope_id=lead.person_id
       and plugin.key=${teamTaskPluginSettingKey(host)} and plugin.value->>'installed'='true'

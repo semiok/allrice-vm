@@ -58,6 +58,7 @@ import { ScienceReviewBoardError } from './science-review-board-error.ts';
 import { readDEntryTeamAccess } from './team-task-plugin.ts';
 import { lockDEntryModelDisclosure } from './d-entry-team-history.ts';
 import { requireDEntryDelegatedArtifacts } from './team-task/delegated-artifacts.ts';
+import { pinDEntryReturnFileProofValidity } from './d-entry-operation-files.ts';
 
 export const accountPublicationHeader = 'x-allrice-account-publication';
 export const accountInjectedRelayHeader = 'x-allrice-injected-account-relay';
@@ -98,6 +99,7 @@ const sourceSchema = z.object({
   modelRoutes: z.array(modelRouteSchema).optional(),
   a2WriteOpen: z.literal(true).optional(),
   delegatedArtifactIds: z.array(UuidSchema).min(1).optional(),
+  returnFileProofIds: z.array(UuidSchema).min(1).optional(),
   skillFence: z
     .string()
     .regex(/^sha256:[a-f0-9]{64}$/)
@@ -1381,6 +1383,7 @@ export async function publishDEntryAccountOutput(
         return {
           publishBefore: login.publishBefore,
           issue: undefined,
+          delegatedExpiresAt: Infinity,
           checkModelDisclosure: undefined,
           brandMediaResponse: await brandMediaPanel.read(tx, active),
         };
@@ -1471,6 +1474,33 @@ export async function publishDEntryAccountOutput(
           { loginSessionId: scope.loginSessionId, lock: true, signal: active },
         );
         for (const { deadline } of artifacts)
+          delegatedExpiresAt = Math.min(delegatedExpiresAt, deadline);
+      }
+      for (const source of sources) {
+        if (!source.returnFileProofIds) continue;
+        if (
+          !owner ||
+          !source.threadId ||
+          !source.nativeSessionId ||
+          delegation !== 'status'
+        )
+          return deny();
+        const { proofs } = await pinDEntryReturnFileProofValidity(
+          tx,
+          {
+            organizationId,
+            personId,
+            vmId: owner.vmId,
+            workspaceId: source.delegationWorkspaceId ?? workspaceId,
+            employeeInstanceId: source.employeeInstanceId,
+            threadId: source.threadId,
+            nativeSessionId: source.nativeSessionId,
+            parentNativeSessionId: null,
+          },
+          source.returnFileProofIds,
+          deny,
+        );
+        for (const { deadline } of proofs)
           delegatedExpiresAt = Math.min(delegatedExpiresAt, deadline);
       }
       for (const source of sources) {

@@ -872,6 +872,58 @@ describe('account workbench browser focus', () => {
     unsubscribe.forEach((off) => off());
   });
 
+  it('withdraws only the removed artifact and rejects an older positive status', async () => {
+    const { workbench, first, delegationBatches } = fixture();
+    const read = workbench.readDelegation!;
+    const id = crypto.randomUUID();
+    const artifact = (fileName: string) => ({
+      kind: 'delegated-artifact' as const,
+      id: crypto.randomUUID(),
+      fileName,
+      format: 'text' as const,
+    });
+    const withdrawn = artifact('withdrawn.txt');
+    const sibling = artifact('current.txt');
+    const status = {
+      id,
+      workspaceId: first.workspaceId,
+      employeeInstanceId: first.employeeInstanceId,
+      threadId: first.threadId,
+      state: 'succeeded' as const,
+      delegatedArtifacts: [withdrawn, sibling],
+    };
+    const signal = new AbortController().signal;
+    const delegated = read(id, signal);
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
+    delegationBatches[0]!.reply(Response.json({ statuses: [status] }));
+    await delegated;
+    const grants = read.getArtifactsSnapshot!(id)!;
+    const removed = grants.get(withdrawn.id)!.signal;
+    const retained = grants.get(sibling.id)!.signal;
+    const receipt = read.getSnapshot!(id);
+
+    const stale = read(id, signal);
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(2));
+    read.withdrawArtifact!(id, withdrawn.id);
+    expect(removed.aborted).toBe(true);
+    expect(retained.aborted).toBe(false);
+    delegationBatches[1]!.reply(Response.json({ statuses: [status] }));
+    expect((await stale).delegatedArtifacts).toEqual([sibling]);
+    const remaining = read.getArtifactsSnapshot!(id)!;
+    expect(remaining.has(withdrawn.id)).toBe(false);
+    expect(remaining.get(sibling.id)!.signal).toBe(retained);
+    expect(receipt.aborted).toBe(false);
+
+    const empty = read(id, signal);
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(3));
+    delegationBatches[2]!.reply(
+      Response.json({ statuses: [{ ...status, delegatedArtifacts: [] }] }),
+    );
+    await empty;
+    expect(retained.aborted).toBe(true);
+    expect(receipt.aborted).toBe(false);
+  });
+
   it('withdraws previously displayed receipts and in-flight reads omitted by the first roster', async () => {
     const { workbench, first, delegationBatches, transport, cancel } =
       fixture();
