@@ -16,6 +16,7 @@ import { crc32 } from 'node:zlib';
 import {
   readSmokeReply,
   findSmokeCsvDelivery,
+  downloadSmokeDelivery,
   isSmokeDeliveryDownload,
   validateSmokeCsvPng,
   decodeSmokeCsvPng,
@@ -256,7 +257,7 @@ suite(
       expect((await read()).delivered).toBe(true);
     }, 30_000);
 
-    it('matches a scoped authenticated download response and decodes the verified PNG', async () => {
+    it('downloads from the PNG toolbar when both preview download buttons are visible', async () => {
       const origin = 'https://smoke-files.invalid';
       const objectId = id(4);
       const path = `/api/v1/d-entry/panels/${selection.employeeInstanceId}/deliverables/${objectId}/download`;
@@ -293,16 +294,40 @@ suite(
         return route.fulfill({ contentType: 'image/png', body: bytes });
       });
       const href = origin + path + '?' + new URLSearchParams(selection);
-      const [response] = await Promise.all([
-        page.waitForResponse((response) =>
-          isSmokeDeliveryDownload(response, origin, selection, objectId),
-        ),
-        page.evaluate(
-          (href) => fetch(href).then((result) => result.status),
-          href,
-        ),
-      ]);
+      await page.setContent(
+        `<header aria-label="文件操作"><span>${file}</span><button aria-label="下载"></button></header>
+         <footer><button>下载</button></footer>`,
+      );
+      await page.evaluate(
+        ({ href, file }) => {
+          const document = globalThis.document;
+          document.querySelector('header button').onclick = async () => {
+            const response = await fetch(href);
+            const link = document.createElement('a');
+            link.href = globalThis.URL.createObjectURL(await response.blob());
+            link.download = file;
+            link.click();
+          };
+          document.querySelector('footer button').onclick = () => {
+            document.body.dataset.footerClicked = '1';
+          };
+        },
+        { href, file },
+      );
+      expect(
+        await page.getByRole('button', { name: '下载', exact: true }).count(),
+      ).toBe(2);
+      const [response, download] = await downloadSmokeDelivery(
+        page,
+        origin,
+        selection,
+        { id: objectId, fileName: file },
+      );
       expect(response.ok()).toBe(true);
+      expect(download.suggestedFilename()).toBe(file);
+      expect(
+        await page.locator('body').getAttribute('data-footer-clicked'),
+      ).toBeNull();
       expect(
         isSmokeDeliveryDownload(
           response,

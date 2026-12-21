@@ -97,6 +97,8 @@ import { bindEmployeeNewSessionGuide } from './employee-new-session-guide';
 import {
   EmployeeSessionDraft,
   type EmployeeDraftHandoff,
+  type EmployeeDraftHandoffSnapshot,
+  type EmployeeDraftHandoffScope,
   EmployeeSessionDraftView,
   waitForDraftSnapshot,
   type DraftModel,
@@ -268,14 +270,11 @@ export interface EmployeeAccountWorkbenchPort {
   readonly firstPrompt?: AccountFirstPromptTracker;
   bindDraftHandoff?(
     read: (
-      selection: Pick<
-        DEntrySelectionInput,
-        'workspaceId' | 'employeeInstanceId'
-      >,
-    ) => EmployeeDraftHandoff | undefined,
+      pending?: DEntrySelectionInput,
+    ) => EmployeeDraftHandoffSnapshot | undefined,
   ): () => void;
   consumeDraftHandoff?(
-    selection: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
+    selection: EmployeeDraftHandoffScope,
     signal: AbortSignal,
   ): Promise<EmployeeDraftHandoff | undefined> | undefined;
   readDraftModelCatalog?(
@@ -492,34 +491,37 @@ export function bindEmployeeAccountWorkbench(
         const { workspaceId, employeeInstanceId } = owner.view.scope;
         return employeeControllerKey(workspaceId, employeeInstanceId);
       };
-      const offDraftHandoff = port.bindDraftHandoff?.((selection) => {
-        const key = employeeControllerKey(
-          selection.workspaceId,
-          selection.employeeInstanceId,
-        );
-        const owner =
-          draft && draftKey(draft) === key ? draft : retainedDrafts.get(key);
+      const offDraftHandoff = port.bindDraftHandoff?.((pending) => {
+        let owner = draft && isVisibleDraft(draft) ? draft : undefined;
+        if (!owner && pending?.threadId) {
+          const retained = retainedDrafts.get(
+            employeeControllerKey(
+              pending.workspaceId,
+              pending.employeeInstanceId,
+            ),
+          );
+          if (retained?.threadId === pending.threadId) owner = retained;
+        }
         if (!owner || owner.view.signal.aborted) return;
-        const {
-          text,
-          files,
-          model,
-          currentModel,
-          busy,
-          failure,
-          checkingReceipt,
-        } = owner.view.snapshot();
-        if (!text && !files.length && !model && !owner.threadId) return;
+        const { workspaceId, employeeInstanceId } = owner.view.scope;
+        const scope = { workspaceId, employeeInstanceId };
+        const { text, files, model, busy, failure, checkingReceipt } =
+          owner.view.snapshot();
+        if (!text && !files.length && !model && !owner.threadId)
+          return { scope };
         return {
-          text,
-          files,
-          model: model ?? currentModel,
-          failure,
-          operationId: owner.threadId,
-          requestId: owner.requestId,
-          receivedCreation: owner.receivedCreation,
-          ...(owner.requestId &&
-            (busy || checkingReceipt) && { checkingReceipt: true }),
+          scope,
+          draft: {
+            text,
+            files,
+            model,
+            failure,
+            operationId: owner.threadId,
+            requestId: owner.requestId,
+            receivedCreation: owner.receivedCreation,
+            ...(owner.requestId &&
+              (busy || checkingReceipt) && { checkingReceipt: true }),
+          },
         };
       });
       if (offDraftHandoff)
@@ -956,7 +958,8 @@ export function bindEmployeeAccountWorkbench(
                 saved.failure ??
                 (next.threadId && !next.receivedCreation ? 'check' : undefined),
             });
-            if (checking) retainedDrafts.set(draftKey(next), next);
+            if (checking || next.threadId)
+              retainedDrafts.set(draftKey(next), next);
           })
           .catch(() => {
             // Browser storage failures never turn into a first-prompt dispatch.

@@ -83,6 +83,7 @@ import {
   dEntrySourceImageIdentity,
   digestDEntryNativeStorage,
   extractDEntryJournalTree,
+  preserveHistoricalBirthArtifact,
   verifyActualVmStorage,
 } from '../../src/harness/dsh-native-release-check.js';
 
@@ -121,6 +122,44 @@ const mke2fs = localTools
   : '/usr/sbin/mke2fs';
 const macos = process.platform === 'darwin';
 const macosToolsTag = 'manual:ALLRICE_MET309_EXT4_TOOLS';
+
+it('reuses the historical birth witness when a second capture recovers a session from the same generation', async () => {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), 'allrice-birth-capture-')),
+  );
+  const reference = 'allrice-readonly-dsh.json';
+  const descriptor = 'descriptor.json';
+  const vm = randomUUID();
+  const artifact = 'b'.repeat(64);
+  const prior = join(root, 'prior', vm, 'birth', artifact);
+  const second = join(root, 'second', vm, 'birth', artifact);
+  const witness = {
+    [reference]: JSON.stringify({ vmId: vm, artifactSha256: artifact }),
+    [descriptor]: JSON.stringify({ dshVersion: '0.2.1-rc.2' }),
+  };
+  try {
+    for (const capture of [prior, second]) {
+      await mkdir(capture, { recursive: true, mode: 0o700 });
+      for (const [name, contents] of Object.entries(witness))
+        await writeFile(join(capture, name), contents, { mode: 0o600 });
+    }
+    const before = await lstat(join(second, reference));
+    await expect(
+      preserveHistoricalBirthArtifact(prior, second),
+    ).resolves.toBeUndefined();
+    expect((await lstat(join(second, reference))).ino).toBe(before.ino);
+    for (const [name, bytes] of Object.entries(witness)) {
+      await writeFile(join(second, name), 'different captured bytes');
+      await expect(
+        preserveHistoricalBirthArtifact(prior, second),
+      ).rejects.toThrow('vm_snapshot_reference');
+      expect(await readFile(join(prior, name), 'utf8')).toBe(bytes);
+      await writeFile(join(second, name), bytes);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 it.skipIf(macos && !localTools)(
   'matches the real ext4 journals to the preserved export and detects stale or substituted contents',

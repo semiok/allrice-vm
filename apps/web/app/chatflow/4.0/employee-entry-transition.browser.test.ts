@@ -173,6 +173,152 @@ suite('4.1 single-document workbench entry', () => {
 
   afterAll(() => browser?.close());
 
+  it.each([
+    ['entry', 401],
+    ['entry', 403],
+    ['entry', 404],
+    ['prepare', 401],
+    ['prepare', 403],
+    ['prepare', 404],
+    ['logout', 200],
+  ] as const)(
+    'purges draft handoff files at the transition on %s %i',
+    async (phase, status) => {
+      const page = await browser.newPage();
+      const origin = 'http://entry-draft.test';
+      const entryUrl = origin + '/chatflow/4.0';
+      let returned = false;
+      try {
+        await page.route(origin + '/**', (route) => {
+          const url = new URL(route.request().url());
+          if (url.pathname === '/entry.js')
+            return route.fulfill({
+              body: entryScript,
+              contentType: 'text/javascript',
+            });
+          if (url.pathname.endsWith('/account/entry')) {
+            if (phase === 'entry') return route.fulfill({ status });
+            return route.fulfill({
+              json: {
+                kind: 'opening',
+                href: '/chatflow/4.0/account',
+                selection: coldSelection,
+                organizationId: coldContext.organizationId,
+                sessionId: coldContext.sessionId,
+              },
+            });
+          }
+          if (url.pathname.endsWith('/account/prepare'))
+            return phase === 'logout'
+              ? route.fulfill({ json: { state: 'preparing' } })
+              : route.fulfill({ status });
+          const open = url.pathname === '/chatflow/4.0' && !returned;
+          returned ||= open;
+          return route.fulfill({
+            contentType: 'text/html; charset=utf-8',
+            body: open
+              ? '<div id="root"></div><script>window.resolveEntry = true</script><script type="module" src="/entry.js"></script>'
+              : '<h1>已离开中转页</h1>',
+          });
+        });
+        await page.goto(origin + '/seed');
+        const marker = 'allrice:account-draft-handoff:v1';
+        await page.evaluate(
+          async ({ marker, withPointer }) => {
+            const db = await new Promise<IDBDatabase>((resolve, reject) => {
+              const request = indexedDB.open('allrice-account-new', 1);
+              request.onupgradeneeded = () =>
+                request.result.createObjectStore('intents');
+              request.onsuccess = () => resolve(request.result);
+              request.onerror = () => reject(request.error);
+            });
+            try {
+              await new Promise<void>((resolve, reject) => {
+                const tx = db.transaction('intents', 'readwrite');
+                const store = tx.objectStore('intents');
+                store.put(
+                  { files: [new File(['old bytes'], 'private.txt')] },
+                  marker + ':current',
+                );
+                store.put(
+                  { files: [new File(['orphan bytes'], 'orphan.txt')] },
+                  marker + ':orphan',
+                );
+                store.put(
+                  { requestId: 'receipt' },
+                  'allrice:account-new:unrelated',
+                );
+                tx.oncomplete = () => resolve();
+                tx.onabort = () => reject(tx.error);
+              });
+              if (withPointer)
+                sessionStorage.setItem(marker, '{"id":"current"}');
+            } finally {
+              db.close();
+            }
+          },
+          { marker, withPointer: phase !== 'logout' },
+        );
+        if (phase === 'logout') {
+          const preparing = page.waitForRequest((request) =>
+            request.url().endsWith('/account/prepare'),
+          );
+          await page.goto(entryUrl);
+          await preparing;
+          const reload = page.waitForNavigation();
+          await page.evaluate((channelName) => {
+            const channel = new BroadcastChannel(channelName);
+            channel.postMessage({
+              epoch: 'new-login-epoch',
+              kind: 'logout',
+              sourceId: 'sibling',
+            });
+            channel.close();
+          }, AUTH_AUTHORITY_CHANNEL);
+          await reload;
+        } else {
+          await page.goto(entryUrl);
+          if (status === 401) await page.waitForURL(origin + '/login?**');
+          else if (phase === 'prepare')
+            await page.waitForURL(
+              (url) => url.searchParams.get('openError') === 'denied',
+            );
+          else
+            await page
+              .locator('[data-employee-entry-status="denied"]')
+              .waitFor();
+        }
+        const remaining = await page.evaluate(async (key) => {
+          const db = await new Promise<IDBDatabase>((resolve, reject) => {
+            const request = indexedDB.open('allrice-account-new', 1);
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          });
+          try {
+            const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+              const request = db
+                .transaction('intents')
+                .objectStore('intents')
+                .getAllKeys();
+              request.onsuccess = () => resolve(request.result);
+              request.onerror = () => reject(request.error);
+            });
+            return { pointer: sessionStorage.getItem(key), keys };
+          } finally {
+            db.close();
+          }
+        }, marker);
+        expect(remaining).toEqual({
+          pointer: null,
+          keys: ['allrice:account-new:unrelated'],
+        });
+      } finally {
+        await page.close();
+      }
+    },
+    20_000,
+  );
+
   describe('first-entry layout and recovery', () => {
     describe.each([1440, 390])('%i px viewport', (width) => {
       it('keeps the waiting dialog centered when the page reserves a scrollbar gutter', async () => {

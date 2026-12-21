@@ -80,6 +80,16 @@ export type EmployeeDraftHandoff = Pick<
   checkingReceipt?: true;
 };
 
+export type EmployeeDraftHandoffScope = Pick<
+  VocationalSkillScope,
+  'workspaceId' | 'employeeInstanceId'
+>;
+
+export type EmployeeDraftHandoffSnapshot = {
+  scope: EmployeeDraftHandoffScope;
+  draft?: EmployeeDraftHandoff;
+};
+
 export class EmployeeSessionDraft {
   private readonly listeners = new Set<() => void>();
   selection?: {

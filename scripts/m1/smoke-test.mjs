@@ -18,7 +18,7 @@ import {
   readSmokeReply,
   readSmokeCsvProof,
   findSmokeCsvDelivery,
-  isSmokeDeliveryDownload,
+  downloadSmokeDelivery,
   validateSmokeCsvPng,
   decodeSmokeCsvPng,
 } from './smoke-reply.mjs';
@@ -334,15 +334,12 @@ try {
         exact: true,
       })
       .click();
-    const [response, download] = await Promise.all([
-      page.waitForResponse(
-        (response) =>
-          isSmokeDeliveryDownload(response, base, selection, delivery.id),
-        { timeout: 30_000 },
-      ),
-      page.waitForEvent('download', { timeout: 30_000 }),
-      page.getByRole('button', { name: '下载', exact: true }).click(),
-    ]);
+    const [response, download] = await downloadSmokeDelivery(
+      page,
+      base,
+      selection,
+      delivery,
+    );
     if (!response.ok())
       throw Error(`csv_png_download_http_${response.status()}`);
     if (

@@ -190,6 +190,20 @@ export function isSmokeDeliveryDownload(response, base, selection, objectId) {
   );
 }
 
+export async function downloadSmokeDelivery(page, base, selection, delivery) {
+  const toolbar = page.locator('header[aria-label="文件操作"]');
+  await toolbar.getByText(delivery.fileName, { exact: true }).waitFor();
+  return Promise.all([
+    page.waitForResponse(
+      (response) =>
+        isSmokeDeliveryDownload(response, base, selection, delivery.id),
+      { timeout: 30_000 },
+    ),
+    page.waitForEvent('download', { timeout: 30_000 }),
+    toolbar.getByRole('button', { name: '下载', exact: true }).click(),
+  ]);
+}
+
 export function validateSmokeCsvPng(bytes, object, mediaType) {
   if (
     object.mediaType !== 'image/png' ||

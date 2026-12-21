@@ -44,11 +44,16 @@ import {
 import { createAccountWorkbenchTiming } from './account-workbench-timing';
 
 beforeEach(() => {
+  // Auth broadcast tests install a channel they own. Node's channel can
+  // deliver a previous fixture's logout after the next test has started.
+  vi.stubGlobal('BroadcastChannel', undefined);
   const records = new Map<string, unknown>();
   let tail = Promise.resolve();
   const database = {
+    close() {},
     transaction() {
       let aborted = false;
+      let readIssued = false;
       let commit: (() => void) | undefined;
       const transaction = {
         onabort: undefined as (() => void) | undefined,
@@ -60,6 +65,7 @@ beforeEach(() => {
         objectStore() {
           return {
             get(key: string) {
+              readIssued = true;
               const read = {
                 result: undefined as unknown,
                 onsuccess: undefined as (() => void) | undefined,
@@ -82,8 +88,20 @@ beforeEach(() => {
                 });
               } else commit = () => records.set(key, value);
             },
-            delete(key: string) {
-              commit = () => records.delete(key);
+            delete(key: string | { lower: string; upper: string }) {
+              commit = () => {
+                if (typeof key === 'string') records.delete(key);
+                else
+                  for (const record of records.keys())
+                    if (record >= key.lower && record <= key.upper)
+                      records.delete(record);
+              };
+              if (!readIssued)
+                tail = tail.then(() => {
+                  if (aborted) return;
+                  commit?.();
+                  transaction.oncomplete?.();
+                });
             },
           };
         },
@@ -100,6 +118,9 @@ beforeEach(() => {
       queueMicrotask(() => request.onsuccess?.());
       return request;
     },
+  });
+  vi.stubGlobal('IDBKeyRange', {
+    bound: (lower: string, upper: string) => ({ lower, upper }),
   });
 });
 
@@ -1532,9 +1553,9 @@ describe('account workbench browser focus', () => {
       message: 'Session unavailable',
     });
     const catalog = modelCatalog();
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
     expect(reads).toEqual([]);
     expect(modelReads).toEqual([]);
-    expect(pending).toHaveLength(1);
 
     pending[0]!.acknowledge(next.threadId);
     await expect(opened).resolves.toBe(next.threadId);
@@ -2302,6 +2323,10 @@ it('renews the authenticated draft without an exact Session or a navigation', as
 
 it.each([
   'same-route',
+  'history-plus',
+  'other-visible-employee',
+  'directory-404',
+  'missing-thread-404',
   'other-login',
   'other-workspace',
   'other-employee',
@@ -2312,12 +2337,24 @@ it.each([
   'fences a document renewal with one-shot draft custody (%s)',
   async (scenario) => {
     const values = new Map<string, string>();
+    const events = new EventTarget();
+    if (scenario === 'directory-404') vi.stubGlobal('window', events);
     vi.stubGlobal('sessionStorage', {
       getItem: (key: string) => values.get(key) ?? null,
       setItem: (key: string, data: string) => values.set(key, data),
       removeItem: (key: string) => values.delete(key),
     });
-    const f = fixture(false, false, false, 'draft');
+    const f =
+      scenario === 'history-plus'
+        ? fixture(true, true, false)
+        : fixture(false, false, false, 'draft');
+    const draftScope = {
+      workspaceId: f.bootstrap.initial.workspaceId,
+      employeeInstanceId:
+        scenario === 'other-visible-employee'
+          ? crypto.randomUUID()
+          : f.bootstrap.initial.employeeInstanceId,
+    };
     const login = f.workbench.loginSessionId!;
     const replace = vi.fn();
     Object.assign(location, { replace });
@@ -2344,7 +2381,7 @@ it.each([
     };
     const readDraft = vi.fn(() => {
       expect(readAuthority.aborted).toBe(false);
-      return saved;
+      return { scope: draftScope, draft: saved };
     });
     f.workbench.bindDraftHandoff!(readDraft);
     let finishRenewal!: (reply: Response) => void;
@@ -2354,15 +2391,47 @@ it.each([
     const next: AccountBootstrap = {
       ...f.bootstrap,
       accountId: crypto.randomUUID(),
+      initial: { ...draftScope, mode: 'draft' },
       profile: { ...f.bootstrap.profile, manifestSha256: 'b'.repeat(64) },
+      directory:
+        scenario === 'other-visible-employee'
+          ? {
+              ...f.bootstrap.directory,
+              workspace: {
+                ...f.bootstrap.directory.workspace,
+                employees: [
+                  ...f.bootstrap.directory.workspace.employees,
+                  {
+                    ...f.bootstrap.directory.workspace.employees[0]!,
+                    id: draftScope.employeeInstanceId,
+                    instanceId: draftScope.employeeInstanceId,
+                    isDefault: false,
+                  },
+                ],
+              },
+            }
+          : f.bootstrap.directory,
     };
     const original = fetch;
     const receipt = vi.fn(async (_url: string, init: RequestInit) => {
       expect(init.method).toBe('GET');
       return Response.json({ receipt: null });
     });
+    const renew = vi.fn(async (_url: string, init: RequestInit) => {
+      expect(JSON.parse(String(init.body)).selection).toEqual(next.initial);
+      return pending;
+    });
     vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
-      if (url.endsWith('/renew')) return pending;
+      if (url.endsWith('/renew')) return renew(url, init);
+      if (scenario === 'directory-404' && url.endsWith('/status'))
+        return Promise.resolve(new Response(null, { status: 404 }));
+      if (scenario === 'missing-thread-404' && url.endsWith('/select'))
+        return Promise.resolve(
+          Response.json(
+            { error: { code: dEntrySavedThreadUnavailable } },
+            { status: 404 },
+          ),
+        );
       if (url.startsWith('/api/v1/me/native-task-queue?'))
         return receipt(url, init);
       return original(url, init);
@@ -2374,7 +2443,22 @@ it.each([
       f.initialProjection,
       crypto.randomUUID(),
     );
-    socket.close(1012);
+    if (scenario === 'missing-thread-404') {
+      await expect(
+        f.workbench.openThread(f.next, {
+          create: false,
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toBeInstanceOf(AccountThreadDataUnavailable);
+      expect(f.workbench.signal.aborted).toBe(false);
+    }
+    if (scenario === 'directory-404') {
+      Object.defineProperty(document, 'visibilityState', {
+        value: 'visible',
+        configurable: true,
+      });
+      events.dispatchEvent(new Event('focus'));
+    } else socket.close(1012);
     await vi.waitFor(() => expect(readAuthority.aborted).toBe(true));
     expect(readDraft).toHaveBeenCalledOnce();
     const marker = 'allrice:account-draft-handoff:v1';
@@ -2396,9 +2480,10 @@ it.each([
       return;
     }
     await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
-    expect(new URL(replace.mock.calls[0]![0]).searchParams.get('mode')).toBe(
-      'draft',
-    );
+    expect(
+      Object.fromEntries(new URL(replace.mock.calls[0]![0]).searchParams),
+    ).toEqual(next.initial);
+    expect(renew).toHaveBeenCalledOnce();
     const scope = {
       ...next.initial,
       ...(scenario === 'other-employee'
@@ -2423,7 +2508,11 @@ it.each([
       expect(
         reopened.workbench.consumeDraftHandoff!(scope, signal),
       ).toBeUndefined();
-      if (scenario !== 'same-route') {
+      if (
+        scenario === 'other-login' ||
+        scenario === 'other-workspace' ||
+        scenario === 'other-employee'
+      ) {
         expect(restored).toBeUndefined();
         expect(receipt).not.toHaveBeenCalled();
         return;

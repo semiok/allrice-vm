@@ -17,6 +17,7 @@ import {
   type AccountStartupSelection,
 } from '@allrice/contracts';
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
+import { clearAccountDraftHandoff } from '../../../lib/d-entry/account-draft-handoff';
 import {
   createAuthAuthoritySourceId,
   subscribeAuthEpoch,
@@ -140,8 +141,9 @@ function useAccountEntryLifetime(
       sourceId: createAuthAuthoritySourceId(),
       signal: controller.signal,
       onAuthEpochChanged() {
+        const cleared = clearAccountDraftHandoff();
         hide();
-        window.location.reload();
+        void cleared.then(() => window.location.reload());
       },
     });
     const restore = (event: PageTransitionEvent) => {
@@ -215,6 +217,10 @@ export function EmployeeAccountEntry({
         },
       );
       signal.throwIfAborted();
+      if ([401, 403, 404].includes(response.status)) {
+        await clearAccountDraftHandoff();
+        signal.throwIfAborted();
+      }
       if (response.status === 401) {
         query.delete('openError');
         query.delete('openProof');
@@ -225,7 +231,7 @@ export function EmployeeAccountEntry({
         response.headers.get('x-allrice-entry-recover') === '1'
       ) {
         window.location.replace(accountEntryPath);
-      } else if (response.status === 403) {
+      } else if (response.status === 403 || response.status === 404) {
         setFailure('denied');
       } else if (response.status === 400) {
         setFailure('selection-unavailable');
@@ -310,8 +316,9 @@ export function EmployeeAccountOpening({
   const attempt = entryAttempt + retries;
   const { authority, warm, stop } = useAccountEntryLifetime(startupAssets);
   useEffect(() => {
-    const login = authority.current?.signal;
-    if (!login || login.aborted) return;
+    const lifetime = authority.current;
+    if (!lifetime || lifetime.signal.aborted) return;
+    const login = lifetime.signal;
     const controller = new AbortController();
     const signal = AbortSignal.any([login, controller.signal]);
     const effectStartedAt = performance.now();
@@ -359,6 +366,8 @@ export function EmployeeAccountOpening({
           );
         controller.abort();
         stop();
+        await clearAccountDraftHandoff();
+        login.throwIfAborted();
         window.location.replace(
           response.status === 401
             ? '/login?' + new URLSearchParams({ next: entry })
@@ -473,8 +482,9 @@ export function EmployeeAccountInitialSetup({
   const { authority, warm, stop } = useAccountEntryLifetime(startupAssets);
 
   useEffect(() => {
-    const login = authority.current?.signal;
-    if (!login || login.aborted) return;
+    const lifetime = authority.current;
+    if (!lifetime || lifetime.signal.aborted) return;
+    const login = lifetime.signal;
     const controller = new AbortController();
     const signal = AbortSignal.any([login, controller.signal]);
     const effectStartedAt = performance.now();
@@ -525,6 +535,8 @@ export function EmployeeAccountInitialSetup({
       if ([401, 403, 404].includes(response.status)) {
         controller.abort();
         stop();
+        await clearAccountDraftHandoff();
+        login.throwIfAborted();
         window.location.replace(
           response.status === 401
             ? '/login?' + new URLSearchParams({ next: '/chatflow/4.0' })

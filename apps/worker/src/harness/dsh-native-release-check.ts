@@ -2104,6 +2104,30 @@ async function writeCapture(output: string, vms: CaptureRecord[]) {
   return { path, sha256: digest };
 }
 
+export async function preserveHistoricalBirthArtifact(
+  original: string,
+  destination: string,
+) {
+  const alreadyCaptured = await lstat(destination).catch((error) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (!alreadyCaptured)
+    return cp(original, destination, {
+      recursive: true,
+      force: false,
+      errorOnExist: true,
+    });
+  if (!alreadyCaptured.isDirectory()) throw Error('vm_snapshot_reference');
+  // A new session on the same generation may have already produced this witness.
+  for (const name of ['allrice-readonly-dsh.json', 'descriptor.json']) {
+    if (
+      (await fileDigest(join(original, name))) !==
+      (await fileDigest(join(destination, name)))
+    )
+      throw Error('vm_snapshot_reference');
+  }
+}
+
 export async function captureNativeRetention(options: {
   source: ManagedResignOptions['previous'];
   generation: string;
@@ -2163,10 +2187,9 @@ export async function captureNativeRetention(options: {
       historical.map((birth) => birth.artifactId),
     )) {
       const relativePath = join('birth', artifactId.slice(7));
-      await cp(
+      await preserveHistoricalBirthArtifact(
         join(prior!.inventory!.get(vm.vmId)!.root, relativePath),
         join(root, relativePath),
-        { recursive: true, force: false, errorOnExist: true },
       );
     }
     vms.push({

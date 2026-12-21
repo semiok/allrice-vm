@@ -2500,6 +2500,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'tabs-rejected-retry'
           | 'retired'
           | 'renew'
+          | 'renew-plus'
+          | 'renew-other-employee'
           | 'employee'
           | 'login',
       ) =>
@@ -4913,6 +4915,137 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               if (await button.isVisible()) await button.click();
             };
             const scenario = selectedScenario;
+            if (
+              scenario === 'renew-plus' ||
+              scenario === 'renew-other-employee'
+            ) {
+              const otherEmployee = scenario === 'renew-other-employee';
+              if (otherEmployee) {
+                const draftUrl = new URL('/chatflow/4.0/account', origin);
+                draftUrl.search = new URLSearchParams({
+                  workspaceId,
+                  employeeInstanceId,
+                  mode: 'draft',
+                }).toString();
+                await page.goto(draftUrl.href);
+                await local.getByRole('textbox').waitFor();
+              }
+              const employee = directory.workspace.employees.find(
+                ({ instanceId }) =>
+                  instanceId ===
+                  (otherEmployee
+                    ? pendingB.employeeInstanceId
+                    : employeeInstanceId),
+              )!;
+              await openSidebar();
+              await page
+                .getByRole('button', {
+                  name:
+                    '和 ' + employee.currentVersion.manifest.name + ' 开新会话',
+                  exact: true,
+                })
+                .click();
+              if (!otherEmployee) {
+                const model = local.getByLabel('选择模型', { exact: true });
+                const ready = await model
+                  .click({ trial: true, timeout: 2_000 })
+                  .then(
+                    () => true,
+                    () => false,
+                  );
+                if (!ready) {
+                  await openSidebar();
+                  await clickSidebarSession(/产品策划.*个工作/, threadId);
+                  await waitForFocusedRoot(directory.roots[0]!);
+                  await openSidebar();
+                  await newA.click();
+                }
+                await model.click();
+                await page.getByRole('option', { name: /OpenAI API/ }).click();
+              }
+              const text = '续期后仍在当前员工的草稿中 @资料';
+              await local.getByRole('textbox').fill(text);
+              await local.locator('input[type=file]').setInputFiles({
+                name: 'renew-draft.csv',
+                mimeType: 'text/csv',
+                buffer: Buffer.from('label,value\na,1\n'),
+              });
+              const scope = {
+                workspaceId,
+                employeeInstanceId: employee.instanceId,
+              };
+              const startup = { ...scope, mode: 'draft' };
+              const renewing = page.waitForRequest(
+                origin + '/api/v1/d-entry/account/renew',
+              );
+              await page.route(
+                origin + '/api/v1/d-entry/account/renew',
+                (route) =>
+                  route.fulfill({ status: 202, json: { state: 'preparing' } }),
+              );
+              await page.route(
+                origin + '/api/v1/d-entry/account/prepare',
+                (route) => route.fulfill({ json: { state: 'ready' } }),
+              );
+              const navigated = page.waitForURL(
+                (url) =>
+                  url.searchParams.get('employeeInstanceId') ===
+                    employee.instanceId &&
+                  url.searchParams.get('mode') === 'draft' &&
+                  !url.searchParams.has('threadId'),
+              );
+              const selectedBeforeRenewal = new URL(page.url());
+              if (otherEmployee)
+                expect(
+                  selectedBeforeRenewal.searchParams.get('employeeInstanceId'),
+                ).toBe(employeeInstanceId);
+              else
+                expect(selectedBeforeRenewal.searchParams.get('mode')).not.toBe(
+                  'draft',
+                );
+              await page.route(
+                rpcUrl,
+                (route) =>
+                  route.fulfill({
+                    status: 409,
+                    headers: { 'x-allrice-account-renew': '1' },
+                  }),
+                { times: 1 },
+              );
+              await page.evaluate(
+                (selection) => {
+                  void window.__ALLRICE_ACCOUNT_WORKBENCH__!
+                    .readDraftModelCatalog!(
+                    selection,
+                    new AbortController().signal,
+                  ).catch(() => {});
+                },
+                { ...scope, employeeVersionId: employee.currentVersion.id },
+              );
+              expect((await renewing).postDataJSON().selection).toEqual(
+                startup,
+              );
+              await navigated;
+              await expect
+                .poll(() => local.getByRole('textbox').inputValue())
+                .toBe(text);
+              await local
+                .getByRole('button', { name: '移除附件 renew-draft.csv' })
+                .waitFor();
+              if (!otherEmployee)
+                expect(
+                  await local
+                    .getByLabel('选择模型', { exact: true })
+                    .innerText(),
+                ).toMatch(/OpenAI API/);
+              expect(
+                await page.evaluate(() =>
+                  sessionStorage.getItem('allrice:account-draft-handoff:v1'),
+                ),
+              ).toBeNull();
+              expect(explicitCreates).toHaveLength(0);
+              return;
+            }
             const stayOnB = scenario === 'background';
             const retireRoot = scenario === 'root';
             const rejectedBeforeQueue =
@@ -12715,11 +12848,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               void managerCatalog.catch(() => {});
               await openAutomations();
               await (await managerCatalog).finished();
+              // The mount's HTTP receipt can be superseded before the native
+              // catalog settles. Use the picker action's scoped read when it
+              // needs to populate the employee directory.
+              await page.waitForFunction(
+                ({ threadId, nativeSessionId }) => {
+                  const catalog = window.__a6Observed?.inspectSidebar(
+                    threadId,
+                    nativeSessionId,
+                  ).schedule;
+                  const snapshot = Reflect.get(
+                    document,
+                    Symbol.for('allrice.d-entry.schedule-directory'),
+                  );
+                  return (
+                    snapshot?.catalog?.manager === true ||
+                    (catalog?.status === 'error' && catalog.settled)
+                  );
+                },
+                {
+                  threadId: created.threadId,
+                  nativeSessionId: created.nativeSessionId,
+                },
+              );
+              await newAutomation.click();
+              await employeePicker.waitFor();
               await waitForScheduleCatalog(created, {
                 employeeId: employeeInstanceId,
               });
-              await newAutomation.click();
-              await employeePicker.waitFor();
               await page.keyboard.press('Escape');
               await employeePicker.waitFor({ state: 'detached' });
               await waitForScheduleCatalog(created, {
@@ -13756,6 +13912,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(p95).toBeLessThan(200);
           }
           phase = 'draft-model-revision';
+          // The bulk prompt cohort leaves native follows in this document.
+          // Isolate the intentional stale-revision response on a fresh mux.
+          const replayAddress = new URL(createdUrl);
+          replayAddress.searchParams.set('threadId', foreground.threadId);
+          await page.goto(replayAddress.href);
+          await waitForFocusedRoot(foreground);
+          await expandComposerSidebar();
+          await page
+            .getByRole('button', { name: /和 产品策划 开新会话/ })
+            .click();
           const offDraft = localSessionDraft(page);
           const offSwitch = offDraft.getByRole('switch', {
             name: '当前会话的团队任务',
@@ -14487,6 +14653,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       [
         'renew',
         'restores a pending employee draft across document renewal and checks the original receipt',
+      ],
+      [
+        'renew-plus',
+        'keeps an unsent draft opened from a historical thread across renewal',
+      ],
+      [
+        'renew-other-employee',
+        'renews for the draft employee after switching from another employee draft',
       ],
     ] as const) {
       it(name, { timeout: 120_000 }, runAccountFixture(scenario));

@@ -1082,7 +1082,7 @@ for directory in (inflight, disabled):
         if name in ('web.plist', 'worker.plist', 'state', 'worker-exit',
                     'person-vm-resign.json', 'person-vm-resign-writing',
                     'person-vm-resign-restored', 'rollback-web.plist',
-                    'rollback-worker.plist'):
+                    'rollback-worker.plist', 'resign-handoff.json', 'resign-smoke-exit'):
             with open(os.path.join(directory, name), 'rb') as file:
                 os.fsync(file.fileno())
 for directory in (inflight, disabled, agents, os.path.dirname(inflight)):
@@ -1155,9 +1155,16 @@ print(op["root"], op["sha"], handoff["smokeOut"], sep="\n")' \
 }
 
 record_managed_resign_smoke() {
-  (umask 077; printf '%s\n' "$1" > "$INFLIGHT/resign-smoke-exit.tmp") &&
-    mv -f "$INFLIGHT/resign-smoke-exit.tmp" "$INFLIGHT/resign-smoke-exit" &&
-    sync_resign_recovery_state
+  "$M1_PY" - "$INFLIGHT/resign-smoke-exit" "$1" <<'PYTHON' || return 1
+import os, sys
+path, status = sys.argv[1:]
+with open(path + '.tmp', 'w', opener=lambda p, f: os.open(p, f, 0o600)) as file:
+    file.write(str(int(status)) + '\n')
+    file.flush()
+    os.fsync(file.fileno())
+os.replace(path + '.tmp', path)
+PYTHON
+  sync_resign_recovery_state
 }
 
 publish_managed_resign() { # candidate release
