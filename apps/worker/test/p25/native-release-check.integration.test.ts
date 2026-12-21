@@ -919,14 +919,18 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
     itWithLatestSchema(
       'omits a retired legacy root from stopped capture only with scoped purge evidence',
       async () => {
-        const legacy = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+        const legacy = await createRuntimeFixtureDatabase({
+          ownSchemaOnly: true,
+        });
         const { db } = legacy;
         try {
           const f = await createRunAuthorityFixture(db, {
             configure: false,
             executionGeneration: '4.0',
           });
-          await db.begin((tx) => ensureGeneralEmployeeInstance(tx, f.assignment));
+          await db.begin((tx) =>
+            ensureGeneralEmployeeInstance(tx, f.assignment),
+          );
 
           async function pinLegacyRoot(vmId: string) {
             const threadId = randomUUID();
@@ -968,10 +972,14 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             return threadId;
           }
           const inspect = () => db.begin(inspectDEntryLegacyRoots);
-          const recordPlatformPurge = (vmId: string, personId: string) => db`
+          const recordPlatformPurge = (
+            vmId: string,
+            personId: string,
+            organizationId = f.org,
+          ) => db`
             insert into allrice_audit_events
               (organization_id,action,resource_type,resource_id,decision,reason,metadata)
-            values (${f.org},'person_vm.platform.purge-disk.succeeded','person_vm',${vmId},
+            values (${organizationId},'person_vm.platform.purge-disk.succeeded','person_vm',${vmId},
               'recorded','disk retired',${db.json({ personId })})`;
           const deleteVm = randomUUID();
           const deletedThread = await pinLegacyRoot(deleteVm);
@@ -983,7 +991,11 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
               {
                 threadId: deletedThread,
                 purged: false,
-                checks: { threadScope: true, rootClaim: true, retainedVm: false },
+                checks: {
+                  threadScope: true,
+                  rootClaim: true,
+                  retainedVm: false,
+                },
               },
             ]);
             await expect(check('stopped')).rejects.toThrow(
@@ -996,6 +1008,14 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             await recordPlatformPurge(deleteVm, randomUUID());
             await db`insert into person_vm_audit (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
               values (${deleteVm},${f.user},${f.org},${randomUUID()},'delete-disk','failed',1)`;
+            await expect(inspect()).resolves.toMatchObject([{ purged: false }]);
+
+            const otherOrg = randomUUID();
+            await db`insert into allrice_organizations (id,slug,name)
+              values (${otherOrg},${'org-' + otherOrg},'Other organization')`;
+            await recordPlatformPurge(deleteVm, f.user, otherOrg);
+            await db`insert into person_vm_audit (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+              values (${deleteVm},${f.user},${otherOrg},${randomUUID()},'delete-disk','succeeded',1)`;
             await expect(inspect()).resolves.toMatchObject([{ purged: false }]);
 
             await db`insert into person_vm_audit (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
@@ -1037,7 +1057,11 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             );
             expect(row).toMatchObject({
               purged: false,
-              checks: { threadScope: false, rootClaim: true, retainedVm: false },
+              checks: {
+                threadScope: false,
+                rootClaim: true,
+                retainedVm: false,
+              },
             });
           });
         } finally {

@@ -217,21 +217,17 @@ it.skipIf(process.platform === 'darwin' && !ext4Tools)(
     });
     expect(stats()).toMatch(/Filesystem features:.*\bneeds_recovery\b/);
     const onDetached = vi.fn(async () => {});
-    await f.disk.detach(f.ref, signal(), onDetached);
-    expect(onDetached).toHaveBeenCalledExactlyOnceWith(mount);
-    expect(fsck).not.toHaveBeenCalled();
-    expect(stats()).toMatch(/Filesystem features:.*\bneeds_recovery\b/);
-
-    await f.disk.attach(f.ref, signal());
     fsck.mockResolvedValueOnce('');
-    await expect(f.disk.detach(f.ref, signal())).rejects.toMatchObject({
-      code: 'CLEANUP_INCOMPLETE',
-    });
+    await expect(
+      f.disk.detach(f.ref, signal(), onDetached),
+    ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+    expect(onDetached).not.toHaveBeenCalled();
     expect(await f.disk.verifyAttachedMount(f.ref, signal())).toBe(mount);
     fsck.mockClear();
 
     const detaching = AbortSignal.timeout(10_000);
-    await f.disk.detach(f.ref, detaching);
+    await f.disk.detach(f.ref, detaching, onDetached);
+    expect(onDetached).toHaveBeenCalledExactlyOnceWith(mount);
     expect(fsck).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ args: ['-p', work], signal: detaching }),
     );
@@ -241,6 +237,26 @@ it.skipIf(process.platform === 'darwin' && !ext4Tools)(
     expect(stats()).toMatch(/Filesystem state:\s+clean/);
   },
 );
+
+it('rejects an ext4 error state and permits an explicit erase to detach it', async () => {
+  const f = await rebootFixture(2);
+  const mount = await f.disk.attach(f.ref, signal());
+  const work = join(mount, ACCOUNT_WORK_DISK_NAME);
+  const image = Buffer.alloc(2048);
+  image.writeUInt16LE(0xef53, 1024 + 0x38);
+  image.writeUInt16LE(0x0003, 1024 + 0x3a); // EXT2_VALID_FS | EXT2_ERROR_FS
+  await writeFile(work, image);
+
+  await expect(f.disk.detach(f.ref, signal())).rejects.toMatchObject({
+    code: 'CLEANUP_INCOMPLETE',
+  });
+  expect(await f.disk.verifyAttachedMount(f.ref, signal())).toBe(mount);
+  await f.disk.detach(f.ref, signal(), undefined, {
+    skipWorkDiskRecovery: true,
+  });
+  expect(await f.disk.verifyAttachedMount(f.ref, signal())).toBeNull();
+  expect(await readFile(work)).toEqual(image);
+});
 
 it.each([
   ['short', Buffer.from('pg-work-ext4')],

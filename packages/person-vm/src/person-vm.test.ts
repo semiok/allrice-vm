@@ -2165,7 +2165,10 @@ describe('host lifecycle service entrypoints (synthetic runtime; not real VM acc
       h = harness(store),
       { rc, binding } = await running(h);
     h.states.set(binding.vmId, 'stopped');
+    const detach = vi.spyOn(h.disk, 'detach');
     expect((await h.service.delete(rc, {}, signal())).diskRetained).toBe(true);
+    expect(detach).toHaveBeenCalledOnce();
+    expect(detach.mock.calls[0]?.[3]).toBeUndefined();
     expect(h.disks.has(binding.vmId)).toBe(true);
     expect((await h.service.create(rc, signal())).vmId).toBe(binding.vmId);
     await expect(
@@ -2188,6 +2191,46 @@ describe('host lifecycle service entrypoints (synthetic runtime; not real VM acc
       ),
     ).toBe(true);
     expect((await h.service.create(rc, signal())).vmId).not.toBe(binding.vmId);
+  });
+  it('authorizes erasure before skipping recovery on a pending startup mount', async () => {
+    const h = harness();
+    const { rc, binding } = await running(h);
+    h.states.set(binding.vmId, 'stopped');
+    await h.service.stop(rc, signal());
+    const detachDisk = h.disk.detach;
+    const detach = vi
+      .spyOn(h.disk, 'detach')
+      .mockImplementation(async (...args) => {
+        if (!args[3]?.skipWorkDiskRecovery)
+          throw new PersonVmError('CLEANUP_INCOMPLETE');
+        await detachDisk(...args);
+      });
+    const service = new PersonVmService({
+      ...h.options,
+      native: { ...h.native, assertRetainedStartup: async () => {} },
+    });
+    await expect(
+      service.reconcileStoppedEntryForPrewarm(rc, binding, signal(), true),
+    ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+    expect(h.mounts.has(binding.vmId)).toBe(true);
+    detach.mockClear();
+
+    await expect(
+      service.delete(rc, { deleteDisk: true }, signal()),
+    ).rejects.toMatchObject({ code: 'DISK_DELETE_NOT_AUTHORIZED' });
+    expect(detach).not.toHaveBeenCalled();
+    expect(h.mounts.has(binding.vmId)).toBe(true);
+
+    h.authorizeDiskDelete(true);
+    await expect(
+      service.delete(rc, { deleteDisk: true }, signal()),
+    ).resolves.toMatchObject({ phase: 'deleted', diskRetained: false });
+    expect(detach.mock.calls.map(([, , , options]) => options)).toEqual([
+      { skipWorkDiskRecovery: true },
+      { skipWorkDiskRecovery: true },
+    ]);
+    expect(h.mounts.has(binding.vmId)).toBe(false);
+    expect(h.disks.has(binding.vmId)).toBe(false);
   });
   it('真实停止后重复stop不重置停机7天时钟', async () => {
     const h = harness(),

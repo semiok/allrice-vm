@@ -1891,6 +1891,55 @@ suite(
         where resource_id=${vmId} and action='person_vm.platform.retain-disk.denied'`;
       expect(denied?.actor_id).toBe(operator);
     });
+    it.each([
+      ['retain-disk', false],
+      ['retain-disk', true],
+      ['purge-disk', false],
+      ['purge-disk', true],
+    ] as const)(
+      'sets detach recovery from platform %s with native instance=%s',
+      async (action, hasInstance) => {
+        const owner = await createTarget();
+        const personId = owner.actor.id;
+        const { vmId } = await service.create(owner, signal());
+        const target = { vmId, tier: 'warm' } as const;
+        await disk.attach(target, signal());
+        if (hasInstance) {
+          await fixture.db`update person_virtual_machines
+            set instance_id=${randomUUID()},native_created=true,lease_epoch=1
+            where vm_id=${vmId}`;
+          nativeStates.set(vmId, 'stopped');
+        }
+        const review = await post(token, { action: 'review', personId });
+        expect(review.status).toBe(200);
+        const purge = action === 'purge-disk';
+        const detach = vi.spyOn(disk, 'detach');
+        try {
+          const result = await post(token, {
+            action,
+            personId,
+            vmId,
+            ...(purge
+              ? { confirmationId: review.json.confirmationId }
+              : { leaseEpoch: review.json.target.leaseEpoch }),
+          });
+          expect(result.status).toBe(200);
+          expect(result.json.vm).toMatchObject({
+            phase: 'deleted',
+            diskRetained: !purge,
+          });
+          expect(detach).toHaveBeenCalledExactlyOnceWith(
+            target,
+            expect.any(AbortSignal),
+            expect.any(Function),
+            purge ? { skipWorkDiskRecovery: true } : undefined,
+          );
+          expect(releasedHomes.has(vmId)).toBe(true);
+        } finally {
+          detach.mockRestore();
+        }
+      },
+    );
     it('audits a broken disk read and permits a new Worker to resume before a retained disk has an erase checkpoint', async () => {
       const owner = await createTarget();
       const personId = owner.actor.id;

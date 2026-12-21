@@ -143,6 +143,7 @@ export interface PersonVmDiskPort {
     disk: PersonDisk,
     signal: AbortSignal,
     onDetached?: (mount: string) => Promise<void>,
+    options?: Readonly<{ skipWorkDiskRecovery?: boolean }>,
   ): Promise<void>;
   move(
     disk: PersonDisk,
@@ -218,14 +219,19 @@ async function readWorkDiskSuperblock(path: string) {
       throw new Error('Invalid work disk file');
     if (info.size < 2048n) return null;
     const superblock = Buffer.alloc(128);
-    const { bytesRead } = await file.read(superblock, 0, superblock.length, 1024);
+    const { bytesRead } = await file.read(
+      superblock,
+      0,
+      superblock.length,
+      1024,
+    );
     if (bytesRead !== superblock.length)
       throw new Error('Short read of work disk superblock');
     if (superblock.readUInt16LE(0x38) !== 0xef53) return null;
     return {
       device: info.dev,
       inode: info.ino,
-      clean: (superblock.readUInt16LE(0x3a) & 0x0001) !== 0,
+      clean: superblock.readUInt16LE(0x3a) === 0x0001,
       needsRecovery: (superblock.readUInt32LE(0x60) & 0x0004) !== 0,
     };
   } finally {
@@ -240,7 +246,12 @@ async function findE2fsck() {
     '/sbin/e2fsck',
     '/usr/sbin/e2fsck',
   ]) {
-    if (await access(path, constants.X_OK).then(() => true, () => false))
+    if (
+      await access(path, constants.X_OK).then(
+        () => true,
+        () => false,
+      )
+    )
       return path;
   }
   throw new Error('e2fsck unavailable');
@@ -1202,10 +1213,12 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     disk: PersonDisk,
     signal: AbortSignal,
     onDetached?: (mount: string) => Promise<void>,
+    options?: Readonly<{ skipWorkDiskRecovery?: boolean }>,
   ) {
     if (await this.isAttached(disk, signal)) {
       const mount = this.mount(disk);
-      if (!onDetached) await this.replayWorkDiskJournal(mount, signal);
+      if (!options?.skipWorkDiskRecovery)
+        await this.replayWorkDiskJournal(mount, signal);
       await this.command(['detach', mount], signal);
     }
     if (await this.isAttached(disk, signal))

@@ -101,8 +101,9 @@ export function withAccountUpgradeDetachReceipt(
     target,
     signal,
     onDetached,
+    options,
   ) => {
-    await disk.detach(target, signal, onDetached);
+    await disk.detach(target, signal, onDetached, options);
     const scope = stop.getStore();
     if (!scope?.owner || !scope.requestId || scope.binding.vmId !== target.vmId)
       return;
