@@ -1,4 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import {
   lstat,
   link,
@@ -16,7 +18,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApfsPersonVmDisk, FilePersonVmKeyStore } from './encrypted-disk.ts';
-import type { Command, CommandRunner } from './process.ts';
+import { runCommand, type Command, type CommandRunner } from './process.ts';
+import { ACCOUNT_WORK_DISK_NAME } from './readonly-artifact.ts';
 import {
   fixtureVolumeUuid,
   signal,
@@ -68,7 +71,7 @@ async function directory() {
 const hash = (value: Buffer) =>
   createHash('sha256').update(value).digest('hex');
 
-async function rebootFixture(version: 1 | 2) {
+async function rebootFixture(version: 1 | 2, fsck?: CommandRunner) {
   const root = await directory();
   const volume = join(root, 'volume');
   const keys = new FilePersonVmKeyStore(join(root, 'keys'));
@@ -79,7 +82,12 @@ async function rebootFixture(version: 1 | 2) {
   let encrypted = true;
   let volumeUuid = fixtureVolumeUuid;
   const runner = syntheticApfsRunner(
-    async ({ executable, args, input }) => {
+    async (command) => {
+      const { executable, args, input } = command;
+      if (executable.endsWith('/e2fsck')) {
+        if (!fsck) throw Error('unexpected work disk recovery');
+        return fsck(command);
+      }
       if (executable.endsWith('/plutil')) return Buffer.from(input!).toString();
       if (args[0] === 'create') {
         correctKey = hash(Buffer.from(input!));
@@ -169,6 +177,97 @@ async function rebootFixture(version: 1 | 2) {
     },
   };
 }
+
+const ext4Tools = [
+  '/opt/homebrew/opt/e2fsprogs/sbin',
+  '/usr/local/opt/e2fsprogs/sbin',
+  '/usr/sbin',
+  '/sbin',
+].find((directory) => existsSync(join(directory, 'mke2fs')));
+
+it.skipIf(process.platform === 'darwin' && !ext4Tools)(
+  'replays a real ext4 journal in place before detaching a retained disk',
+  async () => {
+    const fsck = vi.fn(runCommand);
+    const f = await rebootFixture(2, fsck);
+    const mount = await f.disk.attach(f.ref, signal());
+    const work = join(mount, ACCOUNT_WORK_DISK_NAME);
+    const debugfs = join(ext4Tools!, 'debugfs');
+    const stats = () =>
+      execFileSync(debugfs, ['-R', 'stats', work], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    execFileSync(join(ext4Tools!, 'mke2fs'), [
+      '-q',
+      '-F',
+      '-t',
+      'ext4',
+      work,
+      '4096',
+    ]);
+    const { ino } = await lstat(work, { bigint: true });
+    expect(stats()).toMatch(/Filesystem state:\s+clean/);
+    await f.disk.detach(f.ref, signal());
+    expect(fsck).not.toHaveBeenCalled();
+
+    await f.disk.attach(f.ref, signal());
+    execFileSync(debugfs, ['-w', '-R', 'feature needs_recovery', work], {
+      stdio: 'pipe',
+    });
+    expect(stats()).toMatch(/Filesystem features:.*\bneeds_recovery\b/);
+    const onDetached = vi.fn(async () => {});
+    await f.disk.detach(f.ref, signal(), onDetached);
+    expect(onDetached).toHaveBeenCalledExactlyOnceWith(mount);
+    expect(fsck).not.toHaveBeenCalled();
+    expect(stats()).toMatch(/Filesystem features:.*\bneeds_recovery\b/);
+
+    await f.disk.attach(f.ref, signal());
+    fsck.mockResolvedValueOnce('');
+    await expect(f.disk.detach(f.ref, signal())).rejects.toMatchObject({
+      code: 'CLEANUP_INCOMPLETE',
+    });
+    expect(await f.disk.verifyAttachedMount(f.ref, signal())).toBe(mount);
+    fsck.mockClear();
+
+    const detaching = AbortSignal.timeout(10_000);
+    await f.disk.detach(f.ref, detaching);
+    expect(fsck).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ args: ['-p', work], signal: detaching }),
+    );
+    expect(await f.disk.verifyAttachedMount(f.ref, signal())).toBeNull();
+    expect((await lstat(work, { bigint: true })).ino).toBe(ino);
+    expect(stats()).not.toMatch(/Filesystem features:.*\bneeds_recovery\b/);
+    expect(stats()).toMatch(/Filesystem state:\s+clean/);
+  },
+);
+
+it.each([
+  ['short', Buffer.from('pg-work-ext4')],
+  ['2048-byte', Buffer.alloc(2048)],
+] as const)(
+  'detaches a %s non-ext4 work disk placeholder without changing its bytes',
+  async (_, contents) => {
+    const fsck = vi.fn(runCommand);
+    const f = await rebootFixture(2, fsck);
+    const mount = await f.disk.attach(f.ref, signal());
+    const work = join(mount, ACCOUNT_WORK_DISK_NAME);
+    await writeFile(work, contents);
+    await f.disk.detach(f.ref, signal());
+    expect(fsck).not.toHaveBeenCalled();
+    expect(await readFile(work)).toEqual(contents);
+  },
+);
+
+it('leaves the mount attached when the work disk path is a symlink', async () => {
+  const f = await rebootFixture(2);
+  const mount = await f.disk.attach(f.ref, signal());
+  await symlink(f.image, join(mount, ACCOUNT_WORK_DISK_NAME));
+  await expect(f.disk.detach(f.ref, signal())).rejects.toMatchObject({
+    code: 'CLEANUP_INCOMPLETE',
+  });
+  expect(await f.disk.verifyAttachedMount(f.ref, signal())).toBe(mount);
+});
 
 it('opens the exact retained image readonly and joins cleanup when inspection fails', async () => {
   const f = await rebootFixture(2);

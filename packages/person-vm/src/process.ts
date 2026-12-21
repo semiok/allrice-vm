@@ -6,6 +6,8 @@ export type Command = {
   args: readonly string[];
   env: Record<string, string>;
   input?: Uint8Array;
+  /** Additional exit codes that the executable defines as success. */
+  additionalSuccessExitCodes?: readonly number[];
   /** Native job wait prints a confirmed guest exit before exiting nonzero.
    * Only that protocol consumer may opt in and must validate its JSON result. */
   readNonzeroExit?: boolean;
@@ -53,7 +55,9 @@ export const runCommand: CommandRunner = async (command) => {
       if (
         failed ||
         code === null ||
-        (code !== 0 && !command.readNonzeroExit) ||
+        (code !== 0 &&
+          !command.additionalSuccessExitCodes?.includes(code) &&
+          !command.readNonzeroExit) ||
         command.signal.aborted
       ) {
         reject(

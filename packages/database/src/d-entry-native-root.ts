@@ -365,8 +365,10 @@ export async function inspectDEntryLegacyRoots(tx: TransactionSql) {
       owner_id: string;
       employee: string;
       pin: unknown;
+      valid_vm_id: boolean;
       claim_matches: boolean;
       retained_vm: boolean;
+      purged: boolean;
       disk_tier: 'warm' | 'cold' | null;
       archived: boolean;
     }[]
@@ -374,12 +376,26 @@ export async function inspectDEntryLegacyRoots(tx: TransactionSql) {
     select s.id,s.organization_id,s.workspace_id,s.owner_id,
       coalesce(s.employee_instance_id,s.employee_assignment_id) as employee,
       s.d_entry_native_root as pin, s.archived_at is not null as archived,
+      binding.vm_id is not null as valid_vm_id,
       s.d_entry_native_root_claim = s.d_entry_native_root - 'nativeSessionId' as claim_matches,
       coalesce(v.disk_retained and v.phase<>'deleted',false) as retained_vm,
-      v.disk_tier
+      v.disk_tier,
+      exists (
+        select 1 from person_vm_audit a where a.vm_id=binding.vm_id and a.person_id=s.owner_id
+          and a.organization_id=s.organization_id and a.action='delete-disk' and a.result='succeeded'
+        union all
+        select 1 from allrice_audit_events a where a.resource_id=binding.vm_id and a.organization_id=s.organization_id
+          and a.resource_type='person_vm' and a.action='person_vm.platform.purge-disk.succeeded'
+          and a.metadata @> jsonb_build_object('personId',s.owner_id::text)
+      ) as purged
     from allrice_chat_sessions s
+    cross join lateral (
+      select case when (s.d_entry_native_root#>>'{host,binding,vmId}')
+        ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        then (s.d_entry_native_root#>>'{host,binding,vmId}')::uuid end as vm_id
+    ) binding
     left join person_virtual_machines v on v.person_id=s.owner_id
-      and v.organization_id=s.organization_id and v.vm_id::text=s.d_entry_native_root#>>'{host,binding,vmId}'
+      and v.organization_id=s.organization_id and v.vm_id=binding.vm_id
     where s.execution_generation='4.0' and s.d_entry_native_root is not null
     order by s.id`;
   return rows.map((row) => {
@@ -392,7 +408,7 @@ export async function inspectDEntryLegacyRoots(tx: TransactionSql) {
     };
     let pin;
     try {
-      pin = projectPin(row.pin, identity);
+      if (row.valid_vm_id) pin = projectPin(row.pin, identity);
     } catch {
       /* Report the rejected scope. */
     }
@@ -411,7 +427,7 @@ export async function inspectDEntryLegacyRoots(tx: TransactionSql) {
         ? (pinSchema.parse(row.pin).birthArtifact ?? null)
         : null,
       originDigest: pin?.rootOriginDigest ?? null,
-      purged: false,
+      purged: Boolean(pin) && row.purged && !row.retained_vm,
       checks: {
         threadScope: !!pin,
         rootClaim: row.claim_matches === true,
