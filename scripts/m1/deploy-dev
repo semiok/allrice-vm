@@ -843,14 +843,14 @@ print(op)' "$INFLIGHT/person-vm-resign.json" "$rel" "$prev") || return 1
     writer_possible=1
     if managed_resign_committed; then
       RECOVERY_TARGET=candidate
-      resume_managed_resign_candidate
+      resume_managed_resign_candidate && finish_managed_resign_forward
       return
     fi
     why=$(check_contract_known "$rel") || compatibility=$?
     if [ "$compatibility" = 2 ]; then
       RECOVERY_TARGET=candidate
       say "$why. Recovering the active journal generation."
-      resume_managed_resign_candidate
+      resume_managed_resign_candidate && finish_managed_resign_forward
       return
     fi
     [ "$compatibility" = 0 ] || { say "$why"; return 1; }
@@ -901,7 +901,7 @@ print(op)' "$INFLIGHT/person-vm-resign.json" "$rel" "$prev") || return 1
   if [ "$writer_possible" = 1 ] && [ "$compatibility" = 2 ]; then
     RECOVERY_TARGET=candidate
     say "$why. Recovering the active journal generation."
-    resume_managed_resign_candidate
+    resume_managed_resign_candidate && finish_managed_resign_forward
     return
   fi
   [ "$stopped" = yes ] || { say "could not stop the services to restore them"; return 1; }
@@ -1021,6 +1021,12 @@ precheck() { # rel sha art log [phase] [previous generation or capture path] [pr
   elif [ "$phase" = resign-plan ]; then
     cli_args=(--resign=plan --previous-generation="$6" --previous-root="$7" --previous-sha="$8")
   fi
+  # The collector ships with the split between historical birth evidence and
+  # the current disk observation. Older targets keep their original verifier.
+  if { [ "$phase" = pre-stop ] || { [ "$phase" = stopped ] && [ -z "${6:-}" ]; }; } &&
+      [ -f "$1/scripts/dev-release/capture-native-retention.mjs" ]; then
+    cli_args=(--live-retention=yes)
+  fi
   if { [ "$phase" = stopped ] || [ "$phase" = rollback-preview ]; } && [ -n "${6:-}" ]; then
     env_args+=(ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST="$6" ALLRICE_DSH_D_ENTRY_RETENTION_SHA256="$7")
   fi
@@ -1076,7 +1082,7 @@ for directory in (inflight, disabled):
         if name in ('web.plist', 'worker.plist', 'state', 'worker-exit',
                     'person-vm-resign.json', 'person-vm-resign-writing',
                     'person-vm-resign-restored', 'rollback-web.plist',
-                    'rollback-worker.plist'):
+                    'rollback-worker.plist', 'resign-handoff.json', 'resign-smoke-exit'):
             with open(os.path.join(directory, name), 'rb') as file:
                 os.fsync(file.fileno())
 for directory in (inflight, disabled, agents, os.path.dirname(inflight)):
@@ -1115,26 +1121,88 @@ resign_commit_path() {
   printf '%s/person-vm-resign-committed/%s.json\n' "$STATE" "$(basename "$1")"
 }
 
-publish_managed_resign() { # candidate release, approved capture JSON
-  "$M1_PY" - "$INFLIGHT" "$(resign_commit_path "$1")" "$2" <<'PYTHON'
+record_managed_resign_handoff() { # verified apply receipt, previous was active, smoke out
+  "$M1_PY" - "$INFLIGHT/resign-handoff.json" "$@" <<'PYTHON'
+import json, os, sys
+path, captures, active, smoke = sys.argv[1:]
+# Accept the original apply receipt for sealed releases predating refreshedCapture.
+data = json.loads(captures)
+if not isinstance(data, dict) or 'approvedCapture' not in data:
+    data = dict(approvedCapture=data, refreshedCapture=None)
+with open(path + '.tmp', 'x', opener=lambda p, f: os.open(p, f, 0o600)) as file:
+    json.dump(dict(data, previousWasActive=active=='1', smokeOut=smoke), file)
+    file.flush()
+    os.fsync(file.fileno())
+os.replace(path + '.tmp', path)
+PYTHON
+}
+
+finish_managed_resign_forward() {
+  local values rel sha smoke_out rc=0
+  managed_resign_committed && return 0
+  # Older in-flight records have no smoke/capture checkpoint. Keep them for
+  # the operator after restoring service instead of discarding rollback custody.
+  values=$("$M1_PY" -c 'import json,sys
+op, handoff = (json.load(open(path)) for path in sys.argv[1:])
+print(op["root"], op["sha"], handoff["smokeOut"], sep="\n")' \
+    "$INFLIGHT/person-vm-resign.json" "$INFLIGHT/resign-handoff.json") || return 1
+  { IFS= read -r rel && IFS= read -r sha && IFS= read -r smoke_out; } <<<"$values" || return 1
+  if [ ! -f "$INFLIGHT/resign-smoke-exit" ]; then
+    deploy_smoke "$rel" "$sha" "$smoke_out" || rc=$?
+    record_managed_resign_smoke "$rc" || return 1
+  fi
+  publish_managed_resign "$rel"
+}
+
+record_managed_resign_smoke() {
+  "$M1_PY" - "$INFLIGHT/resign-smoke-exit" "$1" <<'PYTHON' || return 1
+import os, sys
+path, status = sys.argv[1:]
+with open(path + '.tmp', 'w', opener=lambda p, f: os.open(p, f, 0o600)) as file:
+    file.write(str(int(status)) + '\n')
+    file.flush()
+    os.fsync(file.fileno())
+os.replace(path + '.tmp', path)
+PYTHON
+  sync_resign_recovery_state
+}
+
+publish_managed_resign() { # candidate release
+  "$M1_PY" - "$INFLIGHT" "$(resign_commit_path "$1")" "$STATE/.previous-release" <<'PYTHON'
 import json, os, re, sys, tempfile
-inflight, path, approved = sys.argv[1:]
+inflight, path, previous = sys.argv[1:]
 with open(os.path.join(inflight, 'person-vm-resign.json')) as file:
     data = json.load(file)
 with open(os.path.join(inflight, 'person-vm-resign-writing')) as file:
     assert file.read() == data['operationId'] + '\n'
-capture = json.loads(approved)
-if capture is not None:
-    assert os.path.realpath(capture['path']) == capture['path']
-    assert re.fullmatch(r'sha256:[a-f0-9]{64}', capture['sha256'])
+with open(os.path.join(inflight, 'resign-handoff.json')) as file:
+    handoff = json.load(file)
+with open(os.path.join(inflight, 'resign-smoke-exit')) as file:
+    smoke_exit = int(file.read())
+capture, refreshed = (handoff[key] for key in ('approvedCapture', 'refreshedCapture'))
+for evidence in (capture, refreshed):
+    if evidence is not None:
+        assert os.path.realpath(evidence['path']) == evidence['path']
+        assert re.fullmatch(r'sha256:[a-f0-9]{64}', evidence['sha256'])
 directory = os.path.dirname(path)
 os.makedirs(directory, mode=0o700, exist_ok=True)
-fd, staged = tempfile.mkstemp(dir=directory)
-with os.fdopen(fd, 'w') as file:
-    json.dump(dict(data, state='committed', capture=capture), file)
-    file.flush()
-    os.fsync(file.fileno())
-os.replace(staged, path)
+def publish(target, write):
+    fd, staged = tempfile.mkstemp(dir=os.path.dirname(target))
+    try:
+        with os.fdopen(fd, 'w') as file:
+            write(file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(staged, target)
+    finally:
+        if os.path.exists(staged):
+            os.unlink(staged)
+if handoff['previousWasActive']:
+    publish(previous, lambda file: file.write(data['previousRoot'] + '\n' + data['root'] + '\n'))
+elif os.path.exists(previous):
+    os.unlink(previous)
+publish(path, lambda file: json.dump(dict(data, state='committed', capture=capture,
+    refreshedCapture=refreshed, smoke=dict(exitCode=smoke_exit, out=handoff['smokeOut'])), file))
 for parent in (directory, os.path.dirname(directory)):
     fd = os.open(parent, os.O_RDONLY)
     try:
@@ -1156,6 +1224,8 @@ with open(path) as file:
     committed = json.load(file)
 assert committed.pop('state') == 'committed'
 del committed['capture']
+committed.pop('refreshedCapture', None)
+committed.pop('smoke', None)
 sys.exit(0 if committed == pending else 1)
 PYTHON
 }
@@ -1207,7 +1277,7 @@ d=json.load(sys.stdin)
 assert d["phase"]=="stopped" and d["operationId"]==sys.argv[2] and d["releaseSha"]==sys.argv[3]
 if sys.argv[1]=="apply":
     assert d["verified"] is True
-    print(json.dumps(d["approvedCapture"]))
+    print(json.dumps(dict(approvedCapture=d["approvedCapture"], refreshedCapture=d.get("refreshedCapture"))))
 else:
     assert d["inspected" if sys.argv[1]=="inspect-rollback" else "rolledBack"] is True
     cap=d["capture"]
@@ -1629,6 +1699,8 @@ deploy() {
       die "the journal contract row changed during stop"
     say "replacing retained Person VM seals and running the stopped native check"
     resign_capture=$(run_managed_resign apply) || die "$resign_capture" 4
+    record_managed_resign_handoff "$resign_capture" "$cur_active" "$smoke_out" &&
+      sync_resign_recovery_state || die "could not save the stopped resign and smoke evidence"
   else
     why=$(check_stopped_native "$rel" "$sha" "$art") || die "$why" 4
     pre_migrate_snapshot "$(basename "$rel")" "$pending" "$snap"
@@ -1657,20 +1729,22 @@ deploy() {
       boot=$(wait_for_managed_vm_owner "$rel" no "$candidate_process") ||
       die "candidate Person VM Host readiness is unconfirmed"
     deploy_smoke "$rel" "$sha" "$smoke_out" || smoke_rc=$?
+    record_managed_resign_smoke "$smoke_rc" || die "could not save the smoke exit. See $smoke_out/result.json"
     verify_restored_vm_owner "$rel" no "$candidate_process" managed "$boot" >/dev/null ||
       die "candidate Person VM Host readiness changed during smoke. See $smoke_out/result.json" "$((smoke_rc == 0 ? 1 : smoke_rc))"
     MANAGED_BOOT_UNCONFIRMED=""
     [ "$smoke_rc" = 0 ] || die "managed release smoke failed. See $smoke_out/result.json" "$smoke_rc"
   fi
   # Records first, then clear the in-flight state, then release the lock.
-  log_deploy kind deploy fromRelease "$cur_rel" fromSha "$cur_sha" fromArtifact "$cur_art" toRelease "$rel" toSha "$sha" toArtifact "$art" ref "$ref" downtimeSeconds "$downtime"
   # Parked configuration may never have been healthy: do not offer it as the default rollback.
-  if [ "$cur_active" = 1 ]; then printf '%s\n%s\n' "$cur_rel" "$rel" > "$STATE/.previous-release"
-  else rm -f "$STATE/.previous-release"; fi
   if [ "$resign" = 1 ]; then
-    publish_managed_resign "$rel" "$resign_capture" ||
-      die "could not commit the Person VM switch evidence"
+    publish_managed_resign "$rel" || die "could not commit the Person VM switch evidence"
+  elif [ "$cur_active" = 1 ]; then
+    printf '%s\n%s\n' "$cur_rel" "$rel" > "$STATE/.previous-release"
+  else
+    rm -f "$STATE/.previous-release"
   fi
+  log_deploy kind deploy fromRelease "$cur_rel" fromSha "$cur_sha" fromArtifact "$cur_art" toRelease "$rel" toSha "$sha" toArtifact "$art" ref "$ref" downtimeSeconds "$downtime"
   inflight_end; release_lock
   say "Dev now runs ${sha:0:8} (downtime ${downtime}s); lock released"
   prune_releases

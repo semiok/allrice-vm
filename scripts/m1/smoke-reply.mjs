@@ -2,166 +2,133 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 
-// Runs in the browser through Locator.evaluate. Keep reply evidence inside the
-// ChatTranscript message paired with the exact user bubble, never the sidebar.
+// Runs inside the mounted DSH conversation. The native turn coordinate links
+// the exact human bubble, final assistant content and delivered file cards.
 export function readSmokeReply(transcript, { prompt, marker }) {
-  const messages = [...transcript.querySelectorAll('[id^="message-"]')];
-  const userIndex = messages.findLastIndex((message) =>
-    [...message.querySelectorAll('[class*="userBubble"]')].some(
-      (bubble) =>
-        bubble.closest('[id^="message-"]') === message &&
-        !bubble.closest('[data-process-member]') &&
-        bubble.innerText.trim() === prompt.trim(),
-    ),
-  );
   const visible = (elements) =>
     [...elements].filter((element) => element.getClientRects().length > 0);
-  const bodyOf = (message) => {
-    // WorkProcess marks earlier reply segments as process members. The final
-    // reply stays outside that history; non-parts replies use assistantCopy.
-    const bodies = visible(
-      message?.querySelectorAll(
-        '[data-work-reply]:not([data-process-member]), [class*="assistantCopy"]',
-      ) ?? [],
-    ).filter((body) => !body.closest('[data-process-member]'));
-    return {
-      text: bodies.map((body) => body.innerText).join('\n'),
-      // AssistantMarkdown adapts authenticated file links to /download?name=
-      // <filename>. The visible link label need not contain its extension.
-      links: bodies.flatMap((body) =>
-        visible(body.querySelectorAll('a[href]')).map((link) =>
-          link.getAttribute('href'),
-        ),
-      ),
-    };
-  };
-  const assistant = userIndex < 0 ? undefined : messages[userIndex + 1];
-  const reply = bodyOf(assistant);
-  const timing =
-    assistant?.querySelector('[aria-label="本轮运行时间"]')?.innerText ?? '';
-  // These cards are rendered from this assistant Run's authenticated task IDs.
-  // Their state is reminder evidence only, never file-generation evidence.
-  const automation = visible(
-    assistant?.querySelectorAll('[data-tool="schedule_create"]') ?? [],
-  )
-    .map((card) => card.innerText)
-    .join('\n');
-  let delivered = false;
-  if (marker && userIndex >= 0) {
-    for (let index = userIndex + 2; index + 1 < messages.length; index++) {
-      const trigger = messages[index];
-      if (
-        trigger.querySelector('[data-turn-trigger]') &&
-        [...trigger.querySelectorAll('button')].some(
-          (button) => button.innerText.trim() === '查看任务',
-        ) &&
-        bodyOf(messages[index + 1]).text.includes(marker)
-      ) {
-        delivered = true;
-        break;
-      }
-    }
-  }
-  return { ...reply, timing, automation, delivered };
-}
-
-// CSV only: a native relative Markdown image renders imageAlt, without an img.
-// Keep this separate from the shared Office/chat/reminder evidence contract.
-export function readSmokeCsvReply(transcript, { prompt }) {
-  const messages = [...transcript.querySelectorAll('[id^="message-"]')];
-  const index = messages.findLastIndex((message) =>
-    [...message.querySelectorAll('[class*="userBubble"]')].some(
-      (bubble) =>
-        bubble.closest('[id^="message-"]') === message &&
-        !bubble.closest('[data-process-member]') &&
-        bubble.innerText.trim() === prompt.trim(),
-    ),
+  const rows = visible(
+    transcript.querySelectorAll('[data-chat-flow-kind][data-chat-turn]'),
   );
-  const user = messages[index],
-    assistant = index < 0 ? null : messages[index + 1];
-  const visible = (elements) =>
-    [...elements].filter(
-      (element) =>
-        element.getClientRects().length > 0 &&
-        element.closest('[id^="message-"]') === assistant &&
-        !element.closest('[data-process-member]'),
+  const user = rows.findLast(
+    (row) =>
+      row.dataset.chatFlowKind === 'user' &&
+      row.querySelector('[data-message-bubble]')?.innerText.trim() ===
+        prompt.trim(),
+  );
+  const turn = Number(user?.dataset.chatTurn);
+  const textOf = (row) =>
+    row?.querySelector('[data-text-interaction-source]')?.innerText.trim() ??
+    '';
+  const replyAt = (number) =>
+    rows.findLast(
+      (row) =>
+        Number(row.dataset.chatTurn) === number &&
+        row.dataset.chatFlowKind === 'assistant-step' &&
+        !row.hasAttribute('data-turn-process-member') &&
+        row.dataset.chatGroupPart !== 'reasoning' &&
+        textOf(row),
     );
-  const bodies = visible(
-    assistant?.querySelectorAll(
-      '[data-work-reply]:not([data-process-member]), [class*="assistantCopy"]',
-    ) ?? [],
-  );
-  const all = (selector) =>
-    bodies.flatMap((body) => visible(body.querySelectorAll(selector)));
+  const sameTurn = Number.isSafeInteger(turn)
+    ? rows.filter((row) => Number(row.dataset.chatTurn) === turn)
+    : [];
+  const tail = sameTurn.find((row) => row.dataset.chatFlowKind === 'turn-tail');
   return {
-    userMessageId: user?.id.slice('message-'.length) ?? null,
-    assistantMessageId: assistant?.id.slice('message-'.length) ?? null,
-    runId:
-      assistant
-        ?.querySelector('[data-process-region]')
-        ?.getAttribute('data-process-region') ?? null,
-    links: all('a[href]').map((link) => ({
-      href: link.getAttribute('href'),
-      text: link.innerText,
-    })),
-    images: all('img[src]').map((image) => image.getAttribute('src')),
-    captions: all('span[class*="imageAlt"]')
-      .filter((span) => !span.closest('pre, code'))
-      .map((span) => span.innerText),
+    nativeSessionId: transcript.getAttribute('data-conversation-session'),
+    turn: sameTurn.length ? turn : null,
+    text: textOf(replyAt(turn)),
+    completed: sameTurn.some(
+      (row) =>
+        row.dataset.chatFlowKind === 'turn-process' &&
+        row
+          .querySelector('[data-turn-process]')
+          ?.innerText.trim()
+          .startsWith('已完成'),
+    ),
+    files: visible(
+      tail?.querySelectorAll(
+        '[data-presented-file] button[aria-label^="侧栏预览 "]',
+      ) ?? [],
+    ).map((button) =>
+      button.getAttribute('aria-label').slice('侧栏预览 '.length),
+    ),
+    delivered: Boolean(
+      marker &&
+      rows.some(
+        (row) =>
+          Number(row.dataset.chatTurn) > turn &&
+          row.dataset.chatFlowKind === 'turn-trigger' &&
+          row
+            .querySelector('[data-turn-trigger] button')
+            ?.innerText.includes('自动化任务') &&
+          textOf(replyAt(Number(row.dataset.chatTurn))).includes(marker),
+      ),
+    ),
   };
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export function smokeCsvProofSql({
-  sessionId,
-  userMessageId,
-  assistantMessageId,
-  runId,
+  threadId,
+  nativeSessionId,
+  turn,
   prompt,
   account,
 }) {
   if (
-    ![sessionId, userMessageId, assistantMessageId].every((id) =>
-      uuid.test(id ?? ''),
-    ) ||
-    (runId && !uuid.test(runId)) ||
+    !uuid.test(threadId ?? '') ||
+    !nativeSessionId ||
     !prompt ||
-    !account
+    !account ||
+    !Number.isSafeInteger(turn) ||
+    turn < 0
   )
     throw Error('csv_turn_ids_missing');
+
   const literal = (value) => `'${value.replaceAll("'", "''")}'`;
-  return `select jsonb_build_object(
-    'sessionId',er.session_id,'userMessageId',er.user_message_id,'assistantMessageId',er.assistant_message_id,
-    'runId',er.run_id,'text',answer.content->>'text','objects',coalesce((
-      select jsonb_agg(jsonb_build_object('id',o.id,'runId',a.run_id,'sessionId',v.session_id,
-        'mediaType',o.media_type,'sizeBytes',o.size_bytes,'checksum',o.checksum,'state',o.state,
-        'immutable',o.immutable,'format',v.format,'fileName',v.file_name))
-      from allrice_workbench_artifacts a
+  return `with prompt_task as (
+    select q.*
+    from allrice_d_entry_task_queue q
+    join allrice_users u on u.id=q.person_id
+    join allrice_d_entry_employee_sessions s on s.thread_id=q.thread_id
+      and s.organization_id=q.organization_id and s.workspace_id=q.workspace_id
+      and s.person_id=q.person_id and s.employee_instance_id=q.employee_instance_id
+      and s.vm_id=q.vm_id and s.native_session_id=q.native_session_id
+      and s.parent_native_session_id is null
+    where q.thread_id=${literal(threadId)} and q.native_session_id=${literal(nativeSessionId)}
+      and q.source='prompt' and u.username=${literal(account)}
+      and q.input #> '{request,content}' @> jsonb_build_array(
+        jsonb_build_object('type','text','text',${literal(prompt)}::text))
+  )
+  select jsonb_build_object('threadId',q.thread_id,'nativeSessionId',q.native_session_id,
+    'turn',${turn},'taskId',q.id,'requestId',q.request_id,'objects',coalesce((
+      select jsonb_agg(jsonb_build_object('id',o.id,'runId',r.id,'mediaType',o.media_type,
+        'sizeBytes',o.size_bytes,'checksum',o.checksum,'fileName',v.file_name))
+      from allrice_runs r
+      join allrice_workbench_artifacts a on a.run_id=r.id and a.organization_id=r.organization_id
+        and a.workspace_id=r.workspace_id and a.owner_id=r.owner_id
+      join allrice_run_events e on e.id::text=a.provenance->>'stepId' and e.run_id=r.id
+        and e.organization_id=r.organization_id and e.workspace_id=r.workspace_id
       join allrice_deliverable_versions v on v.id=a.version_id and v.organization_id=a.organization_id
         and v.workspace_id=a.workspace_id and v.owner_id=a.owner_id
       join allrice_storage_objects o on o.id=v.object_id and o.organization_id=v.organization_id
         and o.workspace_id=v.workspace_id and o.owner_id=v.owner_id
-      join allrice_file_references f on f.object_id=o.id and f.session_id=v.session_id
-        and f.organization_id=o.organization_id and f.workspace_id=o.workspace_id and f.owner_id=o.owner_id
-      where a.run_id=er.run_id and a.organization_id=er.organization_id and a.workspace_id=er.workspace_id
-        and a.owner_id=er.owner_id and v.session_id=er.session_id and v.format='png'
-        and o.state='ready' and o.deleted_at is null and o.immutable and o.media_type='image/png'
-        and o.category in ('exports','artifacts') and (o.retention_until is null or o.retention_until>clock_timestamp())
+      where r.organization_id=q.organization_id and r.workspace_id=q.workspace_id and r.owner_id=q.person_id
+        and r.state='succeeded' and r.visibility='private'
+        and r.execution_spec @> jsonb_build_object('generation','4.0','source','dsh-native-prompt',
+          'threadId',q.thread_id,'vmId',q.vm_id,'employeeInstanceId',q.employee_instance_id,
+          'rootSessionId',q.native_session_id,'nativeRequestId',q.request_id,'loginSessionId',q.login_session_id)
+        and e.event_type='step.started'
+        and e.payload @> jsonb_build_object('source','dsh-native-attempt','kind','assistant',
+          'sessionId',q.native_session_id,'turn',${turn})
+        and a.kind='file' and a.request_id ~ '^dsh-delivery:[a-f0-9]{64}:[a-f0-9]{64}$'
+        and v.session_id=q.thread_id and v.format='png' and o.media_type='image/png'
+        and o.state='ready' and o.deleted_at is null and o.immutable and o.category='exports'
+        and (o.retention_until is null or o.retention_until>clock_timestamp())
     ),'[]'::jsonb)) as proof
-    from allrice_employee_runs er
-    join allrice_runs r on r.id=er.run_id and r.organization_id=er.organization_id
-      and r.workspace_id=er.workspace_id and r.owner_id=er.owner_id
-    join allrice_chat_sessions s on s.id=er.session_id and s.organization_id=er.organization_id
-      and s.workspace_id=er.workspace_id and s.owner_id=er.owner_id
-    join allrice_users u on u.id=er.owner_id
-    join allrice_messages question on question.id=er.user_message_id and question.session_id=er.session_id
-      and question.organization_id=er.organization_id and question.workspace_id=er.workspace_id and question.owner_id=er.owner_id
-    join allrice_messages answer on answer.id=er.assistant_message_id and answer.session_id=er.session_id
-      and answer.organization_id=er.organization_id and answer.workspace_id=er.workspace_id and answer.owner_id=er.owner_id
-    where er.session_id=${literal(sessionId)} and er.user_message_id=${literal(userMessageId)}
-      and er.assistant_message_id=${literal(assistantMessageId)} ${runId ? `and er.run_id=${literal(runId)}` : ''}
-      and question.role='user' and question.content->>'text'=${literal(prompt)} and u.username=${literal(account)}
-      and er.status='succeeded' and r.state='succeeded' and answer.role='assistant' and answer.status='completed'`;
+  from prompt_task q
+  where (select count(*) from prompt_task)=1 and q.state='succeeded'
+    and q.native_receipt_id is not null and q.native_message_id is not null`;
 }
 
 export function readSmokeCsvProof(input) {
@@ -190,110 +157,51 @@ export function readSmokeCsvProof(input) {
     );
     return output.trim() ? JSON.parse(output) : null;
   } catch {
-    // Never echo the database URL, SQL, private final text or psql stderr.
     throw Error('csv_database_proof_unavailable');
   }
 }
 
-export function findSmokeCsvDelivery({
-  observed,
-  proof,
-  sessionId,
-  base,
-  fromMarkdown,
-}) {
+export function findSmokeCsvDelivery({ observed, proof, threadId }) {
   if (
     !proof ||
-    proof.sessionId !== sessionId ||
-    proof.userMessageId !== observed.userMessageId ||
-    proof.assistantMessageId !== observed.assistantMessageId ||
-    (observed.runId && observed.runId !== proof.runId)
+    proof.threadId !== threadId ||
+    proof.nativeSessionId !== observed.nativeSessionId ||
+    proof.turn !== observed.turn
   )
     throw Error('csv_turn_not_confirmed');
-  const file = (href) => {
-    try {
-      const url = new URL(href, base);
-      const match = url.pathname.match(
-        /^\/api\/v1\/files\/([0-9a-f-]{36})\/download$/,
-      );
-      return url.origin === new URL(base).origin && match && uuid.test(match[1])
-        ? { id: match[1], href: url.href }
-        : null;
-    } catch {
-      return null;
-    }
-  };
-  const root = fromMarkdown(proof.text);
-  const definitions = new Map(),
-    nodes = [];
-  const visit = (node) => {
-    if (node.type === 'definition' && !definitions.has(node.identifier))
-      definitions.set(node.identifier, node.url);
-    if (
-      ['link', 'image', 'linkReference', 'imageReference'].includes(node.type)
-    )
-      nodes.push(node);
-    for (const child of node.children ?? []) visit(child);
-  };
-  visit(root);
-  for (const node of nodes) {
-    const target = file(node.url ?? definitions.get(node.identifier));
-    if (!target) continue;
-    const object = proof.objects.find(
-      (item) =>
-        item.id === target.id &&
-        item.runId === proof.runId &&
-        item.sessionId === sessionId &&
-        item.state === 'ready' &&
-        item.immutable &&
-        item.format === 'png' &&
-        item.mediaType === 'image/png',
-    );
-    if (!object) continue;
-    const image = node.type === 'image' || node.type === 'imageReference';
-    // Native reference definitions add the authenticated filename query.
-    // Both destinations still require the same-origin file endpoint above.
-    const kind = image
-      ? observed.images.some((src) => file(src)?.id === target.id)
-        ? 'img'
-        : node.alt &&
-            observed.captions.includes(node.alt) &&
-            nodes.filter(
-              (entry) =>
-                ['image', 'imageReference'].includes(entry.type) &&
-                entry.alt === node.alt,
-            ).length === 1
-          ? 'native-caption'
-          : null
-      : observed.links.some(
-            (link) =>
-              file(link.href)?.id === target.id &&
-              /\.png(?:$|[?#\s])/i.test(`${link.href}\n${link.text}`),
-          )
-        ? 'anchor'
-        : null;
-    if (kind) return { ...target, kind, object };
-  }
-  throw Error('csv_current_png_delivery_missing');
+  const visible = proof.objects.filter(
+    (object) =>
+      uuid.test(object.id) &&
+      observed.files.filter((name) => name === object.fileName).length === 1,
+  );
+  if (visible.length !== 1) throw Error('csv_visible_delivery_not_confirmed');
+  return visible[0];
 }
 
-// Runs through Page.evaluate so Chromium sends its existing same-origin login
-// cookies, including Secure cookies on HTTP loopback, without copying tokens.
-export async function fetchSmokeCsvPng(href) {
-  const url = new globalThis.URL(href, globalThis.location.href);
-  if (url.origin !== globalThis.location.origin)
-    throw Error('csv_png_download_origin_mismatch');
-  const response = await globalThis.fetch(url.href, {
-    credentials: 'same-origin',
-    // Preserve APIRequestContext's default deadline through the body read.
-    signal: globalThis.AbortSignal.timeout(30_000),
-  });
-  return {
-    ok: response.ok,
-    status: response.status,
-    mediaType: response.headers.get('content-type') ?? '',
-    bytes: [...new globalThis.Uint8Array(await response.arrayBuffer())],
-  };
+export function isSmokeDeliveryDownload(response, base, selection, objectId) {
+  const url = new URL(response.url());
+  return (
+    url.origin === new URL(base).origin &&
+    url.pathname ===
+      `/api/v1/d-entry/panels/${selection.employeeInstanceId}/deliverables/${objectId}/download` &&
+    url.searchParams.get('workspaceId') === selection.workspaceId &&
+    url.searchParams.get('threadId') === selection.threadId &&
+    response.request().method() === 'GET'
+  );
+}
+
+export async function downloadSmokeDelivery(page, base, selection, delivery) {
+  const toolbar = page.locator('header[aria-label="文件操作"]');
+  await toolbar.getByText(delivery.fileName, { exact: true }).waitFor();
+  return Promise.all([
+    page.waitForResponse(
+      (response) =>
+        isSmokeDeliveryDownload(response, base, selection, delivery.id),
+      { timeout: 30_000 },
+    ),
+    page.waitForEvent('download', { timeout: 30_000 }),
+    toolbar.getByRole('button', { name: '下载', exact: true }).click(),
+  ]);
 }
 
 export function validateSmokeCsvPng(bytes, object, mediaType) {

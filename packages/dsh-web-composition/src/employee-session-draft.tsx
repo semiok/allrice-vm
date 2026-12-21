@@ -64,9 +64,30 @@ type DraftInput = {
   model?: DraftModel;
   modelsLoading: boolean;
   busy: boolean;
+  restoring?: boolean;
   checkingReceipt?: boolean;
   focusRequest: number;
   failure?: 'create' | 'check' | 'retry-create' | 'prepare';
+};
+
+export type EmployeeDraftHandoff = Pick<
+  DraftInput,
+  'text' | 'files' | 'model' | 'failure'
+> & {
+  operationId?: string;
+  requestId?: string;
+  receivedCreation?: true;
+  checkingReceipt?: true;
+};
+
+export type EmployeeDraftHandoffScope = Pick<
+  VocationalSkillScope,
+  'workspaceId' | 'employeeInstanceId'
+>;
+
+export type EmployeeDraftHandoffSnapshot = {
+  scope: EmployeeDraftHandoffScope;
+  draft?: EmployeeDraftHandoff;
 };
 
 export class EmployeeSessionDraft {
@@ -190,7 +211,10 @@ export function EmployeeSessionDraftView({
     return () => cancelAnimationFrame(frame);
   }, [draft, input.busy, input.focusRequest]);
 
-  const editable = () => !draft.signal.aborted && !draft.snapshot().busy;
+  const editable = () => {
+    const { busy, restoring } = draft.snapshot();
+    return !draft.signal.aborted && !busy && !restoring;
+  };
   const selectedModel = input.model ?? input.currentModel;
   useLayoutEffect(() => {
     const row = controls.current;
@@ -221,7 +245,9 @@ export function EmployeeSessionDraftView({
     };
   }, [selectedModel, input.modelsLoading, input.models.length, input.failure]);
   const canSend =
-    !input.busy && (!!input.text.trim() || input.files.length > 0);
+    !input.busy &&
+    !input.restoring &&
+    (!!input.text.trim() || input.files.length > 0);
   const submit = () => {
     if (!canSend || !editable()) return;
     const editor = field.current?.querySelector('textarea');
@@ -360,7 +386,7 @@ export function EmployeeSessionDraftView({
               autoComplete="off"
               rows={1}
               value={input.busy ? '' : input.text}
-              readOnly={input.busy}
+              readOnly={input.busy || input.restoring}
               onChange={(event) => {
                 if (editable()) draft.patch({ text: event.target.value });
               }}
@@ -408,7 +434,7 @@ export function EmployeeSessionDraftView({
                 size="sm"
                 data-composer-action="attach"
                 aria-label="添加附件"
-                disabled={input.busy}
+                disabled={input.busy || input.restoring}
                 onClick={() => attachments.current?.click()}
               >
                 <IconPlusOutlineMedium size={14} />
@@ -419,7 +445,7 @@ export function EmployeeSessionDraftView({
                 selected={selectedModel}
                 models={input.models}
                 loading={input.modelsLoading}
-                disabled={input.busy || !input.models.length}
+                disabled={input.busy || input.restoring || !input.models.length}
                 onSelect={(key) => {
                   if (!editable()) return;
                   const model = input.models.find(

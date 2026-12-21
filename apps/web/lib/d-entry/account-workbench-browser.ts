@@ -33,6 +33,20 @@ import {
   type DEntrySelectionInput,
 } from '@allrice/contracts';
 import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
+import type {
+  EmployeeDraftHandoffScope,
+  EmployeeDraftHandoffSnapshot,
+} from '../../../../packages/dsh-web-composition/src/employee-session-draft';
+import {
+  accountIntentStore,
+  clearAccountDraftHandoff,
+  consumeAccountDraftHandoff,
+  openAccountIntentDatabase,
+  purgeAccountDraftHandoff,
+  readAccountDraftHandoff,
+  saveAccountDraftHandoff,
+  type AccountDraftHandoffPointer,
+} from './account-draft-handoff';
 import { appendAccountBundle } from '../../../../packages/dsh-web-composition/src/employee-account-theme';
 import type { Session } from '../../app/chatflow/chatflow-types';
 import {
@@ -137,7 +151,6 @@ function activeBlankIntent(intent: BlankIntent | undefined) {
 
 /** Serialize creation within an account scope and retain independent anchors. */
 export function createAccountBlankIntents() {
-  const storeName = 'intents';
   let database: Promise<IDBDatabase> | undefined;
   let writer = crypto.randomUUID();
   try {
@@ -193,18 +206,8 @@ export function createAccountBlankIntents() {
   }
 
   function openDatabase() {
-    return (database ??= new Promise<IDBDatabase>((resolve, reject) => {
-      const request = globalThis.indexedDB?.open('allrice-account-new', 1);
-      if (!request)
-        return reject(
-          new DOMException('浏览器会话存储不可用。', 'NotSupportedError'),
-        );
-      request.onupgradeneeded = () => {
-        request.result.createObjectStore(storeName);
-      };
-      request.onerror = () => reject(request.error);
-      request.onsuccess = () => {
-        const db = request.result;
+    return (database ??= openAccountIntentDatabase()
+      .then((db) => {
         db.onclose = () => {
           database = undefined;
         };
@@ -212,12 +215,12 @@ export function createAccountBlankIntents() {
           db.close();
           database = undefined;
         };
-        resolve(db);
-      };
-    }).catch((error: unknown) => {
-      database = undefined;
-      throw error;
-    }));
+        return db;
+      })
+      .catch((error: unknown) => {
+        database = undefined;
+        throw error;
+      }));
   }
 
   async function access<T>(
@@ -231,8 +234,8 @@ export function createAccountBlankIntents() {
     // The read and the committed write share one transaction across tabs.
     // Web Locks can serialize callbacks while localStorage reads stay stale.
     return new Promise<T>((resolve, reject) => {
-      const transaction = db.transaction(storeName, 'readwrite');
-      const store = transaction.objectStore(storeName);
+      const transaction = db.transaction(accountIntentStore, 'readwrite');
+      const store = transaction.objectStore(accountIntentStore);
       let result: T;
       let error: unknown;
       const abort = () => {
@@ -1016,6 +1019,57 @@ export function createAccountWorkbenchBrowser(
   const authSourceId = createAuthAuthoritySourceId();
   const businessReads = new AbortController();
   const blankIntents = createAccountBlankIntents();
+  let readDraftHandoff:
+    | ((
+        pending?: DEntrySelectionInput,
+      ) => EmployeeDraftHandoffSnapshot | undefined)
+    | undefined;
+  let handoffWrite: Promise<void> | undefined;
+  let handoffAllowed = true;
+  let handoffRevision = 0;
+  const belongsToDraft = (
+    stored: AccountDraftHandoffPointer,
+    scope: EmployeeDraftHandoffScope,
+  ) =>
+    stored.loginSessionId === loginSessionId &&
+    stored.workspaceId === scope.workspaceId &&
+    stored.employeeInstanceId === scope.employeeInstanceId;
+  function purgeDraftHandoff() {
+    handoffRevision++;
+    handoffWrite = undefined;
+    void purgeAccountDraftHandoff();
+  }
+  function forbidDraftHandoff() {
+    if (!handoffAllowed) return;
+    handoffAllowed = false;
+    handoffRevision++;
+    void clearAccountDraftHandoff();
+  }
+  const previousHandoff = readAccountDraftHandoff();
+  if (previousHandoff && previousHandoff.loginSessionId !== loginSessionId) {
+    void clearAccountDraftHandoff();
+  } else if (
+    previousHandoff &&
+    ('threadId' in bootstrap.initial ||
+      !belongsToDraft(previousHandoff, bootstrap.initial))
+  ) {
+    purgeDraftHandoff();
+  }
+  function preserveDraftHandoff(snapshot?: EmployeeDraftHandoffSnapshot) {
+    if (!handoffAllowed || handoffWrite) return;
+    if (!snapshot?.draft || !directory.isWorkspace(snapshot.scope)) return;
+    const revision = handoffRevision;
+    const pointer = {
+      id: crypto.randomUUID(),
+      loginSessionId,
+      ...snapshot.scope,
+    };
+    handoffWrite = saveAccountDraftHandoff(
+      pointer,
+      snapshot.draft,
+      () => !signal.aborted && revision === handoffRevision,
+    ).catch(() => {});
+  }
   const firstPrompt = createAccountFirstPromptTracker(
     loginSessionId,
     AbortSignal.any([signal, businessReads.signal]),
@@ -1726,7 +1780,10 @@ export function createAccountWorkbenchBrowser(
   function cancel(reason?: 'sign-in' | 'denied') {
     if (signal.aborted) return;
     try {
-      if (reason) hideRetiredDocument();
+      if (reason) {
+        forbidDraftHandoff();
+        hideRetiredDocument();
+      }
     } finally {
       focusCheck?.abort();
       reconnectCheck?.abort();
@@ -1986,7 +2043,7 @@ export function createAccountWorkbenchBrowser(
       });
   }
 
-  function navigateAfterPreparation(
+  async function navigateAfterPreparation(
     selection: DEntrySelectionInput,
     result: 'ready' | 'failed' | 'changed',
   ) {
@@ -1999,6 +2056,8 @@ export function createAccountWorkbenchBrowser(
     if (result === 'failed') query.set('openError', 'failed');
     if (result === 'ready' && !selection.threadId) query.set('mode', 'draft');
     const path = result === 'ready' ? '/chatflow/4.0/account' : '/chatflow/4.0';
+    if (handoffWrite) await handoffWrite;
+    if (signal.aborted) return;
     cancel();
     if (typeof location.replace === 'function')
       location.replace(new URL(path + '?' + query, location.href).href);
@@ -2007,18 +2066,24 @@ export function createAccountWorkbenchBrowser(
   function renewAccount() {
     if (signal.aborted) return;
     if (renewal) return renewal;
-    const selection = catalogSelection;
-    if (awaitingFirstPrompt(selection.threadId)) {
-      // A replacement document must reauthorize from the employee draft.
-      // A pending attempt only grants its Session to the originating Host.
-      navigateAfterPreparation(
-        {
-          workspaceId: selection.workspaceId,
-          employeeInstanceId: selection.employeeInstanceId,
-        },
+    const carrierSelection = catalogSelection;
+    const pending = awaitingFirstPrompt(carrierSelection.threadId)
+      ? carrierSelection
+      : undefined;
+    const draft = readDraftHandoff?.(pending);
+    const selection: DEntrySelectionInput = draft?.scope ?? carrierSelection;
+    if (pending) {
+      // A replacement document reauthorizes from the employee draft, then
+      // reconciles the exact first-prompt receipt under the original login.
+      preserveDraftHandoff(draft);
+      const { workspaceId, employeeInstanceId } = selection;
+      renewal = navigateAfterPreparation(
+        { workspaceId, employeeInstanceId },
         'changed',
-      );
-      return;
+      ).finally(() => {
+        renewal = undefined;
+      });
+      return renewal;
     }
     if (selection.threadId && !knownRoot(selection)) return;
     const { workspaceId, employeeInstanceId, threadId } = selection;
@@ -2036,9 +2101,26 @@ export function createAccountWorkbenchBrowser(
       !active.aborted &&
       previousAccount === accountId &&
       selectionSignal === currentNavigation.signal &&
-      sameSelection(selection, catalogSelection);
+      sameSelection(carrierSelection, catalogSelection);
+    let destination = selection;
+    function carryDraft(snapshot?: EmployeeDraftHandoffSnapshot) {
+      if (!snapshot) return;
+      destination = snapshot.scope;
+      preserveDraftHandoff(snapshot);
+    }
+    function navigateRenewed(result: 'ready' | 'failed') {
+      // Entry must reauthorize any draft opened while preparation was in flight.
+      return navigateAfterPreparation(
+        destination,
+        result === 'ready' && !sameSelection(destination, selection)
+          ? 'changed'
+          : result,
+      );
+    }
     function fenceDocument(preparing: boolean) {
-      recoveringSelection = selection;
+      if (!recoveringSelection)
+        carryDraft(attested ? draft : readDraftHandoff?.());
+      recoveringSelection = destination;
       hideRetiredDocument(preparing);
       hostRoot = undefined;
       businessReads.abort();
@@ -2051,7 +2133,7 @@ export function createAccountWorkbenchBrowser(
       const parsed = accountStartupSelectionSchema.safeParse(
         Object.fromEntries(new URL(location.href).searchParams),
       );
-      if (parsed.success && !sameSelection(parsed.data, selection)) {
+      if (parsed.success && !sameSelection(parsed.data, destination)) {
         currentNavigation.abort();
         navigateAfterPreparation(parsed.data, 'changed');
       }
@@ -2083,13 +2165,20 @@ export function createAccountWorkbenchBrowser(
         renewing.throwIfAborted();
         if (!current()) return;
         acceptAccountReply(reply, renewing);
+        if (reply.status === 403 || reply.status === 404) {
+          forbidDraftHandoff();
+          if (attested) cancel('denied');
+          return;
+        }
         if (reply.status === 202) {
           const state = accountPreparationResult.parse(
             await reply.json(),
           ).state;
           if (!current()) return;
-          if (state === 'failed')
-            return navigateAfterPreparation(selection, 'failed');
+          if (state === 'failed') {
+            if (!attested) carryDraft(readDraftHandoff?.());
+            return navigateRenewed('failed');
+          }
           if (state !== 'preparing')
             throw Error('Account preparation response mismatch');
           fenceDocument(true);
@@ -2128,8 +2217,7 @@ export function createAccountWorkbenchBrowser(
             false,
           );
           if (current())
-            navigateAfterPreparation(
-              selection,
+            return navigateRenewed(
               prepared.state === 'ready' ? 'ready' : 'failed',
             );
           return;
@@ -2138,10 +2226,7 @@ export function createAccountWorkbenchBrowser(
           // A replacement Host can be healthy with a new manifest. The fresh
           // entry has its own identity check and preparation wait.
           if (attested)
-            navigateAfterPreparation(
-              selection,
-              reply.status >= 500 ? 'ready' : 'failed',
-            );
+            return navigateRenewed(reply.status >= 500 ? 'ready' : 'failed');
           return;
         }
         const next = accountBootstrapSchema.parse(await reply.json());
@@ -2150,10 +2235,11 @@ export function createAccountWorkbenchBrowser(
         if (
           next.vmId !== bootstrap.vmId ||
           next.profile.manifestSha256 !== profile.manifestSha256 ||
-          attested
+          attested ||
+          !sameSelection(selection, carrierSelection)
         ) {
-          if (attested) navigateAfterPreparation(selection, 'ready');
-          return;
+          if (!attested) carryDraft(readDraftHandoff?.());
+          return navigateRenewed('ready');
         }
         const newCarrier = next.accountId !== accountId;
         accountId = next.accountId;
@@ -2177,8 +2263,7 @@ export function createAccountWorkbenchBrowser(
         }
       })
       .catch(() => {
-        if (current() && recoveringSelection)
-          navigateAfterPreparation(selection, 'failed');
+        if (current() && recoveringSelection) return navigateRenewed('failed');
         // Otherwise native transport owns the next reconnect attempt.
       })
       .finally(() => {
@@ -2521,6 +2606,7 @@ export function createAccountWorkbenchBrowser(
       });
       if (reply.status >= 500)
         throw new TemporarySelectionFailure('Session unavailable');
+      if (reply.status === 403 || reply.status === 404) purgeDraftHandoff();
       if (reply.status === 404 && !createId && target.threadId) {
         const problem = await reply.json().catch(() => undefined);
         active.throwIfAborted();
@@ -3448,13 +3534,16 @@ export function createAccountWorkbenchBrowser(
       active.throwIfAborted();
       return new Response(null, { status: 503 });
     }
+    // The Host publishes model policy for this exact navigation. A canceled
+    // read cannot deliver the old principal's result after a new selection.
+    const navigation = currentNavigation.signal;
     const parsed = parseStartupRpcEnvelope('models/catalog', fields.envelope);
     const canonicalArgs = parsed
       ? canonicalJson(parsed.payload.args)
       : undefined;
     if (!parsed || canonicalArgs === undefined) {
       onOutcome?.('upstream');
-      return request('rpc', fields, active);
+      return request('rpc', fields, AbortSignal.any([active, navigation]));
     }
     const focusedRoot = hostRoot;
     const result = await runDedupedStartupReadRpc(
@@ -3464,7 +3553,7 @@ export function createAccountWorkbenchBrowser(
       focusedRoot,
       caller,
       undefined,
-      undefined,
+      navigation,
       async (flightSignal) => {
         const reply = await request('rpc', fields, flightSignal);
         return parseStartupRpcResponse(reply, parsed.rpcId, flightSignal);
@@ -3766,6 +3855,28 @@ export function createAccountWorkbenchBrowser(
     },
     loginSessionId,
     firstPrompt,
+    bindDraftHandoff(read) {
+      readDraftHandoff = read;
+      return () => {
+        if (readDraftHandoff === read) readDraftHandoff = undefined;
+      };
+    },
+    consumeDraftHandoff(scope, active) {
+      const saved = readAccountDraftHandoff();
+      if (
+        !saved ||
+        !handoffAllowed ||
+        active.aborted ||
+        !belongsToDraft(saved, scope) ||
+        !directory.isWorkspace(scope)
+      )
+        return;
+      const revision = handoffRevision;
+      return consumeAccountDraftHandoff(saved.id).then((draft) => {
+        active.throwIfAborted();
+        return revision === handoffRevision ? draft : undefined;
+      });
+    },
     bindScheduleAccess(access) {
       scheduleAccess = access;
       const readDenied = () =>
@@ -3873,6 +3984,7 @@ export function createAccountWorkbenchBrowser(
       active.throwIfAborted();
       if (version() !== expectedVersion) return;
       const receipt = result?.receipt;
+      if (result?.withdrawn) purgeDraftHandoff();
       const state = result?.withdrawn
         ? 'withdrawn'
         : receipt?.nativeAccepted

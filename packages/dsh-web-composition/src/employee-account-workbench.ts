@@ -96,6 +96,9 @@ import {
 import { bindEmployeeNewSessionGuide } from './employee-new-session-guide';
 import {
   EmployeeSessionDraft,
+  type EmployeeDraftHandoff,
+  type EmployeeDraftHandoffSnapshot,
+  type EmployeeDraftHandoffScope,
   EmployeeSessionDraftView,
   waitForDraftSnapshot,
   type DraftModel,
@@ -265,6 +268,15 @@ export interface EmployeeAccountWorkbenchPort {
   readonly sessionMuxBudget?: EmployeeSessionMuxBudget;
   readonly loginSessionId?: string;
   readonly firstPrompt?: AccountFirstPromptTracker;
+  bindDraftHandoff?(
+    read: (
+      pending?: DEntrySelectionInput,
+    ) => EmployeeDraftHandoffSnapshot | undefined,
+  ): () => void;
+  consumeDraftHandoff?(
+    selection: EmployeeDraftHandoffScope,
+    signal: AbortSignal,
+  ): Promise<EmployeeDraftHandoff | undefined> | undefined;
   readDraftModelCatalog?(
     input: AccountDraftModelCatalogInput,
     signal: AbortSignal,
@@ -479,6 +491,41 @@ export function bindEmployeeAccountWorkbench(
         const { workspaceId, employeeInstanceId } = owner.view.scope;
         return employeeControllerKey(workspaceId, employeeInstanceId);
       };
+      const offDraftHandoff = port.bindDraftHandoff?.((pending) => {
+        let owner = draft && isVisibleDraft(draft) ? draft : undefined;
+        if (!owner && pending?.threadId) {
+          const retained = retainedDrafts.get(
+            employeeControllerKey(
+              pending.workspaceId,
+              pending.employeeInstanceId,
+            ),
+          );
+          if (retained?.threadId === pending.threadId) owner = retained;
+        }
+        if (!owner || owner.view.signal.aborted) return;
+        const { workspaceId, employeeInstanceId } = owner.view.scope;
+        const scope = { workspaceId, employeeInstanceId };
+        const { text, files, model, busy, failure, checkingReceipt } =
+          owner.view.snapshot();
+        if (!text && !files.length && !model && !owner.threadId)
+          return { scope };
+        return {
+          scope,
+          draft: {
+            text,
+            files,
+            model,
+            failure,
+            operationId: owner.threadId,
+            requestId: owner.requestId,
+            receivedCreation: owner.receivedCreation,
+            ...(owner.requestId &&
+              (busy || checkingReceipt) && { checkingReceipt: true }),
+          },
+        };
+      });
+      if (offDraftHandoff)
+        active.addEventListener('abort', offDraftHandoff, { once: true });
       let draftGeneration = 0;
       let taskQueue:
         ReturnType<typeof bindEmployeeAccountTaskQueue> | undefined;
@@ -878,7 +925,7 @@ export function bindEmployeeAccountWorkbench(
           employee.currentVersion.manifest.name,
           signal,
         );
-        const next = { view, stop, authority };
+        const next: DraftOwner = { view, stop, authority };
         if (prompt) view.patch({ text: prompt });
         draft = next;
         authority.addEventListener('abort', () => closeDraft(next), {
@@ -888,7 +935,40 @@ export function bindEmployeeAccountWorkbench(
         native.layout.selectPanel(draftPanel);
         publish();
         void loadDraftModels(next);
-        void recoverDraftReceipt(next);
+        const handoff = port.consumeDraftHandoff?.(view.scope, signal);
+        if (!handoff) {
+          void recoverDraftReceipt(next);
+          return;
+        }
+        view.patch({ restoring: true });
+        void handoff
+          .then((saved) => {
+            if (!saved || signal.aborted) return;
+            next.threadId = saved.operationId;
+            next.requestId = saved.requestId;
+            next.receivedCreation = saved.receivedCreation;
+            const checking = saved.checkingReceipt === true;
+            view.patch({
+              text: saved.text,
+              files: saved.files,
+              model: saved.model,
+              busy: checking,
+              checkingReceipt: checking,
+              failure:
+                saved.failure ??
+                (next.threadId && !next.receivedCreation ? 'check' : undefined),
+            });
+            if (checking || next.threadId)
+              retainedDrafts.set(draftKey(next), next);
+          })
+          .catch(() => {
+            // Browser storage failures never turn into a first-prompt dispatch.
+          })
+          .finally(() => {
+            if (signal.aborted) return;
+            view.patch({ restoring: false });
+            void recoverDraftReceipt(next);
+          });
       }
 
       function isVisibleDraft(owner: DraftOwner) {
@@ -931,7 +1011,12 @@ export function bindEmployeeAccountWorkbench(
         owner: DraftOwner,
         retireUnrecorded = false,
       ): Promise<void> | undefined {
-        if (!port.readDraftReceipt || owner.view.signal.aborted) return;
+        if (
+          !port.readDraftReceipt ||
+          owner.view.signal.aborted ||
+          owner.view.snapshot().restoring
+        )
+          return;
         if (owner.retirement)
           return retireUnrecorded
             ? owner.retirement
@@ -1087,6 +1172,7 @@ export function bindEmployeeAccountWorkbench(
           draft !== owner ||
           view.signal.aborted ||
           input.busy ||
+          input.restoring ||
           (!text && !input.files.length)
         )
           return;

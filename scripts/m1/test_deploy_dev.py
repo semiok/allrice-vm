@@ -870,6 +870,28 @@ class DeployDevMigrations(unittest.TestCase):
         self.assertEqual(env['ALLRICE_DSH_CORDIS_CONFIG'], rel + '/apps/worker/dsh/allrice-restricted.cordis.yml')
         self.assert_no_legacy_settings(env)
 
+    def test_next_deploy_uses_a_fresh_stopped_capture_and_retains_approved_rollback_checks(self):
+        release = self.release()
+        write(os.path.join(release, 'scripts/dev-release/capture-native-retention.mjs'), '')
+        write(os.path.join(release, 'scripts/dev-release/verify-native-retention.mjs'),
+              'console.log(JSON.stringify({phase:process.env.ALLRICE_NATIVE_RETENTION_PHASE ?? "pre-stop", '
+              'manifest:process.env.ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST ?? null, args:process.argv.slice(2)}));\n')
+        log = os.path.join(self.tmp, 'fresh-check.log')
+        run = r"""
+            precheck "$REL" sha candidate "$PLOG"
+            precheck "$REL" sha candidate "$PLOG" stopped
+            precheck "$REL" sha candidate "$PLOG" stopped /approved/retention-manifest.json sha256:approved
+        """
+        p = self.run_dd(run, [], REL=release, PLOG=log)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        with open(log) as file:
+            pre, stopped, approved = [json.loads(line) for line in file]
+        self.assertEqual([pre['phase'], stopped['phase'], approved['phase']], ['pre-stop', 'stopped', 'stopped'])
+        self.assertIn('--live-retention=yes', pre['args'])
+        self.assertIn('--live-retention=yes', stopped['args'])
+        self.assertNotIn('--live-retention=yes', approved['args'])
+        self.assertEqual(approved['manifest'], '/approved/retention-manifest.json')
+
     def test_precheck_and_launch_share_clean_environment_with_real_env_file(self):
         self.seed_legacy_plists()
         env_file = os.path.join(self.home, 'allrice40-dev/.env')
@@ -1196,7 +1218,7 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
                 [ "${1:0:8}" != aaaaaaaa ] || { [ "$(contract_row)" = row:1 ]; return; }
                 [ "$3" = pinned-node ] || return 99
                 [ "$CASE" != startup-early ] || return 1
-                printf row:2 > "$CONTRACT_FILE"
+                [ "$CASE" = smoke-before-contract ] || printf row:2 > "$CONTRACT_FILE"
                 [ "$CASE" != startup-late ]
             }
             resume_managed_resign_candidate() {
@@ -1204,7 +1226,12 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
                 echo forward >> "$TRACE"
             }
             verify_restored_vm_owner() {
-                [ "$3 $4" = 'running 73001 managed' ] && [ "$(contract_row)" = row:2 ] || return 99
+                [ "$3 $4" = 'running 73001 managed' ] || return 99
+                if [ "$CASE" = smoke-before-contract ]; then
+                    [ "$(contract_row)" = row:1 ] || return 99
+                else
+                    [ "$(contract_row)" = row:2 ] || return 99
+                fi
                 [ -z "${5:-}" ] || [ "$5" = 661e00de-c0fc-45e6-a1db-bfd158aedad8 ] || return 99
                 echo owner >> "$TRACE"
                 if [ "$CASE" = boot-before-smoke ]; then
@@ -1225,7 +1252,13 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
             deploy_smoke() {
                 [ -f "$INFLIGHT/person-vm-resign.json" ] || return 99
                 echo smoke >> "$TRACE"
-                case "$CASE" in smoke|boot-and-smoke) return 5 ;; esac
+                case "$CASE" in
+                    smoke|smoke-before-contract|boot-and-smoke)
+                        write_test_result='{"status":"FAILED","results":[{"check":"csv","pass":false}]}'
+                        mkdir -p "$3"
+                        printf '%s\n' "$write_test_result" > "$3/result.json"
+                        return 5 ;;
+                esac
             }
             release_lock() { echo unlock >> "$TRACE"; }
             deploy --resign-retained-person-vms
@@ -1240,8 +1273,10 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
                         'rollback-preview'] + reverse[1:], 4),
             ('startup-early', ['start:bbbbbbbb', reverse[0], 'resign:inspect-rollback',
                                'rollback-preview'] + reverse[1:], 1),
-            ('startup-late', ['start:bbbbbbbb', 'forward'], 1),
+            ('startup-late', ['start:bbbbbbbb', 'forward', 'smoke'], 1),
             ('boot-before-smoke', ['start:bbbbbbbb', 'owner', 'owner'], 1),
+            ('smoke-before-contract', ['start:bbbbbbbb', 'owner', 'smoke', 'owner',
+                                       reverse[0], 'resign:inspect-rollback', 'rollback-preview'] + reverse[1:], 5),
             ('smoke', ['start:bbbbbbbb', 'owner', 'smoke', 'owner', 'forward'], 5),
             ('boot-changed', ['start:bbbbbbbb', 'owner', 'smoke', 'owner'], 1),
             ('boot-and-smoke', ['start:bbbbbbbb', 'owner', 'smoke', 'owner'], 5),
@@ -1265,6 +1300,21 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
                     shutil.rmtree(inflight)
                 else:
                     self.assertFalse(os.path.exists(inflight))
+                state = os.path.dirname(inflight)
+                committed = os.path.join(state, 'person-vm-resign-committed', os.path.basename(self.read_plist(self.live_plist('worker'))['WorkingDirectory']) + '.json')
+                if failure in ('none', 'smoke', 'startup-late'):
+                    with open(committed) as file:
+                        receipt = json.load(file)
+                    self.assertEqual(receipt['smoke']['exitCode'], 5 if failure == 'smoke' else 0)
+                    self.assertEqual(receipt['state'], 'committed')
+                    if failure == 'smoke':
+                        with open(os.path.join(receipt['smoke']['out'], 'result.json')) as file:
+                            self.assertEqual(json.load(file)['results'][0]['check'], 'csv')
+                    with open(os.path.join(state, '.previous-release')) as file:
+                        self.assertEqual(file.read().splitlines(), [self.initial_release, receipt['root']])
+                if failure == 'smoke-before-contract':
+                    self.assertFalse(os.path.isfile(committed))
+                    self.assertEqual(self.read_plist(self.live_plist('worker'))['WorkingDirectory'], self.initial_release)
                 self.remove_deploy_build()
 
     def managed_vm_cli_fixture(self):
@@ -1453,7 +1503,9 @@ if (process.platform !== 'darwin')
             approved=$(run_managed_resign apply)
             stage_plists "$CANDIDATE" "$SHA" "$ART"
             activate_plists
-            publish_managed_resign "$CANDIDATE" "$approved"
+            record_managed_resign_handoff "$approved" 1 "$STATE/smoke/fixture"
+            record_managed_resign_smoke 0
+            publish_managed_resign "$CANDIDATE"
             log_deploy kind deploy toRelease "$CANDIDATE" toSha "$SHA" toArtifact "$ART" \
                 fromRelease "$PREVIOUS" fromSha "$previous_sha" fromArtifact "$previous_art"
             printf '%s\n%s\n' "$PREVIOUS" "$CANDIDATE" > "$STATE/.previous-release"
@@ -1577,6 +1629,7 @@ if (process.platform !== 'darwin')
             if [ "$VM_STATE" = wake-ready ]; then
                 resume_managed_resign_candidate && inflight_end
             else
+                deploy_smoke() { echo recovered-smoke; }
                 recover
             fi
         """
@@ -1590,6 +1643,9 @@ if (process.platform !== 'darwin')
         ):
             with self.subTest(phase=phase, contract=contract, host=host, after_web=after_web, web_node=web_node):
                 write(os.path.join(state, 'person-vm-resign.json'), descriptor, 0o600)
+                write(os.path.join(state, 'person-vm-resign-writing'), operation + '\n', 0o600)
+                write(os.path.join(state, 'resign-handoff.json'), json.dumps(dict(approvedCapture=None,
+                      refreshedCapture=None, previousWasActive=True, smokeOut=os.path.join(state, 'smoke'))), 0o600)
                 write(os.path.join(state, 'state'), phase + '\n' + 'a' * 40 + '\n')
                 marker = os.path.join(state, 'web-ready')
                 if os.path.exists(marker):
@@ -1839,7 +1895,9 @@ if (process.platform !== 'darwin')
             record_managed_resign "$CANDIDATE" "$SHA" "$ART" original-gen "$PREVIOUS" "$PREV_SHA" "$PREV_ART" row:2
             "$M1_PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["operationId"])' \
                 "$INFLIGHT/person-vm-resign.json" > "$INFLIGHT/person-vm-resign-writing"
-            publish_managed_resign "$CANDIDATE" null
+            record_managed_resign_handoff null 1 "$STATE/smoke/fixture"
+            record_managed_resign_smoke 0
+            publish_managed_resign "$CANDIDATE"
             rm -r "$INFLIGHT"
             printf '%s\n%s\n' "$PREVIOUS" "$CANDIDATE" > "$STATE/.previous-release"
             log_deploy kind deploy toRelease "$CANDIDATE" toSha "$SHA" toArtifact "$ART" \

@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Six real end-to-end checks as an ordinary employee, through the actual web UI
-// (headless Chrome): chat, continue (a follow-up in --continue-session, an earlier
+// (headless Chrome): chat, continue (a follow-up in --continue-thread, an earlier
 // run's session), office (.docx), csv (Python chart), browser (cloud browser),
 // reminder (fires within ~2 minutes). Real model calls — not a unit test.
 //
 //   node smoke-test.mjs --url http://127.0.0.1:3311 [--worker-url http://127.0.0.1:3312] --creds <file>
-//                       [--only chat,reminder] [--out <dir>] [--expect-sha <sha>] [--continue-session <id>]
+//                       [--only chat,reminder] [--out <dir>] [--expect-sha <sha>] [--continue-thread <selection-json>]
 //
 // Writes <out>/result.json (with the session each check used) and one screenshot per
 // check; exit code 1 if any check fails. The bash wrapper (smoke-test) picks the session
@@ -14,17 +14,22 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import {
   readSmokeReply,
-  readSmokeCsvReply,
   readSmokeCsvProof,
   findSmokeCsvDelivery,
-  fetchSmokeCsvPng,
+  downloadSmokeDelivery,
   validateSmokeCsvPng,
   decodeSmokeCsvPng,
 } from './smoke-reply.mjs';
-import { startSmokeWork } from './smoke-entry.mjs';
+import {
+  openSmokeThread,
+  smokeConversation,
+  smokeDraftLabel,
+  smokeSendLabel,
+  smokeThread,
+  startSmokeWork,
+} from './smoke-entry.mjs';
 
 const args = Object.fromEntries(
   process.argv
@@ -189,50 +194,41 @@ async function login() {
   await page.waitForLoadState('networkidle').catch(() => {});
 }
 const newWork = () => startSmokeWork(page, base);
-// Send, then wait until the run's stop button has appeared and stayed gone for 3s.
-async function ask(text, timeoutMs) {
-  await page.locator('textarea').first().fill(text);
-  const sent = Date.now();
-  await page.getByRole('button', { name: '发送', exact: true }).click();
-  const stop = page.locator(
-    'button[aria-label*="停止"], button:has-text("停止")',
+const replyAfter = (prompt, marker) =>
+  page.locator(smokeConversation).evaluate(readSmokeReply, { prompt, marker });
+
+async function ask(prompt) {
+  const existing = smokeThread(page);
+  const surface = page.locator(
+    existing ? smokeConversation : '[data-allrice-session-draft]',
   );
-  let seen = false,
-    gone = 0;
-  while (Date.now() - sent < timeoutMs) {
-    const running = await stop
-      .first()
-      .isVisible()
-      .catch(() => false);
-    if (running) {
-      seen = true;
-      gone = 0;
-    } else if (seen) {
-      gone ||= Date.now();
-      if (Date.now() - gone > 3000) break;
-    }
+  const editor = existing
+    ? surface.locator('[data-composer-input][contenteditable="true"]')
+    : surface.getByRole('textbox', { name: smokeDraftLabel, exact: true });
+  await editor.fill(prompt);
+  await surface
+    .getByRole('button', { name: smokeSendLabel, exact: true })
+    .click();
+}
+
+async function waitForReply(prompt, timeout) {
+  await page.locator(smokeConversation).waitFor({ timeout });
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const reply = await replyAfter(prompt);
+    if (reply.completed && smokeThread(page)) return reply;
     await page.waitForTimeout(500);
   }
-  return {
-    seconds: Math.round((Date.now() - sent) / 1000),
-    finished: seen && gone > 0,
-  };
+  throw Error('native_turn_did_not_complete');
 }
-const sessionOf = () => {
-  try {
-    return new URL(page.url()).searchParams.get('session');
-  } catch {
-    return null;
-  }
-};
-const replyAfter = (prompt, marker) =>
-  page
-    .locator('[data-chat-scroll]')
-    .evaluate(readSmokeReply, { prompt, marker });
+async function run(prompt, timeout = 180_000) {
+  await ask(prompt);
+  return waitForReply(prompt, timeout);
+}
 async function check(name, fn) {
   if (!only.includes(name)) return;
   const started = Date.now();
-  const before = sessionOf();
+  const before = smokeThread(page)?.threadId;
   log(`${name} …`);
   let r;
   try {
@@ -240,10 +236,10 @@ async function check(name, fn) {
   } catch (e) {
     r = { pass: false, detail: e.message.split('\n')[0] };
   }
-  // The session the check worked in; the wrapper records its origin from the database.
-  if (!('sessionId' in r)) {
-    const after = sessionOf();
-    r.sessionId = after && after !== before ? after : null;
+  const selection = smokeThread(page);
+  if (selection && (selection.threadId !== before || r.continued)) {
+    r.selection = selection;
+    r.threadId = selection.threadId;
   }
   r.seconds = Math.round((Date.now() - started) / 1000);
   await page
@@ -260,77 +256,44 @@ try {
   log('logged in');
   await check('chat', async () => {
     await newWork();
-    const q = `冒烟测试 ${tag}：请用一句话介绍你自己。`;
-    const run = await ask(q, 180_000);
-    const { text: reply, timing } = await replyAfter(q);
-    const pass =
-      run.finished &&
-      /用时/.test(timing) &&
-      reply.replace(/\s+/g, '').length > 20;
-    return {
-      pass,
-      detail: pass
-        ? ''
-        : `finished=${run.finished} reply=${reply.slice(0, 120).replace(/\s+/g, ' ')}`,
-    };
+    const prompt = `冒烟测试 ${tag}：请用一句话介绍你自己。`;
+    const { text } = await run(prompt);
+    return { prompt, pass: text.replace(/\s+/g, '').length > 20 };
   });
   await check('continue', async () => {
-    const earlier = args['continue-session'];
-    if (!earlier) {
-      // Nothing to continue yet: leave a session for the next run.
+    const selection =
+      args['continue-thread'] && JSON.parse(args['continue-thread']);
+    if (!selection) {
+      // Establish the first seed when the smoke account has no prior receipt.
       await newWork();
-      const run = await ask(`冒烟测试 ${tag}：请用一句话介绍你自己。`, 180_000);
+      const prompt = `冒烟测试 ${tag}：请用一句话介绍你自己，供下次续聊。`;
+      const { text } = await run(prompt);
       return {
-        pass: run.finished,
-        skipped: true,
-        sessionId: run.finished ? sessionOf() : null,
-        detail: run.finished
-          ? 'no earlier smoke session; started one for the next run'
-          : 'no earlier smoke session, and starting one did not finish',
+        prompt,
+        pass: text.replace(/\s+/g, '').length > 20,
+        detail: 'first continuation seed',
       };
     }
-    await page
-      .goto(`${base}/chatflow?session=${encodeURIComponent(earlier)}`, {
-        waitUntil: 'networkidle',
-      })
-      .catch(() => {});
-    await page.waitForTimeout(1500);
-    if (sessionOf() !== earlier)
-      return {
-        pass: false,
-        sessionId: earlier,
-        detail: `could not open session ${earlier}`,
-      };
-    const q = `冒烟测试 ${tag}：接着上面的对话，用一句话说说你上一条回复讲了什么。`;
-    const run = await ask(q, 180_000);
-    const { text: reply, timing } = await replyAfter(q);
-    const pass =
-      run.finished &&
-      /用时/.test(timing) &&
-      reply.replace(/\s+/g, '').length > 20;
+    await openSmokeThread(page, base, selection);
+    const prompt = `冒烟测试 ${tag}：接着上面的对话，用一句话说说你上一条回复讲了什么。`;
+    const { text } = await run(prompt);
+    // The accepted follow-up must survive a fresh entry document.
+    await openSmokeThread(page, base, selection);
+    const restored = await waitForReply(prompt, 30_000);
     return {
-      pass,
-      sessionId: earlier,
+      prompt,
       continued: true,
-      prompt: q,
-      detail: pass
-        ? ''
-        : `finished=${run.finished} reply=${reply.slice(0, 120).replace(/\s+/g, ' ')}`,
+      pass:
+        text.replace(/\s+/g, '').length > 20 &&
+        restored.text === text &&
+        smokeThread(page)?.threadId === selection.threadId,
     };
   });
   await check('office', async () => {
     await newWork();
-    const q = `冒烟测试 ${tag}：生成一份 Word 文档，标题《冒烟测试》，正文两句话，直接给我下载。`;
-    const run = await ask(q, 420_000);
-    const { text, links } = await replyAfter(q);
-    const reply = [text, ...links].join('\n');
-    const pass = run.finished && /\.docx/.test(reply);
-    return {
-      pass,
-      detail: pass
-        ? ''
-        : `finished=${run.finished} reply=${reply.slice(0, 160).replace(/\s+/g, ' ')}`,
-    };
+    const prompt = `冒烟测试 ${tag}：生成一份 Word 文档，标题《冒烟测试》，正文两句话，并作为交付物提供下载。`;
+    const reply = await run(prompt, 420_000);
+    return { prompt, pass: reply.files.some((name) => name.endsWith('.docx')) };
   });
   await check('csv', async () => {
     await newWork();
@@ -339,89 +302,97 @@ try {
       file,
       '日期,渠道,曝光,点击,下单\n2026-10-01,微信,1200,80,9\n2026-10-01,抖音,1500,95,7\n2026-10-02,微信,1100,70,8\n2026-10-02,抖音,1600,99,6\n2026-10-03,小红书,900,60,5\n',
     );
-    await page.locator('input[type="file"]').first().setInputFiles(file);
-    await page.waitForTimeout(2500);
-    const q = `冒烟测试 ${tag}：按渠道汇总这个 CSV，画一张柱状图。`;
-    const run = await ask(q, 420_000);
-    if (!run.finished) return { pass: false, detail: 'csv_run_not_finished' };
-    const sessionId = sessionOf();
-    const observed = await page
-      .locator('[data-chat-scroll]')
-      .evaluate(readSmokeCsvReply, { prompt: q });
-    const proof = readSmokeCsvProof({
-      ...observed,
-      sessionId,
-      prompt: q,
-      account: creds.username,
-    });
-    // Reuse the parser already installed with the same release as Playwright.
-    // Installed M1 tools themselves have no workspace node_modules.
-    const webRequire = createRequire(
-      path.join(path.resolve(pwDir, '../../../../..'), 'apps/web/package.json'),
-    );
-    const { fromMarkdown } = await import(
-      pathToFileURL(webRequire.resolve('mdast-util-from-markdown')).href
-    );
-    const delivery = findSmokeCsvDelivery({
-      observed,
-      proof,
-      sessionId,
+    await page
+      .locator('[data-allrice-session-draft] input[type="file"]')
+      .setInputFiles(file);
+    await page
+      .getByRole('button', {
+        name: '移除附件 ' + path.basename(file),
+        exact: true,
+      })
+      .waitFor();
+    const prompt = `冒烟测试 ${tag}：按渠道汇总这个 CSV，画一张 PNG 柱状图，并把图片作为交付物提供下载。`;
+    const observed = await run(prompt, 420_000);
+    const selection = smokeThread(page);
+    const { threadId } = selection;
+    const input = { ...observed, threadId, prompt, account: creds.username };
+    // Native turn history can become visible just ahead of the terminal PG receipt.
+    let proof;
+    const deadline = Date.now() + 20_000;
+    do {
+      proof = readSmokeCsvProof(input);
+      if (proof?.objects.length) break;
+      await page.waitForTimeout(750);
+    } while (Date.now() < deadline);
+    const delivery = findSmokeCsvDelivery({ observed, proof, threadId });
+    const tail = page
+      .locator(smokeConversation)
+      .locator(`[data-turn-tail="${observed.turn}"]`);
+    await tail
+      .getByRole('button', {
+        name: '侧栏预览 ' + delivery.fileName,
+        exact: true,
+      })
+      .click();
+    const [response, download] = await downloadSmokeDelivery(
+      page,
       base,
-      fromMarkdown,
-    });
-    const response = await page.evaluate(fetchSmokeCsvPng, delivery.href);
-    if (!response.ok) throw Error(`csv_png_download_http_${response.status}`);
-    const bytes = Buffer.from(response.bytes);
-    const png = validateSmokeCsvPng(bytes, delivery.object, response.mediaType);
+      selection,
+      delivery,
+    );
+    if (!response.ok())
+      throw Error(`csv_png_download_http_${response.status()}`);
+    if (
+      download.suggestedFilename() !== delivery.fileName ||
+      (await download.failure())
+    )
+      throw Error('csv_png_download_failed');
+    const bytes = fs.readFileSync(await download.path());
+    const png = validateSmokeCsvPng(
+      bytes,
+      delivery,
+      response.headers()['content-type'],
+    );
     const decoded = await page.evaluate(decodeSmokeCsvPng, [...bytes]);
     if (decoded.width !== png.width || decoded.height !== png.height)
       throw Error('csv_png_decode_mismatch');
+    await openSmokeThread(page, base, selection);
+    const reloaded = await waitForReply(prompt, 30_000);
+    findSmokeCsvDelivery({ observed: reloaded, proof, threadId });
     return {
       pass: true,
-      sessionId,
-      userMessageId: proof.userMessageId,
-      assistantMessageId: proof.assistantMessageId,
-      runId: proof.runId,
-      png: { objectId: delivery.id, evidence: delivery.kind, ...png },
+      prompt,
+      taskId: proof.taskId,
+      requestId: proof.requestId,
+      runId: delivery.runId,
+      png: { objectId: delivery.id, ...png },
     };
   });
   await check('browser', async () => {
     await newWork();
-    const q = `冒烟测试 ${tag}：请用云端浏览器打开 https://example.com ，告诉我页面标题。`;
-    const run = await ask(q, 300_000);
-    const { text: reply } = await replyAfter(q);
-    const pass = run.finished && /Example Domain/.test(reply);
-    return {
-      pass,
-      detail: pass
-        ? ''
-        : `finished=${run.finished} reply=${reply.slice(0, 160).replace(/\s+/g, ' ')}`,
-    };
+    const prompt = `冒烟测试 ${tag}：请用云端浏览器打开 https://example.com ，告诉我页面标题。`;
+    const { text } = await run(prompt, 300_000);
+    return { prompt, pass: /Example Domain/.test(text) };
   });
   await check('reminder', async () => {
     await newWork();
     const marker = `冒烟提醒-${tag}`;
-    const q = `1 分钟后提醒我：${marker}。`;
-    const run = await ask(q, 180_000);
-    const { text, automation } = await replyAfter(q);
-    const created = [text, automation].join('\n');
-    if (!run.finished || !/(待执行|一次性)/.test(created))
-      return {
-        pass: false,
-        detail: `not scheduled: ${created.slice(0, 160).replace(/\s+/g, ' ')}`,
-      };
-    const session = page.url();
+    const prompt = `1 分钟后提醒我：${marker}。`;
+    await run(prompt);
+    const selection = smokeThread(page);
     const deadline = Date.now() + 180_000;
     while (Date.now() < deadline) {
-      await page.waitForTimeout(10_000);
-      await page.goto(session, { waitUntil: 'networkidle' }).catch(() => {});
-      // The model words the delivered reminder freely, so do not match its text:
-      // a fired task adds an "自动化任务 … 查看任务" run entry to the conversation,
-      // followed by a reply that carries this run's unique marker.
-      const { delivered } = await replyAfter(q, marker);
-      if (delivered) return { pass: true };
+      const { delivered } = await replyAfter(prompt, marker);
+      if (delivered) return { prompt, pass: true };
+      await page.waitForTimeout(5_000);
     }
-    return { pass: false, detail: 'reminder did not fire within 3 minutes' };
+    await openSmokeThread(page, base, selection);
+    const { delivered } = await replyAfter(prompt, marker);
+    return {
+      prompt,
+      pass: delivered,
+      detail: delivered ? '' : 'reminder did not fire within 3 minutes',
+    };
   });
 } catch (e) {
   results.push({
