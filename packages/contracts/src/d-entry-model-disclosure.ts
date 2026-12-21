@@ -12,7 +12,7 @@ export type ModelSourceHistoryProof = z.infer<
 >;
 
 export function readModelDeliverableMention(proof: ModelSourceHistoryProof) {
-  if (proof.kind !== 'quote') return;
+  if (proof.kind !== 'quote' || !proof.derived) return;
   try {
     const mention = decodeEmployeeFileMention(proof.encoded);
     if (mention?.pin.kind === 'deliverable')

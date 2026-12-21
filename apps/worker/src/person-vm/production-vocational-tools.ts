@@ -14,6 +14,8 @@ import {
 import {
   ArtifactReviewError,
   readDEntryWorkspaceExportRecovery,
+  lockDEntryDerivedFiles,
+  recordDEntryDerivedFileMentions,
   recordDEntryReturnFileProof,
   recordDEntryWorkspaceExportFileSources,
   browserControlEnabled,
@@ -1182,6 +1184,54 @@ export async function executeVocationalCall(input: {
       text: 'The result exceeded the delivery limit. Check the original operation before retrying.',
     };
   let returnFileProofId: string | undefined;
+  if (workspaceExport && !(result instanceof VocationalOperationStatus)) {
+    const output = z.object({
+      objectId: z.uuid(),
+      versionId: z.uuid(),
+      checksum: z.string().min(1),
+    });
+    const published = z
+      .union([
+        output,
+        z.object({ original: output }).transform(({ original }) => original),
+      ])
+      .parse(result);
+    returnFileProofId = await db
+      .begin(async (tx) => {
+        await account.lockVocationalAdmission(signal, tx);
+        const [version] = await tx<{ fileThreadId: string }[]>`
+        select v.session_id as "fileThreadId" from allrice_deliverable_versions v
+        join allrice_storage_objects o on o.id=v.object_id and o.organization_id=v.organization_id
+          and o.workspace_id=v.workspace_id and o.owner_id=v.owner_id and o.immutable
+          and o.checksum=${published.checksum} and o.state='ready' and o.deleted_at is null
+          and (o.retention_until is null or o.retention_until>clock_timestamp())
+        where v.id=${published.versionId} and o.id=${published.objectId} and v.organization_id=${session.organizationId}
+          and v.workspace_id=${session.workspaceId} and v.owner_id=${session.personId} and v.platform_test_run_id is null
+        for share of v,o nowait`;
+        if (!version) throw unavailable();
+        const protectedFile = (
+          await lockDEntryDerivedFiles(tx, session, [published.objectId])
+        ).get(published.objectId);
+        if (!protectedFile) return;
+        const [writer] =
+          await tx`select id from allrice_runs where id=${run.runId}
+        and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
+        and owner_id=${session.personId} and state='running' for no key update nowait`;
+        if (!writer) throw unavailable();
+        const [proof] = await recordDEntryDerivedFileMentions(
+          tx,
+          session,
+          run.runId,
+          'office-result:' + fact.callId,
+          [{ ...published, ...version }],
+        );
+        protectedFile.assertCurrent();
+        signal.throwIfAborted();
+        if (!proof) throw unavailable();
+        return proof;
+      })
+      .catch(report('delivery'));
+  }
   if (returnAction && tool.ref === 'workspace.document.read') {
     const source =
       result && typeof result === 'object' && 'source' in result
@@ -1205,7 +1255,7 @@ export async function executeVocationalCall(input: {
     throw unavailable();
   const skillSource =
     personalResourceSource ??
-    (resourceSource || admission.teamReturn
+    (resourceSource || admission.teamReturn || returnFileProofId
       ? {
           name: publishedSkill.source.name,
           revision: publishedSkill.revision,

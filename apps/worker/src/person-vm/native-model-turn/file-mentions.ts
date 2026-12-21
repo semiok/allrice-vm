@@ -510,6 +510,7 @@ export function createProductionFileMentionContext(
             ? [
                 {
                   kind: 'quote' as const,
+                  ...(pin.kind === 'deliverable' && { derived: true as const }),
                   encoded: encodeEmployeeFileMention({
                     threadId: call.allriceThreadRef,
                     label: pin.kind,

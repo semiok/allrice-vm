@@ -1190,8 +1190,10 @@ function historyIndex(
           if (file && !message.isError && !file.rejected) {
             const verified =
               currentCall &&
-              call.data.name ===
-                'mcp__allrice__vocational_workspace_document_read' &&
+              (call.data.name ===
+                'mcp__allrice__vocational_workspace_document_read' ||
+                call.data.name ===
+                  'mcp__allrice__vocational_workspace_export_create') &&
               file.digest === skillContentDigest(message.content);
             proof = appendEvidence(proof, [
               verified

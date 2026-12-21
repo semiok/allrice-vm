@@ -750,9 +750,24 @@ export function readAccountToolDisclosure(
         if (afterMemoryFrame) memorySequences.add(event.seq);
         if (frame) {
           const sources = new Map<string, BrandMediaHistoryProof>();
+          const derived = new Set(
+            frame.history.flatMap((pin) =>
+              pin.kind === 'quote' && pin.derived
+                ? [derivedFileLocator(pin.encoded)]
+                : [],
+            ),
+          );
           for (const [key, pin] of turnSources) {
-            // The Host's material receipt only replaces material locators.
-            if (!currentStep?.materialInputsChecked || !isMaterialLocator(pin))
+            // Only discard raw locators that the Host classified and checked.
+            const keyForFile =
+              pin.kind === 'quote'
+                ? derivedFileLocator(pin.encoded)
+                : undefined;
+            if (
+              !currentStep?.materialInputsChecked ||
+              (!isMaterialLocator(pin) &&
+                (!keyForFile || !derived.has(keyForFile)))
+            )
               sources.set(key, pin);
           }
           for (const pin of frame.history)
@@ -985,6 +1000,7 @@ export function isEmployeeMaterialHistoryCandidate(
 function isMaterialLocator(proof: BrandMediaHistoryProof) {
   if (proof.kind === 'link') return true;
   if (proof.kind !== 'quote') return false;
+  if (proof.derived) return derivedFileLocator(proof.encoded) !== undefined;
   const prefix = '[allrice-file:v1:';
   if (!proof.encoded.startsWith(prefix) || !proof.encoded.endsWith(']'))
     return false;
@@ -995,6 +1011,26 @@ function isMaterialLocator(proof: BrandMediaHistoryProof) {
     );
   } catch {
     return false;
+  }
+}
+
+function derivedFileLocator(encoded: string) {
+  const prefix = '[allrice-file:v1:';
+  if (!encoded.startsWith(prefix) || !encoded.endsWith(']')) return;
+  try {
+    const mention = JSON.parse(
+      decodeURIComponent(encoded.slice(prefix.length, -1)),
+    );
+    const pin = mention?.pin;
+    if (
+      pin?.kind === 'deliverable' &&
+      typeof pin.objectId === 'string' &&
+      typeof pin.checksum === 'string' &&
+      typeof mention.threadId === 'string'
+    )
+      return JSON.stringify([mention.threadId, pin.objectId, pin.checksum]);
+  } catch {
+    return;
   }
 }
 
@@ -1085,7 +1121,12 @@ export function readBrandMediaHistoryProof(
     typeof value.encoded === 'string' &&
     value.encoded.length <= 2_048
   )
-    return { kind: 'quote', encoded: value.encoded };
+    return {
+      kind: 'quote',
+      encoded: value.encoded,
+      ...('derived' in value &&
+        value.derived === true && { derived: true as const }),
+    };
   if (
     value.kind === 'link' &&
     'url' in value &&
@@ -1107,7 +1148,8 @@ export function readBrandMediaHistoryProof(
 }
 
 export function brandMediaHistoryKey(pin: BrandMediaHistoryProof) {
-  if (pin.kind === 'quote') return 'quote:' + pin.encoded;
+  if (pin.kind === 'quote')
+    return (pin.derived ? 'derived:' : 'quote:') + pin.encoded;
   if (pin.kind === 'link') return 'link:' + pin.url;
   return `${pin.kind}:${pin.id}:${pin.revision}`;
 }

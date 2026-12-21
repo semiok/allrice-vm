@@ -59,6 +59,7 @@ import {
   readActiveOfficialSkills,
   readDEntryTeamReturns,
   readDEntryMaterialHistory,
+  readDEntryBusinessFileMentions,
   readWorkbenchDeliverables,
   readWorkbenchDeliverableIds,
   readWorkbenchFile,
@@ -5082,7 +5083,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         const invocation = (
           fileName: string,
           confirmedCalls: string[] = [],
-          quoted?: { kind: 'quote'; encoded: string },
+          quoted?: { kind: 'quote'; encoded: string; derived: true },
+          recoverWithoutSource = false,
         ) => {
           const callId = randomUUID();
           const fact = {
@@ -5115,6 +5117,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                         returnFileProofIds: undefined,
                         async lockVocationalAdmission(active, tx, office) {
                           await account.lockVocationalAdmission(active, tx);
+                          if (!office) return;
                           const sources = office?.currentSources ?? [];
                           const current = await readDEntryMaterialHistory(
                             tx,
@@ -5129,7 +5132,15 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                         },
                       },
                     }
-                  : admitted,
+                  : recoverWithoutSource
+                    ? {
+                        ...admitted,
+                        account: {
+                          ...admitted.account,
+                          returnFileProofIds: undefined,
+                        },
+                      }
+                    : admitted,
                 receipt: {
                   run: {
                     runId: followUp.id,
@@ -5154,6 +5165,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         const output = JSON.parse(exported.text) as {
           objectId: string;
           versionId: string;
+          checksum: string;
         };
         expect(
           await authorizeDEntryDerivedDownload(
@@ -5165,6 +5177,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         const threadId = f.a.threadId;
         const quote = {
           kind: 'quote' as const,
+          derived: true as const,
           encoded: encodeEmployeeFileMention({
             threadId,
             label: 'follow-up',
@@ -5194,8 +5207,19 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         expect((await history()).allows(quote)).toBe(true);
         const repeated = await original.run();
         expect(repeated.text).toContain(output.versionId);
-        const unknown = invocation('follow-up');
-        expect((await unknown.run()).text).toContain(output.versionId);
+        const unknown = invocation('follow-up', [], undefined, true);
+        const recovered = await unknown.run();
+        expect(recovered.text).toContain(output.versionId);
+        const recoveredProof =
+          recovered.outcome === 'result' &&
+          recovered.skillSource?.returnFileProofId;
+        if (!recoveredProof)
+          throw Error('Missing original Office result proof');
+        expect(
+          await db.begin((tx) =>
+            readDEntryReturnFileProofs(tx, f.a, [recoveredProof]),
+          ),
+        ).toEqual([recoveredProof]);
         const descendant = invocation(
           'quoted-follow-up',
           [original.callId, unknown.callId],
@@ -5206,6 +5230,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         const child = JSON.parse(quotedOutput.text) as {
           objectId: string;
           versionId: string;
+          checksum: string;
         };
         expect(
           await authorizeDEntryDerivedDownload(
@@ -5214,6 +5239,26 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             signal,
           ),
         ).toBe(true);
+        const pins = [output, child].map(({ objectId, checksum }) => ({
+          kind: 'deliverable' as const,
+          objectId,
+          checksum,
+        }));
+        const references = () =>
+          withDEntryBusinessAuthority(
+            {
+              address: f.a,
+              host,
+              source: { kind: 'human', context: f.context },
+            },
+            signal,
+            (scope, tx, active) =>
+              readDEntryBusinessFileMentions(tx, scope, pins, active),
+          );
+        expect((await references()).map((file) => file?.object.id)).toEqual([
+          output.objectId,
+          child.objectId,
+        ]);
         const previewBefore = await preview(reference.id);
         const deliver = vi.fn();
         const put = LocalStorageAdapter.prototype.put;
@@ -5258,6 +5303,14 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           (await list()).artifacts.map(({ version }) => version.id),
         ).not.toContain(output.versionId);
         expect((await history()).allows(quote)).toBe(false);
+        await expect(references()).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+        expect(
+          await db.begin((tx) =>
+            readDEntryReturnFileProofs(tx, f.a, [recoveredProof]),
+          ),
+        ).toEqual([]);
         const afterWithdrawal = await unknown.run();
         expect(afterWithdrawal.text).not.toContain(output.versionId);
         expect(afterWithdrawal.text).not.toContain(title);

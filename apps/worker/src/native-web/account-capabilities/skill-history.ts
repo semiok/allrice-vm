@@ -790,8 +790,10 @@ function indexSkillHistory(
               : noSources;
         const fileProof =
           exactCall &&
-          nativeCall.name ===
-            'mcp__allrice__vocational_workspace_document_read' &&
+          (nativeCall.name ===
+            'mcp__allrice__vocational_workspace_document_read' ||
+            nativeCall.name ===
+              'mcp__allrice__vocational_workspace_export_create') &&
           resourceProof?.returnFileProofId &&
           Boolean(revision) &&
           !message.isError

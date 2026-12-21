@@ -208,6 +208,7 @@ export {
   lockDEntryDerivedFiles,
   authorizeDEntryDerivedDownload,
   recordDEntryReturnFileProof,
+  recordDEntryDerivedFileMentions,
 } from './d-entry-operation-files.ts';
 export {
   readDEntryDelegatedArtifacts,

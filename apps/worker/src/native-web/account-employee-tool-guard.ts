@@ -1880,7 +1880,11 @@ export function installAccountEmployeeToolGuard(
           : undefined;
         if (disclosure?.unconfirmed) throw Error(unavailable);
         const fileProofs = disclosure?.returnFileProofIds;
-        if (!source && !fileProofs?.length) return dispatch();
+        const derivedFileMentions = disclosure?.materialHistory?.flatMap(
+          (pin) => (pin.kind === 'quote' && pin.derived ? [pin.encoded] : []),
+        );
+        if (!source && !fileProofs?.length && !derivedFileMentions?.length)
+          return dispatch();
         return accountTeamToolHistory.run(
           {
             agent: access.agent,
@@ -1888,6 +1892,7 @@ export function installAccountEmployeeToolGuard(
             source: {
               ...source,
               ...(fileProofs?.length && { returnFileProofIds: fileProofs }),
+              ...(derivedFileMentions?.length && { derivedFileMentions }),
             },
           },
           dispatch,

@@ -42,9 +42,11 @@ import {
   readDEntryActiveDelegationSessions,
   readDEntryDelegationRoots,
   readDEntryDelegatedArtifacts,
+  readDEntryMaterialHistory,
   pinDEntryReturnFileProofValidity,
   readDEntryReturnFileProofValidity,
   recordDEntryDelegatedArtifactReferences,
+  recordDEntryDerivedFileMentions,
   readDEntryEmployeeSessionOrigin,
   readPersonAutomationRoster,
   requireDEntryNativeIdentity,
@@ -193,6 +195,7 @@ export function withAccountTeamDelegationAuthority<T>(
     issuerLoginId: string,
     verifiedPreferenceVersion: number | undefined,
     pinnedHost?: { signal: AbortSignal },
+    derivedProofs: readonly string[] = [],
   ) => {
     const active = pinnedHost?.signal ?? signal;
     active.throwIfAborted();
@@ -224,15 +227,11 @@ export function withAccountTeamDelegationAuthority<T>(
         currentLoginSessionId: issuerLoginId,
       },
     );
-    const files = history?.returnFileProofIds?.length
-      ? await pinDEntryReturnFileProofValidity(
-          tx,
-          binding,
-          history.returnFileProofIds,
-          () => {
-            throw denied();
-          },
-        )
+    const supplied = [...(history?.returnFileProofIds ?? []), ...derivedProofs];
+    const files = supplied.length
+      ? await pinDEntryReturnFileProofValidity(tx, binding, supplied, () => {
+          throw denied();
+        })
       : undefined;
     const assertCurrent = () => {
       active.throwIfAborted();
@@ -242,10 +241,7 @@ export function withAccountTeamDelegationAuthority<T>(
     assertCurrent();
     return Object.assign(assertCurrent, {
       fileProofIds: [
-        ...new Set([
-          ...assertHistoryCurrent.fileProofIds,
-          ...(history?.returnFileProofIds ?? []),
-        ]),
+        ...new Set([...assertHistoryCurrent.fileProofIds, ...supplied]),
       ].sort(),
     });
   };
@@ -289,6 +285,35 @@ export function withAccountTeamDelegationAuthority<T>(
         authorization.kind === 'built-in' &&
         readBuiltInDelegationEvidence(running.input, current.binding, running);
       if (authorization.kind === 'built-in' && !builtIn) throw denied();
+      const quotes = input.history?.derivedFileMentions?.map((encoded) => ({
+        kind: 'quote' as const,
+        encoded,
+        derived: true as const,
+      }));
+      let derivedProofs: readonly string[] = [];
+      if (quotes?.length) {
+        const [run] =
+          await tx`select id from allrice_runs where id=${located.id}
+          and organization_id=${host.organizationId} and workspace_id=${current.binding.workspaceId}
+          and owner_id=${host.personId} and state='running' for no key update nowait`;
+        if (!run) throw denied();
+        const sources = await readDEntryMaterialHistory(
+          tx,
+          current.context,
+          current.binding.threadId,
+          quotes,
+          true,
+        );
+        if (!quotes.every(sources.allows)) throw denied();
+        derivedProofs = await recordDEntryDerivedFileMentions(
+          tx,
+          current.binding,
+          located.id,
+          'team-delegation:' + callId,
+          sources.derivedFiles,
+        );
+        if (!derivedProofs.length) throw denied();
+      }
       const grant = await requireGrant(
         tx,
         current.binding,
@@ -297,6 +322,7 @@ export function withAccountTeamDelegationAuthority<T>(
         {
           signal,
         },
+        derivedProofs,
       );
       return {
         ...current,
@@ -304,6 +330,7 @@ export function withAccountTeamDelegationAuthority<T>(
         issuerLoginId,
         intent,
         builtIn,
+        derivedProofs,
         fileProofIds: grant.fileProofIds,
       };
     })
@@ -317,6 +344,7 @@ export function withAccountTeamDelegationAuthority<T>(
             issuer.issuerLoginId,
             undefined,
             pinnedHost,
+            issuer.derivedProofs,
           ),
         );
       if (!readPreference || preferenceRevision === undefined) throw denied();
@@ -347,6 +375,7 @@ export function withAccountTeamDelegationAuthority<T>(
           issuer.issuerLoginId,
           verifiedPreferenceVersion,
           pinnedHost,
+          issuer.derivedProofs,
         ),
       );
     });

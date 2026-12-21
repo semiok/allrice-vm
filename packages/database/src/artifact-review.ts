@@ -1003,7 +1003,6 @@ export async function readArtifact(
   id: string,
   lockRead = false,
   allowBrandMedia = false,
-  captureDerivedDeadline?: (deadline: number) => void,
 ) {
   UuidSchema.parse(id);
   const [row] = await artifactRows(
@@ -1030,7 +1029,6 @@ export async function readArtifact(
       row.publication_call_id,
       artifact.object.id,
       lockRead,
-      captureDerivedDeadline,
     ))
   )
     fail('artifact_not_found');
@@ -1043,7 +1041,6 @@ async function artifactFileReadable(
   publicationCallId: string | null,
   objectId: string,
   lockRead = false,
-  captureDerivedDeadline?: (deadline: number) => void,
 ) {
   if (publicationCallId?.startsWith(brandMediaAiDeliveryPrefix))
     return (await workbenchOriginFileAccess(context, objectId, db, lockRead))
@@ -1062,9 +1059,7 @@ async function artifactFileReadable(
     lockRead,
   );
   const proof = allowed.get(objectId);
-  if (!proof || Date.now() >= proof.deadline) return false;
-  captureDerivedDeadline?.(proof.deadline);
-  return true;
+  return !!proof && Date.now() < proof.deadline;
 }
 export async function getWorkbenchArtifact(
   context: WorkbenchPrincipal,

@@ -66,6 +66,7 @@ export function modelSourceHistoryProofSchema(z: typeof Zod) {
     z.strictObject({
       kind: z.literal('quote'),
       encoded: z.string().min(1).max(2_048),
+      derived: z.literal(true).optional(),
     }),
     z.strictObject({
       kind: z.literal('link'),

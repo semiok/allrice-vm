@@ -8,7 +8,6 @@ import {
   type WorkbenchFileSharing,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
-import type { readDEntryDerivedFileAuthorities } from './d-entry-operation-files.ts';
 import {
   brandMediaAiDeliveryPattern,
   brandMediaAiObject,
@@ -217,7 +216,11 @@ type FileAccess =
 
 export async function readDerivedOrigins(
   sql: FilePolicyDatabase,
-  scope: Parameters<typeof readDEntryDerivedFileAuthorities>[1],
+  scope: {
+    organizationId: string;
+    personId: string;
+    workspaceId?: string | null;
+  },
   ids: readonly string[],
   lock: boolean,
 ) {
@@ -240,11 +243,18 @@ export async function readWorkbenchFilePolicies(
   principal: ContentPrincipal,
   objectIds: readonly string[],
   lock = false,
+  derivedDeadlines?: Map<string, number>,
 ) {
   const result = new Map<string, FileAccess>();
   if (!objectIds.length) return result;
   const { dEntryDerivedExportObject } =
     await import('./d-entry-operation-files.ts');
+  if (lock && derivedDeadlines)
+    await tx`select s.id from allrice_knowledge_sources s where s.publication_kind is not null and s.id in (
+      select p.reference_source_id from unnest(${[...objectIds]}::uuid[]) as requested(id)
+      cross join lateral (${selectFilePolicy(tx, tx`requested.id`)}) p
+      where s.organization_id=p.organization_id
+    ) order by s.id for share of s nowait`;
   const rows = await tx<
     {
       id: string;
@@ -281,18 +291,22 @@ export async function readWorkbenchFilePolicies(
     : undefined;
   const now = Date.now();
   for (const { id, policy, derived, departments, publication_status } of rows) {
-    if (derived && (lineage?.allowed.get(id)?.deadline ?? -Infinity) <= now)
+    const deadline = lineage?.allowed.get(id)?.deadline;
+    if (derived && (deadline ?? -Infinity) <= now)
       result.set(id, { ...denied, departments: [] });
-    else if (policy)
-      result.set(
-        id,
+    else {
+      const access =
+        policy &&
         evaluateFileAccess(
           principal,
           policy,
           departments,
           publication_status ?? undefined,
-        ),
-      );
+        );
+      if (access) result.set(id, access);
+      if (deadline !== undefined && (!access || access.canRead))
+        derivedDeadlines?.set(id, deadline);
+    }
   }
   return result;
 }

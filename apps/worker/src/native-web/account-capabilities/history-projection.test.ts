@@ -32,6 +32,7 @@ it.each([
   { receiptKind: 'unread', hasDeliverable: false },
   { receiptKind: 'current', hasDeliverable: true },
   { receiptKind: 'unread', hasDeliverable: true },
+  { receiptKind: 'derived', hasDeliverable: true },
 ] as const)(
   'protects file citations beside an image under a $receiptKind receipt (deliverable: $hasDeliverable)',
   async ({ receiptKind, hasDeliverable }) => {
@@ -55,6 +56,18 @@ it.each([
           },
         })
       : undefined;
+    const confirmed = [
+      pin,
+      ...(receiptKind === 'derived' && deliverable
+        ? [
+            {
+              kind: 'quote' as const,
+              encoded: deliverable,
+              derived: true as const,
+            },
+          ]
+        : []),
+    ];
     const current = createUserMessage({
       source: { kind: 'user' },
       content: [{ type: 'text', text: 'Continue the previous task.' }],
@@ -129,7 +142,7 @@ it.each([
             : {
                 currentMaterialHistory: {
                   sessionId,
-                  history: receiptKind === 'unread' ? [] : [pin],
+                  history: receiptKind === 'unread' ? [] : confirmed,
                 },
               }),
         },
@@ -170,7 +183,7 @@ it.each([
       sessionId,
       messages: [opening, reply, tool, reminder, independent, current],
     };
-    const reader = vi.fn(async () => [pin]);
+    const reader = vi.fn(async () => confirmed);
     const controller = new AbortController();
     const { signal } = controller;
     const project = () =>
@@ -184,7 +197,7 @@ it.each([
         signal,
       });
     const authorized = await project();
-    if (deliverable) {
+    if (deliverable && receiptKind !== 'derived') {
       expect(authorized.request.messages).toEqual([
         opening,
         independent,
@@ -210,8 +223,14 @@ it.each([
       expect(reader).not.toHaveBeenCalled();
       return;
     }
-    expect(authorized).toMatchObject({ history: [pin] });
-    expect(reader).toHaveBeenCalledExactlyOnceWith(sessionId, [pin], signal);
+    expect(authorized).toMatchObject({
+      history: expect.arrayContaining(confirmed),
+    });
+    expect(reader).toHaveBeenCalledExactlyOnceWith(
+      sessionId,
+      expect.arrayContaining(confirmed),
+      signal,
+    );
     reader.mockResolvedValueOnce([]);
     const revoked = await project();
     expect(revoked.request.messages).toEqual([opening, independent, current]);

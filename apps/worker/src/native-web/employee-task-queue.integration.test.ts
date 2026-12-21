@@ -21020,6 +21020,51 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       })} where id=${lead.id}`;
     });
 
+    const quoted = {
+      objectId: randomUUID(),
+      versionId: randomUUID(),
+      checksum: 'sha256:' + 'd'.repeat(64),
+    };
+    await db.begin(async (tx) => {
+      const {
+        workspaceId,
+        threadId,
+        nativeSessionId,
+        employeeInstanceId,
+        ...binding
+      } = f.a;
+      const { organizationId, personId, vmId } = binding;
+      await tx`insert into allrice_storage_objects(id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,immutable,state,visibility)
+        values(${quoted.objectId},${organizationId},${workspaceId},${personId},${makeObjectKey({ organizationId, workspaceId, ownerId: personId, category: 'exports', objectId: quoted.objectId })},'exports','text/plain',1,${quoted.checksum},true,'ready','private')`;
+      await tx`insert into allrice_deliverable_versions(id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
+        values(${quoted.versionId},${organizationId},${workspaceId},${personId},${quoted.objectId},${quoted.versionId},1,${threadId},'derived.txt','text')`;
+      await tx`insert into allrice_workbench_artifacts(version_id,organization_id,workspace_id,owner_id,run_id,kind,provenance,request_id,request_digest)
+        values(${quoted.versionId},${organizationId},${workspaceId},${personId},${historyReturn.runId},'file',${tx.json({ kind: 'tool_result', runId: historyReturn.runId })},${'d-entry-data:' + quoted.versionId + ':delegated-sources'},${quoted.checksum})`;
+      await tx`insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
+        select ${organizationId},${workspaceId},${historyReturn.runId},coalesce(max(sequence)+1,0),'harness.native',${tx.json(
+          {
+            source: 'dsh-delegated-artifact-export-v1',
+            ownerId: personId,
+            threadId,
+            ...quoted,
+            sources: [
+              {
+                root: {
+                  organizationId,
+                  personId,
+                  vmId,
+                  workspaceId,
+                  threadId,
+                  nativeSessionId,
+                  employeeInstanceId,
+                  parentNativeSessionId: null,
+                },
+                returnFileProofIds: [fileProof],
+              },
+            ],
+          },
+        )} from allrice_run_events where run_id=${historyReturn.runId}`;
+    });
     const wire = reverseRequest.parse({
       command: 'delegate',
       generation: host.generation,
@@ -21031,6 +21076,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         preferenceRevision: 1,
         history: {
           teamReturns: [summarized.historyReturn],
+          derivedFileMentions: [
+            encodeEmployeeFileMention({
+              threadId: f.a.threadId,
+              label: 'derived.txt',
+              pin: {
+                kind: 'deliverable',
+                objectId: quoted.objectId,
+                checksum: quoted.checksum,
+              },
+            }),
+          ],
         },
         request: {
           operation: 'delegate',
@@ -21086,7 +21142,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(member.id).toBe(queued.delegationId);
     const dispatch = (await queue.arm(host, member, 'dispatch'))!;
     expect(dispatch.workspaceId).toBe(f.b.workspaceId);
-    expect(dispatch.input.returnFileProofIds).toEqual([fileProof]);
+    expect(dispatch.input.returnFileProofIds).toEqual(
+      expect.arrayContaining([fileProof]),
+    );
+    expect(dispatch.input.returnFileProofIds).toHaveLength(2);
     expect(dispatch.input.request).not.toHaveProperty('returnFileProofIds');
     const verifyOffer = () =>
       db.begin(async (tx) => {
@@ -21219,6 +21278,44 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         return check();
       });
     const expires = new Date(Date.now() + 120_000);
+    const freshLogin = await createSession(host.personId);
+    const refreshed = await authenticateSession(freshLogin.token, {
+      organizationId: host.organizationId,
+      workspaceId: f.a.workspaceId,
+    });
+    if (!refreshed?.sessionId) throw Error('Missing second login');
+    const [originalLogin] = await db<
+      { expiresAt: Date }[]
+    >`select expires_at as "expiresAt" from allrice_sessions where id=${f.context.sessionId!}`;
+    if (!originalLogin) throw Error('Missing issuing login');
+    await db`update allrice_sessions set expires_at=${expires} where id=${f.context.sessionId!}`;
+    try {
+      await db.begin(async (tx) => {
+        const assertOriginalLogin = await lockDEntryModelDisclosure(
+          tx,
+          host,
+          refreshed.sessionId!,
+          f.a,
+          {
+            sourceNativeSessionId: f.a.nativeSessionId,
+            proofs: [{ returnFileProofIds: [fileProof] }],
+          },
+          active,
+          Infinity,
+        );
+        expect(assertOriginalLogin()).toEqual([true]);
+        const wallClock = vi
+          .spyOn(Date, 'now')
+          .mockReturnValue(expires.getTime());
+        try {
+          expect(assertOriginalLogin()).toEqual([false]);
+        } finally {
+          wallClock.mockRestore();
+        }
+      });
+    } finally {
+      await db`update allrice_sessions set expires_at=${originalLogin.expiresAt} where id=${f.context.sessionId!}`;
+    }
     await db`update allrice_storage_objects set retention_until=${expires} where id=${file}`;
     expect(await historyVerdict(expires)).toEqual([false, true]);
     await db.begin(async (tx) => {

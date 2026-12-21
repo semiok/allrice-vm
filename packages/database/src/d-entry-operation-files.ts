@@ -232,6 +232,28 @@ export async function recordDEntryDerivedFileMentions(
     fileThreadId,
     witnessId,
   }));
+  const existing = await tx<{ id: string; payload: unknown }[]>`
+    select id,payload from allrice_run_events where run_id=${runId}
+      and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
+      and event_type='harness.native' and payload @> ${tx.json({
+        ...returnFileSource,
+        ownerId: session.personId,
+        threadId: session.threadId,
+        nativeSessionId: session.nativeSessionId,
+        witnessId,
+      })}
+    order by id`;
+  if (existing.length) {
+    if (
+      existing.length !== payloads.length ||
+      payloads.some(
+        (payload) =>
+          !existing.some((row) => isDeepStrictEqual(row.payload, payload)),
+      )
+    )
+      throw new DataAccessError('authorization_denied');
+    return existing.map(({ id }) => id);
+  }
   const rows = await tx<{ id: string }[]>`
     insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
     select ${session.organizationId},${session.workspaceId},${runId},
@@ -373,7 +395,7 @@ async function readForwardedReturnFileProofs(
     ...input,
     ids: input.ids.map(dEntryDelegatedFileRequestId),
   }));
-  const rows = await tx<
+  const readRows = (pin: boolean) => tx<
     {
       requestId: string;
       recipientIndex: number;
@@ -417,10 +439,11 @@ async function readForwardedReturnFileProofs(
         and q.state in ('running','succeeded','failed'))
         ${lock ? tx`` : tx`or (q.state='dispatching' and q.native_attempt_id is not null)`})
       and ${currentDEntryDelegationEvidence(tx, account)}
-    order by q.id ${lock ? tx`for share of login,lead,q,issuer,thread nowait` : tx``}`;
-  if (!rows.length) return;
+    order by q.id ${pin ? tx`for share of login,lead,q,issuer,thread nowait` : tx``}`;
+  const discovered = await readRows(false);
+  if (!discovered.length) return;
   const receivers = requests.map(({ root }) => root);
-  const senders = rows.map(({ root }) => root);
+  const senders = discovered.map(({ root }) => root);
   const participants = receivers.concat(senders);
   const pinned = lock
     ? await lockDEntryTeamEmployees(
@@ -431,6 +454,8 @@ async function readForwardedReturnFileProofs(
         true,
       )
     : undefined;
+  const epochs = await readDEntryTeamEpochs(tx, account, lock);
+  const rows = lock ? await readRows(true) : discovered;
   const { allowedIds } = await readDEntryActiveDelegationSessions(
     tx,
     account,
@@ -443,7 +468,6 @@ async function readForwardedReturnFileProofs(
     active.has(root.nativeSessionId) &&
     (!pinned ||
       pinned.get(root.employeeInstanceId)?.workspaceId === root.workspaceId);
-  const epochs = await readDEntryTeamEpochs(tx, account, lock);
   const sources = new Map<string, { root: FileProofRoot; ids: Set<string> }>();
   const candidates = rows.flatMap((row) => {
     const receiver = receivers[row.recipientIndex]!;

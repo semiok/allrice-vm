@@ -257,6 +257,7 @@ type ArtifactRow = {
   sizeBytes: string;
   mediaType: string;
   retentionUntil: Date | null;
+  loginExpiresAt: Date;
   derived: boolean;
   forwardedFileProofIds: string[] | null;
 };
@@ -311,7 +312,7 @@ function readArtifactRows(
     ), members as materialized (
       select distinct run_id,member_id,index from refs
     ), disclosures as materialized (
-      select lead as issuer,q as member,r.index,
+      select lead as issuer,q as member,r.index,login.expires_at as "loginExpiresAt",
         receipt.request_id as "returnRequestId",receipt.id as "returnTaskId"
       from members join receiving r on r.index=members.index
       join lateral (
@@ -378,7 +379,7 @@ function readArtifactRows(
       order by q.id,receipt.id
       ${lock ? tx`for share of login,lead,q,receipt,recipient_thread,source_thread,received,submitted nowait` : tx``}
     )
-    select ref.id,ref.index as "recipientIndex",ref.payload as evidence,disclosed."returnRequestId",disclosed."returnTaskId",
+    select ref.id,ref.index as "recipientIndex",ref.payload as evidence,disclosed."returnRequestId",disclosed."returnTaskId",disclosed."loginExpiresAt",
       v.file_name as "fileName",v.format,
       o.object_key as key,o.size_bytes as "sizeBytes",o.media_type as "mediaType",
       o.retention_until as "retentionUntil",
@@ -584,7 +585,7 @@ async function resolveDelegatedArtifacts(
 
   const inherited = await readDEntryDerivedFileAuthorities(
     tx,
-    account,
+    { organizationId: account.organizationId, personId: account.personId },
     rows.flatMap(({ derived, evidence }) =>
       derived ? [evidence.objectId] : [],
     ),
@@ -611,6 +612,7 @@ async function resolveDelegatedArtifacts(
     const { recipient } = requests[row.recipientIndex]!;
     const sources = forwarded.get(recipient.nativeSessionId);
     const deadline = Math.min(
+      row.loginExpiresAt.getTime(),
       row.retentionUntil?.getTime() ?? Infinity,
       ...(row.forwardedFileProofIds ?? []).map(
         (id) => sources?.get(id)?.deadline ?? -Infinity,
