@@ -33,7 +33,7 @@ import {
   requireCurrentWorkspaceWriteAuthority,
 } from '../identity.ts';
 import { assertRuntimeFixtureDatabase } from '../runtime-fixture-database.ts';
-import { createShortReadStartupRecovery } from './account-pg-reader-custody.ts';
+import * as readerCustody from './account-pg-reader-custody.ts';
 import {
   accountPgReaderBudget,
   closeDatabase,
@@ -65,6 +65,36 @@ function deferred<T = void>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => (resolve = done));
   return { promise, resolve };
+}
+
+function observeStartupBackends() {
+  const pids = new Set<number>();
+  const createRecovery = readerCustody.createShortReadStartupRecovery;
+  vi.spyOn(readerCustody, 'createShortReadStartupRecovery').mockImplementation(
+    (binding, endpointProbe) =>
+      createRecovery(binding, (endpoint) => {
+        const probe = endpointProbe(endpoint);
+        if (!probe) return;
+        return async (signal, verify) => {
+          const observed = new Set<number>();
+          const proof = await probe(signal, (check) =>
+            verify(async (active, query) => {
+              const rows = await check(active, query);
+              for (const row of rows) {
+                const backend = row.tagged as
+                  { pid?: unknown } | null | undefined;
+                if (typeof backend?.pid === 'number') observed.add(backend.pid);
+              }
+              return rows;
+            }),
+          );
+          // The real recovery has consumed the evidence and joined its probe.
+          for (const pid of observed) pids.add(pid);
+          return proof;
+        };
+      }),
+  );
+  return pids;
 }
 
 async function unusedLoopbackPort() {
@@ -3597,10 +3627,12 @@ suite('short reads on real PostgreSQL', () => {
     async (mode) => {
       const url = fixtureUrl();
       const slotCount = 4;
+      const observed = observeStartupBackends();
       const proxy = await pauseStatement(url, () => false, {
         startupConnections: slotCount,
         hideParameterStatus: true,
         keepUpstream: true,
+        holdObservers: mode === 'Web process without custody',
       });
       const admin = postgres(url.href, { max: 1 });
       const injectedOptions = {
@@ -3630,6 +3662,10 @@ suite('short reads on real PostgreSQL', () => {
       const reached = new Set<number>();
       const replacements: Promise<unknown>[] = [];
       const replacing = new AbortController();
+      const unconfirmed = () =>
+        databaseShortReadCapacity().find(
+          ({ purpose }) => purpose === 'short-read',
+        )?.unconfirmed;
       try {
         await proxy.statement;
         // The published Docker port can rewrite the upstream TCP port.
@@ -3644,17 +3680,32 @@ suite('short reads on real PostgreSQL', () => {
           Array.from({ length: slotCount }, () => reason),
         );
         expect(work).not.toHaveBeenCalled();
+        if (!source) {
+          // Drop the frontend before a pre-close observer can run. The
+          // proxy preserves the real PostgreSQL backends for later proof.
+          proxy.disconnectClients();
+          await expect.poll(unconfirmed, { timeout: 4_000 }).toBe(slotCount);
+        }
         await proxy.released;
-        await expect(
-          withDatabaseShortRead(replacing.signal, work, source),
-        ).rejects.toMatchObject({
-          code: 'DATABASE_SHORT_READ_CAPACITY_UNAVAILABLE',
-        });
+        proxy.releaseObservers();
+        const pids = old.map(({ pid }) => pid);
+        await vi.waitFor(
+          async () => {
+            await expect(
+              withDatabaseShortRead(replacing.signal, work, source),
+            ).rejects.toMatchObject({
+              code: 'DATABASE_SHORT_READ_CAPACITY_UNAVAILABLE',
+            });
+            expect(pids.filter((pid) => observed.has(pid))).toHaveLength(
+              slotCount,
+            );
+          },
+          { timeout: 8_000, interval: 100 },
+        );
 
         // The observer must remember the exact backend after the marker
         // changes, even though the frontend proxy socket has already closed.
         proxy.queryRetainedUpstream("set application_name = 'renamed_startup'");
-        const pids = old.map(({ pid }) => pid);
         await vi.waitFor(async () => {
           await expect(admin`
             select pid from pg_stat_activity where application_name = 'renamed_startup'
@@ -3678,6 +3729,14 @@ suite('short reads on real PostgreSQL', () => {
         expect(work).not.toHaveBeenCalled();
 
         proxy.retirePausedUpstreams();
+        await expect
+          .poll(
+            () =>
+              admin`select pid from pg_stat_activity where pid in ${admin(pids)}`,
+          )
+          .toHaveLength(0);
+        if (!source)
+          await expect.poll(unconfirmed, { timeout: 10_000 }).toBe(0);
         for (let slot = 0; slot < slotCount; slot++)
           replacements.push(
             vi.waitFor(
@@ -3709,6 +3768,7 @@ suite('short reads on real PostgreSQL', () => {
         caller.abort(reason);
         replacing.abort(reason);
         drain.resolve();
+        proxy.releaseObservers();
         await Promise.allSettled([...opened, ...replacements]);
         if (source) await closeInjectedDatabaseShortReads(source);
         else await closeDatabase();
@@ -4894,6 +4954,7 @@ suite('short reads on real PostgreSQL', () => {
     async (reopen) => {
       const url = fixtureUrl();
       const owner = randomUUID();
+      const observed = observeStartupBackends();
       const storage = await mkdtemp(
         join(tmpdir(), 'account-reader-bootstrap-'),
       );
@@ -4901,7 +4962,9 @@ suite('short reads on real PostgreSQL', () => {
         startupConnections: 4,
         hideParameterStatus: true,
         keepUpstream: true,
+        holdObservers: reopen,
       });
+      const admin = postgres(url.href, { max: 1 });
       vi.stubEnv('DATABASE_URL', proxy.endpoint.href);
       vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
       vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_OWNER', owner);
@@ -4914,17 +4977,25 @@ suite('short reads on real PostgreSQL', () => {
           ({ purpose }) => purpose === 'short-read',
         )?.unconfirmed;
       try {
-        const outcomes = await Promise.allSettled(
+        const reads = Promise.allSettled(
           Array.from({ length: 4 }, () =>
             withDatabaseShortRead(signal(), read),
           ),
         );
+        await proxy.statement;
+        const applications = proxy.pausedApplications();
+        const original = await admin<{ pid: number }[]>`
+          select pid from pg_stat_activity where application_name in ${admin(applications)}
+        `;
+        expect(original).toHaveLength(4);
+        if (reopen) proxy.disconnectClients();
+        const outcomes = await reads;
         expect(outcomes.every((result) => result.status === 'rejected')).toBe(
           true,
         );
         expect(read).not.toHaveBeenCalled();
         await proxy.released;
-        expect(capacity()).toBe(4);
+        await expect.poll(capacity).toBe(4);
         if (reopen) {
           await closeDatabase();
           getDatabase();
@@ -4937,7 +5008,20 @@ suite('short reads on real PostgreSQL', () => {
           code: 'DATABASE_SHORT_READ_CAPACITY_UNAVAILABLE',
         });
         expect(capacity()).toBe(4);
+        proxy.releaseObservers();
+        const pids = original.map(({ pid }) => pid);
+        await expect
+          .poll(() => pids.filter((pid) => observed.has(pid)), {
+            timeout: 8_000,
+          })
+          .toHaveLength(4);
         proxy.retirePausedUpstreams();
+        await expect
+          .poll(
+            () =>
+              admin`select pid from pg_stat_activity where pid in ${admin(pids)}`,
+          )
+          .toHaveLength(0);
         await expect.poll(capacity, { timeout: 10_000 }).toBe(0);
         await expect(withDatabaseShortRead(signal(), read)).resolves.toEqual({
           ready: 1,
@@ -4945,10 +5029,11 @@ suite('short reads on real PostgreSQL', () => {
         });
         expect(read).toHaveBeenCalledOnce();
       } finally {
+        proxy.releaseObservers();
         try {
           await closeDatabase();
         } finally {
-          await proxy.close();
+          await Promise.all([admin.end({ timeout: 2 }), proxy.close()]);
           await rm(storage, { recursive: true, force: true });
         }
       }
@@ -4999,7 +5084,7 @@ suite('short reads on real PostgreSQL', () => {
         max: 1,
         connection: { application_name: applicationName },
       });
-      const recovery = createShortReadStartupRecovery(
+      const recovery = readerCustody.createShortReadStartupRecovery(
         { database: 'postgres', user: 'allrice' },
         () => async (signal, verify) => {
           const sql = postgres(url, { max: 1 });
