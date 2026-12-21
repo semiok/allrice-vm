@@ -463,6 +463,215 @@ it('distinguishes unconfirmed grant reads, definitive denial, and cancellation a
   }
 });
 
+it.for(['context pressure', 'model switch'])(
+  'checks protected Brand history before user/message on %s compaction',
+  async (reason) => {
+    const ctx = new Context();
+    const lifetime = new AbortController();
+    const fetchControl = vi.spyOn(globalThis, 'fetch');
+    try {
+      await loadFixtureSessionServices(ctx);
+      const session = await createFixtureSession(ctx, SessionId(randomUUID()));
+      const agent = { id: session.id, session, status: 'running' } as Agent;
+      const signal = lifetime.signal;
+      const source = { provider: 'fixture', model: 'historical' };
+      const summaryRoute = {
+        provider: 'fixture',
+        model: reason === 'model switch' ? 'selected' : 'historical',
+      };
+      const grant = 'sha256:' + '7'.repeat(64);
+      const article = {
+        kind: 'article' as const,
+        id: randomUUID(),
+        revision: 3,
+      };
+      const root = { sessionId: session.id };
+      const handlers = new Map<string, (...args: unknown[]) => unknown>();
+      const scope = {
+        agents: new Map([[session.id, agent]]),
+        sessions: new Map([[session.id, session]]),
+        on(event: string, handle: (...args: unknown[]) => unknown) {
+          handlers.set(event, handle);
+        },
+        sessionQuery: {
+          async observeSession() {
+            return {
+              source: 'live',
+              cursor: session.seq - 1,
+              header: session.header,
+              events: session.snapshotEvents(),
+              inheritedEventCount: session.inheritedEventCount,
+              [Symbol.dispose]() {},
+            };
+          },
+        },
+      };
+      const native = await import(
+        new URL('../../dsh/native-input-origin.mjs', import.meta.url).href
+      );
+      const proofs = native.observeDelegatedInputs(scope);
+      const brand = await createAccountGuestBrandMedia(
+        ctx,
+        {
+          host: {
+            personId: randomUUID(),
+            organizationId: randomUUID(),
+            vmId: randomUUID(),
+            instanceId: randomUUID(),
+            generation: randomUUID(),
+            leaseEpoch: 1,
+          },
+          secret: 'control-fixture',
+          reverseOrigin: 'https://account-control.invalid',
+          egressCapability: 'fixture',
+          brandMedia: accountBrandMediaDescriptor,
+        },
+        signal,
+        () => proofs.brandMediaOrigin,
+        z,
+      );
+      const policy = createBrandMediaPolicy(brand, () => undefined);
+
+      session.append('turn/start', { turn: 1 });
+      const step = session.append('step/start', { turn: 1, step: 1 });
+      const history = {
+        phase: 'assistant',
+        anchor: step.seq,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        modelMemoryDigest: emptyMemoryDigest,
+        brandMediaGrant: {
+          sessionId: session.id,
+          grant,
+          version: 1,
+          human: true,
+          replayed: false,
+          history: [article],
+        },
+      } as const;
+      appendPluginRecord(session, accountHistoryRecord, history);
+      const reply = createAssistantMessage({
+        source,
+        content: [{ type: 'text', text: '压缩应保留的品牌稿件' }],
+      });
+      session.append(
+        'assistant/message',
+        {
+          turn: 1,
+          step: 1,
+          message: reply,
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      );
+      session.append('step/end', { turn: 1, step: 1 });
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+
+      const opened = session.append('turn/start', { turn: 2 });
+      handlers.get('session/event')!(session, opened);
+      const requestId = randomUUID();
+      const pending = createUserMessage({
+        source: {
+          kind: 'user',
+          rpcId: requestId,
+          principal: { kind: 'allrice-d-entry', scopeId: randomUUID() },
+        } as UserMessage['source'],
+        content: [{ type: 'text', text: '1' }],
+      });
+      handlers.get('agent/inbox/claimed')!({
+        agent,
+        message: pending,
+        turn: 2,
+      });
+      const { seq: cursor } = session.append('compaction/start', {
+        compactionId: CompactionId('before-input'),
+        turn: 2,
+      });
+      expect(
+        session
+          .snapshotEvents()
+          .some(
+            (event) =>
+              event.type === 'user/message' && event.data.id === pending.id,
+          ),
+      ).toBe(false);
+      expect(proofs.brandMediaOrigin(session.id, 'dispatch')).toBeNull();
+      const admitted = await native.observePromptOrigins(
+        scope,
+        session,
+        cursor,
+        2,
+        'compaction',
+        proofs,
+        signal,
+        (occurrence: { messageId: string }) =>
+          occurrence.messageId === pending.id,
+      );
+      expect(admitted).toMatchObject({
+        rootSessionId: session.id,
+        prompts: [{ ...root, messageId: pending.id, requestId }],
+        delegated: false,
+      });
+      const request = {
+        ...summaryRoute,
+        ...root,
+        signal,
+        purpose: 'compaction',
+        messages: [reply],
+        tools: [accountBrandMediaDescriptor.readTool],
+      } satisfies GenerateOptions;
+      const args = {
+        original: request,
+        request,
+        agent,
+        events: session.snapshotEvents(),
+        human: true,
+        join: joinContextSections,
+        signal,
+      };
+      expect(await policy.projectHistory(args)).toBeUndefined();
+      expect(fetchControl).not.toHaveBeenCalled();
+
+      const reads: string[] = [];
+      fetchControl.mockImplementation(async (_url, config) => {
+        const body = JSON.parse(String(config?.body));
+        reads.push(body.command);
+        switch (body.command) {
+          case 'read-brand-media-grant':
+            expect(body.args).toEqual({ id: session.id });
+            return Response.json({ grant });
+          case 'brand-media':
+            expect(body.args).toEqual({
+              id: session.id,
+              requestId,
+              messageId: pending.id,
+              cursor,
+              read: { grant, input: { history: [article] } },
+            });
+            return Response.json({ result: [article] });
+          default:
+            throw Error('Unexpected account control command');
+        }
+      });
+      const restored = await policy.projectHistory({
+        ...args,
+        compactionInput: { ...admitted.prompts[0], cursor },
+      });
+      expect(restored).toMatchObject({
+        request: { purpose: 'compaction', tools: [], messages: [reply] },
+        grant,
+        history: [article],
+      });
+      expect(reads).toEqual(['read-brand-media-grant', 'brand-media']);
+      expect(policy.permitsExecution(agent, signal, wire)).toBe(false);
+    } finally {
+      fetchControl.mockRestore();
+      lifetime.abort();
+      await ctx.fiber.dispose();
+    }
+  },
+);
+
 it('restores current Brand history for an unselected human input and native compaction without restoring its tools', async () => {
   const ctx = new Context();
   const lifetime = new AbortController();

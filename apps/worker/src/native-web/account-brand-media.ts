@@ -17,6 +17,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import type { NativeCompactionInput } from './account-capabilities/capability-policy.js';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
@@ -126,12 +127,14 @@ type AccountBrandMediaAuthority = {
     signal: AbortSignal,
     phase: 'assembly' | 'dispatch',
     prepared?: AccountBrandMediaGrantReceipt,
+    compactionInput?: NativeCompactionInput,
   ): Promise<string | null>;
   read(
     agent: Agent,
     grant: string | undefined,
     input: unknown,
     signal: AbortSignal,
+    compactionInput?: NativeCompactionInput,
   ): Promise<unknown>;
   rootKind?(
     agent: Agent,
@@ -550,7 +553,11 @@ export function createAccountBrandMedia(
       automationInputId?: string,
       dispatchSignal?: AbortSignal,
       personalMemoryInput?: string,
-      past?: { events: readonly SessionEvent[]; restoreFor?: Agent },
+      past?: {
+        events: readonly SessionEvent[];
+        restoreFor?: Agent;
+        compactionInput?: NativeCompactionInput | undefined;
+      },
     ) {
       if (request.purpose === 'session-title' && request.sessionId) {
         const agent = ctx.get('agents')?.get(request.sessionId);
@@ -575,7 +582,15 @@ export function createAccountBrandMedia(
         assembly && (assembly.human || aiRoot) ? assembly : undefined;
       const caller = dispatchSignal ?? request.signal;
       const signal = caller ? AbortSignal.any([caller, lifetime]) : lifetime;
-      const input = proof ? authority.input(proof.agent) : undefined;
+      const compactionInput =
+        historyOnly &&
+        request.purpose === 'compaction' &&
+        past?.compactionInput?.sessionId === proof?.agent.id
+          ? past?.compactionInput
+          : undefined;
+      const input = proof
+        ? (authority.input(proof.agent) ?? compactionInput?.messageId)
+        : undefined;
       const findInput = (messageId: string | undefined) =>
         messageId
           ? request.messages.findIndex(
@@ -681,7 +696,14 @@ export function createAccountBrandMedia(
         restoreHistory &&
         proof &&
         proof.agent.id === request.sessionId
-          ? await authority.grant(proof.agent, signal, 'dispatch')
+          ? await authority.grant(
+              proof.agent,
+              signal,
+              'dispatch',
+              ...(compactionInput
+                ? ([undefined, compactionInput] as const)
+                : []),
+            )
           : null;
       // A checked history grant never seeds the current execution slot.
       const historyGrant = admitted?.grant ?? (retainedGrant || undefined);
@@ -835,6 +857,7 @@ export function createAccountBrandMedia(
               history: [...requested.values()],
             },
             signal,
+            ...(compactionInput ? ([compactionInput] as const) : []),
           );
           if (Array.isArray(result))
             for (const pin of result) {

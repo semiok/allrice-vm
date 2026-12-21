@@ -26,6 +26,7 @@ import {
   accountCapabilities,
   canTransferProtectedReply,
   type CapabilityPolicy,
+  type NativeCompactionInput,
 } from './account-capabilities/capability-policy.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
@@ -2227,6 +2228,7 @@ export function installAccountEmployeeToolGuard(
     input?: {
       personalMemoryInput?: string;
       automationInputId?: string;
+      compactionInput?: NativeCompactionInput;
       signal: AbortSignal;
     },
   ) {

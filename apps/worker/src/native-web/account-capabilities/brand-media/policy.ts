@@ -51,13 +51,16 @@ export function createBrandMediaPolicy(
       join,
       automationInputId,
       personalMemoryInput,
+      compactionInput,
       signal,
     }) {
       if (!agent || automationInputId) return;
       const historyOnly = Boolean(
-        prepared &&
         !brand.isAiRoot(agent) &&
-        (!brand.hasAssemblyGrant(agent, request.signal) || request.purpose),
+        (request.purpose === 'compaction' ||
+          (prepared &&
+            (!brand.hasAssemblyGrant(agent, request.signal) ||
+              request.purpose))),
       );
       if (
         historyOnly &&
@@ -75,7 +78,10 @@ export function createBrandMediaPolicy(
         automationInputId,
         signal,
         personalMemoryInput,
-        events && { events, ...(historyOnly && { restoreFor: agent }) },
+        events && {
+          events,
+          ...(historyOnly && { restoreFor: agent, compactionInput }),
+        },
       );
       return !prepared || history.grant ? history : undefined;
     },

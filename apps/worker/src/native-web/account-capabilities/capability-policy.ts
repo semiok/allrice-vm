@@ -17,6 +17,13 @@ export type CapabilityHistory = {
   memoryFrames?: readonly { messageId: string; digest: string }[];
 };
 
+export type NativeCompactionInput = Readonly<{
+  sessionId: string;
+  requestId: string;
+  messageId: string;
+  cursor: number;
+}>;
+
 /** Account assembly and execution keep ownership of the native hooks. A
  * capability contributes only for its own input and authorization scope. */
 export interface CapabilityPolicy {
@@ -57,6 +64,7 @@ export interface CapabilityPolicy {
     join: typeof joinContextSections;
     automationInputId?: string | undefined;
     personalMemoryInput?: string | undefined;
+    compactionInput?: NativeCompactionInput | undefined;
     signal: AbortSignal;
   }): Promise<CapabilityHistory | undefined>;
 }

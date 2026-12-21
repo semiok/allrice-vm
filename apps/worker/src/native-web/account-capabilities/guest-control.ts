@@ -19,6 +19,7 @@ import type {
 import {
   registerAccountCapability,
   type CapabilityToolContext,
+  type NativeCompactionInput,
 } from './capability-policy.js';
 import type { AccountBrandMediaGrantReceipt } from './brand-media-wire.js';
 import type { AccountBrandMediaDescriptor } from '../account-brand-media.js';
@@ -716,6 +717,16 @@ export async function createAccountGuestBrandMedia(
     const source = getOrigin()?.(id, 'dispatch');
     return source?.rootSessionId === id ? source : null;
   }
+  function historyOrigin(agent: Agent, compaction?: NativeCompactionInput) {
+    const adopted = requestOrigin(agent.id);
+    if (adopted || compaction?.sessionId !== agent.id) return adopted;
+    // The native adapter forwards the already verified direct prompt before
+    // user/message exists. Its single-claim lifetime still owns this read.
+    const signal = getOrigin()?.(agent.id, 'assembly');
+    return signal && !signal.aborted
+      ? { ...compaction, rootSessionId: agent.id, signal }
+      : null;
+  }
   const grantReceipt = accountBrandMediaGrantReceipt(z);
   const rootKinds = new WeakMap<
     Agent,
@@ -751,12 +762,12 @@ export async function createAccountGuestBrandMedia(
     ctx,
     {
       input: (agent) => requestOrigin(agent.id)?.messageId,
-      async grant(agent, signal, phase, prepared) {
+      async grant(agent, signal, phase, prepared, compaction) {
         if (agent.session.header.parentSession !== undefined) return null;
         const claimed =
           phase === 'assembly'
             ? getOrigin()?.(agent.id, 'assembly')
-            : requestOrigin(agent.id)?.signal;
+            : historyOrigin(agent, compaction)?.signal;
         if (!rootKinds.has(agent)) rootKinds.set(agent, 'unconfirmed');
         const active = AbortSignal.any([signal, claimed ?? signal, lifetime]);
         if (prepared?.aiRoot) rootKinds.set(agent, 'brand-media');
@@ -829,8 +840,12 @@ export async function createAccountGuestBrandMedia(
         return status.operation !== null;
       },
       submit: (agent, output, signal) => ai(agent, signal, output),
-      async read(agent, grant, input, signal) {
-        const source = requestOrigin(agent.id);
+      async read(agent, grant, input, signal, compaction) {
+        const history =
+          input && typeof input === 'object' && 'history' in input;
+        const source = history
+          ? historyOrigin(agent, compaction)
+          : requestOrigin(agent.id);
         if (!source) throw accountBrandMediaUnavailable('read-origin');
         const active = AbortSignal.any([signal, source.signal, lifetime]);
         async function read(checking: AbortSignal) {
@@ -856,8 +871,7 @@ export async function createAccountGuestBrandMedia(
           checking.throwIfAborted();
           return value.result;
         }
-        if (!input || typeof input !== 'object' || !('history' in input))
-          return read(active);
+        if (!history) return read(active);
         const unresolved = (error: unknown) =>
           error instanceof BrandMediaAuthorityUnconfirmed ||
           error instanceof TypeError ||
