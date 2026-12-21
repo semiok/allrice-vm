@@ -3288,7 +3288,7 @@ suite(
         },
       });
       const getDatabase = vi.mocked(client.getDatabase);
-        const inspectedStorage: typeof storage = Object.create(storage);
+      const inspectedStorage: typeof storage = Object.create(storage);
       let storageReads = 0;
       inspectedStorage.get = async (object) => {
         storageReads++;
