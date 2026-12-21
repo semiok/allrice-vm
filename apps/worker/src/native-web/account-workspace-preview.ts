@@ -1,8 +1,17 @@
 import { z } from 'zod';
 import { posix } from 'node:path';
-import { accountPreviewMaxBytes } from '@allrice/contracts';
-import { DataAccessError } from '@allrice/database';
+import {
+  accountPreviewMaxBytes,
+  delegatedArtifactPreviewPath,
+  DeliveryFormatSchema,
+  UuidSchema,
+  type DelegatedArtifactReference,
+  type StorageObject,
+  type StoragePort,
+} from '@allrice/contracts';
+import { DataAccessError, readArtifactBytes } from '@allrice/database';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
+import { previewOfficePdf } from '@allrice/office-runtime/preview';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-workspace-files/remote';
 import { encodeResult } from '../d-entry/principal-page-rpc.js';
 
@@ -57,6 +66,73 @@ export function accountOfficePreviewRequest(
     sessionId: args.workspaceFileScopeId,
     path: args.path,
   } as const;
+}
+
+export function accountDelegatedPreviewAddress(
+  path: string,
+  baseFile?: string,
+) {
+  const prefix = '/.allrice-delegated-artifacts/';
+  if (baseFile?.startsWith(prefix)) throw deny();
+  if (!path.startsWith(prefix)) return;
+  if (baseFile !== undefined) throw deny();
+  const [id, suffix, ...extra] = path.slice(prefix.length).split('.');
+  const file = {
+    id: UuidSchema.parse(id),
+    format: DeliveryFormatSchema.parse(suffix),
+  };
+  if (extra.length || delegatedArtifactPreviewPath(file) !== path) throw deny();
+  return file;
+}
+
+/** Give the native workspace preview transport the verified, immutable bytes.
+ * The synthetic address cannot be sent to the Guest filesystem. */
+export async function readAccountDelegatedPreview(
+  request: AccountPreviewRequest,
+  { id, format }: Pick<DelegatedArtifactReference, 'id' | 'format'>,
+  object: StorageObject,
+  storage: StoragePort,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const snapshot = (bytes: number, body: Uint8Array) =>
+    Buffer.concat([
+      Buffer.from(
+        JSON.stringify({ bytes, version: id, eof: true, lines: 0 }) + '\n',
+      ),
+      body,
+    ]);
+  const tooLarge = () =>
+    Buffer.from(
+      JSON.stringify({ error: 'too-large', limit: accountPreviewMaxBytes }) +
+        '\n',
+    );
+  if (request.mode === 'stat')
+    return snapshot(object.sizeBytes, Buffer.alloc(0));
+  if (request.mode !== 'whole' || format === 'zip') throw deny();
+  if (object.sizeBytes > accountPreviewMaxBytes) return tooLarge();
+
+  const contents =
+    format === 'docx' || format === 'pptx'
+      ? (
+          await previewOfficePdf({
+            objectId: object.id,
+            checksum: object.checksum!,
+            sizeBytes: object.sizeBytes,
+            format,
+            signal,
+            async read(active, maximum) {
+              active.throwIfAborted();
+              const bytes = await readArtifactBytes(storage, object, maximum);
+              active.throwIfAborted();
+              return bytes;
+            },
+          })
+        ).pdf
+      : await readArtifactBytes(storage, object, accountPreviewMaxBytes);
+  signal.throwIfAborted();
+  if (contents.byteLength > accountPreviewMaxBytes) return tooLarge();
+  return snapshot(contents.byteLength, contents);
 }
 
 function validateSpelling(path: string, fromBase = false) {

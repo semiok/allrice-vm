@@ -146,6 +146,8 @@ import {
 import type { TransactionSql } from 'postgres';
 
 import { DataAccessError, getStoredFile } from '../data.ts';
+import { dEntryDerivedExportObject } from '../d-entry-file-protection.ts';
+import { readDerivedOrigins } from '../workbench-file-access.ts';
 import { getDatabase } from '../core/client.ts';
 import {
   audit,
@@ -2627,6 +2629,7 @@ export async function listWorkspaceFiles(
 ) {
   const workspaceId = await resolveWorkspaceId(context, workspaceIdInput);
   const sql = getDatabase();
+  const personId = requireUser(context);
   const policyNames = await workbenchFileSchemaReady(sql);
   const scienceReceipts = await scienceReceiptSchemaReady(sql);
   const rows = await sql<
@@ -2639,13 +2642,15 @@ export async function listWorkspaceFiles(
       visibility: Visibility;
       category: 'uploads' | 'exports';
       deliverable_version: number | null;
+      derived: boolean;
       created_at: Date;
     }[]
   >`
     select o.id, o.owner_id,
       coalesce(deliverable.file_name, max(f.file_name), ${policyNames ? sql`max(p.file_name)` : sql`null::text`}, '未命名文件') as file_name,
       o.media_type, o.size_bytes, o.visibility, o.category,
-      deliverable.version as deliverable_version, o.created_at
+      deliverable.version as deliverable_version, o.created_at,
+      ${dEntryDerivedExportObject(sql, sql`o.id`)} as derived
     from allrice_storage_objects o
     left join allrice_file_references f on f.object_id = o.id
     ${policyNames ? sql`left join allrice_workbench_file_policies p on p.object_id=o.id` : sql``}
@@ -2659,8 +2664,9 @@ export async function listWorkspaceFiles(
     where o.organization_id = ${context.organizationId}
       and o.workspace_id = ${workspaceId}
       and o.category in ('uploads', 'exports') and o.state = 'ready'
+      and o.deleted_at is null and (o.retention_until is null or o.retention_until>clock_timestamp())
       and not ${brandMediaAiObject(sql, 'o')}
-      and (o.owner_id = ${requireUser(context)} or o.visibility <> 'private')
+      and (o.owner_id = ${personId} or o.visibility <> 'private')
       and not exists(select 1 from allrice_company_asset_revisions reserved where reserved.snapshot_object_id=o.id)
       and not exists(select 1 from allrice_knowledge_revisions retained where retained.file_object_id=o.id)
       and not exists(select 1 from allrice_company_asset_materials reserved where reserved.object_id=o.id)
@@ -2670,17 +2676,29 @@ export async function listWorkspaceFiles(
     order by o.created_at desc
     limit 100
   `;
-  return rows.map((row) => ({
-    id: row.id,
-    fileName: row.file_name,
-    mediaType: row.media_type,
-    sizeBytes: Number(row.size_bytes),
-    visibility: row.visibility,
-    ownedByMe: row.owner_id === requireUser(context),
-    category: row.category,
-    deliverableVersion: row.deliverable_version,
-    createdAt: row.created_at.toISOString(),
-  }));
+  const lineage = await readDerivedOrigins(
+    sql,
+    { organizationId: context.organizationId, personId, workspaceId },
+    rows.flatMap(({ id, derived }) => (derived ? [id] : [])),
+    false,
+  );
+  const now = Date.now();
+  return rows
+    .filter(
+      ({ derived, id }) =>
+        !derived || (lineage.allowed.get(id)?.deadline ?? -Infinity) > now,
+    )
+    .map((row) => ({
+      id: row.id,
+      fileName: row.file_name,
+      mediaType: row.media_type,
+      sizeBytes: Number(row.size_bytes),
+      visibility: row.visibility,
+      ownedByMe: row.owner_id === personId,
+      category: row.category,
+      deliverableVersion: row.deliverable_version,
+      createdAt: row.created_at.toISOString(),
+    }));
 }
 
 export async function linkWorkspaceFileToSession(input: {
@@ -2718,7 +2736,9 @@ export async function linkWorkspaceFileToSession(input: {
     where o.id = ${UuidSchema.parse(input.objectId)}
       and o.organization_id = ${input.context.organizationId}
       and o.workspace_id = ${input.workspaceId}
-      and o.state = 'ready'
+      and o.state = 'ready' and o.deleted_at is null
+      and (o.retention_until is null or o.retention_until>clock_timestamp())
+      and not ${dEntryDerivedExportObject(sql, sql`o.id`)}
       and not ${brandMediaAiObject(sql, 'o')}
       and (o.owner_id = ${requireUser(input.context)} or o.visibility <> 'private')
       and not exists(select 1 from allrice_company_asset_revisions reserved where reserved.snapshot_object_id=o.id)

@@ -33,13 +33,17 @@ import {
   type EmployeePersonaSourceMaterial,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
-import { DataAccessError } from '../data.ts';
+import { DataAccessError } from '../data-access-error.ts';
 import {
   readContentPrincipal,
   usesContentPrincipalReadSnapshot,
   type ContentIdentity,
 } from '../content-maintenance.ts';
-import { isBaseRiceInstance } from './employee-instance-policy.ts';
+import {
+  activeAssignmentPredicate,
+  isBaseRiceInstance,
+} from './employee-instance-policy.ts';
+export { activeAssignmentPredicate } from './employee-instance-policy.ts';
 import {
   employeeManifest,
   employeeManifestChecksum,
@@ -762,13 +766,6 @@ async function assignment(
     ${lock ? sql`for share of a` : sql``}`;
   if (!rows[0]) throw new DataAccessError('authorization_denied');
   return rows[0];
-}
-
-export function activeAssignmentPredicate(sql: Sql) {
-  return sql`a.active and e.status='active'
-    and not exists(select 1 from allrice_platform_employee_tenant_assignments d
-      where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
-        and d.tenant_employee_id=a.employee_id and not d.active)`;
 }
 
 /** Stable default mapping for old and newly assigned employees. This never

@@ -1,6 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { BrandMediaHistoryProof } from '@allrice/contracts';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import { DEntryDelegationToolName } from '../account-delegation-wire.js';
 import {
   historicalBrandReader,
   historicalBrandSkill,
@@ -19,6 +20,7 @@ import {
   brandMediaCompactionPolicy,
   brandMediaHistoryLimit,
   brandMediaHistoryKey,
+  confirmedFilesOnly,
   fileInputs,
   hasHistoricalBrandProof,
   isEmployeeMaterialHistoryCandidate,
@@ -29,7 +31,10 @@ import {
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import type { ContextSnapshotSection } from '@deepseek-ai/dsh-llm/message';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
-import { redactSkillCatalog } from './skill-history.js';
+import {
+  provedResourceResultLookup,
+  redactSkillCatalog,
+} from './skill-history.js';
 import {
   canTransferProtectedReply,
   isBrandSkillCall,
@@ -148,14 +153,16 @@ export function projectAccountBrandMediaRequest(
     disclosure?: AccountToolDisclosure;
     hideReader?: true;
     blockTransfer?: boolean;
+    allowConfirmedFileTools?: true;
     dropCurrentBrand?: boolean;
     withheldFrames?: ReadonlySet<string>;
   } = {},
 ): GenerateOptions {
   const showReader = allowed && !projection.hideReader;
   const keep = ({ name }: { name: string }) =>
-    (!hideTransferTools || !isVocationalTool(name)) &&
-    (!projection.blockTransfer || !canTransferProtectedReply(name)) &&
+    ((projection.allowConfirmedFileTools && isConfirmedFileTool(name)) ||
+      ((!hideTransferTools || !isVocationalTool(name)) &&
+        (!projection.blockTransfer || !canTransferProtectedReply(name)))) &&
     (!toolNames.includes(name) || (showReader && name === readTool.name));
   const removedUpdates = new Set<string>();
   const revokedCalls = new Set<string>();
@@ -527,6 +534,10 @@ export function accountHistoryDisclosure(request: GenerateOptions) {
   return {
     kinds,
     hasSources: Boolean(receipt?.history.length),
+    confirmedFiles:
+      receipt?.grant === null && confirmedFilesOnly(receipt.history)
+        ? receipt.history
+        : undefined,
     hasReceipt: receipt !== undefined,
     journal: {
       ...(receipt && { brandMediaGrant: receipt }),
@@ -536,6 +547,13 @@ export function accountHistoryDisclosure(request: GenerateOptions) {
         }),
     },
   };
+}
+
+export function isConfirmedFileTool(name: string) {
+  return (
+    name === DEntryDelegationToolName ||
+    name === 'mcp__allrice__vocational_workspace_export_create'
+  );
 }
 
 /** The model's ordinary history and the native journal have the same IDs.
@@ -577,15 +595,20 @@ export async function projectOfflineAccountHistory(input: {
   const { classifyOfflineBrandHistory } = hasBrand
     ? await import('./brand-media-policy.js')
     : { classifyOfflineBrandHistory: undefined };
+  const provedResourceResult =
+    acceptsMemory && events && sessionId && hasFileSources
+      ? provedResourceResultLookup(events, sessionId)
+      : undefined;
   const disclosure =
     events && sessionId
       ? classifyOfflineBrandHistory
-        ? classifyOfflineBrandHistory(events, sessionId)
+        ? classifyOfflineBrandHistory(events, sessionId, provedResourceResult)
         : readAccountToolDisclosure(events, () => false, 'brand-media', {
             sessionId,
             grant: null,
             readTool: historicalBrandReader,
             dataTools: [],
+            ...(provedResourceResult && { provedResourceResult }),
           })
       : undefined;
   signal.throwIfAborted();
@@ -688,7 +711,14 @@ export async function projectOfflineAccountHistory(input: {
           },
           -1,
           Boolean(history),
-          { disclosure, blockTransfer: Boolean(history) },
+          {
+            disclosure,
+            blockTransfer: Boolean(history),
+            ...(history &&
+              confirmedFilesOnly(history) && {
+                allowConfirmedFileTools: true as const,
+              }),
+          },
         )
       : memory.request;
   if (disclosure) projectedBrandRequests.add(result);

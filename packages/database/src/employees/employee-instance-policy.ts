@@ -5,6 +5,13 @@ import {
 import { getDatabase } from '../core/client.ts';
 import type { ContentSql } from './employee-content-model.ts';
 
+export function activeAssignmentPredicate(sql: ContentSql) {
+  return sql`a.active and e.status='active'
+    and not exists(select 1 from allrice_platform_employee_tenant_assignments d
+      where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
+        and d.tenant_employee_id=a.employee_id and not d.active)`;
+}
+
 /** This is a product boundary for the platform Rice, not all general instances.
  * Verify the source behind the materialized definition, without consulting any
  * display name or mutable draft. Callers retain owner/assignment/lease checks. */

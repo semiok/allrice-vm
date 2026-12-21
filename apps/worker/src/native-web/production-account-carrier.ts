@@ -122,6 +122,7 @@ import { accountDirectoryRequest } from './account-workspace-sidebar.js';
 
 import {
   catalogEventSession,
+  catalogSessions,
   ids,
   jobListArgs,
   jsonRows,
@@ -666,6 +667,7 @@ export function createProductionAccountCarrier(
           return { title };
         },
         native.jobId,
+        true,
       );
     }
 
@@ -1787,10 +1789,26 @@ export function createProductionAccountCarrier(
                       request.teamThreadId,
                     );
                   }
-                  const result = await scope.invokePage(
-                    { kind: 'page', scopeId, endpoint: method, args },
-                    active,
-                  );
+                  const readPage = () =>
+                    scope.invokePage(
+                      { kind: 'page', scopeId, endpoint: method, args },
+                      active,
+                    );
+                  const result = await readPage().catch((error: unknown) => {
+                    active.throwIfAborted();
+                    const failure = remoteErrorOf(error);
+                    if (
+                      (method !== 'models/catalog' &&
+                        method !== 'session/list') ||
+                      (failure && failure.code !== 'gateway/internal') ||
+                      !(error instanceof Error) ||
+                      error.message !== 'PRINCIPAL_JOIN_UNKNOWN'
+                    )
+                      throw error;
+                    // A catalog read can be reissued on the live scope. The
+                    // normal publication checks still run on its fresh result.
+                    return readPage();
+                  });
                   if (checked)
                     await recheckInvocation(context, checked, active);
                   if (result.modelDisclosure !== undefined) {
@@ -1876,7 +1894,10 @@ export function createProductionAccountCarrier(
                             projectAccountCatalog(
                               'session/list',
                               result.value,
-                              { roots: [...sidebar!.parents.values()] },
+                              {
+                                roots: [...sidebar!.parents.values()],
+                                titles: sidebar!.titles,
+                              },
                               undefined,
                               peers,
                             ),
@@ -1981,7 +2002,7 @@ export function createProductionAccountCarrier(
                             projectAccountCatalog(
                               'session/list',
                               result.value,
-                              { roots },
+                              { roots, titles: sidebar.titles },
                               undefined,
                               peers,
                             ),
@@ -4057,11 +4078,20 @@ export function createProductionAccountCarrier(
                               !teamPublication &&
                               !checked?.resource.parentNativeSessionId
                             ) {
-                              const titles = follow
-                                ? [snapshotTitleTarget(value)].filter(
-                                    (id) => id !== undefined,
-                                  )
-                                : controlTitleTargets(value);
+                              let titles: string[];
+                              if (follow) {
+                                const title = snapshotTitleTarget(value);
+                                titles = title === undefined ? [] : [title];
+                              } else {
+                                // Redacted baseline titles still wake a fresh
+                                // title read for the permitted native roots.
+                                const visibleIds = new Set(
+                                  catalogSessions(endpoint, value),
+                                );
+                                titles = controlTitleTargets(item.value).filter(
+                                  (id) => visibleIds.has(id),
+                                );
+                              }
                               if (titles.length)
                                 queueTitles(titleReader, titles, titleJoins);
                             }

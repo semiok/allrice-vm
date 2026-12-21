@@ -10,7 +10,7 @@ import {
   capDEntryAccountWriteTransaction,
   dEntryBusinessRootDigest,
   readDEntryBusinessDelivery,
-  readDEntryBusinessFileMention,
+  readDEntryBusinessFileMentions,
   lockNativeMemoryCodexDispatch,
   readDEntryBusinessMemory,
   readDEntryBusinessReference,
@@ -628,13 +628,12 @@ export function createProductionDEntryBusiness(input: {
                   tx,
                   signal,
                 );
-              const files = [];
-              for (const target of targets) {
-                signal.throwIfAborted();
-                files.push(
-                  await readDEntryBusinessFileMention(tx, scope, target),
-                );
-              }
+              const files = await readDEntryBusinessFileMentions(
+                tx,
+                scope,
+                targets,
+                signal,
+              );
               if (dispatch?.codex && !dispatch.transaction)
                 await lockNativeMemoryCodexDispatch(tx, dispatch.codex);
               return use(files, tx, signal);

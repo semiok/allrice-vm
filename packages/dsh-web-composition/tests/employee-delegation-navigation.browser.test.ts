@@ -1,4 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import {
+  delegatedArtifactPreviewPath,
+  type DelegatedArtifactReference,
+} from '@allrice/contracts';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2298,6 +2302,30 @@ suite(
               const selects: unknown[] = [];
               const teamStatuses: number[] = [];
               let delegationRequests = 0;
+              let delivery: DelegatedArtifactReference = {
+                kind: 'delegated-artifact',
+                id: randomUUID(),
+                format: 'text',
+                fileName: '同事最终交付的跨工作区采购记录核对报告.txt',
+              };
+              const deliveryBytes = Buffer.from('独立交付预览：复核数量 42');
+              let deliveryReads = 0;
+              let deliveryDisclosed = false;
+              let deliveryRevoked = false;
+              let delayedPreview:
+                | {
+                    started: PromiseWithResolvers<void>;
+                    release: PromiseWithResolvers<void>;
+                    sent: PromiseWithResolvers<void>;
+                  }
+                | undefined;
+              const deliveryRequests: string[] = [];
+              if (mode === 'cardWorkspaceFallback') {
+                page.on('request', (request) => {
+                  if (/workspaceFiles|account\/rpc/u.test(request.url()))
+                    deliveryRequests.push(new URL(request.url()).pathname);
+                });
+              }
               const pageErrors: string[] = [];
               const failedHttp: string[] = [];
               if (roster) {
@@ -2627,12 +2655,86 @@ suite(
                                 ? 'running'
                                 : 'succeeded',
                             result: receiptMarkdown,
+                            ...(mode === 'cardWorkspaceFallback' &&
+                              deliveryDisclosed &&
+                              !deliveryRevoked && {
+                                delegatedArtifacts: [delivery],
+                              }),
                           },
                         ],
                       },
                     });
                   },
                 );
+                if (mode === 'cardWorkspaceFallback')
+                  await page.route(
+                    '**/api/workspaceFiles/readBytes',
+                    async (route) => {
+                      const { rpcId, payload } = route.request().postDataJSON();
+                      const path = delegatedArtifactPreviewPath(delivery);
+                      expect(payload.args).toEqual({
+                        workspaceFileScopeId: first.nativeSessionId,
+                        path,
+                        options: {},
+                      });
+                      deliveryReads++;
+                      if (deliveryRevoked)
+                        return route.fulfill({
+                          json: {
+                            type: 'server-response',
+                            rpcId,
+                            result: {
+                              ok: false,
+                              error: {
+                                code: 'gateway/forbidden',
+                                message: 'Unavailable',
+                                details: {},
+                              },
+                            },
+                          },
+                        });
+                      const body = new FormData();
+                      body.set(
+                        'bytes-0',
+                        new Blob([new Uint8Array(deliveryBytes)]),
+                      );
+                      body.set(
+                        'metadata',
+                        JSON.stringify({
+                          type: 'server-response',
+                          rpcId,
+                          result: {
+                            ok: true,
+                            value: {
+                              absolutePath: path,
+                              version: delivery.id,
+                              bytes: deliveryBytes.byteLength,
+                              offset: 0,
+                              data: null,
+                              eof: true,
+                            },
+                          },
+                          attachments: [
+                            { path: ['data'], codec: 'bytes', part: 'bytes-0' },
+                          ],
+                        }),
+                      );
+                      const response = new Response(body);
+                      const pending = delayedPreview;
+                      if (pending) {
+                        pending.started.resolve();
+                        await pending.release.promise;
+                      }
+                      try {
+                        await route.fulfill({
+                          contentType: response.headers.get('content-type')!,
+                          body: Buffer.from(await response.arrayBuffer()),
+                        });
+                      } finally {
+                        pending?.sent.resolve();
+                      }
+                    },
+                  );
                 await page.route(
                   '**/api/v1/d-entry/account/rpc',
                   async (route) => {
@@ -3145,6 +3247,126 @@ suite(
                   } else {
                     const main = page.url();
                     await firstComposer.fill('继续保留主会话草稿');
+                    const receipt = page.locator(
+                      `[data-delegation-receipt="${delegationId}"]`,
+                    );
+                    const preview = receipt.getByRole('button', {
+                      name: '预览 ' + delivery.fileName,
+                      exact: true,
+                    });
+                    const summary = receipt.getByRole('button', {
+                      name: /^团队任务/,
+                    });
+                    const beforeExpansion = delegationRequests;
+                    await summary.click();
+                    await expect
+                      .poll(() => delegationRequests)
+                      .toBeGreaterThan(beforeExpansion);
+                    expect(await preview.count()).toBe(0);
+                    deliveryDisclosed = true;
+                    await preview.waitFor();
+                    expect(deliveryReads).toBe(0);
+                    await preview.click();
+                    const contents = page.getByText(deliveryBytes.toString(), {
+                      exact: true,
+                    });
+                    await contents.waitFor().catch(async (cause: unknown) => {
+                      throw Error(
+                        JSON.stringify({
+                          deliveryReads,
+                          deliveryRequests,
+                          pageErrors,
+                          view: (
+                            await page.locator('body').ariaSnapshot()
+                          ).slice(0, 4800),
+                        }),
+                        { cause },
+                      );
+                    });
+                    expect(deliveryReads).toBe(1);
+                    expect(page.url()).toBe(main);
+                    const tab = page.getByRole('tab', {
+                      name: delivery.fileName + ' 关闭',
+                      exact: true,
+                    });
+                    const position = async () =>
+                      (await tab.boundingBox())?.x ?? Infinity;
+                    await expect.poll(position).toBeGreaterThan(200);
+                    await page.setViewportSize({ width: 390, height: 900 });
+                    await contents.waitFor();
+                    await expect.poll(position).toBeLessThan(100);
+                    await page.setViewportSize({ width: 1440, height: 900 });
+                    await expect.poll(position).toBeGreaterThan(200);
+                    const readLayout = () =>
+                      page.evaluate(
+                        (sessionId) =>
+                          localStorage.getItem(
+                            'dsh.sidebar-right.v1.' + sessionId,
+                          ),
+                        first.nativeSessionId,
+                      );
+                    await expect.poll(readLayout).toContain(delivery.id);
+                    expect(await readLayout()).not.toContain(delivery.fileName);
+                    expect(await readLayout()).not.toContain(
+                      encodeURIComponent(delivery.fileName),
+                    );
+
+                    const deniedPreview = page.getByText(
+                      '此交付物已无法查看。',
+                      {
+                        exact: true,
+                      },
+                    );
+                    const revokedTab = page.getByRole('tab', {
+                      name: '交付物预览 关闭',
+                      exact: true,
+                    });
+                    deliveryRevoked = true;
+                    await deniedPreview.waitFor();
+                    await tab.waitFor({ state: 'hidden' });
+                    await preview.waitFor({ state: 'hidden' });
+                    await contents.waitFor({ state: 'hidden' });
+                    expect(deliveryReads).toBe(1);
+                    await revokedTab
+                      .getByRole('button', { name: '关闭', exact: true })
+                      .click();
+
+                    delivery = { ...delivery, id: randomUUID() };
+                    deliveryRevoked = false;
+                    const pendingPreview = {
+                      started: Promise.withResolvers<void>(),
+                      release: Promise.withResolvers<void>(),
+                      sent: Promise.withResolvers<void>(),
+                    };
+                    delayedPreview = pendingPreview;
+                    try {
+                      await preview.waitFor();
+                      await preview.click();
+                      await pendingPreview.started.promise;
+                      deliveryRevoked = true;
+                      await deniedPreview.waitFor();
+                      pendingPreview.release.resolve();
+                      await pendingPreview.sent.promise;
+                      await page.evaluate(
+                        () =>
+                          new Promise<void>((resolve) =>
+                            requestAnimationFrame(() =>
+                              requestAnimationFrame(() => resolve()),
+                            ),
+                          ),
+                      );
+                      expect(await contents.count()).toBe(0);
+                      await deniedPreview.waitFor();
+                    } finally {
+                      pendingPreview.release.resolve();
+                      delayedPreview = undefined;
+                    }
+                    await preview.waitFor({ state: 'hidden' });
+                    expect(await firstComposer.textContent()).toBe(
+                      '继续保留主会话草稿',
+                    );
+                    await expect.poll(readLayout).toContain(delivery.id);
+
                     await link.click();
                     await page
                       .getByText('当前工作区无法在右侧打开这段会话。', {
@@ -3160,6 +3382,7 @@ suite(
                         .locator('[data-team-conversation]:visible')
                         .count(),
                     ).toBe(0);
+                    await summary.click();
                     const beforeJump = delegationRequests;
                     await page.route('**/chatflow/4.0?*', (route) =>
                       route.fulfill({
@@ -3182,6 +3405,13 @@ suite(
                       Object.fromEntries(new URL(page.url()).searchParams),
                     ).toEqual(selection);
                     expect(delegationRequests).toBe(beforeJump + 1);
+
+                    await page.unroute('**/chatflow/4.0?*');
+                    await page.goto(main);
+                    await firstComposer.waitFor();
+                    expect(await tab.count()).toBe(0);
+                    expect(await preview.count()).toBe(0);
+                    expect(await contents.count()).toBe(0);
                   }
                   expect(reads.sources.length).toBeGreaterThan(0);
                   expect(new Set(reads.sources)).toEqual(

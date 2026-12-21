@@ -925,11 +925,12 @@ export function createModelTurnHandler(
                 [MODEL_PERSONAL_MEMORY_HEADER]: sealedMemory,
               }),
               ...(references?.materialHistory !== undefined &&
-                references.materialLoginIds?.length && {
+                (references.materialHistory.length === 0 ||
+                  references.materialLoginIds?.length) && {
                   [MODEL_MATERIAL_DISCLOSURE_HEADER]: Buffer.from(
                     JSON.stringify({
                       materialHistory: references.materialHistory,
-                      liveLoginIds: references.materialLoginIds,
+                      liveLoginIds: references.materialLoginIds ?? [],
                     }),
                   ).toString('base64url'),
                 }),

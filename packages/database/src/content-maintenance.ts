@@ -10,7 +10,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
-import { DataAccessError } from './data.ts';
+import { DataAccessError } from './data-access-error.ts';
 
 type Sql = ReturnType<typeof getDatabase> | postgres.TransactionSql;
 export type ContentIdentity = Pick<

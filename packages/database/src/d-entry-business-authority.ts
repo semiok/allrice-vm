@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Fragment, ISql, TransactionSql } from 'postgres';
 import {
   DEntryGoalModelReceiptSchema,
+  StorageObjectSchema,
   UuidSchema,
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
@@ -50,8 +51,13 @@ import {
   readReferenceSelection,
   ReferenceRuntimeError,
 } from './reference-runtime.ts';
+import { readReferenceHistorySources } from './d-entry-material-history.ts';
 import type { EmployeeFileMentionTarget } from './employee-file-mention.ts';
 import { businessDeliverablePredicate } from './workbench-file-personal.ts';
+import {
+  readWorkbenchFilePolicies,
+  type StorageObjectRow,
+} from './workbench-file-access.ts';
 import {
   qualifiedResidentRows,
   residentCandidates,
@@ -875,85 +881,177 @@ export type DEntryBusinessReference = {
   fileName: string;
   archive: boolean;
   image: boolean;
+  derivedDeadline?: number;
 };
 
-export async function readDEntryBusinessFileMention(
+/** The business dispatch already pinned the account, workspace and principal.
+ * Pin exact Workbench files in one ordered query, then check their policies
+ * and shared delegated sources on the same connection. */
+async function readDEntryBusinessDeliveryFiles(
   tx: TransactionSql,
   scope: DEntryBusinessScope,
-  target: EmployeeFileMentionTarget,
-): Promise<DEntryBusinessReference | null> {
-  if (target.kind === 'deliverable') {
-    const { session } = scope.origin;
-    const [version] = await tx<{ id: string }[]>`
-      select id from allrice_deliverable_versions
-      where object_id=${target.objectId} and organization_id=${session.organizationId}
-        and workspace_id=${session.workspaceId} and owner_id=${session.personId}
-        and platform_test_run_id is null order by version desc,id limit 1`;
-    if (!version) return deny();
-    const {
-      object,
-      version: { fileName },
-    } = await readDEntryBusinessDelivery(tx, scope, version.id);
-    if (object.checksum !== target.checksum) return deny();
-    return {
-      pin: target,
-      object,
-      fileName,
-      archive: object.mediaType === 'application/zip',
-      image: false,
-    };
+  ids: readonly string[],
+) {
+  const sources = new Map<
+    string,
+    { object: StorageObject; fileName: string; derivedDeadline?: number }
+  >();
+  if (!ids.length) return sources;
+  const { session } = scope.origin;
+  const deadlines = new Map<string, number>();
+  const policies = await readWorkbenchFilePolicies(
+    tx,
+    scope.memoryPrincipal,
+    ids,
+    true,
+    { deadlines, lock: true, workspaceId: session.workspaceId },
+  );
+  const rows = await tx<(StorageObjectRow & { file_name: string })[]>`
+    with selected as materialized (
+      select distinct on (v.object_id) v.id from allrice_deliverable_versions v
+      where v.object_id=any(${[...ids]}::uuid[]) and v.organization_id=${session.organizationId}
+        and v.workspace_id=${session.workspaceId} and v.owner_id=${session.personId} and v.platform_test_run_id is null
+      order by v.object_id,v.version desc,v.id
+    )
+    select o.*,dv.file_name from selected join allrice_deliverable_versions dv on dv.id=selected.id
+    join allrice_chat_sessions s on s.id=dv.session_id and s.organization_id=dv.organization_id
+      and s.workspace_id=dv.workspace_id and s.owner_id=dv.owner_id
+    join allrice_storage_objects o on o.id=dv.object_id and o.organization_id=dv.organization_id
+      and o.workspace_id=dv.workspace_id and o.owner_id=dv.owner_id and o.immutable
+      and o.state='ready' and o.deleted_at is null and (o.retention_until is null or o.retention_until>clock_timestamp())
+    left join allrice_workbench_artifacts a on a.version_id=dv.id and a.organization_id=dv.organization_id
+      and a.workspace_id=dv.workspace_id and a.owner_id=dv.owner_id
+    where ${businessDeliverablePredicate(tx)}
+    order by o.id,dv.id for share of s,dv,o nowait`;
+  for (const row of rows) {
+    const policy = policies.get(row.id);
+    if (policy && !policy.canRead) continue;
+    const derivedDeadline = deadlines.get(row.id);
+    sources.set(row.id, {
+      fileName: row.file_name,
+      object: StorageObjectSchema.parse({
+        id: row.id,
+        organizationId: row.organization_id,
+        workspaceId: row.workspace_id,
+        ownerId: row.owner_id,
+        key: row.object_key,
+        mediaType: row.media_type,
+        sizeBytes: Number(row.size_bytes),
+        checksum: row.checksum,
+        retentionUntil: row.retention_until?.toISOString() ?? null,
+        immutable: row.immutable,
+        deletedAt: null,
+      }),
+      ...(derivedDeadline !== undefined && { derivedDeadline }),
+    });
   }
+  return sources;
+}
 
-  const location = target.kind === 'material-link' ? target.location : target;
-  if (
-    'organizationId' in location &&
-    location.organizationId &&
-    location.organizationId !== scope.origin.session.organizationId
-  )
-    return null;
-  try {
-    const file = await readDEntryBusinessReference(
-      tx,
-      scope,
-      location.revisionId,
-    );
-    const exact = file.selection;
+export async function readDEntryBusinessFileMentions(
+  tx: TransactionSql,
+  scope: DEntryBusinessScope,
+  targets: readonly EmployeeFileMentionTarget[],
+  signal: AbortSignal,
+) {
+  const ids = [
+    ...new Set(
+      targets.flatMap((target) =>
+        target.kind === 'deliverable' ? [target.objectId] : [],
+      ),
+    ),
+  ];
+  const deliveries = await readDEntryBusinessDeliveryFiles(tx, scope, ids);
+  const { organizationId, workspaceId, personId } = scope.origin.session;
+  const locations = targets.map((target) => {
+    if (target.kind === 'deliverable') return;
+    const location = target.kind === 'material-link' ? target.location : target;
     if (
-      (location.sourceId && location.sourceId !== exact.sourceId) ||
-      (target.kind === 'material' &&
-        (target.revision !== exact.revision ||
-          target.checksum !== exact.checksum ||
-          (target.digest && target.digest !== exact.digest)))
+      'organizationId' in location &&
+      location.organizationId &&
+      location.organizationId !== organizationId
+    )
+      return;
+    return location;
+  });
+  const revisions = [
+    ...new Set(
+      locations.flatMap((location) =>
+        location ? [location.revisionId.toLowerCase()] : [],
+      ),
+    ),
+  ];
+  const materials = revisions.length
+    ? await readReferenceHistorySources(
+        tx,
+        scope.principal,
+        scope.memoryPrincipal,
+        { organizationId, workspaceId, ownerId: personId },
+        revisions,
+        [],
+        true,
+        'quote-original',
+      )
+    : undefined;
+  const files: (DEntryBusinessReference | null)[] = [];
+  for (const [index, target] of targets.entries()) {
+    signal.throwIfAborted();
+    if (target.kind !== 'deliverable') {
+      const location = locations[index];
+      const row = location && materials?.material(location);
+      if (!row) {
+        if (!location || target.kind === 'material-link') {
+          files.push(null);
+          continue;
+        }
+        throw new ReferenceRuntimeError();
+      }
+      files.push({
+        pin:
+          target.kind === 'material'
+            ? target
+            : {
+                kind: 'material',
+                sourceId: row.source_id,
+                revisionId: row.id,
+                revision: row.revision,
+                checksum: row.checksum,
+                digest: row.digest,
+              },
+        fileName: row.file_name,
+        object: StorageObjectSchema.parse({
+          id: row.object_id,
+          organizationId: row.object_organization_id,
+          workspaceId: row.object_workspace_id,
+          ownerId: row.object_owner_id,
+          key: row.object_key,
+          mediaType: row.media_type,
+          sizeBytes: Number(row.size_bytes),
+          checksum: row.checksum,
+          retentionUntil: row.retention_until?.toISOString() ?? null,
+          immutable: true,
+          deletedAt: null,
+        }),
+        archive: row.readCapabilities.archive,
+        image: row.readCapabilities.image,
+      });
+      continue;
+    }
+    const file = deliveries.get(target.objectId);
+    if (
+      !file ||
+      file.object.checksum !== target.checksum ||
+      Date.now() >= (file.derivedDeadline ?? Infinity)
     )
       return deny();
-    const pin: EmployeeFileMentionPin =
-      target.kind === 'material'
-        ? target
-        : {
-            kind: 'material',
-            sourceId: exact.sourceId,
-            revisionId: exact.revisionId,
-            revision: exact.revision,
-            checksum: exact.checksum,
-            digest: exact.digest,
-          };
-    return {
-      pin,
-      object: file.object,
-      fileName: exact.fileName,
-      archive: file.readCapabilities.archive,
-      image: file.readCapabilities.image,
-    };
-  } catch (error) {
-    if (
-      target.kind === 'material-link' &&
-      (error instanceof ReferenceRuntimeError ||
-        (error instanceof DataAccessError &&
-          error.code === 'authorization_denied'))
-    )
-      return null;
-    throw error;
+    files.push({
+      ...file,
+      pin: target,
+      archive: file.object.mediaType === 'application/zip',
+      image: false,
+    });
   }
+  return files;
 }
 
 class ScheduleRetirementSuperseded extends Error {

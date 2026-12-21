@@ -1,6 +1,7 @@
 import type { z as Zod } from 'zod';
 
 export const dEntryModelProjectionKeys = [
+  'title',
   'todos',
   'turnOutline',
   'subagent',
@@ -20,6 +21,40 @@ export function isDEntryModelProjectionKey(
 
 export const modelSourceHistoryLimit = 256;
 
+// The native prompt journal retains the request ID as caller metadata.
+// A forwarded occurrence carries the existing delegation operation ID.
+const delegatedFileRequestPrefix = 'delegated-file:';
+const delegationOperationId =
+  /^[a-f0-9]{8}-[a-f0-9]{4}-8[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
+
+export function dEntryDelegatedFileRequestId(id: string) {
+  return delegatedFileRequestPrefix + id;
+}
+
+export function dEntryDelegatedFileProofId(requestId: string) {
+  if (!requestId.startsWith(delegatedFileRequestPrefix)) return;
+  const id = requestId.slice(delegatedFileRequestPrefix.length);
+  if (delegationOperationId.test(id)) return id;
+}
+
+export function dEntryDelegatedFilePromptProof(source: unknown) {
+  if (
+    !source ||
+    typeof source !== 'object' ||
+    !('kind' in source) ||
+    source.kind !== 'user' ||
+    !('rpcId' in source) ||
+    typeof source.rpcId !== 'string' ||
+    !('principal' in source) ||
+    !source.principal ||
+    typeof source.principal !== 'object' ||
+    !('kind' in source.principal) ||
+    source.principal.kind !== 'allrice-d-entry'
+  )
+    return;
+  return dEntryDelegatedFileProofId(source.rpcId);
+}
+
 export function modelSourceHistoryProofSchema(z: typeof Zod) {
   const record = z.strictObject({
     id: z.uuid(),
@@ -31,6 +66,7 @@ export function modelSourceHistoryProofSchema(z: typeof Zod) {
     z.strictObject({
       kind: z.literal('quote'),
       encoded: z.string().min(1).max(2_048),
+      derived: z.literal(true).optional(),
     }),
     z.strictObject({
       kind: z.literal('link'),

@@ -1,6 +1,14 @@
-import { expect, it } from 'vitest';
+import { createHash, randomUUID } from 'node:crypto';
+import { expect, it, vi } from 'vitest';
+import {
+  delegatedArtifactPreviewPath,
+  makeObjectKey,
+  type StorageObject,
+} from '@allrice/contracts';
 import {
   accountOfficePreviewRequest,
+  accountDelegatedPreviewAddress,
+  readAccountDelegatedPreview,
   accountPreviewPath,
   assertAccountPreviewBaseFile,
   accountPreviewRequest,
@@ -151,4 +159,96 @@ it('recognizes and strictly validates office preview endpoints', () => {
       },
     }),
   ).toThrow();
+});
+
+it('uses the native byte codec for a delegated address and refuses host paths or relative resources', async () => {
+  const ref = { id: randomUUID(), format: 'text' as const };
+  const path = delegatedArtifactPreviewPath(ref);
+  expect(accountDelegatedPreviewAddress(path)).toEqual(ref);
+  expect(accountDelegatedPreviewAddress(a + '/a.txt')).toBeUndefined();
+  expect(() => accountPreviewPath(a, path)).toThrow();
+  for (const forged of [
+    path + '/a.txt',
+    path + '.bak',
+    path.replace(ref.id, 'folder'),
+  ])
+    expect(() => accountDelegatedPreviewAddress(forged)).toThrow();
+  expect(() => accountDelegatedPreviewAddress('./related.txt', path)).toThrow();
+  expect(() =>
+    accountDelegatedPreviewAddress(path, a + '/unrelated.txt'),
+  ).toThrow();
+
+  const args = { workspaceFileScopeId: 'session', path, options: {} };
+  const storageScope = {
+    organizationId: randomUUID(),
+    workspaceId: randomUUID(),
+    ownerId: randomUUID(),
+    objectId: randomUUID(),
+    category: 'exports' as const,
+  };
+  const bytes = Buffer.from('bound delivery');
+  const object: StorageObject = {
+    id: storageScope.objectId,
+    organizationId: storageScope.organizationId,
+    workspaceId: storageScope.workspaceId,
+    ownerId: storageScope.ownerId,
+    key: makeObjectKey(storageScope),
+    mediaType: 'text/plain',
+    sizeBytes: bytes.length,
+    immutable: true,
+    retentionUntil: null,
+    deletedAt: null,
+    checksum: 'sha256:' + createHash('sha256').update(bytes).digest('hex'),
+  };
+  const storage = {
+    get: vi.fn(async () => new Blob([new Uint8Array(bytes)]).stream()),
+    put: vi.fn(),
+    delete: vi.fn(),
+    exists: vi.fn(),
+  };
+  const signal = new AbortController().signal;
+  const ranged = accountPreviewRequest('workspaceFiles/readBytes', {
+    args: { ...args, options: { range: { offset: 1, length: 1 } } },
+  });
+  await expect(
+    readAccountDelegatedPreview(ranged, ref, object, storage, signal),
+  ).rejects.toMatchObject({ code: 'authorization_denied' });
+  expect(storage.get).not.toHaveBeenCalled();
+
+  const whole = accountPreviewRequest('workspaceFiles/readBytes', { args });
+  const data = await readAccountDelegatedPreview(
+    whole,
+    ref,
+    object,
+    storage,
+    signal,
+  );
+  const encoded = await accountPreviewResult('rpc', whole, {
+    absolutePath: path,
+    data,
+  }).formData();
+  expect(
+    JSON.parse(String(encoded.get('metadata'))).result.value,
+  ).toMatchObject({
+    absolutePath: path,
+    version: ref.id,
+    bytes: bytes.length,
+    eof: true,
+  });
+  expect(
+    Buffer.from(await (encoded.get('bytes-0') as Blob).arrayBuffer()),
+  ).toEqual(bytes);
+  expect(storage.get).toHaveBeenCalledExactlyOnceWith(object);
+  await expect(
+    readAccountDelegatedPreview(
+      whole,
+      ref,
+      {
+        ...object,
+        checksum: 'sha256:' + '0'.repeat(64),
+      },
+      storage,
+      signal,
+    ),
+  ).rejects.toMatchObject({ code: 'content_changed' });
 });

@@ -500,22 +500,22 @@ export function createProductionFileMentionContext(
     }
     return {
       ...(visualReferences.length && { visualReferences }),
-      ...(targets.some(({ kind }) => kind !== 'deliverable') && {
-        materialHistory: readable.flatMap(({ pin }) =>
-          pin.kind === 'material'
-            ? [
-                {
-                  kind: 'quote' as const,
-                  encoded: encodeEmployeeFileMention({
-                    threadId: call.allriceThreadRef,
-                    label: 'material',
-                    pin,
-                  }),
-                },
-              ]
-            : [],
-        ),
-      }),
+      materialHistory: readable.flatMap(({ pin, derivedDeadline }) =>
+        pin.kind === 'material' ||
+        (pin.kind === 'deliverable' && derivedDeadline !== undefined)
+          ? [
+              {
+                kind: 'quote' as const,
+                ...(pin.kind === 'deliverable' && { derived: true as const }),
+                encoded: encodeEmployeeFileMention({
+                  threadId: call.allriceThreadRef,
+                  label: pin.kind,
+                  pin,
+                }),
+              },
+            ]
+          : [],
+      ),
       messages: messages.map((message, index) => {
         const extra = additions.get(index);
         return extra
@@ -545,10 +545,13 @@ export function createProductionFileMentionContext(
               throw deny();
           }
           const expiresAt = Math.min(
-            ...readable.map(({ object }) =>
-              object.retentionUntil === null
-                ? Infinity
-                : Date.parse(object.retentionUntil),
+            ...current.map((file) =>
+              Math.min(
+                file?.derivedDeadline ?? Infinity,
+                file?.object.retentionUntil == null
+                  ? Infinity
+                  : Date.parse(file.object.retentionUntil),
+              ),
             ),
           );
           const remaining = expiresAt - Date.now();

@@ -201,9 +201,23 @@ export { withDEntryDataAction } from './d-entry-data-action.ts';
 export { dEntryFrozenCloudCommandArguments } from './cloud-authority.ts';
 export {
   readDEntryRunInputFile,
+  readDEntryVocationalDocumentFile,
   readDEntryReturnFileProofs,
+  readDEntryReturnFileProofValidity,
+  readDEntryReturnFileProofBatch,
+  pinDEntryReturnFileProofValidity,
+  lockDEntryDerivedFiles,
   recordDEntryReturnFileProof,
+  recordDEntryDerivedFileMentions,
+  recordDEntryOfficeResultProof,
+  recordDEntryDelegationFileProofs,
 } from './d-entry-operation-files.ts';
+export {
+  readDEntryDelegatedArtifacts,
+  readDEntryDelegatedArtifactOffer,
+  requireDEntryDelegatedArtifacts,
+} from './d-entry-file-lineage.ts';
+export { recordDEntryDelegatedArtifactReferences } from './team-task/delegated-artifacts.ts';
 export {
   lockDEntryVocationalInputSkills,
   publishDEntryVocationalInputs,
@@ -220,6 +234,7 @@ export {
   stageDEntryNativeData,
   type RenderedDEntryData,
 } from './d-entry-data-publication.ts';
+export { recordDEntryWorkspaceExportFileSources } from './d-entry-tool-operation.ts';
 export { executeDEntryProjectWorkspace } from './d-entry-project-workspace.ts';
 export * from './local-browser-grants.ts';
 export * from './local-browser-workspaces.ts';

@@ -1085,6 +1085,12 @@ export function createAccountGuestDelegationTool(
               ...(attested.source.teamReturns?.length && {
                 teamReturns: attested.source.teamReturns,
               }),
+              ...(attested.source.returnFileProofIds?.length && {
+                returnFileProofIds: attested.source.returnFileProofIds,
+              }),
+              ...(attested.source.derivedFileMentions?.length && {
+                derivedFileMentions: attested.source.derivedFileMentions,
+              }),
               subagentEpoch: attested.source.subagentEpoch,
             }
           : undefined;
@@ -1109,6 +1115,8 @@ export function createAccountGuestDelegationTool(
             ...(history &&
               (history.teamSubjects?.length ||
                 history.teamReturns?.length ||
+                history.returnFileProofIds?.length ||
+                history.derivedFileMentions?.length ||
                 history.subagentEpoch) && { history }),
           },
           attemptSignal,

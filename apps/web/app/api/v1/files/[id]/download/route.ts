@@ -1,4 +1,8 @@
-import { DataAccessError, getStoredFile } from '@allrice/database';
+import {
+  DataAccessError,
+  getStoredFileForDownload,
+  readArtifactBytes,
+} from '@allrice/database';
 
 import { getRequestContext } from '../../../../../../lib/identity/session';
 import { storageErrorResponse } from '../../../../../../lib/storage/responses';
@@ -28,9 +32,24 @@ export async function GET(
     const context = await getRequestContext(request);
     if (!context) throw new DataAccessError('authentication_required');
     const { id } = await route.params;
-    const file = await getStoredFile(context, id);
+    const file = await getStoredFileForDownload(context, id);
     const name = downloadName(request);
-    return new Response(await getStorageAdapter().get(file.object), {
+    const storage = getStorageAdapter();
+    const body = file.derived
+      ? new Uint8Array(await readArtifactBytes(storage, file.object, 8_000_000))
+      : await storage.get(file.object);
+    if (file.derived) {
+      const current = await getStoredFileForDownload(context, id);
+      if (
+        current.object.checksum !== file.object.checksum ||
+        current.object.key !== file.object.key ||
+        !current.derived ||
+        Date.now() >= (current.derivedDeadline ?? -Infinity)
+      )
+        throw new DataAccessError('not_found');
+    }
+    request.signal.throwIfAborted();
+    return new Response(body, {
       headers: {
         'Content-Type': file.object.mediaType,
         'Content-Length': String(file.object.sizeBytes),

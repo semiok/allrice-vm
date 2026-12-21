@@ -1,4 +1,5 @@
 import { isTeamReturnVocationalToolName } from '../account-delegation-wire.js';
+import { dEntryDelegatedFilePromptProof } from './model-disclosure-wire.js';
 import type { Session } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -392,6 +393,18 @@ export function readSkillHistory(
   return history;
 }
 
+export function provedResourceResultLookup(
+  events: readonly SessionEvent[],
+  sessionId: Session['id'],
+) {
+  let sequences: ReadonlySet<number> | undefined;
+  return (sequence: number) =>
+    (sequences ??= readSkillHistory(
+      events,
+      sessionId,
+    ).provedResourceResults).has(sequence);
+}
+
 function indexSkillHistory(
   events: readonly SessionEvent[],
   sessionId?: Session['id'],
@@ -403,6 +416,7 @@ function indexSkillHistory(
     number,
     { id: string; callId: string; lineage: Lineage }
   >();
+  const provedResourceResults = new Set<number>();
   const loads = new Map<string, Load | Resource>();
   const skillLoads = new Map<string, SkillLoadReceipt>();
   const catalogReceipts = new Map<string, Catalog>();
@@ -659,6 +673,8 @@ function indexSkillHistory(
           // The native pruner preserves message and call identity, and names
           // the exact result replaced. It changes the bytes, not their source.
           toolResults.set(event.seq, previous);
+          if (typeof op === 'object' && provedResourceResults.has(op.startSeq))
+            provedResourceResults.add(event.seq);
           attach(
             message.id,
             previous.lineage.sources,
@@ -789,13 +805,25 @@ function indexSkillHistory(
               : noSources;
         const fileProof =
           exactCall &&
-          nativeCall.name ===
-            'mcp__allrice__vocational_workspace_document_read' &&
+          (nativeCall.name ===
+            'mcp__allrice__vocational_workspace_document_read' ||
+            nativeCall.name ===
+              'mcp__allrice__vocational_workspace_export_create') &&
           resourceProof?.returnFileProofId &&
           Boolean(revision) &&
           !message.isError
             ? returnFileHistoryPrefix + resourceProof.returnFileProofId
             : undefined;
+        if (
+          exactCall &&
+          nativeCall.turn === event.data.turn &&
+          nativeCall.step === event.data.step &&
+          !message.isError &&
+          resourceProof &&
+          revision &&
+          (resource || fileProof)
+        )
+          provedResourceResults.add(event.seq);
         const own = resourceProof?.returnFileProofId
           ? [...skillSources, fileProof ?? unknownSource]
           : skillSources;
@@ -927,8 +955,11 @@ function indexSkillHistory(
             );
             break;
           }
-          case 'user':
+          case 'user': {
+            const proof = dEntryDelegatedFilePromptProof(source);
+            if (proof) attach(message.id, [returnFileHistoryPrefix + proof]);
             break;
+          }
           case 'user-question-reply':
             // The answer packet also contains the model's original questions.
             attach(message.id, questions.get(source.callId) ?? fallback());
@@ -955,6 +986,7 @@ function indexSkillHistory(
     catalogCorrections,
     replayableSchedules,
     skillLoads,
+    provedResourceResults,
   };
 }
 

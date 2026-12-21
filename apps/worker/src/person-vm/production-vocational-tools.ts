@@ -6,13 +6,17 @@ import {
   employeeSkillAuthorTool,
   EmployeeSkillAuthorArgumentsSchema,
   isTeamReturnVocationalTool,
+  DelegatedArtifactReferenceSchema,
   vocationalManagedToolNames,
   vocationalManagedTools,
+  type ModelSourceHistoryProof,
 } from '@allrice/contracts';
 import {
   ArtifactReviewError,
   readDEntryWorkspaceExportRecovery,
+  recordDEntryOfficeResultProof,
   recordDEntryReturnFileProof,
+  recordDEntryWorkspaceExportFileSources,
   browserControlEnabled,
   DataAccessError,
   getDatabase,
@@ -43,7 +47,7 @@ import type {
   NativeMemoryToolResult,
   NativeRequestObservation,
 } from '../native-web/prompt-observation.js';
-import type { z } from 'zod';
+import { z } from 'zod';
 import { toToolJsonSchema } from '../tool-broker/tool-json-schema.js';
 import {
   dEntryWorkspaceExportArguments,
@@ -60,6 +64,7 @@ import {
   dEntryBrowserWorkspaceArguments,
   prepareDEntryVocationalBackend,
   skillResourceRejection,
+  workspaceExportRejection,
   vocationalOperationStatus,
   VocationalOperationStatus,
 } from '../tool-broker/d-entry-vocational-backends.js';
@@ -97,6 +102,7 @@ type VocationalAccount = Pick<
 > & {
   attempt: Pick<Account['attempt'], 'delegated'>;
   teamReturnVocational?: Account['teamReturnVocational'];
+  returnFileProofIds?: readonly string[];
 };
 
 const vocationalToolSpecifications: Partial<
@@ -525,7 +531,10 @@ type Admission = NonNullable<
 
 export async function executeVocationalCall(input: {
   admission: Admission;
-  receipt: Pick<Receipt, 'run' | 'request'>;
+  receipt: Pick<Receipt, 'run' | 'request'> & {
+    readCurrentMaterialHistory?: () =>
+      readonly ModelSourceHistoryProof[] | undefined;
+  };
   fact: NativeManagedToolObservation;
   args: unknown;
   workerId: string;
@@ -750,7 +759,13 @@ export async function executeVocationalCall(input: {
     backendAdmissionStarted = false;
     await transaction`set local lock_timeout = '1500ms'`;
     await transaction`set local statement_timeout = '10000ms'`;
-    await account.lockVocationalAdmission(signal, transaction);
+    const officeFiles = await account.lockVocationalAdmission(
+      signal,
+      transaction,
+      workspaceExport
+        ? { currentSources: receipt.readCurrentMaterialHistory?.() }
+        : undefined,
+    );
     const [locked] =
       await transaction`select id from allrice_runs where id=${run.runId}
       and organization_id=${run.organizationId} and workspace_id=${run.workspaceId}
@@ -938,6 +953,24 @@ export async function executeVocationalCall(input: {
       },
     };
     if (admission.teamReturn) teamReturnAction = action;
+    if (
+      workspaceExport &&
+      (account.returnFileProofIds?.length ||
+        officeFiles?.fileProofIds?.length ||
+        officeFiles?.derivedFiles?.length ||
+        admission.teamReturn)
+    )
+      await recordDEntryWorkspaceExportFileSources(
+        transaction,
+        run.runId,
+        action.claim,
+        [
+          ...(account.returnFileProofIds ?? []),
+          ...(officeFiles?.fileProofIds ?? []),
+        ],
+        admission.teamReturn,
+        officeFiles?.derivedFiles,
+      );
     const recovery =
       workspaceExport && !admission.teamReturn
         ? await readDEntryWorkspaceExportRecovery(
@@ -1010,6 +1043,15 @@ export async function executeVocationalCall(input: {
       : db.begin(prepare);
   const dispatch = await prepared.catch((error: unknown) => {
     if (error instanceof DEntryVocationalInputError) return async () => error;
+    if (
+      workspaceExport &&
+      !signal.aborted &&
+      error instanceof RuntimePolicyError &&
+      error.code === 'd_entry_tool_authority_unavailable'
+    ) {
+      const rejection = workspaceExportRejection(error);
+      if (rejection) return async () => rejection;
+    }
     if (error instanceof EmployeeSkillDraftError)
       return async () =>
         new DEntryVocationalInputError(
@@ -1028,7 +1070,7 @@ export async function executeVocationalCall(input: {
   signal.throwIfAborted();
   const result = await dispatch().catch(report('dispatch'));
   if (
-    admission.teamReturn &&
+    workspaceExport &&
     result instanceof DEntryVocationalInputError &&
     result.code === 'EXPORT_AUTHORITY_UNAVAILABLE'
   ) {
@@ -1140,28 +1182,49 @@ export async function executeVocationalCall(input: {
       outcome: 'unknown' as const,
       text: 'The result exceeded the delivery limit. Check the original operation before retrying.',
     };
-  const returnFileProofId =
-    returnAction &&
-    tool.ref === 'workspace.document.read' &&
-    result &&
-    typeof result === 'object' &&
-    'source' in result &&
-    result.source &&
-    typeof result.source === 'object' &&
-    'objectId' in result.source &&
-    typeof result.source.objectId === 'string' &&
-    'checksum' in result.source &&
-    typeof result.source.checksum === 'string'
-      ? await db
-          .begin((tx) =>
-            recordDEntryReturnFileProof(
-              tx,
-              returnAction,
-              result.source as { objectId: string; checksum: string },
-            ),
-          )
-          .catch(report('delivery'))
-      : undefined;
+  let returnFileProofId: string | undefined;
+  if (workspaceExport && !(result instanceof VocationalOperationStatus)) {
+    const output = z.object({
+      objectId: z.uuid(),
+      versionId: z.uuid(),
+      checksum: z.string().min(1),
+    });
+    const published = z
+      .union([
+        output,
+        z.object({ original: output }).transform(({ original }) => original),
+      ])
+      .parse(result);
+    returnFileProofId = await recordDEntryOfficeResultProof(
+      db,
+      {
+        session,
+        runId: run.runId,
+        witnessId: 'office-result:' + fact.callId,
+        published,
+        signal,
+      },
+      (tx) => account.lockVocationalAdmission(signal, tx),
+      () => {
+        throw unavailable();
+      },
+    ).catch(report('delivery'));
+  }
+  if (returnAction && tool.ref === 'workspace.document.read') {
+    const source =
+      result && typeof result === 'object' && 'source' in result
+        ? result.source
+        : undefined;
+    const delegated = DelegatedArtifactReferenceSchema.safeParse(source);
+    const selectedFile = delegated.success
+      ? { objectId: delegated.data.id, delegatedReference: true as const }
+      : z.object({ objectId: z.uuid(), checksum: z.string() }).parse(source);
+    returnFileProofId = await db
+      .begin((tx) =>
+        recordDEntryReturnFileProof(tx, returnAction, selectedFile),
+      )
+      .catch(report('delivery'));
+  }
   if (
     returnAction &&
     tool.ref === 'workspace.document.read' &&
@@ -1170,7 +1233,7 @@ export async function executeVocationalCall(input: {
     throw unavailable();
   const skillSource =
     personalResourceSource ??
-    (resourceSource || admission.teamReturn
+    (resourceSource || admission.teamReturn || returnFileProofId
       ? {
           name: publishedSkill.source.name,
           revision: publishedSkill.revision,

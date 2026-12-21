@@ -19,7 +19,7 @@ import {
   type RenderedDEntryData,
   type DEntryWorkspaceExportWitness,
   readArtifactBytes,
-  readDEntryRunInputFile,
+  readDEntryVocationalDocumentFile,
   readOfficialResource,
   withDEntryDataAction,
 } from '@allrice/database';
@@ -235,7 +235,7 @@ function boundVocationalOfficeDocument<T extends ParsedDocument>(document: T) {
 
 /** Only known validation failures or confirmed SQL rollbacks reach this
  * mapping. A dropped connection during publication still needs its receipt. */
-function exportRejection(error: unknown) {
+export function workspaceExportRejection(error: unknown) {
   if (
     error instanceof HandlerError &&
     (error.code === 'OFFICE_EXPORT_RENDER_FAILED' ||
@@ -493,12 +493,12 @@ export async function prepareDEntryVocationalBackend(
           tx,
           input,
           'workspace.document.read',
-          () => readDEntryRunInputFile(tx, input.runId, claim, args),
+          () => readDEntryVocationalDocumentFile(tx, input.runId, claim, args),
           'read',
         ),
       );
     return async () => {
-      const file = await authorize();
+      const { object: file, delegated } = await authorize();
       const officeFormat = officeDocumentFormat(file.mediaType);
       if (args.pages && !officeFormat && file.mediaType !== 'application/pdf')
         throw new DEntryVocationalInputError(
@@ -516,7 +516,7 @@ export async function prepareDEntryVocationalBackend(
       const parsed = await parseWorkspaceDocument({
         bytes,
         mediaType: file.mediaType,
-        fileName: file.id,
+        fileName: delegated?.reference.fileName ?? file.id,
         maximumCharacters:
           args.maxCharacters ?? maximumVocationalDocumentCharacters,
         pages: args.pages,
@@ -537,11 +537,17 @@ export async function prepareDEntryVocationalBackend(
         throw error;
       });
       const current = await authorize();
-      if (current.checksum !== file.checksum)
+      if (
+        current.object.checksum !== file.checksum ||
+        current.delegated?.reference.id !== delegated?.reference.id
+      )
         throw new HandlerError('TOOL_SOURCE_CHANGED', '文档版本已变更', false);
       if (parsed instanceof DEntryVocationalInputError) throw parsed;
       const document = {
-        source: { objectId: file.id, checksum: file.checksum },
+        source: delegated?.reference ?? {
+          objectId: file.id,
+          checksum: file.checksum,
+        },
         ...parsed,
       };
       return officeFormat && args.pages
@@ -628,7 +634,7 @@ export async function prepareDEntryVocationalBackend(
         },
       ).catch((error: unknown) => {
         if (error instanceof ExportResultUnconfirmed) throw error;
-        throw exportRejection(error) ?? error;
+        throw workspaceExportRejection(error) ?? error;
       });
       const result = {
         versionId: version.id,

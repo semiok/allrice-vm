@@ -16,7 +16,7 @@ import {
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
-import { DataAccessError } from './data.ts';
+import { DataAccessError } from './data-access-error.ts';
 import {
   authorizeSessionHistoryOwner,
   authorizeSessionOwner,

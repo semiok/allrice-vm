@@ -1,9 +1,14 @@
 import { expect, it, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { encodeEmployeeFileMention } from '@allrice/contracts';
 import type * as Database from '@allrice/database';
 import { MessageId } from '@deepseek-ai/dsh-llm';
 import type { GatewayModelInput } from '@allrice/model-gateway';
 import { modelBinding } from '../../../../../packages/model-gateway/src/gateway.fixture.ts';
-import { createTurnReferenceContext } from './reference-context.js';
+import {
+  bindMaterialReferenceLogins,
+  createTurnReferenceContext,
+} from './reference-context.js';
 import type { NativeTurnCall, ReadAuthorizedCall } from './types.js';
 
 vi.mock('@allrice/database', async (original) => ({
@@ -74,4 +79,36 @@ it('keeps the actual reference proof when adding a vocational upload to the same
   })(call, messages, signal);
   expect(prepared?.materialHistory).toBe(materialHistory);
   expect(JSON.stringify(prepared?.messages)).toContain('uploaded.txt');
+});
+
+it('requires a current material login before returning a prepared derived file', () => {
+  const prepared = {
+    messages: [],
+    materialHistory: [
+      {
+        kind: 'quote' as const,
+        derived: true as const,
+        encoded: encodeEmployeeFileMention({
+          threadId: randomUUID(),
+          label: 'Office document',
+          pin: {
+            kind: 'deliverable',
+            objectId: randomUUID(),
+            checksum: 'sha256:' + 'a'.repeat(64),
+          },
+        }),
+      },
+    ],
+    async withCurrent() {},
+  };
+  expect(() => bindMaterialReferenceLogins(prepared, undefined)).toThrow(
+    expect.objectContaining({ code: 'AUTHORIZATION_DENIED' }),
+  );
+  const logins = [randomUUID()];
+  expect(bindMaterialReferenceLogins(prepared, logins)).toMatchObject({
+    materialLoginIds: logins,
+    materialHistory: prepared.materialHistory,
+  });
+  const ordinary = { ...prepared, materialHistory: [] };
+  expect(bindMaterialReferenceLogins(ordinary, undefined)).toBe(ordinary);
 });

@@ -14,7 +14,7 @@ import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
-import { DataAccessError } from './data.ts';
+import { DataAccessError } from './data-access-error.ts';
 import { requireEmployeePanelsAccess } from './employee-panels-access.ts';
 import { listEmployeeInstances } from './employees/employee-instances.ts';
 

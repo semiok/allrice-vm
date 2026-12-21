@@ -8,6 +8,8 @@ import {
   type WorkbenchFileSharing,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
+import { readDEntryDerivedFileAuthorities } from './d-entry-file-lineage.ts';
+import { dEntryDerivedExportObject } from './d-entry-file-protection.ts';
 import {
   brandMediaAiDeliveryPattern,
   brandMediaAiObject,
@@ -105,14 +107,14 @@ export interface WorkbenchFilePolicy {
 function selectFilePolicy(
   sql: FilePolicyDatabase,
   objectId: string | Fragment,
-  lock: 'share' | 'update' | false = false,
+  lock: 'share' | 'share-nowait' | 'update' | false = false,
 ) {
   return sql`select p.* from allrice_workbench_file_policies p
     where p.object_id=${objectId}
       or p.series_id in (select d.series_id from allrice_deliverable_versions d where d.object_id=${objectId})
       or p.reference_source_id in (select r.knowledge_source_id from allrice_knowledge_revisions r where r.file_object_id=${objectId})
     order by p.object_id limit 1
-    ${lock === 'update' ? sql`for update` : lock === 'share' ? sql`for share` : sql``}`;
+    ${lock === 'update' ? sql`for update` : lock === 'share-nowait' ? sql`for share nowait` : lock === 'share' ? sql`for share` : sql``}`;
 }
 
 export async function readWorkbenchFilePolicy(
@@ -209,6 +211,30 @@ function evaluateFileAccess(
   };
 }
 
+const denied = { canRead: false, canMaintain: false } as const;
+type FileAccess =
+  | ReturnType<typeof evaluateFileAccess>
+  | (typeof denied & { policy?: undefined; departments: [] });
+
+export async function readDerivedOrigins(
+  sql: FilePolicyDatabase,
+  scope: {
+    organizationId: string;
+    personId: string;
+    workspaceId?: string | null;
+  },
+  ids: readonly string[],
+  lock: boolean,
+): ReturnType<typeof readDEntryDerivedFileAuthorities> {
+  if (!ids.length) return { allowed: new Map(), denied: new Set() };
+  // Stay on the caller's snapshot and lock scope when one is already held.
+  return 'savepoint' in sql
+    ? readDEntryDerivedFileAuthorities(sql, scope, ids, lock)
+    : sql.begin('isolation level repeatable read read only', (tx) =>
+        readDEntryDerivedFileAuthorities(tx, scope, ids),
+      );
+}
+
 /**
  * Same policy selection and evaluation, on IDs already scoped to the current
  * directory page or its published copies. The caller owns the read snapshot.
@@ -218,21 +244,58 @@ export async function readWorkbenchFilePolicies(
   principal: ContentPrincipal,
   objectIds: readonly string[],
   lock = false,
+  lineageOptions?: {
+    deadlines: Map<string, number>;
+    lock: boolean;
+    workspaceId?: string;
+  },
 ) {
-  if (!objectIds.length)
-    return new Map<string, ReturnType<typeof evaluateFileAccess>>();
+  const result = new Map<string, FileAccess>();
+  if (!objectIds.length) return result;
+  const requestedIds = [...objectIds].sort();
+  const requested = lineageOptions?.workspaceId
+    ? tx`select o.id from allrice_storage_objects o
+        where o.id=any(${requestedIds}::uuid[]) and o.organization_id=${principal.organizationId}
+          and o.workspace_id=${lineageOptions.workspaceId} and o.owner_id=${principal.userId}`
+    : tx`select id from unnest(${requestedIds}::uuid[]) as wanted(id)`;
+  if (lock && lineageOptions)
+    await tx`select s.id from allrice_knowledge_sources s where s.publication_kind is not null and s.id in (
+      select p.reference_source_id from (${requested}) requested
+      cross join lateral (${selectFilePolicy(tx, tx`requested.id`)}) p
+      where s.organization_id=p.organization_id
+    ) order by s.id for share of s nowait`;
+  const policyLock = lock ? (lineageOptions ? 'share-nowait' : 'share') : false;
+  const policies =
+    policyLock === 'share-nowait'
+      ? tx`with candidates as materialized (
+        select requested.id,p.object_id
+        from (${requested}) requested
+        cross join lateral (${selectFilePolicy(tx, tx`requested.id`)}) p
+      ), pinned as materialized (
+        select p.* from allrice_workbench_file_policies p
+        where p.object_id in (select object_id from candidates)
+        order by p.object_id for share of p nowait
+      )`
+      : tx``;
   const rows = await tx<
     {
       id: string;
-      policy: WorkbenchFilePolicy;
+      policy: WorkbenchFilePolicy | null;
       publication_status: string | null;
       departments: { id: string; name: string }[];
+      derived: boolean;
     }[]
   >`
+    ${policies}
     select requested.id, to_jsonb(p) as policy, s.status as publication_status,
-      coalesce(departments.items, '[]'::jsonb) as departments
-    from unnest(${[...objectIds].sort()}::uuid[]) as requested(id)
-    join lateral (${selectFilePolicy(tx, tx`requested.id`, lock ? 'share' : false)}) p on true
+      coalesce(departments.items, '[]'::jsonb) as departments,
+      ${dEntryDerivedExportObject(tx, tx`requested.id`)} as derived
+    from (${requested}) requested
+    ${
+      policyLock === 'share-nowait'
+        ? tx`left join candidates c on c.id=requested.id left join pinned p on p.object_id=c.object_id`
+        : tx`left join lateral (${selectFilePolicy(tx, tx`requested.id`, policyLock)}) p on true`
+    }
     left join allrice_knowledge_sources s on s.id=p.reference_source_id
       and s.organization_id=p.organization_id and s.publication_kind is not null
     left join lateral (
@@ -241,17 +304,38 @@ export async function readWorkbenchFilePolicies(
       where d.organization_id=p.organization_id and d.id=any(p.department_ids)
         and d.archived_at is null
     ) departments on true`;
-  return new Map(
-    rows.map((row) => [
-      row.id,
-      evaluateFileAccess(
-        principal,
-        row.policy,
-        row.departments,
-        row.publication_status ?? undefined,
-      ),
-    ]),
-  );
+  const derivedIds = rows.flatMap(({ id, derived }) => (derived ? [id] : []));
+  const lineage = derivedIds.length
+    ? await readDerivedOrigins(
+        tx,
+        {
+          organizationId: principal.organizationId,
+          personId: principal.userId,
+        },
+        derivedIds,
+        lineageOptions?.lock ?? lock,
+      )
+    : undefined;
+  const now = Date.now();
+  for (const { id, policy, derived, departments, publication_status } of rows) {
+    const deadline = lineage?.allowed.get(id)?.deadline;
+    if (derived && (deadline ?? -Infinity) <= now)
+      result.set(id, { ...denied, departments: [] });
+    else {
+      const access =
+        policy &&
+        evaluateFileAccess(
+          principal,
+          policy,
+          departments,
+          publication_status ?? undefined,
+        );
+      if (access) result.set(id, access);
+      if (deadline !== undefined && (!access || access.canRead))
+        lineageOptions?.deadlines.set(id, deadline);
+    }
+  }
+  return result;
 }
 
 function selectOriginReference(
@@ -263,14 +347,19 @@ function selectOriginReference(
     where r.file_object_id=${objectId} and s.ownership is not null limit 1`;
 }
 
+type OriginFileAccess = {
+  canRead: boolean;
+  canMaintain: boolean;
+  derivedDeadline?: number;
+};
+
 /** Evaluate the original immutable file, never the snapshot creator's role. */
 export async function workbenchOriginFileAccess(
   context: ContentIdentity,
   originObjectId: string,
   sql: FilePolicyDatabase,
   lockForWrite = false,
-) {
-  const denied = { canRead: false, canMaintain: false };
+): Promise<OriginFileAccess> {
   if (lockForWrite) await readContentPrincipal(context, sql, true);
   // Read policy/identity locks before storage locks throughout this module.
   const current = await workbenchFileAccess(
@@ -284,11 +373,11 @@ export async function workbenchOriginFileAccess(
       id: string;
       owner_id: string;
       workspace_id: string;
-      visibility: 'private' | 'workspace' | 'organization';
+      derived: boolean;
       brand_media: { ticket: unknown } | null;
     }[]
   >`
-    select o.id,o.owner_id,o.workspace_id,o.visibility,(
+    select o.id,o.owner_id,o.workspace_id,${dEntryDerivedExportObject(sql, sql`o.id`)} as derived,(
       select jsonb_build_object('ticket',q.input->'brandMediaAi')
       from allrice_deliverable_versions v
       join allrice_workbench_artifacts a on a.version_id=v.id
@@ -306,6 +395,27 @@ export async function workbenchOriginFileAccess(
     ${lockForWrite ? sql`for share of o,w` : sql``}
   `;
   if (!origin) return denied;
+  const verifyDerivedOrigin = async (access: {
+    canRead: boolean;
+    canMaintain: boolean;
+  }) => {
+    if (!access.canRead || !origin.derived) return access;
+    if (origin.owner_id !== context.actor.id) return denied;
+    const { allowed } = await readDerivedOrigins(
+      sql,
+      {
+        organizationId: context.organizationId,
+        workspaceId: origin.workspace_id,
+        personId: context.actor.id,
+      },
+      [origin.id],
+      lockForWrite,
+    );
+    const derivedDeadline = allowed.get(origin.id)?.deadline ?? -Infinity;
+    return derivedDeadline > Date.now()
+      ? { ...access, derivedDeadline }
+      : denied;
+  };
   if (origin.brand_media) {
     const { canReadBrandMediaDelivery } =
       await import('./brand-media/delivery-access.ts');
@@ -325,10 +435,10 @@ export async function workbenchOriginFileAccess(
       lockForWrite,
     );
     const owner = principal?.userId === origin.owner_id;
-    return {
+    return verifyDerivedOrigin({
       canRead: owner && current.canRead,
       canMaintain: owner && current.canMaintain,
-    };
+    });
   }
   const [reference] = await sql<
     {
@@ -348,7 +458,10 @@ export async function workbenchOriginFileAccess(
       sql,
       lockForWrite,
     );
-    return { canRead: access.canRead, canMaintain: access.canMaintain };
+    return verifyDerivedOrigin({
+      canRead: access.canRead,
+      canMaintain: access.canMaintain,
+    });
   }
   const principal = await readContentPrincipal(
     { ...context, workspaceId: origin.workspace_id },
@@ -357,10 +470,10 @@ export async function workbenchOriginFileAccess(
   );
   if (!principal) return denied;
   const owner = origin.owner_id === principal.userId;
-  return {
+  return verifyDerivedOrigin({
     canRead: owner,
     canMaintain: owner && principal.writable,
-  };
+  });
 }
 
 function selectReferenceBinding(

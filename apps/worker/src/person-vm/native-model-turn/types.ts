@@ -164,6 +164,8 @@ export type ToolReceipts = WeakMap<
     EvidenceReceipt & {
       memoryExecutionRef?: string;
       business?: NativeModelBusinessAdmission;
+      readCurrentMaterialHistory?: () =>
+        readonly ModelSourceHistoryProof[] | undefined;
       vocationalAdmission?: Awaited<
         ReturnType<typeof prepareVocationalAdmission>
       >;

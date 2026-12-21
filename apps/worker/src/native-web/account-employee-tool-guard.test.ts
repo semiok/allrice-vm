@@ -23,6 +23,7 @@ import {
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  encodeEmployeeFileMention,
   encodeReferenceShortId,
   vocationalManagedToolNames,
   isTeamReturnVocationalToolName,
@@ -42,6 +43,7 @@ import {
   type GatewayModelInput,
 } from '@allrice/model-gateway';
 import { CompactionId } from '@deepseek-ai/dsh-compaction';
+import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner';
 import { Context } from '@deepseek-ai/cordis';
 import { GoalId } from '@deepseek-ai/dsh-goal';
 import {
@@ -49,6 +51,7 @@ import {
   createSystemMessage,
   createToolResultMessage,
   createUserMessage,
+  LlmAdapter,
   type GenerateOptions,
 } from '@deepseek-ai/dsh-llm';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
@@ -64,11 +67,12 @@ import * as ToolSkill from '@deepseek-ai/dsh-tool-skill';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SessionQuery from '@deepseek-ai/dsh-session-query-sqlite';
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
+import TokenMeter from '@deepseek-ai/dsh-token-meter';
 import ToolRuntime, {
   defineTool,
   type ToolExecutionInput,
 } from '@deepseek-ai/dsh-tools';
-import { expect, it, vi } from 'vitest';
+import { expect, it, vi, type TestContext } from 'vitest';
 import { z } from 'zod';
 import {
   MODEL_BRAND_MEDIA_MEMORY_FIELD,
@@ -121,10 +125,16 @@ import {
   readAccountToolDisclosure,
   type DisclosureKind,
 } from './account-capabilities/tool-disclosure.js';
-import { observeAccountTeamHistory } from './account-capabilities/team-history.js';
+import {
+  accountTeamResultMeta,
+  accountTeamToolHistory,
+  observeAccountTeamHistory,
+  type ReadRelayModelDisclosure,
+} from './account-capabilities/team-history.js';
 import {
   projectSkillHistory,
   readSkillHistory,
+  skillContentDigest,
   skillHistoryRecord,
   skillHistorySource,
 } from './account-capabilities/skill-history.js';
@@ -3049,6 +3059,493 @@ it('reads Team tool ownership once per prompt and omits unapproved tool definiti
     await h.close();
   }
 });
+
+type PriorResource = {
+  label: string;
+  name: string;
+  operation: string;
+  kind: 'skill' | 'file' | 'unproved';
+  prune?: 'next-turn' | 'same-turn';
+  brand?: true;
+  firstTurnProof?: 'brand' | 'material';
+};
+const workspaceSkillResource: PriorResource = {
+  label: 'workspace Skill',
+  name: 'mcp__allrice__vocational_workspace_skill_read',
+  operation: 'read',
+  kind: 'skill',
+};
+const priorResourceCases: PriorResource[] = [
+  workspaceSkillResource,
+  {
+    label: 'personal Skill',
+    name: 'mcp__allrice__vocational_author_personal_skill',
+    operation: 'read_resource',
+    kind: 'skill',
+  },
+  {
+    label: 'Office receipt',
+    name: 'mcp__allrice__vocational_workspace_export_create',
+    operation: 'create',
+    kind: 'file',
+  },
+  {
+    label: 'mismatched Office receipt',
+    name: 'mcp__allrice__vocational_workspace_export_create',
+    operation: 'create',
+    kind: 'unproved',
+  },
+  {
+    ...workspaceSkillResource,
+    label: 'workspace Skill pruned during the next turn',
+    prune: 'next-turn',
+  },
+  {
+    ...workspaceSkillResource,
+    label: 'workspace Skill pruned in the original turn',
+    prune: 'same-turn',
+  },
+  {
+    ...workspaceSkillResource,
+    label: 'workspace Skill then Brand',
+    brand: true,
+  },
+  {
+    ...workspaceSkillResource,
+    label: 'first-step Brand proof',
+    firstTurnProof: 'brand',
+  },
+  {
+    ...workspaceSkillResource,
+    label: 'first-step enterprise material proof',
+    firstTurnProof: 'material',
+  },
+];
+
+it.for(priorResourceCases)(
+  'carries derived history to Team and Office after an earlier $label',
+  exerciseDerivedHistory,
+);
+
+async function exerciseDerivedHistory(
+  prior: PriorResource,
+  { onTestFinished }: TestContext,
+) {
+  const { ctx } = await createToolRuntime();
+  onTestFinished(() => ctx.fiber.dispose());
+  await ctx.plugin(SessionStore);
+  await ctx.plugin(LlmRuntime);
+  if (prior.prune) {
+    await ctx.plugin(TokenMeter).await();
+    await ctx
+      .plugin(ToolResultPruner, {
+        thresholdChars: 256,
+        headChars: 32,
+        tailChars: 32,
+      })
+      .await();
+  }
+  if (prior.brand) await ctx.plugin(SkillRegistry, {}).await();
+  provideFixtureSessionQuery(ctx);
+  const session = await createFixtureSession(ctx, SessionId(randomUUID()), {});
+  const agent = { id: session.id, session } as Agent;
+  if (prior.brand)
+    Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
+  ctx.provide('agents', {
+    get: (id: SessionId) => (id === agent.id ? agent : undefined),
+  } as Context['agents']);
+  const { signal } = new AbortController();
+  const route = { provider: 'fixture', model: 'model' };
+  const append = { surfaceOp: 'append' as const };
+  const encoded = encodeEmployeeFileMention({
+    threadId: randomUUID(),
+    label: 'Confirmed cross-workspace file',
+    pin: {
+      kind: 'deliverable',
+      objectId: randomUUID(),
+      checksum: 'sha256:' + 'b'.repeat(64),
+    },
+  });
+  const proof = { kind: 'quote' as const, encoded, derived: true as const };
+  const digest = 'sha256:' + createHash('sha256').update('').digest('hex');
+  const officeName = 'mcp__allrice__vocational_workspace_export_create';
+  const skillName = 'mcp__allrice__vocational_workspace_skill_read';
+  const execute = vi.fn(async (toolName: string) => toolName + ' receipt');
+  const queuedSource = vi.fn(() => accountTeamToolHistory.getStore()?.source);
+  const makeTool = (name: string) =>
+    defineTool({
+      name,
+      description: name,
+      parameters: { operation: { type: 'string' } },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, text) => [{ type: 'text', text }],
+      },
+      async execute() {
+        if (name === DEntryDelegationToolName) queuedSource();
+        return execute(name);
+      },
+    });
+  const team = makeTool(DEntryDelegationToolName);
+  const office = makeTool(officeName);
+  const skill = makeTool(skillName);
+  const authored = makeTool('mcp__allrice__vocational_author_personal_skill');
+  const vocational = [office, skill, authored];
+  for (const tool of [team, ...vocational]) ctx.tools.register(tool);
+  const definitions = new Map([[team.name, team]]);
+  const grant = { epoch: randomUUID(), signal, definitions };
+  let committedSeq: number | undefined;
+  const readDisclosure = vi.fn<ReadRelayModelDisclosure>((_sender, anchor) =>
+    typeof anchor === 'object' && anchor.assistantSeq === committedSeq
+      ? { materialHistory: [proof] }
+      : undefined,
+  );
+  let current = true;
+  let brandedInput: string | undefined;
+  const brandGrant = 'sha256:' + 'c'.repeat(64);
+  const readBrand = vi.fn(async () => (current ? [proof] : []));
+  const brand = prior.brand
+    ? createBrandMediaPolicy(
+        createAccountBrandMedia(
+          ctx,
+          {
+            input: () => brandedInput,
+            grant: async () => (brandedInput ? brandGrant : null),
+            read: readBrand,
+          },
+          signal,
+          accountBrandMediaDescriptor,
+        ),
+        () => (brandedInput ? { grant: brandGrant } : undefined),
+      )
+    : undefined;
+  const prepare = installAccountEmployeeToolGuard(ctx, {
+    admitted: () => new Map(),
+    delegationDepthOf: () => 0,
+    readToolTurn: () => 'human',
+    readCurrent: async () => ({
+      binding: {} as DEntryEmployeeSessionBinding,
+      revoked: signal,
+    }),
+    current: new AsyncLocalStorage(),
+    lifetime: signal,
+    joinContextSections,
+    appendAccountHistory: (sender, receipt) =>
+      appendPluginRecord(sender, accountHistoryRecord, receipt),
+    readMaterialHistory: async () => (current ? [proof] : []),
+    readRelayModelDisclosure: readDisclosure,
+    ...(brand && { capabilities: [brand] }),
+    vocational: {
+      definitions: () => vocational,
+      definition: (_agent, name) =>
+        vocational.find((tool) => tool.name === name),
+      refresh: async () => true,
+    },
+    antCollab: {
+      definition: (_agent, name) => definitions.get(name),
+      definitions: () => definitions,
+      liveDefinitions: async () => definitions,
+      liveGrant: async () => grant,
+      mountGrant: () => grant,
+      allowsReturnHistory: () => false,
+      isRelay: () => false,
+      restoreAfterReadFailure: async () => false,
+      executeTool: async (_agent, _tool, active, run) => run(active),
+    },
+  })!;
+  function beginTurn(turn: number, text: string) {
+    session.append('turn/start', { turn });
+    const input = createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text }],
+    });
+    session.append('user/message', input, append);
+    return input.id;
+  }
+  async function project(request: GenerateOptions, input: string) {
+    const admission = await prepare(request, undefined, undefined, {
+      signal,
+      personalMemoryInput: input,
+    });
+    const history = await admission?.projectHistory?.(admission.request);
+    const final = history && admission?.finalize?.(history.request);
+    if (!final) throw Error('Missing native model projection');
+    return final;
+  }
+  let activeInput = '';
+  let admitted: Awaited<ReturnType<typeof project>> | undefined;
+  class FixtureModel extends LlmAdapter {
+    async *stream(request: GenerateOptions) {
+      admitted = await project(request, activeInput);
+      yield { type: 'finish', reason: { kind: 'stop' } } as const;
+    }
+  }
+  ctx.llm.registerAdapter([route.provider], new FixtureModel());
+  async function finalize(input: string) {
+    activeInput = input;
+    admitted = undefined;
+    const { tools } = await ctx.systemPrompt.assemble({
+      agent,
+      scope: agent,
+      signal,
+    });
+    for await (const chunk of ctx.llm.stream({
+      ...route,
+      sessionId: session.id,
+      tools,
+      signal,
+      messages: session.deriveMessages(),
+    }))
+      expect(chunk).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'stop' },
+      });
+    if (!admitted) throw Error('Missing guarded model request');
+    return admitted as Awaited<ReturnType<typeof project>>;
+  }
+  let listCallId: ToolCallId | undefined;
+  function expectListPair(
+    messages: GenerateOptions['messages'],
+    present: boolean,
+  ) {
+    expect(listCallId).toBeDefined();
+    expect(
+      messages.some(
+        (message) =>
+          message.role === 'assistant' &&
+          message.content.some(
+            (block) =>
+              block.type === 'tool-call' &&
+              block.id === listCallId &&
+              block.name === team.name &&
+              block.arguments === '{"operation":"list"}',
+          ),
+      ),
+    ).toBe(present);
+    expect(
+      messages.some(
+        (message) =>
+          message.role === 'tool' &&
+          message.toolCallId === listCallId &&
+          message.content.some(
+            (block) =>
+              block.type === 'text' && block.text === 'Team list receipt',
+          ),
+      ),
+    ).toBe(present);
+  }
+  const sameTurn = prior.prune === 'same-turn';
+  const priorTurn = sameTurn ? 2 : 1;
+  async function step(
+    turn: number,
+    index: number,
+    input: string,
+    name: string,
+    operation: string,
+    bound: boolean,
+  ) {
+    session.append('step/start', { turn, step: index });
+    const final = await finalize(input);
+    expect(final.request.tools?.map(({ name }) => name)).toContain(name);
+    if (turn >= 3 || index > 1)
+      expect(final.request.tools?.map(({ name }) => name)).not.toContain(
+        skillName,
+      );
+    final.recordDispatch();
+    final.recordPersonalMemory?.(
+      digest,
+      final.request.messages,
+      turn === 2 ? [proof] : [],
+    );
+    const callId = ToolCallId(randomUUID());
+    const isList = name === team.name && operation === 'list';
+    if (isList) listCallId = callId;
+    const args = { operation };
+    const committed = session.append(
+      'assistant/message',
+      {
+        turn,
+        step: index,
+        stream: [],
+        message: createAssistantMessage({
+          source: route,
+          content: [
+            {
+              type: 'text',
+              text: turn > 1 ? 'protected file context' : 'prior context',
+            },
+            {
+              type: 'tool-call',
+              name,
+              id: callId,
+              arguments: JSON.stringify(args),
+            },
+          ],
+        }),
+      },
+      append,
+    );
+    committedSeq = bound ? committed.seq : undefined;
+    const call = session.append('tool/call', {
+      turn,
+      step: index,
+      name,
+      callId,
+      arguments: JSON.stringify(args),
+    });
+    const result = await executeNativeTool(ctx.tools, {
+      agent,
+      signal,
+      name,
+      arguments: args,
+      callId,
+    });
+    let resultText = isList ? 'Team list receipt' : 'fixture receipt';
+    if (prior.prune && name === prior.name)
+      resultText = 'earlier Skill resource '.repeat(80);
+    const message = createToolResultMessage({
+      callId,
+      isError: result.isError,
+      content: [{ type: 'text', text: resultText }],
+    });
+    if (turn === priorTurn && name === prior.name)
+      appendPluginRecord(session, skillHistoryRecord, {
+        version: 1,
+        phase: 'resource',
+        callId,
+        name: 'fixture-skill',
+        revision: 'sha256:' + 'a'.repeat(64),
+        digest: skillContentDigest(
+          prior.kind === 'unproved' ? [] : message.content,
+        ),
+        ...(prior.kind !== 'skill' && { returnFileProofId: randomUUID() }),
+      });
+    session.append(
+      'tool/result',
+      {
+        turn,
+        step: index,
+        message,
+        ...(name === team.name &&
+          !result.isError && {
+            meta: accountTeamResultMeta(result.meta, grant.epoch, [], isList),
+          }),
+      },
+      { ...append, sourceEventSeqs: [call.seq] },
+    );
+    session.append('step/end', { turn, step: index });
+    return result;
+  }
+
+  if (prior.firstTurnProof) {
+    const first = beginTurn(1, '请委派给同事');
+    readDisclosure.mockReturnValueOnce(
+      prior.firstTurnProof === 'brand'
+        ? { brandMedia: { rootNativeSessionId: session.id, grant: brandGrant } }
+        : {
+            materialHistory: [
+              {
+                kind: 'link',
+                url: 'https://allricevm.bplabs.xyz/r/enterprise-reference',
+              },
+              proof,
+            ],
+          },
+    );
+    expect(await step(1, 1, first, team.name, 'delegate', true)).toMatchObject({
+      isError: true,
+    });
+    expect(readDisclosure).toHaveBeenCalledOnce();
+    expect(execute).not.toHaveBeenCalled();
+    return;
+  }
+  const priorInput = beginTurn(
+    priorTurn,
+    sameTurn ? encoded : 'run an earlier vocational tool',
+  );
+  expect(
+    await step(priorTurn, 1, priorInput, prior.name, prior.operation, false),
+  ).toMatchObject({
+    isError: false,
+  });
+  if (!sameTurn)
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  const firstInput = sameTurn ? priorInput : beginTurn(2, encoded);
+  if (prior.prune)
+    expect(ctx.toolResultPruner.pruneSession(session).pruned).toHaveLength(1);
+  expect(
+    await step(2, sameTurn ? 2 : 1, firstInput, team.name, 'list', false),
+  ).toMatchObject({ isError: false });
+  expect(readDisclosure).not.toHaveBeenCalled();
+  const afterList = await finalize(firstInput);
+  const keepList = prior.kind !== 'unproved' && !sameTurn;
+  expectListPair(afterList.request.messages, keepList);
+  if (!keepList) {
+    if (!sameTurn)
+      expect(JSON.stringify(afterList.request.messages)).not.toContain(
+        'protected file context',
+      );
+    return;
+  }
+  expect(
+    await step(2, 2, firstInput, team.name, 'delegate', true),
+  ).toMatchObject({ isError: false });
+  expect(queuedSource).toHaveLastReturnedWith(
+    expect.objectContaining({ derivedFileMentions: [encoded] }),
+  );
+  expect(
+    await step(2, 3, firstInput, team.name, 'delegate', false),
+  ).toMatchObject({ isError: true });
+  readDisclosure.mockReturnValueOnce({ returnFileProofIds: [randomUUID()] });
+  expect(
+    await step(2, 4, firstInput, team.name, 'delegate', true),
+  ).toMatchObject({ isError: true });
+  session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+  if (prior.brand) {
+    brandedInput = beginTurn(3, '@brand-media 查看已有品牌记录');
+    const branded = (await finalize(brandedInput)).request;
+    expect(branded.tools?.map(({ name }) => name)).toContain(
+      accountBrandMediaDescriptor.readTool.name,
+    );
+    expectListPair(branded.messages, true);
+    expect(readBrand).toHaveBeenCalledWith(
+      agent,
+      brandGrant,
+      { history: [proof] },
+      expect.any(AbortSignal),
+    );
+    current = false;
+    expectListPair((await finalize(brandedInput)).request.messages, false);
+    return;
+  }
+  const later = beginTurn(
+    3,
+    'export the same content without selecting the file again',
+  );
+  expect(await step(3, 1, later, office.name, 'create', true)).toMatchObject({
+    isError: false,
+  });
+  expect(readDisclosure).toHaveBeenLastCalledWith(expect.anything(), {
+    assistantSeq: committedSeq,
+  });
+  expect(execute.mock.calls).toEqual([
+    [prior.name],
+    [team.name],
+    [team.name],
+    [office.name],
+  ]);
+  current = false;
+  expect((await finalize(later)).request.messages).not.toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        role: 'assistant',
+        content: expect.arrayContaining([
+          { type: 'text', text: 'protected file context' },
+        ]),
+      }),
+    ]),
+  );
+}
 
 it('omits native scheduling schemas for a delegated employee', async () => {
   const h = await managedFixture();

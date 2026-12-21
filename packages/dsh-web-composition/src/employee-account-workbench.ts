@@ -34,7 +34,6 @@ import {
   accountStartupSelectionSchema,
   type AccountStartupSelection,
   type DEntrySelectionInput,
-  type DEntryDelegationStatus,
   type DEntryDelegationTeam,
   type DEntryAccountWorkbenchRoot,
   type AccountTeamAccess,
@@ -42,6 +41,7 @@ import {
   type AccountDraftModelCatalogInput,
   type DEntryDraftModel,
 } from '@allrice/contracts';
+import type { DelegationReader } from './employee-delegation-card';
 import {
   employeeChoice,
   employeeChoices,
@@ -363,10 +363,7 @@ export interface EmployeeAccountWorkbenchPort {
       focused?: true;
     },
   ): Promise<BrandMediaOpeningSeed>;
-  readDelegation?(
-    id: string,
-    signal: AbortSignal,
-  ): Promise<DEntryDelegationStatus>;
+  readDelegation?: DelegationReader;
   retainTeamHistory?(
     source: DEntryAccountWorkbenchRoot,
     nativeSessionId: string,
@@ -2754,16 +2751,18 @@ export function bindEmployeeAccountWorkbench(
         };
         function waitForCatalog() {
           if (catalogTimer !== undefined || signal.aborted) return;
+          let nextRead: ReturnType<typeof setTimeout> | undefined;
           const refresh = () => {
             if (
+              catalogTimer === undefined ||
               signal.aborted ||
-              !currentIntent() ||
-              catalogRefresh ||
-              native.sessions.list
-                .getSnapshot()
-                .ids.some((id) => id === admittedRoot?.target.nativeSessionId)
+              !currentIntent()
             )
               return;
+            // An earlier catalog refresh can finish without the admitted root.
+            // Keep reading while this selection is waiting for both catalogs.
+            nextRead = setTimeout(refresh, 800);
+            if (catalogRefresh) return;
             catalogRefresh = native.sessions
               .refresh()
               .catch(() => {})
@@ -2771,14 +2770,13 @@ export function bindEmployeeAccountWorkbench(
                 catalogRefresh = undefined;
               });
           };
-          const another = setTimeout(refresh, 800);
           catalogTimer = setTimeout(() => {
             failed(
               new DOMException('Native catalog timed out', 'TimeoutError'),
             );
           }, 6000);
           function stopWait() {
-            clearTimeout(another);
+            clearTimeout(nextRead);
             clearTimeout(catalogTimer);
             catalogTimer = undefined;
             stopCatalogWait = undefined;

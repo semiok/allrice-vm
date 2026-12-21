@@ -5,6 +5,7 @@ import {
   type EmployeeFileMentionPin,
   type ModelSourceHistoryProof,
   decodeEmployeeFileMention,
+  readModelDeliverableMention,
   parseReferenceLink,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
@@ -17,10 +18,71 @@ import {
   readDeliverableReferenceRevisions,
 } from './reference-library.ts';
 import { DataAccessError } from './data.ts';
+import { readDEntryDerivedFileAuthorities } from './d-entry-file-lineage.ts';
+import { referenceReadCapabilities } from './reference-image.ts';
+import { readWorkbenchFilePolicies } from './workbench-file-access.ts';
 
 type MaterialPin = Extract<EmployeeFileMentionPin, { kind: 'material' }>;
 type MaterialLocation =
   NonNullable<ReturnType<typeof parseReferenceLink>> | MaterialPin;
+
+async function readDerivedMentions(
+  tx: TransactionSql,
+  scope: { organizationId: string; workspaceId: string; ownerId: string },
+  pins: readonly {
+    proof: ModelSourceHistoryProof;
+    objectId: string;
+    checksum: string;
+  }[],
+  lock: boolean,
+) {
+  const permitted = new Map<
+    string,
+    {
+      objectId: string;
+      checksum: string;
+      fileThreadId: string;
+      deadline: number;
+    }
+  >();
+  if (!pins.length) return permitted;
+  const rows = await tx<
+    { id: string; checksum: string; fileThreadId: string }[]
+  >`
+    select o.id,o.checksum,s.id as "fileThreadId" from allrice_storage_objects o
+    join allrice_deliverable_versions v on v.object_id=o.id and v.organization_id=o.organization_id
+      and v.workspace_id=o.workspace_id and v.owner_id=o.owner_id and v.platform_test_run_id is null
+    join allrice_chat_sessions s on s.id=v.session_id and s.organization_id=o.organization_id
+      and s.workspace_id=o.workspace_id and s.owner_id=o.owner_id and s.archived_at is null
+      and s.visibility='private' and s.execution_generation='4.0'
+    where o.id=any(${pins.map(({ objectId }) => objectId)}::uuid[]) and o.organization_id=${scope.organizationId}
+      and o.owner_id=${scope.ownerId} and o.workspace_id=${scope.workspaceId}
+      and o.immutable and o.state='ready' and o.deleted_at is null
+    order by o.id,v.id ${lock ? tx`for share of o,v,s nowait` : tx``}`;
+  const { allowed } = await readDEntryDerivedFileAuthorities(
+    tx,
+    {
+      organizationId: scope.organizationId,
+      workspaceId: scope.workspaceId,
+      personId: scope.ownerId,
+    },
+    rows.map(({ id }) => id),
+    lock,
+  );
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  for (const { proof, objectId, checksum } of pins) {
+    const row = byId.get(objectId);
+    const source = allowed.get(objectId);
+    if (row?.checksum === checksum && source)
+      permitted.set(JSON.stringify(proof), {
+        objectId,
+        checksum,
+        fileThreadId: row.fileThreadId,
+        deadline: source.deadline,
+      });
+  }
+  return permitted;
+}
 
 /** Pin actual resource keys in the same order for retained Brand content and
  * for ordinary material-derived replies. Each read batches its known sources. */
@@ -32,6 +94,7 @@ export async function readReferenceHistorySources(
   refIds: string[],
   files: string[],
   lock: boolean,
+  readKind?: 'quote-original',
 ) {
   const plannedSources = refIds.length
     ? await tx<{ id: string }[]>`
@@ -114,12 +177,13 @@ export async function readReferenceHistorySources(
         order by id for share nowait`;
     }
   }
-  const processing = refIds.length
-    ? await tx<{ revision_id: string; state: string }[]>`
+  const processing =
+    refIds.length && !readKind
+      ? await tx<{ revision_id: string; state: string }[]>`
     select revision_id,state from allrice_knowledge_processing
     where revision_id=any(${refIds}::uuid[]) order by revision_id
     ${lock ? tx`for share nowait` : tx``}`
-    : [];
+      : [];
   const states = new Map(
     processing.map(({ revision_id, state }) => [revision_id, state]),
   );
@@ -136,6 +200,13 @@ export async function readReferenceHistorySources(
           checksum: string;
           size_bytes: number;
           media_type: string;
+          file_name: string;
+          object_id: string;
+          object_key: string;
+          object_owner_id: string;
+          object_workspace_id: string;
+          object_organization_id: string;
+          retention_until: Date | null;
         }[]
       >`
     select r.id,s.id as source_id,exists(select 1
@@ -150,7 +221,9 @@ export async function readReferenceHistorySources(
           select 1 from allrice_workbench_reference_bindings b
           where b.source_id=s.id and b.organization_id=s.organization_id
         )) as bound,
-      r.definition,r.revision,r.checksum as digest,o.checksum,o.size_bytes,o.media_type
+      r.definition,r.revision,r.checksum as digest,r.file_name,o.checksum,o.size_bytes,o.media_type,
+      o.id as object_id,o.object_key,o.owner_id as object_owner_id,o.workspace_id as object_workspace_id,
+      o.organization_id as object_organization_id,o.retention_until
     from allrice_knowledge_revisions r
     join allrice_knowledge_sources s on s.id=r.knowledge_source_id and s.status='active'
     join allrice_storage_objects o on o.id=r.file_object_id and o.state='ready'
@@ -159,6 +232,12 @@ export async function readReferenceHistorySources(
     where r.id=any(${refIds}::uuid[]) and r.status='published'
       and (s.organization_id=${scope.organizationId}
         or (s.publication_kind is null and s.ownership->>'scope'='platform'))
+      ${
+        readKind
+          ? tx`and s.publication_kind is not null and s.organization_id=o.organization_id
+        and s.workspace_id=o.workspace_id and s.ownership is not null`
+          : tx``
+      }
       and (s.legacy_company_asset_id is null or exists(
         select 1 from allrice_company_assets a join allrice_company_asset_publications p
           on p.asset_id=a.id and p.revision_id=r.legacy_company_revision_id
@@ -172,24 +251,35 @@ export async function readReferenceHistorySources(
       ))
     order by s.id,r.id ${lock ? tx`for share of o nowait` : tx``}`
     : [];
-  const currentSources = new Set(
-    (
-      await readDeliverableReferenceRevisions(
-        tx,
-        { ...context, workspaceId: scope.workspaceId },
-        principal,
-        sourceIds,
+  const publishedPolicies = readKind
+    ? await readWorkbenchFilePolicies(tx, principal, [
+        ...new Set(
+          references
+            .filter(({ publication }) => publication)
+            .map(({ object_id }) => object_id),
+        ),
+      ])
+    : undefined;
+  const currentSources = !readKind
+    ? new Set(
+        (
+          await readDeliverableReferenceRevisions(
+            tx,
+            { ...context, workspaceId: scope.workspaceId },
+            principal,
+            sourceIds,
+          )
+        )
+          .filter(({ status }) => status === 'active')
+          .map(({ sourceId }) => sourceId),
       )
-    )
-      .filter(({ status }) => status === 'active')
-      .map(({ sourceId }) => sourceId),
-  );
+    : undefined;
   const referenceById = new Map(references.map((row) => [row.id, row]));
   const readableRefs = new Set(
     references
       .filter(
         (row) =>
-          currentSources.has(row.source_id) &&
+          currentSources?.has(row.source_id) &&
           Object.values(
             projectReferenceReadCapabilities(
               true,
@@ -208,26 +298,49 @@ export async function readReferenceHistorySources(
   return {
     readableRefs,
     material(location: MaterialLocation) {
-      const row = referenceById.get(location.revisionId);
+      const row = referenceById.get(location.revisionId.toLowerCase());
       if (
         !row?.publication ||
-        !currentSources.has(row.source_id) ||
-        (location.sourceId && row.source_id !== location.sourceId) ||
+        (location.sourceId &&
+          row.source_id !== location.sourceId.toLowerCase()) ||
         ('kind' in location &&
           (row.revision !== location.revision ||
             row.checksum !== location.checksum ||
-            (location.digest && row.digest !== location.digest))) ||
+            (location.digest && row.digest !== location.digest)))
+      )
+        return;
+      if (publishedPolicies) {
+        // Explicit original quotes predate, and do not depend on, indexing.
+        const access = publishedPolicies.get(row.object_id);
+        if (
+          !access?.canRead ||
+          access.policy?.reference_source_id !== row.source_id
+        )
+          return;
+      } else if (!currentSources?.has(row.source_id)) return;
+      const readCapabilities = readKind
+        ? referenceReadCapabilities({
+            publication: true,
+            available: true,
+            textReady: false,
+            quoteOriginal: true,
+            definition: row.definition,
+            checksum: row.checksum,
+            sizeBytes: Number(row.size_bytes),
+          })
+        : projectReferenceReadCapabilities(true, true, {
+            ...row,
+            state: states.get(row.id),
+          });
+      if (
         !supportsEmployeeMaterialMention({
           mediaType: row.media_type,
           sizeBytes: Number(row.size_bytes),
-          readCapabilities: projectReferenceReadCapabilities(true, true, {
-            ...row,
-            state: states.get(row.id),
-          }),
+          readCapabilities,
         })
       )
         return;
-      return row;
+      return { ...row, readCapabilities };
     },
   };
 }
@@ -270,7 +383,12 @@ export async function readDEntryMaterialHistory(
       return [];
     }
   });
-  if (!locators.length) return { allows: () => false };
+  const filePins = history.flatMap((proof) => {
+    const mention = readModelDeliverableMention(proof);
+    return mention?.threadId === threadId ? [{ proof, ...mention.pin }] : [];
+  });
+  if (!locators.length && !filePins.length)
+    return { allows: () => false, derivedFiles: [] };
   const principal = await (lock && readLockedPrincipal
     ? readLockedPrincipal()
     : readContentPrincipal(context, tx, lock));
@@ -278,19 +396,27 @@ export async function readDEntryMaterialHistory(
     principal?.userId !== scope.ownerId ||
     principal.organizationId !== scope.organizationId
   )
-    return { allows: () => false };
-  const references = await readReferenceHistorySources(
+    return { allows: () => false, derivedFiles: [] };
+  const derived = await readDerivedMentions(
     tx,
-    context,
-    principal,
     { ...scope, workspaceId: scope.workspaceId },
-    [...new Set(locators.map(({ location }) => location.revisionId))],
-    [],
+    filePins,
     lock,
   );
+  const references = locators.length
+    ? await readReferenceHistorySources(
+        tx,
+        context,
+        principal,
+        { ...scope, workspaceId: scope.workspaceId },
+        [...new Set(locators.map(({ location }) => location.revisionId))],
+        [],
+        lock,
+      )
+    : undefined;
   const retained = new Map(
     locators.flatMap(({ proof, location }) => {
-      const source = references.material(location);
+      const source = references?.material(location);
       return source ? [[JSON.stringify(proof), source.id] as const] : [];
     }),
   );
@@ -307,8 +433,12 @@ export async function readDEntryMaterialHistory(
       : [];
   const expiry = new Map(deadlines.map(({ id, ms }) => [id, started + ms]));
   return {
+    derivedFiles: [...derived.values()],
     allows(proof: ModelSourceHistoryProof) {
-      const id = retained.get(JSON.stringify(proof));
+      const key = JSON.stringify(proof);
+      const file = derived.get(key);
+      if (file) return Date.now() < file.deadline;
+      const id = retained.get(key);
       return (
         id !== undefined && performance.now() < (expiry.get(id) ?? Infinity)
       );

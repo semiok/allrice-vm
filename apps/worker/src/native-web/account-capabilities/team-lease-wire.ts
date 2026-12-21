@@ -21,7 +21,7 @@ export type TeamReturnNotice = { requestId: string; messageId: string };
 export type AccountTeamToolHistory = Pick<
   AccountHistoryClaims,
   'teamSubjects' | 'teamReturns' | 'subagentEpoch'
->;
+> & { returnFileProofIds?: string[]; derivedFileMentions?: string[] };
 
 export function accountTeamToolHistorySchema(z: typeof Zod) {
   return z.strictObject({
@@ -35,6 +35,12 @@ export function accountTeamToolHistorySchema(z: typeof Zod) {
         }),
       )
       .min(1)
+      .optional(),
+    returnFileProofIds: z.array(z.uuid()).min(1).optional(),
+    derivedFileMentions: z
+      .array(z.string().min(1).max(2_048))
+      .min(1)
+      .max(256)
       .optional(),
     subagentEpoch: z.uuid().optional(),
   }) satisfies Zod.ZodType<AccountTeamToolHistory>;

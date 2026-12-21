@@ -19,7 +19,7 @@ import {
   registerDatabaseCloseHook,
   withQueuedDatabaseRead,
 } from './core/client.ts';
-import { DataAccessError } from './data.ts';
+import { DataAccessError } from './data-access-error.ts';
 import {
   dEntryAuthorityChannel,
   dEntryOfficialSkillChange,

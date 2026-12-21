@@ -40,7 +40,6 @@ import type {
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
 import type { EmployeeTeamTaskDock } from './employee-team-display';
-import type { DelegationReader } from './employee-delegation-card';
 import {
   sessionHistoryDenied,
   latestSessionTurn,
@@ -256,7 +255,7 @@ export function bindEmployeeDelegationSidebar(
   read: NonNullable<EmployeeAccountWorkbenchPort['readDelegationTeam']>,
 ) {
   const teams = new WeakMap<EmployeeAccountActiveRoot, SourceTeam>();
-  const directoryReader = port.readDelegation as DelegationReader | undefined;
+  const directoryReader = port.readDelegation;
   // Keep the dispatch receipt across selections in this account document.
   // It carries no session reference, roster data or permission to dispatch.
   const dispatchedStops = new Map<string, DispatchedStop>();

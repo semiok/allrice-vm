@@ -12,6 +12,7 @@ import { Button as WorkbenchButton } from '@allrice/ui/workbench';
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client';
 import {
   DEntryDelegationToolName,
+  type DelegatedArtifactReference,
   UuidSchema,
   type DEntryDelegationStatus,
   type DEntrySelectionInput,
@@ -24,6 +25,12 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { AssistantMarkdown } from '../../../apps/web/app/chatflow/assistant-markdown';
+import {
+  artifactAddress,
+  artifactReviewMs,
+  bindEmployeeDelegatedArtifactPreview,
+  type DelegationArtifactReader,
+} from './employee-delegated-artifact-preview';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
@@ -53,12 +60,7 @@ const definiteRefusals = new Set([
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 const subscribeNothing = () => () => {};
 
-export type DelegationReader = ((
-  id: string,
-  signal: AbortSignal,
-) => Promise<DEntryDelegationStatus>) & {
-  subscribe?: (listener: () => void) => () => void;
-  getSnapshot?: (id: string) => AbortSignal;
+export type DelegationReader = DelegationArtifactReader & {
   holdTarget?(
     target: DEntryDelegationStatus,
     signal: AbortSignal,
@@ -156,6 +158,15 @@ export function bindEmployeeDelegationCard(
     employeeName(target: DEntryDelegationStatus): string | undefined;
   },
 ) {
+  const { selection } = directory;
+  const preview = bindEmployeeDelegatedArtifactPreview(
+    ctx,
+    read,
+    selection,
+    lifetime,
+    (target) => directory.isDenied(target),
+  );
+
   function Receipt({ id, disclosure }: { id: string; disclosure: Disclosure }) {
     const { selection } = directory;
     const owner = useSyncExternalStore(
@@ -174,7 +185,13 @@ export function bindEmployeeDelegationCard(
       read.subscribe ?? subscribeNothing,
       () => read.getSnapshot?.(id),
     );
+    const artifactGrants = useSyncExternalStore(
+      read.subscribe ?? subscribeNothing,
+      () => read.getArtifactsSnapshot?.(id),
+    );
+    const [artifactRevision, refreshArtifacts] = useState(0);
     const [receipt, setReceipt] = useState<{
+      artifactRevision: number;
       status: DEntryDelegationStatus;
       grant?: AbortSignal;
       observation: AbortSignal | undefined;
@@ -213,6 +230,13 @@ export function bindEmployeeDelegationCard(
       canShow(currentReceipt.status)
         ? currentReceipt.status
         : undefined;
+    const mayHaveArtifacts =
+      visible?.state === 'succeeded' &&
+      visible.workspaceId !== owner?.root.target.workspaceId;
+    const watchArtifacts = useRef(false);
+    useEffect(() => {
+      watchArtifacts.current = mayHaveArtifacts && disclosure.expanded;
+    }, [mayHaveArtifacts, disclosure.expanded]);
 
     useEffect(() => {
       if (!owner || observation?.aborted) {
@@ -237,12 +261,49 @@ export function bindEmployeeDelegationCard(
       let retry = 1500;
       let receiptGrant: AbortSignal | undefined;
       let latest: DEntryDelegationStatus | undefined;
+      const publishArtifacts = (
+        references: readonly DelegatedArtifactReference[],
+      ) => preview.publishStatus(id, source, references);
       const clear = () => {
         window.clearTimeout(timer);
+        publishArtifacts([]);
         setReceipt(undefined);
         setFailure({ kind: 'denied', observation });
       };
+      const offWithdrawal = preview.onWithdrawal(id, (withdrawnOwner) => {
+        if (
+          !read.getArtifactsSnapshot &&
+          currentAuthority() &&
+          withdrawnOwner === source
+        )
+          refreshArtifacts((revision) => revision + 1);
+      });
       active.addEventListener('abort', clear, { once: true });
+      const eventSource = ctx.sessions.binding(
+        source.root.target.nativeSessionId as Parameters<
+          typeof ctx.sessions.binding
+        >[0],
+      )?.eventSource;
+      const boundary = () =>
+        eventSource
+          ?.getSnapshot()
+          .entries.findLast(
+            ({ event, type }) =>
+              type === 'event' &&
+              (event.type === 'turn/start' || event.type === 'turn/end'),
+          )?.event.seq;
+      let lastBoundary = boundary();
+      const offEvents = eventSource?.subscribe(() => {
+        const current = boundary();
+        if (current === lastBoundary) return;
+        lastBoundary = current;
+        if (
+          currentAuthority() &&
+          latest?.state === 'succeeded' &&
+          latest.workspaceId !== source.root.target.workspaceId
+        )
+          refreshArtifacts((revision) => revision + 1);
+      });
       const offSelection = selection.subscribe(() => {
         if (
           selection.getSnapshot() !== source ||
@@ -255,6 +316,7 @@ export function bindEmployeeDelegationCard(
         receiptGrant = read.holdTarget?.(latest, active);
         if (receiptGrant)
           setReceipt({
+            artifactRevision,
             status: latest,
             grant: receiptGrant,
             observation,
@@ -264,24 +326,36 @@ export function bindEmployeeDelegationCard(
       async function refresh() {
         if (!currentAuthority()) return;
         try {
+          const startedAt = lastBoundary;
           const current = await read(id, active);
-          if (!currentAuthority() || current.id !== id || receiptGrant?.aborted)
-            return;
+          if (!currentAuthority() || current.id !== id) return;
           if (directory.isDenied(current)) return stop.abort();
           latest = current;
+          if (receiptGrant?.aborted) receiptGrant = undefined;
           receiptGrant = read.holdTarget?.(current, active) ?? receiptGrant;
           setReceipt({
+            artifactRevision,
             status: current,
             grant: receiptGrant,
             observation,
             owner: source,
           });
+          publishArtifacts(current.delegatedArtifacts ?? []);
           setFailure(undefined);
-          retry = 1500;
-          if (terminal.has(current.state)) return;
+          retry = artifactReviewMs;
+          if (terminal.has(current.state) && !watchArtifacts.current) {
+            if (
+              current.state === 'succeeded' &&
+              current.workspaceId !== source.root.target.workspaceId &&
+              startedAt !== lastBoundary
+            )
+              refreshArtifacts((revision) => revision + 1);
+            return;
+          }
         } catch (error) {
           if (!currentAuthority()) return;
           if (sessionHistoryDenied(error)) {
+            publishArtifacts([]);
             latest = undefined;
             setReceipt(undefined);
             setFailure({ kind: 'denied', observation });
@@ -290,17 +364,22 @@ export function bindEmployeeDelegationCard(
           setFailure({ kind: 'temporary', observation });
           retry = Math.min(retry * 2, 15_000);
         }
-        timer = window.setTimeout(refresh, retry);
+        timer = window.setTimeout(() => {
+          if (!latest || !terminal.has(latest.state) || watchArtifacts.current)
+            void refresh();
+        }, retry);
       }
       void refresh();
       return () => {
         off();
+        offEvents?.();
         offSelection();
+        offWithdrawal();
         active.removeEventListener('abort', clear);
         stop.abort();
         window.clearTimeout(timer);
       };
-    }, [id, observation, owner, readerDirectory, selection]);
+    }, [artifactRevision, id, observation, owner, readerDirectory, selection]);
 
     useEffect(() => {
       if (!currentReceipt || visible) return;
@@ -393,7 +472,15 @@ export function bindEmployeeDelegationCard(
         : !visible && issue === 'temporary'
           ? (['暂时无法查看委派', 'warning'] as const)
           : labels[visible?.state ?? 'queued'];
-    const expandable = !!visible?.result;
+    const files = (visible?.delegatedArtifacts ?? []).filter(
+      ({ id }) => !artifactGrants || artifactGrants.has(id),
+    );
+    const artifacts =
+      currentReceipt?.artifactRevision === artifactRevision &&
+      issue !== 'temporary'
+        ? files
+        : [];
+    const expandable = !!visible?.result || files.length > 0;
     return (
       <div className={css.receipt} data-delegation-receipt={id}>
         <DisclosureRow
@@ -401,7 +488,11 @@ export function bindEmployeeDelegationCard(
           title={name ? `${name} · 团队任务` : '团队任务'}
           open={expandable && disclosure.expanded}
           expandable={expandable}
-          onToggle={disclosure.toggle}
+          onToggle={() => {
+            if (!disclosure.expanded && mayHaveArtifacts)
+              refreshArtifacts((revision) => revision + 1);
+            disclosure.toggle();
+          }}
           running={dot === 'ongoing'}
           expandOnRowClick
           keepContentWhenOpen
@@ -429,6 +520,38 @@ export function bindEmployeeDelegationCard(
                 text={visible.result}
                 allowRemoteImages={false}
               />
+            </div>
+          )}
+          {artifacts.length > 0 && (
+            <div className={css.markdown}>
+              {artifacts.map((artifact) => (
+                <Button
+                  key={artifact.id}
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  title={artifact.fileName}
+                  aria-label={`预览 ${artifact.fileName}`}
+                  style={{ maxInlineSize: '100%' }}
+                  onClick={() => {
+                    if (
+                      owner &&
+                      selection.getSnapshot() === owner &&
+                      !owner.signal.aborted &&
+                      !currentReceipt?.grant?.aborted &&
+                      canShow(visible!)
+                    )
+                      ctx.sidebarRight.openResource(
+                        artifactAddress(id, artifact.id),
+                        {
+                          destination: 'sidebar',
+                        },
+                      );
+                  }}
+                >
+                  <span className={css.title}>{artifact.fileName}</span>
+                </Button>
+              ))}
             </div>
           )}
         </DisclosureRow>

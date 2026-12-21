@@ -9,7 +9,7 @@ import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
 import type { Sql, TransactionSql } from 'postgres';
 import { z } from 'zod';
 import { getDatabase } from './core/client.ts';
-import { activeAssignmentPredicate } from './employees/employee-instances.ts';
+import { activeAssignmentPredicate } from './employees/employee-instance-policy.ts';
 const grantSchema = z.strictObject({
   workspaceId: UuidSchema,
   employeeInstanceId: UuidSchema,
@@ -41,11 +41,11 @@ export class TeamTaskPluginConflict extends Error {}
 function settingQuery(
   tx: Store | TransactionSql,
   account: Account,
-  lock: 'share' | false,
+  lock: 'share' | 'share-nowait' | false,
 ) {
   return tx`select value from allrice_settings
     where scope_type='user' and scope_id=${account.personId} and key=${teamTaskPluginSettingKey(account)}
-    ${lock === 'share' ? tx`for share` : tx``}`;
+    ${lock === 'share-nowait' ? tx`for share nowait` : lock === 'share' ? tx`for share` : tx``}`;
 }
 
 function legacyEpoch(state: Setting, employee: Employee) {
@@ -177,12 +177,27 @@ export async function readDEntryTeamEpoch(
   employee: Employee,
   lock = false,
 ) {
-  const [row] = await settingQuery(tx, employee, lock ? 'share' : false);
-  const legacy = legacyEpoch(
-    LegacyTeamTaskSettingSchema.safeParse(row?.value).data ?? uninstalled,
-    employee,
+  return (await readDEntryTeamEpochs(tx, employee, lock)).epoch(employee);
+}
+
+export async function readDEntryTeamEpochs(
+  tx: TransactionSql | Sql,
+  account: Account,
+  lock: boolean,
+  nowait = false,
+) {
+  const [row] = await settingQuery(
+    tx,
+    account,
+    lock ? (nowait ? 'share-nowait' : 'share') : false,
   );
-  return legacy ?? builtInEpoch(employee);
+  const state =
+    LegacyTeamTaskSettingSchema.safeParse(row?.value).data ?? uninstalled;
+  return {
+    epoch: (employee: Employee) =>
+      legacyEpoch(state, employee) ?? builtInEpoch(employee),
+    legacy: (employee: Employee) => legacyEpoch(state, employee),
+  };
 }
 
 export async function matchesDEntryTeamAuthorization(

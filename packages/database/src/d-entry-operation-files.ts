@@ -2,9 +2,11 @@ import {
   decodeEmployeeFileMention,
   StorageObjectSchema,
   type DEntryEmployeeSessionBinding,
+  type ModelSourceHistoryProof,
+  type RequestContext,
   UuidSchema,
 } from '@allrice/contracts';
-import type { TransactionSql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
 import { vocationalInputSource } from './d-entry-vocational-input.ts';
 import {
   withDEntryDataAction,
@@ -13,6 +15,29 @@ import {
 import type { DEntryToolOperationClaim } from './d-entry-tool-operation-claim.ts';
 import { RuntimePolicyError } from './runtime-policy-digest.ts';
 import { z } from 'zod';
+import { isDeepStrictEqual } from 'node:util';
+import {
+  lockDEntryDerivedFiles,
+  readDEntryDelegatedArtifacts,
+} from './d-entry-file-lineage.ts';
+import { readDEntryMaterialHistory } from './d-entry-material-history.ts';
+import {
+  dEntryDerivedExportObject,
+  privateStorageObjectPredicate,
+  returnFileSource,
+} from './d-entry-file-protection.ts';
+import { DataAccessError } from './data-access-error.ts';
+
+export {
+  lockDEntryDerivedFiles,
+  mergeDEntryDerivedFileLineage,
+  pinDEntryReturnFileProofValidity,
+  readDEntryDerivedFileAuthorities,
+  readDEntryReturnFileProofBatch,
+  readDEntryReturnFileProofs,
+  readDEntryReturnFileProofValidity,
+  recordDEntryDerivedFileLineage,
+} from './d-entry-file-lineage.ts';
 
 const queuedContent = z.object({
   request: z.object({
@@ -43,8 +68,10 @@ async function readRunInputSource(
   // A disclosed member's published delivery is useable in the return only
   // within this workspace. The Team authority has pinned these roots.
   if (teamReturn?.memberIds.length) {
-    const [member] = await tx<{ thread_id: string; run_id: string }[]>`
-      select q.thread_id,q.id as run_id from allrice_d_entry_task_queue q
+    const [member] = await tx<
+      { thread_id: string; run_id: string; version_id: string }[]
+    >`
+      select q.thread_id,q.id as run_id,v.id as version_id from allrice_d_entry_task_queue q
       join allrice_workbench_artifacts a on a.run_id=q.id
         and a.organization_id=q.organization_id and a.workspace_id=q.workspace_id and a.owner_id=q.person_id
       join allrice_deliverable_versions v on v.id=a.version_id and v.session_id=q.thread_id
@@ -66,19 +93,25 @@ async function readRunInputSource(
         ),
         threadId: member.thread_id,
         artifactRunId: member.run_id,
+        versionId: member.version_id,
       };
   }
   const object = await readDEntryOperationInputFile(tx, session, input);
   const [output] = await tx<
-    { run_id: string }[]
-  >`select a.run_id from allrice_workbench_artifacts a
+    { run_id: string; version_id: string }[]
+  >`select a.run_id,v.id as version_id from allrice_workbench_artifacts a
     join allrice_deliverable_versions v on v.id=a.version_id and v.session_id=${session.threadId}
       and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id and v.owner_id=a.owner_id
     where a.run_id=any(${[runId, inputRunId]}::uuid[]) and a.organization_id=${session.organizationId}
       and a.workspace_id=${session.workspaceId} and a.owner_id=${session.personId}
       and v.object_id=${object.id} for share of a,v`;
   if (output)
-    return { object, threadId: session.threadId, artifactRunId: output.run_id };
+    return {
+      object,
+      threadId: session.threadId,
+      artifactRunId: output.run_id,
+      versionId: output.version_id,
+    };
   const [task] = await tx<
     { input: unknown; native_message_id: string | null }[]
   >`select input,native_message_id from allrice_d_entry_task_queue
@@ -125,17 +158,218 @@ async function readRunInputSource(
   return { object, threadId: session.threadId, artifactRunId: null };
 }
 
-const returnFileSource = {
-  source: 'dsh-native-tool-operation-v1',
-  kind: 'return-document',
-} as const;
+/** Only the governed Team document tool may use an address from the relay.
+ * The legacy UUID parameter remains the wire slot for both input types. */
+export async function readDEntryVocationalDocumentFile(
+  tx: TransactionSql,
+  runId: string,
+  claim: Pick<
+    DEntryToolOperationClaim,
+    'session' | 'taskId' | 'taskClaimId' | 'teamReturn' | 'loginSessionId'
+  >,
+  input: { objectId: string; checksum?: string },
+) {
+  try {
+    return {
+      ...(await readRunInputSource(tx, runId, claim, input)),
+      delegated: undefined,
+    };
+  } catch (error) {
+    if (
+      !(error instanceof RuntimePolicyError) ||
+      error.code !== 'cloud_input_not_authorized' ||
+      !claim.teamReturn ||
+      claim.session.parentNativeSessionId !== null
+    )
+      throw error;
+    const [artifact] = await readDEntryDelegatedArtifacts(
+      tx,
+      claim.session,
+      { referenceIds: [UuidSchema.parse(input.objectId)] },
+      { loginSessionId: claim.loginSessionId, lock: true },
+    );
+    if (!artifact) throw error;
+    const { evidence, object } = artifact;
+    if (
+      artifact.returnTaskId !== claim.taskId ||
+      evidence.issuerRunId !== claim.teamReturn.issuer.runId ||
+      evidence.grantEpoch !== claim.teamReturn.authorization.grantEpoch ||
+      !claim.teamReturn.memberIds.includes(evidence.memberTaskId) ||
+      (input.checksum !== undefined && input.checksum !== object.checksum)
+    )
+      throw error;
+    return {
+      object,
+      threadId: evidence.sourceThreadId,
+      artifactRunId: evidence.artifactRunId,
+      versionId: evidence.versionId,
+      delegated: artifact,
+    };
+  }
+}
+
+/** Bind a model-quoted protected output to the exact Office witness. The
+ * predecessor was already resolved against the receiving root's private files. */
+export async function recordDEntryDerivedFileMentions(
+  tx: TransactionSql,
+  session: DEntryEmployeeSessionBinding,
+  runId: string,
+  witnessId: string,
+  files: readonly {
+    objectId: string;
+    checksum: string;
+    fileThreadId: string;
+  }[],
+) {
+  if (!files.length) return [];
+  const payloads = [
+    ...new Map(files.map((file) => [file.objectId, file])).values(),
+  ].map(({ objectId, checksum, fileThreadId }) => ({
+    ...returnFileSource,
+    ownerId: session.personId,
+    threadId: session.threadId,
+    nativeSessionId: session.nativeSessionId,
+    sourceWorkspaceId: session.workspaceId,
+    objectId,
+    checksum,
+    fileThreadId,
+    witnessId,
+  }));
+  const existing = await tx<{ id: string; payload: unknown }[]>`
+    select id,payload from allrice_run_events where run_id=${runId}
+      and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
+      and event_type='harness.native' and payload @> ${tx.json({
+        ...returnFileSource,
+        ownerId: session.personId,
+        threadId: session.threadId,
+        nativeSessionId: session.nativeSessionId,
+        witnessId,
+      })}
+    order by id`;
+  if (existing.length) {
+    if (
+      existing.length !== payloads.length ||
+      payloads.some(
+        (payload) =>
+          !existing.some((row) => isDeepStrictEqual(row.payload, payload)),
+      )
+    )
+      throw new DataAccessError('authorization_denied');
+    return existing.map(({ id }) => id);
+  }
+  const rows = await tx<{ id: string }[]>`
+    insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
+    select ${session.organizationId},${session.workspaceId},${runId},
+      existing.last_seq+source.ordinality,'harness.native',source.payload
+    from jsonb_array_elements(${tx.json(payloads)}::jsonb) with ordinality as source(payload,ordinality)
+    cross join (select coalesce(max(sequence),-1) as last_seq from allrice_run_events where run_id=${runId}) existing
+    returning id`;
+  return rows.map(({ id }) => id);
+}
+
+async function lockDEntryFileWitnessRun(
+  tx: TransactionSql,
+  session: DEntryEmployeeSessionBinding,
+  runId: string,
+  refuse: () => never,
+) {
+  const [writer] = await tx`select id from allrice_runs where id=${runId}
+    and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
+    and owner_id=${session.personId} and state='running' for no key update nowait`;
+  if (!writer) refuse();
+}
+
+export async function recordDEntryOfficeResultProof(
+  sql: Sql,
+  input: {
+    session: DEntryEmployeeSessionBinding;
+    runId: string;
+    witnessId: string;
+    published: { versionId: string; objectId: string; checksum: string };
+    signal: AbortSignal;
+  },
+  authorize: (tx: TransactionSql) => Promise<unknown>,
+  refuse: () => never,
+) {
+  const { session, runId, witnessId, published, signal } = input;
+  return sql.begin(async (tx) => {
+    await tx`set local lock_timeout = '1500ms'`;
+    await authorize(tx);
+    await lockDEntryFileWitnessRun(tx, session, runId, refuse);
+    const [version] = await tx<{ fileThreadId: string }[]>`
+      select v.session_id as "fileThreadId" from allrice_deliverable_versions v
+      join allrice_storage_objects o on o.id=v.object_id
+        and o.organization_id=v.organization_id and o.workspace_id=v.workspace_id
+        and o.owner_id=v.owner_id and o.immutable and o.checksum=${published.checksum}
+        and o.state='ready' and o.deleted_at is null
+        and (o.retention_until is null or o.retention_until>clock_timestamp())
+      where v.id=${published.versionId} and o.id=${published.objectId}
+        and v.organization_id=${session.organizationId} and v.workspace_id=${session.workspaceId}
+        and v.owner_id=${session.personId} and v.platform_test_run_id is null
+      for share of v,o nowait`;
+    if (!version) return refuse();
+    const lineage = (
+      await lockDEntryDerivedFiles(
+        tx,
+        session,
+        [published.objectId],
+        true,
+        refuse,
+      )
+    ).get(published.objectId);
+    if (!lineage) return;
+    const [proof] = await recordDEntryDerivedFileMentions(
+      tx,
+      session,
+      runId,
+      witnessId,
+      [{ ...published, ...version }],
+    );
+    lineage.assertCurrent();
+    signal.throwIfAborted();
+    if (!proof) return refuse();
+    return proof;
+  });
+}
+
+export async function recordDEntryDelegationFileProofs(
+  tx: TransactionSql,
+  input: {
+    context: RequestContext;
+    session: DEntryEmployeeSessionBinding;
+    runId: string;
+    witnessId: string;
+    quotes: readonly ModelSourceHistoryProof[];
+  },
+  refuse: () => never,
+) {
+  const { context, session, runId, witnessId, quotes } = input;
+  await lockDEntryFileWitnessRun(tx, session, runId, refuse);
+  const sources = await readDEntryMaterialHistory(
+    tx,
+    context,
+    session.threadId,
+    quotes,
+    true,
+  );
+  if (!quotes.every(sources.allows)) return refuse();
+  const ids = await recordDEntryDerivedFileMentions(
+    tx,
+    session,
+    runId,
+    witnessId,
+    sources.derivedFiles,
+  );
+  if (!ids.length || !quotes.every(sources.allows)) return refuse();
+  return ids;
+}
 
 /** Register the exact file backing a delivered result on the authorized Run.
  * The model receives an opaque history pin rather than another file authority. */
 export function recordDEntryReturnFileProof(
   tx: TransactionSql,
   action: DEntryDataAction,
-  input: { objectId: string; checksum: string },
+  input: { objectId: string; checksum?: string; delegatedReference?: true },
 ) {
   const { runId, claim } = action;
   if (!claim.teamReturn)
@@ -147,7 +381,14 @@ export function recordDEntryReturnFileProof(
     action,
     'workspace.document.read',
     async () => {
-      const source = await readRunInputSource(tx, runId, claim, input);
+      const source = await readDEntryVocationalDocumentFile(
+        tx,
+        runId,
+        claim,
+        input,
+      );
+      if (Boolean(source.delegated) !== Boolean(input.delegatedReference))
+        throw new RuntimePolicyError('cloud_input_not_authorized');
       const [receipt] = await tx<{ id: string }[]>`
       insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
       select ${organizationId},${workspaceId},${runId},coalesce(max(sequence)+1,0),'harness.native',
@@ -159,7 +400,13 @@ export function recordDEntryReturnFileProof(
           objectId: source.object.id,
           checksum: source.object.checksum,
           fileThreadId: source.threadId,
+          sourceWorkspaceId: source.object.workspaceId,
           artifactRunId: source.artifactRunId,
+          ...('versionId' in source && { versionId: source.versionId }),
+          ...(source.delegated && {
+            referenceId: source.delegated.reference.id,
+            delegated: source.delegated.evidence,
+          }),
           witnessId: claim.witnessId,
         })}
       from allrice_run_events where run_id=${runId} returning id`;
@@ -167,63 +414,6 @@ export function recordDEntryReturnFileProof(
     },
     true,
   );
-}
-
-/** Check the exact backing relation and immutable object in one batch.
- * Team and skill lineage are checked independently by their existing fences. */
-export async function readDEntryReturnFileProofs(
-  tx: TransactionSql,
-  session: DEntryEmployeeSessionBinding,
-  ids: readonly string[],
-  lock = false,
-) {
-  if (!ids.length || session.parentNativeSessionId !== null) return [];
-  const rows = await tx<{ id: string }[]>`
-    with proofs as materialized (
-      select event.id,event.organization_id,event.workspace_id,event.payload
-      from allrice_run_events event
-      where event.id=any(${[...ids]}::uuid[])
-        and event.organization_id=${session.organizationId} and event.workspace_id=${session.workspaceId}
-        and event.event_type='harness.native'
-        and event.payload @> ${tx.json({
-          ...returnFileSource,
-          ownerId: session.personId,
-          threadId: session.threadId,
-          nativeSessionId: session.nativeSessionId,
-        })}
-    )
-    select event.id from proofs event
-    join allrice_storage_objects o on o.id=(event.payload->>'objectId')::uuid
-      and o.organization_id=event.organization_id and o.workspace_id=event.workspace_id
-      and o.owner_id=${session.personId} and o.checksum=event.payload->>'checksum'
-      and o.state='ready' and o.deleted_at is null and o.immutable
-      and (o.retention_until is null or o.retention_until>clock_timestamp())
-    join allrice_chat_sessions s on s.id=(event.payload->>'fileThreadId')::uuid
-      and s.organization_id=o.organization_id and s.workspace_id=o.workspace_id
-      and s.owner_id=o.owner_id and s.archived_at is null and s.execution_generation='4.0'
-    where (
-        (event.payload->>'artifactRunId' is null and o.category='uploads' and exists (
-          select 1 from allrice_file_references f where f.object_id=o.id and f.session_id=s.id
-            and f.organization_id=o.organization_id and f.workspace_id=o.workspace_id and f.owner_id=o.owner_id
-          ${lock ? tx`for share of f` : tx``}))
-        or exists (
-          select 1 from allrice_deliverable_versions v
-          where v.object_id=o.id and v.session_id=s.id and v.owner_id=o.owner_id
-            and v.organization_id=o.organization_id and v.workspace_id=o.workspace_id
-            and v.platform_test_run_id is null
-            and (event.payload->>'artifactRunId' is null or exists (
-              select 1 from allrice_workbench_artifacts a where a.version_id=v.id
-                and a.run_id=(event.payload->>'artifactRunId')::uuid
-                and a.organization_id=o.organization_id and a.workspace_id=o.workspace_id and a.owner_id=o.owner_id
-              ${lock ? tx`for share of a` : tx``}))
-          ${lock ? tx`for share of v` : tx``})
-      )
-      and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
-      and not exists(select 1 from allrice_knowledge_revisions r where r.file_object_id=o.id)
-      and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
-      and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
-    order by o.id,event.id ${lock ? tx`for share of o,s` : tx``}`;
-  return rows.map(({ id }) => id);
 }
 
 /** Cloud input objects must belong to the admitted thread. A private object
@@ -247,9 +437,11 @@ export async function readDEntryOperationInputFile(
       checksum: string;
       retention_until: Date | null;
       immutable: boolean;
+      derived: boolean;
     }[]
   >`
-    select o.id,o.object_key,o.media_type,o.size_bytes,o.checksum,o.retention_until,o.immutable
+    select o.id,o.object_key,o.media_type,o.size_bytes,o.checksum,o.retention_until,o.immutable,
+      ${dEntryDerivedExportObject(tx, tx`o.id`)} as derived
     from allrice_storage_objects o
     join allrice_chat_sessions s on s.id=${scope.threadId}
       and s.organization_id=o.organization_id and s.workspace_id=o.workspace_id
@@ -272,12 +464,13 @@ export async function readDEntryOperationInputFile(
             and v.platform_test_run_id is null for share
         )
       )
-      and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
-      and not exists(select 1 from allrice_knowledge_revisions r where r.file_object_id=o.id)
-      and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
-      and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
+      and ${privateStorageObjectPredicate(tx, tx`o.id`)}
     for share of o,s`;
   if (!row) throw new RuntimePolicyError('cloud_input_not_authorized');
+  if (row.derived)
+    await lockDEntryDerivedFiles(tx, scope, [row.id], true, () => {
+      throw new RuntimePolicyError('cloud_input_not_authorized');
+    });
   return StorageObjectSchema.parse({
     id: row.id,
     organizationId: scope.organizationId,

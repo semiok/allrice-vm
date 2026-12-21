@@ -1122,7 +1122,7 @@ export function createDEntryAccountWorkbenchHandlers(
         write:
           | (() => void)
           | {
-              kind: 'catalog' | 'history';
+              kind: 'catalog' | 'history' | 'delegation';
               write(proof: DEntryAccountPublication): void;
             },
         bodySources?: DEntryAccountPublicationSource[],
@@ -1137,8 +1137,8 @@ export function createDEntryAccountWorkbenchHandlers(
           () => {
             if (response.destroyed || response.writableEnded)
               throw accountWorkbenchClientDisconnected;
-            // The exact sources of a native catalog can exceed HTTP header
-            // limits. Web consumes the proof before forwarding the native frame.
+            // Catalog and delegated file proofs can exceed HTTP header limits.
+            // Web rechecks the proof before releasing the response.
             if (typeof write !== 'function') {
               response.setHeader(accountPublicationHeader, write.kind);
               write.write(proof);
@@ -1193,7 +1193,7 @@ export function createDEntryAccountWorkbenchHandlers(
         write:
           | (() => void)
           | {
-              kind: 'catalog' | 'history';
+              kind: 'catalog' | 'history' | 'delegation';
               write(proof: DEntryAccountPublication): void;
             },
         sources: DEntryAccountPublicationSource[] | undefined = undefined,
@@ -1240,17 +1240,32 @@ export function createDEntryAccountWorkbenchHandlers(
           bodySources?: DEntryAccountPublicationSource[];
           navigation?: DEntryAccountPublication['navigation'];
           assertLive?: () => void;
+          receiptKind?: 'delegation';
         } = {},
       ) {
+        const { receiptKind } = options;
         const body = JSON.stringify(value);
+        function write(body: string) {
+          options.assertLive?.();
+          writeJson(response, body, options.status ?? 200);
+        }
         await publishBody(
           login,
           accountId,
           delivery,
-          () => {
-            options.assertLive?.();
-            writeJson(response, body, options.status ?? 200);
-          },
+          receiptKind
+            ? {
+                kind: receiptKind,
+                write: (publication) =>
+                  write(
+                    '{"publication":' +
+                      JSON.stringify(publication) +
+                      ',"frame":' +
+                      body +
+                      '}',
+                  ),
+              }
+            : () => write(body),
           options.sources,
           options.bodySources,
           options.navigation,
@@ -1821,6 +1836,10 @@ export function createDEntryAccountWorkbenchHandlers(
             capture.delegationTeam = result.authority.delegationTeam;
           await publishJson(login, accountId, active, result.body, {
             ...result.authority,
+            ...(result.authority.sources.some(
+              ({ delegatedArtifactIds, returnFileProofIds }) =>
+                delegatedArtifactIds?.length || returnFileProofIds?.length,
+            ) && { receiptKind: 'delegation' }),
             assertLive: result.assertCurrent,
           });
         }

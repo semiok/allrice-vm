@@ -339,7 +339,14 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
         source: root,
         budget: expect.objectContaining({ start: expect.any(Function) }),
       });
+      const beforeCatalog = invokePage.mock.calls.length;
+      invokePage.mockRejectedValueOnce(Error('PRINCIPAL_JOIN_UNKNOWN'));
       const initialCatalog = await catalog();
+      expect(
+        invokePage.mock.calls
+          .slice(beforeCatalog)
+          .map(([call]) => call.endpoint),
+      ).toEqual(['session/list', 'session/list']);
       expect(accountResponseGuard.has(initialCatalog)).toBe(cross);
       expect(await publish(initialCatalog)).toMatchObject({
         result: { value: { items: [...allowedRows.slice(0, 2), child] } },
@@ -1381,6 +1388,47 @@ describe('account browser directory', () => {
         allowed,
       ),
     ).toBeUndefined();
+  });
+
+  it('keeps catalog titles only when the business directory confirms the same title', () => {
+    const id = root.nativeSessionId;
+    const directory = {
+      ...allowed,
+      titles: new Map([[id, 'Renamed in account']]),
+    };
+    const readTitle = (title: string) =>
+      projectAccountCatalog(
+        'session/list',
+        {
+          items: [
+            {
+              sessionId: id,
+              projections: { kind: 'sequenced', asOfSeq: 3, values: { title } },
+            },
+          ],
+        },
+        directory,
+      );
+    expect(readTitle('Renamed in account')).toEqual({
+      items: [
+        {
+          sessionId: id,
+          projections: {
+            kind: 'sequenced',
+            asOfSeq: 3,
+            values: { title: 'Renamed in account' },
+          },
+        },
+      ],
+    });
+    expect(readTitle('Protected fallback')).toEqual({
+      items: [
+        {
+          sessionId: id,
+          projections: { kind: 'sequenced', asOfSeq: 3, values: {} },
+        },
+      ],
+    });
   });
 
   it('retains native model history while managed roots use the Worker selection', () => {

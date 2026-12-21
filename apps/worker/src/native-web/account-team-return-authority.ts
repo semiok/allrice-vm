@@ -12,6 +12,9 @@ import {
   DEntryA2WriteFrozenError,
   lockDEntryTeamEmployees,
   readDEntryTeamReturns,
+  readDEntryDelegatedArtifactOffer,
+  readDEntryReturnFileProofValidity,
+  requireDEntryDelegatedArtifacts,
   pinDEntryHistoricalTeamAuthority,
   type DEntryTaskClaim,
   type DEntryTeamReturn,
@@ -71,7 +74,9 @@ const teamReturnReport = z.union([
     employee: z.string().min(1),
     status: z.enum(['succeeded', 'failed', 'cancelled']),
     task: z.string().nullable(),
+    threadId: z.uuid().optional(),
     result: z.string().nullable(),
+    delegatedArtifactIds: z.array(z.uuid()).min(1).optional(),
   }),
   z.object({ status: z.literal('unavailable') }),
 ]);
@@ -209,6 +214,7 @@ export async function assertAccountTeamReturn(
   preference?: VerifiedTeamReturnPreference,
   allowRedaction = false,
   lockedDelivery?: DEntryTeamReturn,
+  pinFileSources?: (assertCurrent: () => void) => void,
 ) {
   if (task.input.teamReturnToLead !== true) return;
   const denied = () => new DataAccessError('authorization_denied');
@@ -286,12 +292,30 @@ export async function assertAccountTeamReturn(
       throw denied();
     return member;
   });
+  const reportText = (
+    task.input.request as
+      | {
+          content?: { text?: string }[];
+        }
+      | undefined
+  )?.content?.[0]?.text;
+  const reports =
+    // r1-exempt(own-text): The Host writes this fixed marker when it seals a Team return.
+    !allowRedaction && reportText?.startsWith(teamReturnInstruction + '\n')
+      ? readTeamReturnReport(task).reports
+      : undefined;
+  const pinsRecipient = reports?.some(
+    (item) => 'delegationId' in item && item.delegatedArtifactIds?.length,
+  );
   // Freeze writers can lock each member's own deployment independently
   // from the lead, task and thread. Pin all members in deterministic sorted order.
   const lockedEmployees = await lockCurrentTeamEmployees(
     tx,
     host,
-    selectedMembers.map((member) => member.employeeInstanceId),
+    [
+      ...selectedMembers.map((member) => member.employeeInstanceId),
+      ...(pinsRecipient ? [binding.employeeInstanceId] : []),
+    ],
     signal,
     allowRedaction,
   );
@@ -300,7 +324,7 @@ export async function assertAccountTeamReturn(
       ? [member.id]
       : [],
   );
-  const authorized = await assertDEntryTeamReturnDisclosures(
+  const currentMembers = await assertDEntryTeamReturnDisclosures(
     tx,
     host,
     delivery,
@@ -308,8 +332,99 @@ export async function assertAccountTeamReturn(
     signal,
     true,
   );
+  const currentIds = new Set(currentMembers);
+  const fileDeadlines = new Map(
+    (
+      await readDEntryReturnFileProofValidity(
+        tx,
+        binding,
+        [
+          ...new Set(
+            selectedMembers.flatMap((member) =>
+              currentIds.has(member.id)
+                ? (member.returnFileProofIds ?? [])
+                : [],
+            ),
+          ),
+        ],
+        true,
+      )
+    ).map(({ id, deadline }) => [id, deadline]),
+  );
+  const now = Date.now();
+  let fileDeadline = Infinity;
+  const authorized = currentMembers.filter((id) => {
+    const deadline = Math.min(
+      ...(membersById.get(id)?.returnFileProofIds ?? []).map(
+        (proof) => fileDeadlines.get(proof) ?? -Infinity,
+      ),
+    );
+    if (now >= deadline) return false;
+    fileDeadline = Math.min(fileDeadline, deadline);
+    return true;
+  });
   if (!allowRedaction && authorized.length !== memberIds.length)
     throw new AccountTeamReturnRevoked();
+  if (reports) {
+    const allowed = new Set(authorized);
+    const ids = reports.flatMap((report) =>
+      'delegationId' in report && allowed.has(report.delegationId)
+        ? (report.delegatedArtifactIds ?? [])
+        : [],
+    );
+    if (ids.length) {
+      const artifacts = await requireDEntryDelegatedArtifacts(
+        tx,
+        binding,
+        ids,
+        {
+          loginSessionId: delivery.loginSessionId,
+          lock: true,
+          signal,
+          pinnedEmployees: new Map(
+            [...lockedEmployees].map(([id, workspaceId]) => [
+              id,
+              { workspaceId },
+            ]),
+          ),
+        },
+      ).catch((error: unknown) => {
+        if (
+          error instanceof DataAccessError &&
+          error.code === 'authorization_denied'
+        )
+          throw new AccountTeamReturnRevoked();
+        throw error;
+      });
+      const byId = new Map(
+        artifacts.map(({ reference, evidence, returnTaskId }) => [
+          reference.id,
+          { evidence, returnTaskId },
+        ]),
+      );
+      for (const { deadline } of artifacts)
+        fileDeadline = Math.min(fileDeadline, deadline);
+      for (const report of reports) {
+        if (!('delegationId' in report) || !allowed.has(report.delegationId))
+          continue;
+        for (const id of report.delegatedArtifactIds ?? []) {
+          const source = byId.get(id);
+          if (
+            !source ||
+            source.returnTaskId !== task.id ||
+            source.evidence.issuerRunId !== delivery.runId ||
+            source.evidence.memberTaskId !== report.delegationId
+          )
+            throw new AccountTeamReturnRevoked();
+        }
+      }
+    }
+  }
+  const assertFileSources = () => {
+    if (Date.now() >= fileDeadline) throw new AccountTeamReturnRevoked();
+  };
+  assertFileSources();
+  if (fileDeadline !== Infinity) pinFileSources?.(assertFileSources);
   signal.throwIfAborted();
   return authorized;
 }
@@ -449,15 +564,20 @@ export async function lockAccountTeamHistory(
   for (const id of uniqueSubjects)
     if (!activeSubjects.has(id)) recordRevocation('subjects', id);
 
-  const deadlines: { runId: string; deadline: number }[] = [];
+  const deadlines: { runId: string; deadline: number; fileDeadline: number }[] =
+    [];
   const historyLogins = new Set<string>();
   for (const report of reports) {
     if (frozen.has(report)) continue;
     const authority = authorized.get(report);
     if (!authority) recordRevocation('returns', report.runId);
     else {
-      if (currentLoginDeadline === undefined)
-        deadlines.push({ runId: report.runId, deadline: authority.deadline });
+      deadlines.push({
+        runId: report.runId,
+        deadline:
+          currentLoginDeadline === undefined ? authority.deadline : Infinity,
+        fileDeadline: authority.fileDeadline,
+      });
       historyLogins.add(authority.loginSessionId);
     }
   }
@@ -475,16 +595,25 @@ export async function lockAccountTeamHistory(
       deny,
     );
   }
-  return () => {
+  const assertCurrent = () => {
     const now = performance.now();
+    const wallTime = Date.now();
     if (transactionDeadline !== undefined && now >= transactionDeadline)
       return deny();
     if (currentLoginDeadline !== undefined && now >= currentLoginDeadline)
       return deny();
-    for (const { runId, deadline } of deadlines)
-      if (now >= deadline) recordRevocation('returns', runId);
+    for (const { runId, deadline, fileDeadline } of deadlines)
+      if (now >= deadline || wallTime >= fileDeadline)
+        recordRevocation('returns', runId);
     if (rejected) return deny();
   };
+  return Object.assign(assertCurrent, {
+    fileProofIds: [
+      ...new Set(
+        [...authorized.values()].flatMap(({ fileProofIds }) => fileProofIds),
+      ),
+    ].sort(),
+  });
 }
 
 /** Commit this preparation before offering the native message. Resume and
@@ -577,6 +706,11 @@ export function readAccountTeamReturnModelText(task: DEntryTaskClaim) {
     const details = [];
     if (item.task) details.push('任务：' + item.task);
     details.push(item.result ? '结果：' + item.result : '暂无可读结果。');
+    if (item.delegatedArtifactIds?.length)
+      details.push(
+        '交付物只读引用（需要正文时，把引用 ID 传给 workspace.document.read 的 objectId；新建成果时不要把引用用作父版本）：' +
+          item.delegatedArtifactIds.join('、'),
+      );
     return [
       name + ' · ' + teamReturnState[item.status],
       ...details.flatMap((line) =>
@@ -611,9 +745,58 @@ async function sealAccountTeamReturn(
   if (!authorized) return;
   if (task.attempt?.operation !== 'dispatch')
     throw new DataAccessError('authorization_denied');
-  readTeamReturnReport(task);
+  const report = readTeamReturnReport(task);
+  const disclosed = new Set(authorized);
+  const ids = report.reports.flatMap((member) =>
+    'delegationId' in member && disclosed.has(member.delegationId)
+      ? (member.delegatedArtifactIds ?? [])
+      : [],
+  );
+  const artifacts = ids.length
+    ? await readDEntryDelegatedArtifactOffer(
+        tx,
+        binding,
+        ids,
+        {
+          taskId: task.id,
+          claimId: task.claimId,
+          generation: host.generation,
+          attemptId: task.attempt.attemptId,
+          memberIds: authorized,
+        },
+        { loginSessionId: task.loginSessionId ?? undefined, signal },
+      )
+    : [];
+  const current = new Map(
+    artifacts.map(({ reference, evidence }) => [
+      reference.id,
+      evidence.memberTaskId,
+    ]),
+  );
+  const reports = report.reports.map((member) => {
+    if (!('delegationId' in member) || !member.delegatedArtifactIds)
+      return member;
+    const { delegatedArtifactIds, ...details } = member;
+    const visible = delegatedArtifactIds.filter(
+      (id) =>
+        disclosed.has(member.delegationId) &&
+        current.get(id) === member.delegationId,
+    );
+    return {
+      ...details,
+      ...(visible.length && { delegatedArtifactIds: visible }),
+    };
+  });
+  const reportText = isDeepStrictEqual(reports, report.reports)
+    ? undefined
+    : teamReturnInstruction + '\n' + JSON.stringify({ ...report, reports });
+  const sealed = tx`jsonb_set(input, '{teamReturnDisclosedMemberIds}', ${tx.json(authorized)}::jsonb)`;
   const [updated] = await tx`update allrice_d_entry_task_queue
-    set input=jsonb_set(input, '{teamReturnDisclosedMemberIds}', ${tx.json(authorized)}::jsonb)
+    set input=${
+      reportText
+        ? tx`jsonb_set(${sealed}, '{request,content,0,text}', to_jsonb(${reportText}::text))`
+        : sealed
+    }
     where id=${task.id} and person_id=${host.personId}
       and organization_id=${host.organizationId} and vm_id=${host.vmId}
       and native_session_id=${binding.nativeSessionId} and claim_generation=${host.generation}

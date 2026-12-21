@@ -35,6 +35,7 @@ import type {} from '@deepseek-ai/dsh-user-approval';
 import type { z as Zod } from 'zod';
 import { DEntryDelegationToolName } from '../account-delegation-wire.js';
 import {
+  dEntryDelegatedFilePromptProof,
   dEntryModelDisclosureProofSchema,
   dEntryModelProjectionKeys,
   isDEntryModelProjectionKey,
@@ -61,6 +62,7 @@ import {
   accountHistoryRecord,
   brandMediaHistoryKey,
   brandMediaResultSources,
+  derivedFileLocator,
   hasHistoricalBrandProof,
   fileInputs,
   isEmployeeMaterialHistoryCandidate,
@@ -402,16 +404,23 @@ function historyIndex(
         : undefined,
     );
   }
-  function rememberAdoptedMaterial(message: UserMessage) {
+  function rememberAdoptedMaterial(message: UserMessage, scheduled: boolean) {
     if (legacyTurnMaterial === unconfirmed) return;
     // The native loop writes user/message after claiming the input for this
     // turn. Older dispatch records may omit the material it could read.
-    const locators = fileInputs(message.content, false, true);
-    if (!locators) {
+    const locators = fileInputs(message.content, scheduled, true);
+    if (!locators && scheduled) return;
+    if (
+      !locators ||
+      locators.some(
+        (pin) => pin.kind === 'quote' && derivedFileLocator(pin.encoded),
+      )
+    ) {
       legacyTurnMaterial = unconfirmed;
       rememberStepProof();
       return;
     }
+    if (scheduled) return;
     const previous = adoptedMaterial.size;
     for (const pin of locators) {
       if (!isEmployeeMaterialHistoryCandidate([pin])) continue;
@@ -512,6 +521,8 @@ function historyIndex(
     message: UserMessage,
   ): AttemptEvidence | undefined {
     const { source } = message;
+    const forwarded = dEntryDelegatedFilePromptProof(source);
+    if (forwarded) return { evidence: [{ returnFileProofIds: [forwarded] }] };
     if (isRetainedSessionReference(source)) return { evidence: unconfirmed };
     if (source.kind === 'user-question-reply') {
       const ask = questionCalls.get(source.callId);
@@ -560,6 +571,7 @@ function historyIndex(
     }
     remember(seq, proof, logins);
   }
+  const titles: { seq: number; protected: boolean }[] = [];
   function originAt(
     key: DEntryModelProjectionKey,
     item: Record<string, unknown>,
@@ -568,6 +580,8 @@ function historyIndex(
     occurrence: number,
   ): readonly number[] {
     switch (key) {
+      case 'title':
+        return [];
       case 'todos': {
         const latest = todos.findLast((write) => write.seq <= cut);
         return latest?.written ? [latest.seq] : [];
@@ -682,6 +696,10 @@ function historyIndex(
       path: DEntryModelProjectionPath,
       occurrence: number,
     ): AttemptEvidence {
+      if (key === 'title') {
+        const title = titles.findLast(({ seq }) => seq <= (cut ?? cursor));
+        return { evidence: title?.protected ? unconfirmed : [] };
+      }
       if (cut === undefined || cut > cursor) return { evidence: unconfirmed };
       const origins = originAt(key, item, cut, path, occurrence).filter(
         (seq) => seq <= cut,
@@ -1011,7 +1029,23 @@ function historyIndex(
           let proof = parentProof;
           for (const seq of event.data.messageSeqs ?? [])
             proof = appendEvidence(proof, bySequence.get(seq));
-          remember(event.seq, proof, parentLogins);
+          const protectedTitle =
+            event.data.source?.kind !== 'user' &&
+            Boolean(
+              proof?.some(
+                ({ returnFileProofIds, materialHistory }) =>
+                  returnFileProofIds?.length ||
+                  materialHistory?.some(
+                    (source) => source.kind === 'quote' && source.derived,
+                  ),
+              ),
+            );
+          titles.push({ seq: event.seq, protected: protectedTitle });
+          remember(
+            event.seq,
+            protectedTitle ? unconfirmed : proof,
+            parentLogins,
+          );
           break;
         }
         case 'request/header': {
@@ -1168,8 +1202,10 @@ function historyIndex(
           if (file && !message.isError && !file.rejected) {
             const verified =
               currentCall &&
-              call.data.name ===
-                'mcp__allrice__vocational_workspace_document_read' &&
+              (call.data.name ===
+                'mcp__allrice__vocational_workspace_document_read' ||
+                call.data.name ===
+                  'mcp__allrice__vocational_workspace_export_create') &&
               file.digest === skillContentDigest(message.content);
             proof = appendEvidence(proof, [
               verified
@@ -1353,9 +1389,14 @@ function historyIndex(
               : undefined;
           let proof = exactCompaction ?? parentProof;
           let logins = exactCompaction ? compactionLogins : parentLogins;
+          const inputKind: string = source.kind;
+          if (
+            turnStart !== undefined &&
+            !relayed &&
+            (inputKind === 'user' || inputKind === 'schedule')
+          )
+            rememberAdoptedMaterial(event.data, inputKind === 'schedule');
           if (source.kind === 'user') {
-            if (turnStart !== undefined && !relayed)
-              rememberAdoptedMaterial(event.data);
             reminders.clear();
             const outline =
               outlineTurn === undefined ? undefined : outlines.get(outlineTurn);
@@ -1566,14 +1607,16 @@ export function installModelDisclosureHistory(
   );
 
   return {
-    relay(input: Session, outputStart?: number) {
+    relay(input: Session, outputStart?: number | { assistantSeq: number }) {
       const session = original(input);
       const settlementSequences =
         outputStart === undefined
           ? undefined
-          : settlementOutputSequences(
-              session.snapshotEvents(outputStart as SessionLogOffset),
-            );
+          : typeof outputStart === 'number'
+            ? settlementOutputSequences(
+                session.snapshotEvents(outputStart as SessionLogOffset),
+              )
+            : [outputStart.assistantSeq];
       return liveIndex(session).relay(settlementSequences);
     },
     record(
@@ -1863,6 +1906,7 @@ export function installModelDisclosureHistory(
           if (proof !== undefined) projections.push([path, proof]);
         }
         switch (key) {
+          case 'title':
           case 'todos':
             add([key], {});
             break;

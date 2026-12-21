@@ -48,6 +48,7 @@ import {
   settleDEntryA2ModelSync,
   readDEntryEmployeeSessionOrigin,
   readDEntryLoginDispatchDeadline,
+  pinDEntryReturnFileProofValidity,
   withRetryableTransaction,
   type DEntrySteerAttempt,
   type DEntryTaskClaim,
@@ -517,7 +518,27 @@ export async function readAccountMemberDelegationGrant(
   ) {
     throw denied();
   }
-  return { binding, authorization: authorization.data };
+  const forwardProofIds = z
+    .array(z.uuid())
+    .min(1)
+    .optional()
+    .parse(task.input.returnFileProofIds);
+  const files = forwardProofIds
+    ? await pinDEntryReturnFileProofValidity(
+        tx,
+        binding,
+        forwardProofIds,
+        () => {
+          throw denied();
+        },
+        pin,
+      )
+    : undefined;
+  return {
+    binding,
+    authorization: authorization.data,
+    ...(files && { assertFileSources: files.assertCurrent }),
+  };
 }
 
 export function createAccountHostTaskRuntime(
@@ -1412,19 +1433,19 @@ export function createAccountHostTaskRuntime(
                 tx: EmployeeInboxTransaction,
               ) => {
                 await assertEmployeeInboxClaim(tx, entry.host, task, active);
-                if (
+                const member =
                   replayDelegation ||
                   (source === 'delegation' &&
                     task.input.teamReturnToLead !== true &&
                     task.input.teamReturnAuthorization)
-                )
-                  await readAccountMemberDelegationGrant(
-                    tx,
-                    entry.host,
-                    task,
-                    active,
-                    true,
-                  );
+                    ? await readAccountMemberDelegationGrant(
+                        tx,
+                        entry.host,
+                        task,
+                        active,
+                        true,
+                      )
+                    : undefined;
                 if (task.input.brandMediaAi)
                   await assertBrandMediaAiTicket(
                     tx,
@@ -1440,6 +1461,7 @@ export function createAccountHostTaskRuntime(
                     publication: true,
                     signal: active,
                   });
+                return member?.assertFileSources;
               };
               const authorizeOffer =
                 (
@@ -1459,7 +1481,10 @@ export function createAccountHostTaskRuntime(
                     let handedOff = false;
                     try {
                       await withInboxAuthority(async (active, tx) => {
-                        await checkDispatch(active, tx);
+                        const assertFileSources = await checkDispatch(
+                          active,
+                          tx,
+                        );
                         await verify(active, tx);
                         const loginDeadline =
                           await readDEntryLoginDispatchDeadline(
@@ -1469,6 +1494,7 @@ export function createAccountHostTaskRuntime(
                         active.throwIfAborted();
                         caller.throwIfAborted();
                         if (performance.now() >= loginDeadline) throw denied();
+                        assertFileSources?.();
                         // No remote preparation or ACK runs in this transaction.
                         // Holding current authority ends at the synchronous write.
                         handedOff = true;

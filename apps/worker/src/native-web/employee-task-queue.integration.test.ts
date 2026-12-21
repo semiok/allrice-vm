@@ -73,10 +73,12 @@ import {
   DEntryGoalMutationSchema,
   DEntryGoalScopeSchema,
   dEntryAdmittedTeamIntentKey,
+  dEntryDelegatedFileProofId,
   employeeSkillAuthorRef,
   employeeSkillAuthorTool,
   encodeEmployeeFileMention,
   encodeReferenceShortId,
+  makeObjectKey,
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_VERSION,
   MATERIALS_SCIENCE_PACK_RELEASE_DIGEST,
@@ -125,6 +127,10 @@ import {
   readDEntryDelegationTeam,
   readDEntryBacklogWakeBatch,
   readDEntryTeamReturns,
+  readDEntryDelegatedArtifacts,
+  lockDEntryDerivedFiles,
+  readDEntryEmployeeSessionOrigin,
+  recordDEntryDelegatedArtifactReferences,
   readDEntryAccountModelPool,
   requireEmployeePanelsAccess,
   setMeIndustryPackEmployees,
@@ -2443,6 +2449,53 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       'No material was read because the shared link is unavailable';
     reply(5, 1, unavailableText);
     expect(await projectWeb(snapshot())).toContain(unavailableText);
+    session.append('step/end', { turn: 5, step: 1 });
+    session.append('turn/end', { turn: 5, reason: { kind: 'completed' } });
+
+    const derivedFile = encodeEmployeeFileMention({
+      threadId: f.a.threadId,
+      label: 'Office document',
+      pin: {
+        kind: 'deliverable',
+        objectId: randomUUID(),
+        checksum: 'sha256:' + 'a'.repeat(64),
+      },
+    });
+    for (const [offset, kind] of (['schedule', 'steer'] as const).entries()) {
+      const turn = 6 + offset;
+      session.append('turn/start', { turn });
+      session.append('step/start', { turn, step: 1 });
+      if (kind === 'steer') {
+        reply(turn, 1, 'An independent answer before a steer');
+        session.append('step/end', { turn, step: 1 });
+        session.append('step/start', { turn, step: 2 });
+      }
+      const scheduled = kind === 'schedule';
+      session.append(
+        'user/message',
+        createUserMessage({
+          source: { kind: scheduled ? 'schedule' : 'user' } as Parameters<
+            typeof createUserMessage
+          >[0]['source'],
+          content: [
+            {
+              type: 'text',
+              text: scheduled
+                ? 'Scheduled reminders\nCurrent batch\nreminders_json: ' +
+                  JSON.stringify([{ reminder_prompt: derivedFile }])
+                : derivedFile,
+            },
+          ],
+        }),
+        { surfaceOp: 'append' },
+      );
+      const step = scheduled ? 1 : 2;
+      const privateText = 'Protected unconfirmed Office output ' + kind;
+      reply(turn, step, privateText);
+      expect(await projectWeb(snapshot())).not.toContain(privateText);
+      session.append('step/end', { turn, step });
+      session.append('turn/end', { turn, reason: { kind: 'completed' } });
+    }
   });
 
   it('batches 0, 1, 8 and 50 material source pins and serializes withdrawal against their transaction', async (test) => {
@@ -20519,10 +20572,87 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     return { file, fileProof };
   }
 
+  async function seedDelegatedHistoryFile(
+    f: Awaited<ReturnType<typeof setup>>,
+    history: { runId: string; memberIds: string[] },
+  ) {
+    const db = isolated.db;
+    const host = f.initial;
+    const { organizationId, personId } = host;
+    const owner = f.b;
+    const memberRunId = history.memberIds[0]!;
+    const objectId = randomUUID();
+    const versionId = randomUUID();
+    const fileProof = randomUUID();
+    const objectKey = makeObjectKey({
+      organizationId,
+      workspaceId: owner.workspaceId,
+      ownerId: personId,
+      category: 'exports',
+      objectId,
+    });
+    const checksum =
+      'sha256:' +
+      createHash('sha256').update('cross-workspace dependency').digest('hex');
+    await db.begin(async (tx) => {
+      await tx`insert into allrice_storage_objects
+        (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,immutable,state,visibility)
+        values (${objectId},${organizationId},${owner.workspaceId},${personId},${objectKey},
+          'exports','text/plain',26,${checksum},true,'ready','private')`;
+      await tx`insert into allrice_deliverable_versions
+        (id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
+        values(${versionId},${organizationId},${owner.workspaceId},${personId},
+          ${objectId},${versionId},1,${owner.threadId},'cross-workspace.txt','text')`;
+      await tx`insert into allrice_workbench_artifacts
+        (version_id,organization_id,workspace_id,owner_id,run_id,kind,provenance,request_id,request_digest)
+        values(${versionId},${organizationId},${owner.workspaceId},${personId},${memberRunId},'file',
+          ${tx.json({ kind: 'tool_result', runId: memberRunId })},
+          ${'dsh-delivery:' + versionId},${checksum})`;
+      const [delivery] = await readDEntryTeamReturns(tx, host, history.runId);
+      const references = await recordDEntryDelegatedArtifactReferences(
+        tx,
+        host,
+        delivery!,
+        [memberRunId],
+      );
+      const [reference] = references.get(memberRunId)!;
+      const [resolved] = await readDEntryDelegatedArtifacts(tx, f.a, {
+        referenceIds: [reference!.id],
+      });
+      expect(resolved?.object.id).toBe(objectId);
+      const payload = {
+        source: 'dsh-native-tool-operation-v1',
+        kind: 'return-document',
+        ownerId: personId,
+        threadId: f.a.threadId,
+        nativeSessionId: f.a.nativeSessionId,
+        objectId,
+        checksum,
+        fileThreadId: owner.threadId,
+        sourceWorkspaceId: owner.workspaceId,
+        artifactRunId: memberRunId,
+        versionId,
+        referenceId: reference!.id,
+        delegated: resolved!.evidence,
+      };
+      await tx`insert into allrice_run_events (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        select ${fileProof},${organizationId},${f.a.workspaceId},${history.runId},
+          coalesce(max(sequence)+1,0),'harness.native',${tx.json(payload)}
+        from allrice_run_events where run_id=${history.runId}`;
+    });
+    return { file: objectId, fileProof };
+  }
+
   async function seedHistoricalTeamReturn(
     f: Awaited<ReturnType<typeof setup>>,
     active: AbortSignal,
     keepReturnOpen = false,
+    delegatedFile = false,
+    prior?: {
+      grant: string;
+      plugin: Awaited<ReturnType<typeof changeTeamTaskPlugin>>;
+      fileProofIds: readonly string[];
+    },
   ) {
     const db = isolated.db;
     const host = f.initial;
@@ -20536,18 +20666,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
       db,
     );
-    const plugin = await changeTeamTaskPlugin(
-      f.context,
-      employeeA,
-      {
-        operation: 'install',
-        revision: 0,
-        employeeIds: [f.a.employeeInstanceId],
-      },
-      active,
-      db,
-    );
-    const grant = await db.begin((tx) => readTeamTaskPluginGrant(tx, f.a));
+    const plugin =
+      prior?.plugin ??
+      (await changeTeamTaskPlugin(
+        f.context,
+        employeeA,
+        {
+          operation: 'install',
+          revision: 0,
+          employeeIds: [f.a.employeeInstanceId],
+        },
+        active,
+        db,
+      ));
+    const grant =
+      prior?.grant ??
+      (await db.begin((tx) => readTeamTaskPluginGrant(tx, f.a)));
     if (!grant) throw Error('Missing Team grant');
 
     const leadPrompt = await queue.enqueuePrompt(
@@ -20561,7 +20695,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const leadAccepted = acceptance(leadArmed);
     expect(await queue.accepted(host, leadArmed, leadAccepted)).toBe(true);
     await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
-      values (${leadPrompt.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+      values (${leadPrompt.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running',${db.json(delegatedFile ? { generation: '4.0' } : {})})`;
     await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
       values (${leadPrompt.id},${db.json({
         employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId },
@@ -20575,6 +20709,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       {
         requestId: memberReqId,
         input: {
+          ...(prior?.fileProofIds.length && {
+            returnFileProofIds: [...prior.fileProofIds],
+          }),
           delegation: {
             runId: leadPrompt.id,
             nativeSessionId: f.a.nativeSessionId,
@@ -20599,7 +20736,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const memberAccepted = acceptance(memberArmed);
     expect(await queue.accepted(host, memberArmed, memberAccepted)).toBe(true);
     await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
-      values (${memberTask.id},${host.organizationId},${f.b.workspaceId},${host.personId},'succeeded','{}')`;
+      values (${memberTask.id},${host.organizationId},${f.b.workspaceId},${host.personId},'succeeded',${db.json(delegatedFile ? { generation: '4.0' } : {})})`;
     await db`update allrice_runs set state='succeeded' where id=${leadPrompt.id}`;
     expect(
       await queue.terminal(
@@ -20694,6 +20831,591 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       returnRequestId: returnArmed.requestId,
     };
   }
+
+  it('checks mixed and older same-workspace source proofs across fifty Office roots in one batch', async (test) => {
+    const { db } = isolated;
+    const f = await setup({ crossWorkspaceColleague: true });
+    const seeded = await seedHistoricalTeamReturn(f, test.signal, false, true);
+    const crossWorkspace = await seedDelegatedHistoryFile(
+      f,
+      seeded.historyReturn,
+    );
+    const { organizationId, personId, workspaceId } = f.a;
+    const runId = seeded.leadPrompt.id;
+    const source = { objectId: randomUUID(), versionId: randomUUID() };
+    const outputs = Array.from({ length: 50 }, (_, index) => ({
+      root: {
+        organizationId,
+        personId,
+        workspaceId,
+        vmId: f.a.vmId,
+        employeeInstanceId: f.a.employeeInstanceId,
+        parentNativeSessionId: null,
+        nativeSessionId: index === 0 ? f.a.nativeSessionId : randomUUID(),
+        threadId: index === 0 ? f.a.threadId : randomUUID(),
+      },
+      objectId: randomUUID(),
+      versionId: randomUUID(),
+      proofId: randomUUID(),
+    }));
+    const checksum = 'sha256:' + 'e'.repeat(64);
+    await db.begin(async (tx) => {
+      const threads = outputs.slice(1).map(({ root }) => root.threadId);
+      const nativeIds = outputs
+        .slice(1)
+        .map(({ root }) => root.nativeSessionId);
+      await tx`insert into allrice_chat_sessions (id, organization_id,workspace_id,owner_id,employee_instance_id,employee_version_id,title,execution_generation)
+        select new_thread.id,s.organization_id,s.workspace_id,s.owner_id,s.employee_instance_id,s.employee_version_id,'Office 根会话','4.0'
+        from allrice_chat_sessions s cross join unnest(${threads}::uuid[]) as new_thread(id)
+        where s.id=${f.a.threadId}`;
+      await tx`insert into allrice_d_entry_employee_root_claims
+        (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+        select new_thread.id,gen_random_uuid(),c.vm_id,c.native_workspace_id,c.preset_id
+        from allrice_d_entry_employee_root_claims c cross join unnest(${threads}::uuid[]) as new_thread(id)
+        where c.thread_id=${f.a.threadId} and c.vm_id=${f.a.vmId}`;
+      await tx`insert into allrice_d_entry_employee_sessions
+        (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,native_workspace_id,cwd,preset_id)
+        select n.vm_id,other.native_session_id,n.organization_id,n.workspace_id,n.person_id,n.employee_instance_id,other.thread_id,n.native_workspace_id,n.cwd,n.preset_id
+        from allrice_d_entry_employee_sessions n
+        cross join unnest(${threads}::uuid[],${nativeIds}::text[]) as other(thread_id,native_session_id)
+        where n.vm_id=${f.a.vmId} and n.native_session_id=${f.a.nativeSessionId}`;
+      const files = [{ ...source, root: f.a }, ...outputs];
+      await tx`insert into allrice_storage_objects ${tx(
+        files.map(({ objectId }) => ({
+          id: objectId,
+          organization_id: organizationId,
+          workspace_id: workspaceId,
+          owner_id: personId,
+          object_key: makeObjectKey({
+            organizationId,
+            workspaceId,
+            ownerId: personId,
+            category: 'exports',
+            objectId,
+          }),
+          category: 'exports',
+          media_type:
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          size_bytes: 8,
+          checksum,
+          immutable: true,
+          state: 'ready',
+          visibility: 'private',
+        })),
+      )}`;
+      await tx`insert into allrice_deliverable_versions ${tx(
+        files.map(({ objectId, versionId, root }) => ({
+          id: versionId,
+          organization_id: organizationId,
+          workspace_id: workspaceId,
+          owner_id: personId,
+          object_id: objectId,
+          series_id: versionId,
+          version: 1,
+          session_id: root.threadId,
+          file_name: 'office.docx',
+          format: 'docx',
+        })),
+      )}`;
+      await tx`insert into allrice_workbench_artifacts ${tx(
+        files.map(({ objectId, versionId }) => ({
+          version_id: versionId,
+          organization_id: organizationId,
+          workspace_id: workspaceId,
+          owner_id: personId,
+          run_id: runId,
+          kind: 'file',
+          provenance: tx.json({ kind: 'tool_result', runId }),
+          request_id:
+            objectId === source.objectId
+              ? 'dsh-legacy-office'
+              : `d-entry-data:${versionId}:delegated-sources`,
+          request_digest: checksum,
+        })),
+      )}`;
+
+      const [sequence] = await tx<
+        { next: number }[]
+      >`select coalesce(max(sequence)+1,0)::int as next from allrice_run_events where run_id=${runId}`;
+      if (!sequence) throw Error('Missing Office fixture journal sequence');
+      const { next } = sequence;
+      const event = (
+        sequence: number,
+        id: string,
+        payload: Parameters<typeof tx.json>[0],
+      ) => ({
+        id,
+        run_id: runId,
+        organization_id: organizationId,
+        workspace_id: workspaceId,
+        sequence,
+        event_type: 'harness.native',
+        payload: tx.json(payload),
+      });
+      await tx`insert into allrice_run_events ${tx(
+        outputs.flatMap((output, index) => [
+          event(next + 2 * index, output.proofId, {
+            source: 'dsh-native-tool-operation-v1',
+            kind: 'return-document',
+            ownerId: personId,
+            threadId: output.root.threadId,
+            nativeSessionId: output.root.nativeSessionId,
+            objectId: source.objectId,
+            checksum,
+            fileThreadId: f.a.threadId,
+            versionId: source.versionId,
+            artifactRunId: runId,
+          }),
+          event(next + 2 * index + 1, randomUUID(), {
+            source: 'dsh-delegated-artifact-export-v1',
+            ownerId: personId,
+            threadId: output.root.threadId,
+            objectId: output.objectId,
+            checksum,
+            versionId: output.versionId,
+            sources: [
+              {
+                root: output.root,
+                returnFileProofIds: [
+                  output.proofId,
+                  ...(index === 0 ? [crossWorkspace.fileProof] : []),
+                ],
+              },
+            ],
+          }),
+        ]),
+      )}`;
+    });
+    const measurements: number[] = [];
+    const checkout = db.options.debug;
+    const objectIds = outputs.map(({ objectId }) => objectId);
+    for (const size of [0, 1, 8, 50]) {
+      const connections = new Set<number>();
+      let queries = 0;
+      db.options.debug = (connection, sql) => {
+        if (/^(?:begin|commit|rollback)\b/u.test(sql)) return;
+        connections.add(connection);
+        queries++;
+      };
+      try {
+        const allowed = await db.begin((tx) =>
+          lockDEntryDerivedFiles(tx, f.a, objectIds.slice(0, size), false),
+        );
+        expect(allowed.size).toBe(size);
+        expect(connections.size).toBe(size ? 1 : 0);
+      } finally {
+        db.options.debug = checkout;
+      }
+      measurements.push(queries);
+    }
+    console.info(
+      'Office lineage PG statements for 0/1/8/50 roots:',
+      measurements,
+    );
+    expect(measurements).toEqual([
+      0,
+      measurements[1],
+      measurements[1],
+      measurements[1],
+    ]);
+    expect(measurements[1]).toBeGreaterThan(0);
+    await db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${source.objectId}`;
+    await expect(
+      db.begin((tx) => lockDEntryDerivedFiles(tx, f.a, objectIds, false)),
+    ).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  it('carries a cross-workspace file proof through Team forwarding and fences the recipient offer', async (test) => {
+    const { db } = isolated;
+    const f = await setup({ crossWorkspaceColleague: true });
+    await openModelGate(test);
+    const active = test.signal;
+    const host = f.initial;
+    const { queue, grant, historyReturn, plugin } =
+      await seedHistoricalTeamReturn(f, active, false, true);
+    const { file, fileProof } = await seedDelegatedHistoryFile(
+      f,
+      historyReturn,
+    );
+    const summarized = await seedHistoricalTeamReturn(f, active, false, true, {
+      grant,
+      plugin,
+      fileProofIds: [fileProof],
+    });
+
+    const lead = await f.prompt(f.a);
+    const reserved = (await queue.reserve(host))!;
+    expect(reserved.id).toBe(lead.id);
+    const armed = (await queue.arm(host, reserved, 'dispatch'))!;
+    const receipt = acceptance(armed);
+    expect(await queue.accepted(host, armed, receipt)).toBe(true);
+    await db.begin(async (tx) => {
+      await tx`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+        values (${lead.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+      await tx`insert into allrice_d_entry_business_run_origins (run_id,origin)
+        values (${lead.id},${tx.json({
+          employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId },
+          source: { kind: 'human', loginSessionId: f.context.sessionId },
+        })})`;
+      await tx`update allrice_d_entry_task_queue set input=input || ${tx.json({
+        [dEntryAdmittedTeamIntentKey]: {
+          rootSessionId: f.a.nativeSessionId,
+          enabled: true,
+          preferenceRevision: 1,
+          grantEpoch: grant,
+        },
+      })} where id=${lead.id}`;
+    });
+
+    const quoted = {
+      objectId: randomUUID(),
+      versionId: randomUUID(),
+      checksum: 'sha256:' + 'd'.repeat(64),
+    };
+    await db.begin(async (tx) => {
+      const {
+        workspaceId,
+        threadId,
+        nativeSessionId,
+        employeeInstanceId,
+        ...binding
+      } = f.a;
+      const { organizationId, personId, vmId } = binding;
+      await tx`insert into allrice_storage_objects(id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,immutable,state,visibility)
+        values(${quoted.objectId},${organizationId},${workspaceId},${personId},${makeObjectKey({ organizationId, workspaceId, ownerId: personId, category: 'exports', objectId: quoted.objectId })},'exports','text/plain',1,${quoted.checksum},true,'ready','private')`;
+      await tx`insert into allrice_deliverable_versions(id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
+        values(${quoted.versionId},${organizationId},${workspaceId},${personId},${quoted.objectId},${quoted.versionId},1,${threadId},'derived.txt','text')`;
+      await tx`insert into allrice_workbench_artifacts(version_id,organization_id,workspace_id,owner_id,run_id,kind,provenance,request_id,request_digest)
+        values(${quoted.versionId},${organizationId},${workspaceId},${personId},${historyReturn.runId},'file',${tx.json({ kind: 'tool_result', runId: historyReturn.runId })},${'d-entry-data:' + quoted.versionId + ':delegated-sources'},${quoted.checksum})`;
+      await tx`insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
+        select ${organizationId},${workspaceId},${historyReturn.runId},coalesce(max(sequence)+1,0),'harness.native',${tx.json(
+          {
+            source: 'dsh-delegated-artifact-export-v1',
+            ownerId: personId,
+            threadId,
+            ...quoted,
+            sources: [
+              {
+                root: {
+                  organizationId,
+                  personId,
+                  vmId,
+                  workspaceId,
+                  threadId,
+                  nativeSessionId,
+                  employeeInstanceId,
+                  parentNativeSessionId: null,
+                },
+                returnFileProofIds: [fileProof],
+              },
+            ],
+          },
+        )} from allrice_run_events where run_id=${historyReturn.runId}`;
+    });
+    const wire = reverseRequest.parse({
+      command: 'delegate',
+      generation: host.generation,
+      args: {
+        id: f.a.nativeSessionId,
+        callId: randomUUID(),
+        messageId: receipt.messageId,
+        grantEpoch: grant,
+        preferenceRevision: 1,
+        history: {
+          teamReturns: [summarized.historyReturn],
+          derivedFileMentions: [
+            encodeEmployeeFileMention({
+              threadId: f.a.threadId,
+              label: 'derived.txt',
+              pin: {
+                kind: 'deliverable',
+                objectId: quoted.objectId,
+                checksum: quoted.checksum,
+              },
+            }),
+          ],
+        },
+        request: {
+          operation: 'delegate',
+          employeeInstanceId: f.b.employeeInstanceId,
+          instructions: '核对已披露的交付物',
+        },
+      },
+    });
+    if (wire.command !== 'delegate')
+      throw Error('Unexpected Team wire command');
+    const sessions: EmployeeSessionNativePort = {
+      ...f.sessionNative,
+      createAuthorized: offerNativeCreation,
+      runtimeArtifact: {
+        runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+        artifactId: 'sha256:' + 'a'.repeat(64),
+      },
+      async create({ workspaceId, agentPreset, sessionId }) {
+        if (!sessionId) throw Error('Expected the reserved member root');
+        f.sessions.set(sessionId, {
+          nativeSessionId: sessionId,
+          parentNativeSessionId: null,
+          nativeWorkspaceId: workspaceId,
+          cwd: '/work/employees/' + f.b.employeeInstanceId,
+          agentPreset,
+          liveAgentPreset: agentPreset,
+          started: false,
+          subagent: false,
+        });
+        return { sessionId, agentPreset };
+      },
+    };
+    const delegate = (callId = wire.args.callId) =>
+      runAccountTeamDelegation({ host, ...wire.args, callId }, active, {
+        receiver: {
+          enrollEmployee: async () => f.b.nativeWorkspaceId,
+          sessions,
+          opening: new Set(),
+        },
+        enqueue: (root, submission, caller, authorizeIssuer) =>
+          queue.enqueueDelegation(
+            host,
+            { ...host, nativeSessionId: root },
+            submission,
+            caller,
+            authorizeIssuer,
+          ),
+      });
+    const queued = await delegate();
+    if (!('delegationId' in queued))
+      throw Error('Missing forwarded member receipt');
+    expect(await delegate(randomUUID())).toEqual(queued);
+    const member = (await queue.reserve(host))!;
+    expect(member.id).toBe(queued.delegationId);
+    const dispatch = (await queue.arm(host, member, 'dispatch'))!;
+    expect(dispatch.workspaceId).toBe(f.b.workspaceId);
+    expect(dispatch.input.returnFileProofIds).toEqual(
+      expect.arrayContaining([fileProof]),
+    );
+    expect(dispatch.input.returnFileProofIds).toHaveLength(2);
+    expect(dispatch.input.request).not.toHaveProperty('returnFileProofIds');
+    const verifyOffer = () =>
+      db.begin(async (tx) => {
+        const grant = await readAccountMemberDelegationGrant(
+          tx,
+          host,
+          dispatch,
+          active,
+          true,
+        );
+        expect(grant.assertFileSources).toBeTypeOf('function');
+        grant.assertFileSources?.();
+      });
+    await verifyOffer();
+    const memberReceipt = acceptance(dispatch);
+    expect(await queue.accepted(host, dispatch, memberReceipt)).toBe(true);
+    const receiver = (
+      await db.begin((tx) =>
+        readDEntryEmployeeSessionOrigin(
+          { ...host, nativeSessionId: dispatch.nativeSessionId },
+          tx,
+        ),
+      )
+    )?.binding;
+    const forwarded = dEntryDelegatedFileProofId(dispatch.requestId);
+    if (!receiver || !forwarded) throw Error('Missing forwarded root or proof');
+    const recipientModel = await modelInbox(
+      { ...f, sessionNative: sessions },
+      receiver,
+      {
+        active,
+        accepted: { requestId: dispatch.requestId, receipt: memberReceipt },
+        history: { returnFileProofIds: [forwarded] },
+      },
+    );
+    expect(recipientModel.admission.returnFileProofIds).toEqual([forwarded]);
+    expect(recipientModel.admission.requiresCompleteModelRequest).toBe(true);
+    const message = createUserMessage({
+      source: {
+        kind: 'user',
+        rpcId: dispatch.requestId as SessionRequestId,
+        principal: { kind: 'allrice-d-entry', scopeId: randomUUID() },
+      },
+      content: [{ type: 'text', text: '核对已披露的交付物' }],
+    });
+    const ctx = new Context();
+    test.onTestFinished(() => ctx.fiber.dispose());
+    await ctx.plugin(SessionStore);
+    ctx.provide('tokenMeter', { estimateMessage: () => 1 });
+    const history = installModelDisclosureHistory(ctx, z, {
+      appendPluginRecord,
+      pluginRecordOf,
+    });
+    const sessionId = SessionId(receiver.nativeSessionId);
+    const native = await createFixtureSession(ctx, sessionId, {});
+    native.append('turn/start', { turn: 1 });
+    const frame = {
+      event: native.append('user/message', message, { surfaceOp: 'append' }),
+    };
+    const disclosure = await history.read(sessionId, frame, active);
+    if (!disclosure) throw Error('Missing native forwarding disclosure');
+    expect(disclosure.proofs[disclosure.frame!]?.returnFileProofIds).toEqual([
+      forwarded,
+    ]);
+    const title = '受保护转发标题';
+    const titled = native.append('session/title', {
+      title,
+      messageSeqs: [frame.event.seq],
+      source: { kind: 'fallback' },
+    });
+    for (const nativeTitle of [
+      { event: titled },
+      { type: 'projection', key: 'title', value: title, seq: titled.seq },
+    ]) {
+      const sources = await history.read(sessionId, nativeTitle, active);
+      if (!sources) throw Error('Missing native title disclosure');
+      expect(sources.proofs).toEqual([
+        expect.objectContaining({ unconfirmed: true }),
+      ]);
+      expect(
+        JSON.stringify(
+          projectDEntryModelHistory(nativeTitle, sources, [false]),
+        ),
+      ).not.toContain(title);
+    }
+    const gateway = await openModelInboxGateway(
+      recipientModel,
+      undefined,
+      undefined,
+      { messages: [message] },
+    );
+    try {
+      await gateway.run(false, active);
+      expect(Buffer.concat(gateway.body).toString()).toContain(
+        '核对已披露的交付物',
+      );
+    } finally {
+      await gateway.close();
+    }
+    const historyVerdict = async (expireAfterPin?: Date) =>
+      db.begin(async (tx) => {
+        const check = await lockDEntryModelDisclosure(
+          tx,
+          host,
+          f.context.sessionId!,
+          receiver,
+          { ...disclosure, proofs: [...disclosure.proofs, {}] },
+          active,
+          Infinity,
+        );
+        expect(check()).toEqual([true, true]);
+        if (expireAfterPin) {
+          vi.useFakeTimers({ toFake: ['Date'] });
+          vi.setSystemTime(expireAfterPin);
+          try {
+            expect(
+              JSON.stringify(
+                projectDEntryModelHistory(
+                  frame,
+                  disclosure,
+                  check().slice(0, -1),
+                ),
+              ),
+            ).not.toContain('核对已披露的交付物');
+            return check();
+          } finally {
+            vi.useRealTimers();
+          }
+        }
+        return check();
+      });
+    const expires = new Date(Date.now() + 120_000);
+    const freshLogin = await createSession(host.personId);
+    const refreshed = await authenticateSession(freshLogin.token, {
+      organizationId: host.organizationId,
+      workspaceId: f.a.workspaceId,
+    });
+    if (!refreshed?.sessionId) throw Error('Missing second login');
+    const [originalLogin] = await db<
+      { expiresAt: Date }[]
+    >`select expires_at as "expiresAt" from allrice_sessions where id=${f.context.sessionId!}`;
+    if (!originalLogin) throw Error('Missing issuing login');
+    await db`update allrice_sessions set expires_at=${expires} where id=${f.context.sessionId!}`;
+    try {
+      await db.begin(async (tx) => {
+        const assertOriginalLogin = await lockDEntryModelDisclosure(
+          tx,
+          host,
+          refreshed.sessionId!,
+          f.a,
+          {
+            sourceNativeSessionId: f.a.nativeSessionId,
+            proofs: [{ returnFileProofIds: [fileProof] }],
+          },
+          active,
+          Infinity,
+        );
+        expect(assertOriginalLogin()).toEqual([true]);
+        const wallClock = vi
+          .spyOn(Date, 'now')
+          .mockReturnValue(expires.getTime());
+        try {
+          expect(assertOriginalLogin()).toEqual([false]);
+        } finally {
+          wallClock.mockRestore();
+        }
+      });
+    } finally {
+      await db`update allrice_sessions set expires_at=${originalLogin.expiresAt} where id=${f.context.sessionId!}`;
+    }
+    await db`update allrice_storage_objects set retention_until=${expires} where id=${file}`;
+    expect(await historyVerdict(expires)).toEqual([false, true]);
+    await db.begin(async (tx) => {
+      const check = await recipientModel.admission.lockPluginModelDispatch!(
+        active,
+        tx,
+      );
+      expect(check).toBeTypeOf('function');
+      check!();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(expires.getTime());
+      try {
+        expect(check).toThrow();
+      } finally {
+        clock.mockRestore();
+      }
+    });
+    const originalDebug = db.options.debug;
+    const clock = vi.spyOn(Date, 'now');
+    const deliverTerminal = vi.fn(async () => {});
+    let crossedDeadline = false;
+    db.options.debug = (_connection, sql) => {
+      // The delivery transaction restores its SQL budget after the last
+      // source read. Move only the process clock across retention at that edge.
+      if (
+        sql.includes("set_config('transaction_timeout'") &&
+        sql.includes("set_config('lock_timeout', '500ms', true)")
+      ) {
+        crossedDeadline = true;
+        clock.mockReturnValue(expires.getTime());
+      }
+    };
+    try {
+      await expect(
+        recipientModel.admission.withDelegationDelivery!(
+          active,
+          deliverTerminal,
+        ),
+      ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+      expect(crossedDeadline).toBe(true);
+      expect(deliverTerminal).not.toHaveBeenCalled();
+    } finally {
+      db.options.debug = originalDebug;
+      clock.mockRestore();
+    }
+    await db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${file}`;
+    await expect(verifyOffer()).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await expect(delegate()).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+  });
 
   const modelGateStreamId = 'a5-follow';
 
@@ -24521,7 +25243,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     },
   );
 
-  it.for(['membership', 'assignment', 'deployment', 'file'] as const)(
+  it.for([
+    'membership',
+    'assignment',
+    'deployment',
+    'file',
+    'delegated file',
+  ] as const)(
     'fences ordinary Team history at the gateway after first write and before %s delivery',
     { timeout: 45_000 },
     async (revocation, test) => {
@@ -24532,8 +25260,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await openModelGate(test);
       const active = test.signal;
       const { db } = isolated;
+      const crossFile = revocation === 'delegated file';
+      const fileWithdrawal = crossFile || revocation === 'file';
       const { grant, leadPrompt, historyReturn, returnText } =
-        await seedHistoricalTeamReturn(f, active);
+        await seedHistoricalTeamReturn(f, active, false, crossFile);
       const { organizationId, personId } = f.initial;
       const { workspaceId, employeeInstanceId } = f.b;
       const otherColleague = f.c!.employeeInstanceId;
@@ -24550,7 +25280,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
       const ordinary = assistant('Ordinary history that must survive');
       const retained = assistant('Authorized colleague C remains visible');
-      const protectedMessage = assistant(returnText);
+      const fileMarker = 'Cross-workspace document result consumed';
+      const protectedMessage = assistant(
+        crossFile ? returnText + ' ' + fileMarker : returnText,
+      );
       expect(protectedMessage.content).toContainEqual(
         expect.objectContaining({
           type: 'text',
@@ -24573,7 +25306,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const savedFile =
         revocation === 'file'
           ? await seedHistoryFile(f, leadPrompt.id)
-          : undefined;
+          : crossFile
+            ? await seedDelegatedHistoryFile(f, historyReturn)
+            : undefined;
 
       const readPreference: ReadTeamReturnPreference = Object.assign(
         async () => ({ enabled: true, revision: 1 }),
@@ -24643,6 +25378,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           'Authorized colleague C remains visible',
         ])
           expect(firstWrite).toContain(marker);
+        if (crossFile) expect(firstWrite).toContain(fileMarker);
         expect(excludeTeamHistory).not.toHaveBeenCalled();
         const before = gateway.wire.length;
         if (terminal) expect(before).toBeGreaterThan(0);
@@ -24657,6 +25393,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             where id=(select assignment_id from allrice_employee_instances where id=${employeeInstanceId})`;
         else if (revocation === 'deployment')
           await db`update allrice_platform_employee_tenant_assignments set active=false where id=${deployment}`;
+        else if (crossFile && savedFile)
+          await db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${savedFile.file}`;
         else if (savedFile)
           await db`delete from allrice_file_references where object_id=${savedFile.file}`;
         release.resolve();
@@ -24686,8 +25424,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           ]);
         else expect(frames).toEqual([]);
         expect(failure).toMatchObject({ code: 'CONNECTION_CLOSED' });
-        if (revocation === 'file')
-          expect(excludeTeamHistory).not.toHaveBeenCalled();
+        if (fileWithdrawal) expect(excludeTeamHistory).not.toHaveBeenCalled();
         else
           expect(excludeTeamHistory.mock.calls).toEqual([
             [f.a.nativeSessionId, grant, 'returns', historyReturn.runId],
@@ -24696,6 +25433,28 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         release.resolve();
         await gateway.close();
         await pending;
+      }
+
+      if (crossFile && savedFile) {
+        const visible = await db.begin(async (tx) => {
+          const decide = await lockDEntryModelDisclosure(
+            tx,
+            f.initial,
+            f.context.sessionId!,
+            f.a,
+            {
+              sourceNativeSessionId: f.a.nativeSessionId,
+              proofs: [
+                { returnFileProofIds: [savedFile.fileProof] },
+                { teamGrantEpoch: grant, teamHistoryReturns: [historyReturn] },
+              ],
+            },
+            active,
+            Infinity,
+          );
+          return decide();
+        });
+        expect(visible).toEqual([false, true]);
       }
 
       // A fresh provider/Guest connection on the same admitted turn still
@@ -24709,7 +25468,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         excludeTeamHistory,
         history: {
           teamHistorySubjects: [otherColleague],
-          ...(revocation === 'file' && { teamHistoryReturns: [historyReturn] }),
+          ...(fileWithdrawal && { teamHistoryReturns: [historyReturn] }),
         },
       });
       const reconnected = await openModelInboxGateway(
@@ -24720,7 +25479,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           messages: [
             ordinary,
             retained,
-            ...(revocation === 'file' ? [protectedMessage] : []),
+            ...(fileWithdrawal ? [assistant(returnText)] : []),
             followUp('Continue with currently authorized history'),
           ],
           text: 'Legal colleague and ordinary history',
@@ -24756,9 +25515,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const restored = Buffer.concat(reconnected.body).toString();
         expect(restored).toContain('Ordinary history that must survive');
         expect(restored).toContain('Authorized colleague C remains visible');
-        if (revocation === 'file')
-          expect(restored).toContain(protectedTeamResult);
+        if (fileWithdrawal) expect(restored).toContain(protectedTeamResult);
         else expect(restored).not.toContain(protectedTeamResult);
+        if (crossFile) expect(restored).not.toContain(fileMarker);
       } finally {
         await reconnected.close();
       }
@@ -25637,6 +26396,237 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         }),
       ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
       expect(reserve).toHaveBeenCalledTimes(reserved);
+
+      // The ordinary file has no derived lineage. Its checked-empty receipt
+      // must still reach the native journal before Web can publish the answer.
+      await db`update allrice_runs set state='succeeded' where id=${armed2.id}`;
+      expect(
+        await queue.terminal(
+          host,
+          armed2,
+          'succeeded',
+          accepted2.receiptId,
+          accepted2,
+        ),
+      ).toBe(true);
+      const { organizationId, workspaceId, personId, threadId } = f.a;
+      const objectId = randomUUID();
+      const payload = 'Same-workspace ordinary deliverable fixture';
+      const blob = new Blob([payload]);
+      const checksum =
+        'sha256:' + createHash('sha256').update(payload).digest('hex');
+      const key = makeObjectKey({
+        organizationId,
+        workspaceId,
+        ownerId: personId,
+        category: 'exports',
+        objectId,
+      });
+      await storage.put(
+        {
+          id: objectId,
+          organizationId,
+          workspaceId,
+          ownerId: personId,
+          key,
+          checksum,
+          mediaType: 'text/plain',
+          sizeBytes: blob.size,
+          retentionUntil: null,
+          deletedAt: null,
+          immutable: true,
+        },
+        blob.stream(),
+      );
+      await db`insert into allrice_storage_objects
+        (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,immutable,state)
+        values (${objectId},${organizationId},${workspaceId},${personId},${key},
+          'exports','text/plain',${blob.size},${checksum},true,'ready')`;
+      await db`insert into allrice_deliverable_versions
+        (organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
+        values (${organizationId},${workspaceId},${personId},${objectId},${objectId},
+          1,${threadId},'ordinary.txt','text')`;
+      const ordinaryMention = encodeEmployeeFileMention({
+        threadId,
+        label: 'ordinary.txt',
+        pin: { kind: 'deliverable', objectId, checksum },
+      });
+      const requestId = randomUUID();
+      await queue.enqueuePrompt(
+        f.context,
+        f.a,
+        { requestId, input: { text: ordinaryMention } },
+        active,
+      );
+      const claimed = (await queue.reserve(host))!;
+      const armed = (await queue.arm(host, claimed, 'dispatch'))!;
+      const accepted = acceptance(armed);
+      expect(await queue.accepted(host, armed, accepted)).toBe(true);
+      const sessionId = SessionId(f.a.nativeSessionId);
+      const ctx = new Context();
+      test.onTestFinished(() => ctx.fiber.dispose());
+      await ctx.plugin(SessionStore);
+      ctx.provide('tokenMeter', { estimateMessage: () => 1 });
+      const history = installModelDisclosureHistory(ctx, z, {
+        appendPluginRecord,
+        pluginRecordOf,
+      });
+      const session = await createFixtureSession(ctx, sessionId, {});
+      session.append('turn/start', { turn: 1 });
+      const message = {
+        ...createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: ordinaryMention }],
+        }),
+        id: MessageId(accepted.messageId),
+      };
+      session.append('user/message', message, { surfaceOp: 'append' });
+      const step = session.append('step/start', { turn: 1, step: 1 });
+      const opening = { id: randomUUID(), cursor: step.seq };
+      activeAttempt = {
+        ...activeAttempt,
+        id: opening.id,
+        cursor: SessionSeq(accepted.cursor),
+        turn: 1,
+        sourceTurn: 1,
+        prompts: [
+          {
+            sessionId,
+            messageId: message.id,
+            requestId,
+            scopeId: randomUUID(),
+            turn: 1,
+          },
+        ],
+        promptIds: [requestId],
+      };
+      const ordinaryCall = await resolveAndRedeem({
+        sessionId,
+        adapterId: guest.modelAdapterId,
+        recipient: activeAttempt.recipient,
+        provider: route.provider,
+        model: route.model,
+      });
+      const answer = 'Full answer about the ordinary deliverable';
+      const gateway = await gatewayFixture({
+        nextBinding: () => ordinaryCall,
+        async prepareReferences(...args) {
+          const prepared = await attached.prepareReferences!(...args);
+          expect(prepared).toMatchObject({
+            materialHistory: [],
+            materialLoginIds: [f.context.sessionId],
+          });
+          return prepared;
+        },
+        provider: {
+          classify: () => null,
+          async *stream(_call, input) {
+            expect(JSON.stringify(input.messages)).toContain(payload);
+            yield { type: 'text-delta', index: 0, text: answer };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          },
+        },
+      });
+      try {
+        const adapter = new GatewayLlmAdapter(
+          gateway.url + '/v1/stream',
+          'fixture',
+          {
+            provider: 'host-gateway',
+            model: 'fixture-model',
+            async resolveCallReference() {
+              return {
+                reference: 'a'.repeat(43),
+                recordMaterialDisclosure({ materialHistory, liveLoginIds }) {
+                  history.record(
+                    sessionId,
+                    { materialHistory },
+                    'assistant',
+                    opening,
+                    liveLoginIds,
+                  );
+                },
+                release() {},
+              };
+            },
+          },
+        );
+        const projectWeb = async (
+          frame: unknown,
+          cursor?: DEntryModelFollowCursor,
+        ) => {
+          const proof = await history.read(sessionId, frame, active, cursor);
+          if (!proof) return frame;
+          return db.begin(async (tx) => {
+            const verdict = await lockDEntryModelDisclosure(
+              tx,
+              host,
+              f.context.sessionId!,
+              f.a,
+              proof,
+              active,
+              await modelSelection.readDEntryLoginDispatchDeadline(
+                tx,
+                f.context,
+              ),
+            );
+            return projectDEntryModelHistory(frame, proof, verdict());
+          });
+        };
+        const text: string[] = [];
+        for await (const chunk of adapter.stream({
+          ...gateway.input(active),
+          sessionId,
+          messages: [message],
+        })) {
+          if (chunk.type !== 'text-delta') continue;
+          const frame = {
+            type: 'assistant-stream',
+            frame: {
+              type: 'chunk',
+              attemptId: opening.id,
+              index: 0,
+              revision: 2,
+              time: 0,
+              chunk,
+            },
+          };
+          const cursor = {
+            attempt: {
+              attemptId: opening.id,
+              startedAfterSeq: opening.cursor,
+              turn: 1,
+              step: 1,
+            },
+          };
+          expect(await projectWeb(frame, cursor)).toEqual(frame);
+          text.push(chunk.text);
+        }
+        expect(text).toEqual([answer]);
+        session.append(
+          'assistant/message',
+          {
+            turn: 1,
+            step: 1,
+            stream: [],
+            message: createAssistantMessage({
+              source: { provider: 'deepseek', model: 'fixture' },
+              content: [{ type: 'text', text: text.join('') }],
+            }),
+          },
+          { surfaceOp: 'append' },
+        );
+        const snapshot = {
+          type: 'snapshot',
+          cursor: session.seq - 1,
+          records: session
+            .snapshotEvents()
+            .map((event) => ({ type: 'event', event })),
+        };
+        expect(JSON.stringify(await projectWeb(snapshot))).toContain(answer);
+      } finally {
+        await gateway.close();
+      }
     } finally {
       await attached.close();
       currentAuthority.close();

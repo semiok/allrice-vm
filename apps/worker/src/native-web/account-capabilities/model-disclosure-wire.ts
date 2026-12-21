@@ -1,4 +1,5 @@
 export {
+  dEntryDelegatedFilePromptProof,
   dEntryModelDisclosureProofSchema,
   dEntryModelProjectionKeys,
   isDEntryModelProjectionKey,

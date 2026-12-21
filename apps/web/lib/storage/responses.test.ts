@@ -20,7 +20,7 @@ vi.mock('../identity/session', () => ({ getRequestContext: ports.context }));
 vi.mock('./runtime', () => ({ getStorageAdapter: ports.storage }));
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof DatabaseModule>()),
-  getStoredFile: ports.file,
+  getStoredFileForDownload: ports.file,
 }));
 
 describe('file download identity responses', () => {
@@ -64,6 +64,10 @@ describe('file download identity responses', () => {
     expect(await response.json()).toMatchObject({
       error: { code: 'AUTHORIZATION_DENIED' },
     });
+    expect(ports.file).toHaveBeenCalledWith(
+      expect.objectContaining({ actor: { type: 'user', id: 'member' } }),
+      'other-member-object',
+    );
     expect(ports.storage).not.toHaveBeenCalled();
   });
 });

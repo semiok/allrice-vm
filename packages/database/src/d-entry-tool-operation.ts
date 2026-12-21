@@ -27,6 +27,13 @@ import {
   type DEntryTeamReturn,
 } from './d-entry-team-returns.ts';
 import { readActiveOfficialToolSkills } from './employees/vocational-skill-state.ts';
+import { z } from 'zod';
+import { dEntryDerivedExportObject } from './d-entry-file-protection.ts';
+import {
+  pinDEntryReturnFileProofValidity,
+  recordDEntryDerivedFileMentions,
+} from './d-entry-operation-files.ts';
+
 import {
   runtimePolicyDigest,
   RuntimePolicyError,
@@ -58,6 +65,138 @@ export type LockDEntryTeamReturnToolAuthority = (
 
 const denied = () =>
   new RuntimePolicyError('d_entry_tool_authority_unavailable');
+
+const exportFileSources = 'dsh-workspace-export-file-sources-v1';
+type ExportFileCall = Pick<
+  DEntryNativeToolCall,
+  'session' | 'witnessId' | 'executionId' | 'argumentsDigest' | 'tool'
+>;
+
+async function readWorkspaceExportFileSources(
+  tx: TransactionSql,
+  runId: string,
+  claim: ExportFileCall,
+) {
+  const { session, witnessId, executionId, argumentsDigest } = claim;
+  const [row] = await tx<{ ids: unknown }[]>`
+    select payload->'returnFileProofIds' as ids from allrice_run_events
+    where run_id=${runId} and organization_id=${session.organizationId}
+      and workspace_id=${session.workspaceId} and event_type='harness.native'
+      and payload @> ${tx.json({
+        source: exportFileSources,
+        witnessId,
+        executionId,
+        argumentsDigest,
+        threadId: session.threadId,
+        nativeSessionId: session.nativeSessionId,
+      })}`;
+  return row && z.array(z.uuid()).min(1).parse(row.ids);
+}
+
+/** The native witness and its source proofs commit together. Checked source
+ * IDs belong to the observed turn, never to the model's arguments. */
+export async function recordDEntryWorkspaceExportFileSources(
+  tx: TransactionSql,
+  runId: string,
+  claim: ExportFileCall,
+  proofIds: readonly string[] | undefined,
+  teamReturn: DEntryNativeToolCall['teamReturn'],
+  derivedMentions: Parameters<typeof recordDEntryDerivedFileMentions>[4] = [],
+) {
+  if (claim.tool !== 'workspace.export.create') throw denied();
+  const { session, witnessId, executionId, argumentsDigest } = claim;
+  const recorded = await readWorkspaceExportFileSources(tx, runId, claim);
+  if (recorded && proofIds?.some((id) => !recorded.includes(id)))
+    throw new RuntimePolicyError('d_entry_export_replay_conflict');
+  const currentReturnFiles =
+    !recorded && teamReturn
+      ? (
+          await tx<{ id: string }[]>`
+          select event.id from allrice_run_events event where run_id=${runId}
+            and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
+            and event_type='harness.native' and payload @> ${tx.json({
+              source: 'dsh-native-tool-operation-v1',
+              kind: 'return-document',
+              ownerId: session.personId,
+              nativeSessionId: session.nativeSessionId,
+              threadId: session.threadId,
+            })} and (
+              payload ? 'referenceId'
+              or ${dEntryDerivedExportObject(tx, tx`(event.payload->>'objectId')::uuid`)}
+            )
+          union
+          select source.id::uuid from allrice_d_entry_task_queue q
+          cross join lateral jsonb_array_elements_text(q.input->'returnFileProofIds') as source(id)
+          where q.id=any(${teamReturn.memberIds}::uuid[]) and q.organization_id=${session.organizationId}
+            and q.person_id=${session.personId} and q.vm_id=${session.vmId} and q.source='delegation'
+            and q.input->'delegation'->>'runId'=${teamReturn.issuer.runId}
+            and q.input->'delegation'->>'nativeSessionId'=${session.nativeSessionId}
+            and q.input->'teamReturnAuthorization'=${tx.json(teamReturn.authorization)}`
+        ).map(({ id }) => id)
+      : [];
+  const ids = recorded ?? [
+    ...(proofIds ?? []),
+    ...currentReturnFiles,
+    ...(await recordDEntryDerivedFileMentions(
+      tx,
+      session,
+      runId,
+      witnessId,
+      derivedMentions,
+    )),
+  ];
+  const { assertCurrent } = await pinDEntryReturnFileProofValidity(
+    tx,
+    session,
+    ids,
+    () => {
+      throw denied();
+    },
+  );
+  const fileProofs = [...new Set(ids)].sort();
+  if (recorded) {
+    if (JSON.stringify(recorded) !== JSON.stringify(fileProofs))
+      throw new RuntimePolicyError('d_entry_export_replay_conflict');
+    assertCurrent();
+    return;
+  }
+  if (!fileProofs.length) return;
+  assertCurrent();
+  await tx`
+    insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
+    select ${session.organizationId},${session.workspaceId},${runId},coalesce(max(sequence)+1,0),
+      'harness.native',${tx.json({
+        source: exportFileSources,
+        witnessId,
+        executionId,
+        argumentsDigest,
+        threadId: session.threadId,
+        nativeSessionId: session.nativeSessionId,
+        returnFileProofIds: fileProofs,
+      })}
+    from allrice_run_events where run_id=${runId}`;
+  assertCurrent();
+}
+
+/** Called under the same transaction as reservation or final publication. */
+export async function lockDEntryWorkspaceExportFileSources(
+  tx: TransactionSql,
+  runId: string,
+  claim: ExportFileCall,
+) {
+  if (claim.tool !== 'workspace.export.create') throw denied();
+  const ids = await readWorkspaceExportFileSources(tx, runId, claim);
+  if (!ids) return;
+  const pinned = await pinDEntryReturnFileProofValidity(
+    tx,
+    claim.session,
+    ids,
+    () => {
+      throw denied();
+    },
+  );
+  return { ...pinned, ids };
+}
 
 /** Pin cutover -> physical VM -> exact Host before any Run lock,
  * including the sequence writer and runtime root registration. */

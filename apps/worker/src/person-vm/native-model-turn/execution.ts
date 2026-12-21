@@ -110,7 +110,10 @@ import {
   nativeRunExecutionIds,
   readNativePromptContributors,
 } from './prompt-ownership.js';
-import { createTurnReferenceContext } from './reference-context.js';
+import {
+  bindMaterialReferenceLogins,
+  createTurnReferenceContext,
+} from './reference-context.js';
 import {
   readSelection,
   logModelReferenceFailure,
@@ -3128,6 +3131,8 @@ export function createProductionNativeModelExecution(
                       ...evidence,
                       business: entry.business,
                       vocationalAdmission,
+                      readCurrentMaterialHistory: () =>
+                        entry.currentMaterialHistory,
                     });
                 }
               };
@@ -3407,18 +3412,23 @@ export function createProductionNativeModelExecution(
               entry.vocationalFileRequest
                 ? await entry.account.withPreparedFirstWrite(signal, runPrepare)
                 : await runPrepare();
-            if (prepared && entry && calls.get(call.native.callId) === entry) {
-              callsWithPreparedReferences.add(entry);
-              const materialLoginIds = entry.account?.currentMaterialLoginIds;
+            const current =
+              entry && calls.get(call.native.callId) === entry
+                ? entry
+                : undefined;
+            const authorized = bindMaterialReferenceLogins(
+              prepared,
+              current?.account?.currentMaterialLoginIds,
+            );
+            if (authorized && current) {
+              callsWithPreparedReferences.add(current);
               if (
-                materialLoginIds?.length &&
-                prepared.materialHistory !== undefined
-              ) {
-                entry.currentMaterialHistory = prepared.materialHistory;
-                return { ...prepared, materialLoginIds };
-              }
+                authorized.materialLoginIds?.length &&
+                authorized.materialHistory !== undefined
+              )
+                current.currentMaterialHistory = authorized.materialHistory;
             }
-            return prepared;
+            return authorized;
           };
         })(),
         async withMemoryIndex(call, signal, authority, start) {

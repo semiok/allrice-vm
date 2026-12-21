@@ -42,7 +42,10 @@ export function isEmployeeMaterialHistoryProof(proof: BrandMediaHistoryProof) {
   if (proof.kind === 'link') return Boolean(parseReferenceLink(proof.url));
   if (proof.kind !== 'quote') return false;
   try {
-    return decodeEmployeeFileMention(proof.encoded)?.pin.kind === 'material';
+    return (
+      decodeEmployeeFileMention(proof.encoded)?.pin.kind ===
+      (proof.derived ? 'deliverable' : 'material')
+    );
   } catch {
     return false;
   }
