@@ -662,10 +662,10 @@ export function bindEmployeeDelegationCard(
         try {
           const startedAt = lastBoundary;
           const current = await read(id, active);
-          if (!currentAuthority() || current.id !== id || receiptGrant?.aborted)
-            return;
+          if (!currentAuthority() || current.id !== id) return;
           if (directory.isDenied(current)) return stop.abort();
           latest = current;
+          if (receiptGrant?.aborted) receiptGrant = undefined;
           receiptGrant = read.holdTarget?.(current, active) ?? receiptGrant;
           setReceipt({
             artifactRevision,

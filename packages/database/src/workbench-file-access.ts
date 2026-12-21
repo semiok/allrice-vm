@@ -215,7 +215,7 @@ type FileAccess =
   | ReturnType<typeof evaluateFileAccess>
   | (typeof denied & { policy?: undefined; departments: [] });
 
-async function readDerivedOrigins(
+export async function readDerivedOrigins(
   sql: FilePolicyDatabase,
   scope: Parameters<typeof readDEntryDerivedFileAuthorities>[1],
   ids: readonly string[],

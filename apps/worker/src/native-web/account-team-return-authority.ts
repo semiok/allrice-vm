@@ -595,7 +595,7 @@ export async function lockAccountTeamHistory(
       deny,
     );
   }
-  return () => {
+  const assertCurrent = () => {
     const now = performance.now();
     const wallTime = Date.now();
     if (transactionDeadline !== undefined && now >= transactionDeadline)
@@ -607,6 +607,13 @@ export async function lockAccountTeamHistory(
         recordRevocation('returns', runId);
     if (rejected) return deny();
   };
+  return Object.assign(assertCurrent, {
+    fileProofIds: [
+      ...new Set(
+        [...authorized.values()].flatMap(({ fileProofIds }) => fileProofIds),
+      ),
+    ].sort(),
+  });
 }
 
 /** Commit this preparation before offering the native message. Resume and

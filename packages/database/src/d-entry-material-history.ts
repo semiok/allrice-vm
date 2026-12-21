@@ -5,6 +5,7 @@ import {
   type EmployeeFileMentionPin,
   type ModelSourceHistoryProof,
   decodeEmployeeFileMention,
+  readModelDeliverableMention,
   parseReferenceLink,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
@@ -17,10 +18,70 @@ import {
   readDeliverableReferenceRevisions,
 } from './reference-library.ts';
 import { DataAccessError } from './data.ts';
+import { readDEntryDerivedFileAuthorities } from './d-entry-operation-files.ts';
 
 type MaterialPin = Extract<EmployeeFileMentionPin, { kind: 'material' }>;
 type MaterialLocation =
   NonNullable<ReturnType<typeof parseReferenceLink>> | MaterialPin;
+
+async function readDerivedMentions(
+  tx: TransactionSql,
+  scope: { organizationId: string; workspaceId: string; ownerId: string },
+  threadId: string,
+  history: readonly ModelSourceHistoryProof[],
+  lock: boolean,
+) {
+  const pins = history.flatMap((proof) => {
+    const mention = readModelDeliverableMention(proof);
+    return mention?.threadId === threadId ? [{ proof, ...mention.pin }] : [];
+  });
+  const permitted = new Map<
+    string,
+    {
+      objectId: string;
+      checksum: string;
+      fileThreadId: string;
+      deadline: number;
+    }
+  >();
+  if (!pins.length) return permitted;
+  const rows = await tx<
+    { id: string; checksum: string; fileThreadId: string }[]
+  >`
+    select o.id,o.checksum,s.id as "fileThreadId" from allrice_storage_objects o
+    join allrice_deliverable_versions v on v.object_id=o.id and v.organization_id=o.organization_id
+      and v.workspace_id=o.workspace_id and v.owner_id=o.owner_id and v.platform_test_run_id is null
+    join allrice_chat_sessions s on s.id=v.session_id and s.organization_id=o.organization_id
+      and s.workspace_id=o.workspace_id and s.owner_id=o.owner_id and s.archived_at is null
+      and s.visibility='private' and s.execution_generation='4.0'
+    where o.id=any(${pins.map(({ objectId }) => objectId)}::uuid[]) and o.organization_id=${scope.organizationId}
+      and o.owner_id=${scope.ownerId} and o.workspace_id=${scope.workspaceId}
+      and o.immutable and o.state='ready' and o.deleted_at is null
+    order by o.id,v.id ${lock ? tx`for share of o,v,s nowait` : tx``}`;
+  const { allowed } = await readDEntryDerivedFileAuthorities(
+    tx,
+    {
+      organizationId: scope.organizationId,
+      workspaceId: scope.workspaceId,
+      personId: scope.ownerId,
+    },
+    rows.map(({ id }) => id),
+    lock,
+  );
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  for (const { proof, objectId, checksum } of pins) {
+    const row = byId.get(objectId);
+    const source = allowed.get(objectId);
+    if (row?.checksum === checksum && source)
+      permitted.set(JSON.stringify(proof), {
+        objectId,
+        checksum,
+        fileThreadId: row.fileThreadId,
+        deadline: source.deadline,
+      });
+  }
+  return permitted;
+}
 
 /** Pin actual resource keys in the same order for retained Brand content and
  * for ordinary material-derived replies. Each read batches its known sources. */
@@ -270,7 +331,6 @@ export async function readDEntryMaterialHistory(
       return [];
     }
   });
-  if (!locators.length) return { allows: () => false };
   const principal = await (lock && readLockedPrincipal
     ? readLockedPrincipal()
     : readContentPrincipal(context, tx, lock));
@@ -278,19 +338,28 @@ export async function readDEntryMaterialHistory(
     principal?.userId !== scope.ownerId ||
     principal.organizationId !== scope.organizationId
   )
-    return { allows: () => false };
-  const references = await readReferenceHistorySources(
+    return { allows: () => false, derivedFiles: [] };
+  const derived = await readDerivedMentions(
     tx,
-    context,
-    principal,
     { ...scope, workspaceId: scope.workspaceId },
-    [...new Set(locators.map(({ location }) => location.revisionId))],
-    [],
+    threadId,
+    history,
     lock,
   );
+  const references = locators.length
+    ? await readReferenceHistorySources(
+        tx,
+        context,
+        principal,
+        { ...scope, workspaceId: scope.workspaceId },
+        [...new Set(locators.map(({ location }) => location.revisionId))],
+        [],
+        lock,
+      )
+    : undefined;
   const retained = new Map(
     locators.flatMap(({ proof, location }) => {
-      const source = references.material(location);
+      const source = references?.material(location);
       return source ? [[JSON.stringify(proof), source.id] as const] : [];
     }),
   );
@@ -307,8 +376,12 @@ export async function readDEntryMaterialHistory(
       : [];
   const expiry = new Map(deadlines.map(({ id, ms }) => [id, started + ms]));
   return {
+    derivedFiles: [...derived.values()],
     allows(proof: ModelSourceHistoryProof) {
-      const id = retained.get(JSON.stringify(proof));
+      const key = JSON.stringify(proof);
+      const file = derived.get(key);
+      if (file) return Date.now() < file.deadline;
+      const id = retained.get(key);
       return (
         id !== undefined && performance.now() < (expiry.get(id) ?? Infinity)
       );

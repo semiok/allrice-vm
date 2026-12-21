@@ -739,8 +739,9 @@ function participantJoins(tx: TransactionSql) {
 function currentParticipant(
   tx: TransactionSql,
   host: Pick<DEntryAccountHostKey, 'vmId' | 'personId' | 'organizationId'>,
+  vmIds?: readonly string[],
 ) {
-  return tx`n.vm_id=${host.vmId} and n.person_id=${host.personId} and n.organization_id=${host.organizationId}
+  return tx`${vmIds ? tx`n.vm_id=any(${[...vmIds]}::uuid[])` : tx`n.vm_id=${host.vmId}`} and n.person_id=${host.personId} and n.organization_id=${host.organizationId}
       and n.parent_native_session_id is null
       and exists(select from allrice_memberships m where m.user_id=n.person_id
         and m.organization_id=n.organization_id and m.active and m.role in ('admin','member')
@@ -846,6 +847,7 @@ export async function readDEntryActiveDelegationSessions(
   host: Pick<DEntryAccountHostKey, 'vmId' | 'personId' | 'organizationId'>,
   nativeIds: readonly string[],
   signal?: AbortSignal,
+  vmIds?: readonly string[],
 ): Promise<{ allowedIds: string[]; frozenIds: string[] }> {
   const unique = [...new Set(nativeIds)];
   if (!unique.length) return { allowedIds: [], frozenIds: [] };
@@ -880,7 +882,7 @@ export async function readDEntryActiveDelegationSessions(
     join allrice_users u on u.id=i.owner_id and u.status='active'
     join allrice_organizations o on o.id=i.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
     join allrice_workspaces w on w.id=n.workspace_id and w.organization_id=o.id and w.archived_at is null
-    where ${currentParticipant(tx, host)}
+    where ${currentParticipant(tx, host, vmIds)}
       and n.native_session_id=any(${unique}::text[])`;
   signal?.throwIfAborted();
   if (!rows.length) return { allowedIds: [], frozenIds: [] };

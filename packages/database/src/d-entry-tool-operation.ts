@@ -31,6 +31,7 @@ import { z } from 'zod';
 import {
   dEntryDerivedExportObject,
   pinDEntryReturnFileProofValidity,
+  recordDEntryDerivedFileMentions,
 } from './d-entry-operation-files.ts';
 
 import {
@@ -99,15 +100,16 @@ export async function recordDEntryWorkspaceExportFileSources(
   runId: string,
   claim: ExportFileCall,
   proofIds: readonly string[] | undefined,
-  teamReturn: boolean,
+  teamReturn: DEntryNativeToolCall['teamReturn'],
+  derivedMentions: Parameters<typeof recordDEntryDerivedFileMentions>[4] = [],
 ) {
   if (claim.tool !== 'workspace.export.create') throw denied();
   const { session, witnessId, executionId, argumentsDigest } = claim;
   const recorded = await readWorkspaceExportFileSources(tx, runId, claim);
-  const ids =
-    proofIds ??
-    recorded ??
-    (teamReturn
+  if (recorded && proofIds?.some((id) => !recorded.includes(id)))
+    throw new RuntimePolicyError('d_entry_export_replay_conflict');
+  const currentReturnFiles =
+    !recorded && teamReturn
       ? (
           await tx<{ id: string }[]>`
           select event.id from allrice_run_events event where run_id=${runId}
@@ -121,9 +123,28 @@ export async function recordDEntryWorkspaceExportFileSources(
             })} and (
               payload ? 'referenceId'
               or ${dEntryDerivedExportObject(tx, tx`(event.payload->>'objectId')::uuid`)}
-            )`
+            )
+          union
+          select source.id::uuid from allrice_d_entry_task_queue q
+          cross join lateral jsonb_array_elements_text(q.input->'returnFileProofIds') as source(id)
+          where q.id=any(${teamReturn.memberIds}::uuid[]) and q.organization_id=${session.organizationId}
+            and q.person_id=${session.personId} and q.vm_id=${session.vmId} and q.source='delegation'
+            and q.input->'delegation'->>'runId'=${teamReturn.issuer.runId}
+            and q.input->'delegation'->>'nativeSessionId'=${session.nativeSessionId}
+            and q.input->'teamReturnAuthorization'=${tx.json(teamReturn.authorization)}`
         ).map(({ id }) => id)
-      : []);
+      : [];
+  const ids = recorded ?? [
+    ...(proofIds ?? []),
+    ...currentReturnFiles,
+    ...(await recordDEntryDerivedFileMentions(
+      tx,
+      session,
+      runId,
+      witnessId,
+      derivedMentions,
+    )),
+  ];
   const { assertCurrent } = await pinDEntryReturnFileProofValidity(
     tx,
     session,

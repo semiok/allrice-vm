@@ -1265,6 +1265,61 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }),
         );
 
+        const textOnly = cards.find(
+          (card) =>
+            card.workspaceId === workspaceId &&
+            card.id !== changed.id &&
+            card.id !== cards[1]?.id,
+        )!;
+        const proofId = randomUUID();
+        await db.begin(async (tx) => {
+          const [file] = await tx<
+            { id: string; run_id: string; payload: Record<string, string> }[]
+          >`
+            select id,run_id,payload from allrice_run_events
+            where id=any(${exactIds}::uuid[]) and payload->>'objectId'=${bulk.objectId}`;
+          if (!file)
+            throw Error('Missing source for the protected text receipt');
+          await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+            select ${proofId},${organizationId},${workspaceId},${file.run_id},coalesce(max(sequence)+1,0),'harness.native',${tx.json(
+              {
+                source: 'dsh-native-tool-operation-v1',
+                kind: 'return-document',
+                ownerId: personId,
+                threadId: root.threadId,
+                nativeSessionId: root.nativeSessionId,
+                fileThreadId: file.payload.sourceThreadId!,
+                sourceWorkspaceId: file.payload.sourceWorkspaceId!,
+                objectId: file.payload.objectId!,
+                checksum: file.payload.checksum!,
+                versionId: file.payload.versionId!,
+                artifactRunId: file.payload.artifactRunId!,
+                referenceId: file.id,
+                delegated: file.payload,
+              },
+            )} from allrice_run_events where run_id=${file.run_id}`;
+          await tx`update allrice_d_entry_task_queue set input=input || ${tx.json({ returnFileProofIds: [proofId] })} where id=${textOnly.id}`;
+        });
+        const textRequest = {
+          threadId: root.threadId,
+          statusIds: [textOnly.id],
+        };
+        const textResponse = await read(textRequest);
+        expect(textResponse.status).toBe(200);
+        expect(workerReceiptHeader).toBe('delegation');
+        expect(textResponse.headers.get(accountPublicationHeader)).toBeNull();
+        const { statuses: textStatuses } = DEntryDelegationStatusesSchema.parse(
+          await textResponse.json(),
+        );
+        expect(textStatuses).toEqual([
+          expect.objectContaining({
+            id: textOnly.id,
+            state: 'succeeded',
+            result: guestResult,
+          }),
+        ]);
+        expect(textStatuses[0]?.delegatedArtifacts ?? []).toHaveLength(0);
+
         const writesBeforeRevocation = webWrites;
         beforeBrowserWrite = async () => {
           beforeBrowserWrite = undefined;
@@ -1291,6 +1346,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(deniedBody).not.toContain(guestResult);
         expect(deniedBody).not.toContain('team-delivery-');
         expect(webWrites).toBe(writesBeforeRevocation);
+        expect(await (await read(textRequest)).text()).not.toContain(
+          guestResult,
+        );
 
         beforeBrowserWrite = async () => {
           beforeBrowserWrite = undefined;

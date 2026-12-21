@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { UuidSchema } from './common.ts';
 import { DEntryIdentitySchema } from './d-entry.ts';
+import { decodeEmployeeFileMention } from './employee-file-mention.ts';
 import {
   dEntryModelDisclosureProofSchema,
   type modelSourceHistoryProofSchema,
@@ -9,6 +10,17 @@ import {
 export type ModelSourceHistoryProof = z.infer<
   ReturnType<typeof modelSourceHistoryProofSchema>
 >;
+
+export function readModelDeliverableMention(proof: ModelSourceHistoryProof) {
+  if (proof.kind !== 'quote') return;
+  try {
+    const mention = decodeEmployeeFileMention(proof.encoded);
+    if (mention?.pin.kind === 'deliverable')
+      return { threadId: mention.threadId, pin: mention.pin };
+  } catch {
+    return;
+  }
+}
 
 export const DEntryModelDisclosureProofSchema =
   dEntryModelDisclosureProofSchema(z);
@@ -19,7 +31,7 @@ export type DEntryModelDisclosureProof = z.infer<
 
 const index = z.int().nonnegative();
 const projectionPath = z.union([
-  z.tuple([z.enum(['todos', 'subagent'])]),
+  z.tuple([z.enum(['title', 'todos', 'subagent'])]),
   z.tuple([z.literal('turnOutline'), z.enum(['prompt', 'response']), index]),
   z.tuple([z.literal('subagentCatalog'), index]),
   z.tuple([z.literal('userQuestions'), z.enum(['active', 'settled']), index]),

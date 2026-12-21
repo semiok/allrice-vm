@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
 import type { AccountTeamToolHistory } from '../account-capabilities/team-lease-wire.js';
 import {
@@ -158,7 +159,7 @@ type DelegationGrantAuthority = (
   tx: EmployeeInboxTransaction,
   binding: DEntryEmployeeSessionBinding,
   pinnedHost?: { signal: AbortSignal },
-) => Promise<() => void>;
+) => Promise<(() => void) & { fileProofIds: readonly string[] }>;
 
 export function withAccountTeamDelegationAuthority<T>(
   input: {
@@ -175,6 +176,7 @@ export function withAccountTeamDelegationAuthority<T>(
   issue: (
     issuer: Awaited<ReturnType<typeof requireDEntryDelegationIssuer>> & {
       proof: z.infer<typeof DEntryDelegationOriginSchema>;
+      fileProofIds: readonly string[];
     },
     requireGrant: DelegationGrantAuthority,
   ) => Promise<T>,
@@ -238,7 +240,14 @@ export function withAccountTeamDelegationAuthority<T>(
       files?.assertCurrent();
     };
     assertCurrent();
-    return assertCurrent;
+    return Object.assign(assertCurrent, {
+      fileProofIds: [
+        ...new Set([
+          ...assertHistoryCurrent.fileProofIds,
+          ...(history?.returnFileProofIds ?? []),
+        ]),
+      ].sort(),
+    });
   };
   return getDatabase()
     .begin(async (tx) => {
@@ -280,10 +289,23 @@ export function withAccountTeamDelegationAuthority<T>(
         authorization.kind === 'built-in' &&
         readBuiltInDelegationEvidence(running.input, current.binding, running);
       if (authorization.kind === 'built-in' && !builtIn) throw denied();
-      await requireGrant(tx, current.binding, issuerLoginId, undefined, {
-        signal,
-      });
-      return { ...current, proof, issuerLoginId, intent, builtIn };
+      const grant = await requireGrant(
+        tx,
+        current.binding,
+        issuerLoginId,
+        undefined,
+        {
+          signal,
+        },
+      );
+      return {
+        ...current,
+        proof,
+        issuerLoginId,
+        intent,
+        builtIn,
+        fileProofIds: grant.fileProofIds,
+      };
     })
     .catch((error: unknown) => rethrowDelegationAdmission(error, signal))
     .then(async (issuer) => {
@@ -1184,7 +1206,7 @@ export function runAccountTeamDelegation(
         request.instructions,
       );
       const { operationId } = deliveryIds;
-      const requestId = input.history?.returnFileProofIds?.length
+      const requestId = issuer.fileProofIds.length
         ? dEntryDelegatedFileRequestId(operationId)
         : deliveryIds.requestId;
       // Both callers have pinned the VM and Host before touching the sender's
@@ -1248,10 +1270,8 @@ export function runAccountTeamDelegation(
           requestId,
           input: {
             delegation: issuer.proof,
-            ...(input.history?.returnFileProofIds?.length && {
-              returnFileProofIds: [
-                ...new Set(input.history.returnFileProofIds),
-              ].sort(),
+            ...(issuer.fileProofIds.length && {
+              returnFileProofIds: [...issuer.fileProofIds],
             }),
             teamReturnAuthorization: {
               grantEpoch: input.grantEpoch,
@@ -1270,6 +1290,10 @@ export function runAccountTeamDelegation(
         signal,
         async (tx, binding) => {
           const assertCurrent = await requireGrant(tx, binding);
+          if (
+            !isDeepStrictEqual(assertCurrent.fileProofIds, issuer.fileProofIds)
+          )
+            throw denied();
           await assertDEntryA2WriteOpen(tx, root, {
             pinRoot: true,
             publication: 'dispatch',

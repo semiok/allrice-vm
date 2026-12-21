@@ -140,7 +140,12 @@ export async function withEmployeeFileMentions<T>(
   signal: AbortSignal,
   qualify: (identity: DEntryIdentity) => Promise<void>,
   body: (
-    files: (Awaited<ReturnType<typeof requireOriginal>> | null)[],
+    files: (
+      | (Awaited<ReturnType<typeof requireOriginal>> & {
+          derivedDeadline?: number;
+        })
+      | null
+    )[],
     tx: Sql,
     active: AbortSignal,
   ) => Promise<T>,
@@ -177,7 +182,11 @@ export async function withEmployeeFileMentions<T>(
     for (const target of targets) {
       active.throwIfAborted();
       try {
-        files.push(await requireOriginal(tx, context, target));
+        const file = await requireOriginal(tx, context, target);
+        const derived = lineage.get(file.object.id);
+        files.push(
+          derived ? { ...file, derivedDeadline: derived.deadline } : file,
+        );
       } catch (error) {
         if (
           target.kind !== 'material-link' ||

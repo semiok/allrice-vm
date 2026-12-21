@@ -1064,6 +1064,7 @@ export function createAccountWorkbenchBrowser(
     { stop: AbortController; signal: AbortSignal }
   >();
   const delegationArtifacts = new Map<string, Map<string, AbortController>>();
+  const awaitingFreshDelegations = new Set<string>();
   const observedDelegationTasks = new Set<string>();
   const pendingTeamRosters = new Map<Promise<void>, ReadonlySet<string>>();
   type DirectoryFlight = {
@@ -3079,6 +3080,7 @@ export function createAccountWorkbenchBrowser(
     queuedDelegations.clear();
     delegationRequests.clear();
     unavailableDelegations.clear();
+    awaitingFreshDelegations.clear();
     delegationGrants.clear();
     for (const artifacts of delegationArtifacts.values())
       for (const grant of artifacts.values())
@@ -3147,15 +3149,23 @@ export function createAccountWorkbenchBrowser(
     return grant.signal;
   }
 
-  function withdrawDelegations(ids: Iterable<string>, batch?: DelegationBatch) {
+  function withdrawDelegations(
+    ids: Iterable<string>,
+    batch?: DelegationBatch,
+    permanent = true,
+  ) {
     let changed = false;
     for (const id of ids) {
       if (
         (batch && delegationRequests.get(id) !== batch) ||
-        unavailableDelegations.has(id)
+        unavailableDelegations.has(id) ||
+        (!permanent && awaitingFreshDelegations.has(id))
       )
         continue;
-      unavailableDelegations.add(id);
+      if (permanent) {
+        unavailableDelegations.add(id);
+        awaitingFreshDelegations.delete(id);
+      } else awaitingFreshDelegations.add(id);
       delegationGrants.get(id)?.stop.abort(delegationUnavailable);
       delegationGrants.delete(id);
       for (const grant of delegationArtifacts.get(id)?.values() ?? [])
@@ -3265,15 +3275,25 @@ export function createAccountWorkbenchBrowser(
       if (preceding.length)
         await waitForAcknowledgement(Promise.all(preceding), active);
       assertDelegationSelection(root, active);
-      const reply = await request(
-        'delegation',
-        {
-          workspaceId: root.target.workspaceId,
-          threadId: root.target.threadId,
-          statusIds: ids,
-        },
-        active,
-      );
+      const read = () =>
+        request(
+          'delegation',
+          {
+            workspaceId: root.target.workspaceId,
+            threadId: root.target.threadId,
+            statusIds: ids,
+          },
+          active,
+        );
+      let reply = await read();
+      assertDelegationSelection(root, active);
+      if (reply.status === 403) {
+        // The final write gate can reject a stale batch for one file. Drop that
+        // snapshot now and let the next authorized snapshot select survivors.
+        withdrawDelegations(ids, batch, false);
+        await reply.body?.cancel().catch(() => undefined);
+        reply = await read();
+      }
       assertDelegationSelection(root, active);
       if (reply.status === 403 || reply.status === 404) {
         withdrawDelegations(ids, batch);
@@ -3306,6 +3326,7 @@ export function createAccountWorkbenchBrowser(
       assertDelegationSelection(root, active);
       for (const view of statuses) {
         if (unavailableDelegations.has(view.id)) continue;
+        awaitingFreshDelegations.delete(view.id);
         if (view.delegatedArtifacts)
           view.delegatedArtifacts = view.delegatedArtifacts.filter(
             ({ id }) => !batch.withdrawnArtifacts.has(id),

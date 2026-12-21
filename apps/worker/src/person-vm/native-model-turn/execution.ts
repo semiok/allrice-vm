@@ -3128,6 +3128,8 @@ export function createProductionNativeModelExecution(
                       ...evidence,
                       business: entry.business,
                       vocationalAdmission,
+                      readCurrentMaterialHistory: () =>
+                        entry.currentMaterialHistory,
                     });
                 }
               };

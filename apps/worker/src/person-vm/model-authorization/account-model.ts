@@ -35,6 +35,7 @@ import {
   DEntryTeamReturnToolAuthoritySchema,
   readDEntryAdmittedTeamIntent,
   readBuiltInDelegationEvidence,
+  readModelDeliverableMention,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   type ContentPrincipal,
@@ -870,10 +871,15 @@ export function createProductionAccountModel(
       admitsMaterialSources && kind === 'assistant';
     if (materialHistory) {
       if (!admitsMaterialSources) return denied();
-      await modules.require(
-        { moduleId: 'enterprise-materials', context, identity },
-        active,
+      const sourceModules = new Set(
+        materialHistory.map((proof) =>
+          readModelDeliverableMention(proof)
+            ? ('deliverables' as const)
+            : ('enterprise-materials' as const),
+        ),
       );
+      for (const moduleId of sourceModules)
+        await modules.require({ moduleId, context, identity }, active);
     }
     async function assertTask(
       signal: AbortSignal,
@@ -1005,11 +1011,8 @@ export function createProductionAccountModel(
     const forwardedProof = forwardedFiles
       ? dEntryDelegatedFileProofId(acceptedTask.requestId)
       : undefined;
-    if (
-      forwardedProof &&
-      kind !== 'session-title' &&
-      !wanted.returnFileProofIds?.includes(forwardedProof)
-    )
+    if (forwardedFiles && kind === 'session-title') return denied();
+    if (forwardedProof && !wanted.returnFileProofIds?.includes(forwardedProof))
       return denied();
     const protectedDisclosure =
       teamReturnTask !== null ||
@@ -1438,8 +1441,44 @@ export function createProductionAccountModel(
     async function lockVocationalAdmission(
       signal: AbortSignal,
       tx: BusinessTransaction,
-    ) {
+      office?: { currentSources?: readonly ModelSourceHistoryProof[] },
+    ): Promise<void | {
+      fileProofIds?: readonly string[];
+      derivedFiles?: Awaited<
+        ReturnType<typeof assertMaterialModelHistory>
+      >['derivedFiles'];
+    }> {
       await lockTaskAdmission(signal, tx, false);
+      if (!office) return;
+      const history = wanted.teamHistoryReturns?.length
+        ? await assertTeamModelHistory(tx, signal, {
+            key,
+            teamEmployee,
+            epoch: wanted.teamGrantEpoch,
+            returns: wanted.teamHistoryReturns,
+            currentLoginSessionId: acceptedTask.loginSessionId ?? undefined,
+          })
+        : undefined;
+      const quotes = [
+        ...(materialHistory ?? []),
+        ...(office.currentSources ?? []),
+      ].filter(readModelDeliverableMention);
+      const material = quotes.length
+        ? await assertMaterialModelHistory(
+            tx,
+            context,
+            teamEmployee.threadId,
+            quotes,
+            signal,
+            true,
+          )
+        : undefined;
+      history?.();
+      material?.();
+      return {
+        fileProofIds: history?.fileProofIds,
+        derivedFiles: material?.derivedFiles,
+      };
     }
     async function assertReturnFileContext(
       signal: AbortSignal,
@@ -1825,6 +1864,7 @@ export function createProductionAccountModel(
               > = async (tx, active, delivery) => {
                 guest.revoked.throwIfAborted();
                 taskRuntimeRevoked?.throwIfAborted();
+                let assertFilesCurrent: (() => void) | undefined;
                 await assertAccountTeamReturn(
                   tx,
                   key,
@@ -1834,6 +1874,9 @@ export function createProductionAccountModel(
                   preference,
                   false,
                   delivery,
+                  (check) => {
+                    assertFilesCurrent = check;
+                  },
                 );
                 const refuse = () => {
                   throw new RuntimePolicyError(
@@ -1844,6 +1887,7 @@ export function createProductionAccountModel(
                 (await assertReturnFileContext(active, tx, refuse))?.();
                 guest.revoked.throwIfAborted();
                 taskRuntimeRevoked?.throwIfAborted();
+                assertFilesCurrent?.();
               };
               return lock;
             },

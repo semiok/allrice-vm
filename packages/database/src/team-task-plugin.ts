@@ -177,12 +177,22 @@ export async function readDEntryTeamEpoch(
   employee: Employee,
   lock = false,
 ) {
-  const [row] = await settingQuery(tx, employee, lock ? 'share' : false);
-  const legacy = legacyEpoch(
-    LegacyTeamTaskSettingSchema.safeParse(row?.value).data ?? uninstalled,
-    employee,
-  );
-  return legacy ?? builtInEpoch(employee);
+  return (await readDEntryTeamEpochs(tx, employee, lock)).epoch(employee);
+}
+
+export async function readDEntryTeamEpochs(
+  tx: TransactionSql | Sql,
+  account: Account,
+  lock: boolean,
+) {
+  const [row] = await settingQuery(tx, account, lock ? 'share' : false);
+  const state =
+    LegacyTeamTaskSettingSchema.safeParse(row?.value).data ?? uninstalled;
+  return {
+    epoch: (employee: Employee) =>
+      legacyEpoch(state, employee) ?? builtInEpoch(employee),
+    legacy: (employee: Employee) => legacyEpoch(state, employee),
+  };
 }
 
 export async function matchesDEntryTeamAuthorization(

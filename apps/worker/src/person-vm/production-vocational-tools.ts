@@ -9,6 +9,7 @@ import {
   DelegatedArtifactReferenceSchema,
   vocationalManagedToolNames,
   vocationalManagedTools,
+  type ModelSourceHistoryProof,
 } from '@allrice/contracts';
 import {
   ArtifactReviewError,
@@ -529,7 +530,10 @@ type Admission = NonNullable<
 
 export async function executeVocationalCall(input: {
   admission: Admission;
-  receipt: Pick<Receipt, 'run' | 'request'>;
+  receipt: Pick<Receipt, 'run' | 'request'> & {
+    readCurrentMaterialHistory?: () =>
+      readonly ModelSourceHistoryProof[] | undefined;
+  };
   fact: NativeManagedToolObservation;
   args: unknown;
   workerId: string;
@@ -754,7 +758,13 @@ export async function executeVocationalCall(input: {
     backendAdmissionStarted = false;
     await transaction`set local lock_timeout = '1500ms'`;
     await transaction`set local statement_timeout = '10000ms'`;
-    await account.lockVocationalAdmission(signal, transaction);
+    const officeFiles = await account.lockVocationalAdmission(
+      signal,
+      transaction,
+      workspaceExport
+        ? { currentSources: receipt.readCurrentMaterialHistory?.() }
+        : undefined,
+    );
     const [locked] =
       await transaction`select id from allrice_runs where id=${run.runId}
       and organization_id=${run.organizationId} and workspace_id=${run.workspaceId}
@@ -944,14 +954,21 @@ export async function executeVocationalCall(input: {
     if (admission.teamReturn) teamReturnAction = action;
     if (
       workspaceExport &&
-      (account.returnFileProofIds?.length || admission.teamReturn)
+      (account.returnFileProofIds?.length ||
+        officeFiles?.fileProofIds?.length ||
+        officeFiles?.derivedFiles?.length ||
+        admission.teamReturn)
     )
       await recordDEntryWorkspaceExportFileSources(
         transaction,
         run.runId,
         action.claim,
-        account.returnFileProofIds,
-        Boolean(admission.teamReturn),
+        [
+          ...(account.returnFileProofIds ?? []),
+          ...(officeFiles?.fileProofIds ?? []),
+        ],
+        admission.teamReturn,
+        officeFiles?.derivedFiles,
       );
     const recovery =
       workspaceExport && !admission.teamReturn

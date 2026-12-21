@@ -45,8 +45,10 @@ import {
   dEntryReleasePolicyKey,
   executeDEntryProjectWorkspace,
   finishDEntryBrowserRun,
+  getWorkbenchArtifact,
   hasUnfinishedDEntryHostToolOperations,
   listDEntryNativeRunCandidates,
+  listWorkbenchArtifacts,
   manageOfficialVocationalSkill,
   markStorageReady,
   publishCapturedDEntryDelivery,
@@ -56,6 +58,7 @@ import {
   projectServicePreviewTarget,
   readActiveOfficialSkills,
   readDEntryTeamReturns,
+  readDEntryMaterialHistory,
   readWorkbenchDeliverables,
   readWorkbenchDeliverableIds,
   readWorkbenchFile,
@@ -5079,6 +5082,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         const invocation = (
           fileName: string,
           confirmedCalls: string[] = [],
+          quoted?: { kind: 'quote'; encoded: string },
         ) => {
           const callId = randomUUID();
           const fact = {
@@ -5103,7 +5107,29 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             callId,
             run: () =>
               executeVocationalCall({
-                admission: admitted,
+                admission: quoted
+                  ? {
+                      ...admitted,
+                      account: {
+                        ...admitted.account,
+                        returnFileProofIds: undefined,
+                        async lockVocationalAdmission(active, tx, office) {
+                          await account.lockVocationalAdmission(active, tx);
+                          const sources = office?.currentSources ?? [];
+                          const current = await readDEntryMaterialHistory(
+                            tx,
+                            f.context,
+                            f.a.threadId,
+                            sources,
+                            true,
+                          );
+                          expect(sources).toEqual([quoted]);
+                          expect(sources.every(current.allows)).toBe(true);
+                          return { derivedFiles: current.derivedFiles };
+                        },
+                      },
+                    }
+                  : admitted,
                 receipt: {
                   run: {
                     runId: followUp.id,
@@ -5112,6 +5138,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                     ownerId: personId,
                   },
                   request,
+                  ...(quoted && { readCurrentMaterialHistory: () => [quoted] }),
                 },
                 fact,
                 args: { format: 'docx', fileName, content: title },
@@ -5135,10 +5162,58 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             signal,
           ),
         ).toBe(true);
+        const threadId = f.a.threadId;
+        const quote = {
+          kind: 'quote' as const,
+          encoded: encodeEmployeeFileMention({
+            threadId,
+            label: 'follow-up',
+            pin: {
+              kind: 'deliverable',
+              objectId: output.objectId,
+              checksum: (
+                await getWorkbenchArtifact(
+                  f.context,
+                  threadId,
+                  output.versionId,
+                  db,
+                )
+              ).object.checksum,
+            },
+          }),
+        };
+        const list = () =>
+          listWorkbenchArtifacts(f.context, threadId, undefined, db);
+        const history = () =>
+          db.begin((tx) =>
+            readDEntryMaterialHistory(tx, f.context, threadId, [quote], false),
+          );
+        expect(
+          (await list()).artifacts.map(({ version }) => version.id),
+        ).toContain(output.versionId);
+        expect((await history()).allows(quote)).toBe(true);
         const repeated = await original.run();
         expect(repeated.text).toContain(output.versionId);
         const unknown = invocation('follow-up');
         expect((await unknown.run()).text).toContain(output.versionId);
+        const descendant = invocation(
+          'quoted-follow-up',
+          [original.callId, unknown.callId],
+          quote,
+        );
+        const quotedOutput = await descendant.run();
+        expect(quotedOutput.outcome).toBe('result');
+        const child = JSON.parse(quotedOutput.text) as {
+          objectId: string;
+          versionId: string;
+        };
+        expect(
+          await authorizeDEntryDerivedDownload(
+            f.context,
+            child.objectId,
+            signal,
+          ),
+        ).toBe(true);
         const previewBefore = await preview(reference.id);
         const deliver = vi.fn();
         const put = LocalStorageAdapter.prototype.put;
@@ -5156,6 +5231,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             await invocation('revoked-before-register', [
               original.callId,
               unknown.callId,
+              descendant.callId,
             ]).run(),
           ).toMatchObject({
             outcome: 'rejected',
@@ -5172,12 +5248,25 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         await expect(
           authorizeDEntryDerivedDownload(f.context, output.objectId, signal),
         ).rejects.toMatchObject({ code: 'not_found' });
+        await expect(
+          getWorkbenchArtifact(f.context, threadId, output.versionId, db),
+        ).rejects.toMatchObject({ code: 'artifact_not_found' });
+        await expect(
+          authorizeDEntryDerivedDownload(f.context, child.objectId, signal),
+        ).rejects.toMatchObject({ code: 'not_found' });
+        expect(
+          (await list()).artifacts.map(({ version }) => version.id),
+        ).not.toContain(output.versionId);
+        expect((await history()).allows(quote)).toBe(false);
         const afterWithdrawal = await unknown.run();
         expect(afterWithdrawal.text).not.toContain(output.versionId);
         expect(afterWithdrawal.text).not.toContain(title);
-        expect(
-          await db`select version_id from allrice_workbench_artifacts where run_id=${followUp.id}`,
-        ).toEqual([{ version_id: output.versionId }]);
+        const published = await db<
+          { version_id: string }[]
+        >`select version_id from allrice_workbench_artifacts where run_id=${followUp.id}`;
+        expect(published.map(({ version_id }) => version_id).sort()).toEqual(
+          [output.versionId, child.versionId].sort(),
+        );
         expect(await brandGrant()).toBe(brand);
         expect(await memories()).toEqual(memoryBefore);
       }

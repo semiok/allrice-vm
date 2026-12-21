@@ -835,6 +835,7 @@ export async function readDEntryBusinessDelivery(
   tx: TransactionSql,
   scope: DEntryBusinessScope,
   versionId: string,
+  captureDerivedDeadline?: (deadline: number) => void,
 ) {
   const {
     principal,
@@ -866,7 +867,15 @@ export async function readDEntryBusinessDelivery(
       and dv.owner_id=${session.personId} and dv.platform_test_run_id is null
       and ${businessDeliverablePredicate(tx)} for share of dv,o`;
   if (!eligible) return deny();
-  return readArtifact(tx, principal, original.session_id, versionId, true);
+  return readArtifact(
+    tx,
+    principal,
+    original.session_id,
+    versionId,
+    true,
+    false,
+    captureDerivedDeadline,
+  );
 }
 
 export type DEntryBusinessReference = {
@@ -875,6 +884,7 @@ export type DEntryBusinessReference = {
   fileName: string;
   archive: boolean;
   image: boolean;
+  derivedDeadline?: number;
 };
 
 export async function readDEntryBusinessFileMention(
@@ -890,10 +900,13 @@ export async function readDEntryBusinessFileMention(
         and workspace_id=${session.workspaceId} and owner_id=${session.personId}
         and platform_test_run_id is null order by version desc,id limit 1`;
     if (!version) return deny();
+    let derivedDeadline: number | undefined;
     const {
       object,
       version: { fileName },
-    } = await readDEntryBusinessDelivery(tx, scope, version.id);
+    } = await readDEntryBusinessDelivery(tx, scope, version.id, (deadline) => {
+      derivedDeadline = deadline;
+    });
     if (object.checksum !== target.checksum) return deny();
     return {
       pin: target,
@@ -901,6 +914,7 @@ export async function readDEntryBusinessFileMention(
       fileName,
       archive: object.mediaType === 'application/zip',
       image: false,
+      ...(derivedDeadline !== undefined && { derivedDeadline }),
     };
   }
 

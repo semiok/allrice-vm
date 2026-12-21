@@ -42,6 +42,7 @@ type HistoryAuthority = {
   deadline: number;
   loginSessionId: string;
   fileDeadline: number;
+  fileProofIds: readonly string[];
 };
 const disclosedMemberIds = z.array(z.uuid());
 
@@ -347,16 +348,21 @@ export async function pinDEntryHistoricalTeamAuthority(
   for (const { report, members, deadline, loginSessionId } of candidates) {
     const verdicts = members.map(({ id }) => decisions.get(id));
     if (verdicts.includes(undefined)) continue;
+    const fileProofIds = [
+      ...new Set(members.flatMap((member) => member.returnFileProofIds ?? [])),
+    ];
     const fileDeadline = Math.min(
-      ...members.flatMap(({ returnFileProofIds }) =>
-        (returnFileProofIds ?? []).map(
-          (id) => fileDeadlines.get(id) ?? -Infinity,
-        ),
-      ),
+      ...fileProofIds.map((id) => fileDeadlines.get(id) ?? -Infinity),
     );
     if (Date.now() >= fileDeadline) continue;
     if (verdicts.includes('frozen')) frozen.add(report);
-    else authorized.set(report, { deadline, loginSessionId, fileDeadline });
+    else
+      authorized.set(report, {
+        deadline,
+        loginSessionId,
+        fileDeadline,
+        fileProofIds,
+      });
   }
   signal.throwIfAborted();
   return {

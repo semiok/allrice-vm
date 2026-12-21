@@ -563,6 +563,7 @@ function historyIndex(
     }
     remember(seq, proof, logins);
   }
+  const titles: { seq: number; protected: boolean }[] = [];
   function originAt(
     key: DEntryModelProjectionKey,
     item: Record<string, unknown>,
@@ -571,6 +572,8 @@ function historyIndex(
     occurrence: number,
   ): readonly number[] {
     switch (key) {
+      case 'title':
+        return [];
       case 'todos': {
         const latest = todos.findLast((write) => write.seq <= cut);
         return latest?.written ? [latest.seq] : [];
@@ -685,6 +688,10 @@ function historyIndex(
       path: DEntryModelProjectionPath,
       occurrence: number,
     ): AttemptEvidence {
+      if (key === 'title') {
+        const title = titles.findLast(({ seq }) => seq <= (cut ?? cursor));
+        return { evidence: title?.protected ? unconfirmed : [] };
+      }
       if (cut === undefined || cut > cursor) return { evidence: unconfirmed };
       const origins = originAt(key, item, cut, path, occurrence).filter(
         (seq) => seq <= cut,
@@ -1014,7 +1021,19 @@ function historyIndex(
           let proof = parentProof;
           for (const seq of event.data.messageSeqs ?? [])
             proof = appendEvidence(proof, bySequence.get(seq));
-          remember(event.seq, proof, parentLogins);
+          const protectedTitle =
+            event.data.source?.kind !== 'user' &&
+            Boolean(
+              proof?.some(
+                ({ returnFileProofIds }) => returnFileProofIds?.length,
+              ),
+            );
+          titles.push({ seq: event.seq, protected: protectedTitle });
+          remember(
+            event.seq,
+            protectedTitle ? unconfirmed : proof,
+            parentLogins,
+          );
           break;
         }
         case 'request/header': {
@@ -1866,6 +1885,7 @@ export function installModelDisclosureHistory(
           if (proof !== undefined) projections.push([path, proof]);
         }
         switch (key) {
+          case 'title':
           case 'todos':
             add([key], {});
             break;

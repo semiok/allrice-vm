@@ -924,6 +924,58 @@ describe('account workbench browser focus', () => {
     expect(receipt.aborted).toBe(false);
   });
 
+  it('refreshes a denied publication batch and keeps the files that can still publish', async () => {
+    const { workbench, first, delegationBatches } = fixture();
+    const read = workbench.readDelegation!;
+    const artifact = () => ({
+      kind: 'delegated-artifact' as const,
+      id: crypto.randomUUID(),
+      fileName: 'proof.txt',
+      format: 'text' as const,
+    });
+    const withdrawn = artifact();
+    const sibling = artifact();
+    const other = artifact();
+    const receipt = (files: (typeof withdrawn)[]) => ({
+      id: crypto.randomUUID(),
+      workspaceId: first.workspaceId,
+      employeeInstanceId: first.employeeInstanceId,
+      threadId: first.threadId,
+      state: 'succeeded' as const,
+      delegatedArtifacts: files,
+    });
+    const lead = receipt([withdrawn, sibling]);
+    const peer = receipt([other]);
+    const active = new AbortController().signal;
+    const initial = [read(lead.id, active), read(peer.id, active)];
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
+    delegationBatches[0]!.reply(Response.json({ statuses: [lead, peer] }));
+    await Promise.all(initial);
+    const before = [
+      ...read.getArtifactsSnapshot!(lead.id)!.values(),
+      ...read.getArtifactsSnapshot!(peer.id)!.values(),
+    ];
+
+    const current = [read(lead.id, active), read(peer.id, active)];
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(2));
+    delegationBatches[1]!.reply(new Response(null, { status: 403 }));
+    await vi.waitFor(() => expect(delegationBatches).toHaveLength(3));
+    expect(before.every(({ signal }) => signal.aborted)).toBe(true);
+    expect(read.getArtifactsSnapshot!(lead.id)).toBeUndefined();
+    expect(read.getArtifactsSnapshot!(peer.id)).toBeUndefined();
+
+    const surviving = { ...lead, delegatedArtifacts: [sibling] };
+    delegationBatches[2]!.reply(Response.json({ statuses: [surviving, peer] }));
+    await expect(Promise.all(current)).resolves.toEqual([surviving, peer]);
+    expect(read.getArtifactsSnapshot!(lead.id)?.has(withdrawn.id)).toBe(false);
+    expect(
+      read.getArtifactsSnapshot!(lead.id)?.get(sibling.id)?.signal.aborted,
+    ).toBe(false);
+    expect(
+      read.getArtifactsSnapshot!(peer.id)?.get(other.id)?.signal.aborted,
+    ).toBe(false);
+  });
+
   it('withdraws previously displayed receipts and in-flight reads omitted by the first roster', async () => {
     const { workbench, first, delegationBatches, transport, cancel } =
       fixture();

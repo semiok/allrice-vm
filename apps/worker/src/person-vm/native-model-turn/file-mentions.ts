@@ -500,15 +500,19 @@ export function createProductionFileMentionContext(
     }
     return {
       ...(visualReferences.length && { visualReferences }),
-      ...(targets.some(({ kind }) => kind !== 'deliverable') && {
-        materialHistory: readable.flatMap(({ pin }) =>
-          pin.kind === 'material'
+      ...(readable.some(
+        ({ pin, derivedDeadline }) =>
+          pin.kind === 'material' || derivedDeadline !== undefined,
+      ) && {
+        materialHistory: readable.flatMap(({ pin, derivedDeadline }) =>
+          pin.kind === 'material' ||
+          (pin.kind === 'deliverable' && derivedDeadline !== undefined)
             ? [
                 {
                   kind: 'quote' as const,
                   encoded: encodeEmployeeFileMention({
                     threadId: call.allriceThreadRef,
-                    label: 'material',
+                    label: pin.kind,
                     pin,
                   }),
                 },
@@ -545,10 +549,13 @@ export function createProductionFileMentionContext(
               throw deny();
           }
           const expiresAt = Math.min(
-            ...readable.map(({ object }) =>
-              object.retentionUntil === null
-                ? Infinity
-                : Date.parse(object.retentionUntil),
+            ...current.map((file) =>
+              Math.min(
+                file?.derivedDeadline ?? Infinity,
+                file?.object.retentionUntil == null
+                  ? Infinity
+                  : Date.parse(file.object.retentionUntil),
+              ),
             ),
           );
           const remaining = expiresAt - Date.now();

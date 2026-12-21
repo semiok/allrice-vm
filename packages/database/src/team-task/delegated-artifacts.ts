@@ -10,7 +10,7 @@ import { DataAccessError } from '../data.ts';
 import {
   delegatedExportRequestSuffix,
   readDEntryDerivedFileAuthorities,
-  readDEntryReturnFileProofValidity,
+  readDEntryReturnFileProofBatch,
 } from '../d-entry-operation-files.ts';
 import {
   currentDEntryDelegationEvidence,
@@ -21,7 +21,7 @@ import {
   dEntryTeamReturnRequestId,
   type DEntryTeamReturn,
 } from '../d-entry-team-returns.ts';
-import { readDEntryTeamEpoch } from '../team-task-plugin.ts';
+import { readDEntryTeamEpochs } from '../team-task-plugin.ts';
 
 const source = 'dsh-delegated-artifact-v1';
 type Recipient = Pick<
@@ -231,6 +231,12 @@ type Lookup =
   | { referenceIds: readonly string[]; memberTaskIds?: never }
   | { memberTaskIds: readonly string[]; referenceIds?: never };
 
+type ArtifactRequest = {
+  recipient: Recipient;
+  lookup: Lookup;
+  loginSessionId?: string;
+};
+
 type AuthorizedDelegatedArtifact = {
   reference: DelegatedArtifactReference;
   evidence: ArtifactEvidence;
@@ -241,6 +247,7 @@ type AuthorizedDelegatedArtifact = {
 
 type ArtifactRow = {
   id: string;
+  recipientIndex: number;
   evidence: ArtifactEvidence;
   returnRequestId: string;
   returnTaskId: string;
@@ -256,58 +263,68 @@ type ArtifactRow = {
 
 function readArtifactRows(
   tx: TransactionSql,
-  recipient: Recipient,
-  lookup: Lookup,
-  loginSessionId: string | undefined,
+  account: Pick<Recipient, 'organizationId' | 'personId'>,
+  requests: readonly ArtifactRequest[],
   lock: boolean,
   offer?: ReturnOffer,
 ) {
-  const {
-    organizationId,
-    personId,
-    vmId,
-    workspaceId,
-    threadId,
-    nativeSessionId,
-  } = recipient;
+  const { organizationId, personId } = account;
+  const byReference = requests[0]?.lookup.referenceIds !== undefined;
+  const scoped = requests.map(
+    ({ recipient, lookup, loginSessionId }, index) => ({
+      index,
+      vm: recipient.vmId,
+      workspace: recipient.workspaceId,
+      employee: recipient.employeeInstanceId,
+      thread: recipient.threadId,
+      native_session: recipient.nativeSessionId,
+      login: loginSessionId ?? null,
+      reference_ids: lookup.referenceIds ? [...lookup.referenceIds] : null,
+      member_ids: lookup.memberTaskIds ? [...lookup.memberTaskIds] : null,
+    }),
+  );
   return tx<ArtifactRow[]>`
-    with refs as materialized (
-      select ref.id,ref.run_id,ref.payload,
+    with receiving as materialized (
+      select * from jsonb_to_recordset(${tx.json(scoped)}::jsonb) as r(
+        index int,vm uuid,workspace uuid,employee uuid,thread uuid,
+        native_session text,login uuid,reference_ids uuid[],member_ids uuid[])
+    ), refs as materialized (
+      select ref.id,ref.run_id,ref.payload,r.index,
         (ref.payload->>'memberTaskId')::uuid as member_id,
         (ref.payload->>'versionId')::uuid as version_id
-      from allrice_run_events ref
-      where ref.organization_id=${organizationId} and ref.workspace_id=${workspaceId}
+      from receiving r join allrice_run_events ref on ref.workspace_id=r.workspace
+      where ref.organization_id=${organizationId}
         and ref.event_type='harness.native' and ref.payload->>'source'=${source}
-        and ref.payload->>'recipientThreadId'=${threadId}
+        and ref.payload->>'recipientThreadId'=r.thread::text
         ${
-          lookup.referenceIds
-            ? tx`and ref.id=any(${[...lookup.referenceIds]}::uuid[])`
+          byReference
+            ? tx`and ref.id=any(r.reference_ids)`
             : tx`and ref.run_id in (
             select (member.input->'delegation'->>'runId')::uuid
-            from allrice_d_entry_task_queue member where member.id=any(${[...lookup.memberTaskIds]}::uuid[])
+            from allrice_d_entry_task_queue member where member.id=any(r.member_ids)
               and member.organization_id=${organizationId} and member.person_id=${personId}
-              and member.vm_id=${vmId} and member.source='delegation' and member.state='succeeded'
-              and member.input->'delegation'->>'nativeSessionId'=${nativeSessionId}
+              and member.vm_id=r.vm and member.source='delegation' and member.state='succeeded'
+              and member.input->'delegation'->>'nativeSessionId'=r.native_session
               and pg_input_is_valid(member.input->'delegation'->>'runId','uuid')
-          ) and ref.payload->>'memberTaskId'=any(${[...lookup.memberTaskIds]}::text[])`
+          ) and (ref.payload->>'memberTaskId')::uuid=any(r.member_ids)`
         }
     ), members as materialized (
-      select distinct run_id,member_id from refs
+      select distinct run_id,member_id,index from refs
     ), disclosures as materialized (
-      select lead as issuer,q as member,
+      select lead as issuer,q as member,r.index,
         receipt.request_id as "returnRequestId",receipt.id as "returnTaskId"
-      from members
+      from members join receiving r on r.index=members.index
       join lateral (
         select * from allrice_d_entry_task_queue where id=members.run_id limit 1
       ) lead on lead.organization_id=${organizationId} and lead.person_id=${personId}
-        and lead.vm_id=${vmId} and lead.workspace_id=${workspaceId}
-        and lead.employee_instance_id=${recipient.employeeInstanceId} and lead.thread_id=${threadId}
-        and lead.native_session_id=${nativeSessionId} and lead.source='prompt'
+        and lead.vm_id=r.vm and lead.workspace_id=r.workspace
+        and lead.employee_instance_id=r.employee and lead.thread_id=r.thread
+        and lead.native_session_id=r.native_session and lead.source='prompt'
         and lead.state in ('succeeded','failed') and lead.native_receipt_id is not null
         and lead.input->>'teamReturnDismissed' is distinct from 'true'
       join allrice_sessions login on login.id=lead.login_session_id and login.user_id=lead.person_id
         and login.revoked_at is null and login.expires_at>clock_timestamp()
-        ${loginSessionId ? tx`and login.id=${loginSessionId}` : tx``}
+        and (r.login is null or login.id=r.login)
       join lateral (
         select * from allrice_d_entry_task_queue where id=members.member_id limit 1
       ) q on q.organization_id=lead.organization_id and q.person_id=lead.person_id and q.vm_id=lead.vm_id
@@ -357,18 +374,18 @@ function readArtifactRows(
         and submitted.workspace_id=q.workspace_id and submitted.vm_id=q.vm_id
         and submitted.employee_instance_id=q.employee_instance_id and submitted.thread_id=q.thread_id
         and submitted.parent_native_session_id is null
-      where ${currentDEntryDelegationEvidence(tx, recipient)}
+      where ${currentDEntryDelegationEvidence(tx, account)}
       order by q.id,receipt.id
       ${lock ? tx`for share of login,lead,q,receipt,recipient_thread,source_thread,received,submitted nowait` : tx``}
     )
-    select ref.id,ref.payload as evidence,disclosed."returnRequestId",disclosed."returnTaskId",
+    select ref.id,ref.index as "recipientIndex",ref.payload as evidence,disclosed."returnRequestId",disclosed."returnTaskId",
       v.file_name as "fileName",v.format,
       o.object_key as key,o.size_bytes as "sizeBytes",o.media_type as "mediaType",
       o.retention_until as "retentionUntil",
       q.input->'returnFileProofIds' as "forwardedFileProofIds",
       a.request_id like ${'d-entry-data:%' + delegatedExportRequestSuffix} as derived
     from refs ref
-    join disclosures disclosed on (disclosed.issuer).id=ref.run_id and (disclosed.member).id=ref.member_id
+    join disclosures disclosed on disclosed.index=ref.index and (disclosed.issuer).id=ref.run_id and (disclosed.member).id=ref.member_id
     cross join lateral (select (disclosed.issuer).*) lead
     cross join lateral (select (disclosed.member).*) q
     ${officialArtifacts(tx, tx`ref.version_id`)}
@@ -419,10 +436,28 @@ export function readDEntryDelegatedArtifacts(
 ) {
   return resolveDelegatedArtifacts(
     tx,
-    recipient,
-    lookup,
+    [{ recipient, lookup, loginSessionId: options.loginSessionId }],
     options.lock,
     options,
+  );
+}
+
+export function readDEntryDelegatedArtifactBatch(
+  tx: TransactionSql,
+  requests: readonly {
+    recipient: Recipient;
+    referenceIds: readonly string[];
+  }[],
+  lock: boolean,
+) {
+  return resolveDelegatedArtifacts(
+    tx,
+    requests.map(({ recipient, referenceIds }) => ({
+      recipient,
+      lookup: { referenceIds },
+    })),
+    lock,
+    {},
   );
 }
 
@@ -437,8 +472,13 @@ export function readDEntryDelegatedArtifactOffer(
 ) {
   return resolveDelegatedArtifacts(
     tx,
-    recipient,
-    { referenceIds: ids },
+    [
+      {
+        recipient,
+        lookup: { referenceIds: ids },
+        loginSessionId: options.loginSessionId,
+      },
+    ],
     true,
     options,
     offer,
@@ -447,19 +487,29 @@ export function readDEntryDelegatedArtifactOffer(
 
 async function resolveDelegatedArtifacts(
   tx: TransactionSql,
-  recipient: Recipient,
-  lookup: Lookup,
+  requested: readonly ArtifactRequest[],
   lock: boolean | undefined,
-  { loginSessionId, signal, pinnedEmployees }: Omit<ReadOptions, 'lock'>,
+  { signal, pinnedEmployees }: Pick<ReadOptions, 'signal' | 'pinnedEmployees'>,
   offer?: ReturnOffer,
 ): Promise<AuthorizedDelegatedArtifact[]> {
-  if (!(lookup.referenceIds ?? lookup.memberTaskIds).length) return [];
+  const requests = requested.filter(
+    ({ lookup }) => (lookup.referenceIds ?? lookup.memberTaskIds).length,
+  );
+  const account = requests[0]?.recipient;
+  if (!account) return [];
+  if (
+    requests.some(
+      ({ recipient }) =>
+        recipient.organizationId !== account.organizationId ||
+        recipient.personId !== account.personId,
+    )
+  )
+    throw new DataAccessError('authorization_denied');
   signal?.throwIfAborted();
   const discovered = await readArtifactRows(
     tx,
-    recipient,
-    lookup,
-    loginSessionId,
+    account,
+    requests,
     false,
     offer,
   );
@@ -474,7 +524,7 @@ async function resolveDelegatedArtifacts(
     // A fresh snapshot below checks the series heads after acquiring them.
     const writers = await tx<{ locked: boolean }[]>`
       select pg_try_advisory_xact_lock_shared(
-        hashtextextended(${recipient.organizationId}::text || ':' || workspace_id::text, 42)) as locked
+        hashtextextended(${account.organizationId}::text || ':' || workspace_id::text, 42)) as locked
       from unnest(${workspaces}::uuid[]) with ordinality as source(workspace_id, position)
       order by position`;
     if (writers.some(({ locked }) => !locked))
@@ -491,88 +541,93 @@ async function resolveDelegatedArtifacts(
     (lock
       ? await lockDEntryTeamEmployees(
           tx,
-          recipient,
+          account,
           [
-            recipient.employeeInstanceId,
+            ...requests.map(({ recipient }) => recipient.employeeInstanceId),
             ...discovered.map(({ evidence }) => evidence.sourceEmployeeId),
           ],
           signal ?? AbortSignal.timeout(1_500),
           true,
         )
       : undefined);
-  if (
-    pinned &&
-    pinned.get(recipient.employeeInstanceId)?.workspaceId !==
-      recipient.workspaceId
-  )
-    return [];
-  const epoch = await readDEntryTeamEpoch(tx, recipient, lock);
+  const { epoch } = await readDEntryTeamEpochs(tx, account, lock ?? false);
+  const discoveredIds = new Map<number, string[]>();
+  for (const row of discovered) {
+    const ids = discoveredIds.get(row.recipientIndex);
+    if (ids) ids.push(row.id);
+    else discoveredIds.set(row.recipientIndex, [row.id]);
+  }
   const rows = lock
     ? await readArtifactRows(
         tx,
-        recipient,
-        {
-          referenceIds: discovered.map(({ id }) => id),
-        },
-        loginSessionId,
+        account,
+        requests.map((request, index) => ({
+          ...request,
+          lookup: { referenceIds: discoveredIds.get(index) ?? [] },
+        })),
         true,
         offer,
       )
     : discovered;
   const { allowedIds } = await readDEntryActiveDelegationSessions(
     tx,
-    recipient,
+    account,
     [
-      recipient.nativeSessionId,
+      ...requests.map(({ recipient }) => recipient.nativeSessionId),
       ...rows.map(({ evidence }) => evidence.sourceNativeSessionId),
     ],
     signal,
+    [...new Set(requests.map(({ recipient }) => recipient.vmId))],
   );
   const active = new Set(allowedIds);
-  if (!active.has(recipient.nativeSessionId) || !rows.length) return [];
+  if (!rows.length) return [];
 
   const inherited = await readDEntryDerivedFileAuthorities(
     tx,
-    { organizationId: recipient.organizationId, personId: recipient.personId },
+    account,
     rows.flatMap(({ derived, evidence }) =>
       derived ? [evidence.objectId] : [],
     ),
     lock,
   );
-  const forwarded = new Map(
-    (
-      await readDEntryReturnFileProofValidity(
-        tx,
-        { ...recipient, parentNativeSessionId: null },
-        [
-          ...new Set(
-            rows.flatMap(
-              ({ forwardedFileProofIds }) => forwardedFileProofIds ?? [],
-            ),
-          ),
-        ],
-        lock,
-      )
-    ).map(({ id, deadline }) => [id, deadline]),
+  const proofIds = new Map<number, Set<string>>();
+  for (const row of rows) {
+    if (!row.forwardedFileProofIds?.length) continue;
+    const ids = proofIds.get(row.recipientIndex) ?? new Set<string>();
+    for (const id of row.forwardedFileProofIds) ids.add(id);
+    proofIds.set(row.recipientIndex, ids);
+  }
+  const forwarded = await readDEntryReturnFileProofBatch(
+    tx,
+    [...proofIds].map(([index, ids]) => ({
+      root: { ...requests[index]!.recipient, parentNativeSessionId: null },
+      ids: [...ids],
+    })),
+    lock ?? false,
   );
   const result = [];
   for (const row of rows) {
     const { evidence: binding } = row;
+    const { recipient } = requests[row.recipientIndex]!;
+    const sources = forwarded.get(recipient.nativeSessionId);
     const deadline = Math.min(
       row.retentionUntil?.getTime() ?? Infinity,
       ...(row.forwardedFileProofIds ?? []).map(
-        (id) => forwarded.get(id) ?? -Infinity,
+        (id) => sources?.get(id)?.deadline ?? -Infinity,
       ),
       row.derived
         ? (inherited.allowed.get(binding.objectId)?.deadline ?? -Infinity)
         : Infinity,
     );
     if (
-      binding.grantEpoch !== epoch ||
+      binding.grantEpoch !== epoch(recipient) ||
+      !active.has(recipient.nativeSessionId) ||
       !active.has(binding.sourceNativeSessionId) ||
       (pinned &&
-        pinned.get(binding.sourceEmployeeId)?.workspaceId !==
-          binding.sourceWorkspaceId) ||
+        (pinned.get(recipient.employeeInstanceId)?.workspaceId !==
+          recipient.workspaceId ||
+          pinned.get(binding.sourceEmployeeId)?.workspaceId !==
+            binding.sourceWorkspaceId)) ||
       row.returnRequestId !== dEntryTeamReturnRequestId(binding.issuerRunId) ||
       Date.now() >= deadline
     )

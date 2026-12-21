@@ -128,6 +128,7 @@ import {
   readDEntryBacklogWakeBatch,
   readDEntryTeamReturns,
   readDEntryDelegatedArtifacts,
+  lockDEntryDerivedFiles,
   readDEntryEmployeeSessionOrigin,
   recordDEntryDelegatedArtifactReferences,
   readDEntryAccountModelPool,
@@ -20600,6 +20601,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     active: AbortSignal,
     keepReturnOpen = false,
     delegatedFile = false,
+    prior?: {
+      grant: string;
+      plugin: Awaited<ReturnType<typeof changeTeamTaskPlugin>>;
+      fileProofIds: readonly string[];
+    },
   ) {
     const db = isolated.db;
     const host = f.initial;
@@ -20613,18 +20619,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
       db,
     );
-    const plugin = await changeTeamTaskPlugin(
-      f.context,
-      employeeA,
-      {
-        operation: 'install',
-        revision: 0,
-        employeeIds: [f.a.employeeInstanceId],
-      },
-      active,
-      db,
-    );
-    const grant = await db.begin((tx) => readTeamTaskPluginGrant(tx, f.a));
+    const plugin =
+      prior?.plugin ??
+      (await changeTeamTaskPlugin(
+        f.context,
+        employeeA,
+        {
+          operation: 'install',
+          revision: 0,
+          employeeIds: [f.a.employeeInstanceId],
+        },
+        active,
+        db,
+      ));
+    const grant =
+      prior?.grant ??
+      (await db.begin((tx) => readTeamTaskPluginGrant(tx, f.a)));
     if (!grant) throw Error('Missing Team grant');
 
     const leadPrompt = await queue.enqueuePrompt(
@@ -20652,6 +20662,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       {
         requestId: memberReqId,
         input: {
+          ...(prior?.fileProofIds.length && {
+            returnFileProofIds: [...prior.fileProofIds],
+          }),
           delegation: {
             runId: leadPrompt.id,
             nativeSessionId: f.a.nativeSessionId,
@@ -20772,22 +20785,216 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
   }
 
+  it('checks mixed and older same-workspace source proofs across fifty Office roots in one batch', async (test) => {
+    const { db } = isolated;
+    const f = await setup({ crossWorkspaceColleague: true });
+    const seeded = await seedHistoricalTeamReturn(f, test.signal, false, true);
+    const crossWorkspace = await seedDelegatedHistoryFile(
+      f,
+      seeded.historyReturn,
+    );
+    const { organizationId, personId, workspaceId } = f.a;
+    const runId = seeded.leadPrompt.id;
+    const source = { objectId: randomUUID(), versionId: randomUUID() };
+    const outputs = Array.from({ length: 50 }, (_, index) => ({
+      root: {
+        organizationId,
+        personId,
+        workspaceId,
+        vmId: f.a.vmId,
+        employeeInstanceId: f.a.employeeInstanceId,
+        parentNativeSessionId: null,
+        nativeSessionId: index === 0 ? f.a.nativeSessionId : randomUUID(),
+        threadId: index === 0 ? f.a.threadId : randomUUID(),
+      },
+      objectId: randomUUID(),
+      versionId: randomUUID(),
+      proofId: randomUUID(),
+    }));
+    const checksum = 'sha256:' + 'e'.repeat(64);
+    await db.begin(async (tx) => {
+      const threads = outputs.slice(1).map(({ root }) => root.threadId);
+      const nativeIds = outputs
+        .slice(1)
+        .map(({ root }) => root.nativeSessionId);
+      await tx`insert into allrice_chat_sessions (id, organization_id,workspace_id,owner_id,employee_instance_id,employee_version_id,title,execution_generation)
+        select new_thread.id,s.organization_id,s.workspace_id,s.owner_id,s.employee_instance_id,s.employee_version_id,'Office 根会话','4.0'
+        from allrice_chat_sessions s cross join unnest(${threads}::uuid[]) as new_thread(id)
+        where s.id=${f.a.threadId}`;
+      await tx`insert into allrice_d_entry_employee_root_claims
+        (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+        select new_thread.id,gen_random_uuid(),c.vm_id,c.native_workspace_id,c.preset_id
+        from allrice_d_entry_employee_root_claims c cross join unnest(${threads}::uuid[]) as new_thread(id)
+        where c.thread_id=${f.a.threadId} and c.vm_id=${f.a.vmId}`;
+      await tx`insert into allrice_d_entry_employee_sessions
+        (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,native_workspace_id,cwd,preset_id)
+        select n.vm_id,other.native_session_id,n.organization_id,n.workspace_id,n.person_id,n.employee_instance_id,other.thread_id,n.native_workspace_id,n.cwd,n.preset_id
+        from allrice_d_entry_employee_sessions n
+        cross join unnest(${threads}::uuid[],${nativeIds}::text[]) as other(thread_id,native_session_id)
+        where n.vm_id=${f.a.vmId} and n.native_session_id=${f.a.nativeSessionId}`;
+      const files = [{ ...source, root: f.a }, ...outputs];
+      await tx`insert into allrice_storage_objects ${tx(
+        files.map(({ objectId }) => ({
+          id: objectId,
+          organization_id: organizationId,
+          workspace_id: workspaceId,
+          owner_id: personId,
+          object_key: makeObjectKey({
+            organizationId,
+            workspaceId,
+            ownerId: personId,
+            category: 'exports',
+            objectId,
+          }),
+          category: 'exports',
+          media_type:
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          size_bytes: 8,
+          checksum,
+          immutable: true,
+          state: 'ready',
+          visibility: 'private',
+        })),
+      )}`;
+      await tx`insert into allrice_deliverable_versions ${tx(
+        files.map(({ objectId, versionId, root }) => ({
+          id: versionId,
+          organization_id: organizationId,
+          workspace_id: workspaceId,
+          owner_id: personId,
+          object_id: objectId,
+          series_id: versionId,
+          version: 1,
+          session_id: root.threadId,
+          file_name: 'office.docx',
+          format: 'docx',
+        })),
+      )}`;
+      await tx`insert into allrice_workbench_artifacts ${tx(
+        files.map(({ objectId, versionId }) => ({
+          version_id: versionId,
+          organization_id: organizationId,
+          workspace_id: workspaceId,
+          owner_id: personId,
+          run_id: runId,
+          kind: 'file',
+          provenance: tx.json({ kind: 'tool_result', runId }),
+          request_id:
+            objectId === source.objectId
+              ? 'dsh-legacy-office'
+              : `d-entry-data:${versionId}:delegated-sources`,
+          request_digest: checksum,
+        })),
+      )}`;
+
+      const [sequence] = await tx<
+        { next: number }[]
+      >`select coalesce(max(sequence)+1,0)::int as next from allrice_run_events where run_id=${runId}`;
+      if (!sequence) throw Error('Missing Office fixture journal sequence');
+      const { next } = sequence;
+      const event = (
+        sequence: number,
+        id: string,
+        payload: Parameters<typeof tx.json>[0],
+      ) => ({
+        id,
+        run_id: runId,
+        organization_id: organizationId,
+        workspace_id: workspaceId,
+        sequence,
+        event_type: 'harness.native',
+        payload: tx.json(payload),
+      });
+      await tx`insert into allrice_run_events ${tx(
+        outputs.flatMap((output, index) => [
+          event(next + 2 * index, output.proofId, {
+            source: 'dsh-native-tool-operation-v1',
+            kind: 'return-document',
+            ownerId: personId,
+            threadId: output.root.threadId,
+            nativeSessionId: output.root.nativeSessionId,
+            objectId: source.objectId,
+            checksum,
+            fileThreadId: f.a.threadId,
+            versionId: source.versionId,
+            artifactRunId: runId,
+          }),
+          event(next + 2 * index + 1, randomUUID(), {
+            source: 'dsh-delegated-artifact-export-v1',
+            ownerId: personId,
+            threadId: output.root.threadId,
+            objectId: output.objectId,
+            checksum,
+            versionId: output.versionId,
+            sources: [
+              {
+                root: output.root,
+                returnFileProofIds: [
+                  output.proofId,
+                  ...(index === 0 ? [crossWorkspace.fileProof] : []),
+                ],
+              },
+            ],
+          }),
+        ]),
+      )}`;
+    });
+    const measurements: number[] = [];
+    const checkout = db.options.debug;
+    const objectIds = outputs.map(({ objectId }) => objectId);
+    for (const size of [0, 1, 8, 50]) {
+      const connections = new Set<number>();
+      let queries = 0;
+      db.options.debug = (connection, sql) => {
+        if (/^(?:begin|commit|rollback)\b/u.test(sql)) return;
+        connections.add(connection);
+        queries++;
+      };
+      try {
+        const allowed = await db.begin((tx) =>
+          lockDEntryDerivedFiles(tx, f.a, objectIds.slice(0, size), false),
+        );
+        expect(allowed.size).toBe(size);
+        expect(connections.size).toBe(size ? 1 : 0);
+      } finally {
+        db.options.debug = checkout;
+      }
+      measurements.push(queries);
+    }
+    console.info(
+      'Office lineage PG statements for 0/1/8/50 roots:',
+      measurements,
+    );
+    expect(measurements).toEqual([
+      0,
+      measurements[1],
+      measurements[1],
+      measurements[1],
+    ]);
+    expect(measurements[1]).toBeGreaterThan(0);
+    await db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${source.objectId}`;
+    await expect(
+      db.begin((tx) => lockDEntryDerivedFiles(tx, f.a, objectIds, false)),
+    ).rejects.toMatchObject({ code: 'not_found' });
+  });
+
   it('carries a cross-workspace file proof through Team forwarding and fences the recipient offer', async (test) => {
     const { db } = isolated;
     const f = await setup({ crossWorkspaceColleague: true });
     await openModelGate(test);
     const active = test.signal;
     const host = f.initial;
-    const { queue, grant, historyReturn } = await seedHistoricalTeamReturn(
-      f,
-      active,
-      false,
-      true,
-    );
+    const { queue, grant, historyReturn, plugin } =
+      await seedHistoricalTeamReturn(f, active, false, true);
     const { file, fileProof } = await seedDelegatedHistoryFile(
       f,
       historyReturn,
     );
+    const summarized = await seedHistoricalTeamReturn(f, active, false, true, {
+      grant,
+      plugin,
+      fileProofIds: [fileProof],
+    });
 
     const lead = await f.prompt(f.a);
     const reserved = (await queue.reserve(host))!;
@@ -20823,8 +21030,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         grantEpoch: grant,
         preferenceRevision: 1,
         history: {
-          teamReturns: [historyReturn],
-          returnFileProofIds: [fileProof],
+          teamReturns: [summarized.historyReturn],
         },
         request: {
           operation: 'delegate',
@@ -20945,6 +21151,27 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(disclosure.proofs[disclosure.frame!]?.returnFileProofIds).toEqual([
       forwarded,
     ]);
+    const title = '受保护转发标题';
+    const titled = native.append('session/title', {
+      title,
+      messageSeqs: [frame.event.seq],
+      source: { kind: 'fallback' },
+    });
+    for (const nativeTitle of [
+      { event: titled },
+      { type: 'projection', key: 'title', value: title, seq: titled.seq },
+    ]) {
+      const sources = await history.read(sessionId, nativeTitle, active);
+      if (!sources) throw Error('Missing native title disclosure');
+      expect(sources.proofs).toEqual([
+        expect.objectContaining({ unconfirmed: true }),
+      ]);
+      expect(
+        JSON.stringify(
+          projectDEntryModelHistory(nativeTitle, sources, [false]),
+        ),
+      ).not.toContain(title);
+    }
     const gateway = await openModelInboxGateway(
       recipientModel,
       undefined,

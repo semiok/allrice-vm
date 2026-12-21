@@ -1078,20 +1078,25 @@ export async function controlAccountWorkbench(
           ),
         );
         if (wrapped || artifactIds.size) {
-          const sources = proof?.sources.filter(
+          const artifacts = proof?.sources.filter(
             ({ delegatedArtifactIds }) => delegatedArtifactIds,
           );
-          const [recipient] = sources ?? [];
+          const [recipient] = artifacts ?? [];
           const ids = new Set(recipient?.delegatedArtifactIds);
+          const hasFileSources = proof?.sources.some(
+            ({ returnFileProofIds }) => returnFileProofIds?.length,
+          );
           if (
             !hasDEntryAccountHttpPublication() ||
             proof?.delegation !== 'status' ||
             !proof.owner ||
-            sources?.length !== 1 ||
-            !artifactIds.size ||
+            (!artifactIds.size && !hasFileSources) ||
+            (artifacts?.length ?? 0) !== Number(artifactIds.size > 0) ||
             ids.size !== artifactIds.size ||
             [...artifactIds].some((id) => !ids.has(id)) ||
-            ('threadId' in fields && recipient?.threadId !== fields.threadId)
+            (recipient &&
+              'threadId' in fields &&
+              recipient.threadId !== fields.threadId)
           )
             throw new DataAccessError('authorization_denied');
         }

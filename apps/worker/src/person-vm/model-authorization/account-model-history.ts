@@ -43,7 +43,9 @@ export async function assertMaterialModelHistory(
     if (!history.every(authorized.allows)) return denied();
   };
   assertCurrent();
-  return assertCurrent;
+  return Object.assign(assertCurrent, {
+    derivedFiles: authorized.derivedFiles,
+  });
 }
 
 export async function assertReturnFileHistory(

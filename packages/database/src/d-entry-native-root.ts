@@ -1294,6 +1294,7 @@ export async function writeDEntryAccountSessionMetadata(
     | { activity: z.infer<typeof DEntrySessionActivitySchema>[] }
   >,
   jobId?: string,
+  automaticTitle?: true,
 ) {
   const target = DEntrySelectionInputSchema.parse({
     workspaceId: selection.workspaceId,
@@ -1371,6 +1372,16 @@ export async function writeDEntryAccountSessionMetadata(
     where id=${selection.threadId} and organization_id=${identity.organizationId}
       and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
       and employee_instance_id=${identity.employeeInstanceId} and execution_generation='4.0' and visibility='private'
+      ${
+        automaticTitle
+          ? tx`and not exists (
+        select 1 from allrice_d_entry_task_queue q
+        where q.thread_id=${threadId} and q.organization_id=${identity.organizationId}
+          and q.workspace_id=${identity.workspaceId} and q.person_id=${identity.personId}
+          and q.vm_id=${host.vmId} and q.source='delegation' and q.input ? 'returnFileProofIds'
+      )`
+          : tx``
+      }
     ${writing ? tx`for no key update` : tx`for share`}`;
     if (!session || ('title' in change && session.archived_at !== null))
       return deny();

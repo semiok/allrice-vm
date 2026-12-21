@@ -54,9 +54,11 @@ import {
 } from './execution/tool-broker.ts';
 import { runtimePolicyDigest } from './runtime-policy.ts';
 import {
+  readDerivedOrigins,
   workbenchFileAccess,
   workbenchOriginFileAccess,
 } from './workbench-file-access.ts';
+import { delegatedExportRequestSuffix } from './d-entry-operation-files.ts';
 import { recordTransactionRetry } from './core/transaction-retries.ts';
 import {
   parseOfficeDeliveryReceiptForObject,
@@ -935,6 +937,13 @@ export async function readWorkerFinalDeliveryEvidenceTransaction(
   };
 }
 
+function isDerivedExport(requestId: string | null) {
+  return (
+    requestId?.startsWith('d-entry-data:') &&
+    requestId.endsWith(delegatedExportRequestSuffix)
+  );
+}
+
 export async function listWorkbenchArtifacts(
   context: WorkbenchPrincipal,
   sessionId: string,
@@ -960,8 +969,26 @@ export async function listWorkbenchArtifacts(
     );
     const pageRows = rows.slice(0, 50),
       last = pageRows.at(-1);
+    const scope = {
+      organizationId: context.organizationId,
+      workspaceId: context.workspaceId,
+      personId: context.actor.id,
+    };
+    const protectedIds = pageRows
+      .filter(({ publication_call_id }) => isDerivedExport(publication_call_id))
+      .map(({ object_id }) => object_id);
+    const sources = protectedIds.length
+      ? await readDerivedOrigins(tx, scope, protectedIds, false)
+      : undefined;
+    const now = Date.now();
     return {
-      artifacts: pageRows.map(mapArtifact),
+      artifacts: pageRows
+        .filter(
+          (row) =>
+            !isDerivedExport(row.publication_call_id) ||
+            (sources?.allowed.get(row.object_id)?.deadline ?? -Infinity) > now,
+        )
+        .map(mapArtifact),
       nextCursor:
         rows.length > 50 && last
           ? { createdAt: last.cursor_created_at, id: last.id }
@@ -976,6 +1003,7 @@ export async function readArtifact(
   id: string,
   lockRead = false,
   allowBrandMedia = false,
+  captureDerivedDeadline?: (deadline: number) => void,
 ) {
   UuidSchema.parse(id);
   const [row] = await artifactRows(
@@ -1002,6 +1030,7 @@ export async function readArtifact(
       row.publication_call_id,
       artifact.object.id,
       lockRead,
+      captureDerivedDeadline,
     ))
   )
     fail('artifact_not_found');
@@ -1014,12 +1043,28 @@ async function artifactFileReadable(
   publicationCallId: string | null,
   objectId: string,
   lockRead = false,
+  captureDerivedDeadline?: (deadline: number) => void,
 ) {
   if (publicationCallId?.startsWith(brandMediaAiDeliveryPrefix))
     return (await workbenchOriginFileAccess(context, objectId, db, lockRead))
       .canRead;
   const access = await workbenchFileAccess(context, objectId, db, lockRead);
-  return !access || access.canRead;
+  if (access && !access.canRead) return false;
+  if (!isDerivedExport(publicationCallId)) return true;
+  const { allowed } = await readDerivedOrigins(
+    db,
+    {
+      organizationId: context.organizationId,
+      workspaceId: context.workspaceId,
+      personId: context.actor.id,
+    },
+    [objectId],
+    lockRead,
+  );
+  const proof = allowed.get(objectId);
+  if (!proof || Date.now() >= proof.deadline) return false;
+  captureDerivedDeadline?.(proof.deadline);
+  return true;
 }
 export async function getWorkbenchArtifact(
   context: WorkbenchPrincipal,

@@ -1,6 +1,7 @@
 import type { z as Zod } from 'zod';
 
 export const dEntryModelProjectionKeys = [
+  'title',
   'todos',
   'turnOutline',
   'subagent',
