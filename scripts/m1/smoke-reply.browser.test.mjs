@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { URLSearchParams } from 'node:url';
@@ -291,7 +292,11 @@ suite(
           )
         )
           return route.fulfill({ status: 401 });
-        return route.fulfill({ contentType: 'image/png', body: bytes });
+        return route.fulfill({
+          contentType: 'image/png',
+          headers: { 'cache-control': 'private, no-store' },
+          body: bytes,
+        });
       });
       const href = origin + path + '?' + new URLSearchParams(selection);
       await page.setContent(
@@ -304,9 +309,13 @@ suite(
           document.querySelector('header button').onclick = async () => {
             const response = await fetch(href);
             const link = document.createElement('a');
-            link.href = globalThis.URL.createObjectURL(await response.blob());
+            const url = globalThis.URL.createObjectURL(await response.blob());
+            link.href = url;
             link.download = file;
+            document.body.append(link);
             link.click();
+            link.remove();
+            globalThis.setTimeout(() => globalThis.URL.revokeObjectURL(url), 0);
           };
           document.querySelector('footer button').onclick = () => {
             document.body.dataset.footerClicked = '1';
@@ -349,7 +358,8 @@ suite(
         checksum: 'sha256:' + createHash('sha256').update(bytes).digest('hex'),
         mediaType: 'image/png',
       };
-      const downloaded = await response.body();
+      expect(await download.failure()).toBeNull();
+      const downloaded = await readFile(await download.path());
       expect(
         validateSmokeCsvPng(
           downloaded,

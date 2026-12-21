@@ -152,6 +152,7 @@ export async function createRetirementUpgradeFixture(options: {
           'install',
           '--offline',
           '--frozen-lockfile',
+          '--reporter=append-only',
           '--store-dir',
           modules.storeDir,
         ],
@@ -180,7 +181,7 @@ export async function createRetirementUpgradeFixture(options: {
       join(before, keeperPath),
       `
 import { it } from 'vitest';
-import { mkdir, readFile, readdir, writeFile, access } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile, rename, access } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { createAssistantFixtureDatabase, assistantFixtureStorage } from '../../../packages/database/src/assistant-runtime.fixture.ts';
 import seed from ${JSON.stringify(driverImport)};
@@ -196,7 +197,13 @@ it('seeds actual pre-retirement APIs and stops all writers before handoff', asyn
   // only the fixture's idle admin connection retains cleanup ownership.
   await f.db.end({timeout:5});
   const descriptor={...data,beforeRef:${JSON.stringify(actual)},schema:identity.schema,storageRoot:f.storageRoot,nativeRoot,migrations};
-  await writeFile(${JSON.stringify(ready)},JSON.stringify({...descriptor,beforeEvidenceDigest:createHash('sha256').update(JSON.stringify(descriptor)).digest('hex')}));
+  const readyPath = ${JSON.stringify(ready)};
+  const pendingReady = readyPath + '.tmp';
+  await writeFile(pendingReady, JSON.stringify({
+    ...descriptor,
+    beforeEvidenceDigest: createHash('sha256').update(JSON.stringify(descriptor)).digest('hex'),
+  }), { flag: 'wx', flush: true });
+  await rename(pendingReady, readyPath);
   while (!(await access(${JSON.stringify(release)}).then(()=>true,()=>false))) await new Promise(done=>setTimeout(done,50));
  } finally {await writeFile(${JSON.stringify(closed)},JSON.stringify(await f.close()));}
 },1200000);

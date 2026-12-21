@@ -11534,7 +11534,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             async openNative() {
               await expandComposerSidebar();
               await clickSidebarSession(/产品策划.*个工作/, created.threadId);
-              await editor(created).waitFor();
+              await waitForFocusedRoot(created);
             },
             async setTheme(mode) {
               await page.evaluate(

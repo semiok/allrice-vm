@@ -1572,6 +1572,68 @@ describe('account workbench browser focus', () => {
     expect(pending).toHaveLength(1);
   });
 
+  it.each([true, false])(
+    'cancels an in-flight model catalog when selection changes (canonical request %s)',
+    async (canonical) => {
+      const f = fixture();
+      let reportSent!: (scope: AbortSignal) => void;
+      const sent = new Promise<AbortSignal>((resolve) => {
+        reportSent = resolve;
+      });
+      let replyLate!: (reply: Response) => void;
+      const lateReply = new Promise<Response>((resolve) => {
+        replyLate = resolve;
+      });
+      const original = fetch;
+      const rpcId = crypto.randomUUID();
+      let firstRead = true;
+      vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+        if (
+          firstRead &&
+          url.endsWith('/rpc') &&
+          JSON.parse(String(init.body)).endpoint === 'models/catalog'
+        ) {
+          firstRead = false;
+          reportSent(init.signal!);
+          return lateReply;
+        }
+        return original(url, init);
+      });
+      try {
+        const catalog = f.transport.fetch('api/models/catalog', {
+          method: 'POST',
+          body: canonical
+            ? JSON.stringify({
+                type: 'client-request',
+                rpcId,
+                method: 'models/catalog',
+                payload: { args: {} },
+              })
+            : '{}',
+        });
+        const cancelled = expect(catalog).rejects.toMatchObject({
+          name: 'AbortError',
+        });
+        const scope = await sent;
+        const selected = f.commit(f.next);
+        expect(scope.aborted).toBe(true);
+        f.pending[0]!.acknowledge();
+        replyLate(
+          Response.json({
+            type: 'server-response',
+            rpcId,
+            result: { ok: true, value: [] },
+          }),
+        );
+        await cancelled;
+        await selected;
+        await expect(f.modelCatalog()).resolves.toMatchObject({ status: 200 });
+      } finally {
+        f.cancel();
+      }
+    },
+  );
+
   it.each(['complete', 'cancel'] as const)(
     'shares a hot Host receipt with the model catalog when the plugin can %s',
     async (outcome) => {

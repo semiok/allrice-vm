@@ -3534,13 +3534,16 @@ export function createAccountWorkbenchBrowser(
       active.throwIfAborted();
       return new Response(null, { status: 503 });
     }
+    // The Host publishes model policy for this exact navigation. A canceled
+    // read cannot deliver the old principal's result after a new selection.
+    const navigation = currentNavigation.signal;
     const parsed = parseStartupRpcEnvelope('models/catalog', fields.envelope);
     const canonicalArgs = parsed
       ? canonicalJson(parsed.payload.args)
       : undefined;
     if (!parsed || canonicalArgs === undefined) {
       onOutcome?.('upstream');
-      return request('rpc', fields, active);
+      return request('rpc', fields, AbortSignal.any([active, navigation]));
     }
     const focusedRoot = hostRoot;
     const result = await runDedupedStartupReadRpc(
@@ -3550,7 +3553,7 @@ export function createAccountWorkbenchBrowser(
       focusedRoot,
       caller,
       undefined,
-      undefined,
+      navigation,
       async (flightSignal) => {
         const reply = await request('rpc', fields, flightSignal);
         return parseStartupRpcResponse(reply, parsed.rpcId, flightSignal);
