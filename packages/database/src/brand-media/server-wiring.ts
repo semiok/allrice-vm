@@ -1335,7 +1335,7 @@ async function readBrandMediaSnapshot(
       scope,
       access,
       tx,
-      Boolean(publicationTopics),
+      publicationTopics !== undefined,
     );
   else
     await requireEmployeeModuleBinding(

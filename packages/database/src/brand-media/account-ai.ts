@@ -650,7 +650,7 @@ async function projectReadable(
         context,
         ticket,
         false,
-        Boolean(assertSources),
+        assertSources !== undefined,
       );
       if (assertSources) {
         const assertCurrent = await readBrandMediaAiSourceDeadline(tx, ticket);
@@ -727,7 +727,7 @@ async function readBrandMediaAiSnapshot(
     scope,
     access,
     tx,
-    Boolean(assertSources),
+    assertSources !== undefined,
   );
   const locked = assertSources ? tx`for share of q nowait` : tx``;
   async function publishRows(entries: TaskRow[]) {
@@ -755,7 +755,13 @@ async function readBrandMediaAiSnapshot(
     const article = assertSources
       ? await readBrandMediaArticle(tx, scope, history.articleId, 'share')
       : await readArticle(tx, scope, history.articleId);
-    await assertArticle(tx, context, scope, article, Boolean(assertSources));
+    await assertArticle(
+      tx,
+      context,
+      scope,
+      article,
+      assertSources !== undefined,
+    );
     if (assertSources) {
       const topic = await readTopic(tx, scope, article.topicId);
       const objects = article.images.map(({ file }) => file.objectId);

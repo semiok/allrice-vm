@@ -13629,6 +13629,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             return route.fallback();
           };
           let refusedPrompt: PlaywrightRequest | undefined;
+          const refusedModelRequest =
+            Promise.withResolvers<PlaywrightRequest>();
           const rejectStaleModel = async (route: Route) => {
             const body = route.request().postDataJSON();
             if (
@@ -13663,7 +13665,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               await db`select id from allrice_d_entry_task_queue where request_id=${request.requestId}`,
             ).toEqual([]);
-            return route.fulfill({ response: refused });
+            await route.fulfill({ response: refused });
+            refusedModelRequest.resolve(refusedPrompt);
           };
           await page.route(teamRpcUrl, rejectStaleModel);
           await page.route(selectUrl, denyFirst);
@@ -13688,14 +13691,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               { timeout: 15_000 },
             );
             void replayPublication.catch(() => {});
-            const modelRefusal = page.waitForResponse(
-              (reply) => reply.request() === refusedPrompt,
-              { timeout: 15_000 },
-            );
-            void modelRefusal.catch(() => {});
             await replay.click();
             expect((await replayPublication).status()).toBe(200);
-            expect((await modelRefusal).status()).toBe(200);
+            // A replay must establish the root before the client can send its
+            // first model-bearing prompt. Observe that request's actual reply.
+            const modelRefusal = await waitForAccountFixture(
+              'the stale model refusal after draft replay',
+              refusedModelRequest.promise.then((request) => request.response()),
+              30_000,
+            );
+            expect(modelRefusal?.status()).toBe(200);
             await expect.poll(() => replayAttempts.length).toBe(2);
             await expect
               .poll(() => explicitCreates.length)
@@ -13708,6 +13713,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             console.error('A8 draft replay RPCs', {
               replayAttempts,
               refusedPrompt: !!refusedPrompt,
+              draft: await offDraft.ariaSnapshot().catch(() => undefined),
               rpc: calls.filter((call) => call.phase === phase),
             });
             throw error;

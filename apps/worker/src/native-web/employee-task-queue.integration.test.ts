@@ -21855,7 +21855,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       };
       const childProof = await history.read(protectedChild, childPage, signal);
       if (!childProof) throw Error('Child journal lost the forwarding proof');
-      expect(childProof.records).toHaveLength(3);
+      expect(childProof.records).toHaveLength(4);
+      const privateRelay = childPage.records.find(
+        ({ event }) => String(event.type) === accountHistoryRecord,
+      );
+      expect(privateRelay).toBeDefined();
+      const hiddenProof = childProof.records?.find(
+        ([seq]) => seq === privateRelay?.event.seq,
+      );
+      expect(hiddenProof).toBeDefined();
+      expect(childProof.proofs[hiddenProof![1]]).toEqual({ unconfirmed: true });
       expect(
         JSON.stringify(
           projectDEntryModelHistory(
