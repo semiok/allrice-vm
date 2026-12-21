@@ -691,6 +691,10 @@ export function createAccountBrandMedia(
       const historyInput = beforeTeam.get(request) ?? request.messages;
       const restoreHistory =
         proof?.human === true && currentInput >= 0 && !automationInputId;
+      const grantOptions: [
+        prepared?: AccountBrandMediaGrantReceipt,
+        earlyInput?: NativeCompactionInput,
+      ] = compactionInput ? [undefined, compactionInput] : [];
       const retainedGrant =
         historyOnly &&
         restoreHistory &&
@@ -700,9 +704,7 @@ export function createAccountBrandMedia(
               proof.agent,
               signal,
               'dispatch',
-              ...(compactionInput
-                ? ([undefined, compactionInput] as const)
-                : []),
+              ...grantOptions,
             )
           : null;
       // A checked history grant never seeds the current execution slot.
