@@ -339,7 +339,14 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
         source: root,
         budget: expect.objectContaining({ start: expect.any(Function) }),
       });
+      const beforeCatalog = invokePage.mock.calls.length;
+      invokePage.mockRejectedValueOnce(Error('PRINCIPAL_JOIN_UNKNOWN'));
       const initialCatalog = await catalog();
+      expect(
+        invokePage.mock.calls
+          .slice(beforeCatalog)
+          .map(([call]) => call.endpoint),
+      ).toEqual(['session/list', 'session/list']);
       expect(accountResponseGuard.has(initialCatalog)).toBe(cross);
       expect(await publish(initialCatalog)).toMatchObject({
         result: { value: { items: [...allowedRows.slice(0, 2), child] } },

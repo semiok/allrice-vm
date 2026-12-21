@@ -26396,6 +26396,237 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         }),
       ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
       expect(reserve).toHaveBeenCalledTimes(reserved);
+
+      // The ordinary file has no derived lineage. Its checked-empty receipt
+      // must still reach the native journal before Web can publish the answer.
+      await db`update allrice_runs set state='succeeded' where id=${armed2.id}`;
+      expect(
+        await queue.terminal(
+          host,
+          armed2,
+          'succeeded',
+          accepted2.receiptId,
+          accepted2,
+        ),
+      ).toBe(true);
+      const { organizationId, workspaceId, personId, threadId } = f.a;
+      const objectId = randomUUID();
+      const payload = 'Same-workspace ordinary deliverable fixture';
+      const blob = new Blob([payload]);
+      const checksum =
+        'sha256:' + createHash('sha256').update(payload).digest('hex');
+      const key = makeObjectKey({
+        organizationId,
+        workspaceId,
+        ownerId: personId,
+        category: 'exports',
+        objectId,
+      });
+      await storage.put(
+        {
+          id: objectId,
+          organizationId,
+          workspaceId,
+          ownerId: personId,
+          key,
+          checksum,
+          mediaType: 'text/plain',
+          sizeBytes: blob.size,
+          retentionUntil: null,
+          deletedAt: null,
+          immutable: true,
+        },
+        blob.stream(),
+      );
+      await db`insert into allrice_storage_objects
+        (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,immutable,state)
+        values (${objectId},${organizationId},${workspaceId},${personId},${key},
+          'exports','text/plain',${blob.size},${checksum},true,'ready')`;
+      await db`insert into allrice_deliverable_versions
+        (organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
+        values (${organizationId},${workspaceId},${personId},${objectId},${objectId},
+          1,${threadId},'ordinary.txt','text')`;
+      const ordinaryMention = encodeEmployeeFileMention({
+        threadId,
+        label: 'ordinary.txt',
+        pin: { kind: 'deliverable', objectId, checksum },
+      });
+      const requestId = randomUUID();
+      await queue.enqueuePrompt(
+        f.context,
+        f.a,
+        { requestId, input: { text: ordinaryMention } },
+        active,
+      );
+      const claimed = (await queue.reserve(host))!;
+      const armed = (await queue.arm(host, claimed, 'dispatch'))!;
+      const accepted = acceptance(armed);
+      expect(await queue.accepted(host, armed, accepted)).toBe(true);
+      const sessionId = SessionId(f.a.nativeSessionId);
+      const ctx = new Context();
+      test.onTestFinished(() => ctx.fiber.dispose());
+      await ctx.plugin(SessionStore);
+      ctx.provide('tokenMeter', { estimateMessage: () => 1 });
+      const history = installModelDisclosureHistory(ctx, z, {
+        appendPluginRecord,
+        pluginRecordOf,
+      });
+      const session = await createFixtureSession(ctx, sessionId, {});
+      session.append('turn/start', { turn: 1 });
+      const message = {
+        ...createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: ordinaryMention }],
+        }),
+        id: MessageId(accepted.messageId),
+      };
+      session.append('user/message', message, { surfaceOp: 'append' });
+      const step = session.append('step/start', { turn: 1, step: 1 });
+      const opening = { id: randomUUID(), cursor: step.seq };
+      activeAttempt = {
+        ...activeAttempt,
+        id: opening.id,
+        cursor: SessionSeq(accepted.cursor),
+        turn: 1,
+        sourceTurn: 1,
+        prompts: [
+          {
+            sessionId,
+            messageId: message.id,
+            requestId,
+            scopeId: randomUUID(),
+            turn: 1,
+          },
+        ],
+        promptIds: [requestId],
+      };
+      const ordinaryCall = await resolveAndRedeem({
+        sessionId,
+        adapterId: guest.modelAdapterId,
+        recipient: activeAttempt.recipient,
+        provider: route.provider,
+        model: route.model,
+      });
+      const answer = 'Full answer about the ordinary deliverable';
+      const gateway = await gatewayFixture({
+        nextBinding: () => ordinaryCall,
+        async prepareReferences(...args) {
+          const prepared = await attached.prepareReferences!(...args);
+          expect(prepared).toMatchObject({
+            materialHistory: [],
+            materialLoginIds: [f.context.sessionId],
+          });
+          return prepared;
+        },
+        provider: {
+          classify: () => null,
+          async *stream(_call, input) {
+            expect(JSON.stringify(input.messages)).toContain(payload);
+            yield { type: 'text-delta', index: 0, text: answer };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          },
+        },
+      });
+      try {
+        const adapter = new GatewayLlmAdapter(
+          gateway.url + '/v1/stream',
+          'fixture',
+          {
+            provider: 'host-gateway',
+            model: 'fixture-model',
+            async resolveCallReference() {
+              return {
+                reference: 'a'.repeat(43),
+                recordMaterialDisclosure({ materialHistory, liveLoginIds }) {
+                  history.record(
+                    sessionId,
+                    { materialHistory },
+                    'assistant',
+                    opening,
+                    liveLoginIds,
+                  );
+                },
+                release() {},
+              };
+            },
+          },
+        );
+        const projectWeb = async (
+          frame: unknown,
+          cursor?: DEntryModelFollowCursor,
+        ) => {
+          const proof = await history.read(sessionId, frame, active, cursor);
+          if (!proof) return frame;
+          return db.begin(async (tx) => {
+            const verdict = await lockDEntryModelDisclosure(
+              tx,
+              host,
+              f.context.sessionId!,
+              f.a,
+              proof,
+              active,
+              await modelSelection.readDEntryLoginDispatchDeadline(
+                tx,
+                f.context,
+              ),
+            );
+            return projectDEntryModelHistory(frame, proof, verdict());
+          });
+        };
+        const text: string[] = [];
+        for await (const chunk of adapter.stream({
+          ...gateway.input(active),
+          sessionId,
+          messages: [message],
+        })) {
+          if (chunk.type !== 'text-delta') continue;
+          const frame = {
+            type: 'assistant-stream',
+            frame: {
+              type: 'chunk',
+              attemptId: opening.id,
+              index: 0,
+              revision: 2,
+              time: 0,
+              chunk,
+            },
+          };
+          const cursor = {
+            attempt: {
+              attemptId: opening.id,
+              startedAfterSeq: opening.cursor,
+              turn: 1,
+              step: 1,
+            },
+          };
+          expect(await projectWeb(frame, cursor)).toEqual(frame);
+          text.push(chunk.text);
+        }
+        expect(text).toEqual([answer]);
+        session.append(
+          'assistant/message',
+          {
+            turn: 1,
+            step: 1,
+            stream: [],
+            message: createAssistantMessage({
+              source: { provider: 'deepseek', model: 'fixture' },
+              content: [{ type: 'text', text: text.join('') }],
+            }),
+          },
+          { surfaceOp: 'append' },
+        );
+        const snapshot = {
+          type: 'snapshot',
+          cursor: session.seq - 1,
+          records: session
+            .snapshotEvents()
+            .map((event) => ({ type: 'event', event })),
+        };
+        expect(JSON.stringify(await projectWeb(snapshot))).toContain(answer);
+      } finally {
+        await gateway.close();
+      }
     } finally {
       await attached.close();
       currentAuthority.close();

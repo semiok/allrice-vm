@@ -2751,16 +2751,18 @@ export function bindEmployeeAccountWorkbench(
         };
         function waitForCatalog() {
           if (catalogTimer !== undefined || signal.aborted) return;
+          let nextRead: ReturnType<typeof setTimeout> | undefined;
           const refresh = () => {
             if (
+              catalogTimer === undefined ||
               signal.aborted ||
-              !currentIntent() ||
-              catalogRefresh ||
-              native.sessions.list
-                .getSnapshot()
-                .ids.some((id) => id === admittedRoot?.target.nativeSessionId)
+              !currentIntent()
             )
               return;
+            // An earlier catalog refresh can finish without the admitted root.
+            // Keep reading while this selection is waiting for both catalogs.
+            nextRead = setTimeout(refresh, 800);
+            if (catalogRefresh) return;
             catalogRefresh = native.sessions
               .refresh()
               .catch(() => {})
@@ -2768,14 +2770,13 @@ export function bindEmployeeAccountWorkbench(
                 catalogRefresh = undefined;
               });
           };
-          const another = setTimeout(refresh, 800);
           catalogTimer = setTimeout(() => {
             failed(
               new DOMException('Native catalog timed out', 'TimeoutError'),
             );
           }, 6000);
           function stopWait() {
-            clearTimeout(another);
+            clearTimeout(nextRead);
             clearTimeout(catalogTimer);
             catalogTimer = undefined;
             stopCatalogWait = undefined;

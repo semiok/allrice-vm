@@ -500,27 +500,22 @@ export function createProductionFileMentionContext(
     }
     return {
       ...(visualReferences.length && { visualReferences }),
-      ...((targets.some(({ kind }) => kind !== 'deliverable') ||
-        readable.some(
-          ({ derivedDeadline }) => derivedDeadline !== undefined,
-        )) && {
-        materialHistory: readable.flatMap(({ pin, derivedDeadline }) =>
-          pin.kind === 'material' ||
-          (pin.kind === 'deliverable' && derivedDeadline !== undefined)
-            ? [
-                {
-                  kind: 'quote' as const,
-                  ...(pin.kind === 'deliverable' && { derived: true as const }),
-                  encoded: encodeEmployeeFileMention({
-                    threadId: call.allriceThreadRef,
-                    label: pin.kind,
-                    pin,
-                  }),
-                },
-              ]
-            : [],
-        ),
-      }),
+      materialHistory: readable.flatMap(({ pin, derivedDeadline }) =>
+        pin.kind === 'material' ||
+        (pin.kind === 'deliverable' && derivedDeadline !== undefined)
+          ? [
+              {
+                kind: 'quote' as const,
+                ...(pin.kind === 'deliverable' && { derived: true as const }),
+                encoded: encodeEmployeeFileMention({
+                  threadId: call.allriceThreadRef,
+                  label: pin.kind,
+                  pin,
+                }),
+              },
+            ]
+          : [],
+      ),
       messages: messages.map((message, index) => {
         const extra = additions.get(index);
         return extra

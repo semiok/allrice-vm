@@ -955,7 +955,9 @@ suite('A6 account workbench with the stock DSH AppFrame', () => {
               return [];
             }
           };
-          await expect.poll(modelRequests).toEqual(['a']);
+          // The fixture writes its receipt before streaming this frame.
+          await conversation.getByText('A6-a-start', { exact: true }).waitFor();
+          expect(await modelRequests()).toEqual(['a']);
           await conversation
             .and(page.locator('[data-content-phase="active"]'))
             .waitFor();
@@ -966,7 +968,8 @@ suite('A6 account workbench with the stock DSH AppFrame', () => {
           expect(Math.abs(blankHeight - normalHeight)).toBeLessThanOrEqual(1);
           await selectThread('b');
           await send(b.nativeSessionId, '发送给员工 B');
-          await expect.poll(modelRequests).toEqual(['a', 'b']);
+          await visibleText(page, 'A6-b-start');
+          expect(await modelRequests()).toEqual(['a', 'b']);
           const draftWithReference = async (
             root: (typeof native.roots)[number],
             text: string,
@@ -4755,7 +4758,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (!reply.success) call.wireFailure = 'bad-envelope';
             else if (!reply.data.result.ok) {
               call.wireFailure = reply.data.result.error?.code;
-              if (endpoint === 'session/list')
+              if (endpoint === 'session/list' || endpoint === 'models/catalog')
                 call.catalogFailure = reply.data.result.error?.message.slice(
                   0,
                   160,

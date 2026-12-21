@@ -1789,10 +1789,26 @@ export function createProductionAccountCarrier(
                       request.teamThreadId,
                     );
                   }
-                  const result = await scope.invokePage(
-                    { kind: 'page', scopeId, endpoint: method, args },
-                    active,
-                  );
+                  const readPage = () =>
+                    scope.invokePage(
+                      { kind: 'page', scopeId, endpoint: method, args },
+                      active,
+                    );
+                  const result = await readPage().catch((error: unknown) => {
+                    active.throwIfAborted();
+                    const failure = remoteErrorOf(error);
+                    if (
+                      (method !== 'models/catalog' &&
+                        method !== 'session/list') ||
+                      (failure && failure.code !== 'gateway/internal') ||
+                      !(error instanceof Error) ||
+                      error.message !== 'PRINCIPAL_JOIN_UNKNOWN'
+                    )
+                      throw error;
+                    // A catalog read can be reissued on the live scope. The
+                    // normal publication checks still run on its fresh result.
+                    return readPage();
+                  });
                   if (checked)
                     await recheckInvocation(context, checked, active);
                   if (result.modelDisclosure !== undefined) {

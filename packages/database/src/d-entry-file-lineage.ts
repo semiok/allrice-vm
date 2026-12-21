@@ -14,7 +14,7 @@ import { DataAccessError } from './data-access-error.ts';
 import {
   currentDEntryDelegationEvidence,
   lockTeamParticipantsAndEpochs,
-} from './d-entry-delegation.ts';
+} from './d-entry-delegation-participants.ts';
 import {
   readArtifactRows,
   type Lookup,

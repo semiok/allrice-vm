@@ -9,7 +9,7 @@ import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
 import type { Sql, TransactionSql } from 'postgres';
 import { z } from 'zod';
 import { getDatabase } from './core/client.ts';
-import { activeAssignmentPredicate } from './employees/employee-instances.ts';
+import { activeAssignmentPredicate } from './employees/employee-instance-policy.ts';
 const grantSchema = z.strictObject({
   workspaceId: UuidSchema,
   employeeInstanceId: UuidSchema,

@@ -9,7 +9,7 @@ import {
   delegatedExportRequestSuffix,
   privateStorageObjectPredicate,
 } from '../d-entry-file-protection.ts';
-import { currentDEntryDelegationEvidence } from '../d-entry-delegation.ts';
+import { currentDEntryDelegationEvidence } from '../d-entry-delegation-participants.ts';
 import { type DEntryTeamReturn } from '../d-entry-team-returns.ts';
 
 const source = 'dsh-delegated-artifact-v1';
