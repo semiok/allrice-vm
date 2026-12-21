@@ -4322,6 +4322,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const styles = [...index.matchAll(/href="([^"]+\.css)"/g)]
             .map(([, path]) => new URL(path!, host.origin).pathname)
             .filter((path) => path.startsWith('/assets/'));
+          let heldBrandAuthority:
+            | {
+                path: string;
+                threadId: string;
+                entered(): void;
+                release: Promise<void>;
+              }
+            | undefined;
           listener.on('request', (request, response) => {
             if (lifetime.signal.aborted) {
               response.destroy();
@@ -4533,6 +4541,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 return guideBrandStreamStatus === 200
                   ? send('data: {}\n\n', 'text/event-stream')
                   : send('{}', 'application/json', 503);
+              }
+              const authorityGate = heldBrandAuthority;
+              if (
+                authorityGate &&
+                request.method === 'GET' &&
+                authorityGate.path === url.pathname &&
+                authorityGate.threadId === url.searchParams.get('threadId') &&
+                request.headers['x-allrice-expected-session-id'] === login.id
+              ) {
+                authorityGate.entered();
+                await whileFixtureOpen(authorityGate.release);
+                if (response.destroyed) return;
               }
               if (
                 await accountCookie.run(session, () =>
@@ -6143,16 +6163,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           }
           async function holdBrandPanelOpening(employeeId: string) {
-            const requested = Promise.withResolvers<PlaywrightRequest>();
+            const requested = Promise.withResolvers<void>();
             const release = Promise.withResolvers<void>();
             const events = (url: URL) =>
               url.pathname ===
               `/api/v1/d-entry/panels/${employeeId}/brand-media/workspace/events`;
             const hold = async (route: Route) => {
-              const request = route.request();
-              if (!request.headers()['x-allrice-expected-session-id'])
+              if (!route.request().headers()['x-allrice-expected-session-id'])
                 return route.fallback();
-              requested.resolve(request);
+              requested.resolve();
               await release.promise;
               await route.fallback().catch(() => {});
             };
@@ -9448,9 +9467,38 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await waitForFocusedRoot(pendingB);
               lastBrandCheckpoint = 'same-employee-brand-opening';
               await invalidateBrandPanelLease(pendingB.employeeInstanceId);
-              const stableOpening = await holdBrandPanelOpening(
-                pendingB.employeeInstanceId,
-              );
+              const brandPath = `/api/v1/d-entry/panels/${pendingB.employeeInstanceId}/brand-media/workspace`;
+              const authorityPath = brandPath + '/events';
+              const authorityRequested = Promise.withResolvers<void>();
+              const releaseAuthority = Promise.withResolvers<void>();
+              // Hold the real server handler so Chromium reads the SSE
+              // response directly once the fixture releases the grant check.
+              heldBrandAuthority = {
+                path: authorityPath,
+                threadId: pendingB.threadId,
+                entered: authorityRequested.resolve,
+                release: releaseAuthority.promise,
+              };
+              const openingReplies: string[] = [];
+              const recordOpeningReply = (response: PlaywrightResponse) => {
+                const url = new URL(response.url());
+                if (
+                  url.pathname.startsWith(brandPath) &&
+                  url.searchParams.get('threadId') === pendingB.threadId
+                )
+                  openingReplies.push(
+                    [
+                      response.request().method(),
+                      url.pathname.slice(brandPath.length),
+                      url.searchParams.get('operation') ??
+                        url.searchParams.get('view'),
+                      response.status(),
+                    ]
+                      .filter(Boolean)
+                      .join(' '),
+                  );
+              };
+              page.on('response', recordOpeningReply);
               let stableSelects = 0;
               const countStableSelect = (request: PlaywrightRequest) => {
                 if (request.method() === 'POST' && request.url() === selectUrl)
@@ -9460,23 +9508,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               try {
                 await openDetails('数据分析');
                 await brandShortcut.click();
-                const authorityRequest = await waitForAccountFixture(
+                await waitForAccountFixture(
                   'the same employee opening with its current Host receipt',
-                  stableOpening.requested,
+                  authorityRequested.promise,
                 );
                 expect(stableSelects).toBe(0);
                 expect(await brandWorkspace.isVisible()).toBe(false);
                 await draft.waitFor();
-                await stableOpening.release();
-                // Start the panel wait after the held grant stream reaches the
-                // browser. The workspace may also need a fresh calendar read.
-                const authorityReply = await waitForAccountFixture(
-                  'the released BrandMedia authority stream',
-                  authorityRequest.response(),
-                  15_000,
+                const authorityResponse = page.waitForResponse(
+                  (response) => {
+                    const url = new URL(response.url());
+                    return (
+                      url.pathname === authorityPath &&
+                      url.searchParams.get('threadId') === pendingB.threadId
+                    );
+                  },
+                  { timeout: 15_000 },
                 );
-                expect(authorityReply?.status()).toBe(200);
-                expect(authorityReply?.headers()['content-type']).toMatch(
+                releaseAuthority.resolve();
+                const authorityReply = await authorityResponse;
+                expect(authorityReply.status()).toBe(200);
+                expect(authorityReply.headers()['content-type']).toMatch(
                   /^text\/event-stream/,
                 );
                 await brandWorkspace.waitFor({ timeout: 20_000 });
@@ -9485,9 +9537,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .getByRole('button', { name: '返回聊天' })
                   .click();
                 await draft.waitFor();
+              } catch (cause) {
+                throw Error(
+                  `BrandMedia opening responses: ${openingReplies.join(', ')}`,
+                  {
+                    cause,
+                  },
+                );
               } finally {
+                page.off('response', recordOpeningReply);
                 page.off('request', countStableSelect);
-                await stableOpening.release();
+                heldBrandAuthority = undefined;
+                releaseAuthority.resolve();
               }
 
               const timingEntries = ['focused', 'cross-employee'] as const;
