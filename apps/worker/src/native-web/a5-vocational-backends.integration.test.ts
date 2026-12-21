@@ -5262,7 +5262,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           child.objectId,
         ]);
         const materialStorage = new LocalStorageAdapter(storageRoot);
-        const materials = [];
+        const materials: Awaited<ReturnType<typeof publishReference>>[] = [];
         for (const name of ['context', 'related']) {
           materials.push(
             await publishReference(

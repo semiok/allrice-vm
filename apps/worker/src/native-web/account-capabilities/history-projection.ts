@@ -530,8 +530,10 @@ export function accountHistoryDisclosure(request: GenerateOptions) {
   return {
     kinds,
     hasSources: Boolean(receipt?.history.length),
-    confirmedFilesOnly:
-      receipt?.grant === null && confirmedFilesOnly(receipt.history),
+    confirmedFiles:
+      receipt?.grant === null && confirmedFilesOnly(receipt.history)
+        ? receipt.history
+        : undefined,
     hasReceipt: receipt !== undefined,
     journal: {
       ...(receipt && { brandMediaGrant: receipt }),

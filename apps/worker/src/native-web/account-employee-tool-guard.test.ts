@@ -3285,6 +3285,10 @@ it('keeps Team list then delegation and later Office export on confirmed derived
   expect(
     await step(2, 3, firstInput, team.name, 'delegate', false),
   ).toMatchObject({ isError: true });
+  readDisclosure.mockReturnValueOnce({ returnFileProofIds: [randomUUID()] });
+  expect(
+    await step(2, 4, firstInput, team.name, 'delegate', true),
+  ).toMatchObject({ isError: true });
   session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
   const later = beginTurn(
     3,

@@ -81,6 +81,7 @@ import {
 import type { AppendSkillHistory } from './account-capabilities/skill-history.js';
 import {
   accountDisclosurePolicy,
+  brandMediaHistoryKey,
   readAccountToolDisclosure,
   redactAccountToolDenials,
   requiresHumanAccountInput,
@@ -485,7 +486,13 @@ export function installAccountEmployeeToolGuard(
       : null;
   }
   const protectedSourceDispatches = new WeakMap<AbortSignal, Agent>();
-  const confirmedFileDispatches = new WeakMap<AbortSignal, Agent>();
+  const confirmedFileDispatches = new WeakMap<
+    AbortSignal,
+    {
+      agent: Agent;
+      sources: ReadonlySet<string>;
+    }
+  >();
   const hasCapabilityProtection = (agent: Agent, signal: AbortSignal) =>
     capabilities.some((capability) =>
       capability.protectsContext(agent, signal),
@@ -1775,9 +1782,11 @@ export function installAccountEmployeeToolGuard(
     const previous = exec.signal;
     const assistant = assistants.get(access.agent.session);
     const committed = committedAssistant(exec, assistant);
+    const confirmedFiles = confirmedFileDispatches.get(previous);
     const fileTransfer =
-      confirmedFileDispatches.get(previous) === access.agent &&
-      isConfirmedFileTool(exec.name);
+      confirmedFiles?.agent === access.agent && isConfirmedFileTool(exec.name)
+        ? confirmedFiles.sources
+        : undefined;
     if (
       ((isAccountAntCollabTool(exec.name) || isSubagentTool(exec.name)) &&
         hasProtectedContext(access.agent, previous) &&
@@ -1870,17 +1879,21 @@ export function installAccountEmployeeToolGuard(
         const proof = reader?.(access.agent.session, {
           assistantSeq: event.seq,
         });
-        if (
-          proof?.unconfirmed ||
-          (fileTransfer &&
-            (proof?.brandMedia ||
-              proof?.materialHistory?.some(
-                (pin) => pin.kind !== 'quote' || !pin.derived,
-              ) ||
-              (!proof?.returnFileProofIds?.length &&
-                !proof?.materialHistory?.length)))
-        )
-          throw Error(unavailable);
+        if (proof?.unconfirmed) throw Error(unavailable);
+        if (fileTransfer) {
+          if (
+            proof?.brandMedia ||
+            proof?.materialHistory?.some(
+              (pin) => pin.kind !== 'quote' || !pin.derived,
+            )
+          )
+            throw Error(unavailable);
+          const bound = new Set(
+            proof?.materialHistory?.map(brandMediaHistoryKey),
+          );
+          for (const source of fileTransfer)
+            if (!bound.has(source)) throw Error(unavailable);
+        }
         return proof;
       };
       if (fileTransfer && !access.ant) readCommittedDisclosure();
@@ -3038,12 +3051,11 @@ export function installAccountEmployeeToolGuard(
       projectHistory,
       finalize(final: GenerateOptions) {
         const disclosure = accountHistoryDisclosure(final);
-        const fileTransfersAllowed = Boolean(
+        const confirmedFiles =
           agent &&
           request.signal &&
-          disclosure.confirmedFilesOnly &&
-          !hasCapabilityProtection(agent, request.signal),
-        );
+          !hasCapabilityProtection(agent, request.signal) &&
+          disclosure.confirmedFiles;
         let appendPersonalMemory:
           | ((
               digest: string | undefined,
@@ -3056,7 +3068,7 @@ export function installAccountEmployeeToolGuard(
           (hasProtectedContext(agent, request.signal) || disclosure.hasSources)
         ) {
           const keep = ({ name }: ToolSchema) =>
-            (fileTransfersAllowed && isConfirmedFileTool(name)) ||
+            (confirmedFiles && isConfirmedFileTool(name)) ||
             (!isAccountAntCollabTool(name) && !isSubagentTool(name));
           final = {
             ...final,
@@ -3325,8 +3337,11 @@ export function installAccountEmployeeToolGuard(
             if (request.signal && !request.purpose) {
               if (agent && disclosure.hasSources)
                 protectedSourceDispatches.set(request.signal, agent);
-              if (agent && fileTransfersAllowed)
-                confirmedFileDispatches.set(request.signal, agent);
+              if (agent && confirmedFiles)
+                confirmedFileDispatches.set(request.signal, {
+                  agent,
+                  sources: new Set(confirmedFiles.map(brandMediaHistoryKey)),
+                });
               if (active && finalTeam?.length)
                 offeredTeamTools.set(request.signal, {
                   ...active,
