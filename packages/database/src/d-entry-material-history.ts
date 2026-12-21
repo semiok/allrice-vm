@@ -298,10 +298,11 @@ export async function readReferenceHistorySources(
   return {
     readableRefs,
     material(location: MaterialLocation) {
-      const row = referenceById.get(location.revisionId);
+      const row = referenceById.get(location.revisionId.toLowerCase());
       if (
         !row?.publication ||
-        (location.sourceId && row.source_id !== location.sourceId) ||
+        (location.sourceId &&
+          row.source_id !== location.sourceId.toLowerCase()) ||
         ('kind' in location &&
           (row.revision !== location.revision ||
             row.checksum !== location.checksum ||

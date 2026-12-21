@@ -20,6 +20,7 @@ function isBrandTool(name: string, args: string) {
 export function classifyOfflineBrandHistory(
   events: readonly SessionEvent[],
   sessionId: string,
+  provedResourceResult?: (sequence: number) => boolean,
 ) {
   return readAccountToolDisclosure(events, isBrandTool, 'brand-media', {
     sessionId,
@@ -28,6 +29,7 @@ export function classifyOfflineBrandHistory(
     dataTools: historicalBrandTools,
     restoreHistory: false,
     withholdUnknownBrandProof: true,
+    ...(provedResourceResult && { provedResourceResult }),
     protectedInput({ source }) {
       // A suggestion in the catalog is not a loaded source.
       return (

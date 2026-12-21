@@ -70,7 +70,7 @@ import ToolRuntime, {
   defineTool,
   type ToolExecutionInput,
 } from '@deepseek-ai/dsh-tools';
-import { expect, it, vi } from 'vitest';
+import { expect, it, vi, type TestContext } from 'vitest';
 import { z } from 'zod';
 import {
   MODEL_BRAND_MEDIA_MEMORY_FIELD,
@@ -131,6 +131,7 @@ import {
 import {
   projectSkillHistory,
   readSkillHistory,
+  skillContentDigest,
   skillHistoryRecord,
   skillHistorySource,
 } from './account-capabilities/skill-history.js';
@@ -3056,9 +3057,42 @@ it('reads Team tool ownership once per prompt and omits unapproved tool definiti
   }
 });
 
-it('keeps Team list then delegation and later Office export on confirmed derived history', async ({
-  onTestFinished,
-}) => {
+const priorResourceCases = [
+  {
+    label: 'workspace Skill',
+    name: 'mcp__allrice__vocational_workspace_skill_read',
+    operation: 'read',
+    kind: 'skill',
+  },
+  {
+    label: 'personal Skill',
+    name: 'mcp__allrice__vocational_author_personal_skill',
+    operation: 'read_resource',
+    kind: 'skill',
+  },
+  {
+    label: 'Office receipt',
+    name: 'mcp__allrice__vocational_workspace_export_create',
+    operation: 'create',
+    kind: 'file',
+  },
+  {
+    label: 'mismatched Office receipt',
+    name: 'mcp__allrice__vocational_workspace_export_create',
+    operation: 'create',
+    kind: 'unproved',
+  },
+] as const;
+
+it.for(priorResourceCases)(
+  'carries derived history to Team and Office after an earlier $label',
+  exerciseDerivedHistory,
+);
+
+async function exerciseDerivedHistory(
+  prior: (typeof priorResourceCases)[number],
+  { onTestFinished }: TestContext,
+) {
   const { ctx } = await createToolRuntime();
   onTestFinished(() => ctx.fiber.dispose());
   await ctx.plugin(SessionStore);
@@ -3104,7 +3138,9 @@ it('keeps Team list then delegation and later Office export on confirmed derived
   const team = makeTool(DEntryDelegationToolName);
   const office = makeTool(officeName);
   const skill = makeTool(skillName);
-  for (const tool of [team, office, skill]) ctx.tools.register(tool);
+  const authored = makeTool('mcp__allrice__vocational_author_personal_skill');
+  const vocational = [office, skill, authored];
+  for (const tool of [team, ...vocational]) ctx.tools.register(tool);
   const definitions = new Map([[team.name, team]]);
   const grant = { epoch: randomUUID(), signal, definitions };
   let committedSeq: number | undefined;
@@ -3130,9 +3166,9 @@ it('keeps Team list then delegation and later Office export on confirmed derived
     readMaterialHistory: async () => (current ? [proof] : []),
     readRelayModelDisclosure: readDisclosure,
     vocational: {
-      definitions: () => [office, skill],
+      definitions: () => vocational,
       definition: (_agent, name) =>
-        [office, skill].find((tool) => tool.name === name),
+        vocational.find((tool) => tool.name === name),
       refresh: async () => true,
     },
     antCollab: {
@@ -3190,7 +3226,10 @@ it('keeps Team list then delegation and later Office export on confirmed derived
       signal,
       messages: session.deriveMessages(),
     }))
-      expect(chunk).toMatchObject({ type: 'finish', reason: { kind: 'stop' } });
+      expect(chunk).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'stop' },
+      });
     if (!admitted) throw Error('Missing guarded model request');
     return admitted as Awaited<ReturnType<typeof project>>;
   }
@@ -3242,6 +3281,13 @@ it('keeps Team list then delegation and later Office export on confirmed derived
       append,
     );
     committedSeq = bound ? committed.seq : undefined;
+    const call = session.append('tool/call', {
+      turn,
+      step: index,
+      name,
+      callId,
+      arguments: JSON.stringify(args),
+    });
     const result = await executeNativeTool(ctx.tools, {
       agent,
       signal,
@@ -3249,25 +3295,40 @@ it('keeps Team list then delegation and later Office export on confirmed derived
       arguments: args,
       callId,
     });
+    const message = createToolResultMessage({
+      callId,
+      isError: result.isError,
+      content: [{ type: 'text', text: 'fixture receipt' }],
+    });
+    if (turn === 1)
+      appendPluginRecord(session, skillHistoryRecord, {
+        version: 1,
+        phase: 'resource',
+        callId,
+        name: 'fixture-skill',
+        revision: 'sha256:' + 'a'.repeat(64),
+        digest: skillContentDigest(
+          prior.kind === 'unproved' ? [] : message.content,
+        ),
+        ...(prior.kind !== 'skill' && { returnFileProofId: randomUUID() }),
+      });
     session.append(
       'tool/result',
       {
         turn,
         step: index,
-        message: createToolResultMessage({
-          callId,
-          isError: result.isError,
-          content: [{ type: 'text', text: 'fixture receipt' }],
-        }),
+        message,
       },
-      append,
+      { ...append, sourceEventSeqs: [call.seq] },
     );
     session.append('step/end', { turn, step: index });
     return result;
   }
 
-  const skillInput = beginTurn(1, 'read a Skill resource');
-  expect(await step(1, 1, skillInput, skillName, 'read', false)).toMatchObject({
+  const priorInput = beginTurn(1, 'run an earlier vocational tool');
+  expect(
+    await step(1, 1, priorInput, prior.name, prior.operation, false),
+  ).toMatchObject({
     isError: false,
   });
   session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
@@ -3276,6 +3337,12 @@ it('keeps Team list then delegation and later Office export on confirmed derived
     isError: false,
   });
   expect(readDisclosure).not.toHaveBeenCalled();
+  if (prior.kind === 'unproved') {
+    expect(
+      JSON.stringify((await finalize(firstInput)).request.messages),
+    ).not.toContain('protected file context');
+    return;
+  }
   expect(
     await step(2, 2, firstInput, team.name, 'delegate', true),
   ).toMatchObject({ isError: false });
@@ -3301,7 +3368,7 @@ it('keeps Team list then delegation and later Office export on confirmed derived
     assistantSeq: committedSeq,
   });
   expect(execute.mock.calls).toEqual([
-    [skillName],
+    [prior.name],
     [team.name],
     [team.name],
     [office.name],
@@ -3317,7 +3384,7 @@ it('keeps Team list then delegation and later Office export on confirmed derived
       }),
     ]),
   );
-});
+}
 
 it('omits native scheduling schemas for a delegated employee', async () => {
   const h = await managedFixture();

@@ -5288,9 +5288,15 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           { address: f.a, host, source: { kind: 'human', context: f.context } },
           signal,
           async (scope, tx, active) => {
-            const links = materials.map(({ sourceId, revisionId }) => ({
+            const links = materials.map(({ sourceId, revisionId }, index) => ({
               kind: 'material-link' as const,
-              location: { sourceId, revisionId },
+              location:
+                index === 1
+                  ? {
+                      sourceId: sourceId.toUpperCase(),
+                      revisionId: revisionId.toUpperCase(),
+                    }
+                  : { sourceId, revisionId },
             }));
             const previousDebug = db.options.debug;
             let statements = 0;

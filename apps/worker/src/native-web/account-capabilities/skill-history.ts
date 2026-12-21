@@ -404,6 +404,7 @@ function indexSkillHistory(
     number,
     { id: string; callId: string; lineage: Lineage }
   >();
+  const provedResourceResults = new Set<number>();
   const loads = new Map<string, Load | Resource>();
   const skillLoads = new Map<string, SkillLoadReceipt>();
   const catalogReceipts = new Map<string, Catalog>();
@@ -660,6 +661,8 @@ function indexSkillHistory(
           // The native pruner preserves message and call identity, and names
           // the exact result replaced. It changes the bytes, not their source.
           toolResults.set(event.seq, previous);
+          if (typeof op === 'object' && provedResourceResults.has(op.startSeq))
+            provedResourceResults.add(event.seq);
           attach(
             message.id,
             previous.lineage.sources,
@@ -799,6 +802,16 @@ function indexSkillHistory(
           !message.isError
             ? returnFileHistoryPrefix + resourceProof.returnFileProofId
             : undefined;
+        if (
+          exactCall &&
+          nativeCall.turn === event.data.turn &&
+          nativeCall.step === event.data.step &&
+          !message.isError &&
+          resourceProof &&
+          revision &&
+          (resource || fileProof)
+        )
+          provedResourceResults.add(event.seq);
         const own = resourceProof?.returnFileProofId
           ? [...skillSources, fileProof ?? unknownSource]
           : skillSources;
@@ -961,6 +974,7 @@ function indexSkillHistory(
     catalogCorrections,
     replayableSchedules,
     skillLoads,
+    provedResourceResults,
   };
 }
 

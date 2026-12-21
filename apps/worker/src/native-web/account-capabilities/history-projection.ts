@@ -30,7 +30,7 @@ import {
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import type { ContextSnapshotSection } from '@deepseek-ai/dsh-llm/message';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
-import { redactSkillCatalog } from './skill-history.js';
+import { readSkillHistory, redactSkillCatalog } from './skill-history.js';
 import {
   canTransferProtectedReply,
   isBrandSkillCall,
@@ -598,15 +598,25 @@ export async function projectOfflineAccountHistory(input: {
   const { classifyOfflineBrandHistory } = hasBrand
     ? await import('./brand-media-policy.js')
     : { classifyOfflineBrandHistory: undefined };
+  let skillHistory: ReturnType<typeof readSkillHistory> | undefined;
+  const provedResourceResult =
+    acceptsMemory && events && sessionId && hasFileSources
+      ? (sequence: number) =>
+          (skillHistory ??= readSkillHistory(
+            events,
+            sessionId,
+          )).provedResourceResults.has(sequence)
+      : undefined;
   const disclosure =
     events && sessionId
       ? classifyOfflineBrandHistory
-        ? classifyOfflineBrandHistory(events, sessionId)
+        ? classifyOfflineBrandHistory(events, sessionId, provedResourceResult)
         : readAccountToolDisclosure(events, () => false, 'brand-media', {
             sessionId,
             grant: null,
             readTool: historicalBrandReader,
             dataTools: [],
+            ...(provedResourceResult && { provedResourceResult }),
           })
       : undefined;
   signal.throwIfAborted();

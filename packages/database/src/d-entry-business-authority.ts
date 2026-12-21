@@ -976,7 +976,9 @@ export async function readDEntryBusinessFileMentions(
   });
   const revisions = [
     ...new Set(
-      locations.flatMap((location) => (location ? [location.revisionId] : [])),
+      locations.flatMap((location) =>
+        location ? [location.revisionId.toLowerCase()] : [],
+      ),
     ),
   ];
   const materials = revisions.length
