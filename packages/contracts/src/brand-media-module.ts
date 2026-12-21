@@ -86,5 +86,12 @@ export const brandMediaSkillId = '0c857546-6fb5-4ad1-b447-ab253ce50180';
 export const brandMediaPromptPreamble =
   '品牌自媒体页面请求。请先读取 brand-media 使用说明，再完成本次固定请求。候选只交付，不加入选题；正文只提交固定 articleId/revision；配图仅用 image.generate，prompt 原样使用冻结 description，一次一张，不修改或自动加入文章。\n';
 
-/** MET-309 U2-A withdraws the published capability until the U5-C contract. */
-export const brandMediaPluginPublished: boolean = false;
+/** Publication follows the independently registered MET-309 capability. */
+export const brandMediaPluginPublished: boolean = true;
+
+/** Exact first-line capability selector. The selector carries no grant. */
+export const brandMediaConversationSelector = '@brand-media';
+
+export function requestsBrandMedia(text: string) {
+  return text.split('\n', 1)[0]?.trim() === brandMediaConversationSelector;
+}

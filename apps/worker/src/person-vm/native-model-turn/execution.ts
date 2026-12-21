@@ -2267,7 +2267,7 @@ export function createProductionNativeModelExecution(
               ((wanted.skillHistoryFence || wanted.returnFileProofIds) &&
                 (!authorizeAccount || kind === 'session-title')) ||
               ((wanted.brandMediaGrant || wanted.brandMediaHistory) &&
-                (!authorizeAccount || kind !== 'assistant'))
+                (!authorizeAccount || kind === 'session-title'))
             )
               return reject();
             if (

@@ -3,23 +3,14 @@ import { fileURLToPath } from 'node:url';
 import { build } from './esbuild-browser-fixture';
 import type { Page } from 'playwright-core';
 import { employeeWebKernelOptions } from '../build-web-entry.mjs';
-import { retainedBrandPublication } from './fixtures/retained-brand-publication';
 
-export async function buildManagedAccountAssets(options?: {
-  retainedBrandFixture: true;
-}) {
+export async function buildManagedAccountAssets() {
   const kernel = await build({
     ...employeeWebKernelOptions,
     absWorkingDir: fileURLToPath(new URL('..', import.meta.url)),
     entryPoints: ['src/employee-account-entry.ts'],
     outdir: 'managed-fixture-entry',
     format: 'esm',
-    ...(options?.retainedBrandFixture && {
-      plugins: [
-        ...(employeeWebKernelOptions.plugins ?? []),
-        retainedBrandPublication,
-      ],
-    }),
     write: false,
   });
   return new Map(

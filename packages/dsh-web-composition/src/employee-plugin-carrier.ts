@@ -87,6 +87,7 @@ export interface EmployeePluginCarrierOwner {
     selection: EmployeePluginSelection,
     grant: EmployeePluginGrant,
     signal: AbortSignal,
+    capabilityAuthority?: AbortSignal,
   ): EmployeeAccountQueryBinding;
   subscribe(listener: () => void): () => void;
 }
@@ -106,6 +107,8 @@ export interface EmployeePluginPanel extends EmployeePluginWriteTarget {
 export interface EmployeePluginRegistration {
   readonly moduleId: string;
   readonly Panel: ComponentType<EmployeePluginPanel>;
+  readAuthority?: (() => AbortSignal) | undefined;
+  bootstrap?: EmployeePluginCarrierOwner['bootstrapBrandMedia'];
   readonly Opening?: ComponentType<{ onBack(): void }>;
   readOpeningMonth?(
     target: EmployeePluginWriteTarget,
@@ -179,8 +182,15 @@ export function bindEmployeePluginCarrier(
         prefetch?: EmployeePluginRegistration['prefetch'];
         Opening?: EmployeePluginRegistration['Opening'];
         readOpeningMonth?: EmployeePluginRegistration['readOpeningMonth'];
+        readAuthority?: EmployeePluginRegistration['readAuthority'];
+        bootstrap?: EmployeePluginRegistration['bootstrap'];
       };
       const registrations = new Map<string, Registration>();
+      const readAuthority = (moduleId: string) =>
+        registrations.get(moduleId)?.readAuthority?.() ??
+        (moduleId === brandMediaModule.id
+          ? owner.brandMediaReadAuthority?.()
+          : undefined);
       type GrantLease = {
         selection: EmployeePluginSelection;
         grant: EmployeePluginGrant;
@@ -215,10 +225,7 @@ export function bindEmployeePluginCarrier(
         }
         revokeGrantLease(moduleId);
         const leaseAbort = new AbortController();
-        const brandAuthority =
-          moduleId === brandMediaModule.id
-            ? owner.brandMediaReadAuthority?.()
-            : undefined;
+        const brandAuthority = readAuthority(moduleId);
         if (
           ownerSignal.aborted ||
           selection.signal.aborted ||
@@ -483,7 +490,7 @@ export function bindEmployeePluginCarrier(
         const moduleId = brandMediaModule.id;
         const Shell = registrations.get(moduleId)?.Opening;
         const controller = new AbortController();
-        const authority = owner.brandMediaReadAuthority?.();
+        const authority = readAuthority(moduleId);
         const signal = AbortSignal.any([
           ownerSignal,
           caller,
@@ -692,6 +699,8 @@ export function bindEmployeePluginCarrier(
             prefetch: definition.prefetch,
             Opening: definition.Opening,
             readOpeningMonth: definition.readOpeningMonth,
+            readAuthority: definition.readAuthority,
+            bootstrap: definition.bootstrap,
           };
           const key = keyFor(moduleId);
           const remove = native.slots.inject('main', () =>
@@ -757,10 +766,7 @@ export function bindEmployeePluginCarrier(
             selection.signal.aborted
           )
             return;
-          const brandAuthority =
-            moduleId === brandMediaModule.id
-              ? owner.brandMediaReadAuthority?.()
-              : undefined;
+          const brandAuthority = readAuthority(moduleId);
           if (brandAuthority?.aborted) {
             revokeGrantLease(moduleId);
             return;
@@ -788,6 +794,7 @@ export function bindEmployeePluginCarrier(
             selection,
             frozenGrant,
             lease.abort.signal,
+            brandAuthority,
           );
           if (!queries || queries.scope.signal.aborted) return;
           const prefetchSignal = caller
@@ -908,12 +915,15 @@ export function bindEmployeePluginCarrier(
               });
             }
             assertOpening();
+            const bootstrapSource =
+              registration.bootstrap ??
+              (moduleId === brandMediaModule.id
+                ? owner.bootstrapBrandMedia?.bind(owner)
+                : undefined);
             const seed =
               options?.brandMediaBootstrap ??
-              (switching &&
-              moduleId === brandMediaModule.id &&
-              owner.bootstrapBrandMedia
-                ? owner.bootstrapBrandMedia(
+              (switching && bootstrapSource
+                ? bootstrapSource(
                     selection,
                     presentation?.calendar ?? brandMediaInitialCalendar(),
                     openSignal,
@@ -1006,7 +1016,12 @@ export function bindEmployeePluginCarrier(
               }
             }
             const queries = queryLease
-              ? owner.openQueries?.(selection, grant, queryLease.abort.signal)
+              ? owner.openQueries?.(
+                  selection,
+                  grant,
+                  queryLease.abort.signal,
+                  readAuthority(moduleId),
+                )
               : undefined;
             queries?.scope.signal.throwIfAborted();
             queries?.scope.signal.addEventListener('abort', interrupt, {

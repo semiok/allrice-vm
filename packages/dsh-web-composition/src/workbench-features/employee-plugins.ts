@@ -1,7 +1,5 @@
 import { createElement } from 'react';
 import { WorkbenchQueryProvider } from '@allrice/ui/workbench';
-import { brandMediaModule } from '@allrice/contracts';
-import { bindEmployeeBrandMedia } from '../employee-brand-media';
 import { bindEmployeePluginCarrier } from '../employee-plugin-carrier';
 import { readEmployeePluginGrant } from '../employee-plugin-carrier-http';
 
@@ -11,13 +9,7 @@ import type { EmployeeAccountWorkbenchPort } from '../employee-account-workbench
 
 import type { createAccountWorkbenchQueries } from './queries';
 
-type PluginPorts = Pick<
-  EmployeeAccountWorkbenchPort,
-  | 'loginSessionId'
-  | 'openBrandMedia'
-  | 'brandMediaReadAuthority'
-  | 'onSelectionStarted'
-> & {
+type PluginPorts = Pick<EmployeeAccountWorkbenchPort, 'loginSessionId'> & {
   revealingSession(): boolean;
   queries: ReturnType<typeof createAccountWorkbenchQueries>['queries'];
 };
@@ -40,29 +32,8 @@ export const employeePluginFeature: WorkbenchFeature<PluginPorts> = {
       },
       readGrant: (scope, moduleId, signal) =>
         readEmployeePluginGrant(scope, moduleId, signal, port.loginSessionId),
-      brandMediaReadAuthority: port.brandMediaReadAuthority,
-      ...(port.openBrandMedia && {
-        async bootstrapBrandMedia(selection, calendar, signal) {
-          const view = scope.selection.getSnapshot();
-          if (!view || view.signal !== selection.signal)
-            throw new DOMException('Session unavailable', 'AbortError');
-          port.onSelectionStarted?.(signal);
-          const seed = await port.openBrandMedia!(view.root.target, {
-            calendar,
-            signal,
-            focused: true,
-          });
-          signal.throwIfAborted();
-          if (
-            scope.selection.getSnapshot() !== view ||
-            seed.root !== view.root.target
-          )
-            throw new DOMException('Session unavailable', 'AbortError');
-          return seed;
-        },
-      }),
       ...(queries && {
-        openQueries(selection, grant, signal) {
+        openQueries(selection, grant, signal, capabilityAuthority) {
           const view = scope.selection.getSnapshot();
           if (!view || view.signal !== selection.signal)
             throw new DOMException('Session unavailable', 'AbortError');
@@ -73,9 +44,7 @@ export const employeePluginFeature: WorkbenchFeature<PluginPorts> = {
               moduleRevision: grant.revision,
             },
             signal,
-            grant.release.moduleId === brandMediaModule.id
-              ? port.brandMediaReadAuthority?.()
-              : undefined,
+            capabilityAuthority,
           );
           return {
             scope: query,
@@ -85,7 +54,6 @@ export const employeePluginFeature: WorkbenchFeature<PluginPorts> = {
         },
       }),
     });
-    if (port.brandMediaReadAuthority) bindEmployeeBrandMedia(native);
     return () => {};
   },
 };

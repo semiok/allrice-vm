@@ -1,3 +1,10 @@
+import {
+  historicalBrandReader,
+  historicalBrandSkill,
+  historicalBrandTools,
+  isBrandSkillCall,
+} from './brand-media-wire.js';
+import { isBrandHistoryMessage } from './history-projection.js';
 import { inspectNativeSession } from '../native-session-observation.js';
 import type {} from '@deepseek-ai/dsh-tool-registry-ptc';
 import type {
@@ -53,6 +60,8 @@ import {
   accountDisclosurePolicy,
   accountHistoryRecord,
   brandMediaHistoryKey,
+  brandMediaResultSources,
+  hasHistoricalBrandProof,
   fileInputs,
   isEmployeeMaterialHistoryCandidate,
   readBrandMediaHistoryProof,
@@ -165,7 +174,29 @@ function joinEvidence(
       ),
     ).values(),
   ];
-  if (materialHistory.length > modelSourceHistoryLimit)
+  const [brandMedia, ...otherBrand] = proof.flatMap(({ brandMedia }) =>
+    brandMedia ? [brandMedia] : [],
+  );
+  if (
+    brandMedia &&
+    otherBrand.some(
+      (source) =>
+        source.rootNativeSessionId !== brandMedia.rootNativeSessionId ||
+        source.grant !== brandMedia.grant,
+    )
+  )
+    return { unconfirmed: true };
+  const brandSources = [
+    ...new Map(
+      [brandMedia, ...otherBrand].flatMap((source) =>
+        (source?.sources ?? []).map((pin) => [brandMediaHistoryKey(pin), pin]),
+      ),
+    ).values(),
+  ];
+  if (
+    materialHistory.length > modelSourceHistoryLimit ||
+    brandSources.length > modelSourceHistoryLimit
+  )
     return { unconfirmed: true };
   return {
     ...(teamGrantEpoch && { teamGrantEpoch }),
@@ -189,6 +220,12 @@ function joinEvidence(
       ),
     ],
     ...(materialHistory.length && { materialHistory }),
+    ...(brandMedia && {
+      brandMedia: {
+        ...brandMedia,
+        ...(brandSources.length && { sources: brandSources }),
+      },
+    }),
     ...(liveLoginIds?.length && { liveLoginIds: [...new Set(liveLoginIds)] }),
   };
 }
@@ -272,6 +309,7 @@ function historyIndex(
   sessionId: SessionId,
 ) {
   const bySequence = new Map<number, Evidence>();
+  const internalProofSequences = new Set<number>();
   const liveLoginsBySequence = new Map<
     number,
     { logins: readonly string[]; turnStart: number | undefined }
@@ -333,6 +371,11 @@ function historyIndex(
   let activeOpening: string | undefined;
   let attemptMaterial: Evidence | undefined;
   let legacyTurnMaterial: Evidence | undefined;
+  // Retained native records may predate the protected dispatch stamp.
+  // Only the recorded projection of the next outbound prompt can clear
+  // an unexplained dependency on those inputs.
+  let legacyBrandHistory = false;
+  let projectedBrandHistory = false;
   const adoptedMaterial = new Map<string, ModelSourceHistoryProof>();
   let attemptLogins: readonly string[] | undefined;
   let resultProof: Evidence | undefined;
@@ -351,7 +394,12 @@ function historyIndex(
       : appendEvidence(attemptProof, relayInputs());
     return appendEvidence(
       appendEvidence(proof, attemptMaterial ?? legacyTurnMaterial),
-      referenceSeen && !attemptReferencesExcluded ? unconfirmed : undefined,
+      (referenceSeen && !attemptReferencesExcluded) ||
+        (legacyBrandHistory &&
+          !projectedBrandHistory &&
+          !attemptProof?.some(({ brandMedia }) => brandMedia))
+        ? unconfirmed
+        : undefined,
     );
   }
   function rememberAdoptedMaterial(message: UserMessage) {
@@ -379,7 +427,13 @@ function historyIndex(
     rememberStepProof();
   }
   function currentCompactionProof() {
-    if (referenceSeen && !compactionReferencesExcluded) return unconfirmed;
+    if (
+      (referenceSeen && !compactionReferencesExcluded) ||
+      (legacyBrandHistory &&
+        !projectedBrandHistory &&
+        !compactionProof?.some(({ brandMedia }) => brandMedia))
+    )
+      return unconfirmed;
     if (compaction === undefined || compactionCheckedRelays)
       return compactionProof;
     const relay = relayInputs();
@@ -573,7 +627,11 @@ function historyIndex(
     }
   }
   return {
-    bySequence,
+    publicationEvidence(seq: number) {
+      return internalProofSequences.has(seq)
+        ? unconfirmed
+        : bySequence.get(seq);
+    },
     get hasProtectedHistory() {
       return bySequence.size > 0;
     },
@@ -692,6 +750,14 @@ function historyIndex(
         return;
       }
 
+      // Private envelopes never reach the browser. Keep this marker
+      // separate from the lineage used to authorize their derived output.
+      const eventType: string = event.type;
+      if (
+        eventType === modelDisclosureRecord ||
+        eventType === accountHistoryRecord
+      )
+        internalProofSequences.add(event.seq);
       const record = readPluginRecord(event);
       if (record?.type === reminderDisclosureRecord) {
         const parsed = reminderDisclosure.safeParse(record.data);
@@ -723,6 +789,7 @@ function historyIndex(
           proof.teamHistoryReturns?.length ||
           proof.returnFileProofIds?.length ||
           proof.materialHistory?.length ||
+          proof.brandMedia ||
           proof.unconfirmed
             ? [proof]
             : [];
@@ -821,7 +888,8 @@ function historyIndex(
             upstream.unconfirmed ||
             upstream.teamGrantEpoch ||
             upstream.returnFileProofIds?.length ||
-            upstream.materialHistory?.length
+            upstream.materialHistory?.length ||
+            upstream.brandMedia
           )
             evidence = appendEvidence(evidence, [upstream])!;
           const proof = {
@@ -877,10 +945,25 @@ function historyIndex(
           legacy.sessionId === sessionId
             ? legacyPins
             : undefined;
+        const knownBrand = (
+          phase === 'compaction' ? compactionProof : attemptProof
+        )?.some(({ brandMedia }) => brandMedia !== undefined);
+        const unprovedBrand = !knownBrand && hasHistoricalBrandProof(legacy);
+        if (unprovedBrand) legacyBrandHistory = true;
+        if (
+          data?.disclosurePolicy === accountDisclosurePolicy &&
+          Array.isArray(data.protectedKinds) &&
+          data.protectedKinds.includes('brand-media') &&
+          (phase === 'assistant' ? step?.seq === anchor : compaction === anchor)
+        ) {
+          projectedBrandHistory = !unprovedBrand;
+          rememberStepProof();
+        }
         if (
           !claims?.teamSubjects?.length &&
           !claims?.teamReturns?.length &&
-          !selected
+          !selected &&
+          !unprovedBrand
         )
           return;
         const parsed = recordedProof.shape.proof.safeParse({
@@ -888,7 +971,9 @@ function historyIndex(
           teamHistorySubjects: claims.teamSubjects,
           teamHistoryReturns: claims.teamReturns,
           ...(materialHistory && { materialHistory }),
-          ...(selected && !materialHistory && { unconfirmed: true as const }),
+          ...((unprovedBrand || (selected && !materialHistory)) && {
+            unconfirmed: true as const,
+          }),
         });
         const proof: Evidence = [
           parsed.success ? parsed.data : { unconfirmed: true },
@@ -939,6 +1024,14 @@ function historyIndex(
         case 'assistant/message':
         case 'assistant/attempt': {
           if (!step || stepKey(event.data) !== stepKey(step.data)) break;
+          if (
+            event.type === 'assistant/message' &&
+            isBrandHistoryMessage(event.data.message) &&
+            !attemptProof?.some(({ brandMedia }) => brandMedia)
+          ) {
+            legacyBrandHistory = true;
+            projectedBrandHistory = false;
+          }
           remember(
             event.seq,
             appendEvidence(parentProof, currentAttemptProof()),
@@ -1028,6 +1121,34 @@ function historyIndex(
             parentProof,
             currentCall ? bySequence.get(call.seq) : undefined,
           );
+          if (
+            currentCall &&
+            !message.isError &&
+            (historicalBrandTools.some((name) => name === call.data.name) ||
+              isBrandSkillCall(
+                call.data.name,
+                call.data.arguments,
+                historicalBrandSkill,
+              ))
+          ) {
+            const brand = proof?.find(
+              ({ brandMedia }) => brandMedia,
+            )?.brandMedia;
+            const sources =
+              call.data.name === historicalBrandReader
+                ? brandMediaResultSources(message.content)
+                : [];
+            proof = appendEvidence(proof, [
+              brand && sources && sources.length <= modelSourceHistoryLimit
+                ? {
+                    brandMedia: {
+                      ...brand,
+                      ...(sources.length && { sources }),
+                    },
+                  }
+                : { unconfirmed: true },
+            ]);
+          }
           const team = accountTeamResultSource(meta);
           if (team.source !== undefined) {
             const parsed =
@@ -1463,11 +1584,26 @@ export function installModelDisclosureHistory(
       liveLoginIds?: readonly string[],
     ) {
       if (kind === 'session-title') return;
-      // The selection keeps the legacy gateway key. Only the independent
-      // material source proof is needed for its final Web publication.
-      const materialHistory = !selection.brandMediaGrant
-        ? (selection.materialHistory ?? selection.brandMediaHistory)
-        : undefined;
+      const sources = Array.isArray(selection.brandMediaHistory)
+        ? selection.brandMediaHistory.flatMap(
+            (pin) => readBrandMediaHistoryProof(pin) ?? [],
+          )
+        : [];
+      const materials = sources.filter((pin) =>
+        isEmployeeMaterialHistoryCandidate([pin]),
+      );
+      const branded = sources.filter(
+        (pin) => !isEmployeeMaterialHistoryCandidate([pin]),
+      );
+      const brandMedia =
+        selection.brandMediaGrant === undefined
+          ? undefined
+          : {
+              rootNativeSessionId: id,
+              grant: selection.brandMediaGrant,
+              ...(branded.length && { sources: branded }),
+            };
+      const materialHistory = selection.materialHistory ?? materials;
       const materialInputsChecked = Array.isArray(selection.materialHistory);
       const selected =
         [
@@ -1476,7 +1612,7 @@ export function installModelDisclosureHistory(
           selection.returnFileProofIds,
           materialHistory,
         ].some((ids) => Array.isArray(ids) && ids.length > 0) ||
-        Boolean(liveLoginIds?.length) ||
+        Boolean(brandMedia || liveLoginIds?.length) ||
         materialInputsChecked;
       const session = ctx.sessions.get(id);
       if (
@@ -1511,6 +1647,7 @@ export function installModelDisclosureHistory(
         returnFileProofIds,
       } = selection;
       const proof = recordedProof.shape.proof.parse({
+        ...(brandMedia && { brandMedia }),
         ...(selected && teamGrantEpoch !== undefined && { teamGrantEpoch }),
         ...(teamHistorySubjects !== undefined && { teamHistorySubjects }),
         ...(teamHistoryReturns !== undefined && { teamHistoryReturns }),
@@ -1679,7 +1816,7 @@ export function installModelDisclosureHistory(
       // the source proof and the browser's current login.
       const whole = frame.event
         ? position(
-            index.bySequence.get(frame.event.seq),
+            index.publicationEvidence(frame.event.seq),
             cursorState && index.liveLogins(frame.event.seq),
           )
         : position(attempt?.evidence, attempt?.liveLoginIds);
@@ -1791,7 +1928,7 @@ export function installModelDisclosureHistory(
       }
       const records = frame.records?.flatMap(({ event }) => {
         const source = position(
-          index.bySequence.get(event.seq),
+          index.publicationEvidence(event.seq),
           index.liveLoginsAt(event.seq, snapshotCut),
         );
         return source === undefined

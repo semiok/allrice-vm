@@ -1,5 +1,4 @@
 import type { TestContext } from 'vitest';
-import type * as Contracts from '@allrice/contracts';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { on, once } from 'node:events';
@@ -23,12 +22,6 @@ import {
 } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
-// Exercise the preserved BrandMedia implementation in the isolated fixture.
-// Publication and install/enable rejection are covered with the real policy.
-vi.mock('@allrice/contracts', async (original) => ({
-  ...(await original<typeof Contracts>()),
-  brandMediaPluginPublished: true,
-}));
 import { z } from 'zod';
 import { bootInjections } from '@deepseek-ai/dsh-client-modules';
 import {
@@ -95,6 +88,7 @@ import {
   type DEntryAccountPublicationSource,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
+import * as modelGateway from '../../model-gateway/src/index';
 import { preparePersonNativeWebRoster } from '../../database/src/employees/native-web-roster';
 import { publishBrandMediaReference } from '../../../apps/worker/test/account-brand-media-reference.fixture';
 import { fixtureSkillPageAuthority } from '../../../apps/worker/test/account-skill-page.fixture';
@@ -4322,14 +4316,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               )
             ).status,
           ).toBe(404);
-          const managed = await buildManagedAccountAssets({
-            retainedBrandFixture: true,
-          });
+          const managed = await buildManagedAccountAssets();
           const deviceAppearanceKey =
             'allrice:account-workbench-appearance:' + viewerId;
           const styles = [...index.matchAll(/href="([^"]+\.css)"/g)]
             .map(([, path]) => new URL(path!, host.origin).pathname)
             .filter((path) => path.startsWith('/assets/'));
+          let heldBrandAuthority:
+            | {
+                path: string;
+                threadId: string;
+                entered(): void;
+                release: Promise<void>;
+              }
+            | undefined;
           listener.on('request', (request, response) => {
             if (lifetime.signal.aborted) {
               response.destroy();
@@ -4541,6 +4541,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 return guideBrandStreamStatus === 200
                   ? send('data: {}\n\n', 'text/event-stream')
                   : send('{}', 'application/json', 503);
+              }
+              const authorityGate = heldBrandAuthority;
+              if (
+                authorityGate &&
+                request.method === 'GET' &&
+                authorityGate.path === url.pathname &&
+                authorityGate.threadId === url.searchParams.get('threadId') &&
+                request.headers['x-allrice-expected-session-id'] === login.id
+              ) {
+                authorityGate.entered();
+                await whileFixtureOpen(authorityGate.release);
+                if (response.destroyed) return;
               }
               if (
                 await accountCookie.run(session, () =>
@@ -7812,6 +7824,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             url.searchParams.get('operation') === 'bootstrap';
           const brandThread = (request: PlaywrightRequest) =>
             new URL(request.url()).searchParams.get('threadId');
+          const brandAiWriteGates: boolean[] = [];
+          const createModelGateway = modelGateway.createModelGateway;
+          const observeWriteGate = vi
+            .spyOn(modelGateway, 'createModelGateway')
+            .mockImplementation((options) =>
+              createModelGateway({
+                ...options,
+                authority: {
+                  ...options.authority,
+                  requiresCompleteModelRequest(call) {
+                    const required =
+                      options.authority.requiresCompleteModelRequest?.(call) ??
+                      false;
+                    if (call.native.brandMediaAi)
+                      brandAiWriteGates.push(required);
+                    return required;
+                  },
+                },
+              }),
+            );
           await exerciseAccountBrandMedia({
             page,
             editor: editor(roots[1]!),
@@ -9433,10 +9465,40 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
               await waitForFocusedRoot(pendingB);
+              lastBrandCheckpoint = 'same-employee-brand-opening';
               await invalidateBrandPanelLease(pendingB.employeeInstanceId);
-              const stableOpening = await holdBrandPanelOpening(
-                pendingB.employeeInstanceId,
-              );
+              const brandPath = `/api/v1/d-entry/panels/${pendingB.employeeInstanceId}/brand-media/workspace`;
+              const authorityPath = brandPath + '/events';
+              const authorityRequested = Promise.withResolvers<void>();
+              const releaseAuthority = Promise.withResolvers<void>();
+              // Hold the real server handler so Chromium reads the SSE
+              // response directly once the fixture releases the grant check.
+              heldBrandAuthority = {
+                path: authorityPath,
+                threadId: pendingB.threadId,
+                entered: authorityRequested.resolve,
+                release: releaseAuthority.promise,
+              };
+              const openingReplies: string[] = [];
+              const recordOpeningReply = (response: PlaywrightResponse) => {
+                const url = new URL(response.url());
+                if (
+                  url.pathname.startsWith(brandPath) &&
+                  url.searchParams.get('threadId') === pendingB.threadId
+                )
+                  openingReplies.push(
+                    [
+                      response.request().method(),
+                      url.pathname.slice(brandPath.length),
+                      url.searchParams.get('operation') ??
+                        url.searchParams.get('view'),
+                      response.status(),
+                    ]
+                      .filter(Boolean)
+                      .join(' '),
+                  );
+              };
+              page.on('response', recordOpeningReply);
               let stableSelects = 0;
               const countStableSelect = (request: PlaywrightRequest) => {
                 if (request.method() === 'POST' && request.url() === selectUrl)
@@ -9448,21 +9510,45 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await brandShortcut.click();
                 await waitForAccountFixture(
                   'the same employee opening with its current Host receipt',
-                  stableOpening.requested,
+                  authorityRequested.promise,
                 );
                 expect(stableSelects).toBe(0);
                 expect(await brandWorkspace.isVisible()).toBe(false);
                 await draft.waitFor();
-                await stableOpening.release();
-                await brandWorkspace.waitFor();
+                const authorityResponse = page.waitForResponse(
+                  (response) => {
+                    const url = new URL(response.url());
+                    return (
+                      url.pathname === authorityPath &&
+                      url.searchParams.get('threadId') === pendingB.threadId
+                    );
+                  },
+                  { timeout: 15_000 },
+                );
+                releaseAuthority.resolve();
+                const authorityReply = await authorityResponse;
+                expect(authorityReply.status()).toBe(200);
+                expect(authorityReply.headers()['content-type']).toMatch(
+                  /^text\/event-stream/,
+                );
+                await brandWorkspace.waitFor({ timeout: 20_000 });
                 expect(stableSelects).toBe(0);
                 await brandWorkspace
                   .getByRole('button', { name: '返回聊天' })
                   .click();
                 await draft.waitFor();
+              } catch (cause) {
+                throw Error(
+                  `BrandMedia opening responses: ${openingReplies.join(', ')}`,
+                  {
+                    cause,
+                  },
+                );
               } finally {
+                page.off('response', recordOpeningReply);
                 page.off('request', countStableSelect);
-                await stableOpening.release();
+                heldBrandAuthority = undefined;
+                releaseAuthority.resolve();
               }
 
               const timingEntries = ['focused', 'cross-employee'] as const;
@@ -10430,19 +10516,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 binding: { revision: binding.revision + 1 },
               });
             },
-          }).catch(async (cause: unknown) => {
-            throw Error(
-              JSON.stringify({
-                browser: browser?.version(),
-                lastBrandCheckpoint,
-                ui: await page.locator('body').ariaSnapshot(),
-                exchanges,
-                consoleErrors,
-                errors,
-              }),
-              { cause },
-            );
-          });
+          })
+            .catch(async (cause: unknown) => {
+              throw Error(
+                JSON.stringify({
+                  browser: browser?.version(),
+                  lastBrandCheckpoint,
+                  ui: await page.locator('body').ariaSnapshot(),
+                  exchanges,
+                  consoleErrors,
+                  errors,
+                }),
+                { cause },
+              );
+            })
+            .finally(() => observeWriteGate.mockRestore());
+          expect(brandAiWriteGates.length).toBeGreaterThan(0);
+          expect(brandAiWriteGates).not.toContain(false);
           await aiRunner.close();
           brandAi = undefined;
           await enterprise.revoke();
@@ -13613,6 +13703,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             return route.fallback();
           };
           let refusedPrompt: PlaywrightRequest | undefined;
+          const refusedModelRequest =
+            Promise.withResolvers<PlaywrightRequest>();
           const rejectStaleModel = async (route: Route) => {
             const body = route.request().postDataJSON();
             if (
@@ -13647,7 +13739,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               await db`select id from allrice_d_entry_task_queue where request_id=${request.requestId}`,
             ).toEqual([]);
-            return route.fulfill({ response: refused });
+            await route.fulfill({ response: refused });
+            refusedModelRequest.resolve(refusedPrompt);
           };
           await page.route(teamRpcUrl, rejectStaleModel);
           await page.route(selectUrl, denyFirst);
@@ -13672,14 +13765,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               { timeout: 15_000 },
             );
             void replayPublication.catch(() => {});
-            const modelRefusal = page.waitForResponse(
-              (reply) => reply.request() === refusedPrompt,
-              { timeout: 15_000 },
-            );
-            void modelRefusal.catch(() => {});
             await replay.click();
             expect((await replayPublication).status()).toBe(200);
-            expect((await modelRefusal).status()).toBe(200);
+            // A replay must establish the root before the client can send its
+            // first model-bearing prompt. Observe that request's actual reply.
+            const modelRefusal = await waitForAccountFixture(
+              'the stale model refusal after draft replay',
+              refusedModelRequest.promise.then((request) => request.response()),
+              30_000,
+            );
+            expect(modelRefusal?.status()).toBe(200);
             await expect.poll(() => replayAttempts.length).toBe(2);
             await expect
               .poll(() => explicitCreates.length)
@@ -13692,6 +13787,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             console.error('A8 draft replay RPCs', {
               replayAttempts,
               refusedPrompt: !!refusedPrompt,
+              draft: await offDraft.ariaSnapshot().catch(() => undefined),
               rpc: calls.filter((call) => call.phase === phase),
             });
             throw error;
@@ -13867,7 +13963,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             await skeleton.waitFor();
             page.on('request', recordDraftTeamRead);
-            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
             const before = (await newDraft.getByRole('textbox').boundingBox())!;
             const sendStyle = await newDraft
               .getByRole('button', { name: '发送消息' })
@@ -13889,6 +13984,30 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await expect.poll(() => picker.isEnabled()).toBe(true);
             expect(await picker.innerText()).toMatch(/GPT-6\.2 Sol.*High/);
             const fields = admitted.request().postDataJSON();
+            // Finish the model read before injecting a separate focus refresh.
+            // Keep the guide unresolved and observe the genuine status reply.
+            const focusStatus = page.waitForResponse(
+              (response) => {
+                const request = response.request();
+                if (
+                  response.url() !==
+                    origin + '/api/v1/d-entry/account/status' ||
+                  request.method() !== 'POST'
+                )
+                  return false;
+                const scope = request.postDataJSON();
+                return (
+                  scope.accountId === fields.accountId &&
+                  scope.workspaceId === workspaceId
+                );
+              },
+              { timeout: 15_000 },
+            );
+            void focusStatus.catch(() => {});
+            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+            const refreshed = await focusStatus;
+            expect(refreshed.status()).toBe(200);
+            await refreshed.finished();
             const envelope = JSON.parse(fields.envelope);
             expect(envelope.payload.args.employeeInstanceId).toBe(zero.id);
             envelope.rpcId = randomUUID();

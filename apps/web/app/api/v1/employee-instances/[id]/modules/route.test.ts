@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { setImmediate as turn } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { brandMediaRelease, type RequestContext } from '@allrice/contracts';
+import {
+  brandMediaModule,
+  brandMediaRelease,
+  type RequestContext,
+} from '@allrice/contracts';
 import type * as Database from '@allrice/database';
 import { DataAccessError } from '@allrice/database';
 
@@ -37,10 +41,10 @@ const context: RequestContext = {
   authenticatedAt: '2026-11-22T00:00:00Z',
 };
 const instanceId = randomUUID();
-const legacy = {
+const currentBindings = {
   modules: [
     {
-      descriptor: { id: 'existing-brand-module' },
+      descriptor: brandMediaModule,
       binding: null,
       available: true,
       enabled: false,
@@ -69,7 +73,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   ports.context.mockResolvedValue(context);
   ports.admit.mockResolvedValue(undefined);
-  ports.list.mockResolvedValue(legacy);
+  ports.list.mockResolvedValue(currentBindings);
   ports.principal.mockResolvedValue({
     userId: context.actor.id,
     organizationId: context.organizationId,
@@ -82,30 +86,27 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe('current employee module management application source', () => {
-  it('omits the offline plugin and preserves trusted application policy for the scoped employee', async () => {
+  it('returns the published plugin and trusted application policy for the scoped employee', async () => {
     const incoming = request(),
       response = await GET(incoming, route());
     expect(response.status).toBe(200);
     expect(response.headers.get('cache-control')).toBe('private, no-store');
     expect(await response.json()).toEqual({
-      modules: [],
+      modules: currentBindings.modules,
       applicationModules: application,
     });
     expect(ports.context).toHaveBeenCalledExactlyOnceWith(incoming);
     expect(ports.application).toHaveBeenCalledExactlyOnceWith('web');
     const scope = { workspaceId: context.workspaceId, instanceId };
-    expect(ports.admit.mock.calls).toEqual([
-      [context, scope],
-      [context, scope],
-    ]);
-    expect(ports.list).not.toHaveBeenCalled();
+    expect(ports.admit).toHaveBeenCalledExactlyOnceWith(context, scope);
+    expect(ports.list).toHaveBeenCalledExactlyOnceWith(context, scope);
     // A qualified admission precedes policy loading. The binding is projected
     // only after verifying current access again.
     expect(ports.admit.mock.invocationCallOrder[0]).toBeLessThan(
       ports.application.mock.invocationCallOrder[0]!,
     );
     expect(ports.application.mock.invocationCallOrder[0]).toBeLessThan(
-      ports.admit.mock.invocationCallOrder[1]!,
+      ports.list.mock.invocationCallOrder[0]!,
     );
   });
 
@@ -165,7 +166,8 @@ describe('current employee module management application source', () => {
 
   it('refuses authority withdrawn during the application read instead of returning an earlier module list', async () => {
     ports.application.mockImplementationOnce(async () => {
-      ports.admit.mockRejectedValueOnce(
+      // The published list owner checks current employee access again.
+      ports.list.mockRejectedValueOnce(
         new DataAccessError('authorization_denied'),
       );
       return application;
@@ -175,12 +177,17 @@ describe('current employee module management application source', () => {
     expect(response.headers.get('x-allrice-panel-access-loss')).toBe(
       'employee',
     );
-    expect(await response.json()).not.toHaveProperty('applicationModules');
-    expect(ports.admit).toHaveBeenCalledTimes(2);
-    expect(ports.list).not.toHaveBeenCalled();
+    const body = await response.json();
+    expect(body).not.toHaveProperty('applicationModules');
+    expect(body).not.toHaveProperty('modules');
+    expect(ports.admit).toHaveBeenCalledOnce();
+    expect(ports.list).toHaveBeenCalledOnce();
+    expect(ports.application.mock.invocationCallOrder[0]).toBeLessThan(
+      ports.list.mock.invocationCallOrder[0]!,
+    );
   });
 
-  it('rejects a direct install and never enters the binding writer', async () => {
+  it('rejects an install targeting another employee before entering the binding writer', async () => {
     const incoming = new Request(request().url, {
       method: 'POST',
       headers: {
@@ -188,7 +195,7 @@ describe('current employee module management application source', () => {
         'content-type': 'application/json',
       },
       body: JSON.stringify({
-        instanceId,
+        instanceId: randomUUID(),
         workspaceId: context.workspaceId,
         requestId: randomUUID(),
         release: brandMediaRelease,
@@ -196,6 +203,29 @@ describe('current employee module management application source', () => {
     });
     expect((await POST(incoming, route())).status).toBe(403);
     expect(ports.add).not.toHaveBeenCalled();
+  });
+
+  it('passes a scoped install for the published plugin to the binding owner', async () => {
+    const input = {
+      instanceId,
+      workspaceId: context.workspaceId,
+      requestId: randomUUID(),
+      release: brandMediaRelease,
+    };
+    const result = { binding: { id: randomUUID(), enabled: true } };
+    ports.add.mockResolvedValueOnce(result);
+    const incoming = new Request(request().url, {
+      method: 'POST',
+      headers: {
+        origin: 'https://allrice.test',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(input),
+    });
+    const response = await POST(incoming, route());
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(result);
+    expect(ports.add).toHaveBeenCalledExactlyOnceWith(context, input);
   });
 
   it('propagates invalid build metadata without falling back to legacy bindings or a forged browser release', async () => {

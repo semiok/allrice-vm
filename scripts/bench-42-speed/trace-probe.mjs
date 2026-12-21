@@ -1516,7 +1516,7 @@ export function guestReferenceSource(source, runId) {
       'vocational-receipt-history',
     ],
     [
-      /await observePromptOrigins\(\s*scope,\s*session,\s*session\.seq - 1,\s*turn,\s*request\.purpose \?\? 'assistant',/u,
+      /await observePromptOrigins\(\s*scope,\s*session,\s*cursor,\s*turn,\s*request\.purpose \?\? 'assistant',/u,
       'vocational-history',
     ],
     [
@@ -1624,8 +1624,8 @@ export function guestTurnControlSource(source, runId) {
       'clear',
     ],
     [
-      'readPrep: (id, signal, model, picker) => turnReader.readPrep(id, signal, Boolean(config.brandMedia), model, picker),',
-      'readPrep: (id, signal, ...options) => bench42TurnRead("read-turn-prep", id, benchReadTurn?.(id), () => turnReader.readPrep(id, signal, Boolean(config.brandMedia), ...options)),',
+      'readPrep: (id, signal, model, picker) => turnReader.readPrep(id, signal, false, model, picker),',
+      'readPrep: (id, signal, ...options) => bench42TurnRead("read-turn-prep", id, benchReadTurn?.(id), () => turnReader.readPrep(id, signal, false, ...options)),',
       'prep',
     ],
     [

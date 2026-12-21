@@ -16,6 +16,12 @@ import type {
   AntCollabPreference,
   createAccountAntCollab,
 } from '../account-ant-collab.js';
+import {
+  registerAccountCapability,
+  type CapabilityToolContext,
+  type NativeCompactionInput,
+} from './capability-policy.js';
+import type { AccountBrandMediaGrantReceipt } from './brand-media-wire.js';
 import type { AccountBrandMediaDescriptor } from '../account-brand-media.js';
 import {
   createDEntryDelegationToolInput,
@@ -697,15 +703,29 @@ export async function createAccountGuestBrandMedia(
   lifetime: AbortSignal,
   getOrigin: () => BrandMediaOrigin | undefined,
   z: typeof Zod,
+  prepared?: (
+    context: CapabilityToolContext,
+  ) => AccountBrandMediaGrantReceipt | undefined,
 ) {
   const {
     accountBrandMediaUnavailable,
+    BrandMediaAuthorityUnconfirmed,
     createAccountBrandMedia,
     logAccountBrandMediaUnavailable,
   } = await import('../account-brand-media.js');
   function requestOrigin(id: string) {
     const source = getOrigin()?.(id, 'dispatch');
     return source?.rootSessionId === id ? source : null;
+  }
+  function historyOrigin(agent: Agent, compaction?: NativeCompactionInput) {
+    const adopted = requestOrigin(agent.id);
+    if (adopted || compaction?.sessionId !== agent.id) return adopted;
+    // The native adapter forwards the already verified direct prompt before
+    // user/message exists. Its single-claim lifetime still owns this read.
+    const signal = getOrigin()?.(agent.id, 'assembly');
+    return signal && !signal.aborted
+      ? { ...compaction, rootSessionId: agent.id, signal }
+      : null;
   }
   const grantReceipt = accountBrandMediaGrantReceipt(z);
   const rootKinds = new WeakMap<
@@ -738,45 +758,71 @@ export async function createAccountGuestBrandMedia(
     active.throwIfAborted();
     return result;
   }
-  return createAccountBrandMedia(
+  const brand = createAccountBrandMedia(
     ctx,
     {
       input: (agent) => requestOrigin(agent.id)?.messageId,
-      async grant(agent, signal, phase, prepared) {
+      async grant(agent, signal, phase, prepared, compaction) {
         if (agent.session.header.parentSession !== undefined) return null;
         const claimed =
           phase === 'assembly'
             ? getOrigin()?.(agent.id, 'assembly')
-            : requestOrigin(agent.id)?.signal;
+            : historyOrigin(agent, compaction)?.signal;
         if (!rootKinds.has(agent)) rootKinds.set(agent, 'unconfirmed');
         const active = AbortSignal.any([signal, claimed ?? signal, lifetime]);
-        try {
-          let value = prepared;
-          if (!value) {
-            const response = await postAccountGuestControl(
-              config,
-              'read-brand-media-grant',
-              { id: agent.id },
-              active,
-            );
-            if (!response.ok) {
-              await response.body?.cancel();
-              logAccountBrandMediaUnavailable('grant-http', response.status);
-              return null;
-            }
-            value = grantReceipt.parse(await response.json());
+        if (prepared?.aiRoot) rootKinds.set(agent, 'brand-media');
+
+        const read = async (): Promise<AccountBrandMediaGrantReceipt> => {
+          const checking = AbortSignal.any([active, AbortSignal.timeout(750)]);
+          const response = await postAccountGuestControl(
+            config,
+            'read-brand-media-grant',
+            { id: agent.id },
+            checking,
+          );
+          if (!response.ok) {
+            await response.body?.cancel();
+            logAccountBrandMediaUnavailable('grant-http', response.status);
+            if ([401, 403, 404].includes(response.status))
+              return { grant: null };
+            throw new BrandMediaAuthorityUnconfirmed();
           }
-          active.throwIfAborted();
-          const { grant, aiRoot } = value;
-          rootKinds.set(agent, aiRoot ? 'brand-media' : 'ordinary');
-          return claimed ? grant : null;
-        } catch (error) {
-          active.throwIfAborted();
-          if (!(error instanceof TypeError || error instanceof SyntaxError))
-            throw error;
-          logAccountBrandMediaUnavailable('grant-http');
-          return null;
+          const receipt = grantReceipt.parse(await response.json());
+          checking.throwIfAborted();
+          if (receipt.unconfirmed) throw new BrandMediaAuthorityUnconfirmed();
+          return receipt;
+        };
+        const unresolved = (error: unknown) =>
+          error instanceof BrandMediaAuthorityUnconfirmed ||
+          error instanceof TypeError ||
+          error instanceof SyntaxError ||
+          error instanceof z.ZodError ||
+          (error instanceof DOMException && error.name === 'TimeoutError');
+
+        let value = prepared;
+        if (!value || value.unconfirmed) {
+          try {
+            value = await read();
+          } catch (error) {
+            active.throwIfAborted();
+            if (!unresolved(error)) throw error;
+            try {
+              value = await read();
+            } catch (retryError) {
+              active.throwIfAborted();
+              if (!unresolved(retryError)) throw retryError;
+              throw new BrandMediaAuthorityUnconfirmed();
+            }
+          }
         }
+        active.throwIfAborted();
+        const { grant, aiRoot } = value;
+        // Only a positive root classification can advance an unknown kind.
+        // An isolated AI root remains isolated when a live grant is denied.
+        if (aiRoot) rootKinds.set(agent, 'brand-media');
+        else if (rootKinds.get(agent) !== 'brand-media')
+          rootKinds.set(agent, 'ordinary');
+        return claimed ? grant : null;
       },
       rootKind: (agent) =>
         rootKinds.get(agent) ??
@@ -794,34 +840,65 @@ export async function createAccountGuestBrandMedia(
         return status.operation !== null;
       },
       submit: (agent, output, signal) => ai(agent, signal, output),
-      async read(agent, grant, input, signal) {
-        const source = requestOrigin(agent.id);
+      async read(agent, grant, input, signal, compaction) {
+        const history =
+          input && typeof input === 'object' && 'history' in input;
+        const source = history
+          ? historyOrigin(agent, compaction)
+          : requestOrigin(agent.id);
         if (!source) throw accountBrandMediaUnavailable('read-origin');
         const active = AbortSignal.any([signal, source.signal, lifetime]);
-        const response = await postAccountGuestControl(
-          config,
-          'brand-media',
-          {
-            id: agent.id,
-            requestId: source.requestId,
-            messageId: source.messageId,
-            cursor: source.cursor,
-            read: { ...(grant && { grant }), input },
-          },
-          active,
-        );
-        if (!response.ok) {
-          await response.body?.cancel();
-          throw accountBrandMediaUnavailable('read-http', response.status);
+        async function read(checking: AbortSignal) {
+          const response = await postAccountGuestControl(
+            config,
+            'brand-media',
+            {
+              id: agent.id,
+              requestId: source!.requestId,
+              messageId: source!.messageId,
+              cursor: source!.cursor,
+              read: { ...(grant && { grant }), input },
+            },
+            checking,
+          );
+          if (!response.ok) {
+            await response.body?.cancel();
+            if (response.status >= 500)
+              throw new BrandMediaAuthorityUnconfirmed();
+            throw accountBrandMediaUnavailable('read-http', response.status);
+          }
+          const value = readReceipt.parse(await response.json());
+          checking.throwIfAborted();
+          return value.result;
         }
-        const value = readReceipt.parse(await response.json());
-        active.throwIfAborted();
-        return value.result;
+        if (!history) return read(active);
+        const unresolved = (error: unknown) =>
+          error instanceof BrandMediaAuthorityUnconfirmed ||
+          error instanceof TypeError ||
+          (error instanceof DOMException && error.name === 'TimeoutError');
+        const attempt = () =>
+          read(AbortSignal.any([active, AbortSignal.timeout(750)]));
+        try {
+          return await attempt();
+        } catch (error) {
+          active.throwIfAborted();
+          if (!unresolved(error)) throw error;
+        }
+        try {
+          return await attempt();
+        } catch (error) {
+          active.throwIfAborted();
+          if (unresolved(error)) throw new BrandMediaAuthorityUnconfirmed();
+          throw error;
+        }
       },
     },
     lifetime,
     config.brandMedia,
   );
+  const { createBrandMediaPolicy } = await import('./brand-media/policy.js');
+  registerAccountCapability(ctx, createBrandMediaPolicy(brand, prepared));
+  return brand;
 }
 
 export async function readAccountGuestSessionBinding(

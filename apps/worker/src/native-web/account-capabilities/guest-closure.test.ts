@@ -73,6 +73,8 @@ it(
     );
     const paths = [
       'guest-control',
+      'capability-policy',
+      'brand-media/policy',
       'history-projection',
       'memory-frames',
       'schedule-policy',

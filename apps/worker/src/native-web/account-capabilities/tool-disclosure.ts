@@ -49,6 +49,8 @@ export type BrandMediaFrame = {
   replayed: boolean;
   memoryDigest?: string;
   scheduled?: true;
+  checkpoint?: true;
+  confirmedBrand?: true;
   unproven?: true;
 };
 export type DisclosureKind =
@@ -373,6 +375,7 @@ export function readAccountToolDisclosure(
     compactionId: string;
     projected: boolean;
     memoryProjected: boolean;
+    brandFrame?: BrandMediaFrame;
   };
   const safeSummaries = new Map<number, CompactionProjection>();
   let compacting: CompactionProjection | undefined;
@@ -442,6 +445,16 @@ export function readAccountToolDisclosure(
             brandMediaCompaction === brandMediaCompactionPolicy);
         compacting.memoryProjected =
           kind === 'brand-media' && projectionKinds.includes('personal-memory');
+        if (
+          kind === 'brand-media' &&
+          disclosurePolicy === accountDisclosurePolicy
+        ) {
+          const frame = readBrandFrame(brandMediaGrant, brandMedia);
+          if (frame?.confirmedBrand) {
+            compacting.projected = false;
+            compacting.brandFrame = { ...frame, checkpoint: true };
+          }
+        }
       }
       if (phase === 'assistant' && step && anchor === step.anchor) {
         delete step.materialInputsChecked;
@@ -476,55 +489,19 @@ export function readAccountToolDisclosure(
           };
         } else if (
           kind === 'brand-media' &&
-          disclosurePolicy === accountDisclosurePolicy &&
-          brandMediaGrant &&
-          typeof brandMediaGrant === 'object' &&
-          'version' in brandMediaGrant &&
-          brandMediaGrant.version === 1 &&
-          'sessionId' in brandMediaGrant &&
-          'grant' in brandMediaGrant &&
-          'human' in brandMediaGrant &&
-          'replayed' in brandMediaGrant &&
-          'history' in brandMediaGrant
+          disclosurePolicy === accountDisclosurePolicy
         ) {
-          const input = brandMediaGrant.history;
-          const history =
-            Array.isArray(input) && input.length <= brandMediaHistoryLimit
-              ? input.flatMap(
-                  (pin: unknown) => readBrandMediaHistoryProof(pin) ?? [],
-                )
-              : undefined;
-          if (
-            history &&
-            Array.isArray(input) &&
-            history.length === input.length
-          ) {
-            const sameSession =
-              brandMediaGrant.sessionId === brandMedia?.sessionId;
-            const materialOnly =
-              sameSession &&
-              brandMediaGrant.grant === null &&
-              brandMediaGrant.human === true &&
-              (isEmployeeMaterialHistoryCandidate(history) ||
-                (history.length === 0 && brandMediaGrant.replayed === false));
-            const sameGrant = Boolean(
-              sameSession &&
-              typeof brandMediaGrant.grant === 'string' &&
-              brandMediaGrant.grant === brandMedia?.grant,
-            );
+          const frame = readBrandFrame(
+            brandMediaGrant,
+            brandMedia,
+            memoryDigest,
+          );
+          if (frame) {
             step.authorized =
-              sameGrant &&
+              frame.sameGrant &&
               brandMedia?.restoreHistory !== false &&
-              brandMediaGrant.human === true &&
               memoryDigest !== undefined;
-            const replayed = brandMediaGrant.replayed === true;
-            step.brandFrame = {
-              branded: !materialOnly,
-              history,
-              sameGrant,
-              replayed,
-              memoryDigest,
-            };
+            step.brandFrame = frame;
           }
         }
         if (
@@ -608,7 +585,9 @@ export function readAccountToolDisclosure(
       case 'compaction/summary':
         if (
           compacting &&
-          (compacting.projected || compacting.memoryProjected) &&
+          (compacting.projected ||
+            compacting.memoryProjected ||
+            compacting.brandFrame) &&
           event.data.compactionId === compacting.compactionId &&
           event.data.llmStreamCall === true
         )
@@ -690,7 +669,18 @@ export function readAccountToolDisclosure(
             summary?.compactionId === source.compactionId
               ? summary
               : undefined;
-          if (
+          if (isNativeCompactionRecord(event) && projection?.brandFrame) {
+            const frame = projection.brandFrame;
+            brandFrames.set(id, frame);
+            if (
+              frame.sameGrant &&
+              brandMedia?.restoreHistory !== false &&
+              !brandMedia?.withholdUnknownBrandProof
+            ) {
+              authorized.add(id);
+              brandSources.set(id, frame.history);
+            } else hide(id, event.seq);
+          } else if (
             !isNativeCompactionRecord(event) ||
             !sources ||
             (!projection?.projected &&
@@ -921,6 +911,51 @@ export function readAccountToolDisclosure(
 
 export const brandMediaHistoryLimit: typeof ContractBrandMediaHistoryLimit = 256;
 
+function readBrandFrame(
+  value: unknown,
+  scope: { sessionId: string; grant: string | null } | undefined,
+  memoryDigest?: string,
+): BrandMediaFrame | undefined {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    !('version' in value) ||
+    value.version !== 1 ||
+    !('sessionId' in value) ||
+    !('grant' in value) ||
+    !('human' in value) ||
+    !('replayed' in value) ||
+    !('history' in value) ||
+    !Array.isArray(value.history) ||
+    value.history.length > brandMediaHistoryLimit
+  )
+    return;
+  const history = value.history.flatMap(
+    (pin: unknown) => readBrandMediaHistoryProof(pin) ?? [],
+  );
+  if (history.length !== value.history.length) return;
+  const sameSession = value.sessionId === scope?.sessionId;
+  const materialOnly =
+    sameSession &&
+    value.grant === null &&
+    value.human === true &&
+    (isEmployeeMaterialHistoryCandidate(history) ||
+      (history.length === 0 && value.replayed === false));
+  const confirmedBrand =
+    sameSession &&
+    typeof value.grant === 'string' &&
+    /^sha256:[a-f0-9]{64}$/u.test(value.grant) &&
+    value.human === true;
+  return {
+    branded: !materialOnly,
+    history,
+    sameGrant: confirmedBrand && value.grant === scope?.grant,
+    ...(confirmedBrand && { confirmedBrand: true as const }),
+    replayed: value.replayed === true,
+    memoryDigest,
+  };
+}
+
 export function hasHistoricalBrandProof(proof: unknown): boolean {
   if (proof === undefined || proof === null) return false;
   if (typeof proof !== 'object') return true;
@@ -1077,7 +1112,7 @@ export function brandMediaHistoryKey(pin: BrandMediaHistoryProof) {
   return `${pin.kind}:${pin.id}:${pin.revision}`;
 }
 
-function brandMediaResultSources(
+export function brandMediaResultSources(
   content: readonly { type: string; text?: unknown }[],
 ): BrandMediaHistoryProof[] | undefined {
   const first = content[0];

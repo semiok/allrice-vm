@@ -1,3 +1,4 @@
+import { brandMediaFeature } from './brand-media/feature';
 import { queryFeature, scienceFeature } from './contributions';
 import { employeePluginFeature } from './employee-plugins';
 import type { createWorkbenchFeatureHost, WorkbenchFeature } from './scope';
@@ -6,6 +7,7 @@ import { teamFeature } from './team';
 const features = {
   queries: queryFeature,
   employeePlugins: employeePluginFeature,
+  brandMedia: brandMediaFeature,
   team: teamFeature,
   science: scienceFeature,
 } as const;
@@ -20,11 +22,13 @@ export function mountWorkbenchFeatures(
   ports: {
     queries: Ports<'queries'>;
     employeePlugins: Ports<'employeePlugins'>;
+    brandMedia?: Ports<'brandMedia'>;
     team: Ports<'team'>;
     science?: Ports<'science'>;
   },
 ) {
   host.mount(features.employeePlugins, ports.employeePlugins);
+  if (ports.brandMedia) host.mount(features.brandMedia, ports.brandMedia);
   host.mount(features.team, ports.team);
   host.mount(features.queries, ports.queries);
   if (ports.science) host.mount(features.science, ports.science);

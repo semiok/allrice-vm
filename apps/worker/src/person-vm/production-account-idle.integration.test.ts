@@ -1,4 +1,27 @@
-import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Context } from '@deepseek-ai/cordis';
+import AgentRegistry from '@deepseek-ai/dsh-agent';
+import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import LlmRuntime, {
+  createUserMessage,
+  type UserMessage,
+} from '@deepseek-ai/dsh-llm';
+import ScheduleService, {
+  createEveryScheduleRecord,
+  ScheduleId,
+  type ScheduleTask,
+} from '@deepseek-ai/dsh-schedule';
+import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session';
+import SkillRegistry from '@deepseek-ai/dsh-skill';
+import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
+import { z } from 'zod';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, IncomingMessage, ServerResponse } from 'node:http';
 import {
@@ -8,27 +31,38 @@ import {
   Socket,
 } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import type * as Contracts from '@allrice/contracts';
 import {
   accountBrowserPresenceMs,
   accountBrowserPresencePing,
+  brandMediaConversationSelector,
+  brandMediaRelease,
+  type DEntryEmployeeSessionBinding,
   dEntryEmployeeAgentPresetId,
   type DEntryAccountHostKey,
 } from '@allrice/contracts';
 import {
+  addEmployeeInstanceModule,
   assertDEntryAccountBrowserRelease,
   assertDEntryCutoverAdmission,
   assertDEntryCutoverOpen,
   authenticateSession,
+  claimDEntryEmployeeSessionRoot,
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
   createDEntryTaskQueue,
+  readDEntryTeamReturns,
+  withDEntryAccountFirstModelDispatch,
+  type DEntryTaskClaim,
   createEmployeeInstance,
   finishDEntryA2Write,
   createSession,
   dEntryReleasePolicyKey,
+  pinDEntryEmployeeSession,
+  requireEmployeePanelsAccess,
+  readAccountBrandMediaGrant,
   revokeSession,
+  setEmployeeInstanceModuleEnabled,
   withDatabaseShortRead,
 } from '@allrice/database';
 import {
@@ -48,10 +82,21 @@ import {
   it,
   vi,
 } from 'vitest';
-import { createPostgresModelGatewayStore } from '@allrice/model-gateway';
+import {
+  createPostgresModelGatewayStore,
+  GatewayLlmAdapter,
+  type GatewayModelInput,
+} from '@allrice/model-gateway';
 import { WebSocket } from 'ws';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import * as database from '../../../../packages/database/src/core/client.ts';
+import { changeTeamTaskPlugin } from '../../../../packages/database/src/team-task-plugin.fixture.ts';
+import { readTeamTaskPluginGrant } from '../../../../packages/database/src/team-task-plugin.ts';
+import {
+  prepareAccountTeamReturn,
+  readAccountTeamReturnModelText,
+  teamReturnInstruction,
+} from '../native-web/account-team-return-authority.js';
 import * as currentEmployees from '../../../../packages/database/src/capabilities/person-vm-scheduled-wake.ts';
 import * as vocationalSkillState from '../../../../packages/database/src/employees/vocational-skill-state.ts';
 import {
@@ -86,6 +131,19 @@ import { createAccountHostNative } from '../native-web/account-host/native.js';
 import { createAccountHostReverseService } from '../native-web/account-host/reverse-envelope.js';
 import * as accountModelSelection from '../native-web/account-model-selection.js';
 import * as accountSessions from '../native-web/account-host/sessions.js';
+import {
+  createAccountGuestBrandMedia,
+  createAccountGuestTurnReader,
+  type NativeHumanOrigin,
+} from '../native-web/account-capabilities/guest-control.js';
+import { createGuestTurnContext } from '../native-web/account-capabilities/turn-context.js';
+import { accountBrandMediaDescriptor } from '../native-web/account-brand-media-descriptor.js';
+import {
+  installAccountEmployeeToolGuard,
+  loadAccountEmployeeToolModules,
+} from '../native-web/account-employee-tool-guard.js';
+import { loadFixtureToolRuntime } from '../../test/native-tool-call.fixture.js';
+import { productionNativeMemoryToolDefinitions } from './production-native-memory.js';
 import { readAccountTurnContext } from '../native-web/account-host/turn-context.js';
 import type {
   AccountHostInput,
@@ -97,6 +155,14 @@ import {
   createStageAAccountRuntime,
   type StageAAccountGuestControl,
 } from '../native-web/account-runtime.js';
+import { createProductionAccountModel } from './model-authorization/account-model.js';
+import type { AccountNativeModelGuest } from './model-authorization/contracts.js';
+import type { NativeScheduledMessage } from '../native-web/owner.js';
+import {
+  installNativeMemoryTools,
+  readScheduledMessage,
+  // @ts-expect-error The sealed native Guest proof reader is JavaScript.
+} from '../../dsh/allrice-native-web-owner.mjs';
 import { createProductionAccountIdle } from './production-account-idle.js';
 import * as upgradeFence from './production-upgrade-fence.js';
 import {
@@ -128,19 +194,6 @@ import {
   withAccountUpgradeDetachReceipt,
 } from './host-lifecycle/account-upgrade-receipt.js';
 
-const retainedBrandFixture = vi.hoisted(() => ({ enabled: false }));
-vi.mock('@allrice/contracts', async (original) => {
-  const contracts = await original<typeof Contracts>();
-  return {
-    ...contracts,
-    get brandMediaPluginPublished() {
-      return (
-        retainedBrandFixture.enabled || contracts.brandMediaPluginPublished
-      );
-    },
-  };
-});
-
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 
@@ -158,6 +211,1001 @@ suite('production account idle ownership', () => {
     }, 30_000);
     return running;
   }, 120_000);
+
+  // Use an isolated Guest model provider, but keep the SQL-backed account,
+  // queue and current Host turn protocol for every measurement.
+  async function checkBrandNonInterference(
+    db: ReturnType<typeof database.getDatabase>,
+    entry: Entry,
+    binding: DEntryEmployeeSessionBinding,
+    issuerEmployeeId: string,
+    caller: NonNullable<Awaited<ReturnType<typeof authenticateSession>>>,
+    verifyHost: Parameters<typeof readAccountTurnContext>[5],
+    signal: AbortSignal,
+  ) {
+    type Path = 'chat' | 'memory' | 'team' | 'schedule';
+    type Capture = {
+      model: GatewayModelInput[];
+      references: unknown[];
+      sql: string[];
+      rpc: unknown[];
+      scheduleReceipt?: { messageId: string; scheduledAt: string };
+    };
+    function comparableModel({ model, scheduleReceipt }: Capture) {
+      return model.map((request) => ({
+        ...request,
+        messages: request.messages.map((message) => {
+          if (message.role === 'system')
+            return { ...message, id: 'request-system-message' };
+          if (!scheduleReceipt || message.id !== scheduleReceipt.messageId)
+            return message;
+          return {
+            ...message,
+            id: 'schedule-message',
+            content: message.content.map((block) =>
+              block.type === 'text'
+                ? {
+                    ...block,
+                    text: block.text.replaceAll(
+                      scheduleReceipt.scheduledAt,
+                      'schedule-occurrence-time',
+                    ),
+                  }
+                : block,
+            ),
+          };
+        }),
+      }));
+    }
+    const issuerThread = await createChatSession(
+      caller,
+      {
+        workspaceId: binding.workspaceId,
+        employeeInstanceId: issuerEmployeeId,
+        title: '差分验证团队任务',
+      },
+      { executionGeneration: '4.0' },
+    );
+    const issuerIdentity = await requireEmployeePanelsAccess(
+      caller,
+      {
+        workspaceId: binding.workspaceId,
+        employeeInstanceId: issuerEmployeeId,
+      },
+      db,
+    );
+    const issuer: DEntryEmployeeSessionBinding = {
+      ...binding,
+      employeeInstanceId: issuerEmployeeId,
+      threadId: issuerThread.id,
+      nativeWorkspaceId: randomUUID(),
+      nativeSessionId: randomUUID(),
+      cwd: '/work/employees/' + issuerEmployeeId,
+      preset: {
+        agentPreset: dEntryEmployeeAgentPresetId(
+          issuerEmployeeId,
+          issuerIdentity.employeeRevision,
+          issuerIdentity.employeeVersionId,
+        ),
+        employeeRevision: issuerIdentity.employeeRevision,
+        employeeVersionId: issuerIdentity.employeeVersionId,
+      },
+    };
+    await db.begin(async (tx) => {
+      await claimDEntryEmployeeSessionRoot(tx, issuer, {
+        ...issuer.preset,
+        instructions: '差分验证委派员工',
+      });
+      await pinDEntryEmployeeSession(tx, issuer);
+    });
+    await changeTeamTaskPlugin(
+      caller,
+      issuerIdentity,
+      { operation: 'install', revision: 0, employeeIds: [issuerEmployeeId] },
+      signal,
+      db,
+    );
+    const granted = await db.begin((tx) => readTeamTaskPluginGrant(tx, issuer));
+    if (!granted) throw Error('Missing current Team grant');
+    const teamGrant = granted;
+    let recording: Capture | undefined;
+    const traced = database.createDedicatedDatabase({
+      options: {
+        ...db.options,
+        debug(_connection, sql) {
+          recording?.sql.push(sql);
+        },
+      },
+    });
+    const replace = vi.spyOn(database, 'getDatabase').mockReturnValue(traced);
+    let serving: Promise<void> | undefined;
+    const modelWrites = new Map<string, (write: () => void) => Promise<void>>();
+    const failures: unknown[] = [];
+    const server = createServer((request, response) => {
+      serving = (async () => {
+        const buffers: Buffer[] = [];
+        for await (const chunk of request) buffers.push(Buffer.from(chunk));
+        const body = JSON.parse(Buffer.concat(buffers).toString('utf8'));
+        if (request.url === '/v1/account-control') {
+          recording?.rpc.push(body);
+          let projection;
+          if (body.command === 'read-brand-media-grant') {
+            expect(body.args.id).toBe(binding.nativeSessionId);
+            projection = await traced.begin(async (tx) => {
+              await verifyHost(signal, tx);
+              return accountBrandMediaGrants.readGuestBrandMediaGrant(
+                tx,
+                binding,
+                { ordinaryRoot: true },
+              );
+            });
+          } else {
+            if (
+              body.command !== 'read-turn-prep' &&
+              body.command !== 'read-turn-dispatch'
+            )
+              throw Error('Unexpected capability RPC: ' + body.command);
+            projection = await readAccountTurnContext(
+              entry,
+              binding,
+              body,
+              'u5-c-differential',
+              signal,
+              verifyHost,
+            );
+          }
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify(projection));
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        recording?.model.push(body);
+        const reference = String(
+          request.headers['x-allrice-model-call-reference'],
+        );
+        const publish = modelWrites.get(reference);
+        if (!publish || !modelWrites.delete(reference))
+          throw Error('Missing one-use A5 reference');
+        await publish(() => {
+          response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+          response.end(
+            JSON.stringify({ type: 'finish', reason: { kind: 'stop' } }) + '\n',
+          );
+        });
+      })().catch((failure: unknown) => {
+        failures.push(failure);
+        response.destroy();
+      });
+    });
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const origin =
+        'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+      const config = {
+        host: entry.host,
+        egressCapability: 'f'.repeat(43),
+        secret: entry.secret,
+        reverseOrigin: origin,
+      };
+      const guest = createAccountGuestTurnReader(config, z);
+      const route = { provider: 'fixture', model: 'model' };
+      const paths: Path[] = ['chat', 'memory', 'team', 'schedule'];
+      const reminder = createEveryScheduleRecord(
+        ScheduleId('u5-c-differential-reminder'),
+        '定时任务到期，请整理今天的交付。',
+        60,
+        Date.now(),
+        '今日交付',
+      );
+      const payloads = new Map(
+        paths.map((path) => [
+          path,
+          createUserMessage({
+            source: { kind: 'user' },
+            content: [
+              {
+                type: 'text',
+                text: {
+                  chat: '这周有什么值得优先做的？',
+                  memory: '记住我每周一整理上周的会议记录。',
+                  team: '受理同事委派的整理任务，请汇总当日结果。',
+                  schedule: reminder.prompt,
+                }[path],
+              },
+            ],
+          }),
+        ]),
+      );
+      // Reuse one identity and source payload. The queue gives every run its
+      // own request, claim and acceptance while we compare their wire shape.
+      const tasks = createDEntryTaskQueue(
+        traced,
+        createDEntryAccountHostStore(traced, undefined, {
+          requireCutover: true,
+        }),
+        { requireCutover: true },
+      );
+      await tasks.configureAccount(entry.host.personId, 2);
+
+      function commandFor(root: DEntryEmployeeSessionBinding, text: string) {
+        const requestId = randomUUID();
+        return {
+          requestId,
+          input: {
+            request: {
+              sessionId: root.nativeSessionId,
+              requestId,
+              mode: 'queue',
+              content: [{ type: 'text', text }],
+            },
+          },
+        };
+      }
+
+      async function accept(id: string, messageId: string) {
+        const held = await tasks.reserve(entry.host);
+        if (!held || held.id !== id)
+          throw Error('Missing current A4 reservation');
+        const armed = await tasks.arm(entry.host, held, 'dispatch');
+        if (!armed?.attempt) throw Error('Missing A4 dispatch occurrence');
+        const receipt = { receiptId: messageId, messageId, cursor: 1 };
+        expect(await tasks.accepted(entry.host, armed, receipt)).toBe(true);
+        return { armed, receipt };
+      }
+
+      async function startTask(path: Path, notice: UserMessage) {
+        const content = notice.content[0];
+        if (content?.type !== 'text') throw Error('Missing DSH prompt text');
+        const command = commandFor(binding, content.text);
+        if (path === 'team') {
+          const lead = await tasks.enqueuePrompt(
+            caller,
+            issuer,
+            commandFor(issuer, '请委派同事整理今日交付。'),
+            signal,
+          );
+          const leading = await accept(lead.id, randomUUID());
+          await traced`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+            values (${lead.id},${entry.host.organizationId},${issuer.workspaceId},${issuer.personId},'running','{}')`;
+          await traced`insert into allrice_d_entry_business_run_origins (run_id,origin)
+            values (${lead.id},${traced.json({
+              employee: {
+                session: issuer,
+                rootNativeSessionId: issuer.nativeSessionId,
+              },
+              source: { kind: 'human', loginSessionId: caller.sessionId! },
+            })})`;
+          return {
+            task: await tasks.enqueueDelegation(
+              entry.host,
+              binding,
+              {
+                ...command,
+                input: {
+                  ...command.input,
+                  teamReturnAuthorization: {
+                    grantEpoch: teamGrant,
+                    preferenceRevision: 1,
+                  },
+                  delegation: {
+                    runId: lead.id,
+                    nativeSessionId: issuer.nativeSessionId,
+                    callId: randomUUID(),
+                  },
+                },
+              },
+              signal,
+            ),
+            leading,
+          };
+        }
+        return {
+          task: await tasks.enqueuePrompt(caller, binding, command, signal),
+        };
+      }
+
+      const toolDefinitions = productionNativeMemoryToolDefinitions();
+      const toolModules = await loadAccountEmployeeToolModules(
+        import.meta.filename,
+      );
+
+      async function measure(
+        path: Path,
+        registered: boolean,
+        brandInput?: UserMessage,
+      ) {
+        const native = new Context();
+        const local = await mkdtemp(join(tmpdir(), 'allrice-u5-c-delta-'));
+        const sample: Capture = { model: [], references: [], sql: [], rpc: [] };
+        let notice = brandInput ?? payloads.get(path)!;
+        const markAccepted = deferred();
+        const adapterId = randomBytes(32).toString('hex');
+        let opening:
+          { attemptId: string; turn: number; cursor: number } | undefined;
+        let taskClaim: DEntryTaskClaim | undefined;
+        let scheduledProof: NativeScheduledMessage[] | undefined;
+        function brandOrigin(id: string, phase: 'assembly'): AbortSignal | null;
+        function brandOrigin(
+          id: string,
+          phase: 'dispatch',
+        ): ReturnType<NativeHumanOrigin>;
+        function brandOrigin(
+          id: string,
+          phase: 'assembly' | 'dispatch',
+        ): AbortSignal | ReturnType<NativeHumanOrigin> {
+          if (!brandInput || id !== binding.nativeSessionId || !taskClaim)
+            return null;
+          if (phase === 'assembly') return signal;
+          return {
+            signal,
+            rootSessionId: id,
+            requestId: taskClaim.requestId,
+            messageId: notice.id,
+            cursor: 1,
+          };
+        }
+        try {
+          await native.plugin(AgentRegistry).await();
+          await native
+            .plugin(jsonl, { root: local, compression: 'none' })
+            .await();
+          await native.plugin(SessionStore).await();
+          await loadFixtureToolRuntime(native);
+          if (brandInput) await native.plugin(SkillRegistry).await();
+          await native.plugin(LlmRuntime).await();
+          await native.plugin(AgentLoop, {}).await();
+          const turn = createGuestTurnContext({
+            lifetime: signal,
+            eligible: () => path === 'chat' || path === 'memory',
+            assertBinding(agent, root) {
+              expect(agent.session.id).toBe(root.nativeSessionId);
+              expect(root).toEqual(binding);
+            },
+            readPrep: (id, signal, model, picker) =>
+              guest.readPrep(id, signal, false, model, picker),
+            readDispatch: guest.readDispatch,
+            async readLegacyBinding() {
+              throw Error('Unexpected legacy Guest prep');
+            },
+            async readClaimBinding() {
+              throw Error('Unexpected managed Guest claim');
+            },
+          });
+          if (registered)
+            await createAccountGuestBrandMedia(
+              native,
+              { ...config, brandMedia: accountBrandMediaDescriptor },
+              signal,
+              () => brandOrigin,
+              z,
+              (context) => {
+                const prep = turn.prepFor(context);
+                if (prep && !('status' in prep))
+                  return prep.brandMediaGrant ?? undefined;
+              },
+            );
+          const tool = toolModules.tools.get('@deepseek-ai/dsh-tool-todo');
+          if (!tool) throw Error('Missing installed DSH Todo plugin');
+          await native.plugin(tool, { allowParallelInProgress: true }).await();
+          const todo = native.tools.get('todo_write');
+          if (!todo) throw Error('Missing native Todo declaration');
+          const definitions = new Map<string, ToolDefinition>([
+            [todo.name, todo],
+          ]);
+          const prepare = installAccountEmployeeToolGuard(native, {
+            admitted: () => definitions,
+            delegationDepthOf: () => 0,
+            readToolTurn: () =>
+              path === 'schedule'
+                ? 'schedule'
+                : path === 'team'
+                  ? 'other'
+                  : 'human',
+            readCurrent: async () => ({ binding, revoked: signal }),
+            joinContextSections,
+            current: new AsyncLocalStorage(),
+            lifetime: signal,
+          });
+          native.on(
+            'system-prompt/assemble',
+            (_assembly, scope, next) =>
+              turn.withPrep(scope, next, signal, false),
+            { global: true, prepend: true },
+          );
+          if (path === 'memory') {
+            const memory: readonly ToolDefinition[] = installNativeMemoryTools(
+              native,
+              toolDefinitions,
+            );
+            for (const tool of memory) definitions.set(tool.name, tool);
+          }
+          native.on(
+            'agent/assistant-stream',
+            ({ agent, frame }) => {
+              if (
+                frame.type === 'start' &&
+                agent.id === binding.nativeSessionId
+              ) {
+                opening = {
+                  attemptId: frame.attemptId,
+                  turn: frame.turn,
+                  cursor: agent.session.seq - 1,
+                };
+              }
+            },
+            { global: true },
+          );
+          const nativeModel: AccountNativeModelGuest = {
+            nativeInstanceId: randomUUID(),
+            modelAdapterId: adapterId,
+            revoked: signal,
+            async readNativeAttemptFor(
+              _context,
+              address,
+              checking,
+              _purpose,
+              current,
+            ) {
+              await current?.(checking);
+              sample.rpc.push({
+                request: 'observe native model attempt',
+                address,
+              });
+              const session = native.sessions.get(
+                SessionId(binding.nativeSessionId),
+              );
+              if (!opening || !session) return null;
+              if (
+                !session
+                  .snapshotEvents()
+                  .some(
+                    (event) =>
+                      event.type === 'user/message' &&
+                      event.data.id === notice.id,
+                  )
+              )
+                return null;
+              const prompt = taskClaim?.attempt && {
+                sessionId: binding.nativeSessionId,
+                messageId: notice.id,
+                requestId: taskClaim.requestId,
+                scopeId: taskClaim.attempt.attemptId,
+                turn: opening.turn,
+              };
+              if (!prompt && !scheduledProof) return null;
+              return {
+                id: opening.attemptId,
+                turn: opening.turn,
+                kind: 'assistant',
+                cursor: SessionSeq(opening.cursor),
+                sourceTurn: opening.turn,
+                rootSessionId: binding.nativeSessionId,
+                recipient: recipientForCurrentAttempt!,
+                delegated: false,
+                inheritedPromptIndexes: [],
+                prompts: prompt ? [prompt] : [],
+                promptIds: prompt ? [prompt.requestId] : [],
+                scheduled: scheduledProof,
+                observation: null,
+              };
+            },
+            async withNativeModelFirstWrite(address, expected, active, write) {
+              const observed = await nativeModel.readNativeAttemptFor(
+                caller,
+                address,
+                active,
+              );
+              expect(observed).toEqual(expected);
+              await write(active);
+            },
+            scheduleWriteGuard(id, ids, lifetime = signal) {
+              expect(id).toBe(binding.nativeSessionId);
+              expect([...ids]).toEqual([reminder.id]);
+              let current = true;
+              const unwatch = native.on('schedule/changed', () => {
+                current = false;
+              });
+              lifetime.addEventListener('abort', unwatch, { once: true });
+              return () => current && !lifetime.aborted;
+            },
+            async readScheduleCatalog(verify, checking) {
+              await verify(checking);
+              sample.rpc.push({ request: 'read native schedule catalog' });
+              return native.schedule.catalog();
+            },
+            async readScheduleDelivery() {
+              return undefined;
+            },
+            async readScheduleDeliveries() {
+              return new Map();
+            },
+            async readManagedModelImageFor() {
+              throw Error('No image was selected in this differential');
+            },
+          };
+          let recipientForCurrentAttempt: string | undefined;
+          const authorizeModel = createProductionAccountModel({
+            runJournalOwners: () => [],
+            async currentModel(_vm, active, tx) {
+              if (tx) await verifyHost(active, tx);
+              else await traced.begin((locked) => verifyHost(active, locked));
+              return {
+                key: entry.host,
+                guest: nativeModel,
+                sessions: {
+                  async inspect(id) {
+                    sample.rpc.push({ request: 'inspect native session', id });
+                    const current = native.agents.get(SessionId(id));
+                    if (!current) throw Error('Missing current native Session');
+                    return {
+                      nativeSessionId: current.id,
+                      parentNativeSessionId: null,
+                      nativeWorkspaceId: binding.nativeWorkspaceId,
+                      cwd: binding.cwd,
+                      agentPreset: binding.preset.agentPreset,
+                      liveAgentPreset: binding.preset.agentPreset,
+                      started: true,
+                      subagent: false,
+                    };
+                  },
+                  async create() {
+                    throw Error('The fixture root already exists');
+                  },
+                  async ensurePreset() {},
+                  async selectBlankPreset() {
+                    throw Error('The fixture root has adopted input');
+                  },
+                },
+                async readAcceptedMessage(id, messageId) {
+                  sample.rpc.push({
+                    request: 'read native inbox acceptance',
+                    id,
+                    messageId:
+                      messageId === notice.id ? 'current-message' : messageId,
+                  });
+                  const first = native.sessions
+                    .get(SessionId(id))
+                    ?.snapshotEvents()
+                    .find(
+                      (event) =>
+                        event.type === 'agent/inbox/spliced' &&
+                        event.data.inserted.some(({ id }) => id === messageId),
+                    );
+                  return first ? { messageId, cursor: first.seq } : null;
+                },
+              };
+            },
+          });
+          native.llm.registerAdapter(
+            ['fixture'],
+            new GatewayLlmAdapter(origin + '/v1/stream', 'e'.repeat(43), {
+              ...route,
+              modelInfo: {
+                provider: route.provider,
+                id: route.model,
+                name: 'Fixture',
+              },
+              async prepareTeamModelRequest(request) {
+                if (path === 'schedule') await markAccepted.promise;
+                return prepare!(request, undefined, undefined, {
+                  signal,
+                  ...(path === 'chat' || path === 'memory'
+                    ? { personalMemoryInput: notice.id }
+                    : {}),
+                  ...(path === 'schedule' && { automationInputId: notice.id }),
+                });
+              },
+              async resolveCallReference(selection, checking) {
+                sample.references.push(selection);
+                recipientForCurrentAttempt =
+                  randomBytes(32).toString('base64url');
+                const authorized = await authorizeModel(
+                  entry.host,
+                  {
+                    sessionId: selection.sessionId,
+                    adapterId,
+                    recipient: recipientForCurrentAttempt,
+                    ...(selection.brandMediaGrant && {
+                      brandMediaGrant: selection.brandMediaGrant,
+                    }),
+                  },
+                  'assistant',
+                  checking,
+                );
+                expect(authorized.scheduledOnly).toBe(path === 'schedule');
+                expect(authorized.toolDelegation).toBe(path === 'team');
+                expect(authorized.requiresCompleteModelRequest).toBe(
+                  brandInput !== undefined,
+                );
+                const reference = randomBytes(32).toString('base64url');
+                modelWrites.set(reference, async (write) => {
+                  const publish = async () => {
+                    await traced.begin((tx) =>
+                      withDEntryAccountFirstModelDispatch(
+                        authorized.scheduledOnly
+                          ? undefined
+                          : authorized.context,
+                        binding,
+                        checking,
+                        async (assertLogin) => {
+                          assertLogin?.();
+                          write();
+                        },
+                        tx,
+                        (_locked, writer, principal) =>
+                          authorized.lockAdmission(writer, tx, principal),
+                      ),
+                    );
+                  };
+                  const writeCurrent = () =>
+                    authorized.withTeamFirstWrite?.(checking, publish) ??
+                    publish();
+                  if (authorized.withPreparedScheduleWrite)
+                    await authorized.withPreparedScheduleWrite(
+                      checking,
+                      writeCurrent,
+                    );
+                  else await writeCurrent();
+                });
+                return reference;
+              },
+            }),
+          );
+          const { agent } = await native.agents.create({
+            sessionId: SessionId(binding.nativeSessionId),
+            agentOptions: route,
+          });
+
+          if (path === 'schedule') {
+            const timers = new Map<string, ScheduleTask>([
+              [
+                reminder.id,
+                {
+                  record: createEveryScheduleRecord(
+                    reminder.id,
+                    reminder.prompt,
+                    60,
+                    Date.now() - 59_500,
+                    reminder.title,
+                  ),
+                  target: { kind: 'session', sessionId: agent.id },
+                  status: 'active',
+                  involvedSessionIds: [agent.id],
+                  deliveryHistory: {
+                    records: [],
+                    earlierRecordsUnavailable: false,
+                    earlierRecordsPruned: false,
+                  },
+                },
+              ],
+            ]);
+            native.provide('storageDomain', {
+              open: async () => ({
+                table: () => ({
+                  entries: () => timers.entries(),
+                  get: (id: string) => timers.get(id),
+                  put: async (id: string, task: ScheduleTask) => {
+                    timers.set(id, structuredClone(task));
+                  },
+                }),
+                close: async () => {},
+              }),
+            } as unknown as Context['storageDomain']);
+            native.on('schedule/resolve-agent', async (id) => {
+              if (id !== agent.id) throw Error('Unexpected reminder target');
+              return agent;
+            });
+            await native.plugin(ScheduleService, {}).await();
+          }
+
+          recording = sample;
+          if (path === 'schedule') {
+            await expect
+              .poll(
+                async () => {
+                  const [row] = await native.schedule.catalog();
+                  sample.scheduleReceipt = row?.lastDelivery;
+                  return sample.scheduleReceipt ?? null;
+                },
+                { timeout: 5_000 },
+              )
+              .not.toBeNull();
+            const inbox = agent.session
+              .snapshotEvents()
+              .flatMap((event) =>
+                event.type === 'agent/inbox/spliced' ? event.data.inserted : [],
+              );
+            const delivered = inbox.find(
+              (message) => message.id === sample.scheduleReceipt!.messageId,
+            );
+            if (!delivered || String(delivered.source.kind) !== 'schedule')
+              throw Error('Missing native schedule inbox message');
+            notice = delivered;
+            const proof = readScheduledMessage(delivered);
+            if (!proof) throw Error('Missing native schedule proof');
+            scheduledProof = [proof];
+            await guest.readDispatch(binding.nativeSessionId, signal, false);
+            markAccepted.resolve();
+            await agent.whenIdle();
+            const [adopted] = await tasks.readActiveAttempts(entry.host);
+            if (!adopted || adopted.requestId !== delivered.id)
+              throw Error('A5 did not adopt the native schedule delivery');
+            const cursor = agent.session
+              .snapshotEvents()
+              .find(
+                (event) =>
+                  event.type === 'agent/inbox/spliced' &&
+                  event.data.inserted.some(({ id }) => id === delivered.id),
+              )?.seq;
+            if (cursor === undefined)
+              throw Error('Missing adopted schedule cursor');
+            expect(
+              await tasks.terminal(
+                entry.host,
+                adopted,
+                'succeeded',
+                proof.digest,
+                {
+                  receiptId: proof.digest,
+                  messageId: delivered.id,
+                  cursor,
+                },
+              ),
+            ).toBe(true);
+          }
+          const started =
+            path === 'schedule' ? undefined : await startTask(path, notice);
+          const task = started?.task;
+          const leading = started?.leading;
+          if (task) {
+            const accepted = await accept(task.id, notice.id);
+            taskClaim = accepted.armed;
+            if (path === 'team')
+              await guest.readDispatch(binding.nativeSessionId, signal, false);
+            agent.send(notice, 'next-turn', true);
+            await agent.whenIdle();
+            expect(
+              await tasks.terminal(
+                entry.host,
+                accepted.armed,
+                'succeeded',
+                accepted.receipt.receiptId,
+                accepted.receipt,
+              ),
+            ).toBe(true);
+          }
+          await serving;
+          if (leading && !task) throw Error('Missing Team member task');
+          if (leading && task) {
+            await traced`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+              values (${task.id},${entry.host.organizationId},${binding.workspaceId},${binding.personId},'succeeded','{}')`;
+            await traced`update allrice_runs set state='succeeded' where id=${leading.armed.id}`;
+            expect(
+              await tasks.terminal(
+                entry.host,
+                leading.armed,
+                'succeeded',
+                leading.receipt.receiptId,
+                leading.receipt,
+              ),
+            ).toBe(true);
+            const [delivery] = await readDEntryTeamReturns(
+              traced,
+              entry.host,
+              leading.armed.id,
+            );
+            if (!delivery) throw Error('Missing original Team return');
+            const returned = await tasks.enqueueTeamReturn(
+              entry.host,
+              delivery,
+              teamReturnInstruction +
+                '\n' +
+                JSON.stringify({
+                  originatingRunId: leading.armed.id,
+                  reports: [
+                    {
+                      delegationId: task.id,
+                      employee: '委派同事',
+                      status: 'succeeded',
+                      task: '整理今日交付',
+                      result: '已核对今日交付',
+                    },
+                  ],
+                }),
+              teamGrant,
+              [task.id],
+              async () => true,
+              signal,
+            );
+            const reserved = await tasks.reserve(entry.host);
+            if (!reserved || reserved.id !== returned.id)
+              throw Error('Missing Team return reservation');
+            const armed = await tasks.arm(entry.host, reserved, 'dispatch');
+            if (!armed?.attempt) throw Error('Missing Team return dispatch');
+            const prepared = await prepareAccountTeamReturn(
+              (work) =>
+                traced.begin((tx) => work(signal, tx)) as ReturnType<
+                  typeof work
+                >,
+              entry.host,
+              issuer,
+              armed,
+              async () => ({ enabled: true, revision: 1 }),
+            );
+            if (!prepared) throw Error('Missing sealed Team report');
+            await traced.begin((tx) => prepared.assertBeforeOffer(tx, signal));
+            expect(
+              readAccountTeamReturnModelText({
+                ...armed,
+                input: {
+                  ...armed.input,
+                  teamReturnDisclosedMemberIds: prepared.history.memberIds,
+                },
+              }),
+            ).toContain('已核对今日交付');
+            const messageId = randomUUID();
+            const receipt = { receiptId: messageId, messageId, cursor: 1 };
+            expect(await tasks.accepted(entry.host, armed, receipt)).toBe(true);
+            expect(
+              await tasks.terminal(
+                entry.host,
+                armed,
+                'succeeded',
+                messageId,
+                receipt,
+              ),
+            ).toBe(true);
+          }
+          if (failures.length) throw failures[0];
+          expect(agent.session.snapshotEvents().at(-1)).toMatchObject({
+            type: 'turn/end',
+            data: { reason: { kind: 'completed' } },
+          });
+          expect(sample.model).toHaveLength(1);
+          expect(sample.references).toHaveLength(1);
+          expect(sample.rpc.length).toBeGreaterThan(1);
+          expect(sample.sql.length).toBeGreaterThan(0);
+          const brandSql = expect.stringMatching(
+            /allrice_(?:employee_module_bindings|brand_media_)/u,
+          );
+          if (brandInput) expect(sample.sql).toContainEqual(brandSql);
+          else expect(sample.sql).not.toContainEqual(brandSql);
+          if (path === 'memory') {
+            const output = JSON.stringify(sample.model);
+            expect(output).toContain(toolDefinitions[1]!.description);
+          }
+          return sample;
+        } finally {
+          markAccepted.resolve();
+          recording = undefined;
+          await native.fiber.dispose();
+          await rm(local, { recursive: true, force: true });
+        }
+      }
+
+      const identity = {
+        organizationId: binding.organizationId,
+        personId: binding.personId,
+        workspaceId: binding.workspaceId,
+        employeeInstanceId: binding.employeeInstanceId,
+        employeeRevision: binding.preset.employeeRevision,
+        employeeVersionId: binding.preset.employeeVersionId,
+        threadId: binding.threadId,
+      };
+      const target = {
+        workspaceId: binding.workspaceId,
+        instanceId: binding.employeeInstanceId,
+        release: brandMediaRelease,
+      };
+      const readGrant = () =>
+        db.begin((sql) => readAccountBrandMediaGrant(sql, binding));
+      const baseline = new Map<Path, Capture>();
+      const compare = async (mode: string, registered: boolean) => {
+        for (const path of paths) {
+          const observed = await measure(path, registered);
+          const previous = baseline.get(path);
+          if (previous) {
+            expect(
+              comparableModel(observed),
+              `outbound Prompt and tool definitions: ${mode}/${path}`,
+            ).toEqual(comparableModel(previous));
+            expect(
+              observed.sql.toSorted(),
+              `SQL fingerprints and count: ${mode}/${path}`,
+            ).toEqual(previous.sql.toSorted());
+            expect(
+              observed.references,
+              `model reference selection: ${mode}/${path}`,
+            ).toEqual(previous.references);
+            expect(observed.rpc, `business RPC: ${mode}/${path}`).toEqual(
+              previous.rpc,
+            );
+          } else baseline.set(path, observed);
+          console.info('[U5-C] native differential', {
+            mode,
+            path,
+            modelRequests: observed.model.length,
+            modelFingerprint: createHash('sha256')
+              .update(JSON.stringify(comparableModel(observed)))
+              .digest('hex'),
+            toolCount: observed.model[0]?.tools?.length ?? 0,
+            sqlCount: observed.sql.length,
+            sqlFingerprint: createHash('sha256')
+              .update(JSON.stringify(observed.sql.toSorted()))
+              .digest('hex'),
+            businessRpcs: observed.rpc.length,
+          });
+        }
+      };
+
+      expect(await readGrant()).toBeNull();
+      await compare('closed', false);
+      const installed = await addEmployeeInstanceModule(
+        caller,
+        {
+          ...target,
+          requestId: randomUUID(),
+        },
+        db,
+        { identity, signal },
+      );
+      const enabled = (revision: number, allowed: boolean) =>
+        setEmployeeInstanceModuleEnabled(
+          caller,
+          {
+            ...target,
+            requestId: randomUUID(),
+            expectedRevision: revision,
+            enabled: allowed,
+          },
+          { identity, signal },
+          db,
+        );
+      const revoked = await enabled(installed.binding.revision, false);
+      expect(await readGrant()).toBeNull();
+      await compare('revoked', true);
+      try {
+        await enabled(revoked.binding.revision, true);
+        expect(await readGrant()).toMatch(/^sha256:[a-f0-9]{64}$/u);
+        await compare('enabled', true);
+        const selected = await measure(
+          'memory',
+          true,
+          createUserMessage({
+            source: { kind: 'user' },
+            content: [
+              {
+                type: 'text',
+                text: `${brandMediaConversationSelector}\n请读取当前品牌选题。`,
+              },
+            ],
+          }),
+        );
+        expect(selected.model[0]?.tools?.map(({ name }) => name)).toEqual(
+          expect.arrayContaining([
+            accountBrandMediaDescriptor.readTool.name,
+            'mcp__allrice__memory_read',
+            'mcp__allrice__memory_remember',
+          ]),
+        );
+        expect(selected.references).toEqual([
+          expect.objectContaining({ brandMediaGrant: await readGrant() }),
+        ]);
+      } finally {
+        await db`delete from allrice_employee_module_bindings where instance_id=${binding.employeeInstanceId}
+          and module_id=${brandMediaRelease.moduleId}`;
+      }
+    } finally {
+      replace.mockRestore();
+      server.closeAllConnections();
+      if (server.listening)
+        await new Promise<void>((done, reject) =>
+          server.close((error) => (error ? reject(error) : done())),
+        );
+      await traced.end();
+    }
+  }
 
   async function checkWarmedProofs(testSignal: AbortSignal) {
     const fixture = await createRuntimeFixtureDatabase({
@@ -248,6 +1296,12 @@ suite('production account idle ownership', () => {
         expectedOwnerId: context.actor.id,
         requestId: randomUUID(),
         profile: { name: 'Workbench read fixture' },
+      });
+      const issuerEmployee = await createEmployeeInstance(context, {
+        workspaceId,
+        expectedOwnerId: context.actor.id,
+        requestId: randomUUID(),
+        profile: { name: '差分验证委派员工' },
       });
       const employeeInstanceId = employee.id;
       const thread = await createChatSession(
@@ -1030,6 +2084,19 @@ suite('production account idle ownership', () => {
         );
         if (!turnOrigin)
           throw Error('Missing bound root for cancellation checks');
+        await checkBrandNonInterference(
+          trusted,
+          entry,
+          turnOrigin.binding,
+          issuerEmployee.id,
+          context,
+          (active, transaction) =>
+            native.assertExact(entry, active, true, jobId, {
+              shortRead: true,
+              transaction,
+            }),
+          signal,
+        );
         const previousAdapter = entry.adapter;
         entry.adapter = {
           origin: 'http://127.0.0.1',
@@ -1053,91 +2120,58 @@ suite('production account idle ownership', () => {
           ],
         };
         try {
-          retainedBrandFixture.enabled = true;
-          const brand = vi
-            .spyOn(accountBrandMediaGrants, 'readGuestBrandMediaGrant')
-            .mockResolvedValueOnce({ grant: null, aiRoot: true });
-          const unnecessaryCatalog = vi
-            .spyOn(accountSessions, 'prepareAccountGuestVocationalRead')
-            .mockRejectedValueOnce(
-              Error('BrandMedia AI has no vocational tools'),
-            );
-          try {
-            await expect(
-              guestRead('read-turn-prep', AbortSignal.timeout(3_000)),
-            ).resolves.toMatchObject({
-              sessionBinding: { binding: root, vocational: [] },
-              brandMediaGrant: { aiRoot: true },
+          // Verify the reverse-control port against the actual current A4 row.
+          async function seedTurn(
+            source: Record<string, Record<string, never>>,
+          ) {
+            const id = randomUUID();
+            await db.begin(async (tx) => {
+              await tx`insert into allrice_d_entry_task_quotas (person_id) values (${host.personId})
+                on conflict (person_id) do nothing`;
+              await tx`insert into allrice_d_entry_task_queue
+                (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+                 thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,
+                 claim_id,claim_instance_id,claim_epoch,claim_generation,
+                 native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation)
+                values (${id},1000,1000,${host.personId},${host.organizationId},${workspaceId},${employeeInstanceId},
+                  ${thread.id},${host.vmId},${root.nativeSessionId},'prompt',${id},${login.id},${tx.json(source)},'dispatching',
+                  ${id},${host.instanceId},${host.leaseEpoch},${host.generation},
+                  ${id},'dispatch',${host.instanceId},${host.leaseEpoch},${host.generation})`;
             });
-            expect(brand).toHaveBeenCalledOnce();
-            expect(unnecessaryCatalog).not.toHaveBeenCalled();
-          } finally {
-            unnecessaryCatalog.mockRestore();
-            brand.mockRestore();
+            return () =>
+              db`delete from allrice_d_entry_task_queue where id=${id}`;
           }
-
-          // Parallel preparation requires a current, admitted ordinary prompt.
-          const prompt = randomUUID();
-          await db.begin(async (tx) => {
-            await tx`insert into allrice_d_entry_task_quotas (person_id) values (${host.personId})
-              on conflict (person_id) do nothing`;
-            await tx`insert into allrice_d_entry_task_queue
-              (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
-                thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,
-                claim_id,claim_instance_id,claim_epoch,claim_generation,
-                native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation)
-              values (${prompt},1,1,${host.personId},${host.organizationId},${workspaceId},${employeeInstanceId},
-                ${thread.id},${host.vmId},${root.nativeSessionId},'prompt',${prompt},${login.id},'{}','dispatching',
-                ${randomUUID()},${host.instanceId},${host.leaseEpoch},${host.generation},
-                ${randomUUID()},'dispatch',${host.instanceId},${host.leaseEpoch},${host.generation})`;
-          });
-          const releaseBrand = deferred();
-          const slowBrand = vi
-            .spyOn(accountBrandMediaGrants, 'readGuestBrandMediaGrant')
-            .mockImplementationOnce(async () => {
-              await releaseBrand.promise;
-              return { grant: null };
-            });
-          const vocation = vi
-            .spyOn(accountSessions, 'readAccountGuestVocational')
-            .mockResolvedValueOnce(['skill.author']);
-          const readyCatalog = vi
-            .spyOn(accountSessions, 'prepareAccountGuestVocationalRead')
-            .mockResolvedValueOnce(async () => ({
-              read: async () => Buffer.alloc(0),
-              managedNames: new Set<string>(),
-              skills: [],
-            }));
-          const reading = guestRead(
-            'read-turn-prep',
-            AbortSignal.timeout(3_000),
-          );
-          void reading.catch(() => {});
-          try {
-            await vi.waitFor(
-              () => expect(readyCatalog).toHaveBeenCalledOnce(),
-              {
-                timeout: 500,
-              },
+          for (const pageAction of [false, true]) {
+            const removeTurn = await seedTurn(
+              pageAction ? { brandMediaAi: {} } : {},
             );
-            releaseBrand.resolve();
-            await expect(reading).resolves.toMatchObject({
-              sessionBinding: { binding: root, vocational: ['skill.author'] },
-              brandMediaGrant: { grant: null },
-            });
-            expect(slowBrand).toHaveBeenCalledExactlyOnceWith(
-              expect.any(Function),
-              expect.objectContaining(root),
-              { ordinaryRoot: true },
+            const brand = vi.spyOn(
+              accountBrandMediaGrants,
+              'readGuestBrandMediaGrant',
             );
-            expect(vocation).toHaveBeenCalledOnce();
-          } finally {
-            releaseBrand.resolve();
-            await reading.catch(() => {});
-            readyCatalog.mockRestore();
-            vocation.mockRestore();
-            slowBrand.mockRestore();
-            await db`delete from allrice_d_entry_task_queue where id=${prompt}`;
+            const catalog = vi
+              .spyOn(accountSessions, 'prepareAccountGuestVocationalRead')
+              .mockResolvedValueOnce(async () => ({
+                read: async () => Buffer.alloc(0),
+                managedNames: new Set<string>(),
+                skills: [],
+              }));
+            try {
+              await expect(
+                guestRead('read-turn-prep', AbortSignal.timeout(3_000)),
+              ).resolves.toMatchObject({
+                sessionBinding: { binding: root, vocational: [] },
+                brandMediaGrant: pageAction
+                  ? { aiRoot: true, grant: null }
+                  : null,
+              });
+              expect(brand).toHaveBeenCalledTimes(pageAction ? 1 : 0);
+              expect(catalog).toHaveBeenCalledTimes(pageAction ? 0 : 1);
+            } finally {
+              brand.mockRestore();
+              catalog.mockRestore();
+              await removeTurn();
+            }
           }
           const catalog = deferred();
           const catalogRead = vi
@@ -1816,72 +2850,78 @@ suite('production account idle ownership', () => {
             ['read-model', 'allrice_d_entry_account_model_selections'],
             ['read-session', 'allrice_d_entry_a2_revocation_freezes'],
             ['read-session', 'allrice_personal_skill_bindings'],
-            ['read-turn-prep', 'allrice_audit_events'],
+            ['read-turn-prep', 'allrice_employee_module_bindings'],
             ['read-turn-prep', 'allrice_personal_skill_bindings'],
           ] as const) {
             // Aborted transactions may quarantine their slots after the
             // backend exits. Observe a reusable slot before blocking SQL again.
             await withDatabaseShortRead(signal, (tx) => tx`select 1`);
-            await underReadLock(async (blocked) => {
-              const caller = new AbortController();
-              const cancelled = Error('Guest canceled domain projection');
-              // The audit relation is also used by the earlier Host proof.
-              // Put its barrier directly at the domain projection boundary.
-              const reading =
-                relation === 'allrice_audit_events'
-                  ? readAccountTurnContext(
-                      entry,
-                      turnOrigin.binding,
-                      {
-                        command: 'read-turn-prep',
-                        generation: host.generation,
-                        args: {
-                          id: root.nativeSessionId,
-                          brandMedia: true,
-                          model: false,
+            const removeBrandTurn =
+              relation === 'allrice_employee_module_bindings'
+                ? await seedTurn({ brandMediaAi: {} })
+                : undefined;
+            try {
+              await underReadLock(async (blocked) => {
+                const caller = new AbortController();
+                const cancelled = Error('Guest canceled domain projection');
+                // Gate only the activated domain projection, after A2.
+                const reading =
+                  relation === 'allrice_employee_module_bindings'
+                    ? readAccountTurnContext(
+                        entry,
+                        turnOrigin.binding,
+                        {
+                          command: 'read-turn-prep',
+                          generation: host.generation,
+                          args: {
+                            id: root.nativeSessionId,
+                            brandMedia: true,
+                            model: false,
+                          },
                         },
-                      },
-                      'brand-media-cancellation',
-                      caller.signal,
-                      (active, transaction) =>
-                        native.assertExact(entry, active, true, jobId, {
-                          shortRead: true,
-                          transaction,
-                        }),
-                    )
-                  : guestRead(
-                      command,
-                      caller.signal,
-                      undefined,
-                      200,
-                      relation === 'allrice_d_entry_account_model_selections',
-                      command === 'read-session' &&
-                        relation === 'allrice_personal_skill_bindings' &&
-                        'projection',
-                    );
-              const pending = reading.catch((error: unknown) => error);
-              try {
-                const backend = await Promise.race([
-                  blockedBackend(blocked, `${command}: ${relation}`),
-                  pending.then((error) => {
-                    throw Error(
-                      `${command} ended before blocking on ${relation}`,
-                      { cause: error },
-                    );
-                  }),
-                ]);
-                caller.abort(cancelled);
-                await expect(pending).resolves.toBe(cancelled);
-                // The lock stays held until the exact projection backend exits.
-                await expectJoined(backend);
-              } finally {
-                caller.abort();
-                await pending;
-              }
-            }, relation);
+                        'brand-media-cancellation',
+                        caller.signal,
+                        (active, transaction) =>
+                          native.assertExact(entry, active, true, jobId, {
+                            shortRead: true,
+                            transaction,
+                          }),
+                      )
+                    : guestRead(
+                        command,
+                        caller.signal,
+                        undefined,
+                        200,
+                        relation === 'allrice_d_entry_account_model_selections',
+                        command === 'read-session' &&
+                          relation === 'allrice_personal_skill_bindings' &&
+                          'projection',
+                      );
+                const pending = reading.catch((error: unknown) => error);
+                try {
+                  const backend = await Promise.race([
+                    blockedBackend(blocked, `${command}: ${relation}`),
+                    pending.then((error) => {
+                      throw Error(
+                        `${command} ended before blocking on ${relation}`,
+                        { cause: error },
+                      );
+                    }),
+                  ]);
+                  caller.abort(cancelled);
+                  await expect(pending).resolves.toBe(cancelled);
+                  // The lock stays held until the exact projection backend exits.
+                  await expectJoined(backend);
+                } finally {
+                  caller.abort();
+                  await pending;
+                }
+              }, relation);
+            } finally {
+              await removeBrandTurn?.();
+            }
           }
         } finally {
-          retainedBrandFixture.enabled = false;
           entry.adapter = previousAdapter;
         }
 

@@ -16,6 +16,35 @@ import {
 } from './row-lock-audit.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const brandMediaPanel =
+  'apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media';
+const finalBrandMediaCalls: typeof writingGetCalls = (
+  [
+    ['route.ts', 'server-wiring.ts', 'readDEntryBrandMediaForPublication'],
+    [
+      'workspace/route.ts',
+      'server-wiring.ts',
+      'readDEntryBrandMediaForPublication',
+    ],
+    [
+      'workspace/context/route.ts',
+      'server-wiring.ts',
+      'readDEntryBrandMediaContextForPublication',
+    ],
+    [
+      'workspace/ai/route.ts',
+      'account-ai.ts',
+      'readBrandMediaAiForPublication',
+    ],
+  ] as const
+).map(([route, file, owner]) => ({
+  route: `${brandMediaPanel}/${route}`,
+  file: `packages/database/src/brand-media/${file}`,
+  owner,
+  reason:
+    'MET-309 U5-C reviewed final Web publication. This callback checks current scope and sources in the response write transaction. The initial GET, direct snapshot fallback and other calls stay audited.',
+}));
+const auditedGetCalls = [...writingGetCalls, ...finalBrandMediaCalls];
 
 /**
  * MET-210 #4 gate: SQL reached from an `apps/web/app/api/**` GET handler must
@@ -29,7 +58,7 @@ describe('GET route handlers take no row locks', () => {
     report = createRowLockAudit(root).routeLocks(
       ['GET'],
       undefined,
-      writingGetCalls,
+      auditedGetCalls,
     );
   }, 180_000);
   const writing = new Set(writingGetRoutes.map((entry) => entry.route));
@@ -90,7 +119,7 @@ describe('GET route handlers take no row locks', () => {
       ),
     ).toEqual([]);
     expect(
-      writingGetCalls.filter(
+      auditedGetCalls.filter(
         (entry) =>
           !report.stopped.includes(
             `${entry.route} ${entry.file} ${entry.owner}`,

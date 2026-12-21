@@ -1392,6 +1392,7 @@ export function mountNativeModel({
                       : signal;
                     const session = currentSession(request.sessionId);
                     const turn = session && delegations.turn(session);
+                    const cursor = session ? session.seq - 1 : -1;
                     const readVocational =
                       !request.purpose &&
                       !!session &&
@@ -1407,13 +1408,24 @@ export function mountNativeModel({
                       (await observePromptOrigins(
                         scope,
                         session,
-                        session.seq - 1,
+                        cursor,
                         turn,
                         request.purpose ?? 'assistant',
                         delegations,
                         active,
                         promptFacts.canCompactBeforeStep,
                       ));
+                    const compactionInput =
+                      request.purpose === 'compaction' &&
+                      adopted &&
+                      !adopted.delegated &&
+                      !adopted.teamRelay &&
+                      !adopted.goal &&
+                      !adopted.scheduled?.length &&
+                      adopted.prompts.length === 1 &&
+                      adopted.rootSessionId === session.id
+                        ? adopted.prompts[0]
+                        : undefined;
                     const vocationalClaim =
                       !!readVocational &&
                       promptFacts.vocationalClaim(session, adopted);
@@ -1470,6 +1482,12 @@ export function mountNativeModel({
                             !request.purpose && request.sessionId
                               ? delegations.automationInput(request.sessionId)
                               : undefined,
+                          ...(compactionInput &&
+                            compactionInput.sessionId === session.id &&
+                            compactionInput.parentSessionId === undefined &&
+                            delegations.turn(session) === turn && {
+                              compactionInput: { ...compactionInput, cursor },
+                            }),
                           signal: active,
                         },
                       )) ?? { request: projected },
