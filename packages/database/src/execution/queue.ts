@@ -4,6 +4,8 @@ import {
   assertLegacyJobExecutionGeneration,
 } from '../conversation/execution-generation.ts';
 import {
+  isModelFailureCode,
+  modelFailure,
   modelFailureText,
   RunMemoryContextV2StateSchema,
   ReferenceSelectionsSchema,
@@ -12,7 +14,10 @@ import {
   type EmployeePersonaTask,
   type RunMemoryContextV2State,
 } from '@allrice/contracts';
-import { readTerminalModelFailure } from './model-failures.ts';
+import {
+  readTerminalModelFailure,
+  rootModelFailure,
+} from './model-failures.ts';
 import {
   recordNativeQuestions,
   closeNativeRunQuestions,
@@ -364,13 +369,13 @@ async function audit(
   `;
 }
 
-async function selectRunJob(
+function selectRunJobs(
+  sql: ReturnType<typeof getDatabase> | TransactionSql,
   organizationId: string,
   workspaceId: string,
-  runId: string,
+  runIds: readonly string[],
 ) {
-  const sql = getDatabase();
-  const rows = await sql<RunJobRow[]>`
+  return sql<RunJobRow[]>`
     select
       r.*,
       j.id as job_id, j.status as job_status, j.idempotency_key,
@@ -382,11 +387,24 @@ async function selectRunJob(
       j.completed_at as job_completed_at
     from allrice_runs r
     join allrice_jobs j on j.run_id = r.id
-    where r.id = ${UuidSchema.parse(runId)}
+    where r.id = any(${runIds.map((id) => UuidSchema.parse(id))}::uuid[])
       and r.organization_id = ${organizationId}
       and r.workspace_id = ${workspaceId}
   `;
-  return rows[0];
+}
+
+async function selectRunJob(
+  organizationId: string,
+  workspaceId: string,
+  runId: string,
+) {
+  const [row] = await selectRunJobs(
+    getDatabase(),
+    organizationId,
+    workspaceId,
+    [runId],
+  );
+  return row;
 }
 
 function authorizeRun(context: RequestContext, row: RunRow) {
@@ -1858,6 +1876,81 @@ export async function getRun(
   if (!row) throw new QueueError('not_found');
   authorizeRun(context, row);
   return mapPublicRunSnapshot(row);
+}
+
+/** Project the same public Run/Job snapshots on the caller's read snapshot. */
+export async function readWorkspaceRunSnapshots(
+  tx: TransactionSql,
+  context: RequestContext,
+  requestedWorkspaceId: string,
+  runIds: readonly string[],
+) {
+  if (!runIds.length)
+    return new Map<string, ReturnType<typeof mapRunSnapshot>>();
+  const workspaceId = await resolveWorkspaceId(
+    context,
+    requestedWorkspaceId,
+    tx,
+  );
+  const rows = await selectRunJobs(
+    tx,
+    context.organizationId,
+    workspaceId,
+    runIds,
+  );
+  for (const row of rows) authorizeRun(context, row);
+  const known = new Set(rows.map(({ id }) => id));
+  if (runIds.some((id) => !known.has(id))) throw new QueueError('not_found');
+
+  // Match readTerminalModelFailure on a set of native employee runs. Lateral
+  // lookups use the per-Run event index and keep the wire error projection.
+  const failed = rows
+    .filter(({ error_code }) => error_code?.startsWith('DSH_'))
+    .map(({ id }) => id);
+  const evidence = failed.length
+    ? await tx<{ run_id: string; payload: unknown }[]>`
+      select er.run_id, terminal.payload from allrice_employee_runs er
+      join allrice_jobs j on j.run_id=er.run_id
+      left join lateral (
+        select jsonb_build_object('source',e.payload->'source',
+          'sourceEventType',e.payload->'sourceEventType','sourceEventId',e.payload->'sourceEventId',
+          'conversationId',e.payload->'conversationId','messageId',e.payload->'messageId',
+          'internalTask',e.payload->'internalTask',
+          'nativePayload',jsonb_build_object('modelFailure',e.payload#>'{nativePayload,modelFailure}')) payload
+        from allrice_run_events e
+        where e.run_id=er.run_id and e.organization_id=er.organization_id
+          and e.workspace_id=er.workspace_id and e.payload->>'source'='dsh'
+          and coalesce(e.payload->'internalTask','null'::jsonb)='null'::jsonb
+          and e.payload->>'conversationId'=er.session_id::text
+          and e.payload->>'messageId'=er.assistant_message_id::text
+          and e.payload->>'attempt'=j.attempt::text
+          and e.payload->>'sourceEventType' in ('assistant/attempt','assistant/message','llm/retry','llm/retry-started')
+        order by e.sequence desc limit 1
+      ) terminal on true
+      where er.run_id=any(${failed}::uuid[]) and er.organization_id=${context.organizationId}
+        and er.workspace_id=${workspaceId} and er.session_id is not null
+        and er.assistant_message_id is not null`
+    : [];
+  const byRun = new Map(
+    evidence.map(({ run_id, payload }) => [run_id, payload]),
+  );
+  return new Map(
+    rows.map((row) => {
+      let failure: ModelFailure | null = null;
+      if (byRun.has(row.id)) {
+        const receipt = rootModelFailure(byRun.get(row.id));
+        if (receipt && `DSH_${receipt.code}` === row.error_code)
+          failure = receipt;
+        else if (isModelFailureCode(row.error_code))
+          failure = modelFailure(
+            row.error_message,
+            undefined,
+            row.error_code!.slice(4),
+          );
+      }
+      return [row.id, mapRunSnapshot(row, failure)];
+    }),
+  );
 }
 
 /** Shared detail and event reader. Operations requiring a Job use getRun. */

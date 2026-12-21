@@ -120,7 +120,9 @@ import {
   freezeBrandMediaModule,
   assertFrozenBrandMediaModule,
   readAccountBrandMediaGrant,
+  authorizeAccountBrandMediaHistory,
 } from '../../../packages/database/src/brand-media/server-wiring.ts';
+import { applyBrandMediaUserCommand } from '../../../packages/database/src/brand-media/repository.ts';
 import { assertDEntryCutoverOpen } from '../../../packages/database/src/d-entry-account-cutover.ts';
 import { employeeChatUuid } from '../../../packages/database/src/employees/employee-chat-authority.ts';
 import {
@@ -2291,6 +2293,90 @@ suite(
         expect(probe.transactions).toEqual([
           { index: 0, xid: expect.any(String) },
         ]);
+        const scope = {
+          ...a.scope,
+          organizationId: identity.organizationId,
+          ownerId: identity.personId,
+        };
+        const proof = {
+          kind: 'article' as const,
+          id: article.id,
+          revision: article.revision + 1,
+        };
+        const history = () =>
+          f.db.begin((tx) =>
+            authorizeAccountBrandMediaHistory(
+              tx,
+              a.context,
+              root,
+              [proof],
+              true,
+            ),
+          );
+        const rolledBack = Error(
+          'Keep the fixture article after checking deletion',
+        );
+        const remove = () =>
+          f.db.begin(async (tx) => {
+            await tx`set local statement_timeout = '800ms'`;
+            const result = await applyBrandMediaUserCommand(tx, scope, {
+              ...a.scope,
+              operation: 'article.delete',
+              requestId: randomUUID(),
+              articleId: article.id,
+              expectedRevision: proof.revision,
+            });
+            expect(result).toEqual({ kind: 'deleted', id: article.id });
+            throw rolledBack;
+          });
+        async function recordLocks(run: () => Promise<unknown>) {
+          const original = f.db.options.debug;
+          const locks: string[] = [];
+          f.db.options.debug = (_connection, sql) => {
+            const relation =
+              /\bfrom allrice_brand_media_(topics|articles)\s+where\b/i.exec(
+                sql,
+              )?.[1];
+            if (relation && /\bfor (?:share|update)\b/i.test(sql)) {
+              expect(sql).toMatch(/order by id\s+for (?:share|update) nowait/i);
+              locks.push(relation);
+            }
+          };
+          try {
+            await run();
+            return locks;
+          } finally {
+            f.db.options.debug = original;
+          }
+        }
+        const bootstrapLocks = await recordLocks(open);
+        const historyLocks = await recordLocks(async () => {
+          expect(await history()).toMatchObject({ allowed: [proof] });
+        });
+        const deleteLocks = await recordLocks(async () => {
+          await expect(remove()).rejects.toBe(rolledBack);
+        });
+        for (const locks of [bootstrapLocks, historyLocks, deleteLocks])
+          expect(locks).toEqual(['topics', 'articles']);
+        await f.db.begin(async (holder) => {
+          await holder`select id from allrice_brand_media_topics where id=${article.topicId} for update`;
+          for (const read of [open, history, remove]) {
+            expect(
+              await recordLocks(async () => {
+                await expect(read()).rejects.toMatchObject({ code: '55P03' });
+              }),
+            ).toEqual(['topics']);
+          }
+        });
+        console.info(
+          '[brand-media-lock-order] isolated PostgreSQL',
+          JSON.stringify({
+            bootstrap: bootstrapLocks,
+            history: historyLocks,
+            delete: deleteLocks,
+            contendedSqlState: '55P03',
+          }),
+        );
         const pinned = createReadPathProbe(f.db, {
           beforeCommit: async () => {
             // The archived reference cannot race across the output boundary.
@@ -3157,6 +3243,269 @@ suite(
         { title: '冬日新品故事', summary: '面向已有客户' },
       ],
     };
+    it('recovers BrandMedia runs on a saturated five-connection pool with a fixed SQL budget', async () => {
+      const a = await generationActor();
+      const source = await reference(a);
+      const pool = client.createDedicatedDatabase(f.db, {
+        max: 5,
+        lockTimeoutMs: 1000,
+        statementTimeoutMs: 3000,
+      });
+      const storage = runtimeFixtureStorage(f.db);
+      const pids = new Set<number>();
+      const statements: { connection: number; query: string }[] = [];
+      const activeConnections = new Set<number>();
+      const outsideTransaction: string[] = [];
+      const expected = new Map<string, string>();
+      let allArrived!: () => void;
+      let release!: () => void;
+      const arrived = new Promise<void>((resolve) => {
+        allArrived = resolve;
+      });
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let concurrent = false;
+      let started = 0;
+      let measuring = false;
+      const probe = createReadPathProbe(pool, {
+        afterStart: async (tx) => {
+          const [row] = await tx<{ pid: number; read_only: string }[]>`
+            select pg_backend_pid() as pid, current_setting('transaction_read_only') as read_only`;
+          expect(row?.read_only).toBe('on');
+          pids.add(row!.pid);
+          if (concurrent && ++started <= 5) {
+            if (started === 5) allArrived();
+            await gate;
+          }
+        },
+        beforeCommit: async (tx) => {
+          const [row] = await tx<
+            { depth: number }[]
+          >`select count(*)::int as depth from pg_locks
+            where pid=pg_backend_pid() and locktype='advisory' and granted`;
+          expect(row?.depth).toBe(0);
+        },
+      });
+      const getDatabase = vi.mocked(client.getDatabase);
+        const inspectedStorage: typeof storage = Object.create(storage);
+      let storageReads = 0;
+      inspectedStorage.get = async (object) => {
+        storageReads++;
+        // For a single request, the pool's backend must be out of its
+        // transaction while the actual persisted bytes are read.
+        if (!concurrent)
+          expect(
+            await f.db`select pid from pg_stat_activity where pid=any(${[...pids]}::int[])
+            and xact_start is not null`,
+          ).toHaveLength(0);
+        return storage.get(object);
+      };
+
+      async function seed() {
+        const article = await draft(a, [source]);
+        const requestId = randomUUID();
+        const sent = await generate(a, {
+          ...a.scope,
+          requestId,
+          operation: 'article',
+          articleId: article.id,
+          expectedRevision: article.revision,
+          instructions: '恢复已提交的正文',
+          references: [source],
+        });
+        const run = await execution(a, sent);
+        const body = `确定性恢复正文 ${expected.size + 1}`;
+        const result = await broker(
+          run,
+          'workspace.brand_media.article.submit',
+          {
+            articleId: article.id,
+            expectedRevision: article.revision,
+            title: article.title,
+            body,
+          },
+        );
+        const receipt = BrandMediaArticleResultSchema.parse(
+          JSON.parse(result.modelContent),
+        );
+        expect(receipt.articleUpdated).toBe(true);
+        await finish(sent.run.id);
+        expected.set(sent.run.id, body);
+        return receipt.file;
+      }
+
+      const report: {
+        rows: number;
+        statements: number;
+        connections: number;
+        storageReads: number;
+        ms: number;
+      }[] = [];
+      try {
+        await pool`select 1`;
+        pool.options.debug = (connection, query) => {
+          if (/^begin\b/i.test(query)) activeConnections.add(connection);
+          else if (/^(?:commit|rollback)\b/i.test(query))
+            activeConnections.delete(connection);
+          else if (
+            measuring &&
+            !/pg_backend_pid\(\)|pg_current_xact_id_if_assigned\(\)|from pg_catalog\.pg_type/i.test(
+              query,
+            )
+          ) {
+            if (!activeConnections.has(connection))
+              outsideTransaction.push(query);
+            statements.push({ connection, query });
+          }
+        };
+        let firstFile: Awaited<ReturnType<typeof seed>> | undefined;
+        for (const size of [0, 1, 8, 50]) {
+          while (expected.size < size) {
+            const file = await seed();
+            firstFile ??= file;
+          }
+          statements.length = 0;
+          pids.clear();
+          storageReads = 0;
+          const transactionStart = probe.transactions.length;
+          const start = performance.now();
+          measuring = true;
+          getDatabase.mockReturnValue(probe.db);
+          const result = await readBrandMediaRuns(
+            a.context,
+            a.scope,
+            inspectedStorage,
+            probe.db,
+          ).finally(() => {
+            measuring = false;
+            getDatabase.mockReturnValue(f.db);
+          });
+          report.push({
+            rows: size,
+            statements: statements.length,
+            connections: pids.size,
+            storageReads,
+            ms: performance.now() - start,
+          });
+          expect(result.runs).toHaveLength(size);
+          expect(storageReads).toBe(size);
+          const snapshots = size ? 2 : 1;
+          expect(probe.transactions.length - transactionStart).toBe(snapshots);
+          expect(pids.size).toBeLessThanOrEqual(snapshots);
+          expect(
+            new Set(statements.map(({ connection }) => connection)).size,
+          ).toBe(pids.size);
+          expect(outsideTransaction).toEqual([]);
+          for (const row of result.runs) {
+            expect(row.run.status).toBe('succeeded');
+            expect(row.unavailable).toBe(false);
+            expect(row.deliveries).toEqual([
+              expect.objectContaining({ content: expected.get(row.run.id) }),
+            ]);
+          }
+          if (size !== 1) continue;
+
+          pids.clear();
+          started = 0;
+          concurrent = true;
+          getDatabase.mockReturnValue(probe.db);
+          vi.mocked(runtimeStorage.getStorageAdapter).mockReturnValue(
+            inspectedStorage,
+          );
+          const startedAt = performance.now();
+          const reads = Promise.all(
+            Array.from({ length: 5 }, () =>
+              business.GET(
+                request(a, 'brand-media', undefined, '?view=runs'),
+                params(a.scope.instanceId),
+              ),
+            ),
+          );
+          void reads.catch(() => {});
+          const timeout = async () => {
+            await delay(8000, undefined, { ref: false });
+            throw Error(
+              'Five BrandMedia requests did not complete their transaction gate',
+            );
+          };
+          try {
+            await Promise.race([arrived, reads, timeout()]);
+            expect(started).toBe(5);
+            expect(pids.size).toBe(5);
+            expect(
+              await f.db`select pid from pg_stat_activity where pid=any(${[...pids]}::int[])
+              and state='idle in transaction'`,
+            ).toHaveLength(5);
+            release();
+            const responses = await Promise.race([reads, timeout()]);
+            for (const response of responses) {
+              expect(response.status).toBe(200);
+              expect((await response.json()).runs).toEqual([
+                expect.objectContaining({
+                  unavailable: false,
+                  deliveries: [
+                    expect.objectContaining({
+                      content: [...expected.values()][0],
+                    }),
+                  ],
+                }),
+              ]);
+            }
+            expect(pids.size).toBe(5);
+            console.info(
+              '[brand-media-runs] saturated pool',
+              JSON.stringify({
+                requests: responses.length,
+                connections: pids.size,
+                extraConnectionsPerTransaction: 0,
+                ms: performance.now() - startedAt,
+              }),
+            );
+          } finally {
+            release();
+            getDatabase.mockReturnValue(f.db);
+            vi.mocked(runtimeStorage.getStorageAdapter).mockReturnValue(
+              storage,
+            );
+            concurrent = false;
+          }
+        }
+        probe.expectNoRowLocks();
+        expect(report.slice(1).map(({ statements }) => statements)).toEqual(
+          Array(3).fill(report[1]!.statements),
+        );
+        console.info('[brand-media-runs] sample sizes', JSON.stringify(report));
+
+        // Withdraw one exact object after the first transaction has closed.
+        // The read must retain the other 49 authorized delivery bodies.
+        if (!firstFile) throw Error('Missing recovery file');
+        const withdrawnObject = firstFile.objectId;
+        const withdrawnRun = [...expected.keys()][0];
+        const withWithdrawal: StoragePort = Object.create(inspectedStorage);
+        withWithdrawal.get = async (object) => {
+          const stream = await inspectedStorage.get(object);
+          if (object.id === withdrawnObject)
+            await f.db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${withdrawnObject}`;
+          return stream;
+        };
+        const current = await readBrandMediaRuns(
+          a.context,
+          a.scope,
+          withWithdrawal,
+          probe.db,
+        );
+        expect(
+          current.runs.filter(({ unavailable }) => unavailable),
+        ).toMatchObject([{ run: { id: withdrawnRun }, deliveries: [] }]);
+        expect(
+          current.runs.flatMap(({ deliveries }) => deliveries),
+        ).toHaveLength(49);
+      } finally {
+        await pool.end({ timeout: 1 });
+      }
+    }, 120_000);
+
     it('keeps 3.x ordinary Run prompts, frozen tools and SQL equal across Brand publication states', async () => {
       const a = await actor();
       const database = vi.mocked(client.getDatabase);

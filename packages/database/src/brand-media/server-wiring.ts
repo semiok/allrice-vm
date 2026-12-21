@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   AddEmployeeModuleInputSchema,
   BrandMediaArticleSubmissionSchema,
@@ -45,6 +46,8 @@ import {
   parseReferenceLink,
   type EmployeeFileMentionPin,
   type BrandMediaArticle,
+  type DeliveryFormat,
+  type RunSnapshot,
   type BrandMediaHistoryProof,
   type ContentPrincipal,
   type BrandMediaReadInput,
@@ -77,6 +80,7 @@ import {
   requireEmployeePanelsAccess,
 } from '../employee-panels-access.ts';
 import {
+  readOrdinaryReadyStorageObjects,
   readWorkbenchFilePolicies,
   scienceReceiptSchemaReady,
   workbenchOriginFileAccess,
@@ -119,6 +123,7 @@ import {
 } from './repository.ts';
 import {
   brandMediaAiDeliveryPattern,
+  brandMediaAiDeliveryPrefix,
   brandMediaAiObject,
 } from './account-root.ts';
 import { readBrandMediaSourceDeadline } from './delivery-access.ts';
@@ -145,12 +150,8 @@ import {
   sendChatMessage,
   linkFileToSession,
 } from '../workspace/service.ts';
-import { getRun } from '../execution/queue.ts';
-import {
-  ArtifactReviewError,
-  readArtifact,
-  readArtifactBytes,
-} from '../artifact-review.ts';
+import { readWorkspaceRunSnapshots } from '../execution/queue.ts';
+import { ArtifactReviewError, readArtifactBytes } from '../artifact-review.ts';
 import type { StoragePort } from '@allrice/contracts';
 
 export { BrandMediaError } from './errors.ts';
@@ -327,6 +328,68 @@ export async function assertBrandMediaUpload(
     and (${!image} or media_type in ('image/png','image/jpeg')) ${lock ? tx`for share` : tx``}`;
   if (!uploaded) fail('source_reference_invalid');
 }
+async function readBrandMediaReferences(
+  tx: Tx,
+  context: BrandContentIdentity,
+  principal: ContentPrincipal,
+  scope: BrandMediaScope,
+  referenceIds: string[],
+  lock: boolean,
+  loadWritingMaterial = false,
+) {
+  if (!referenceIds.length)
+    return {
+      readableRefs: new Set<string>(),
+      byRevision: new Map<string, never>(),
+    };
+  const { readableRefs } = await readReferenceHistorySources(
+    tx,
+    context,
+    principal,
+    scope,
+    referenceIds,
+    [],
+    lock,
+  );
+  const physical = await tx<
+    {
+      id: string;
+      source: string;
+      publication: boolean;
+      revision: number;
+      file_name: string;
+      description: string;
+      definition: unknown;
+      digest: string;
+      ownership: unknown;
+      checksum: string;
+      size_bytes: number | string;
+      text_ready: boolean;
+    }[]
+  >`
+    select r.id, s.id as source, s.publication_kind is not null as publication
+      ${
+        loadWritingMaterial
+          ? tx`,r.revision,r.file_name,r.description,r.definition,r.checksum as digest,s.ownership,
+          o.checksum,o.size_bytes,exists(select 1 from allrice_knowledge_processing p
+            where p.revision_id=r.id and p.state='ready') as text_ready`
+          : tx``
+      }
+    from allrice_knowledge_revisions r
+    join allrice_knowledge_sources s on s.id=r.knowledge_source_id
+    join allrice_storage_objects o on o.id=r.file_object_id
+    where r.id=any(${referenceIds}::uuid[]) and s.ownership is not null
+      and (s.publication_kind is null or (
+        o.organization_id=s.organization_id and o.workspace_id=s.workspace_id
+        and exists(select 1 from allrice_workbench_file_policies p
+          where p.reference_source_id=s.id and p.object_id=o.id)
+        and not exists(select 1 from allrice_knowledge_revisions newer
+          where newer.knowledge_source_id=s.id and newer.status='published'
+            and newer.revision>r.revision)))`;
+  const byRevision = new Map(physical.map((source) => [source.id, source]));
+  return { readableRefs, byRevision };
+}
+
 /** Pin current source authority without hydrating the frozen text again.
  * Plain uploads and references use batched core readers. Retained artifact
  * origins still need their version and recursive provenance checks. */
@@ -365,51 +428,15 @@ export async function assertPinnedBrandMediaSources(
   const referenceIds = [...new Set(linked.map(({ revisionId }) => revisionId))];
   const fileIds = [...new Set(files.map(({ file }) => file.objectId))];
   if (referenceIds.length) {
-    const { readableRefs } = await readReferenceHistorySources(
+    const { readableRefs, byRevision } = await readBrandMediaReferences(
       tx,
       context,
       principal,
       scope,
       referenceIds,
-      [],
       lock,
+      loadWritingMaterial,
     );
-    const physical = await tx<
-      {
-        id: string;
-        source: string;
-        publication: boolean;
-        revision: number;
-        file_name: string;
-        description: string;
-        definition: unknown;
-        digest: string;
-        ownership: unknown;
-        checksum: string;
-        size_bytes: number | string;
-        text_ready: boolean;
-      }[]
-    >`
-      select r.id, s.id as source, s.publication_kind is not null as publication
-        ${
-          loadWritingMaterial
-            ? tx`,r.revision,r.file_name,r.description,r.definition,r.checksum as digest,s.ownership,
-            o.checksum,o.size_bytes,exists(select 1 from allrice_knowledge_processing p
-              where p.revision_id=r.id and p.state='ready') as text_ready`
-            : tx``
-        }
-      from allrice_knowledge_revisions r
-      join allrice_knowledge_sources s on s.id=r.knowledge_source_id
-      join allrice_storage_objects o on o.id=r.file_object_id
-      where r.id=any(${referenceIds}::uuid[]) and s.ownership is not null
-        and (s.publication_kind is null or (
-          o.organization_id=s.organization_id and o.workspace_id=s.workspace_id
-          and exists(select 1 from allrice_workbench_file_policies p
-            where p.reference_source_id=s.id and p.object_id=o.id)
-          and not exists(select 1 from allrice_knowledge_revisions newer
-            where newer.knowledge_source_id=s.id and newer.status='published'
-              and newer.revision>r.revision)))`;
-    const byRevision = new Map(physical.map((source) => [source.id, source]));
     for (const { sourceId, revisionId } of linked) {
       const row = byRevision.get(revisionId);
       if (
@@ -1137,6 +1164,7 @@ async function readBrandMediaTopicPins(
   scope: BrandMediaScope,
   ids: readonly string[],
   lock: boolean,
+  predicate?: ReturnType<typeof pageAiTopic>,
 ) {
   if (!ids.length) return new Map<string, never>();
   const rows = await tx<
@@ -1145,6 +1173,7 @@ async function readBrandMediaTopicPins(
     where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
       and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}
       and id=any(${[...new Set(ids)]}::uuid[])
+      ${predicate ? tx`and (${predicate})` : tx``}
     order by id ${lock ? tx`for share nowait` : tx``}`;
   return new Map(
     rows.map(({ id, revision, reference_pins }) => [
@@ -1155,6 +1184,23 @@ async function readBrandMediaTopicPins(
       },
     ]),
   );
+}
+
+async function pinBrandMediaArticles(
+  tx: Tx,
+  scope: BrandMediaScope,
+  ids: readonly string[],
+  predicate?: ReturnType<typeof pageAiArticle>,
+) {
+  if (!ids.length) return new Map<string, never>();
+  const rows = await tx<{ id: string; topic_id: string; revision: number }[]>`
+    select id,topic_id,revision from allrice_brand_media_articles
+    where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+      and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}
+      and id=any(${[...new Set(ids)]}::uuid[])
+      ${predicate ? tx`and (${predicate})` : tx``}
+    order by id for share nowait`;
+  return new Map(rows.map((row) => [row.id, row]));
 }
 
 async function readAuthorizedBrandMedia(
@@ -1415,16 +1461,10 @@ export async function readDEntryBrandMediaForPublication(
   // Every panel pins topics and articles by primary key regardless of its
   // presentation order. A contended pin returns the public retryable result.
   const pinnedTopics = await readBrandMediaTopicPins(tx, scope, topicIds, true);
-  const pinnedArticles = visibleArticles.length
-    ? await tx<{ id: string; revision: number }[]>`
-       select id,revision from allrice_brand_media_articles
-       where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
-         and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}
-         and id=any(${visibleArticles.map(({ id }) => id)}::uuid[])
-       order by id for share nowait`
-    : [];
-  const articleVersions = new Map(
-    pinnedArticles.map(({ id, revision }) => [id, revision]),
+  const pinnedArticles = await pinBrandMediaArticles(
+    tx,
+    scope,
+    visibleArticles.map(({ id }) => id),
   );
   if (
     pinnedTopics.size !== new Set(topicIds).size ||
@@ -1433,7 +1473,8 @@ export async function readDEntryBrandMediaForPublication(
     ) ||
     visibleArticles.some(
       ({ id, revision, topicId }) =>
-        articleVersions.get(id) !== revision ||
+        pinnedArticles.get(id)?.revision !== revision ||
+        pinnedArticles.get(id)?.topic_id !== topicId ||
         pinnedTopics.get(topicId)?.revision !== topicVersions.get(topicId),
     )
   )
@@ -1619,22 +1660,38 @@ export async function publishDEntryBrandMediaBootstrap(
           continue;
         throw error;
       }
-      const article = await readArticle(tx, scope, id, 'share');
-      await tx`select id from allrice_brand_media_topics where id=${article.topicId}
-          and organization_id=${organizationId} and workspace_id=${workspaceId}
-          and owner_id=${personId} and instance_id=${employeeInstanceId} for share`;
-      const topic = await readTopic(tx, scope, article.topicId, false);
-      await assertArticle(tx, context, scope, article);
+      items.push(candidate);
+      // A full first page always permits a further read. Its response never
+      // depends on the existence or authority of an unreturned article.
+      if (items.length === 12) break;
+    }
+    const topics = await readBrandMediaTopicPins(
+      tx,
+      scope,
+      items.map(({ topicId }) => topicId),
+      true,
+    );
+    const articles = await pinBrandMediaArticles(
+      tx,
+      scope,
+      items.map(({ id }) => id),
+    );
+    for (const article of items) {
+      const topic = topics.get(article.topicId);
+      const pinned = articles.get(article.id);
+      if (
+        !topic ||
+        pinned?.revision !== article.revision ||
+        pinned.topic_id !== article.topicId
+      )
+        fail('version_conflict');
+      await assertArticle(tx, context, scope, article, true, topic.references);
       if (article.body) objects.add(article.body.objectId);
       for (const { file } of article.images) objects.add(file.objectId);
       for (const pin of [...article.references, ...topic.references]) {
         if (pin.origin === 'reference') revisions.add(pin.revisionId);
         else objects.add(pin.file.objectId);
       }
-      items.push(article);
-      // A full first page always permits a further read. Its response never
-      // depends on the existence or authority of an unreturned article.
-      if (items.length === 12) break;
     }
     const assertSources = await readBrandMediaSourceDeadline(
       tx,
@@ -2755,23 +2812,18 @@ export async function authorizeAccountBrandMediaHistory(
   if (lock && allowed.length) {
     // Brand writes authorize references before changing a row. Pin the
     // content revisions last, in the same order.
-    const pinnedTopics = topicIds.length
-      ? await tx<{ id: string; revision: number }[]>`
-      select id,revision from allrice_brand_media_topics where ${scopeFilter}
-        and id=any(${topicIds}::uuid[]) and not (${pageAiTopic(tx, scope)})
-      order by id for share nowait`
-      : [];
-    const pinnedArticles = articleIds.length
-      ? await tx<{ id: string; revision: number }[]>`
-      select id,revision from allrice_brand_media_articles where ${scopeFilter}
-        and id=any(${articleIds}::uuid[]) and not (${pageAiArticle(tx, scope)})
-      order by id for share nowait`
-      : [];
-    const currentTopic = new Map(
-      pinnedTopics.map(({ id, revision }) => [id, revision]),
+    const currentTopic = await readBrandMediaTopicPins(
+      tx,
+      scope,
+      topicIds,
+      true,
+      tx`not (${pageAiTopic(tx, scope)})`,
     );
-    const currentArticle = new Map(
-      pinnedArticles.map(({ id, revision }) => [id, revision]),
+    const currentArticle = await pinBrandMediaArticles(
+      tx,
+      scope,
+      articleIds,
+      tx`not (${pageAiArticle(tx, scope)})`,
     );
     for (let i = allowed.length - 1; i >= 0; i--) {
       const proof = allowed[i]!;
@@ -2780,9 +2832,11 @@ export async function authorizeAccountBrandMediaHistory(
         proof.kind === 'topic' ? proof.id : byArticle.get(proof.id)?.topic_id;
       if (
         !topicId ||
-        currentTopic.get(topicId) !== byTopic.get(topicId)?.revision ||
+        currentTopic.get(topicId)?.revision !==
+          byTopic.get(topicId)?.revision ||
         (proof.kind === 'article' &&
-          currentArticle.get(proof.id) !== proof.revision)
+          (currentArticle.get(proof.id)?.revision !== proof.revision ||
+            currentArticle.get(proof.id)?.topic_id !== topicId))
       )
         allowed.splice(i, 1);
     }
@@ -3103,297 +3157,541 @@ export async function readBrandMediaSkill(
     return result;
   });
 }
-/** Cold recovery projects existing Run/artifact facts, including failed/cancelled
- * Runs whose immutable delivery survived a business CAS conflict. */
-async function readBrandMediaImage(
+/** Cold recovery projects only owned Run, version and receipt facts. */
+type BrandMediaRunIdentity = {
+  run: RunSnapshot;
+  sessionId: string;
+  invocation: BrandMediaInvocation;
+};
+
+type BrandMediaRunDelivery = {
+  file: NonNullable<BrandMediaArticle['body']>;
+  object: StorageObject;
+  fileName: string;
+  format: DeliveryFormat;
+  provenanceKind: string | null;
+  provenanceRunId: string | null;
+  deadline: number;
+};
+
+type BrandMediaRunProjection = BrandMediaRunIdentity & {
+  image: {
+    operationId: string | null;
+    status: 'running' | 'succeeded' | 'failed' | 'unknown' | null;
+    file: BrandMediaArticle['body'];
+    fileName: string | null;
+    adoptable: boolean;
+    retryable: boolean;
+  } | null;
+  submission: { articleUpdated: boolean; revision: number | null } | null;
+  deliveries: BrandMediaRunDelivery[];
+  addedCandidates: BrandMediaTopic['candidate'][];
+  unavailable: boolean;
+};
+
+function unavailableBrandMediaRun({
+  run,
+  sessionId,
+  invocation,
+}: BrandMediaRunIdentity): BrandMediaRunProjection & { deliveries: [] } {
+  return {
+    run,
+    sessionId,
+    invocation,
+    image: null,
+    submission: null,
+    deliveries: [],
+    addedCandidates: [],
+    unavailable: true,
+  };
+}
+
+async function readBrandMediaRunFiles(
   tx: Tx,
-  context: BrandContentIdentity,
+  context: RequestContext,
   scope: BrandMediaScope,
-  row: { run_id: string; session_id: string },
-  runStatus: Awaited<ReturnType<typeof getRun>>['status'],
+  principal: ContentPrincipal,
+  pins: BrandMediaTopic['references'],
+  versionIds: string[],
 ) {
-  const [operation] = await tx<
-    {
-      id: string;
-      operation_count: number;
-      status: 'running' | 'succeeded' | 'failed' | 'unknown';
-      result: { modelContent?: string } | null;
-    }[]
-  >`
-    select i.id,i.result,(count(*) over())::integer operation_count,case when i.status='running' and not exists(select 1 from allrice_jobs j
-      where j.run_id=i.run_id and j.status='running' and j.cancel_requested_at is null
-        and j.lease_expires_at>clock_timestamp() and j.timeout_at>clock_timestamp()) then 'unknown' else i.status end status
-    from allrice_image_operations i where i.run_id=${row.run_id} and i.session_id=${row.session_id}
-      and i.organization_id=${scope.organizationId} and i.workspace_id=${scope.workspaceId} and i.owner_id=${scope.ownerId}
-    order by i.created_at,i.id limit 1`;
-  const [output] = operation
-    ? await tx<{ version_id: string }[]>`
-    select version_id from allrice_workbench_artifacts where run_id=${row.run_id}
-      and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId}
-      and request_id=${'image:' + operation.id}`
-    : [];
-  let file: BrandMediaArticle['body'] = null,
-    fileName: string | null = null,
-    adoptable = false;
-  if (output) {
-    const artifact = await readArtifact(
-      tx,
-      context,
-      row.session_id,
-      output.version_id,
+  const refIds = new Set<string>();
+  const pinnedObjects = new Set<string>();
+  for (const pin of pins) {
+    if (pin.origin === 'reference') refIds.add(pin.revisionId);
+    else pinnedObjects.add(pin.file.objectId);
+  }
+  const { readableRefs, byRevision } = await readBrandMediaReferences(
+    tx,
+    context,
+    principal,
+    scope,
+    [...refIds],
+    false,
+  );
+  const versions =
+    versionIds.length || pinnedObjects.size
+      ? await tx<
+          {
+            id: string;
+            object_id: string;
+            session_id: string;
+            file_name: string;
+            format: DeliveryFormat;
+            request_id: string | null;
+            provenance_kind: string | null;
+            provenance_run_id: string | null;
+            readable: boolean;
+          }[]
+        >`
+      select v.id,v.object_id,v.session_id,v.file_name,v.format,a.request_id,
+        a.provenance->>'kind' as provenance_kind,a.provenance->>'runId' as provenance_run_id,
+        (v.platform_test_run_id is null and s.id is not null
+          and coalesce(a.provenance->>'kind','')<>'project_snapshot') as readable
+      from allrice_deliverable_versions v
+      left join allrice_chat_sessions s on s.id=v.session_id
+        and s.organization_id=v.organization_id and s.workspace_id=v.workspace_id and s.owner_id=v.owner_id
+        and coalesce(s.employee_instance_id,s.employee_assignment_id)=${scope.instanceId}
+      left join allrice_workbench_artifacts a on a.version_id=v.id
+        and a.organization_id=v.organization_id and a.workspace_id=v.workspace_id and a.owner_id=v.owner_id
+      where v.organization_id=${scope.organizationId} and v.workspace_id=${scope.workspaceId}
+        and v.owner_id=${scope.ownerId}
+        and (v.id=any(${versionIds}::uuid[]) or v.object_id=any(${[...pinnedObjects]}::uuid[]))`
+      : [];
+  const versionsById = new Map(
+    versions.map((version) => [version.id, version]),
+  );
+  const versionsByObject = new Map(
+    versions.map((version) => [version.object_id, version]),
+  );
+  const objectIds = [
+    ...new Set([...pinnedObjects, ...versionsByObject.keys()]),
+  ];
+  const objects = await readOrdinaryReadyStorageObjects(
+    { organizationId: scope.organizationId, workspaceId: scope.workspaceId },
+    objectIds,
+    tx,
+    'brand-media',
+  );
+  const byObject = new Map(
+    objects
+      .filter(
+        ({ owner_id, immutable }) => owner_id === scope.ownerId && immutable,
+      )
+      .map((row) => [row.id, row]),
+  );
+  const deadlines = new Map<string, number>();
+  const policies = await readWorkbenchFilePolicies(
+    tx,
+    principal,
+    [...byObject.keys()],
+    false,
+    { deadlines, lock: false, workspaceId: scope.workspaceId },
+  );
+  const storedObject = (id: string) => {
+    const row = byObject.get(id);
+    if (!row || policies.get(id)?.canRead === false) return;
+    const deadline = Math.min(
+      row.retention_until?.getTime() ?? Infinity,
+      deadlines.get(id) ?? Infinity,
     );
-    file = {
-      objectId: artifact.object.id,
-      versionId: artifact.id,
-      checksum: artifact.object.checksum,
-    };
-    await assertBrandContentFile(tx, context, scope, file, true, false);
+    if (deadline <= Date.now()) return;
+    return { row, deadline };
+  };
+
+  // A retained account-generated reference can outlive the route that made
+  // it. Its fixed source chain uses the same authorization as file download.
+  // Ordinary Run deliveries never use that account-generated namespace.
+  const accountSources = new Set<string>();
+  for (const id of pinnedObjects) {
+    const version = versionsByObject.get(id);
     if (
-      artifact.version.format !== 'png' ||
-      artifact.provenance.kind !== 'tool_result' ||
-      artifact.provenance.runId !== row.run_id
+      !version?.readable ||
+      !version.request_id?.startsWith(brandMediaAiDeliveryPrefix) ||
+      !storedObject(id)
     )
-      fail('source_reference_invalid');
-    fileName = artifact.version.fileName;
-    let receipt: {
-      objectId?: string;
-      artifactId?: string;
-      checksum?: string;
-    } | null = null;
-    try {
-      receipt = JSON.parse(operation?.result?.modelContent ?? 'null');
-    } catch {
-      /* Incomplete receipt is not a grant. */
-    }
-    if (
-      operation?.status === 'succeeded' &&
-      receipt?.objectId === file.objectId &&
-      receipt.artifactId === file.versionId &&
-      receipt.checksum === file.checksum
-    ) {
-      await assertImages(
-        tx,
-        context,
-        scope,
-        [{ source: 'generated', operationId: operation.id, file }],
-        false,
+      continue;
+    const access = await workbenchOriginFileAccess(context, id, tx);
+    if (access.canRead) accountSources.add(id);
+  }
+
+  return {
+    allows(pin: BrandMediaTopic['references'][number]) {
+      if (pin.origin === 'reference')
+        return (
+          byRevision.get(pin.revisionId)?.source === pin.sourceId &&
+          readableRefs.has(pin.sourceId + ':' + pin.revisionId)
+        );
+      const { file } = pin;
+      const stored = storedObject(file.objectId);
+      if (stored?.row.checksum !== file.checksum) return false;
+      const version = versionsByObject.get(file.objectId);
+      if (pin.origin === 'upload' && stored.row.category !== 'uploads')
+        return false;
+      if (!version) return pin.origin === 'upload';
+      return (
+        version.readable &&
+        (pin.origin !== 'file' || version.id === pin.file.versionId) &&
+        (!version.request_id?.startsWith(brandMediaAiDeliveryPrefix) ||
+          accountSources.has(file.objectId))
       );
-      adoptable = true;
-    }
+    },
+    delivery(
+      versionId: string,
+      sessionId: string,
+    ): BrandMediaRunDelivery | undefined {
+      const version = versionsById.get(versionId);
+      if (
+        !version?.readable ||
+        version.session_id !== sessionId ||
+        version.request_id?.startsWith(brandMediaAiDeliveryPrefix) ||
+        context.workspaceId !== scope.workspaceId
+      )
+        return;
+      const stored = storedObject(version.object_id);
+      if (!stored) return;
+      const object = referenceStorageObject(stored.row);
+      return {
+        file: BrandMediaFileSchema.parse({
+          objectId: object.id,
+          versionId,
+          checksum: object.checksum,
+        }),
+        object: { ...object, key: ObjectKeySchema.parse(object.key) },
+        fileName: version.file_name,
+        format: version.format,
+        provenanceKind: version.provenance_kind,
+        provenanceRunId: version.provenance_run_id,
+        deadline: stored.deadline,
+      };
+    },
+  };
+}
+
+type BrandMediaRunImageRow = {
+  run_id: string;
+  id: string;
+  operation_count: number;
+  status: 'running' | 'succeeded' | 'failed' | 'unknown';
+  result: { modelContent?: string } | null;
+  version_id: string | null;
+};
+
+function projectBrandMediaRunImage(
+  run: RunSnapshot,
+  operation: BrandMediaRunImageRow | undefined,
+  file: BrandMediaRunDelivery | undefined,
+): BrandMediaRunProjection['image'] {
+  let receipt: {
+    objectId?: string;
+    artifactId?: string;
+    checksum?: string;
+  } | null = null;
+  try {
+    receipt = JSON.parse(operation?.result?.modelContent ?? 'null');
+  } catch {
+    // An incomplete receipt leaves the image unadopted.
   }
   return {
     operationId: operation?.id ?? null,
     status: operation?.status ?? null,
-    file,
-    fileName,
-    adoptable,
+    file: file?.file ?? null,
+    fileName: file?.fileName ?? null,
+    adoptable:
+      operation?.status === 'succeeded' &&
+      !!file &&
+      receipt?.objectId === file.file.objectId &&
+      receipt.artifactId === file.file.versionId &&
+      receipt.checksum === file.file.checksum,
     retryable:
-      !output &&
-      (runStatus === 'failed'
+      !file &&
+      (run.status === 'failed'
         ? !operation || operation.status === 'failed'
-        : runStatus === 'succeeded' &&
+        : run.status === 'succeeded' &&
           operation?.status === 'failed' &&
           operation.operation_count === 1),
   };
 }
+
+async function readBrandMediaRunProjections(
+  tx: Tx,
+  context: RequestContext,
+  scope: BrandMediaScope,
+  principal: ContentPrincipal,
+): Promise<BrandMediaRunProjection[]> {
+  const rows = await tx<
+    { run_id: string; session_id: string; execution_snapshot: unknown }[]
+  >`
+    select distinct on (execution_snapshot->'moduleInvocation'->'intent'->>'operation', execution_snapshot->'moduleInvocation'->'intent'->>'articleId')
+      run_id,session_id,execution_snapshot from allrice_employee_runs
+    where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId}
+      and execution_snapshot->'instance'->>'id'=${scope.instanceId}
+      and execution_snapshot->'moduleInvocation'->'module'->'release'=${tx.json(brandMediaRelease)}
+    order by execution_snapshot->'moduleInvocation'->'intent'->>'operation', execution_snapshot->'moduleInvocation'->'intent'->>'articleId', created_at desc,run_id desc`;
+  if (!rows.length) return [];
+  const runIds = rows.map(({ run_id }) => run_id);
+  const runs = await readWorkspaceRunSnapshots(
+    tx,
+    context,
+    scope.workspaceId,
+    runIds,
+  );
+  const identities = rows.map((row) => {
+    const snapshot = EmployeeExecutionSnapshotSchema.parse(
+      row.execution_snapshot,
+    );
+    if (snapshot.schemaVersion !== 2 || !snapshot.moduleInvocation)
+      throw new DataAccessError('authorization_denied');
+    return {
+      run: runs.get(row.run_id)!,
+      sessionId: row.session_id,
+      invocation: snapshot.moduleInvocation,
+    };
+  });
+  const articleIds: string[] = [];
+  const imageRunIds: string[] = [];
+  const deliveryRunIds: string[] = [];
+  const submissionIds: string[] = [];
+  const pins: BrandMediaTopic['references'] = [];
+  for (const {
+    run,
+    invocation: { intent },
+  } of identities) {
+    if (intent.operation !== 'candidates') articleIds.push(intent.articleId);
+    if (intent.operation === 'article')
+      submissionIds.push('brand-media:' + intent.requestId);
+    if (intent.operation === 'image') imageRunIds.push(run.id);
+    else deliveryRunIds.push(run.id);
+    pins.push(...brandMediaIntentReferences(intent));
+  }
+  const articles = articleIds.length
+    ? await tx<{ id: string }[]>`select id from allrice_brand_media_articles
+      where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+        and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}
+        and id=any(${articleIds}::uuid[])`
+    : [];
+  const availableArticles = new Set(articles.map(({ id }) => id));
+  const outputs = deliveryRunIds.length
+    ? await tx<{ run_id: string; version_id: string }[]>`
+      select a.run_id,a.version_id from allrice_workbench_artifacts a
+      join allrice_audit_events e on e.resource_id=a.version_id and e.action='brand.media.delivery'
+      where a.run_id=any(${deliveryRunIds}::uuid[]) and a.organization_id=${scope.organizationId}
+        and a.workspace_id=${scope.workspaceId} and a.owner_id=${scope.ownerId}
+        and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id and e.actor_id=a.owner_id
+        and e.metadata->'module'=${tx.json(brandMediaRelease)}
+      order by a.run_id,e.occurred_at,a.version_id`
+    : [];
+  const images = imageRunIds.length
+    ? await tx<BrandMediaRunImageRow[]>`
+      select distinct on (i.run_id) i.run_id,i.id,i.result,
+        count(*) over(partition by i.run_id)::int as operation_count,
+        case when i.status='running' and not exists(select 1 from allrice_jobs j
+          where j.run_id=i.run_id and j.status='running' and j.cancel_requested_at is null
+            and j.lease_expires_at>clock_timestamp() and j.timeout_at>clock_timestamp()) then 'unknown'
+          else i.status end as status,
+        (select a.version_id from allrice_workbench_artifacts a where a.run_id=i.run_id
+          and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id and a.owner_id=i.owner_id
+          and a.request_id='image:' || i.id::text) as version_id
+      from allrice_image_operations i
+      join allrice_employee_runs er on er.run_id=i.run_id and er.session_id=i.session_id
+        and er.organization_id=i.organization_id and er.workspace_id=i.workspace_id and er.owner_id=i.owner_id
+      where i.run_id=any(${imageRunIds}::uuid[]) and i.organization_id=${scope.organizationId}
+        and i.workspace_id=${scope.workspaceId} and i.owner_id=${scope.ownerId}
+      order by i.run_id,i.created_at,i.id`
+    : [];
+  const receipts = await tx<{ request_id: string; response: unknown }[]>`
+    select request_id,response from allrice_brand_content_requests
+    where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+      and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}
+      and (request_id=any(${submissionIds}::text[]) or
+        (response->>'kind'='topic' and response->'topic'->>'sourceRunId'=any(${runIds}::text[])))
+    order by created_at,request_id`;
+  const receiptByRequest = new Map<string, BrandMediaArticle>();
+  const candidatesByRun = new Map<string, BrandMediaTopic['candidate'][]>();
+  for (const { request_id, response } of receipts) {
+    const parsed = BrandMediaMutationResultSchema.safeParse(response);
+    if (!parsed.success) continue;
+    if (parsed.data.kind === 'article')
+      receiptByRequest.set(request_id, parsed.data.article);
+    if (parsed.data.kind === 'topic' && parsed.data.topic.sourceRunId) {
+      const { sourceRunId, candidate } = parsed.data.topic;
+      const candidates = candidatesByRun.get(sourceRunId) ?? [];
+      candidates.push(candidate);
+      candidatesByRun.set(sourceRunId, candidates);
+    }
+  }
+  const files = await readBrandMediaRunFiles(
+    tx,
+    context,
+    scope,
+    principal,
+    pins,
+    [
+      ...outputs.map(({ version_id }) => version_id),
+      ...images.flatMap(({ version_id }) => (version_id ? [version_id] : [])),
+    ],
+  );
+  const byRun = new Map<string, string[]>();
+  for (const { run_id, version_id } of outputs) {
+    const versions = byRun.get(run_id) ?? [];
+    versions.push(version_id);
+    byRun.set(run_id, versions);
+  }
+  const imageByRun = new Map(images.map((image) => [image.run_id, image]));
+  return identities.map((identity) => {
+    const {
+      run,
+      sessionId,
+      invocation: { intent },
+    } = identity;
+    if (
+      (intent.operation !== 'candidates' &&
+        !availableArticles.has(intent.articleId)) ||
+      !brandMediaIntentReferences(intent).every(files.allows)
+    )
+      return unavailableBrandMediaRun(identity);
+
+    const deliveries: BrandMediaRunDelivery[] = [];
+    for (const versionId of byRun.get(run.id) ?? []) {
+      const delivery = files.delivery(versionId, sessionId);
+      if (!delivery) return unavailableBrandMediaRun(identity);
+      deliveries.push(delivery);
+    }
+    const operation = imageByRun.get(run.id);
+    const imageFile = operation?.version_id
+      ? files.delivery(operation.version_id, sessionId)
+      : undefined;
+    if (
+      operation?.version_id &&
+      (!imageFile ||
+        imageFile.format !== 'png' ||
+        !['image/png', 'image/jpeg', 'image/webp'].includes(
+          imageFile.object.mediaType,
+        ) ||
+        imageFile.provenanceKind !== 'tool_result' ||
+        imageFile.provenanceRunId !== run.id)
+    )
+      return unavailableBrandMediaRun(identity);
+
+    let submission: BrandMediaRunProjection['submission'] = null;
+    if (intent.operation === 'article' && deliveries.length) {
+      const receipt = receiptByRequest.get('brand-media:' + intent.requestId);
+      const articleUpdated =
+        !!receipt &&
+        receipt.id === intent.articleId &&
+        deliveries.some(
+          ({ file }) => file.versionId === receipt.body?.versionId,
+        );
+      submission = {
+        articleUpdated,
+        revision: articleUpdated ? receipt.revision : null,
+      };
+    }
+    return {
+      ...identity,
+      image:
+        intent.operation === 'image'
+          ? projectBrandMediaRunImage(run, operation, imageFile)
+          : null,
+      submission,
+      deliveries,
+      addedCandidates: candidatesByRun.get(run.id) ?? [],
+      unavailable: false,
+    };
+  });
+}
+
 export async function readBrandMediaRuns(
   context: RequestContext,
   raw: unknown,
   storage: StoragePort,
+  db: Db = getDatabase(),
 ) {
   const input = EmployeeModuleScopeSchema.parse(raw);
-  return transaction(
-    getDatabase(),
-    async (tx) => {
-      const scope = await requireBrandContentScope(
-        tx,
-        context,
-        input,
-        false,
-        'user',
-        false,
-      );
-      await requireEmployeeModuleBinding(
-        tx,
-        scope,
-        brandMediaRelease,
-        undefined,
-        false,
-      );
-      const rows = await tx<
-        { run_id: string; session_id: string; execution_snapshot: unknown }[]
-      >`
-      select distinct on (er.execution_snapshot->'moduleInvocation'->'intent'->>'operation', er.execution_snapshot->'moduleInvocation'->'intent'->>'articleId')
-        er.run_id,er.session_id,er.execution_snapshot from allrice_employee_runs er
-      where er.organization_id=${scope.organizationId} and er.workspace_id=${scope.workspaceId} and er.owner_id=${scope.ownerId}
-        and er.execution_snapshot->'instance'->>'id'=${scope.instanceId}
-        and er.execution_snapshot->'moduleInvocation'->'module'->'release'=${tx.json(brandMediaRelease)}
-      order by er.execution_snapshot->'moduleInvocation'->'intent'->>'operation', er.execution_snapshot->'moduleInvocation'->'intent'->>'articleId', er.created_at desc,er.run_id desc`;
-      const results = [];
-      for (const row of rows) {
-        const snapshot = EmployeeExecutionSnapshotSchema.parse(
-          row.execution_snapshot,
-        );
-        if (snapshot.schemaVersion !== 2 || !snapshot.moduleInvocation)
-          throw new DataAccessError('authorization_denied');
-        const native = {
-          run: await getRun(context, scope.workspaceId, row.run_id),
-          sessionId: row.session_id,
-          invocation: snapshot.moduleInvocation,
-        };
-        try {
-          const intent = snapshot.moduleInvocation.intent;
-          if (intent.operation !== 'candidates')
-            await readBrandMediaRecords(tx, scope, {
-              ...input,
-              view: 'article',
-              articleId: intent.articleId,
-            });
-          await assertReferences(
+  const scoped = { ...context, workspaceId: input.workspaceId };
+  const snapshot = (expectedRevision?: number) =>
+    employeeAccessTransaction(
+      db,
+      (tx) =>
+        withContentPrincipalReadSnapshot(tx, scoped, async () => {
+          const scope = await requireBrandContentScope(
+            tx,
+            context,
+            input,
+            false,
+            'user',
+            false,
+          );
+          const binding = await requireEmployeeModuleBinding(
+            tx,
+            scope,
+            brandMediaRelease,
+            expectedRevision,
+            false,
+          );
+          const principal = await readContentPrincipal(scoped, tx);
+          if (!principal) throw new DataAccessError('authorization_denied');
+          const assertLogin = await readBrandMediaLoginDeadline(tx, scoped);
+          const runs = await readBrandMediaRunProjections(
             tx,
             context,
             scope,
-            brandMediaIntentReferences(intent),
-            false,
+            principal,
           );
-          const image =
-            intent.operation === 'image'
-              ? await readBrandMediaImage(
-                  tx,
-                  context,
-                  scope,
-                  row,
-                  native.run.status,
-                )
-              : null;
-          const outputs =
-            intent.operation === 'image'
-              ? []
-              : await tx<
-                  { version_id: string }[]
-                >`select a.version_id from allrice_workbench_artifacts a
-        join allrice_audit_events e on e.resource_id=a.version_id and e.action='brand.media.delivery'
-        where a.run_id=${row.run_id} and a.organization_id=${scope.organizationId} and a.workspace_id=${scope.workspaceId} and a.owner_id=${scope.ownerId}
-          and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id and e.actor_id=a.owner_id
-          and e.metadata->'module'=${tx.json(brandMediaRelease)} order by e.occurred_at,a.version_id`;
-          const deliveries = [];
-          for (const output of outputs) {
-            const artifact = await readArtifact(
-              tx,
-              context,
-              row.session_id,
-              output.version_id,
-            );
-            await holdFileAuthority(
-              tx,
-              context,
-              scope,
-              {
-                objectId: artifact.object.id,
-                versionId: artifact.id,
-                checksum: artifact.object.checksum,
-              },
-              false,
-            );
-            await assertBrandContentFile(
-              tx,
-              context,
-              scope,
-              {
-                objectId: artifact.object.id,
-                versionId: artifact.id,
-                checksum: artifact.object.checksum,
-              },
-              false,
-              false,
-            );
-            const bytes = await readArtifactBytes(storage, artifact.object);
-            deliveries.push({
-              file: {
-                objectId: artifact.object.id,
-                versionId: artifact.id,
-                checksum: artifact.object.checksum,
-              },
-              content: new TextDecoder().decode(bytes),
-              format: artifact.version.format,
-            });
-          }
-          let submission: {
-            articleUpdated: boolean;
-            revision: number | null;
-          } | null = null;
-          if (intent.operation === 'article' && deliveries.length) {
-            const [receipt] = await tx<
-              { response: unknown }[]
-            >`select response from allrice_brand_content_requests
-            where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId}
-              and instance_id=${scope.instanceId} and request_id=${'brand-media:' + intent.requestId}`;
-            const parsed = BrandMediaMutationResultSchema.safeParse(
-              receipt?.response,
-            );
-            const submitted =
-              parsed.success &&
-              parsed.data.kind === 'article' &&
-              parsed.data.article.id === intent.articleId &&
-              deliveries.some(
-                (delivery) =>
-                  delivery.file.versionId ===
-                  (
-                    parsed.data as {
-                      kind: 'article';
-                      article: BrandMediaArticle;
-                    }
-                  ).article.body?.versionId,
-              );
-            submission = {
-              articleUpdated: submitted,
-              revision:
-                submitted && parsed.success && parsed.data.kind === 'article'
-                  ? parsed.data.article.revision
-                  : null,
-            };
-          }
-          const selections = await tx<{ response: unknown }[]>`
-          select response from allrice_brand_content_requests
-          where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId}
-            and instance_id=${scope.instanceId} and response->>'kind'='topic'
-            and response->'topic'->>'sourceRunId'=${row.run_id}`;
-          const addedCandidates = selections.flatMap(({ response }) => {
-            const parsed = BrandMediaMutationResultSchema.safeParse(response);
-            return parsed.success && parsed.data.kind === 'topic'
-              ? [parsed.data.topic.candidate]
-              : [];
-          });
-          results.push({
-            ...native,
-            image,
-            submission,
-            deliveries,
-            addedCandidates,
-            unavailable: false,
-          });
-        } catch (error) {
-          if (!(
-            error instanceof ReferenceRuntimeError ||
-            error instanceof BrandContentError ||
-            error instanceof BrandMediaError ||
-            error instanceof ArtifactReviewError ||
-            (error instanceof DataAccessError &&
-              ['not_found', 'authorization_denied'].includes(error.code))
-          ))
-            throw error;
-          results.push({
-            ...native,
-            image: null,
-            submission: null,
-            deliveries: [],
-            addedCandidates: [],
-            unavailable: true,
-          });
+          return { runs, bindingRevision: binding.revision, assertLogin };
+        }),
+      { mode: 'isolation level repeatable read read only' },
+    );
+
+  try {
+    const selected = await snapshot();
+    const contents = new Map<string, string[] | null>();
+    for (const { run, deliveries } of selected.runs) {
+      if (!deliveries.length) continue;
+      try {
+        const bytes = [];
+        for (const { object } of deliveries) {
+          bytes.push(
+            new TextDecoder().decode(await readArtifactBytes(storage, object)),
+          );
         }
+        contents.set(run.id, bytes);
+      } catch (error) {
+        if (!(error instanceof ArtifactReviewError)) throw error;
+        contents.set(run.id, null);
       }
-      return { runs: results };
-    },
-    true,
-  );
+    }
+    // Every byte is buffered outside the pool. A fresh snapshot rechecks
+    // the same binding, frozen sources and exact versions before disclosure.
+    const current = contents.size
+      ? await snapshot(selected.bindingRevision)
+      : selected;
+    const previous = new Map(selected.runs.map((run) => [run.run.id, run]));
+    const runs = current.runs.map(({ deliveries, ...row }) => {
+      const bytes = contents.get(row.run.id);
+      const planned = previous.get(row.run.id);
+      if (
+        bytes === null ||
+        (deliveries.length &&
+          (!bytes ||
+            !planned ||
+            !isDeepStrictEqual(row.invocation, planned.invocation) ||
+            row.sessionId !== planned.sessionId ||
+            !isDeepStrictEqual(deliveries, planned.deliveries) ||
+            deliveries.some(({ deadline }) => Date.now() >= deadline)))
+      )
+        return unavailableBrandMediaRun(row);
+      return {
+        ...row,
+        deliveries: deliveries.map(({ file, format }, index) => ({
+          file,
+          format,
+          content: bytes![index]!,
+        })),
+      };
+    });
+    current.assertLogin();
+    return { runs };
+  } catch (error) {
+    throwBrandMediaSourceError(error);
+  }
 }
