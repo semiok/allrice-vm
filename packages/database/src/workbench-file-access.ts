@@ -8,7 +8,6 @@ import {
   type WorkbenchFileSharing,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
-import { isDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
 import { readDEntryDerivedFileAuthorities } from './d-entry-file-lineage.ts';
 import { dEntryDerivedExportObject } from './d-entry-file-protection.ts';
 import {
@@ -245,6 +244,9 @@ export async function readDerivedOrigins(
   if (!ids.length) return { allowed: new Map(), denied: new Set() };
   // postgres exposes begin only on its root API. Dedicated transactions have
   // their own marker because their guarded SQL handle exposes queries only.
+  // Load the marker after initialization since caller owners also read files.
+  const { isDedicatedCallerTransaction } =
+    await import('./business-runtime/caller-transaction.ts');
   if (isDedicatedCallerTransaction(sql) || !('begin' in sql))
     return readDEntryDerivedFileAuthorities(
       sql as TransactionSql,
