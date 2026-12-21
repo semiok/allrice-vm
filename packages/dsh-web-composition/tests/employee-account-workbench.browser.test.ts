@@ -13963,7 +13963,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             await skeleton.waitFor();
             page.on('request', recordDraftTeamRead);
-            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
             const before = (await newDraft.getByRole('textbox').boundingBox())!;
             const sendStyle = await newDraft
               .getByRole('button', { name: '发送消息' })
@@ -13985,6 +13984,30 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await expect.poll(() => picker.isEnabled()).toBe(true);
             expect(await picker.innerText()).toMatch(/GPT-6\.2 Sol.*High/);
             const fields = admitted.request().postDataJSON();
+            // Finish the model read before injecting a separate focus refresh.
+            // Keep the guide unresolved and observe the genuine status reply.
+            const focusStatus = page.waitForResponse(
+              (response) => {
+                const request = response.request();
+                if (
+                  response.url() !==
+                    origin + '/api/v1/d-entry/account/status' ||
+                  request.method() !== 'POST'
+                )
+                  return false;
+                const scope = request.postDataJSON();
+                return (
+                  scope.accountId === fields.accountId &&
+                  scope.workspaceId === workspaceId
+                );
+              },
+              { timeout: 15_000 },
+            );
+            void focusStatus.catch(() => {});
+            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+            const refreshed = await focusStatus;
+            expect(refreshed.status()).toBe(200);
+            await refreshed.finished();
             const envelope = JSON.parse(fields.envelope);
             expect(envelope.payload.args.employeeInstanceId).toBe(zero.id);
             envelope.rpcId = randomUUID();
