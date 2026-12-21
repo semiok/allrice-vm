@@ -36,6 +36,7 @@ import { assertRuntimeFixtureDatabase } from '../runtime-fixture-database.ts';
 import {
   accountPgReaderBudget,
   closeDatabase,
+  closeInjectedDatabaseShortReads,
   createDedicatedDatabase,
   getDatabase,
   initializeAccountPgReaders,
@@ -130,6 +131,7 @@ async function pauseStatement(
     keepIdleUpstream = false,
     startupApplication,
     holdStartup,
+    startupConnections = 1,
   }: {
     keepUpstream?: boolean;
     forwardStatement?: boolean;
@@ -140,16 +142,21 @@ async function pauseStatement(
     keepIdleUpstream?: boolean;
     startupApplication?: string;
     holdStartup?: 'tcp' | 'parameters';
+    startupConnections?: number;
   } = {},
 ) {
   const first = deferred<string>();
   const released = deferred();
   const resume = deferred();
   const accepted = vi.fn();
+  const startupApplications: string[] = [];
   const sockets = new Set<Socket>();
+  const pausedUpstreams = new Set<Socket>();
   const closeClientHops = new Set<() => void>();
   const muteUpstreamReplies = new Set<() => void>();
-  let matched = false;
+  let matched = 0;
+  let closedPaused = 0;
+  let closedObservers = 0;
   let firstUpstream: Socket | undefined;
   let selectedUpstream: Socket | undefined;
   const server = createServer((client) => {
@@ -188,16 +195,22 @@ async function pauseStatement(
     muteUpstreamReplies.add(muteReplies);
     client.once('close', () => muteUpstreamReplies.delete(muteReplies));
     const pause = (statement: string) => {
-      matched = true;
+      matched++;
       paused = true;
+      pausedUpstreams.add(upstream);
       if (!replyToHeldStatement) {
         // Keep this hop silent even when PostgreSQL later reaps the upstream.
         muteReplies();
       }
-      client.once('close', () => released.resolve());
-      first.resolve(statement);
+      client.once('close', () => {
+        if (++closedPaused === startupConnections) released.resolve();
+      });
+      if (matched === startupConnections) first.resolve(statement);
     };
-    if ((hideParameterStatus || holdStartup === 'parameters') && !matched) {
+    if (
+      (hideParameterStatus || holdStartup === 'parameters') &&
+      matched < startupConnections
+    ) {
       let replies = Buffer.alloc(0);
       upstream.on('data', (data) => {
         if (paused && holdStartup !== 'parameters') return;
@@ -208,7 +221,7 @@ async function pauseStatement(
           if (replies.length < end) return;
           const frame = replies.subarray(0, end);
           replies = replies.subarray(end);
-          if (selected && !matched && frame[0] === 0x53) {
+          if (selected && matched < startupConnections && frame[0] === 0x53) {
             selectedUpstream = upstream;
             pause('ParameterStatus');
             if (holdStartup === 'parameters') {
@@ -241,13 +254,24 @@ async function pauseStatement(
         const frame = frames.subarray(0, end);
         frames = frames.subarray(end);
         const kind = startup ? 0 : frame[0];
-        if (startup && startupApplication) {
-          selected = frame.includes(
-            Buffer.from(`application_name\0${startupApplication}\0`),
-          );
-          if (selected) selectedUpstream = upstream;
+        if (startup) {
+          const fields = frame.subarray(8).toString().split('\0');
+          const index = fields.indexOf('application_name');
+          const application = index >= 0 ? fields[index + 1]! : '';
+          startupApplications.push(application);
+          if (application === 'allrice-short-read-observer')
+            client.once('close', () => closedObservers++);
+          if (startupApplication) {
+            selected = application === startupApplication;
+            if (selected) selectedUpstream = upstream;
+          }
         }
-        if (startup && holdStartup === 'tcp' && selected && !matched) {
+        if (
+          startup &&
+          holdStartup === 'tcp' &&
+          selected &&
+          matched < startupConnections
+        ) {
           pause('TCP connected');
           void resume.promise.then(() => {
             paused = false;
@@ -265,7 +289,7 @@ async function pauseStatement(
             start,
             frame.indexOf(0, start),
           );
-          if (!matched && matches(statement)) {
+          if (matched < startupConnections && matches(statement)) {
             pause(statement);
             if (holdStatement) {
               frames = Buffer.concat([frame, frames]);
@@ -292,6 +316,13 @@ async function pauseStatement(
   return {
     endpoint,
     accepted,
+    startupApplications,
+    closedObserverCount: () => closedObservers,
+    pausedUpstreamPorts: () =>
+      [...pausedUpstreams].map((socket) => socket.localPort!),
+    retirePausedUpstreams() {
+      for (const socket of pausedUpstreams) socket.destroy();
+    },
     statement: first.promise,
     released: released.promise,
     forwardHeldStatement: () => resume.resolve(),
@@ -1896,7 +1927,10 @@ suite('short reads on real PostgreSQL', () => {
         await expect(
           withDatabaseShortRead(new AbortController().signal, readOnlyProbe),
         ).resolves.toEqual({ ready: 1, mode: 'on' });
-        expect(accepted).toHaveBeenCalledOnce();
+        expect(databaseShortReadCapacity()).toContainEqual(
+          expect.objectContaining({ purpose: 'short-read', unconfirmed: 1 }),
+        );
+        expect(accepted.mock.calls.length).toBeLessThanOrEqual(2);
         if (respondWithTls) expect(clientHello).toHaveBeenCalledWith(0x16);
       } finally {
         const closed = once(server, 'close');
@@ -3538,6 +3572,134 @@ suite('short reads on real PostgreSQL', () => {
     14_000,
   );
 
+  it.each(['injected client', 'Web process without custody'] as const)(
+    'recovers every cancelled startup slot for the %s after its backend leaves',
+    async (mode) => {
+      const url = fixtureUrl();
+      const slotCount = 4;
+      const proxy = await pauseStatement(url, () => false, {
+        startupConnections: slotCount,
+        hideParameterStatus: true,
+        keepUpstream: true,
+      });
+      const admin = postgres(url.href, { max: 1 });
+      const injectedOptions = {
+        max: slotCount,
+        // A custom socket has no recorded frontend port. The observed
+        // backend still has to be identified through the proxy.
+        socket: () =>
+          createConnection(Number(proxy.endpoint.port), '127.0.0.1'),
+      };
+      const source =
+        mode === 'injected client'
+          ? postgres(proxy.endpoint.href, injectedOptions)
+          : undefined;
+      vi.stubEnv('DATABASE_URL', proxy.endpoint.href);
+      vi.stubEnv('ALLRICE_SERVICE_ROLE', 'web');
+      vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_OWNER', undefined);
+      vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_WORKERS', undefined);
+      const caller = new AbortController();
+      const reason = Error('cancel the entire cold startup cohort');
+      const work = vi.fn(readOnlyProbe);
+      const opened = Array.from({ length: slotCount }, () =>
+        withDatabaseShortRead(caller.signal, work, source).catch(
+          (error: unknown) => error,
+        ),
+      );
+      const drain = deferred();
+      const reached = new Set<number>();
+      const replacements: Promise<unknown>[] = [];
+      const replacing = new AbortController();
+      try {
+        await proxy.statement;
+        const ports = proxy.pausedUpstreamPorts();
+        const old = await admin<{ pid: number }[]>`
+          select pid from pg_stat_activity where client_port in ${admin(ports)}
+        `;
+        expect(old).toHaveLength(slotCount);
+        caller.abort(reason);
+        await expect(Promise.all(opened)).resolves.toEqual(
+          Array.from({ length: slotCount }, () => reason),
+        );
+        expect(work).not.toHaveBeenCalled();
+        await proxy.released;
+        await expect(
+          withDatabaseShortRead(replacing.signal, work, source),
+        ).rejects.toMatchObject({
+          code: 'DATABASE_SHORT_READ_CAPACITY_UNAVAILABLE',
+        });
+
+        // The observer must remember the exact backend after the marker
+        // changes, even though the frontend proxy socket has already closed.
+        proxy.queryRetainedUpstream("set application_name = 'renamed_startup'");
+        const pids = old.map(({ pid }) => pid);
+        await vi.waitFor(async () => {
+          await expect(admin`
+            select pid from pg_stat_activity where application_name = 'renamed_startup'
+              and pid in ${admin(pids)}
+          `).resolves.toHaveLength(1);
+        });
+        const observations = proxy.closedObserverCount();
+        await vi.waitFor(
+          async () => {
+            await expect(
+              withDatabaseShortRead(replacing.signal, work, source),
+            ).rejects.toMatchObject({
+              code: 'DATABASE_SHORT_READ_CAPACITY_UNAVAILABLE',
+            });
+            expect(
+              proxy.closedObserverCount() - observations,
+            ).toBeGreaterThanOrEqual(slotCount);
+          },
+          { timeout: 8_000, interval: 100 },
+        );
+        expect(work).not.toHaveBeenCalled();
+
+        proxy.retirePausedUpstreams();
+        for (let slot = 0; slot < slotCount; slot++)
+          replacements.push(
+            vi.waitFor(
+              () =>
+                withDatabaseShortRead(
+                  replacing.signal,
+                  async (tx) => {
+                    await expect(tx`
+                      select pid from pg_stat_activity where pid in ${tx(pids)}
+                    `).resolves.toHaveLength(0);
+                    reached.add(slot);
+                    await drain.promise;
+                    return readOnlyProbe(tx);
+                  },
+                  source,
+                ),
+              { timeout: 10_000, interval: 100 },
+            ),
+          );
+        void Promise.allSettled(replacements);
+        await vi.waitFor(() => expect(reached.size).toBe(slotCount), {
+          timeout: 10_000,
+        });
+        drain.resolve();
+        await expect(Promise.all(replacements)).resolves.toEqual(
+          Array.from({ length: slotCount }, () => ({ ready: 1, mode: 'on' })),
+        );
+      } finally {
+        caller.abort(reason);
+        replacing.abort(reason);
+        drain.resolve();
+        await Promise.allSettled([...opened, ...replacements]);
+        if (source) await closeInjectedDatabaseShortReads(source);
+        else await closeDatabase();
+        await Promise.all([
+          source?.end({ timeout: 2 }),
+          admin.end({ timeout: 2 }),
+          proxy.close(),
+        ]);
+      }
+    },
+    24_000,
+  );
+
   it.each(['startup acknowledgement', 'startup driver timeout', 'late BEGIN'])(
     'keeps the upstream capacity charged after losing %s',
     async (phase) => {
@@ -3571,7 +3733,7 @@ suite('short reads on real PostgreSQL', () => {
           }),
         ]);
         const [old] = await admin<{ pid: number; state: string }[]>`
-          select pid, state from pg_stat_activity where application_name = ${app + '-short-read'}`;
+          select pid, state from pg_stat_activity where client_port = ${proxy.pausedUpstreamPorts()[0]!}`;
         expect(old?.state).toBe('idle');
         const pid = old!.pid;
         if (phase === 'startup driver timeout')
@@ -3610,7 +3772,11 @@ suite('short reads on real PostgreSQL', () => {
             ? 'DATABASE_SHORT_READ_WAIT_TIMEOUT'
             : 'DATABASE_SHORT_READ_CAPACITY_UNAVAILABLE',
         });
-        expect(proxy.accepted).toHaveBeenCalledOnce();
+        expect(
+          proxy.startupApplications.filter((name) =>
+            name.startsWith('allrice-sr-'),
+          ),
+        ).toHaveLength(1);
         if (late)
           await expect(next()).resolves.toEqual({ ready: 1, mode: 'on' });
       } finally {
@@ -3670,7 +3836,11 @@ suite('short reads on real PostgreSQL', () => {
       await ready.promise;
       await delay(100);
       expect(work).toHaveBeenCalledTimes(3);
-      expect(proxy.accepted).toHaveBeenCalledTimes(4);
+      expect(
+        proxy.startupApplications.filter((name) =>
+          name.startsWith('allrice-sr-'),
+        ),
+      ).toHaveLength(4);
     } finally {
       caller.abort(reason);
       reopened.abort(reason);
@@ -3702,7 +3872,11 @@ suite('short reads on real PostgreSQL', () => {
           source,
         ),
       ).resolves.toEqual({ ready: 1, mode: 'on' });
-      expect(proxy.accepted).toHaveBeenCalledTimes(2);
+      expect(
+        proxy.startupApplications.filter((name) =>
+          name.startsWith('allrice-sr-'),
+        ),
+      ).toHaveLength(2);
     } finally {
       await Promise.all([proxy.close(), source.end({ timeout: 2 })]);
     }
@@ -4538,67 +4712,42 @@ suite('short reads on real PostgreSQL', () => {
     }
   }, 12_000);
 
-  it.runIf(process.platform === 'darwin').each([false, true])(
+  it.each([false, true])(
     'initializes custody around four fully fenced general slots and reclaims them, reopening=%s',
-    { tags: ['platform:macos'], timeout: 24_000 },
+    { timeout: 24_000 },
     async (reopen) => {
       const url = fixtureUrl();
       const owner = randomUUID();
       const storage = await mkdtemp(
         join(tmpdir(), 'account-reader-bootstrap-'),
       );
-      vi.stubEnv('DATABASE_URL', url.href);
+      const proxy = await pauseStatement(url, () => false, {
+        startupConnections: 4,
+        hideParameterStatus: true,
+        keepUpstream: true,
+      });
+      vi.stubEnv('DATABASE_URL', proxy.endpoint.href);
       vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
       vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_OWNER', owner);
       vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_WORKERS', owner);
       vi.stubEnv('ALLRICE_STORAGE_ROOT', storage);
-      const unregistered = createConnection({
-        host: url.hostname,
-        port: Number(url.port),
-      });
-      const connected = once(unregistered, 'connect');
-      const rawConnect = Socket.prototype.connect;
       const signal = () => AbortSignal.timeout(6_000);
       const read = vi.fn(readOnlyProbe);
+      const capacity = () =>
+        databaseShortReadCapacity().find(
+          ({ purpose }) => purpose === 'short-read',
+        )?.unconfirmed;
       try {
-        await connected;
-        let hidden = 0;
-        const hide = vi
-          .spyOn(Socket.prototype, 'connect')
-          .mockImplementation(function (this: Socket, ...args: unknown[]) {
-            if (hidden < 4) {
-              hidden++;
-              const emit = this.emit;
-              this.emit = function (
-                event: string | symbol,
-                ...data: unknown[]
-              ) {
-                return (
-                  event === 'data' ||
-                  Reflect.apply(emit, this, [event, ...data])
-                );
-              };
-            }
-            return Reflect.apply(rawConnect, this, args) as Socket;
-          });
-        try {
-          const outcomes = await Promise.allSettled(
-            Array.from({ length: 4 }, () =>
-              withDatabaseShortRead(signal(), read),
-            ),
-          );
-          expect(outcomes.every((result) => result.status === 'rejected')).toBe(
-            true,
-          );
-          expect(hidden).toBe(4);
-        } finally {
-          hide.mockRestore();
-        }
+        const outcomes = await Promise.allSettled(
+          Array.from({ length: 4 }, () =>
+            withDatabaseShortRead(signal(), read),
+          ),
+        );
+        expect(outcomes.every((result) => result.status === 'rejected')).toBe(
+          true,
+        );
         expect(read).not.toHaveBeenCalled();
-        const capacity = () =>
-          databaseShortReadCapacity().find(
-            ({ purpose }) => purpose === 'short-read',
-          )?.unconfirmed;
+        await proxy.released;
         expect(capacity()).toBe(4);
         if (reopen) {
           await closeDatabase();
@@ -4612,17 +4761,20 @@ suite('short reads on real PostgreSQL', () => {
           code: 'DATABASE_SHORT_READ_CAPACITY_UNAVAILABLE',
         });
         expect(capacity()).toBe(4);
-        unregistered.destroy();
-        await expect.poll(capacity, { timeout: 16_000 }).toBe(0);
+        proxy.retirePausedUpstreams();
+        await expect.poll(capacity, { timeout: 10_000 }).toBe(0);
         await expect(withDatabaseShortRead(signal(), read)).resolves.toEqual({
           ready: 1,
           mode: 'on',
         });
         expect(read).toHaveBeenCalledOnce();
       } finally {
-        unregistered.destroy();
-        await closeDatabase();
-        await rm(storage, { recursive: true, force: true });
+        try {
+          await closeDatabase();
+        } finally {
+          await proxy.close();
+          await rm(storage, { recursive: true, force: true });
+        }
       }
     },
   );
