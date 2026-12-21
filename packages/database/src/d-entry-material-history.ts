@@ -29,14 +29,13 @@ type MaterialLocation =
 async function readDerivedMentions(
   tx: TransactionSql,
   scope: { organizationId: string; workspaceId: string; ownerId: string },
-  threadId: string,
-  history: readonly ModelSourceHistoryProof[],
+  pins: readonly {
+    proof: ModelSourceHistoryProof;
+    objectId: string;
+    checksum: string;
+  }[],
   lock: boolean,
 ) {
-  const pins = history.flatMap((proof) => {
-    const mention = readModelDeliverableMention(proof);
-    return mention?.threadId === threadId ? [{ proof, ...mention.pin }] : [];
-  });
   const permitted = new Map<
     string,
     {
@@ -383,6 +382,12 @@ export async function readDEntryMaterialHistory(
       return [];
     }
   });
+  const filePins = history.flatMap((proof) => {
+    const mention = readModelDeliverableMention(proof);
+    return mention?.threadId === threadId ? [{ proof, ...mention.pin }] : [];
+  });
+  if (!locators.length && !filePins.length)
+    return { allows: () => false, derivedFiles: [] };
   const principal = await (lock && readLockedPrincipal
     ? readLockedPrincipal()
     : readContentPrincipal(context, tx, lock));
@@ -394,8 +399,7 @@ export async function readDEntryMaterialHistory(
   const derived = await readDerivedMentions(
     tx,
     { ...scope, workspaceId: scope.workspaceId },
-    threadId,
-    history,
+    filePins,
     lock,
   );
   const references = locators.length
