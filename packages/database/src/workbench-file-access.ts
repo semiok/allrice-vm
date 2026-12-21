@@ -243,13 +243,13 @@ export async function readWorkbenchFilePolicies(
   principal: ContentPrincipal,
   objectIds: readonly string[],
   lock = false,
-  derivedDeadlines?: Map<string, number>,
+  lineageOptions?: { deadlines: Map<string, number>; lock: boolean },
 ) {
   const result = new Map<string, FileAccess>();
   if (!objectIds.length) return result;
   const { dEntryDerivedExportObject } =
     await import('./d-entry-operation-files.ts');
-  if (lock && derivedDeadlines)
+  if (lock && lineageOptions)
     await tx`select s.id from allrice_knowledge_sources s where s.publication_kind is not null and s.id in (
       select p.reference_source_id from unnest(${[...objectIds]}::uuid[]) as requested(id)
       cross join lateral (${selectFilePolicy(tx, tx`requested.id`)}) p
@@ -286,7 +286,7 @@ export async function readWorkbenchFilePolicies(
           personId: principal.userId,
         },
         derivedIds,
-        lock,
+        lineageOptions?.lock ?? lock,
       )
     : undefined;
   const now = Date.now();
@@ -305,7 +305,7 @@ export async function readWorkbenchFilePolicies(
         );
       if (access) result.set(id, access);
       if (deadline !== undefined && (!access || access.canRead))
-        derivedDeadlines?.set(id, deadline);
+        lineageOptions?.deadlines.set(id, deadline);
     }
   }
   return result;

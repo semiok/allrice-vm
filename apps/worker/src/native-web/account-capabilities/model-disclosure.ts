@@ -1590,14 +1590,16 @@ export function installModelDisclosureHistory(
   );
 
   return {
-    relay(input: Session, outputStart?: number) {
+    relay(input: Session, outputStart?: number | { assistantSeq: number }) {
       const session = original(input);
       const settlementSequences =
         outputStart === undefined
           ? undefined
-          : settlementOutputSequences(
-              session.snapshotEvents(outputStart as SessionLogOffset),
-            );
+          : typeof outputStart === 'number'
+            ? settlementOutputSequences(
+                session.snapshotEvents(outputStart as SessionLogOffset),
+              )
+            : [outputStart.assistantSeq];
       return liveIndex(session).relay(settlementSequences);
     },
     record(

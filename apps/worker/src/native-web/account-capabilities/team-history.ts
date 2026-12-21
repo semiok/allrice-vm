@@ -96,7 +96,7 @@ export type AppendAccountHistory = (
 ) => void;
 export type ReadRelayModelDisclosure = (
   sender: Session,
-  outputStart?: number,
+  outputStart?: number | { assistantSeq: number },
 ) => DEntryModelDisclosureProof | undefined;
 
 export function combineAccountHistory(

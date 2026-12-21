@@ -19,6 +19,8 @@ import {
 } from './reference-library.ts';
 import { DataAccessError } from './data.ts';
 import { readDEntryDerivedFileAuthorities } from './d-entry-operation-files.ts';
+import { referenceReadCapabilities } from './reference-image.ts';
+import { readWorkbenchFilePolicies } from './workbench-file-access.ts';
 
 type MaterialPin = Extract<EmployeeFileMentionPin, { kind: 'material' }>;
 type MaterialLocation =
@@ -93,6 +95,7 @@ export async function readReferenceHistorySources(
   refIds: string[],
   files: string[],
   lock: boolean,
+  readKind?: 'quote-original',
 ) {
   const plannedSources = refIds.length
     ? await tx<{ id: string }[]>`
@@ -175,12 +178,13 @@ export async function readReferenceHistorySources(
         order by id for share nowait`;
     }
   }
-  const processing = refIds.length
-    ? await tx<{ revision_id: string; state: string }[]>`
+  const processing =
+    refIds.length && !readKind
+      ? await tx<{ revision_id: string; state: string }[]>`
     select revision_id,state from allrice_knowledge_processing
     where revision_id=any(${refIds}::uuid[]) order by revision_id
     ${lock ? tx`for share nowait` : tx``}`
-    : [];
+      : [];
   const states = new Map(
     processing.map(({ revision_id, state }) => [revision_id, state]),
   );
@@ -197,6 +201,13 @@ export async function readReferenceHistorySources(
           checksum: string;
           size_bytes: number;
           media_type: string;
+          file_name: string;
+          object_id: string;
+          object_key: string;
+          object_owner_id: string;
+          object_workspace_id: string;
+          object_organization_id: string;
+          retention_until: Date | null;
         }[]
       >`
     select r.id,s.id as source_id,exists(select 1
@@ -211,7 +222,9 @@ export async function readReferenceHistorySources(
           select 1 from allrice_workbench_reference_bindings b
           where b.source_id=s.id and b.organization_id=s.organization_id
         )) as bound,
-      r.definition,r.revision,r.checksum as digest,o.checksum,o.size_bytes,o.media_type
+      r.definition,r.revision,r.checksum as digest,r.file_name,o.checksum,o.size_bytes,o.media_type,
+      o.id as object_id,o.object_key,o.owner_id as object_owner_id,o.workspace_id as object_workspace_id,
+      o.organization_id as object_organization_id,o.retention_until
     from allrice_knowledge_revisions r
     join allrice_knowledge_sources s on s.id=r.knowledge_source_id and s.status='active'
     join allrice_storage_objects o on o.id=r.file_object_id and o.state='ready'
@@ -220,6 +233,12 @@ export async function readReferenceHistorySources(
     where r.id=any(${refIds}::uuid[]) and r.status='published'
       and (s.organization_id=${scope.organizationId}
         or (s.publication_kind is null and s.ownership->>'scope'='platform'))
+      ${
+        readKind
+          ? tx`and s.publication_kind is not null and s.organization_id=o.organization_id
+        and s.workspace_id=o.workspace_id and s.ownership is not null`
+          : tx``
+      }
       and (s.legacy_company_asset_id is null or exists(
         select 1 from allrice_company_assets a join allrice_company_asset_publications p
           on p.asset_id=a.id and p.revision_id=r.legacy_company_revision_id
@@ -233,24 +252,35 @@ export async function readReferenceHistorySources(
       ))
     order by s.id,r.id ${lock ? tx`for share of o nowait` : tx``}`
     : [];
-  const currentSources = new Set(
-    (
-      await readDeliverableReferenceRevisions(
-        tx,
-        { ...context, workspaceId: scope.workspaceId },
-        principal,
-        sourceIds,
+  const publishedPolicies = readKind
+    ? await readWorkbenchFilePolicies(tx, principal, [
+        ...new Set(
+          references
+            .filter(({ publication }) => publication)
+            .map(({ object_id }) => object_id),
+        ),
+      ])
+    : undefined;
+  const currentSources = !readKind
+    ? new Set(
+        (
+          await readDeliverableReferenceRevisions(
+            tx,
+            { ...context, workspaceId: scope.workspaceId },
+            principal,
+            sourceIds,
+          )
+        )
+          .filter(({ status }) => status === 'active')
+          .map(({ sourceId }) => sourceId),
       )
-    )
-      .filter(({ status }) => status === 'active')
-      .map(({ sourceId }) => sourceId),
-  );
+    : undefined;
   const referenceById = new Map(references.map((row) => [row.id, row]));
   const readableRefs = new Set(
     references
       .filter(
         (row) =>
-          currentSources.has(row.source_id) &&
+          currentSources?.has(row.source_id) &&
           Object.values(
             projectReferenceReadCapabilities(
               true,
@@ -272,23 +302,45 @@ export async function readReferenceHistorySources(
       const row = referenceById.get(location.revisionId);
       if (
         !row?.publication ||
-        !currentSources.has(row.source_id) ||
         (location.sourceId && row.source_id !== location.sourceId) ||
         ('kind' in location &&
           (row.revision !== location.revision ||
             row.checksum !== location.checksum ||
-            (location.digest && row.digest !== location.digest))) ||
+            (location.digest && row.digest !== location.digest)))
+      )
+        return;
+      if (publishedPolicies) {
+        // Explicit original quotes predate, and do not depend on, indexing.
+        const access = publishedPolicies.get(row.object_id);
+        if (
+          !access?.canRead ||
+          access.policy?.reference_source_id !== row.source_id
+        )
+          return;
+      } else if (!currentSources?.has(row.source_id)) return;
+      const readCapabilities = readKind
+        ? referenceReadCapabilities({
+            publication: true,
+            available: true,
+            textReady: false,
+            quoteOriginal: true,
+            definition: row.definition,
+            checksum: row.checksum,
+            sizeBytes: Number(row.size_bytes),
+          })
+        : projectReferenceReadCapabilities(true, true, {
+            ...row,
+            state: states.get(row.id),
+          });
+      if (
         !supportsEmployeeMaterialMention({
           mediaType: row.media_type,
           sizeBytes: Number(row.size_bytes),
-          readCapabilities: projectReferenceReadCapabilities(true, true, {
-            ...row,
-            state: states.get(row.id),
-          }),
+          readCapabilities,
         })
       )
         return;
-      return row;
+      return { ...row, readCapabilities };
     },
   };
 }

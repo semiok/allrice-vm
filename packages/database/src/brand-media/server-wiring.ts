@@ -2654,7 +2654,17 @@ export async function authorizeAccountBrandMediaHistory(
       .filter((row) => row.platform_test_run_id === null)
       .map((row) => [row.object_id, row]),
   );
-  const policies = await readWorkbenchFilePolicies(tx, principal, files);
+  const derivedDeadlines = new Map<string, number>();
+  const policies = await readWorkbenchFilePolicies(
+    tx,
+    principal,
+    files,
+    false,
+    {
+      deadlines: derivedDeadlines,
+      lock,
+    },
+  );
   const readableFile = (
     file: { objectId: string; checksum: string; versionId?: string },
     upload: boolean,
@@ -2807,9 +2817,22 @@ export async function authorizeAccountBrandMediaHistory(
     sourceFiles,
     sourceRevisions,
   );
+  const lineageDeadlines = new Map<number, number>();
+  for (const { index, id } of sourceFiles) {
+    const deadline = derivedDeadlines.get(id);
+    if (deadline !== undefined)
+      lineageDeadlines.set(
+        index,
+        Math.min(deadline, lineageDeadlines.get(index) ?? Infinity),
+      );
+  }
   const allows = (proof: BrandMediaHistoryProof, now = performance.now()) => {
     const index = indices.get(JSON.stringify(proof));
-    return index !== undefined && now < (deadlines.get(index) ?? Infinity);
+    return (
+      index !== undefined &&
+      now < (deadlines.get(index) ?? Infinity) &&
+      Date.now() < (lineageDeadlines.get(index) ?? Infinity)
+    );
   };
   return {
     allowed,

@@ -23,6 +23,7 @@ import {
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  encodeEmployeeFileMention,
   encodeReferenceShortId,
   vocationalManagedToolNames,
   isTeamReturnVocationalToolName,
@@ -49,6 +50,7 @@ import {
   createSystemMessage,
   createToolResultMessage,
   createUserMessage,
+  LlmAdapter,
   type GenerateOptions,
 } from '@deepseek-ai/dsh-llm';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
@@ -121,7 +123,11 @@ import {
   readAccountToolDisclosure,
   type DisclosureKind,
 } from './account-capabilities/tool-disclosure.js';
-import { observeAccountTeamHistory } from './account-capabilities/team-history.js';
+import {
+  accountTeamToolHistory,
+  observeAccountTeamHistory,
+  type ReadRelayModelDisclosure,
+} from './account-capabilities/team-history.js';
 import {
   projectSkillHistory,
   readSkillHistory,
@@ -3048,6 +3054,265 @@ it('reads Team tool ownership once per prompt and omits unapproved tool definiti
   } finally {
     await h.close();
   }
+});
+
+it('keeps Team list then delegation and later Office export on confirmed derived history', async ({
+  onTestFinished,
+}) => {
+  const { ctx } = await createToolRuntime();
+  onTestFinished(() => ctx.fiber.dispose());
+  await ctx.plugin(SessionStore);
+  await ctx.plugin(LlmRuntime);
+  provideFixtureSessionQuery(ctx);
+  const session = await createFixtureSession(ctx, SessionId(randomUUID()), {});
+  const agent = { id: session.id, session } as Agent;
+  ctx.provide('agents', {
+    get: (id: SessionId) => (id === agent.id ? agent : undefined),
+  } as Context['agents']);
+  const { signal } = new AbortController();
+  const route = { provider: 'fixture', model: 'model' };
+  const append = { surfaceOp: 'append' as const };
+  const encoded = encodeEmployeeFileMention({
+    threadId: randomUUID(),
+    label: 'Confirmed cross-workspace file',
+    pin: {
+      kind: 'deliverable',
+      objectId: randomUUID(),
+      checksum: 'sha256:' + 'b'.repeat(64),
+    },
+  });
+  const proof = { kind: 'quote' as const, encoded, derived: true as const };
+  const digest = 'sha256:' + createHash('sha256').update('').digest('hex');
+  const officeName = 'mcp__allrice__vocational_workspace_export_create';
+  const skillName = 'mcp__allrice__vocational_workspace_skill_read';
+  const execute = vi.fn(async (toolName: string) => toolName + ' receipt');
+  const queuedSource = vi.fn(() => accountTeamToolHistory.getStore()?.source);
+  const makeTool = (name: string) =>
+    defineTool({
+      name,
+      description: name,
+      parameters: { operation: { type: 'string' } },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, text) => [{ type: 'text', text }],
+      },
+      async execute() {
+        if (name === DEntryDelegationToolName) queuedSource();
+        return execute(name);
+      },
+    });
+  const team = makeTool(DEntryDelegationToolName);
+  const office = makeTool(officeName);
+  const skill = makeTool(skillName);
+  for (const tool of [team, office, skill]) ctx.tools.register(tool);
+  const definitions = new Map([[team.name, team]]);
+  const grant = { epoch: randomUUID(), signal, definitions };
+  let committedSeq: number | undefined;
+  const readDisclosure = vi.fn<ReadRelayModelDisclosure>((_sender, anchor) =>
+    typeof anchor === 'object' && anchor.assistantSeq === committedSeq
+      ? { materialHistory: [proof] }
+      : undefined,
+  );
+  let current = true;
+  const prepare = installAccountEmployeeToolGuard(ctx, {
+    admitted: () => new Map(),
+    delegationDepthOf: () => 0,
+    readToolTurn: () => 'human',
+    readCurrent: async () => ({
+      binding: {} as DEntryEmployeeSessionBinding,
+      revoked: signal,
+    }),
+    current: new AsyncLocalStorage(),
+    lifetime: signal,
+    joinContextSections,
+    appendAccountHistory: (sender, receipt) =>
+      appendPluginRecord(sender, accountHistoryRecord, receipt),
+    readMaterialHistory: async () => (current ? [proof] : []),
+    readRelayModelDisclosure: readDisclosure,
+    vocational: {
+      definitions: () => [office, skill],
+      definition: (_agent, name) =>
+        [office, skill].find((tool) => tool.name === name),
+      refresh: async () => true,
+    },
+    antCollab: {
+      definition: (_agent, name) => definitions.get(name),
+      definitions: () => definitions,
+      liveDefinitions: async () => definitions,
+      liveGrant: async () => grant,
+      mountGrant: () => grant,
+      allowsReturnHistory: () => false,
+      isRelay: () => false,
+      restoreAfterReadFailure: async () => false,
+      executeTool: async (_agent, _tool, active, run) => run(active),
+    },
+  })!;
+  function beginTurn(turn: number, text: string) {
+    session.append('turn/start', { turn });
+    const input = createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text }],
+    });
+    session.append('user/message', input, append);
+    return input.id;
+  }
+  async function project(request: GenerateOptions, input: string) {
+    const admission = await prepare(request, undefined, undefined, {
+      signal,
+      personalMemoryInput: input,
+    });
+    const history = await admission?.projectHistory?.(admission.request);
+    const final = history && admission?.finalize?.(history.request);
+    if (!final) throw Error('Missing native model projection');
+    return final;
+  }
+  let activeInput = '';
+  let admitted: Awaited<ReturnType<typeof project>> | undefined;
+  class FixtureModel extends LlmAdapter {
+    async *stream(request: GenerateOptions) {
+      admitted = await project(request, activeInput);
+      yield { type: 'finish', reason: { kind: 'stop' } } as const;
+    }
+  }
+  ctx.llm.registerAdapter([route.provider], new FixtureModel());
+  async function finalize(input: string) {
+    activeInput = input;
+    admitted = undefined;
+    const { tools } = await ctx.systemPrompt.assemble({
+      agent,
+      scope: agent,
+      signal,
+    });
+    for await (const chunk of ctx.llm.stream({
+      ...route,
+      sessionId: session.id,
+      tools,
+      signal,
+      messages: session.deriveMessages(),
+    }))
+      expect(chunk).toMatchObject({ type: 'finish', reason: { kind: 'stop' } });
+    if (!admitted) throw Error('Missing guarded model request');
+    return admitted as Awaited<ReturnType<typeof project>>;
+  }
+  async function step(
+    turn: number,
+    index: number,
+    input: string,
+    name: string,
+    operation: string,
+    bound: boolean,
+  ) {
+    session.append('step/start', { turn, step: index });
+    const final = await finalize(input);
+    expect(final.request.tools?.map(({ name }) => name)).toContain(name);
+    if (turn >= 3 || index > 1)
+      expect(final.request.tools?.map(({ name }) => name)).not.toContain(
+        skillName,
+      );
+    final.recordDispatch();
+    final.recordPersonalMemory?.(
+      digest,
+      final.request.messages,
+      turn === 2 ? [proof] : [],
+    );
+    const callId = ToolCallId(randomUUID());
+    const args = { operation };
+    const committed = session.append(
+      'assistant/message',
+      {
+        turn,
+        step: index,
+        stream: [],
+        message: createAssistantMessage({
+          source: route,
+          content: [
+            {
+              type: 'text',
+              text: turn > 1 ? 'protected file context' : 'prior context',
+            },
+            {
+              type: 'tool-call',
+              name,
+              id: callId,
+              arguments: JSON.stringify(args),
+            },
+          ],
+        }),
+      },
+      append,
+    );
+    committedSeq = bound ? committed.seq : undefined;
+    const result = await executeNativeTool(ctx.tools, {
+      agent,
+      signal,
+      name,
+      arguments: args,
+      callId,
+    });
+    session.append(
+      'tool/result',
+      {
+        turn,
+        step: index,
+        message: createToolResultMessage({
+          callId,
+          isError: result.isError,
+          content: [{ type: 'text', text: 'fixture receipt' }],
+        }),
+      },
+      append,
+    );
+    session.append('step/end', { turn, step: index });
+    return result;
+  }
+
+  const skillInput = beginTurn(1, 'read a Skill resource');
+  expect(await step(1, 1, skillInput, skillName, 'read', false)).toMatchObject({
+    isError: false,
+  });
+  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  const firstInput = beginTurn(2, encoded);
+  expect(await step(2, 1, firstInput, team.name, 'list', false)).toMatchObject({
+    isError: false,
+  });
+  expect(readDisclosure).not.toHaveBeenCalled();
+  expect(
+    await step(2, 2, firstInput, team.name, 'delegate', true),
+  ).toMatchObject({ isError: false });
+  expect(queuedSource).toHaveLastReturnedWith(
+    expect.objectContaining({ derivedFileMentions: [encoded] }),
+  );
+  expect(
+    await step(2, 3, firstInput, team.name, 'delegate', false),
+  ).toMatchObject({ isError: true });
+  session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+  const later = beginTurn(
+    3,
+    'export the same content without selecting the file again',
+  );
+  expect(await step(3, 1, later, office.name, 'create', true)).toMatchObject({
+    isError: false,
+  });
+  expect(readDisclosure).toHaveBeenLastCalledWith(expect.anything(), {
+    assistantSeq: committedSeq,
+  });
+  expect(execute.mock.calls).toEqual([
+    [skillName],
+    [team.name],
+    [team.name],
+    [office.name],
+  ]);
+  current = false;
+  expect((await finalize(later)).request.messages).not.toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        role: 'assistant',
+        content: expect.arrayContaining([
+          { type: 'text', text: 'protected file context' },
+        ]),
+      }),
+    ]),
+  );
 });
 
 it('omits native scheduling schemas for a delegated employee', async () => {

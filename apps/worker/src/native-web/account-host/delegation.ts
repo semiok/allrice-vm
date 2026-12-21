@@ -172,6 +172,7 @@ export function withAccountTeamDelegationAuthority<T>(
     grantEpoch: string;
     preferenceRevision?: number;
     history?: AccountTeamToolHistory;
+    request?: z.infer<typeof DEntryDelegationToolInputSchema>;
   },
   signal: AbortSignal,
   readPreference: ((signal: AbortSignal) => Promise<unknown>) | undefined,
@@ -292,6 +293,12 @@ export function withAccountTeamDelegationAuthority<T>(
       }));
       let derivedProofs: readonly string[] = [];
       if (quotes?.length) {
+        if (input.request?.operation !== 'delegate') throw denied();
+        const delivery = dEntryDelegationDeliveryIds(
+          located.id,
+          input.request.employeeInstanceId,
+          input.request.instructions,
+        );
         const [run] =
           await tx`select id from allrice_runs where id=${located.id}
           and organization_id=${host.organizationId} and workspace_id=${current.binding.workspaceId}
@@ -309,7 +316,7 @@ export function withAccountTeamDelegationAuthority<T>(
           tx,
           current.binding,
           located.id,
-          'team-delegation:' + callId,
+          'team-delegation:' + delivery.operationId,
           sources.derivedFiles,
         );
         if (!derivedProofs.length) throw denied();

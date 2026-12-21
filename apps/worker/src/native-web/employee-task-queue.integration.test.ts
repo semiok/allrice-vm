@@ -21119,8 +21119,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         return { sessionId, agentPreset };
       },
     };
-    const delegate = () =>
-      runAccountTeamDelegation({ host, ...wire.args }, active, {
+    const delegate = (callId = wire.args.callId) =>
+      runAccountTeamDelegation({ host, ...wire.args, callId }, active, {
         receiver: {
           enrollEmployee: async () => f.b.nativeWorkspaceId,
           sessions,
@@ -21138,6 +21138,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const queued = await delegate();
     if (!('delegationId' in queued))
       throw Error('Missing forwarded member receipt');
+    expect(await delegate(randomUUID())).toEqual(queued);
     const member = (await queue.reserve(host))!;
     expect(member.id).toBe(queued.delegationId);
     const dispatch = (await queue.arm(host, member, 'dispatch'))!;

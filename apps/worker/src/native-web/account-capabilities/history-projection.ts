@@ -1,6 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { BrandMediaHistoryProof } from '@allrice/contracts';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import { DEntryDelegationToolName } from '../account-delegation-wire.js';
 import {
   historicalBrandReader,
   historicalBrandSkill,
@@ -148,14 +149,16 @@ export function projectAccountBrandMediaRequest(
     disclosure?: AccountToolDisclosure;
     hideReader?: true;
     blockTransfer?: boolean;
+    allowConfirmedFileTools?: true;
     dropCurrentBrand?: boolean;
     withheldFrames?: ReadonlySet<string>;
   } = {},
 ): GenerateOptions {
   const showReader = allowed && !projection.hideReader;
   const keep = ({ name }: { name: string }) =>
-    (!hideTransferTools || !isVocationalTool(name)) &&
-    (!projection.blockTransfer || !canTransferProtectedReply(name)) &&
+    ((projection.allowConfirmedFileTools && isConfirmedFileTool(name)) ||
+      ((!hideTransferTools || !isVocationalTool(name)) &&
+        (!projection.blockTransfer || !canTransferProtectedReply(name)))) &&
     (!toolNames.includes(name) || (showReader && name === readTool.name));
   const removedUpdates = new Set<string>();
   const revokedCalls = new Set<string>();
@@ -527,6 +530,8 @@ export function accountHistoryDisclosure(request: GenerateOptions) {
   return {
     kinds,
     hasSources: Boolean(receipt?.history.length),
+    confirmedFilesOnly:
+      receipt?.grant === null && confirmedFilesOnly(receipt.history),
     hasReceipt: receipt !== undefined,
     journal: {
       ...(receipt && { brandMediaGrant: receipt }),
@@ -536,6 +541,20 @@ export function accountHistoryDisclosure(request: GenerateOptions) {
         }),
     },
   };
+}
+
+export function isConfirmedFileTool(name: string) {
+  return (
+    name === DEntryDelegationToolName ||
+    name === 'mcp__allrice__vocational_workspace_export_create'
+  );
+}
+
+function confirmedFilesOnly(history: readonly Source[]) {
+  return (
+    history.length > 0 &&
+    history.every((pin) => pin.kind === 'quote' && pin.derived === true)
+  );
 }
 
 /** The model's ordinary history and the native journal have the same IDs.
@@ -688,7 +707,14 @@ export async function projectOfflineAccountHistory(input: {
           },
           -1,
           Boolean(history),
-          { disclosure, blockTransfer: Boolean(history) },
+          {
+            disclosure,
+            blockTransfer: Boolean(history),
+            ...(history &&
+              confirmedFilesOnly(history) && {
+                allowConfirmedFileTools: true as const,
+              }),
+          },
         )
       : memory.request;
   if (disclosure) projectedBrandRequests.add(result);

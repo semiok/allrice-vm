@@ -51,6 +51,7 @@ import {
   readReferenceSelection,
   ReferenceRuntimeError,
 } from './reference-runtime.ts';
+import { readReferenceHistorySources } from './d-entry-material-history.ts';
 import type { EmployeeFileMentionTarget } from './employee-file-mention.ts';
 import { businessDeliverablePredicate } from './workbench-file-personal.ts';
 import {
@@ -920,7 +921,7 @@ async function readDEntryBusinessDeliveryFiles(
     scope.memoryPrincipal,
     rows.map(({ id }) => id),
     true,
-    deadlines,
+    { deadlines, lock: true },
   );
   for (const row of rows) {
     const policy = policies.get(row.id);
@@ -961,11 +962,77 @@ export async function readDEntryBusinessFileMentions(
     ),
   ];
   const deliveries = await readDEntryBusinessDeliveryFiles(tx, scope, ids);
+  const { organizationId, workspaceId, personId } = scope.origin.session;
+  const locations = targets.map((target) => {
+    if (target.kind === 'deliverable') return;
+    const location = target.kind === 'material-link' ? target.location : target;
+    if (
+      'organizationId' in location &&
+      location.organizationId &&
+      location.organizationId !== organizationId
+    )
+      return;
+    return location;
+  });
+  const revisions = [
+    ...new Set(
+      locations.flatMap((location) => (location ? [location.revisionId] : [])),
+    ),
+  ];
+  const materials = revisions.length
+    ? await readReferenceHistorySources(
+        tx,
+        scope.principal,
+        scope.memoryPrincipal,
+        { organizationId, workspaceId, ownerId: personId },
+        revisions,
+        [],
+        true,
+        'quote-original',
+      )
+    : undefined;
   const files: (DEntryBusinessReference | null)[] = [];
-  for (const target of targets) {
+  for (const [index, target] of targets.entries()) {
     signal.throwIfAborted();
     if (target.kind !== 'deliverable') {
-      files.push(await readDEntryBusinessMaterialMention(tx, scope, target));
+      const location = locations[index];
+      const row = location && materials?.material(location);
+      if (!row) {
+        if (!location || target.kind === 'material-link') {
+          files.push(null);
+          continue;
+        }
+        throw new ReferenceRuntimeError();
+      }
+      files.push({
+        pin:
+          target.kind === 'material'
+            ? target
+            : {
+                kind: 'material',
+                sourceId: row.source_id,
+                revisionId: row.id,
+                revision: row.revision,
+                checksum: row.checksum,
+                digest: row.digest,
+              },
+        fileName: row.file_name,
+        object: StorageObjectSchema.parse({
+          id: row.object_id,
+          organizationId: row.object_organization_id,
+          workspaceId: row.object_workspace_id,
+          ownerId: row.object_owner_id,
+          key: row.object_key,
+          mediaType: row.media_type,
+          sizeBytes: Number(row.size_bytes),
+          checksum: row.checksum,
+          retentionUntil: row.retention_until?.toISOString() ?? null,
+          immutable: true,
+          deletedAt: null,
+        }),
+        archive: row.readCapabilities.archive,
+        image: row.readCapabilities.image,
+      });
       continue;
     }
     const file = deliveries.get(target.objectId);
@@ -983,63 +1050,6 @@ export async function readDEntryBusinessFileMentions(
     });
   }
   return files;
-}
-
-async function readDEntryBusinessMaterialMention(
-  tx: TransactionSql,
-  scope: DEntryBusinessScope,
-  target: Exclude<EmployeeFileMentionTarget, { kind: 'deliverable' }>,
-): Promise<DEntryBusinessReference | null> {
-  const location = target.kind === 'material-link' ? target.location : target;
-  if (
-    'organizationId' in location &&
-    location.organizationId &&
-    location.organizationId !== scope.origin.session.organizationId
-  )
-    return null;
-  try {
-    const file = await readDEntryBusinessReference(
-      tx,
-      scope,
-      location.revisionId,
-    );
-    const exact = file.selection;
-    if (
-      (location.sourceId && location.sourceId !== exact.sourceId) ||
-      (target.kind === 'material' &&
-        (target.revision !== exact.revision ||
-          target.checksum !== exact.checksum ||
-          (target.digest && target.digest !== exact.digest)))
-    )
-      return deny();
-    const pin: EmployeeFileMentionPin =
-      target.kind === 'material'
-        ? target
-        : {
-            kind: 'material',
-            sourceId: exact.sourceId,
-            revisionId: exact.revisionId,
-            revision: exact.revision,
-            checksum: exact.checksum,
-            digest: exact.digest,
-          };
-    return {
-      pin,
-      object: file.object,
-      fileName: exact.fileName,
-      archive: file.readCapabilities.archive,
-      image: file.readCapabilities.image,
-    };
-  } catch (error) {
-    if (
-      target.kind === 'material-link' &&
-      (error instanceof ReferenceRuntimeError ||
-        (error instanceof DataAccessError &&
-          error.code === 'authorization_denied'))
-    )
-      return null;
-    throw error;
-  }
 }
 
 class ScheduleRetirementSuperseded extends Error {

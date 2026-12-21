@@ -362,14 +362,14 @@ export function readAccountToolDisclosure(
     {
       restricted: boolean;
       brandDataTool?: string;
-      independentData?: boolean;
+      independentData?: 'skill-resource' | 'other';
       memory?: boolean;
       fileHistory?: boolean;
     }
   >();
   const repeated = new Map<string, boolean>();
   const brandDataCalls = new Map<string, string>();
-  const independentCalls = new Set<string>();
+  const independentCalls = new Map<string, 'skill-resource' | 'other'>();
   type CompactionProjection = {
     anchor: number;
     compactionId: string;
@@ -400,6 +400,8 @@ export function readAccountToolDisclosure(
   let hasUnprovenFileInput = false;
   let scheduledInput = false;
   let hasIndependentData = false;
+  let hasOtherIndependentData = false;
+  let hasCurrentIndependentData = false;
   let firstInput = true;
   const hide = (id: string, sequence: number) => {
     hidden.add(id);
@@ -545,6 +547,7 @@ export function readAccountToolDisclosure(
         unprovenBrandData = false;
         hasUnprovenFileInput = false;
         scheduledInput = false;
+        hasCurrentIndependentData = false;
         step = undefined;
         calls.clear();
         brandDataCalls.clear();
@@ -773,6 +776,11 @@ export function readAccountToolDisclosure(
           for (const pin of frame.history)
             sources.set(brandMediaHistoryKey(pin), pin);
           frameHistory = [...sources.values()];
+          // The Skill journal independently authorizes earlier resource reads
+          // and their descendants. Other vocational data still taints replay.
+          const confirmedFilesOnly =
+            frameHistory.length > 0 &&
+            frameHistory.every((pin) => pin.kind === 'quote' && pin.derived);
           brandFrames.set(id, {
             ...frame,
             history: frameHistory,
@@ -780,7 +788,10 @@ export function readAccountToolDisclosure(
             ...((unprovenSource ||
               (!frame.branded &&
                 frameHistory.length > 0 &&
-                hasIndependentData)) && {
+                hasIndependentData &&
+                (hasOtherIndependentData ||
+                  hasCurrentIndependentData ||
+                  !confirmedFilesOnly))) && {
               unproven: true as const,
             }),
           });
@@ -840,7 +851,12 @@ export function readAccountToolDisclosure(
           if (brandMedia?.dataTools.includes(block.name))
             brandDataCalls.set(block.id, block.name);
           if (brandMedia && requiresHumanAccountInput(block.name))
-            independentCalls.add(block.id);
+            independentCalls.set(
+              block.id,
+              block.name === 'mcp__allrice__vocational_workspace_skill_read'
+                ? 'skill-resource'
+                : 'other',
+            );
         }
         afterRestrictedCall =
           derived || withheldBrandFrame || (restricted && !projected);
@@ -880,7 +896,7 @@ export function readAccountToolDisclosure(
         } = previous ?? {
           restricted: calls.get(toolCallId) ?? afterRestrictedCall,
           brandDataTool: brandDataCalls.get(toolCallId),
-          independentData: independentCalls.has(toolCallId),
+          independentData: independentCalls.get(toolCallId),
           memory: afterMemoryFrame,
           fileHistory: afterFileHistory,
         };
@@ -896,7 +912,11 @@ export function readAccountToolDisclosure(
         if (restricted) hide(id, event.seq);
         // Earlier memory and vocational results can remain model input or
         // be restated in later assistant text. Brand proof cannot regrant them.
-        if (independentData && !isError) hasIndependentData = true;
+        if (independentData && !isError) {
+          hasIndependentData = true;
+          if (independentData === 'other') hasOtherIndependentData = true;
+          hasCurrentIndependentData = true;
+        }
         if (brandDataTool && !isError) {
           const records =
             brandDataTool === brandMedia?.readTool

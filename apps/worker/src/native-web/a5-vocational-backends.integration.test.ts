@@ -49,11 +49,13 @@ import {
   hasUnfinishedDEntryHostToolOperations,
   listDEntryNativeRunCandidates,
   listWorkbenchArtifacts,
+  lockDEntryModelDisclosure,
   manageOfficialVocationalSkill,
   markStorageReady,
   publishCapturedDEntryDelivery,
   publishDEntryReconciliationExport,
   publishDEntryAccountOutput,
+  publishReference,
   publishDEntryVocationalInputs,
   projectServicePreviewTarget,
   readActiveOfficialSkills,
@@ -5259,6 +5261,144 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           output.objectId,
           child.objectId,
         ]);
+        const materialStorage = new LocalStorageAdapter(storageRoot);
+        const materials = [];
+        for (const name of ['context', 'related']) {
+          materials.push(
+            await publishReference(
+              f.context,
+              {
+                origin: 'upload',
+                workspaceId,
+                requestId: randomUUID(),
+                audience: { scope: 'personal', departmentIds: [] },
+                purpose: '',
+                fileName: name + '.txt',
+                mediaType: 'text/plain',
+                contentBase64: Buffer.from(name).toString('base64'),
+              },
+              materialStorage,
+            ),
+          );
+        }
+        const [firstMaterial, secondMaterial] = materials;
+        if (!firstMaterial || !secondMaterial)
+          throw Error('Missing published materials');
+        const mixed = await withDEntryBusinessAuthority(
+          { address: f.a, host, source: { kind: 'human', context: f.context } },
+          signal,
+          async (scope, tx, active) => {
+            const links = materials.map(({ sourceId, revisionId }) => ({
+              kind: 'material-link' as const,
+              location: { sourceId, revisionId },
+            }));
+            const previousDebug = db.options.debug;
+            let statements = 0;
+            const connections = new Set<number>();
+            db.options.debug = (connection) => {
+              statements++;
+              connections.add(connection);
+            };
+            try {
+              const one = await readDEntryBusinessFileMentions(
+                tx,
+                scope,
+                [links[0]!, pins[0]!],
+                active,
+              );
+              const budget = statements;
+              statements = 0;
+              const two = await readDEntryBusinessFileMentions(
+                tx,
+                scope,
+                [links[0]!, pins[0]!, links[1]!],
+                active,
+              );
+              expect(statements).toBe(budget);
+              expect(connections.size).toBe(1);
+              expect(one).toEqual(two.slice(0, 2));
+              console.info(
+                'Delegated and material model quotes PG statements for 2/3:',
+                [budget, statements],
+              );
+              const optional = await readDEntryBusinessFileMentions(
+                tx,
+                scope,
+                [
+                  {
+                    kind: 'material-link',
+                    location: { ...links[0]!.location, sourceId: randomUUID() },
+                  },
+                ],
+                active,
+              );
+              expect(optional).toEqual([null]);
+              return two;
+            } finally {
+              db.options.debug = previousDebug;
+            }
+          },
+        );
+        expect(mixed.map((file) => file?.pin)).toEqual([
+          expect.objectContaining({
+            kind: 'material',
+            revisionId: firstMaterial.revisionId,
+          }),
+          pins[0],
+          expect.objectContaining({
+            kind: 'material',
+            revisionId: secondMaterial.revisionId,
+          }),
+        ]);
+
+        const fresh = await createSession(personId);
+        const publisher = await authenticateSession(fresh.token, {
+          organizationId,
+          workspaceId,
+        });
+        const [issuingLogin] = await db<{ expires_at: Date }[]>`
+          select expires_at from allrice_sessions where id=${f.context.sessionId!}`;
+        if (!brand || !publisher?.sessionId || !issuingLogin)
+          throw Error('Missing Brand Media publication authority');
+        const deadline = new Date(Date.now() + 120_000);
+        await db`update allrice_sessions set expires_at=${deadline} where id=${f.context.sessionId!}`;
+        try {
+          await db.begin(async (tx) => {
+            const check = await lockDEntryModelDisclosure(
+              tx,
+              host,
+              publisher.sessionId!,
+              f.a,
+              {
+                sourceNativeSessionId: f.a.nativeSessionId,
+                proofs: [
+                  {
+                    brandMedia: {
+                      rootNativeSessionId: f.a.nativeSessionId,
+                      grant: brand,
+                      sources: [{ kind: 'quote', encoded: quote.encoded }],
+                    },
+                  },
+                  {},
+                ],
+              },
+              signal,
+              Infinity,
+            );
+            expect(check()).toEqual([true, true]);
+            const clock = vi
+              .spyOn(Date, 'now')
+              .mockReturnValue(deadline.getTime());
+            try {
+              expect(check()).toEqual([false, true]);
+            } finally {
+              clock.mockRestore();
+            }
+          });
+        } finally {
+          await db`update allrice_sessions set expires_at=${issuingLogin.expires_at} where id=${f.context.sessionId!}`;
+          await revokeSession(fresh.token);
+        }
         const previewBefore = await preview(reference.id);
         const deliver = vi.fn();
         const put = LocalStorageAdapter.prototype.put;

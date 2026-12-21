@@ -115,6 +115,7 @@ export {
 
 import {
   accountHistoryDisclosure,
+  isConfirmedFileTool,
   projectOfflineAccountHistory,
   withoutHumanAccountTools,
   type ReadMaterialHistory,
@@ -484,11 +485,14 @@ export function installAccountEmployeeToolGuard(
       : null;
   }
   const protectedSourceDispatches = new WeakMap<AbortSignal, Agent>();
-  const hasProtectedContext = (agent: Agent, signal: AbortSignal) =>
-    protectedSourceDispatches.get(signal) === agent ||
+  const confirmedFileDispatches = new WeakMap<AbortSignal, Agent>();
+  const hasCapabilityProtection = (agent: Agent, signal: AbortSignal) =>
     capabilities.some((capability) =>
       capability.protectsContext(agent, signal),
     );
+  const hasProtectedContext = (agent: Agent, signal: AbortSignal) =>
+    protectedSourceDispatches.get(signal) === agent ||
+    hasCapabilityProtection(agent, signal);
   function noteGuardDenial(exec: ToolExecution) {
     const { agent, name, signal } = exec;
     if (requiresHumanAccountInput(name) || guardedTool(exec)) {
@@ -957,7 +961,7 @@ export function installAccountEmployeeToolGuard(
       ctx.effect(() => () => teamChildren.clear());
     }
   }
-  if (readToolLease || options.skillLoads) {
+  if (readToolLease || options.skillLoads || options.readRelayModelDisclosure) {
     ctx.on(
       'session/event',
       (session, event) => {
@@ -1771,9 +1775,13 @@ export function installAccountEmployeeToolGuard(
     const previous = exec.signal;
     const assistant = assistants.get(access.agent.session);
     const committed = committedAssistant(exec, assistant);
+    const fileTransfer =
+      confirmedFileDispatches.get(previous) === access.agent &&
+      isConfirmedFileTool(exec.name);
     if (
       ((isAccountAntCollabTool(exec.name) || isSubagentTool(exec.name)) &&
-        hasProtectedContext(access.agent, previous)) ||
+        hasProtectedContext(access.agent, previous) &&
+        (!fileTransfer || hasCapabilityProtection(access.agent, previous))) ||
       (canTransferProtectedReply(exec.name) &&
         (protectedSourceDispatches.get(previous) === access.agent ||
           capabilities.some((capability) =>
@@ -1782,7 +1790,8 @@ export function installAccountEmployeeToolGuard(
       (requiresHumanAccountInput(exec.name) &&
         options.vocational?.definition(access.agent, exec.name) ===
           access.definition &&
-        protectedSourceDispatches.get(previous) === access.agent)
+        protectedSourceDispatches.get(previous) === access.agent &&
+        !fileTransfer)
     ) {
       failures?.noteDenied(exec);
       throw Error(unavailable);
@@ -1843,10 +1852,50 @@ export function installAccountEmployeeToolGuard(
     });
     try {
       const shell = exec.name === 'bash';
+      // A kept tool schema alone is insufficient. Bind writes to the source
+      // proof on the committed assistant message that actually owns the call.
+      const readCommittedDisclosure = () => {
+        const reader = options.readRelayModelDisclosure;
+        if (!reader && !fileTransfer) return;
+        const event =
+          committed &&
+          access.agent.session
+            .snapshotEvents()
+            .findLast(
+              (entry) =>
+                entry.type === 'assistant/message' &&
+                entry.data.message.id === committed.id,
+            );
+        if (!event) throw Error(unavailable);
+        const proof = reader?.(access.agent.session, {
+          assistantSeq: event.seq,
+        });
+        if (
+          proof?.unconfirmed ||
+          (fileTransfer &&
+            (proof?.brandMedia ||
+              proof?.materialHistory?.some(
+                (pin) => pin.kind !== 'quote' || !pin.derived,
+              ) ||
+              (!proof?.returnFileProofIds?.length &&
+                !proof?.materialHistory?.length)))
+        )
+          throw Error(unavailable);
+        return proof;
+      };
+      if (fileTransfer && !access.ant) readCommittedDisclosure();
       const dispatchTeamTool = async (admitted: AbortSignal) => {
         exec.signal = admitted;
-        if (!readTeamHistory || exec.name !== DEntryDelegationToolName)
-          return dispatch();
+        if (exec.name !== DEntryDelegationToolName) return dispatch();
+        const args = exec.arguments;
+        const writing =
+          args &&
+          typeof args === 'object' &&
+          'operation' in args &&
+          args.operation === 'delegate';
+        if (!readTeamHistory && fileTransfer && writing)
+          throw Error(unavailable);
+        if (!readTeamHistory) return dispatch();
         const journal = await readTeamHistory(
           access.agent.id,
           access.agent.session,
@@ -1854,31 +1903,7 @@ export function installAccountEmployeeToolGuard(
         );
         const source = journal.message(assistant?.id);
         if (source === false) throw Error(unavailable);
-        // Read the disclosure of the committed assistant that owns this
-        // call. The Team journal alone does not include file provenance.
-        const args = exec.arguments;
-        const readDisclosure = options.readRelayModelDisclosure;
-        const writing =
-          args &&
-          typeof args === 'object' &&
-          'operation' in args &&
-          args.operation === 'delegate';
-        const assistantRecord =
-          readDisclosure && committed && writing
-            ? access.agent.session
-                .snapshotEvents()
-                .findLast(
-                  (event) =>
-                    event.type === 'assistant/message' &&
-                    event.data.message.id === committed.id,
-                )
-            : undefined;
-        if (writing && readDisclosure && !assistantRecord)
-          throw Error(unavailable);
-        const disclosure = assistantRecord
-          ? readDisclosure?.(access.agent.session, assistantRecord.seq)
-          : undefined;
-        if (disclosure?.unconfirmed) throw Error(unavailable);
+        const disclosure = writing ? readCommittedDisclosure() : undefined;
         const fileProofs = disclosure?.returnFileProofIds;
         const derivedFileMentions = disclosure?.materialHistory?.flatMap(
           (pin) => (pin.kind === 'quote' && pin.derived ? [pin.encoded] : []),
@@ -2326,7 +2351,10 @@ export function installAccountEmployeeToolGuard(
         event.type === 'user/message' &&
         isRetainedSessionReference(event.data.source),
     );
-    if (request.signal) protectedSourceDispatches.delete(request.signal);
+    if (request.signal) {
+      protectedSourceDispatches.delete(request.signal);
+      confirmedFileDispatches.delete(request.signal);
+    }
     const projectHistory =
       input && join
         ? async (outgoing: GenerateOptions) => {
@@ -3010,6 +3038,12 @@ export function installAccountEmployeeToolGuard(
       projectHistory,
       finalize(final: GenerateOptions) {
         const disclosure = accountHistoryDisclosure(final);
+        const fileTransfersAllowed = Boolean(
+          agent &&
+          request.signal &&
+          disclosure.confirmedFilesOnly &&
+          !hasCapabilityProtection(agent, request.signal),
+        );
         let appendPersonalMemory:
           | ((
               digest: string | undefined,
@@ -3022,7 +3056,8 @@ export function installAccountEmployeeToolGuard(
           (hasProtectedContext(agent, request.signal) || disclosure.hasSources)
         ) {
           const keep = ({ name }: ToolSchema) =>
-            !isAccountAntCollabTool(name) && !isSubagentTool(name);
+            (fileTransfersAllowed && isConfirmedFileTool(name)) ||
+            (!isAccountAntCollabTool(name) && !isSubagentTool(name));
           final = {
             ...final,
             ...(final.tools && { tools: final.tools.filter(keep) }),
@@ -3290,6 +3325,8 @@ export function installAccountEmployeeToolGuard(
             if (request.signal && !request.purpose) {
               if (agent && disclosure.hasSources)
                 protectedSourceDispatches.set(request.signal, agent);
+              if (agent && fileTransfersAllowed)
+                confirmedFileDispatches.set(request.signal, agent);
               if (active && finalTeam?.length)
                 offeredTeamTools.set(request.signal, {
                   ...active,
