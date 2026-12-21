@@ -88,6 +88,7 @@ import {
   type DEntryAccountPublicationSource,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
+import * as modelGateway from '../../model-gateway/src/index';
 import { preparePersonNativeWebRoster } from '../../database/src/employees/native-web-roster';
 import { publishBrandMediaReference } from '../../../apps/worker/test/account-brand-media-reference.fixture';
 import { fixtureSkillPageAuthority } from '../../../apps/worker/test/account-skill-page.fixture';
@@ -7803,6 +7804,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             url.searchParams.get('operation') === 'bootstrap';
           const brandThread = (request: PlaywrightRequest) =>
             new URL(request.url()).searchParams.get('threadId');
+          const brandAiWriteGates: boolean[] = [];
+          const createModelGateway = modelGateway.createModelGateway;
+          const observeWriteGate = vi
+            .spyOn(modelGateway, 'createModelGateway')
+            .mockImplementation((options) =>
+              createModelGateway({
+                ...options,
+                authority: {
+                  ...options.authority,
+                  requiresCompleteModelRequest(call) {
+                    const required =
+                      options.authority.requiresCompleteModelRequest?.(call) ??
+                      false;
+                    if (call.native.brandMediaAi)
+                      brandAiWriteGates.push(required);
+                    return required;
+                  },
+                },
+              }),
+            );
           await exerciseAccountBrandMedia({
             page,
             editor: editor(roots[1]!),
@@ -10421,19 +10442,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 binding: { revision: binding.revision + 1 },
               });
             },
-          }).catch(async (cause: unknown) => {
-            throw Error(
-              JSON.stringify({
-                browser: browser?.version(),
-                lastBrandCheckpoint,
-                ui: await page.locator('body').ariaSnapshot(),
-                exchanges,
-                consoleErrors,
-                errors,
-              }),
-              { cause },
-            );
-          });
+          })
+            .catch(async (cause: unknown) => {
+              throw Error(
+                JSON.stringify({
+                  browser: browser?.version(),
+                  lastBrandCheckpoint,
+                  ui: await page.locator('body').ariaSnapshot(),
+                  exchanges,
+                  consoleErrors,
+                  errors,
+                }),
+                { cause },
+              );
+            })
+            .finally(() => observeWriteGate.mockRestore());
+          expect(brandAiWriteGates.length).toBeGreaterThan(0);
+          expect(brandAiWriteGates).not.toContain(false);
           await aiRunner.close();
           brandAi = undefined;
           await enterprise.revoke();

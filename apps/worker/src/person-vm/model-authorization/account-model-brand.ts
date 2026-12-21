@@ -82,6 +82,7 @@ export async function prepareBrandModelPolicy(input: {
     isolated,
     nativeFlags: { brandMediaAi: isolated },
     locksOnRead: isolated,
+    requiresCompleteModelRequest: true,
     async assertCurrent(
       tx: BusinessTransaction,
       active: AbortSignal,

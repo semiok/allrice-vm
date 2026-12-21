@@ -261,7 +261,13 @@ async function runBrandHistoryTurn(input: {
       await fixture.owner.createRootFor(context, { sessionId }, signal),
     ).toMatchObject({ ok: true, value: { sessionId } });
     const continuationReply = '第 1 篇是 ' + input.privateTitle;
-    async function runTurn(text: string, selectBrand: boolean) {
+    async function runTurn(
+      text: string,
+      scenario: 'brand' | 'combined' | 'continuation',
+    ) {
+      const selectBrand = scenario === 'combined';
+      const probe = scenario === 'brand';
+      const writeGates: boolean[] = [];
       const requestId = randomUUID();
       const request = {
         sessionId,
@@ -308,6 +314,16 @@ async function runBrandHistoryTurn(input: {
         .mockImplementation((options) =>
           makeGateway({
             ...options,
+            authority: {
+              ...options.authority,
+              requiresCompleteModelRequest(call) {
+                const required =
+                  options.authority.requiresCompleteModelRequest!(call);
+                if (call.native.attemptKind === 'assistant')
+                  writeGates.push(required);
+                return required;
+              },
+            },
             prepareReferences(...args) {
               if (!prepare)
                 throw Error('The native file source is not installed');
@@ -327,6 +343,13 @@ async function runBrandHistoryTurn(input: {
           origin,
           signal,
           verifyWireInput(text, tools) {
+            if (probe) {
+              expect(text).not.toContain(input.material.text);
+              expect(tools).toContainEqual(
+                expect.objectContaining({ name: toolName }),
+              );
+              return;
+            }
             const memory = [
               'mcp__allrice__memory_read',
               'mcp__allrice__memory_remember',
@@ -353,6 +376,11 @@ async function runBrandHistoryTurn(input: {
           },
           async *stream(_call, request) {
             const round = rounds++;
+            if (probe) {
+              yield { type: 'text-delta', index: 0, text: '收到。' };
+              yield { type: 'finish', reason: { kind: 'stop' } };
+              return;
+            }
             if (!selectBrand) {
               expect(JSON.stringify(request.messages)).toContain(derivedReply);
               expect(request.messages).toContainEqual(
@@ -458,6 +486,7 @@ async function runBrandHistoryTurn(input: {
         await expect(ack.settled).resolves.toBe('ended');
         expect(errors).toEqual([]);
         expect(rounds).toBe(selectBrand ? 2 : 1);
+        expect(writeGates).toEqual(Array<boolean>(rounds).fill(true));
         await model.finish();
         expect(
           await queue.terminal(
@@ -473,8 +502,12 @@ async function runBrandHistoryTurn(input: {
       }
       return issue;
     }
-    await runTurn(prompt, true);
-    const issue = await runTurn('1', false);
+    await runTurn(
+      `${brandMediaConversationSelector}\n打开品牌工作台。`,
+      'brand',
+    );
+    await runTurn(prompt, 'combined');
+    const issue = await runTurn('1', 'continuation');
     const pageIssue = {
       ...issue,
       scopeId: randomUUID(),

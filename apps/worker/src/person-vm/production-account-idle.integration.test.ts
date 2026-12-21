@@ -815,6 +815,9 @@ suite('production account idle ownership', () => {
                 );
                 expect(authorized.scheduledOnly).toBe(path === 'schedule');
                 expect(authorized.toolDelegation).toBe(path === 'team');
+                expect(authorized.requiresCompleteModelRequest).toBe(
+                  brandInput !== undefined,
+                );
                 const reference = randomBytes(32).toString('base64url');
                 modelWrites.set(reference, async (write) => {
                   const publish = async () => {

@@ -1841,7 +1841,9 @@ export function createProductionAccountModel(
           }
         : undefined,
       ...capability?.nativeFlags,
-      requiresCompleteModelRequest: protectMaterialHistory,
+      requiresCompleteModelRequest: Boolean(
+        protectMaterialHistory || capability?.requiresCompleteModelRequest,
+      ),
       session,
       root: root.binding,
       rootNativeSessionId: root.binding.nativeSessionId,
