@@ -8,7 +8,7 @@ import {
 import type { Sql, TransactionSql } from 'postgres';
 import { readCurrentPersonVmWakeEmployee } from './capabilities/person-vm-scheduled-wake.ts';
 import { getDatabase } from './core/client.ts';
-import { DataAccessError } from './data.ts';
+import { DataAccessError } from './data-access-error.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { EmployeeAccessBusyError } from './employees/employee-access-cancellation.ts';
 

@@ -122,6 +122,7 @@ import { accountDirectoryRequest } from './account-workspace-sidebar.js';
 
 import {
   catalogEventSession,
+  catalogSessions,
   ids,
   jobListArgs,
   jsonRows,
@@ -4061,11 +4062,20 @@ export function createProductionAccountCarrier(
                               !teamPublication &&
                               !checked?.resource.parentNativeSessionId
                             ) {
-                              const titles = follow
-                                ? [snapshotTitleTarget(value)].filter(
-                                    (id) => id !== undefined,
-                                  )
-                                : controlTitleTargets(value);
+                              let titles: string[];
+                              if (follow) {
+                                const title = snapshotTitleTarget(value);
+                                titles = title === undefined ? [] : [title];
+                              } else {
+                                // Redacted baseline titles still wake a fresh
+                                // title read for the permitted native roots.
+                                const visibleIds = new Set(
+                                  catalogSessions(endpoint, value),
+                                );
+                                titles = controlTitleTargets(item.value).filter(
+                                  (id) => visibleIds.has(id),
+                                );
+                              }
                               if (titles.length)
                                 queueTitles(titleReader, titles, titleJoins);
                             }

@@ -33,7 +33,7 @@ import {
   type EmployeePersonaSourceMaterial,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
-import { DataAccessError } from '../data.ts';
+import { DataAccessError } from '../data-access-error.ts';
 import {
   readContentPrincipal,
   usesContentPrincipalReadSnapshot,

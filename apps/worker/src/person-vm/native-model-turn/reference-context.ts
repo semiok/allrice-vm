@@ -2,7 +2,14 @@ import { createLinkedAbortSignal } from '@allrice/person-vm';
 import type { BusinessTransaction } from '../production-dentry-business.js';
 import { LocalStorageAdapter } from '@allrice/storage';
 import type { createProductionFileMentionContext } from './file-mentions.js';
-import { vocationalManagedTools } from '@allrice/contracts';
+import {
+  readModelDeliverableMention,
+  vocationalManagedTools,
+} from '@allrice/contracts';
+import {
+  ModelGatewayError,
+  type PreparedModelReferences,
+} from '@allrice/model-gateway';
 import {
   publishDEntryVocationalInputs,
   lockDEntryVocationalInputSkills,
@@ -19,6 +26,20 @@ type PrepareReferences = NonNullable<
     ReturnType<ProductionNativeModelExecution['attach']>
   >['prepareReferences']
 >;
+
+export function bindMaterialReferenceLogins(
+  prepared: PreparedModelReferences | undefined,
+  materialLoginIds: readonly string[] | undefined,
+) {
+  if (
+    !materialLoginIds?.length &&
+    prepared?.materialHistory?.some(readModelDeliverableMention)
+  )
+    throw new ModelGatewayError('AUTHORIZATION_DENIED');
+  if (prepared?.materialHistory !== undefined && materialLoginIds?.length)
+    return { ...prepared, materialLoginIds };
+  return prepared;
+}
 
 export function createTurnReferenceContext(dependencies: {
   calls: ReadonlyMap<string, NativeTurnCall>;

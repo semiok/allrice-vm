@@ -8,6 +8,8 @@ import {
   type WorkbenchFileSharing,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
+import { readDEntryDerivedFileAuthorities } from './d-entry-file-lineage.ts';
+import { dEntryDerivedExportObject } from './d-entry-file-protection.ts';
 import {
   brandMediaAiDeliveryPattern,
   brandMediaAiObject,
@@ -105,14 +107,14 @@ export interface WorkbenchFilePolicy {
 function selectFilePolicy(
   sql: FilePolicyDatabase,
   objectId: string | Fragment,
-  lock: 'share' | 'update' | false = false,
+  lock: 'share' | 'share-nowait' | 'update' | false = false,
 ) {
   return sql`select p.* from allrice_workbench_file_policies p
     where p.object_id=${objectId}
       or p.series_id in (select d.series_id from allrice_deliverable_versions d where d.object_id=${objectId})
       or p.reference_source_id in (select r.knowledge_source_id from allrice_knowledge_revisions r where r.file_object_id=${objectId})
     order by p.object_id limit 1
-    ${lock === 'update' ? sql`for update` : lock === 'share' ? sql`for share` : sql``}`;
+    ${lock === 'update' ? sql`for update` : lock === 'share-nowait' ? sql`for share nowait` : lock === 'share' ? sql`for share` : sql``}`;
 }
 
 export async function readWorkbenchFilePolicy(
@@ -223,9 +225,8 @@ export async function readDerivedOrigins(
   },
   ids: readonly string[],
   lock: boolean,
-) {
-  const { readDEntryDerivedFileAuthorities } =
-    await import('./d-entry-operation-files.ts');
+): ReturnType<typeof readDEntryDerivedFileAuthorities> {
+  if (!ids.length) return { allowed: new Map(), denied: new Set() };
   // Stay on the caller's snapshot and lock scope when one is already held.
   return 'savepoint' in sql
     ? readDEntryDerivedFileAuthorities(sql, scope, ids, lock)
@@ -243,18 +244,39 @@ export async function readWorkbenchFilePolicies(
   principal: ContentPrincipal,
   objectIds: readonly string[],
   lock = false,
-  lineageOptions?: { deadlines: Map<string, number>; lock: boolean },
+  lineageOptions?: {
+    deadlines: Map<string, number>;
+    lock: boolean;
+    workspaceId?: string;
+  },
 ) {
   const result = new Map<string, FileAccess>();
   if (!objectIds.length) return result;
-  const { dEntryDerivedExportObject } =
-    await import('./d-entry-operation-files.ts');
+  const requestedIds = [...objectIds].sort();
+  const requested = lineageOptions?.workspaceId
+    ? tx`select o.id from allrice_storage_objects o
+        where o.id=any(${requestedIds}::uuid[]) and o.organization_id=${principal.organizationId}
+          and o.workspace_id=${lineageOptions.workspaceId} and o.owner_id=${principal.userId}`
+    : tx`select id from unnest(${requestedIds}::uuid[]) as wanted(id)`;
   if (lock && lineageOptions)
     await tx`select s.id from allrice_knowledge_sources s where s.publication_kind is not null and s.id in (
-      select p.reference_source_id from unnest(${[...objectIds]}::uuid[]) as requested(id)
+      select p.reference_source_id from (${requested}) requested
       cross join lateral (${selectFilePolicy(tx, tx`requested.id`)}) p
       where s.organization_id=p.organization_id
     ) order by s.id for share of s nowait`;
+  const policyLock = lock ? (lineageOptions ? 'share-nowait' : 'share') : false;
+  const policies =
+    policyLock === 'share-nowait'
+      ? tx`with candidates as materialized (
+        select requested.id,p.object_id
+        from (${requested}) requested
+        cross join lateral (${selectFilePolicy(tx, tx`requested.id`)}) p
+      ), pinned as materialized (
+        select p.* from allrice_workbench_file_policies p
+        where p.object_id in (select object_id from candidates)
+        order by p.object_id for share of p nowait
+      )`
+      : tx``;
   const rows = await tx<
     {
       id: string;
@@ -264,11 +286,16 @@ export async function readWorkbenchFilePolicies(
       derived: boolean;
     }[]
   >`
+    ${policies}
     select requested.id, to_jsonb(p) as policy, s.status as publication_status,
       coalesce(departments.items, '[]'::jsonb) as departments,
       ${dEntryDerivedExportObject(tx, tx`requested.id`)} as derived
-    from unnest(${[...objectIds].sort()}::uuid[]) as requested(id)
-    left join lateral (${selectFilePolicy(tx, tx`requested.id`, lock ? 'share' : false)}) p on true
+    from (${requested}) requested
+    ${
+      policyLock === 'share-nowait'
+        ? tx`left join candidates c on c.id=requested.id left join pinned p on p.object_id=c.object_id`
+        : tx`left join lateral (${selectFilePolicy(tx, tx`requested.id`, policyLock)}) p on true`
+    }
     left join allrice_knowledge_sources s on s.id=p.reference_source_id
       and s.organization_id=p.organization_id and s.publication_kind is not null
     left join lateral (
@@ -320,16 +347,20 @@ function selectOriginReference(
     where r.file_object_id=${objectId} and s.ownership is not null limit 1`;
 }
 
+type OriginFileAccess = {
+  canRead: boolean;
+  canMaintain: boolean;
+  derivedDeadline?: number;
+};
+
 /** Evaluate the original immutable file, never the snapshot creator's role. */
 export async function workbenchOriginFileAccess(
   context: ContentIdentity,
   originObjectId: string,
   sql: FilePolicyDatabase,
   lockForWrite = false,
-) {
+): Promise<OriginFileAccess> {
   if (lockForWrite) await readContentPrincipal(context, sql, true);
-  const { dEntryDerivedExportObject } =
-    await import('./d-entry-operation-files.ts');
   // Read policy/identity locks before storage locks throughout this module.
   const current = await workbenchFileAccess(
     context,
@@ -380,8 +411,9 @@ export async function workbenchOriginFileAccess(
       [origin.id],
       lockForWrite,
     );
-    return (allowed.get(origin.id)?.deadline ?? -Infinity) > Date.now()
-      ? access
+    const derivedDeadline = allowed.get(origin.id)?.deadline ?? -Infinity;
+    return derivedDeadline > Date.now()
+      ? { ...access, derivedDeadline }
       : denied;
   };
   if (origin.brand_media) {

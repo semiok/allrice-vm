@@ -898,6 +898,14 @@ async function readDEntryBusinessDeliveryFiles(
   >();
   if (!ids.length) return sources;
   const { session } = scope.origin;
+  const deadlines = new Map<string, number>();
+  const policies = await readWorkbenchFilePolicies(
+    tx,
+    scope.memoryPrincipal,
+    ids,
+    true,
+    { deadlines, lock: true, workspaceId: session.workspaceId },
+  );
   const rows = await tx<(StorageObjectRow & { file_name: string })[]>`
     with selected as materialized (
       select distinct on (v.object_id) v.id from allrice_deliverable_versions v
@@ -915,14 +923,6 @@ async function readDEntryBusinessDeliveryFiles(
       and a.workspace_id=dv.workspace_id and a.owner_id=dv.owner_id
     where ${businessDeliverablePredicate(tx)}
     order by o.id,dv.id for share of s,dv,o nowait`;
-  const deadlines = new Map<string, number>();
-  const policies = await readWorkbenchFilePolicies(
-    tx,
-    scope.memoryPrincipal,
-    rows.map(({ id }) => id),
-    true,
-    { deadlines, lock: true },
-  );
   for (const row of rows) {
     const policy = policies.get(row.id);
     if (policy && !policy.canRead) continue;

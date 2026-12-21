@@ -26,12 +26,15 @@ import {
   addEmployeeInstanceModule,
   authenticateSession,
   authorizeDEntryAccountPreviewTransaction,
-  authorizeDEntryDerivedDownload,
   assertDEntryAccountHostWriter,
   assertDEntryNativeDeliveryRun,
   closeDEntryAuthorityFeeds,
   cloudStableId,
   createChatSession,
+  getStoredFileForDownload,
+  linkWorkspaceFileToSession,
+  listWorkspaceFiles,
+  listDeliverableVersions,
   createDEntryAccountHostStore,
   createDEntryBrowserRun,
   createDEntryCloudOperation,
@@ -4764,13 +4767,41 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           });
         const badge = () => readWorkbenchDeliverableIds(f.context, workspaceId);
         expect(
-          await authorizeDEntryDerivedDownload(
-            f.context,
-            output.objectId,
-            signal,
-          ),
-        ).toBe(true);
+          await getStoredFileForDownload(f.context, output.objectId),
+        ).toMatchObject({
+          derived: true,
+        });
         expect((await file()).object).toMatchObject({ id: output.objectId });
+        const legacyFiles = () => listWorkspaceFiles(f.context, workspaceId);
+        const legacyVersions = () =>
+          listDeliverableVersions({
+            context: f.context,
+            workspaceId,
+            objectId: output.objectId,
+          });
+        expect(await legacyFiles()).toContainEqual(
+          expect.objectContaining({ id: output.objectId }),
+        );
+        expect(await legacyVersions()).toContainEqual(
+          expect.objectContaining({ objectId: output.objectId }),
+        );
+        const legacy = await createChatSession(
+          f.context,
+          {
+            workspaceId,
+            employeeInstanceId: f.a.employeeInstanceId,
+            title: '旧工作区挂接边界',
+          },
+          { executionGeneration: '3.x' },
+        );
+        await expect(
+          linkWorkspaceFileToSession({
+            context: f.context,
+            workspaceId,
+            sessionId: legacy.id,
+            objectId: output.objectId,
+          }),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
         expect((await portalPreview()).object.id).toBe(output.objectId);
         expect((await directoryEntry()).files).toMatchObject([
           { objectId: output.objectId },
@@ -4780,7 +4811,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         expect(sent).toHaveBeenCalledTimes(1);
         await db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${output.objectId}`;
         await expect(
-          authorizeDEntryDerivedDownload(f.context, output.objectId, signal),
+          getStoredFileForDownload(f.context, output.objectId),
         ).rejects.toMatchObject({ code: 'not_found' });
         await expect(mention(sent)).rejects.toMatchObject({
           code: 'not_found',
@@ -4858,9 +4889,15 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         expect(finalWrite).not.toHaveBeenCalled();
         await checkWithdrawn();
         await expect(
-          authorizeDEntryDerivedDownload(f.context, output.objectId, signal),
-        ).rejects.toMatchObject({ code: 'not_found' });
+          getStoredFileForDownload(f.context, output.objectId),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
         await expect(file()).rejects.toMatchObject({ code: 'not_found' });
+        expect(await legacyFiles()).not.toContainEqual(
+          expect.objectContaining({ id: output.objectId }),
+        );
+        await expect(legacyVersions()).rejects.toMatchObject({
+          code: 'not_found',
+        });
         await expect(portalPreview()).rejects.toMatchObject({
           code: 'not_found',
         });
@@ -5170,12 +5207,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           checksum: string;
         };
         expect(
-          await authorizeDEntryDerivedDownload(
-            f.context,
-            output.objectId,
-            signal,
-          ),
-        ).toBe(true);
+          await getStoredFileForDownload(f.context, output.objectId),
+        ).toMatchObject({
+          derived: true,
+        });
         const threadId = f.a.threadId;
         const quote = {
           kind: 'quote' as const,
@@ -5235,12 +5270,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           checksum: string;
         };
         expect(
-          await authorizeDEntryDerivedDownload(
-            f.context,
-            child.objectId,
-            signal,
-          ),
-        ).toBe(true);
+          await getStoredFileForDownload(f.context, child.objectId),
+        ).toMatchObject({
+          derived: true,
+        });
         const pins = [output, child].map(({ objectId, checksum }) => ({
           kind: 'deliverable' as const,
           objectId,
@@ -5437,14 +5470,14 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         ).rejects.toMatchObject({ code: 'authorization_denied' });
         expect(deliver).not.toHaveBeenCalled();
         await expect(
-          authorizeDEntryDerivedDownload(f.context, output.objectId, signal),
-        ).rejects.toMatchObject({ code: 'not_found' });
+          getStoredFileForDownload(f.context, output.objectId),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
         await expect(
           getWorkbenchArtifact(f.context, threadId, output.versionId, db),
         ).rejects.toMatchObject({ code: 'artifact_not_found' });
         await expect(
-          authorizeDEntryDerivedDownload(f.context, child.objectId, signal),
-        ).rejects.toMatchObject({ code: 'not_found' });
+          getStoredFileForDownload(f.context, child.objectId),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
         expect(
           (await list()).artifacts.map(({ version }) => version.id),
         ).not.toContain(output.versionId);

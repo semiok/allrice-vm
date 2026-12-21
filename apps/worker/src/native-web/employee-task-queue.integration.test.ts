@@ -2449,6 +2449,53 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       'No material was read because the shared link is unavailable';
     reply(5, 1, unavailableText);
     expect(await projectWeb(snapshot())).toContain(unavailableText);
+    session.append('step/end', { turn: 5, step: 1 });
+    session.append('turn/end', { turn: 5, reason: { kind: 'completed' } });
+
+    const derivedFile = encodeEmployeeFileMention({
+      threadId: f.a.threadId,
+      label: 'Office document',
+      pin: {
+        kind: 'deliverable',
+        objectId: randomUUID(),
+        checksum: 'sha256:' + 'a'.repeat(64),
+      },
+    });
+    for (const [offset, kind] of (['schedule', 'steer'] as const).entries()) {
+      const turn = 6 + offset;
+      session.append('turn/start', { turn });
+      session.append('step/start', { turn, step: 1 });
+      if (kind === 'steer') {
+        reply(turn, 1, 'An independent answer before a steer');
+        session.append('step/end', { turn, step: 1 });
+        session.append('step/start', { turn, step: 2 });
+      }
+      const scheduled = kind === 'schedule';
+      session.append(
+        'user/message',
+        createUserMessage({
+          source: { kind: scheduled ? 'schedule' : 'user' } as Parameters<
+            typeof createUserMessage
+          >[0]['source'],
+          content: [
+            {
+              type: 'text',
+              text: scheduled
+                ? 'Scheduled reminders\nCurrent batch\nreminders_json: ' +
+                  JSON.stringify([{ reminder_prompt: derivedFile }])
+                : derivedFile,
+            },
+          ],
+        }),
+        { surfaceOp: 'append' },
+      );
+      const step = scheduled ? 1 : 2;
+      const privateText = 'Protected unconfirmed Office output ' + kind;
+      reply(turn, step, privateText);
+      expect(await projectWeb(snapshot())).not.toContain(privateText);
+      session.append('step/end', { turn, step });
+      session.append('turn/end', { turn, reason: { kind: 'completed' } });
+    }
   });
 
   it('batches 0, 1, 8 and 50 material source pins and serializes withdrawal against their transaction', async (test) => {

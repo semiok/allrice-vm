@@ -22,7 +22,7 @@ import {
   publishDEntryBrandMediaBootstrap,
 } from './brand-media/server-wiring.ts';
 import { getDatabase } from './core/client.ts';
-import { DataAccessError } from './data.ts';
+import { DataAccessError } from './data-access-error.ts';
 import { DEntryA2WriteFrozenError } from './d-entry-a2-write-revocation.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import {
@@ -57,8 +57,10 @@ import { readEmployeeMaterialsSciencePackAuthority } from './science-citation-ga
 import { ScienceReviewBoardError } from './science-review-board-error.ts';
 import { readDEntryTeamAccess } from './team-task-plugin.ts';
 import { lockDEntryModelDisclosure } from './d-entry-team-history.ts';
-import { requireDEntryDelegatedArtifacts } from './team-task/delegated-artifacts.ts';
-import { pinDEntryReturnFileProofValidity } from './d-entry-operation-files.ts';
+import {
+  requireDEntryDelegatedArtifacts,
+  readDEntryReturnFileProofBatch,
+} from './d-entry-file-lineage.ts';
 
 export const accountPublicationHeader = 'x-allrice-account-publication';
 export const accountInjectedRelayHeader = 'x-allrice-injected-account-relay';
@@ -1476,8 +1478,8 @@ export async function publishDEntryAccountOutput(
         for (const { deadline } of artifacts)
           delegatedExpiresAt = Math.min(delegatedExpiresAt, deadline);
       }
-      for (const source of sources) {
-        if (!source.returnFileProofIds) continue;
+      const fileProofRequests = sources.flatMap((source) => {
+        if (!source.returnFileProofIds) return [];
         if (
           !owner ||
           !source.threadId ||
@@ -1485,23 +1487,36 @@ export async function publishDEntryAccountOutput(
           delegation !== 'status'
         )
           return deny();
-        const { proofs } = await pinDEntryReturnFileProofValidity(
-          tx,
+        return [
           {
-            organizationId,
-            personId,
-            vmId: owner.vmId,
-            workspaceId: source.delegationWorkspaceId ?? workspaceId,
-            employeeInstanceId: source.employeeInstanceId,
-            threadId: source.threadId,
-            nativeSessionId: source.nativeSessionId,
-            parentNativeSessionId: null,
+            root: {
+              organizationId,
+              personId,
+              vmId: owner.vmId,
+              workspaceId: source.delegationWorkspaceId ?? workspaceId,
+              employeeInstanceId: source.employeeInstanceId,
+              threadId: source.threadId,
+              nativeSessionId: source.nativeSessionId,
+              parentNativeSessionId: null,
+            },
+            ids: [...new Set(source.returnFileProofIds)],
           },
-          source.returnFileProofIds,
-          deny,
+        ];
+      });
+      if (fileProofRequests.length) {
+        const proofs = await readDEntryReturnFileProofBatch(
+          tx,
+          fileProofRequests,
+          true,
         );
-        for (const { deadline } of proofs)
-          delegatedExpiresAt = Math.min(delegatedExpiresAt, deadline);
+        const now = Date.now();
+        for (const { root, ids } of fileProofRequests)
+          for (const id of ids) {
+            const deadline =
+              proofs.get(root.nativeSessionId)?.get(id)?.deadline ?? -Infinity;
+            if (now >= deadline) return deny();
+            delegatedExpiresAt = Math.min(delegatedExpiresAt, deadline);
+          }
       }
       for (const source of sources) {
         if (!source.skillFence) continue;

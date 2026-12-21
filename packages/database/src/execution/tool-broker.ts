@@ -25,7 +25,11 @@ import {
 } from '../brand-media/account-root.ts';
 import { parseOfficeDeliveryReceiptForObject } from '../office-delivery-receipt.ts';
 import { getDatabase } from '../core/client.ts';
-import { scienceReceiptSchemaReady } from '../workbench-file-access.ts';
+import {
+  readDerivedOrigins,
+  scienceReceiptSchemaReady,
+} from '../workbench-file-access.ts';
+import { dEntryDerivedExportObject } from '../d-entry-file-protection.ts';
 import { lockWorkspaceStorageQuota } from '../core/storage-quota.ts';
 import {
   assertDEntryOperationLease,
@@ -847,15 +851,22 @@ export async function listDeliverableVersions(input: {
   const objectId = UuidSchema.parse(input.objectId);
   const sql = getDatabase();
   const anchors = await sql<
-    { series_id: string; owner_id: string; visibility: Visibility }[]
+    {
+      series_id: string;
+      owner_id: string;
+      visibility: Visibility;
+      derived: boolean;
+    }[]
   >`
-    select version.series_id, version.owner_id, object.visibility
+    select version.series_id, version.owner_id, object.visibility,
+      ${dEntryDerivedExportObject(sql, sql`object.id`)} as derived
     from allrice_deliverable_versions version
     join allrice_storage_objects object on object.id = version.object_id
     where version.object_id = ${objectId}
       and version.organization_id = ${input.context.organizationId}
       and version.workspace_id = ${workspaceId}
-      and object.state = 'ready'
+      and object.state = 'ready' and object.deleted_at is null
+      and (object.retention_until is null or object.retention_until>clock_timestamp())
       and not ${brandMediaAiObject(sql, 'object')}
   `;
   const anchor = anchors[0];
@@ -866,9 +877,10 @@ export async function listDeliverableVersions(input: {
   ) {
     throw new DataAccessError('authorization_denied');
   }
-  const rows = await sql<DeliverableVersionRow[]>`
+  const rows = await sql<(DeliverableVersionRow & { derived: boolean })[]>`
     select version.*,
-      parent.object_id as parent_object_id
+      parent.object_id as parent_object_id,
+      ${dEntryDerivedExportObject(sql, sql`object.id`)} as derived
     from allrice_deliverable_versions version
     join allrice_storage_objects object on object.id = version.object_id
     left join allrice_deliverable_versions parent
@@ -876,7 +888,8 @@ export async function listDeliverableVersions(input: {
     where version.organization_id = ${input.context.organizationId}
       and version.workspace_id = ${workspaceId}
       and version.series_id = ${anchor.series_id}
-      and object.state = 'ready'
+      and object.state = 'ready' and object.deleted_at is null
+      and (object.retention_until is null or object.retention_until>clock_timestamp())
       and not ${brandMediaAiObject(sql, 'object')}
       and (
         version.owner_id = ${input.context.actor.id}
@@ -884,7 +897,27 @@ export async function listDeliverableVersions(input: {
       )
     order by version.version desc
   `;
-  return rows.map(mapDeliverableVersion);
+  const lineage = await readDerivedOrigins(
+    sql,
+    {
+      organizationId: input.context.organizationId,
+      personId: input.context.actor.id,
+      workspaceId,
+    },
+    [
+      ...(anchor.derived ? [objectId] : []),
+      ...rows.flatMap(({ object_id, derived }) => (derived ? [object_id] : [])),
+    ],
+    false,
+  );
+  const now = Date.now();
+  const current = (id: string) =>
+    (lineage.allowed.get(id)?.deadline ?? -Infinity) > now;
+  if (anchor.derived && !current(objectId))
+    throw new DataAccessError('not_found');
+  return rows
+    .filter(({ derived, object_id }) => !derived || current(object_id))
+    .map(mapDeliverableVersion);
 }
 
 export async function searchToolBrokerSessions(

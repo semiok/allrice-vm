@@ -16,6 +16,7 @@ import {
 import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
 
+import { DataAccessError } from './data-access-error.ts';
 import { getDatabase } from './core/client.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
@@ -48,18 +49,7 @@ export interface StoredFile {
   createdAt: string;
 }
 
-export class DataAccessError extends Error {
-  constructor(
-    public readonly code:
-      | 'authentication_required'
-      | 'authorization_denied'
-      | 'not_found'
-      | 'quota_exceeded'
-      | 'grant_invalid',
-  ) {
-    super(code);
-  }
-}
+export { DataAccessError } from './data-access-error.ts';
 
 function actorId(context: ResourcePrincipal) {
   if (context.actor.type !== 'user') {
@@ -269,10 +259,10 @@ export async function abandonStorageMetadata(
   `;
 }
 
-export async function getStoredFile(
+async function readAuthorizedStoredFile(
   context: ResourcePrincipal,
   objectId: string,
-  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+  sql: ReturnType<typeof getDatabase> | TransactionSql,
   purpose?: 'brand-media',
 ) {
   const row = await readOrdinaryReadyStorageObject(
@@ -282,9 +272,11 @@ export async function getStoredFile(
     purpose,
   );
   if (!row) throw new DataAccessError('not_found');
+  let derivedDeadline: number | undefined;
   try {
     const access = await workbenchOriginFileAccess(context, row.id, sql);
     if (!access.canRead) throw new DataAccessError('authorization_denied');
+    derivedDeadline = access.derivedDeadline;
   } catch (error) {
     await audit(
       {
@@ -299,7 +291,39 @@ export async function getStoredFile(
     );
     throw error;
   }
-  return mapStoredFile(row);
+  return { file: mapStoredFile(row), derivedDeadline };
+}
+
+export async function getStoredFile(
+  context: ResourcePrincipal,
+  objectId: string,
+  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+  purpose?: 'brand-media',
+) {
+  const { file } = await readAuthorizedStoredFile(
+    context,
+    objectId,
+    sql,
+    purpose,
+  );
+  return file;
+}
+
+export async function getStoredFileForDownload(
+  context: ResourcePrincipal,
+  objectId: string,
+  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+) {
+  const { file, derivedDeadline } = await readAuthorizedStoredFile(
+    context,
+    objectId,
+    sql,
+  );
+  return {
+    object: file.object,
+    derived: derivedDeadline !== undefined,
+    derivedDeadline,
+  };
 }
 
 export async function prepareStorageDelete(

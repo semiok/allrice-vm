@@ -41,11 +41,11 @@ export class TeamTaskPluginConflict extends Error {}
 function settingQuery(
   tx: Store | TransactionSql,
   account: Account,
-  lock: 'share' | false,
+  lock: 'share' | 'share-nowait' | false,
 ) {
   return tx`select value from allrice_settings
     where scope_type='user' and scope_id=${account.personId} and key=${teamTaskPluginSettingKey(account)}
-    ${lock === 'share' ? tx`for share` : tx``}`;
+    ${lock === 'share-nowait' ? tx`for share nowait` : lock === 'share' ? tx`for share` : tx``}`;
 }
 
 function legacyEpoch(state: Setting, employee: Employee) {
@@ -184,8 +184,13 @@ export async function readDEntryTeamEpochs(
   tx: TransactionSql | Sql,
   account: Account,
   lock: boolean,
+  nowait = false,
 ) {
-  const [row] = await settingQuery(tx, account, lock ? 'share' : false);
+  const [row] = await settingQuery(
+    tx,
+    account,
+    lock ? (nowait ? 'share-nowait' : 'share') : false,
+  );
   const state =
     LegacyTeamTaskSettingSchema.safeParse(row?.value).data ?? uninstalled;
   return {

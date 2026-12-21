@@ -32,7 +32,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase, withDatabaseShortRead } from './core/client.ts';
-import { DataAccessError } from './data.ts';
+import { DataAccessError } from './data-access-error.ts';
 import type { subscribeDEntryScopedChanges } from './d-entry-authority.ts';
 import { dEntrySessionTitleChannel } from './d-entry-authority-channel.ts';
 import { nativePromptAccepted } from './d-entry-first-prompt.ts';

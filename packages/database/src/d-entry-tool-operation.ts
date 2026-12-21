@@ -28,8 +28,8 @@ import {
 } from './d-entry-team-returns.ts';
 import { readActiveOfficialToolSkills } from './employees/vocational-skill-state.ts';
 import { z } from 'zod';
+import { dEntryDerivedExportObject } from './d-entry-file-protection.ts';
 import {
-  dEntryDerivedExportObject,
   pinDEntryReturnFileProofValidity,
   recordDEntryDerivedFileMentions,
 } from './d-entry-operation-files.ts';

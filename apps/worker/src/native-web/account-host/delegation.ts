@@ -42,11 +42,11 @@ import {
   readDEntryActiveDelegationSessions,
   readDEntryDelegationRoots,
   readDEntryDelegatedArtifacts,
-  readDEntryMaterialHistory,
   pinDEntryReturnFileProofValidity,
+  readDEntryReturnFileProofBatch,
   readDEntryReturnFileProofValidity,
   recordDEntryDelegatedArtifactReferences,
-  recordDEntryDerivedFileMentions,
+  recordDEntryDelegationFileProofs,
   readDEntryEmployeeSessionOrigin,
   readPersonAutomationRoster,
   requireDEntryNativeIdentity,
@@ -299,27 +299,19 @@ export function withAccountTeamDelegationAuthority<T>(
           input.request.employeeInstanceId,
           input.request.instructions,
         );
-        const [run] =
-          await tx`select id from allrice_runs where id=${located.id}
-          and organization_id=${host.organizationId} and workspace_id=${current.binding.workspaceId}
-          and owner_id=${host.personId} and state='running' for no key update nowait`;
-        if (!run) throw denied();
-        const sources = await readDEntryMaterialHistory(
+        derivedProofs = await recordDEntryDelegationFileProofs(
           tx,
-          current.context,
-          current.binding.threadId,
-          quotes,
-          true,
+          {
+            context: current.context,
+            session: current.binding,
+            runId: located.id,
+            witnessId: 'team-delegation:' + delivery.operationId,
+            quotes,
+          },
+          () => {
+            throw denied();
+          },
         );
-        if (!quotes.every(sources.allows)) throw denied();
-        derivedProofs = await recordDEntryDerivedFileMentions(
-          tx,
-          current.binding,
-          located.id,
-          'team-delegation:' + delivery.operationId,
-          sources.derivedFiles,
-        );
-        if (!derivedProofs.length) throw denied();
       }
       const grant = await requireGrant(
         tx,
@@ -661,38 +653,28 @@ export async function readAccountDelegationStatuses(
         ({ task }) => task.returnFileProofIds?.length,
       );
       if (!protectedRows.length) return current;
-      const allowed = new Set<string>();
-      const issuersWithFiles = new Map<
-        DEntryDelegationReadRoot,
-        typeof protectedRows
-      >();
-      for (const row of protectedRows) {
-        const group = issuersWithFiles.get(row.issuer);
-        if (group) group.push(row);
-        else issuersWithFiles.set(row.issuer, [row]);
+      const issuersWithFiles = new Map<DEntryDelegationReadRoot, Set<string>>();
+      for (const { issuer, task } of protectedRows) {
+        const group = issuersWithFiles.get(issuer) ?? new Set<string>();
+        for (const id of task.returnFileProofIds ?? []) group.add(id);
+        issuersWithFiles.set(issuer, group);
       }
-      for (const [issuer, rows] of issuersWithFiles) {
-        const pins = new Set(
-          (
-            await readDEntryReturnFileProofValidity(
-              tx,
-              { ...host, ...issuer, parentNativeSessionId: null },
-              [
-                ...new Set(
-                  rows.flatMap(({ task }) => task.returnFileProofIds ?? []),
-                ),
-              ],
-            )
-          )
-            .filter(({ deadline }) => Date.now() < deadline)
-            .map(({ id }) => id),
-        );
-        for (const { task } of rows)
-          if (task.returnFileProofIds?.every((id) => pins.has(id)))
-            allowed.add(task.id);
-      }
+      const proofs = await readDEntryReturnFileProofBatch(
+        tx,
+        [...issuersWithFiles].map(([issuer, ids]) => ({
+          root: { ...host, ...issuer, parentNativeSessionId: null },
+          ids: [...ids],
+        })),
+        false,
+      );
+      const now = Date.now();
       return current.filter(
-        ({ task }) => !task.returnFileProofIds?.length || allowed.has(task.id),
+        ({ task, issuer }) =>
+          task.returnFileProofIds?.every(
+            (id) =>
+              (proofs.get(issuer.nativeSessionId)?.get(id)?.deadline ??
+                -Infinity) > now,
+          ) ?? true,
       );
     },
   );

@@ -62,6 +62,7 @@ import {
   accountHistoryRecord,
   brandMediaHistoryKey,
   brandMediaResultSources,
+  derivedFileLocator,
   hasHistoricalBrandProof,
   fileInputs,
   isEmployeeMaterialHistoryCandidate,
@@ -403,16 +404,23 @@ function historyIndex(
         : undefined,
     );
   }
-  function rememberAdoptedMaterial(message: UserMessage) {
+  function rememberAdoptedMaterial(message: UserMessage, scheduled: boolean) {
     if (legacyTurnMaterial === unconfirmed) return;
     // The native loop writes user/message after claiming the input for this
     // turn. Older dispatch records may omit the material it could read.
-    const locators = fileInputs(message.content, false, true);
-    if (!locators) {
+    const locators = fileInputs(message.content, scheduled, true);
+    if (!locators && scheduled) return;
+    if (
+      !locators ||
+      locators.some(
+        (pin) => pin.kind === 'quote' && derivedFileLocator(pin.encoded),
+      )
+    ) {
       legacyTurnMaterial = unconfirmed;
       rememberStepProof();
       return;
     }
+    if (scheduled) return;
     const previous = adoptedMaterial.size;
     for (const pin of locators) {
       if (!isEmployeeMaterialHistoryCandidate([pin])) continue;
@@ -1381,9 +1389,14 @@ function historyIndex(
               : undefined;
           let proof = exactCompaction ?? parentProof;
           let logins = exactCompaction ? compactionLogins : parentLogins;
+          const inputKind: string = source.kind;
+          if (
+            turnStart !== undefined &&
+            !relayed &&
+            (inputKind === 'user' || inputKind === 'schedule')
+          )
+            rememberAdoptedMaterial(event.data, inputKind === 'schedule');
           if (source.kind === 'user') {
-            if (turnStart !== undefined && !relayed)
-              rememberAdoptedMaterial(event.data);
             reminders.clear();
             const outline =
               outlineTurn === undefined ? undefined : outlines.get(outlineTurn);

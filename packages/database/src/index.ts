@@ -204,18 +204,20 @@ export {
   readDEntryVocationalDocumentFile,
   readDEntryReturnFileProofs,
   readDEntryReturnFileProofValidity,
+  readDEntryReturnFileProofBatch,
   pinDEntryReturnFileProofValidity,
   lockDEntryDerivedFiles,
-  authorizeDEntryDerivedDownload,
   recordDEntryReturnFileProof,
   recordDEntryDerivedFileMentions,
+  recordDEntryOfficeResultProof,
+  recordDEntryDelegationFileProofs,
 } from './d-entry-operation-files.ts';
 export {
   readDEntryDelegatedArtifacts,
   readDEntryDelegatedArtifactOffer,
-  recordDEntryDelegatedArtifactReferences,
   requireDEntryDelegatedArtifacts,
-} from './team-task/delegated-artifacts.ts';
+} from './d-entry-file-lineage.ts';
+export { recordDEntryDelegatedArtifactReferences } from './team-task/delegated-artifacts.ts';
 export {
   lockDEntryVocationalInputSkills,
   publishDEntryVocationalInputs,

@@ -1,7 +1,6 @@
 import {
-  authorizeDEntryDerivedDownload,
   DataAccessError,
-  getStoredFile,
+  getStoredFileForDownload,
   readArtifactBytes,
 } from '@allrice/database';
 
@@ -33,22 +32,19 @@ export async function GET(
     const context = await getRequestContext(request);
     if (!context) throw new DataAccessError('authentication_required');
     const { id } = await route.params;
-    const file = await getStoredFile(context, id);
+    const file = await getStoredFileForDownload(context, id);
     const name = downloadName(request);
-    const derived = await authorizeDEntryDerivedDownload(
-      context,
-      id,
-      request.signal,
-    );
     const storage = getStorageAdapter();
-    const body = derived
+    const body = file.derived
       ? new Uint8Array(await readArtifactBytes(storage, file.object, 8_000_000))
       : await storage.get(file.object);
-    if (derived) {
-      const current = await getStoredFile(context, id);
+    if (file.derived) {
+      const current = await getStoredFileForDownload(context, id);
       if (
         current.object.checksum !== file.object.checksum ||
-        !(await authorizeDEntryDerivedDownload(context, id, request.signal))
+        current.object.key !== file.object.key ||
+        !current.derived ||
+        Date.now() >= (current.derivedDeadline ?? -Infinity)
       )
         throw new DataAccessError('not_found');
     }

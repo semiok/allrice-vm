@@ -500,10 +500,10 @@ export function createProductionFileMentionContext(
     }
     return {
       ...(visualReferences.length && { visualReferences }),
-      ...(readable.some(
-        ({ pin, derivedDeadline }) =>
-          pin.kind === 'material' || derivedDeadline !== undefined,
-      ) && {
+      ...((targets.some(({ kind }) => kind !== 'deliverable') ||
+        readable.some(
+          ({ derivedDeadline }) => derivedDeadline !== undefined,
+        )) && {
         materialHistory: readable.flatMap(({ pin, derivedDeadline }) =>
           pin.kind === 'material' ||
           (pin.kind === 'deliverable' && derivedDeadline !== undefined)

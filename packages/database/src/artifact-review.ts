@@ -58,7 +58,7 @@ import {
   workbenchFileAccess,
   workbenchOriginFileAccess,
 } from './workbench-file-access.ts';
-import { delegatedExportRequestSuffix } from './d-entry-operation-files.ts';
+import { delegatedExportRequestSuffix } from './d-entry-file-protection.ts';
 import { recordTransactionRetry } from './core/transaction-retries.ts';
 import {
   parseOfficeDeliveryReceiptForObject,

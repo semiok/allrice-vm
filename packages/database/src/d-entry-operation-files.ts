@@ -1,14 +1,12 @@
 import {
   decodeEmployeeFileMention,
-  dEntryDelegatedFileProofId,
-  dEntryDelegatedFileRequestId,
-  DEntryTeamReturnAuthorizationSchema,
   StorageObjectSchema,
   type DEntryEmployeeSessionBinding,
+  type ModelSourceHistoryProof,
   type RequestContext,
   UuidSchema,
 } from '@allrice/contracts';
-import type { Fragment, Sql, TransactionSql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
 import { vocationalInputSource } from './d-entry-vocational-input.ts';
 import {
   withDEntryDataAction,
@@ -19,17 +17,27 @@ import { RuntimePolicyError } from './runtime-policy-digest.ts';
 import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  lockDEntryDerivedFiles,
   readDEntryDelegatedArtifacts,
-  readDEntryDelegatedArtifactBatch,
-} from './team-task/delegated-artifacts.ts';
-import { DataAccessError } from './data.ts';
-import { getDatabase, withDatabaseShortRead } from './core/client.ts';
+} from './d-entry-file-lineage.ts';
+import { readDEntryMaterialHistory } from './d-entry-material-history.ts';
 import {
-  currentDEntryDelegationEvidence,
-  lockDEntryTeamEmployees,
-  readDEntryActiveDelegationSessions,
-} from './d-entry-delegation.ts';
-import { readDEntryTeamEpochs } from './team-task-plugin.ts';
+  dEntryDerivedExportObject,
+  privateStorageObjectPredicate,
+  returnFileSource,
+} from './d-entry-file-protection.ts';
+import { DataAccessError } from './data-access-error.ts';
+
+export {
+  lockDEntryDerivedFiles,
+  mergeDEntryDerivedFileLineage,
+  pinDEntryReturnFileProofValidity,
+  readDEntryDerivedFileAuthorities,
+  readDEntryReturnFileProofBatch,
+  readDEntryReturnFileProofs,
+  readDEntryReturnFileProofValidity,
+  recordDEntryDerivedFileLineage,
+} from './d-entry-file-lineage.ts';
 
 const queuedContent = z.object({
   request: z.object({
@@ -200,11 +208,6 @@ export async function readDEntryVocationalDocumentFile(
   }
 }
 
-const returnFileSource = {
-  source: 'dsh-native-tool-operation-v1',
-  kind: 'return-document',
-} as const;
-
 /** Bind a model-quoted protected output to the exact Office witness. The
  * predecessor was already resolved against the receiving root's private files. */
 export async function recordDEntryDerivedFileMentions(
@@ -264,6 +267,103 @@ export async function recordDEntryDerivedFileMentions(
   return rows.map(({ id }) => id);
 }
 
+async function lockDEntryFileWitnessRun(
+  tx: TransactionSql,
+  session: DEntryEmployeeSessionBinding,
+  runId: string,
+  refuse: () => never,
+) {
+  const [writer] = await tx`select id from allrice_runs where id=${runId}
+    and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
+    and owner_id=${session.personId} and state='running' for no key update nowait`;
+  if (!writer) refuse();
+}
+
+export async function recordDEntryOfficeResultProof(
+  sql: Sql,
+  input: {
+    session: DEntryEmployeeSessionBinding;
+    runId: string;
+    witnessId: string;
+    published: { versionId: string; objectId: string; checksum: string };
+    signal: AbortSignal;
+  },
+  authorize: (tx: TransactionSql) => Promise<unknown>,
+  refuse: () => never,
+) {
+  const { session, runId, witnessId, published, signal } = input;
+  return sql.begin(async (tx) => {
+    await tx`set local lock_timeout = '1500ms'`;
+    await authorize(tx);
+    await lockDEntryFileWitnessRun(tx, session, runId, refuse);
+    const [version] = await tx<{ fileThreadId: string }[]>`
+      select v.session_id as "fileThreadId" from allrice_deliverable_versions v
+      join allrice_storage_objects o on o.id=v.object_id
+        and o.organization_id=v.organization_id and o.workspace_id=v.workspace_id
+        and o.owner_id=v.owner_id and o.immutable and o.checksum=${published.checksum}
+        and o.state='ready' and o.deleted_at is null
+        and (o.retention_until is null or o.retention_until>clock_timestamp())
+      where v.id=${published.versionId} and o.id=${published.objectId}
+        and v.organization_id=${session.organizationId} and v.workspace_id=${session.workspaceId}
+        and v.owner_id=${session.personId} and v.platform_test_run_id is null
+      for share of v,o nowait`;
+    if (!version) return refuse();
+    const lineage = (
+      await lockDEntryDerivedFiles(
+        tx,
+        session,
+        [published.objectId],
+        true,
+        refuse,
+      )
+    ).get(published.objectId);
+    if (!lineage) return;
+    const [proof] = await recordDEntryDerivedFileMentions(
+      tx,
+      session,
+      runId,
+      witnessId,
+      [{ ...published, ...version }],
+    );
+    lineage.assertCurrent();
+    signal.throwIfAborted();
+    if (!proof) return refuse();
+    return proof;
+  });
+}
+
+export async function recordDEntryDelegationFileProofs(
+  tx: TransactionSql,
+  input: {
+    context: RequestContext;
+    session: DEntryEmployeeSessionBinding;
+    runId: string;
+    witnessId: string;
+    quotes: readonly ModelSourceHistoryProof[];
+  },
+  refuse: () => never,
+) {
+  const { context, session, runId, witnessId, quotes } = input;
+  await lockDEntryFileWitnessRun(tx, session, runId, refuse);
+  const sources = await readDEntryMaterialHistory(
+    tx,
+    context,
+    session.threadId,
+    quotes,
+    true,
+  );
+  if (!quotes.every(sources.allows)) return refuse();
+  const ids = await recordDEntryDerivedFileMentions(
+    tx,
+    session,
+    runId,
+    witnessId,
+    sources.derivedFiles,
+  );
+  if (!ids.length || !quotes.every(sources.allows)) return refuse();
+  return ids;
+}
+
 /** Register the exact file backing a delivered result on the authorized Run.
  * The model receives an opaque history pin rather than another file authority. */
 export function recordDEntryReturnFileProof(
@@ -316,651 +416,6 @@ export function recordDEntryReturnFileProof(
   );
 }
 
-const fileProofRootSchema = z.strictObject({
-  organizationId: UuidSchema,
-  personId: UuidSchema,
-  vmId: UuidSchema,
-  workspaceId: UuidSchema,
-  employeeInstanceId: UuidSchema,
-  threadId: UuidSchema,
-  nativeSessionId: z.string().min(1),
-  parentNativeSessionId: z.null(),
-});
-type FileProofRoot = z.infer<typeof fileProofRootSchema>;
-const derivedFileSource = 'dsh-delegated-artifact-export-v1';
-export const delegatedExportRequestSuffix = ':delegated-sources';
-
-export function dEntryDerivedExportObject(
-  tx: Sql | TransactionSql,
-  objectId: Fragment,
-) {
-  return tx`exists (
-    select from allrice_deliverable_versions dv
-    join allrice_workbench_artifacts a on a.version_id=dv.id
-      and a.organization_id=dv.organization_id and a.workspace_id=dv.workspace_id
-      and a.owner_id=dv.owner_id
-    where dv.object_id=${objectId}
-      and a.request_id like ${'d-entry-data:%' + delegatedExportRequestSuffix}
-  )`;
-}
-const derivedFileLineage = z
-  .array(
-    z.strictObject({
-      root: fileProofRootSchema,
-      returnFileProofIds: z.array(UuidSchema).min(1),
-    }),
-  )
-  .min(1);
-type DerivedFileLineage = z.infer<typeof derivedFileLineage>;
-
-type DerivedFileScope = {
-  organizationId: string;
-  personId: string;
-  workspaceId?: string | null;
-};
-
-type ReturnFileProof = {
-  id: string;
-  referenceId: string | null;
-  deadline: number;
-  derived: boolean;
-};
-type FileProofRequest = {
-  root: FileProofRoot | DEntryEmployeeSessionBinding;
-  ids: readonly string[];
-};
-
-function proofInputs(requests: readonly FileProofRequest[]) {
-  return requests.map(({ root, ids }, index) => ({
-    index,
-    vm: root.vmId,
-    workspace: root.workspaceId,
-    employee: root.employeeInstanceId,
-    thread: root.threadId,
-    native_session: root.nativeSessionId,
-    ids: [...ids],
-  }));
-}
-
-/** The queued delegation is the receipt from the sender to the new root.
- * Follow only its admitted file IDs, using the issuing root as their scope. */
-async function readForwardedReturnFileProofs(
-  tx: TransactionSql,
-  account: FileProofRequest['root'],
-  requests: readonly FileProofRequest[],
-  result: Map<string, Map<string, ReturnFileProof>>,
-  lock: boolean,
-) {
-  const inputs = proofInputs(requests).map((input) => ({
-    ...input,
-    ids: input.ids.map(dEntryDelegatedFileRequestId),
-  }));
-  const readRows = (pin: boolean) => tx<
-    {
-      requestId: string;
-      recipientIndex: number;
-      root: FileProofRoot;
-      authorization: unknown;
-      ids: unknown;
-      expiresAt: Date;
-    }[]
-  >`
-    with receiving as materialized (
-      select * from jsonb_to_recordset(${tx.json(inputs)}::jsonb) as r(
-        index int,vm uuid,workspace uuid,employee uuid,thread uuid,native_session text,ids text[])
-    )
-    select r.index as "recipientIndex",q.request_id as "requestId", q.input->'returnFileProofIds' as ids,
-      q.input->'teamReturnAuthorization' as authorization, login.expires_at as "expiresAt",
-      jsonb_build_object('organizationId',lead.organization_id,'personId',lead.person_id,
-        'vmId',lead.vm_id,'workspaceId',lead.workspace_id,'employeeInstanceId',lead.employee_instance_id,
-        'threadId',lead.thread_id,'nativeSessionId',lead.native_session_id,'parentNativeSessionId',null) as root
-    from receiving r join allrice_d_entry_task_queue q on q.vm_id=r.vm
-      and q.workspace_id=r.workspace and q.employee_instance_id=r.employee
-      and q.thread_id=r.thread and q.native_session_id=r.native_session and q.request_id=any(r.ids)
-    join allrice_d_entry_task_queue lead on lead.id=case
-        when pg_input_is_valid(q.input->'delegation'->>'runId','uuid')
-        then (q.input->'delegation'->>'runId')::uuid end
-      and lead.organization_id=q.organization_id and lead.person_id=q.person_id and lead.vm_id=q.vm_id
-      and lead.native_session_id=q.input->'delegation'->>'nativeSessionId' and lead.source='prompt'
-      and lead.login_session_id=q.login_session_id and lead.native_message_id is not null
-      and lead.position<q.position and lead.state<>'cancelled'
-    join allrice_sessions login on login.id=q.login_session_id and login.user_id=q.person_id
-      and login.revoked_at is null and login.expires_at>clock_timestamp()
-    join allrice_d_entry_employee_sessions issuer on issuer.native_session_id=lead.native_session_id
-      and issuer.organization_id=lead.organization_id and issuer.person_id=lead.person_id
-      and issuer.vm_id=lead.vm_id and issuer.workspace_id=lead.workspace_id
-      and issuer.employee_instance_id=lead.employee_instance_id and issuer.thread_id=lead.thread_id
-      and issuer.parent_native_session_id is null
-    join allrice_chat_sessions thread on thread.id=issuer.thread_id and thread.archived_at is null
-    where q.person_id=${account.personId} and q.organization_id=${account.organizationId}
-      and q.source='delegation' and q.input->>'teamReturnToLead' is distinct from 'true'
-      and q.input ? 'returnFileProofIds' and q.input ? 'teamReturnAuthorization'
-      and ((q.native_receipt_id is not null and q.native_message_id is not null
-        and q.state in ('running','succeeded','failed'))
-        ${lock ? tx`` : tx`or (q.state='dispatching' and q.native_attempt_id is not null)`})
-      and ${currentDEntryDelegationEvidence(tx, account)}
-    order by q.id ${pin ? tx`for share of login,lead,q,issuer,thread nowait` : tx``}`;
-  const discovered = await readRows(false);
-  if (!discovered.length) return;
-  const receivers = requests.map(({ root }) => root);
-  const senders = discovered.map(({ root }) => root);
-  const participants = receivers.concat(senders);
-  const pinned = lock
-    ? await lockDEntryTeamEmployees(
-        tx,
-        account,
-        participants.map(({ employeeInstanceId }) => employeeInstanceId),
-        AbortSignal.timeout(1_500),
-        true,
-      )
-    : undefined;
-  const epochs = await readDEntryTeamEpochs(tx, account, lock);
-  const rows = lock ? await readRows(true) : discovered;
-  const { allowedIds } = await readDEntryActiveDelegationSessions(
-    tx,
-    account,
-    participants.map(({ nativeSessionId }) => nativeSessionId),
-    undefined,
-    [...new Set(participants.map(({ vmId }) => vmId))],
-  );
-  const active = new Set(allowedIds);
-  const isActive = (root: FileProofRequest['root']) =>
-    active.has(root.nativeSessionId) &&
-    (!pinned ||
-      pinned.get(root.employeeInstanceId)?.workspaceId === root.workspaceId);
-  const sources = new Map<string, { root: FileProofRoot; ids: Set<string> }>();
-  const candidates = rows.flatMap((row) => {
-    const receiver = receivers[row.recipientIndex]!;
-    const grant = DEntryTeamReturnAuthorizationSchema.safeParse(
-      row.authorization,
-    );
-    const ids = z.array(UuidSchema).min(1).safeParse(row.ids);
-    const id = dEntryDelegatedFileProofId(row.requestId);
-    if (
-      !id ||
-      !ids.success ||
-      !grant.success ||
-      !isActive(receiver) ||
-      !isActive(row.root) ||
-      (grant.data.kind === 'built-in'
-        ? epochs.epoch(row.root)
-        : epochs.legacy(row.root)) !== grant.data.grantEpoch
-    )
-      return [];
-    const group = sources.get(row.root.nativeSessionId) ?? {
-      root: row.root,
-      ids: new Set<string>(),
-    };
-    for (const proof of ids.data) group.ids.add(proof);
-    sources.set(row.root.nativeSessionId, group);
-    return [
-      { id, ids: ids.data, root: row.root, receiver, expiresAt: row.expiresAt },
-    ];
-  });
-  const proofs = await readDEntryReturnFileProofBatch(
-    tx,
-    [...sources.values()].map(({ root, ids }) => ({ root, ids: [...ids] })),
-    lock,
-  );
-  for (const candidate of candidates) {
-    const checked = proofs.get(candidate.root.nativeSessionId);
-    const deadline = Math.min(
-      candidate.expiresAt.getTime(),
-      ...candidate.ids.map((id) => checked?.get(id)?.deadline ?? -Infinity),
-    );
-    if (Date.now() < deadline)
-      result.get(candidate.receiver.nativeSessionId)!.set(candidate.id, {
-        id: candidate.id,
-        referenceId: null,
-        deadline,
-        derived: true,
-      });
-  }
-}
-
-/** Check the exact backing relation and immutable object in one batch.
- * Team and skill lineage are checked independently by their existing fences. */
-export async function readDEntryReturnFileProofValidity(
-  tx: TransactionSql,
-  session: FileProofRoot | DEntryEmployeeSessionBinding,
-  ids: readonly string[],
-  lock = false,
-): Promise<ReturnFileProof[]> {
-  return [
-    ...((
-      await readDEntryReturnFileProofBatch(tx, [{ root: session, ids }], lock)
-    )
-      .get(session.nativeSessionId)
-      ?.values() ?? []),
-  ];
-}
-
-/** One proof lookup per frontier. Width is carried by paired root and proof
- * inputs, so files from sibling conversations use the same PG snapshot. */
-export async function readDEntryReturnFileProofBatch(
-  tx: TransactionSql,
-  requested: readonly FileProofRequest[],
-  lock: boolean,
-): Promise<Map<string, Map<string, ReturnFileProof>>> {
-  const requests = requested.filter(
-    ({ root, ids }) => ids.length && root.parentNativeSessionId === null,
-  );
-  const account = requests[0]?.root;
-  const result = new Map<string, Map<string, ReturnFileProof>>();
-  if (!account) return result;
-  if (
-    requests.some(
-      ({ root }) =>
-        root.organizationId !== account.organizationId ||
-        root.personId !== account.personId,
-    )
-  )
-    throw new DataAccessError('authorization_denied');
-  const rows = await tx<
-    {
-      id: string;
-      rootIndex: number;
-      referenceId: string | null;
-      delegated: unknown;
-      retentionUntil: Date | null;
-      derivedObjectId: string | null;
-    }[]
-  >`
-    with requested as materialized (
-      select * from jsonb_to_recordset(${tx.json(proofInputs(requests))}::jsonb) as r(
-        index int,workspace uuid,thread uuid,native_session text,ids uuid[])
-    ), proofs as materialized (
-      select event.id,event.organization_id,event.workspace_id,event.payload,r.index
-      from requested r join allrice_run_events event on event.id=any(r.ids) and event.workspace_id=r.workspace
-      where event.organization_id=${account.organizationId}
-        and event.event_type='harness.native'
-        and event.payload->>'threadId'=r.thread::text and event.payload->>'nativeSessionId'=r.native_session
-        and event.payload @> ${tx.json({
-          ...returnFileSource,
-          ownerId: account.personId,
-        })}
-    ), same_workspace as (
-    select event.id,event.index,o.retention_until,
-      case when ${dEntryDerivedExportObject(tx, tx`o.id`)} then o.id else null end as derived_object_id
-    from proofs event
-    join allrice_storage_objects o on o.id=(event.payload->>'objectId')::uuid
-      and o.organization_id=event.organization_id and o.workspace_id=event.workspace_id
-      and o.owner_id=${account.personId} and o.checksum=event.payload->>'checksum'
-      and o.state='ready' and o.deleted_at is null and o.immutable
-      and (o.retention_until is null or o.retention_until>clock_timestamp())
-    join allrice_chat_sessions s on s.id=(event.payload->>'fileThreadId')::uuid
-      and s.organization_id=o.organization_id and s.workspace_id=o.workspace_id
-      and s.owner_id=o.owner_id and s.archived_at is null and s.execution_generation='4.0'
-    where event.payload->>'referenceId' is null
-      and (event.payload->>'sourceWorkspaceId' is null
-        or event.payload->>'sourceWorkspaceId'=event.workspace_id::text)
-      and (
-        (event.payload->>'artifactRunId' is null and o.category='uploads' and exists (
-          select 1 from allrice_file_references f where f.object_id=o.id and f.session_id=s.id
-            and f.organization_id=o.organization_id and f.workspace_id=o.workspace_id and f.owner_id=o.owner_id
-          ${lock ? tx`for share of f` : tx``}))
-        or exists (
-          select 1 from allrice_deliverable_versions v
-          where v.object_id=o.id and v.session_id=s.id and v.owner_id=o.owner_id
-            and v.organization_id=o.organization_id and v.workspace_id=o.workspace_id
-            and v.platform_test_run_id is null
-            and (event.payload->>'versionId' is null or v.id::text=event.payload->>'versionId')
-            and (event.payload->>'artifactRunId' is null or exists (
-              select 1 from allrice_workbench_artifacts a where a.version_id=v.id
-                and a.run_id=(event.payload->>'artifactRunId')::uuid
-                and a.organization_id=o.organization_id and a.workspace_id=o.workspace_id and a.owner_id=o.owner_id
-              ${lock ? tx`for share of a` : tx``}))
-          ${lock ? tx`for share of v` : tx``})
-      )
-      and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
-      and not exists(select 1 from allrice_knowledge_revisions r where r.file_object_id=o.id)
-      and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
-      and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
-    order by o.id,event.id ${lock ? tx`for share of o,s` : tx``}
-    )
-    select id,index as "rootIndex",null::text as "referenceId",null::jsonb as delegated,
-      retention_until as "retentionUntil",derived_object_id as "derivedObjectId" from same_workspace
-    union all
-    select id,index,payload->>'referenceId',payload->'delegated',null::timestamptz,null::uuid from proofs
-    where pg_input_is_valid(payload->>'referenceId','uuid')`;
-  const refs = new Map<number, Set<string>>();
-  for (const { referenceId, rootIndex } of rows) {
-    if (!referenceId) continue;
-    const ids = refs.get(rootIndex) ?? new Set<string>();
-    ids.add(referenceId);
-    refs.set(rootIndex, ids);
-  }
-  const current = await readDEntryDelegatedArtifactBatch(
-    tx,
-    [...refs].map(([index, ids]) => ({
-      recipient: requests[index]!.root,
-      referenceIds: [...ids],
-    })),
-    lock,
-  );
-  const byId = new Map(current.map((item) => [item.reference.id, item]));
-  const inherited = await readDEntryDerivedFileAuthorities(
-    tx,
-    { organizationId: account.organizationId, personId: account.personId },
-    rows.flatMap(({ derivedObjectId }) =>
-      derivedObjectId ? [derivedObjectId] : [],
-    ),
-    lock,
-  );
-  for (const { root } of requests) result.set(root.nativeSessionId, new Map());
-  for (const {
-    id,
-    rootIndex,
-    referenceId,
-    delegated,
-    retentionUntil,
-    derivedObjectId,
-  } of rows) {
-    const proofs = result.get(requests[rootIndex]!.root.nativeSessionId)!;
-    if (referenceId === null) {
-      const upstream = derivedObjectId
-        ? inherited.allowed.get(derivedObjectId)
-        : undefined;
-      if (derivedObjectId && !upstream) continue;
-      proofs.set(id, {
-        id,
-        referenceId,
-        deadline: Math.min(
-          upstream?.deadline ?? Infinity,
-          retentionUntil?.getTime() ?? Infinity,
-        ),
-        derived: Boolean(upstream),
-      });
-      continue;
-    }
-    const source = byId.get(referenceId);
-    if (!source || !isDeepStrictEqual(delegated, source.evidence)) continue;
-    proofs.set(id, {
-      id,
-      referenceId,
-      deadline: source.deadline,
-      derived: true,
-    });
-  }
-  const forwarded = requests.flatMap(({ root, ids }) => {
-    const forwardedIds = ids.filter((id) => id[14] === '8');
-    return forwardedIds.length ? [{ root, ids: forwardedIds }] : [];
-  });
-  if (forwarded.length)
-    await readForwardedReturnFileProofs(tx, account, forwarded, result, lock);
-  return result;
-}
-
-export async function pinDEntryReturnFileProofValidity(
-  tx: TransactionSql,
-  root: FileProofRoot | DEntryEmployeeSessionBinding,
-  proofIds: readonly string[],
-  refuse: () => never,
-  lock = true,
-) {
-  const ids = [...new Set(proofIds)];
-  const proofs = await readDEntryReturnFileProofValidity(tx, root, ids, lock);
-  if (proofs.length !== ids.length) return refuse();
-  const deadline = Math.min(...proofs.map((proof) => proof.deadline));
-  const assertCurrent = () => {
-    if (Date.now() >= deadline) return refuse();
-  };
-  assertCurrent();
-  return { proofs, assertCurrent };
-}
-
-export async function readDEntryReturnFileProofs(
-  tx: TransactionSql,
-  session: DEntryEmployeeSessionBinding,
-  ids: readonly string[],
-  lock = false,
-) {
-  const proofs = await readDEntryReturnFileProofValidity(
-    tx,
-    session,
-    ids,
-    lock,
-  );
-  const now = Date.now();
-  return proofs.filter(({ deadline }) => now < deadline).map(({ id }) => id);
-}
-
-/** Flatten a revision's inherited sources so later reads have one immutable
- * lineage record. The source proofs still point to their original roots. */
-export function mergeDEntryDerivedFileLineage(
-  parent: DerivedFileLineage | undefined,
-  session: DEntryEmployeeSessionBinding,
-  ids: readonly string[] | undefined,
-): DerivedFileLineage {
-  const groups = new Map<string, DerivedFileLineage[number]>();
-  for (const source of parent ?? []) {
-    groups.set(source.root.nativeSessionId, source);
-  }
-  if (ids?.length) {
-    const {
-      organizationId,
-      personId,
-      vmId,
-      workspaceId,
-      employeeInstanceId,
-      threadId,
-      nativeSessionId,
-      parentNativeSessionId,
-    } = session;
-    const root = fileProofRootSchema.parse({
-      organizationId,
-      personId,
-      vmId,
-      workspaceId,
-      employeeInstanceId,
-      threadId,
-      nativeSessionId,
-      parentNativeSessionId,
-    });
-    const inherited = groups.get(nativeSessionId);
-    if (inherited && !isDeepStrictEqual(inherited.root, root))
-      throw new DataAccessError('authorization_denied');
-    groups.set(nativeSessionId, {
-      root,
-      returnFileProofIds: [
-        ...new Set([...(inherited?.returnFileProofIds ?? []), ...ids]),
-      ].sort(),
-    });
-  }
-  return [...groups.values()];
-}
-
-/** Called while holding the publishing Run lock, in the transaction that
- * registers the private version and its immutable storage object. */
-export async function recordDEntryDerivedFileLineage(
-  tx: TransactionSql,
-  runId: string,
-  recipient: DEntryEmployeeSessionBinding,
-  output: { versionId: string; objectId: string; checksum: string },
-  sources: DerivedFileLineage,
-) {
-  if (!sources.length) return;
-  await tx`insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
-    select ${recipient.organizationId},${recipient.workspaceId},${runId},
-      coalesce(max(sequence)+1,0),'harness.native',${tx.json({
-        source: derivedFileSource,
-        ownerId: recipient.personId,
-        threadId: recipient.threadId,
-        ...output,
-        sources,
-      })}
-    from allrice_run_events where run_id=${runId}`;
-}
-
-type DerivedFileAuthority = {
-  sources: DerivedFileLineage;
-  deadline: number;
-  assertCurrent(): void;
-};
-
-export async function readDEntryDerivedFileAuthorities(
-  tx: TransactionSql,
-  scope: DerivedFileScope,
-  objectIds: readonly string[],
-  lock = false,
-) {
-  const allowed = new Map<string, DerivedFileAuthority>();
-  const denied = new Set<string>();
-  if (!objectIds.length) return { allowed, denied };
-  const rows = await tx<
-    {
-      objectId: string;
-      matches: boolean;
-      retentionUntil: Date | null;
-      sources: unknown;
-    }[]
-  >`
-    select o.id as "objectId",o.retention_until as "retentionUntil",
-      (event.id is not null and jsonb_typeof(event.payload->'sources')='array'
-        and o.owner_id=${scope.personId} and o.immutable and o.state='ready' and o.deleted_at is null
-        and event.payload->>'ownerId'=o.owner_id::text
-        and event.payload->>'checksum'=o.checksum
-        and event.payload->>'threadId'=v.session_id::text
-        and event.payload->>'versionId'=v.id::text) as matches,
-      event.payload->'sources' as sources
-    from allrice_storage_objects o
-    join allrice_deliverable_versions v on v.object_id=o.id
-      and v.organization_id=o.organization_id and v.workspace_id=o.workspace_id
-      and v.owner_id=o.owner_id
-    join allrice_workbench_artifacts a on a.version_id=v.id
-      and a.organization_id=v.organization_id and a.workspace_id=v.workspace_id
-      and a.owner_id=v.owner_id
-    left join allrice_run_events event on event.run_id=a.run_id
-      and event.organization_id=a.organization_id and event.workspace_id=a.workspace_id
-      and event.event_type='harness.native' and event.payload->>'source'=${derivedFileSource}
-      and event.payload->>'objectId'=o.id::text
-    where o.id=any(${[...new Set(objectIds)]}::uuid[]) and o.organization_id=${scope.organizationId}
-      and (${scope.workspaceId ?? null}::uuid is null or o.workspace_id=${scope.workspaceId ?? null})
-      and a.request_id like ${'d-entry-data:%' + delegatedExportRequestSuffix}
-    order by o.id,v.id,event.id`;
-  const groups = new Map<
-    string,
-    { root: FileProofRoot; proofIds: Set<string> }
-  >();
-  const outputs = new Map<
-    string,
-    { sources: DerivedFileLineage; retentionDeadline: number }
-  >();
-  for (const row of rows) {
-    const parsed = derivedFileLineage.safeParse(row.sources);
-    if (!row.matches || !parsed.success || outputs.has(row.objectId)) {
-      denied.add(row.objectId);
-      continue;
-    }
-    const sources = parsed.data;
-    outputs.set(row.objectId, {
-      sources,
-      retentionDeadline: row.retentionUntil?.getTime() ?? Infinity,
-    });
-    for (const { root, returnFileProofIds } of sources) {
-      if (
-        root.personId !== scope.personId ||
-        root.organizationId !== scope.organizationId
-      ) {
-        denied.add(row.objectId);
-        break;
-      }
-      const group = groups.get(root.nativeSessionId);
-      if (group) {
-        if (!isDeepStrictEqual(group.root, root)) {
-          denied.add(row.objectId);
-          break;
-        }
-        for (const id of returnFileProofIds) group.proofIds.add(id);
-      } else
-        groups.set(root.nativeSessionId, {
-          root,
-          proofIds: new Set(returnFileProofIds),
-        });
-    }
-  }
-  const active = await readDEntryReturnFileProofBatch(
-    tx,
-    [...groups.values()].map(({ root, proofIds }) => ({
-      root,
-      ids: [...proofIds],
-    })),
-    lock,
-  );
-  const now = Date.now();
-  for (const [objectId, { sources, retentionDeadline }] of outputs) {
-    if (denied.has(objectId)) continue;
-    const deadline = Math.min(
-      retentionDeadline,
-      ...sources.flatMap(({ root, returnFileProofIds }) =>
-        returnFileProofIds.map(
-          (id) =>
-            active.get(root.nativeSessionId)?.get(id)?.deadline ?? -Infinity,
-        ),
-      ),
-    );
-    if (now >= deadline) denied.add(objectId);
-    else
-      allowed.set(objectId, {
-        sources,
-        deadline,
-        assertCurrent() {
-          if (Date.now() >= deadline) throw new DataAccessError('not_found');
-        },
-      });
-  }
-  return { allowed, denied };
-}
-
-export async function lockDEntryDerivedFiles(
-  tx: TransactionSql,
-  scope: DerivedFileScope,
-  objectIds: readonly string[],
-  lock = true,
-  refuse: () => never = () => {
-    throw new DataAccessError('not_found');
-  },
-) {
-  const { allowed, denied } = await readDEntryDerivedFileAuthorities(
-    tx,
-    scope,
-    objectIds,
-    lock,
-  );
-  if (denied.size) return refuse();
-  return allowed;
-}
-
-/** Ordinary download retains its existing file authorization. Protected
- * Office exports also require their original sources at each delivery edge. */
-export async function authorizeDEntryDerivedDownload(
-  context: RequestContext,
-  objectId: string,
-  signal: AbortSignal,
-) {
-  const check = await withDatabaseShortRead(
-    signal,
-    async (tx) =>
-      (
-        await lockDEntryDerivedFiles(
-          tx,
-          {
-            organizationId: context.organizationId,
-            workspaceId: context.workspaceId,
-            personId: context.actor.id,
-          },
-          [objectId],
-          false,
-        )
-      ).get(objectId),
-    getDatabase(),
-    { repeatableRead: true },
-  );
-  if (check && Date.now() >= check.deadline)
-    throw new DataAccessError('not_found');
-  return Boolean(check);
-}
-
 /** Cloud input objects must belong to the admitted thread. A private object
  * from another employee is not authorized by possession of its ID or digest. */
 export async function readDEntryOperationInputFile(
@@ -1009,10 +464,7 @@ export async function readDEntryOperationInputFile(
             and v.platform_test_run_id is null for share
         )
       )
-      and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
-      and not exists(select 1 from allrice_knowledge_revisions r where r.file_object_id=o.id)
-      and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
-      and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
+      and ${privateStorageObjectPredicate(tx, tx`o.id`)}
     for share of o,s`;
   if (!row) throw new RuntimePolicyError('cloud_input_not_authorized');
   if (row.derived)

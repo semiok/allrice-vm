@@ -1,30 +1,19 @@
 import {
   DelegatedArtifactReferenceSchema,
-  StorageObjectSchema,
   type DEntryEmployeeSessionBinding,
   type DelegatedArtifactReference,
   type StorageObject,
 } from '@allrice/contracts';
 import type { Fragment, TransactionSql } from 'postgres';
-import { DataAccessError } from '../data.ts';
 import {
   delegatedExportRequestSuffix,
-  readDEntryDerivedFileAuthorities,
-  readDEntryReturnFileProofBatch,
-} from '../d-entry-operation-files.ts';
-import {
-  currentDEntryDelegationEvidence,
-  lockDEntryTeamEmployees,
-  readDEntryActiveDelegationSessions,
-} from '../d-entry-delegation.ts';
-import {
-  dEntryTeamReturnRequestId,
-  type DEntryTeamReturn,
-} from '../d-entry-team-returns.ts';
-import { readDEntryTeamEpochs } from '../team-task-plugin.ts';
+  privateStorageObjectPredicate,
+} from '../d-entry-file-protection.ts';
+import { currentDEntryDelegationEvidence } from '../d-entry-delegation.ts';
+import { type DEntryTeamReturn } from '../d-entry-team-returns.ts';
 
 const source = 'dsh-delegated-artifact-v1';
-type Recipient = Pick<
+export type Recipient = Pick<
   DEntryEmployeeSessionBinding,
   | 'organizationId'
   | 'personId'
@@ -127,10 +116,7 @@ function latestPrivateObject(tx: TransactionSql) {
       ) newer where newer.organization_id=v.organization_id
         and newer.workspace_id=v.workspace_id and newer.owner_id=v.owner_id
     )
-    and not exists (select from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
-    and not exists (select from allrice_knowledge_revisions r where r.file_object_id=o.id)
-    and not exists (select from allrice_company_asset_materials m where m.object_id=o.id)
-    and not exists (select from allrice_company_run_assets r where r.material_object_id=o.id)`;
+    and ${privateStorageObjectPredicate(tx, tx`o.id`)}`;
 }
 
 /** Allocate addresses while preparing the relay. The sealed return receipt
@@ -219,7 +205,7 @@ export async function recordDEntryDelegatedArtifactReferences(
   return references;
 }
 
-type ReturnOffer = {
+export type ReturnOffer = {
   taskId: string;
   claimId: string;
   generation: string;
@@ -227,17 +213,17 @@ type ReturnOffer = {
   memberIds: readonly string[];
 };
 
-type Lookup =
+export type Lookup =
   | { referenceIds: readonly string[]; memberTaskIds?: never }
   | { memberTaskIds: readonly string[]; referenceIds?: never };
 
-type ArtifactRequest = {
+export type ArtifactRequest = {
   recipient: Recipient;
   lookup: Lookup;
   loginSessionId?: string;
 };
 
-type AuthorizedDelegatedArtifact = {
+export type AuthorizedDelegatedArtifact = {
   reference: DelegatedArtifactReference;
   evidence: ArtifactEvidence;
   deadline: number;
@@ -262,7 +248,7 @@ type ArtifactRow = {
   forwardedFileProofIds: string[] | null;
 };
 
-function readArtifactRows(
+export function readArtifactRows(
   tx: TransactionSql,
   account: Pick<Recipient, 'organizationId' | 'personId'>,
   requests: readonly ArtifactRequest[],
@@ -419,266 +405,4 @@ function readArtifactRows(
       and ${latestPrivateObject(tx)}
     order by q.id,v.id,ref.id
     ${lock ? tx`for share of completed,a,v,o nowait` : tx``}`;
-}
-
-type ReadOptions = {
-  loginSessionId?: string;
-  lock?: boolean;
-  signal?: AbortSignal;
-  pinnedEmployees?: ReadonlyMap<string, { workspaceId: string }>;
-};
-
-/** An address is resolved only at its receiving root after disclosure. */
-export function readDEntryDelegatedArtifacts(
-  tx: TransactionSql,
-  recipient: Recipient,
-  lookup: Lookup,
-  options: ReadOptions = {},
-) {
-  return resolveDelegatedArtifacts(
-    tx,
-    [{ recipient, lookup, loginSessionId: options.loginSessionId }],
-    options.lock,
-    options,
-  );
-}
-
-export function readDEntryDelegatedArtifactBatch(
-  tx: TransactionSql,
-  requests: readonly {
-    recipient: Recipient;
-    referenceIds: readonly string[];
-  }[],
-  lock: boolean,
-) {
-  return resolveDelegatedArtifacts(
-    tx,
-    requests.map(({ recipient, referenceIds }) => ({
-      recipient,
-      lookup: { referenceIds },
-    })),
-    lock,
-    {},
-  );
-}
-
-/** The existing dispatch fence is held. Use this only to trim the report
- * before the native offer, which does not receive the report or its IDs. */
-export function readDEntryDelegatedArtifactOffer(
-  tx: TransactionSql,
-  recipient: Recipient,
-  ids: readonly string[],
-  offer: ReturnOffer,
-  options: Pick<ReadOptions, 'loginSessionId' | 'signal'>,
-) {
-  return resolveDelegatedArtifacts(
-    tx,
-    [
-      {
-        recipient,
-        lookup: { referenceIds: ids },
-        loginSessionId: options.loginSessionId,
-      },
-    ],
-    true,
-    options,
-    offer,
-  );
-}
-
-async function resolveDelegatedArtifacts(
-  tx: TransactionSql,
-  requested: readonly ArtifactRequest[],
-  lock: boolean | undefined,
-  { signal, pinnedEmployees }: Pick<ReadOptions, 'signal' | 'pinnedEmployees'>,
-  offer?: ReturnOffer,
-): Promise<AuthorizedDelegatedArtifact[]> {
-  const requests = requested.filter(
-    ({ lookup }) => (lookup.referenceIds ?? lookup.memberTaskIds).length,
-  );
-  const account = requests[0]?.recipient;
-  if (!account) return [];
-  if (
-    requests.some(
-      ({ recipient }) =>
-        recipient.organizationId !== account.organizationId ||
-        recipient.personId !== account.personId,
-    )
-  )
-    throw new DataAccessError('authorization_denied');
-  signal?.throwIfAborted();
-  const discovered = await readArtifactRows(
-    tx,
-    account,
-    requests,
-    false,
-    offer,
-  );
-  if (!discovered.length) return [];
-
-  if (lock) {
-    const workspaces = [
-      ...new Set(discovered.map(({ evidence }) => evidence.sourceWorkspaceId)),
-    ].sort();
-    // All native and Office version writers take storage quota first. Pin
-    // those same keys without waiting while the caller holds its own fences.
-    // A fresh snapshot below checks the series heads after acquiring them.
-    const writers = await tx<{ locked: boolean }[]>`
-      select pg_try_advisory_xact_lock_shared(
-        hashtextextended(${account.organizationId}::text || ':' || workspace_id::text, 42)) as locked
-      from unnest(${workspaces}::uuid[]) with ordinality as source(workspace_id, position)
-      order by position`;
-    if (writers.some(({ locked }) => !locked))
-      throw Object.assign(
-        new Error('Delegated artifact version is being published'),
-        {
-          code: '55P03',
-        },
-      );
-  }
-
-  const pinned =
-    pinnedEmployees ??
-    (lock
-      ? await lockDEntryTeamEmployees(
-          tx,
-          account,
-          [
-            ...requests.map(({ recipient }) => recipient.employeeInstanceId),
-            ...discovered.map(({ evidence }) => evidence.sourceEmployeeId),
-          ],
-          signal ?? AbortSignal.timeout(1_500),
-          true,
-        )
-      : undefined);
-  const { epoch } = await readDEntryTeamEpochs(tx, account, lock ?? false);
-  const discoveredIds = new Map<number, string[]>();
-  for (const row of discovered) {
-    const ids = discoveredIds.get(row.recipientIndex);
-    if (ids) ids.push(row.id);
-    else discoveredIds.set(row.recipientIndex, [row.id]);
-  }
-  const rows = lock
-    ? await readArtifactRows(
-        tx,
-        account,
-        requests.map((request, index) => ({
-          ...request,
-          lookup: { referenceIds: discoveredIds.get(index) ?? [] },
-        })),
-        true,
-        offer,
-      )
-    : discovered;
-  const { allowedIds } = await readDEntryActiveDelegationSessions(
-    tx,
-    account,
-    [
-      ...requests.map(({ recipient }) => recipient.nativeSessionId),
-      ...rows.map(({ evidence }) => evidence.sourceNativeSessionId),
-    ],
-    signal,
-    [...new Set(requests.map(({ recipient }) => recipient.vmId))],
-  );
-  const active = new Set(allowedIds);
-  if (!rows.length) return [];
-
-  const inherited = await readDEntryDerivedFileAuthorities(
-    tx,
-    { organizationId: account.organizationId, personId: account.personId },
-    rows.flatMap(({ derived, evidence }) =>
-      derived ? [evidence.objectId] : [],
-    ),
-    lock,
-  );
-  const proofIds = new Map<number, Set<string>>();
-  for (const row of rows) {
-    if (!row.forwardedFileProofIds?.length) continue;
-    const ids = proofIds.get(row.recipientIndex) ?? new Set<string>();
-    for (const id of row.forwardedFileProofIds) ids.add(id);
-    proofIds.set(row.recipientIndex, ids);
-  }
-  const forwarded = await readDEntryReturnFileProofBatch(
-    tx,
-    [...proofIds].map(([index, ids]) => ({
-      root: { ...requests[index]!.recipient, parentNativeSessionId: null },
-      ids: [...ids],
-    })),
-    lock ?? false,
-  );
-  const result = [];
-  for (const row of rows) {
-    const { evidence: binding } = row;
-    const { recipient } = requests[row.recipientIndex]!;
-    const sources = forwarded.get(recipient.nativeSessionId);
-    const deadline = Math.min(
-      row.loginExpiresAt.getTime(),
-      row.retentionUntil?.getTime() ?? Infinity,
-      ...(row.forwardedFileProofIds ?? []).map(
-        (id) => sources?.get(id)?.deadline ?? -Infinity,
-      ),
-      row.derived
-        ? (inherited.allowed.get(binding.objectId)?.deadline ?? -Infinity)
-        : Infinity,
-    );
-    if (
-      binding.grantEpoch !== epoch(recipient) ||
-      !active.has(recipient.nativeSessionId) ||
-      !active.has(binding.sourceNativeSessionId) ||
-      (pinned &&
-        (pinned.get(recipient.employeeInstanceId)?.workspaceId !==
-          recipient.workspaceId ||
-          pinned.get(binding.sourceEmployeeId)?.workspaceId !==
-            binding.sourceWorkspaceId)) ||
-      row.returnRequestId !== dEntryTeamReturnRequestId(binding.issuerRunId) ||
-      Date.now() >= deadline
-    )
-      continue;
-    result.push({
-      reference: DelegatedArtifactReferenceSchema.parse({
-        kind: 'delegated-artifact',
-        id: row.id,
-        fileName: row.fileName,
-        format: row.format,
-      }),
-      evidence: binding,
-      returnTaskId: row.returnTaskId,
-      deadline,
-      object: StorageObjectSchema.parse({
-        id: binding.objectId,
-        organizationId: binding.organizationId,
-        workspaceId: binding.sourceWorkspaceId,
-        ownerId: binding.personId,
-        key: row.key,
-        mediaType: row.mediaType,
-        sizeBytes: Number(row.sizeBytes),
-        checksum: binding.checksum,
-        retentionUntil: row.retentionUntil?.toISOString() ?? null,
-        deletedAt: null,
-        immutable: binding.immutable,
-      }),
-    });
-  }
-  signal?.throwIfAborted();
-  return result;
-}
-
-export async function requireDEntryDelegatedArtifacts(
-  tx: TransactionSql,
-  recipient: Recipient,
-  referenceIds: readonly string[],
-  options: Parameters<typeof readDEntryDelegatedArtifacts>[3],
-) {
-  const ids = [...new Set(referenceIds)];
-  const artifacts = await readDEntryDelegatedArtifacts(
-    tx,
-    recipient,
-    { referenceIds: ids },
-    options,
-  );
-  if (
-    new Set(artifacts.map(({ reference }) => reference.id)).size !== ids.length
-  )
-    throw new DataAccessError('authorization_denied');
-  return artifacts;
 }

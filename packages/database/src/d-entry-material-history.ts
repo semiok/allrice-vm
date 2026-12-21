@@ -18,7 +18,7 @@ import {
   readDeliverableReferenceRevisions,
 } from './reference-library.ts';
 import { DataAccessError } from './data.ts';
-import { readDEntryDerivedFileAuthorities } from './d-entry-operation-files.ts';
+import { readDEntryDerivedFileAuthorities } from './d-entry-file-lineage.ts';
 import { referenceReadCapabilities } from './reference-image.ts';
 import { readWorkbenchFilePolicies } from './workbench-file-access.ts';
 

@@ -20,7 +20,7 @@ import { ZodError } from 'zod';
 import type { DEntryAccountPublicationSource } from './d-entry-account-publication.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
-import { DataAccessError } from './data.ts';
+import { DataAccessError } from './data-access-error.ts';
 import {
   DEntryA2WriteFrozenError,
   lockDEntryA2WriteScopes,
@@ -28,6 +28,7 @@ import {
 import {
   matchesDEntryTeamAuthorization,
   readDEntryTeamAccess,
+  readDEntryTeamEpochs,
   teamTaskPluginSettingKey,
 } from './team-task-plugin.ts';
 import {
@@ -908,6 +909,47 @@ export async function readDEntryActiveDelegationSessions(
     else frozenIds.push(row.native_session_id);
   }
   return { allowedIds, frozenIds };
+}
+
+/** Keep the employee and epoch pins ahead of the observer's queue rows. */
+export async function lockTeamParticipantsAndEpochs<Row>(
+  tx: TransactionSql,
+  account: Pick<DEntryAccountHostKey, 'organizationId' | 'personId' | 'vmId'>,
+  options: {
+    lock: boolean;
+    employeeIds: readonly string[];
+    signal?: AbortSignal | undefined;
+    pinnedEmployees?: ReadonlyMap<string, { workspaceId: string }> | undefined;
+    discovered: Row[];
+    readPinnedRows(): Promise<Row[]>;
+    nativeSessionIds: readonly string[];
+    vmIds: readonly string[];
+  },
+) {
+  const { lock, employeeIds, signal, pinnedEmployees } = options;
+  const pinned =
+    pinnedEmployees ??
+    (lock
+      ? await lockDEntryTeamEmployees(
+          tx,
+          account,
+          employeeIds,
+          signal ?? AbortSignal.timeout(1_500),
+          true,
+        )
+      : undefined);
+  const epochs = await readDEntryTeamEpochs(tx, account, lock, true);
+  const rows = options.lock
+    ? await options.readPinnedRows()
+    : options.discovered;
+  const { allowedIds } = await readDEntryActiveDelegationSessions(
+    tx,
+    account,
+    options.nativeSessionIds,
+    signal,
+    options.vmIds,
+  );
+  return { pinned, epochs, rows, active: new Set(allowedIds) };
 }
 
 /** The caller has already scoped q to the account. Leave pre-proof links on

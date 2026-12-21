@@ -22,9 +22,9 @@ import {
 import { getDatabase } from './core/client.ts';
 import { withRetryableTransaction } from './core/transaction-retries.ts';
 import { registerDEntryDataExport } from './execution/tool-broker.ts';
+import { delegatedExportRequestSuffix } from './d-entry-file-protection.ts';
 import {
   readDEntryRunInputFile,
-  delegatedExportRequestSuffix,
   lockDEntryDerivedFiles,
   mergeDEntryDerivedFileLineage,
   recordDEntryDerivedFileLineage,

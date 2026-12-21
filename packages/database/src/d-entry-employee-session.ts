@@ -16,7 +16,7 @@ import {
   type PersonVmBinding,
 } from '@allrice/person-vm';
 import { createDedicatedDatabase, getDatabase } from './core/client.ts';
-import { DataAccessError } from './data.ts';
+import { DataAccessError } from './data-access-error.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { readCurrentPersonVmWakeEmployee } from './capabilities/person-vm-scheduled-wake.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';

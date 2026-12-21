@@ -82,6 +82,7 @@ import type { AppendSkillHistory } from './account-capabilities/skill-history.js
 import {
   accountDisclosurePolicy,
   brandMediaHistoryKey,
+  confirmedFilesOnly,
   readAccountToolDisclosure,
   redactAccountToolDenials,
   requiresHumanAccountInput,
@@ -1879,15 +1880,14 @@ export function installAccountEmployeeToolGuard(
         const proof = reader?.(access.agent.session, {
           assistantSeq: event.seq,
         });
-        if (proof?.unconfirmed) throw Error(unavailable);
+        if (
+          proof?.unconfirmed ||
+          proof?.brandMedia ||
+          (proof?.materialHistory?.length &&
+            !confirmedFilesOnly(proof.materialHistory))
+        )
+          throw Error(unavailable);
         if (fileTransfer) {
-          if (
-            proof?.brandMedia ||
-            proof?.materialHistory?.some(
-              (pin) => pin.kind !== 'quote' || !pin.derived,
-            )
-          )
-            throw Error(unavailable);
           const bound = new Set(
             proof?.materialHistory?.map(brandMediaHistoryKey),
           );
@@ -1906,9 +1906,17 @@ export function installAccountEmployeeToolGuard(
           typeof args === 'object' &&
           'operation' in args &&
           args.operation === 'delegate';
-        if (!readTeamHistory && fileTransfer && writing)
-          throw Error(unavailable);
-        if (!readTeamHistory) return dispatch();
+        const disclosure = writing ? readCommittedDisclosure() : undefined;
+        if (!readTeamHistory) {
+          if (
+            writing &&
+            (fileTransfer ||
+              disclosure?.materialHistory?.length ||
+              disclosure?.returnFileProofIds?.length)
+          )
+            throw Error(unavailable);
+          return dispatch();
+        }
         const journal = await readTeamHistory(
           access.agent.id,
           access.agent.session,
@@ -1916,7 +1924,6 @@ export function installAccountEmployeeToolGuard(
         );
         const source = journal.message(assistant?.id);
         if (source === false) throw Error(unavailable);
-        const disclosure = writing ? readCommittedDisclosure() : undefined;
         const fileProofs = disclosure?.returnFileProofIds;
         const derivedFileMentions = disclosure?.materialHistory?.flatMap(
           (pin) => (pin.kind === 'quote' && pin.derived ? [pin.encoded] : []),

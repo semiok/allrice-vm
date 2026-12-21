@@ -782,9 +782,6 @@ export function readAccountToolDisclosure(
           frameHistory = [...sources.values()];
           // The Skill journal independently authorizes earlier resource reads
           // and their descendants. Other vocational data still taints replay.
-          const confirmedFilesOnly =
-            frameHistory.length > 0 &&
-            frameHistory.every((pin) => pin.kind === 'quote' && pin.derived);
           brandFrames.set(id, {
             ...frame,
             history: frameHistory,
@@ -795,7 +792,7 @@ export function readAccountToolDisclosure(
                 hasIndependentData &&
                 (hasUnprovedIndependentData ||
                   hasCurrentIndependentData ||
-                  !confirmedFilesOnly))) && {
+                  !confirmedFilesOnly(frameHistory)))) && {
               unproven: true as const,
             }),
           });
@@ -1028,6 +1025,13 @@ export function isEmployeeMaterialHistoryCandidate(
   return history.length > 0 && history.every(isMaterialLocator);
 }
 
+export function confirmedFilesOnly(history: readonly BrandMediaHistoryProof[]) {
+  return (
+    history.length > 0 &&
+    history.every((pin) => pin.kind === 'quote' && pin.derived === true)
+  );
+}
+
 function isMaterialLocator(proof: BrandMediaHistoryProof) {
   if (proof.kind === 'link') return true;
   if (proof.kind !== 'quote') return false;
@@ -1045,7 +1049,7 @@ function isMaterialLocator(proof: BrandMediaHistoryProof) {
   }
 }
 
-function derivedFileLocator(encoded: string) {
+export function derivedFileLocator(encoded: string) {
   const prefix = '[allrice-file:v1:';
   if (!encoded.startsWith(prefix) || !encoded.endsWith(']')) return;
   try {

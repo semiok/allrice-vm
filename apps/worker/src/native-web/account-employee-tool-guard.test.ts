@@ -3067,6 +3067,7 @@ type PriorResource = {
   kind: 'skill' | 'file' | 'unproved';
   prune?: 'next-turn' | 'same-turn';
   brand?: true;
+  firstTurnProof?: 'brand' | 'material';
 };
 const workspaceSkillResource: PriorResource = {
   label: 'workspace Skill',
@@ -3108,6 +3109,16 @@ const priorResourceCases: PriorResource[] = [
     ...workspaceSkillResource,
     label: 'workspace Skill then Brand',
     brand: true,
+  },
+  {
+    ...workspaceSkillResource,
+    label: 'first-step Brand proof',
+    firstTurnProof: 'brand',
+  },
+  {
+    ...workspaceSkillResource,
+    label: 'first-step enterprise material proof',
+    firstTurnProof: 'material',
   },
 ];
 
@@ -3426,6 +3437,28 @@ async function exerciseDerivedHistory(
     return result;
   }
 
+  if (prior.firstTurnProof) {
+    const first = beginTurn(1, '请委派给同事');
+    readDisclosure.mockReturnValueOnce(
+      prior.firstTurnProof === 'brand'
+        ? { brandMedia: { rootNativeSessionId: session.id, grant: brandGrant } }
+        : {
+            materialHistory: [
+              {
+                kind: 'link',
+                url: 'https://allricevm.bplabs.xyz/r/enterprise-reference',
+              },
+              proof,
+            ],
+          },
+    );
+    expect(await step(1, 1, first, team.name, 'delegate', true)).toMatchObject({
+      isError: true,
+    });
+    expect(readDisclosure).toHaveBeenCalledOnce();
+    expect(execute).not.toHaveBeenCalled();
+    return;
+  }
   const priorInput = beginTurn(
     priorTurn,
     sameTurn ? encoded : 'run an earlier vocational tool',

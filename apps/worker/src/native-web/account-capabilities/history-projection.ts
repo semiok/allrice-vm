@@ -20,6 +20,7 @@ import {
   brandMediaCompactionPolicy,
   brandMediaHistoryLimit,
   brandMediaHistoryKey,
+  confirmedFilesOnly,
   fileInputs,
   hasHistoricalBrandProof,
   isEmployeeMaterialHistoryCandidate,
@@ -552,13 +553,6 @@ export function isConfirmedFileTool(name: string) {
   return (
     name === DEntryDelegationToolName ||
     name === 'mcp__allrice__vocational_workspace_export_create'
-  );
-}
-
-function confirmedFilesOnly(history: readonly Source[]) {
-  return (
-    history.length > 0 &&
-    history.every((pin) => pin.kind === 'quote' && pin.derived === true)
   );
 }
 
