@@ -13914,10 +13914,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           phase = 'draft-model-revision';
           // The bulk prompt cohort leaves native follows in this document.
           // Isolate the intentional stale-revision response on a fresh mux.
+          const previousMux = fixtureMuxSignal;
           const replayAddress = new URL(createdUrl);
           replayAddress.searchParams.set('threadId', foreground.threadId);
-          await page.goto(replayAddress.href);
+          const replayResponse = await page.goto(replayAddress.href, commit);
+          expect(replayResponse?.status()).toBe(200);
+          // Start the focus deadline once the new document has a native connection.
+          await page.waitForFunction(
+            () => window.__a6Observed?.generation() != null,
+            undefined,
+            { timeout: 10_000 },
+          );
           await waitForFocusedRoot(foreground);
+          expect(previousMux?.aborted).toBe(true);
+          expect(fixtureMuxSignal).not.toBe(previousMux);
+          expect(fixtureMuxSignal?.aborted).toBe(false);
           await expandComposerSidebar();
           await page
             .getByRole('button', { name: /和 产品策划 开新会话/ })
