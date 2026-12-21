@@ -1260,6 +1260,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             originDigest: string,
             organizationId = f.org,
             provenGeneration: string = olderBirth,
+            liveRetention = false,
           ) => {
             const bytes = JSON.stringify({
               schemaVersion: 1,
@@ -1299,6 +1300,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
               ),
               verifyControlHistory,
               vmDiskRoot,
+              liveRetention,
             });
           };
           await expect(inspect(digest('unrelated origin'))).rejects.toThrow(
@@ -2195,6 +2197,25 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
             2,
           );
+          await expect(
+            inspect(nativeRootDigest(child), f.org, olderBirth, true),
+          ).resolves.toMatchObject({
+            dEntry: {
+              verified: 2,
+              sessions: expect.arrayContaining([
+                expect.objectContaining({
+                  birthGeneration: olderBirth,
+                  checks: expect.objectContaining({
+                    actualVmStorage: false,
+                    nativeHistory: false,
+                  }),
+                }),
+              ]),
+            },
+          });
+          await expect(
+            inspect(digest('unrelated origin'), f.org, olderBirth, true),
+          ).rejects.toThrow('missing_birth_generation');
           await rm(readerRoot, { recursive: true });
           await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
             'vm_storage_unreadable',

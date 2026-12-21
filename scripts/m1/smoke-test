@@ -9,12 +9,9 @@
 # Web and Worker must report the same version at the start and the end of the run (and
 # --expect-sha, when given); otherwise the run fails. Results: <out>/result.json.
 #
-# continue: a follow-up in the session the newest earlier run in the same smoke directory
-# left (same account). The database must then show the follow-up's run succeeded and the
-# session's native_root_origin bytes as that run recorded them; when the native artifact
-# is no longer the one the session began under, the origin must not name the current one
-# (the session was continued across artifacts). With no earlier session it starts one for
-# next time: skipped, not failed.
+# Continue opens the exact prior 4.x thread from the same smoke account. PostgreSQL
+# must confirm the follow-up task and the immutable thread birth. The first run can
+# establish a seed for the next run, whose report records any artifact change.
 set -euo pipefail
 unset PGHOSTADDR PGSERVICE PGSERVICEFILE
 NODE="$HOME/.local/opt/node-24.22.3/bin/node"; BIN=$(cd "$(dirname "$0")" && pwd -P)
@@ -29,7 +26,7 @@ case "${1:-}" in
     web=$(penv "$(dev_plist web)" ALLRICE_WEB_PORT)
     worker=$(penv "$(dev_plist worker)" ALLRICE_WORKER_PORT)
     creds="$HOME/allrice40-dev/qa/smoke-cred.json"; out="$HOME/allrice40-dev/qa/smoke/$ts"; extra=()
-    dbenv=$("$BIN/with-env" worker sh -c 'printf "%s\n%s" "$DATABASE_URL" "${ALLRICE_DSH_NATIVE_ARTIFACT_ID:-}"') || exit 2 ;;
+    dbenv=$("$BIN/with-env" worker sh -c 'printf "%s\n%s\n%s\n%s\n" "$DATABASE_URL" "${ALLRICE_DSH_NATIVE_ARTIFACT_ID:-}" "${ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST:-}" "${ALLRICE_DSH_D_ENTRY_RETENTION_SHA256:-}"') || exit 2 ;;
   --instance)
     task=${2:?task}; shift 2
     [[ "$task" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || exit 2
@@ -53,95 +50,163 @@ case "${1:-}" in
   *) sed -n 2,17p "$0"; exit 2 ;;
 esac
 export SMOKE_DATABASE_URL; SMOKE_DATABASE_URL=$(printf '%s\n' "$dbenv" | sed -n 1p); seal=$(printf '%s\n' "$dbenv" | sed -n 2p)
+export SMOKE_BIRTH_MANIFEST SMOKE_BIRTH_SHA256
+SMOKE_BIRTH_MANIFEST=$(printf '%s\n' "$dbenv" | sed -n 3p)
+SMOKE_BIRTH_SHA256=$(printf '%s\n' "$dbenv" | sed -n 4p)
 # A caller-given --out or --only comes later on the command line and wins.
 only=all prev=""
 for a in ${extra[@]+"${extra[@]}"} "$@"; do case "$prev" in --out) out=$a ;; --only) only=$a ;; esac; prev=$a; done
 
 SMOKE_PY=$(cat <<'PY'
-import glob, hashlib, json, os, re, shutil, subprocess, sys
+import glob, hashlib, json, os, re, shutil, subprocess, sys, time
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 def sql(q):
     url, psql = os.environ.get('SMOKE_DATABASE_URL'), shutil.which('psql', path=os.environ.get('PATH', '') + ':/opt/homebrew/bin')
     if not url or not psql: raise RuntimeError('database not readable (no DATABASE_URL or psql)')
-    p = subprocess.run([psql, url, '-X', '-v', 'ON_ERROR_STOP=1', '-At', '-F', '\t', '-c', q], capture_output=True, text=True, timeout=30)
-    if p.returncode: raise RuntimeError('psql: ' + p.stderr.strip()[:200])
+    p = subprocess.run([psql, url, '-Xq', '-v', 'ON_ERROR_STOP=1', '-At', '-F', '\t', '-c', 'begin read only; set local standard_conforming_strings=on; ' + q + '; commit'], capture_output=True, text=True, timeout=30)
+    if p.returncode: raise RuntimeError('database query failed')
     return [line.split('\t') for line in p.stdout.splitlines()]
-def origins(ids):  # session id -> (sha256 of native_root_origin::text, its artifactId, archived)
+def literal(value):
+    return "'" + value.replace("'", "''") + "'"
+
+def digest(value):
+    canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return 'sha256:' + hashlib.sha256(canonical.encode()).hexdigest()
+
+def origins(ids, account):
     ids = sorted({i for i in ids if UUID.fullmatch(i or '')})
     if not ids: return {}
-    rows = sql("select id, coalesce(native_root_origin::text, ''), coalesce(native_root_origin->>'artifactId', ''), archived_at is not null"
-               " from allrice_chat_sessions where id in (%s)" % ','.join("'%s'" % i for i in ids))
-    return {r[0]: ('sha256:' + hashlib.sha256(r[1].encode()).hexdigest() if r[1] else '', r[2], r[3] == 't') for r in rows}
+    rows = sql("""select r.thread_id, (to_jsonb(r)->'birth_artifact')::text,
+      jsonb_build_object('organizationId',r.organization_id,'personId',r.person_id,'vmId',r.vm_id,
+        'workspaceId',r.workspace_id,'employeeInstanceId',r.employee_instance_id,'threadId',r.thread_id,
+        'nativeWorkspaceId',r.native_workspace_id,'cwd',r.cwd,'nativeSessionId',r.native_session_id,
+        'parentNativeSessionId',r.parent_native_session_id,'preset',jsonb_build_object(
+          'agentPreset',r.preset_id,'employeeRevision',p.employee_revision,'employeeVersionId',p.employee_version_id))::text
+      from allrice_d_entry_employee_sessions r
+      join allrice_d_entry_employee_presets p on p.id=r.preset_id
+      join allrice_chat_sessions t on t.id=r.thread_id and t.organization_id=r.organization_id
+        and t.workspace_id=r.workspace_id and t.owner_id=r.person_id and t.employee_instance_id=r.employee_instance_id
+      join allrice_users u on u.id=r.person_id
+      where r.parent_native_session_id is null and t.archived_at is null and t.execution_generation='4.0'
+        and u.username=%s and r.thread_id in (%s)""" % (literal(account), ','.join(map(literal, ids))))
+    if len({r[0] for r in rows}) != len(rows): raise RuntimeError('ambiguous root binding')
+    historical = {}
+    manifest = os.environ.get('SMOKE_BIRTH_MANIFEST')
+    if manifest and any(raw in ('', 'null') for _, raw, _ in rows):
+        with open(manifest, 'rb') as file:
+            data = file.read(16 * 1024 * 1024 + 1)
+        if len(data) > 16 * 1024 * 1024 or 'sha256:' + hashlib.sha256(data).hexdigest() != os.environ.get('SMOKE_BIRTH_SHA256'):
+            raise RuntimeError('retention manifest digest mismatch')
+        historical = {(v['vmId'], v['organizationId'], v['personId'], b['originDigest']): b
+                      for v in json.loads(data)['vms'] for b in v['recoveredBirths']}
+    result = {}
+    for thread, raw, binding in rows:
+        binding = json.loads(binding)
+        origin = digest(binding)
+        birth = json.loads(raw) if raw else None
+        birth = birth or historical.get((binding['vmId'], binding['organizationId'], binding['personId'], origin))
+        result[thread] = (binding, origin, {k: birth[k] for k in ('birthGeneration', 'artifactId')} if birth else None)
+    return result
+
 def load(p):
-    try: return json.load(open(p))
-    except Exception: return None
-def pick(smoke, out, creds):  # prints "<session> <result.json>": the newest earlier run's usable session
-    account, seeds = json.load(open(creds))['username'], []
-    for p in glob.glob(os.path.join(smoke, '*', 'result.json')):
-        r = load(p)
-        if not r or r.get('account') != account or os.path.realpath(os.path.dirname(p)) == os.path.realpath(out): continue
-        if r.get('versionStart') != r.get('versionEnd'): continue  # switched mid-run: the session's seal is unknown
-        seeds += [(r.get('at', ''), x['check'] == 'chat', x['sessionId'], p) for x in r.get('results', [])
-                  if x.get('check') in ('chat', 'continue') and x.get('pass') and x.get('sessionId') and x.get('originDigest')]
-    seeds = sorted(seeds, reverse=True)[:20]  # newest run first, its chat session before its continue one
-    try: found = origins(s[2] for s in seeds)
-    except Exception: found = None  # verify reports the database error
-    for _, _, sid, p in seeds:
-        if found is None or (sid in found and not found[sid][2]): print(sid, p); return
-        print('[smoke-test] earlier session %s is gone or archived' % sid, file=sys.stderr)
+    try:
+        with open(p) as file: return json.load(file)
+    except (OSError, ValueError): return None
+
+def pick(smoke, out, creds):
+    account, seeds = (load(creds) or {}).get('username'), []
+    if not isinstance(account, str) or not account: return
+    for path in glob.glob(os.path.join(smoke, '*', 'result.json')):
+        report = load(path)
+        if not report or report.get('account') != account or os.path.realpath(os.path.dirname(path)) == os.path.realpath(out): continue
+        if report.get('versionStart') != report.get('versionEnd'): continue
+        seeds += [(report.get('at', ''), x['check'] == 'chat', x['threadId'], path)
+                  for x in report.get('results', []) if x.get('check') in ('chat', 'continue')
+                  and x.get('pass') and UUID.fullmatch(x.get('threadId') or '') and x.get('birthArtifact')]
+    seeds = sorted(seeds, reverse=True)[:20]
+    if not seeds: return
+    found = origins((s[2] for s in seeds), account)
+    for _, _, thread, path in seeds:
+        if thread in found:
+            binding = found[thread][0]
+            print(json.dumps({key: binding[key] for key in ('workspaceId', 'employeeInstanceId', 'threadId')}))
+            print(path)
+            return
+        print('[smoke-test] earlier thread %s is gone or archived' % thread, file=sys.stderr)
+
+def task_receipt(binding, account, prompt):
+    return sql("""select q.id,q.request_id,q.state,coalesce(q.native_message_id,'')
+      from allrice_d_entry_task_queue q
+      join allrice_users u on u.id=q.person_id
+      where q.thread_id=%s and q.vm_id=%s and q.native_session_id=%s and q.source='prompt'
+        and q.organization_id=%s and q.workspace_id=%s and q.employee_instance_id=%s
+        and u.username=%s and q.person_id=%s and q.native_receipt_id is not null
+        and q.input #> '{request,content}' @> jsonb_build_array(jsonb_build_object('type','text','text',%s::text))"""
+        % tuple(map(literal, [binding[k] for k in ('threadId', 'vmId', 'nativeSessionId', 'organizationId',
+              'workspaceId', 'employeeInstanceId')] + [account, binding['personId'], prompt])))
+
 def verify(out, seal, seed_path, started, rc):
     path = os.path.join(out, 'result.json')
     if not os.path.exists(path) or os.path.getmtime(path) < float(started):
         print('[smoke-test] this run wrote no result.json in ' + out, file=sys.stderr); return int(rc) or 1
-    r = json.load(open(path))
+    r = load(path)
+    if r is None: return int(rc) or 1
     if r.get('status') == 'NOT_RUN': return int(rc) or 2
     seed_r = load(seed_path) or {}
     r['nativeArtifactId'] = seal or None
-    try: found, error = origins(x.get('sessionId') for x in r['results']), None
+    try: found, error = origins((x.get('threadId') for x in r['results']), r['account']), ''
     except Exception as e: found, error = {}, str(e)
     for x in r['results']:
-        sid, problems = x.get('sessionId'), []
-        if sid in found: x['originDigest'], x['originArtifactId'] = found[sid][:2]
-        if sid and not x.get('continued'): x['sessionSeal'] = seal or None  # the seal the session began under
-        if x.get('check') != 'continue': continue
-        if not x.get('continued'):
-            if sid and not x.get('originDigest'): problems.append('could not record the new session origin: ' + (error or 'session not found'))
-        else:
-            seed = next((e for e in seed_r.get('results', []) if e.get('sessionId') == sid and e.get('originDigest')), None)
-            base = x['sessionSeal'] = (seed or {}).get('sessionSeal') or seed_r.get('nativeArtifactId')
-            now, runs, across = found.get(sid), [], False
-            try:  # the run of this follow-up: its user message is this run's unique prompt
-                if error: raise RuntimeError(error)
-                if not UUID.fullmatch(sid or ''): raise RuntimeError('no session id')
-                runs = sql("select r.status, coalesce(r.native_execution_binding->'execution'->>'artifactId', '') from allrice_employee_runs r"
-                           " join allrice_messages m on m.id = r.user_message_id where r.session_id = '%s' and m.content->>'text' = '%s'"
-                           % (sid, x.get('prompt', '').replace("'", "''")))
-            except Exception as e: problems.append(str(e))
-            if not problems:
-                if len(runs) != 1: problems.append('expected one run for the follow-up, found %d' % len(runs))
-                elif runs[0][0] != 'succeeded': problems.append('the follow-up run is ' + runs[0][0])
-                if not seed: problems.append('no recorded origin for the session in ' + seed_path)
-                elif not now or now[0] != seed['originDigest']: problems.append('native_root_origin changed since ' + seed_path)
-                # Across artifacts the origin keeps naming the one the session began on (D3).
-                across = bool(base and seal and base != seal)
-                if across and now and now[1] == seal: problems.append('the artifact changed since the session began, yet its origin names the current one')
-            x['database'] = {'runStatus': runs[0][0] if len(runs) == 1 else None, 'runArtifactId': runs[0][1] if len(runs) == 1 else None,
-                             'originArtifactId': now[1] if now else None, 'acrossArtifacts': across, 'continuedFrom': seed_path}
-            print('[smoke-test] continue (database): %s' % ('; '.join(problems) or 'run succeeded, origin unchanged, across artifacts: %s' % across))
-        if problems: x['pass'], x['detail'] = False, '; '.join(filter(None, [x.get('detail')] + problems))
-    failed = [x for x in r['results'] if not x.get('pass')]
-    r['passed'], r['failed'] = len(r['results']) - len(failed), len(failed)
-    r['status'] = 'FAILED' if failed else 'PASSED'
-    json.dump(r, open(path + '.tmp', 'w'), indent=1); os.replace(path + '.tmp', path)
-    return 1 if failed else 0
+        if not x.get('pass') or x['check'] == 'version': continue
+        thread = x.get('threadId')
+        try:
+            if error: raise RuntimeError(error)
+            if thread not in found: raise RuntimeError('could not record the thread birth: root not found')
+            binding, origin, birth = found[thread]
+            if not birth: raise RuntimeError('could not record the thread birth: no artifact evidence')
+            x['originDigest'], x['birthArtifact'], x['sessionSeal'] = origin, birth, seal or None
+            tasks = task_receipt(binding, r['account'], x['prompt'])
+            # The visible native terminal can precede the queue's durable update.
+            deadline = time.monotonic() + 15
+            while len(tasks) == 1 and tasks[0][2] in ('dispatching', 'running', 'recovering', 'uncertain') and time.monotonic() < deadline:
+                time.sleep(0.75)
+                tasks = task_receipt(binding, r['account'], x['prompt'])
+            if len(tasks) != 1: raise RuntimeError('expected one prompt task, found %d' % len(tasks))
+            task_id, request_id, state, native_message_id = tasks[0]
+            if state != 'succeeded' or not native_message_id:
+                raise RuntimeError('prompt task has no successful terminal receipt: ' + state)
+            if x['check'] == 'csv' and (task_id != x['taskId'] or request_id != x['requestId']):
+                raise RuntimeError('PNG delivery belongs to another prompt task')
+            x['database'] = dict(taskId=task_id, requestId=request_id, state=state, nativeMessageId=native_message_id)
+            if x.get('continued'):
+                seed = next((row for row in seed_r.get('results', []) if row.get('threadId') == thread
+                             and row.get('pass') and row.get('birthArtifact')), None)
+                if not seed: raise RuntimeError('no recorded birth for the continued thread')
+                if seed['birthArtifact'] != birth or seed['originDigest'] != origin:
+                    raise RuntimeError('immutable thread birth changed since ' + seed_path)
+                base = x['sessionSeal'] = seed.get('sessionSeal') or seed_r.get('nativeArtifactId')
+                x['database'].update(acrossArtifacts=bool(base and seal and base != seal), continuedFrom=seed_path)
+        except Exception as e:
+            x['pass'], x['detail'] = False, str(e)
+            print('[smoke-test] %s (database): %s' % (x['check'], e), file=sys.stderr)
+    r['passed'] = sum(bool(x.get('pass')) for x in r['results'])
+    r['failed'] = len(r['results']) - r['passed']
+    r['status'] = 'FAILED' if r['failed'] or int(rc) else 'PASSED'
+    with open(path + '.tmp', 'w', opener=lambda p, flags: os.open(p, flags, 0o600)) as file:
+        json.dump(r, file, indent=1)
+    os.replace(path + '.tmp', path)
+    return int(rc) or (1 if r['failed'] else 0)
 if __name__ == '__main__':
     sys.exit(pick(*sys.argv[2:]) if sys.argv[1] == 'pick' else verify(*sys.argv[2:]))
 PY
 )
-seed="" cont=()
+seed="" seed_path="" cont=()
 if [ "$only" = all ] || [[ ",$only," == *,continue,* ]]; then
-  seed=$(/usr/bin/python3 -c "$SMOKE_PY" pick "$(dirname "$out")" "$out" "$creds") || seed=""
-  [ -z "$seed" ] || cont=(--continue-session "${seed%% *}")
+  seed=$(/usr/bin/python3 -c "$SMOKE_PY" pick "$(dirname "$out")" "$out" "$creds") || exit 1
+  if [ -n "$seed" ]; then
+    { IFS= read -r selection && IFS= read -r seed_path; } <<<"$seed"
+    cont=(--continue-thread "$selection")
+  fi
 fi
 rc=0 started=$(date +%s)
 # An interrupted caller closes its own descriptor. Children still doing work
@@ -150,6 +215,6 @@ trap - EXIT
 "$NODE" "$BIN/smoke-test.mjs" --url "http://127.0.0.1:$web" --worker-url "http://127.0.0.1:$worker" \
   --creds "$creds" --out "$out" ${cont[@]+"${cont[@]}"} ${extra[@]+"${extra[@]}"} "$@" || rc=$?
 verdict=0
-/usr/bin/python3 -c "$SMOKE_PY" verify "$out" "$seal" "${seed#* }" "$started" "$rc" || verdict=$?
+/usr/bin/python3 -c "$SMOKE_PY" verify "$out" "$seal" "$seed_path" "$started" "$rc" || verdict=$?
 [ -z "${task_lock:-}" ] || qa_task_unlock "$task_lock"
 exit "$verdict"

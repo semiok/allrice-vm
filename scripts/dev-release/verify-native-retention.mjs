@@ -9,7 +9,15 @@
 // journal contract, storage roots, control history; tested in the Worker).
 import { createHash } from 'node:crypto';
 import { constants, fstatSync } from 'node:fs';
-import { lstat, open, readFile, realpath, rename, rm } from 'node:fs/promises';
+import {
+  lstat,
+  mkdtemp,
+  open,
+  readFile,
+  realpath,
+  rename,
+  rm,
+} from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -23,10 +31,12 @@ for (const value of values) {
 }
 const resign = options.get('resign');
 const noWriteRestore = options.get('allow-no-write-restore');
+const liveRetention = options.get('live-retention') === 'yes';
 const allowed = [
   'root',
   'release-sha',
   ...(resign ? ['resign'] : []),
+  ...(liveRetention && !resign ? ['live-retention'] : []),
   ...(noWriteRestore === 'yes' && resign === 'rollback'
     ? ['allow-no-write-restore']
     : []),
@@ -345,15 +355,29 @@ try {
     checkedDshNativeLaunch(configuredDshNativeLaunch());
     if (transaction && transaction.artifactId !== primary.artifactId)
       throw Error('NATIVE_RETENTION_RESIGN_ARTIFACT');
-    const checked =
-      resign === 'plan'
-        ? await planPersonVmReleaseResign(primary, managed)
-        : resign === 'apply'
-          ? await applyPersonVmReleaseResign(primary, {
-              ...managed,
-              onPrepared: () => authorizeResignWrites(transaction),
-            })
-          : await checkNativeReleaseCandidate(primary, { phase, release });
+    let checked;
+    if (resign === 'plan')
+      checked = await planPersonVmReleaseResign(primary, managed);
+    else if (resign === 'apply') {
+      const output =
+        capture &&
+        (await mkdtemp(join(dirname(capture.path), 'resigned-retention-')));
+      try {
+        checked = await applyPersonVmReleaseResign(primary, {
+          ...managed,
+          onPrepared: () => authorizeResignWrites(transaction),
+          ...(output && { publish: { output, approved: capture } }),
+        });
+      } catch (error) {
+        if (output) await rm(output, { recursive: true, force: true });
+        throw error;
+      }
+    } else
+      checked = await checkNativeReleaseCandidate(primary, {
+        phase,
+        release,
+        liveRetention,
+      });
     console.log(
       JSON.stringify({
         verified: resign !== 'plan',

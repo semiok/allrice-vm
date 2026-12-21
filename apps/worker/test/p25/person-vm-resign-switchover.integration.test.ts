@@ -73,6 +73,7 @@ import { prepareServiceBuildManifest } from '../../../../packages/database/src/s
 import * as NativeArtifact from '../../src/harness/dsh-native-artifact.js';
 import {
   applyPersonVmReleaseResign,
+  captureNativeRetention,
   checkNativeReleaseCandidate,
   dEntrySourceImageIdentity,
   digestDEntryNativeStorage,
@@ -389,16 +390,12 @@ for (const lane of ['legacy', 'account'] as const) {
                 instructions: 'Preserved fixture instructions',
               }),
             ).toBeTruthy();
-            await pinDEntryEmployeeSession(
-              tx,
-              {
-                ...target,
-                preset,
-                nativeSessionId,
-                parentNativeSessionId: null,
-              },
-              birth,
-            );
+            await pinDEntryEmployeeSession(tx, {
+              ...target,
+              preset,
+              nativeSessionId,
+              parentNativeSessionId: null,
+            });
           });
           const cutover = createDEntryCutoverGateStore(sql);
           await cutover.freeze({
@@ -446,7 +443,9 @@ for (const lane of ['legacy', 'account'] as const) {
             ? sql`select birth_artifact, xmin::text from allrice_d_entry_employee_sessions where vm_id=${vmId}`
             : sql`select d_entry_native_root->'birthArtifact' as birth_artifact,xmin::text from allrice_chat_sessions where id=${thread.id}`;
         const storedBirth = await readBirth();
-        expect(storedBirth).toMatchObject([{ birth_artifact: birth }]);
+        expect(storedBirth).toMatchObject([
+          { birth_artifact: lane === 'account' ? null : birth },
+        ]);
 
         const captureRoot = join(root, 'capture', vmId);
         const home =
@@ -852,6 +851,12 @@ for (const lane of ['legacy', 'account'] as const) {
             await digestDEntryNativeStorage(sessions, workspace),
         };
         const manifestPath = join(dirname(captureRoot), 'manifest.json');
+        let recoveredBirths: {
+          originDigest: string;
+          birthGeneration: string;
+          artifactId: string;
+          vmReferenceDigest: string;
+        }[] = [];
         async function capture() {
           const snapshot = {
             vmId,
@@ -863,19 +868,19 @@ for (const lane of ['legacy', 'account'] as const) {
               workDiskDigest: nativeRootDigest(launchSeal.workDisk),
             }),
             nativeStorageDigests,
-            recoveredBirths: [],
+            recoveredBirths,
           };
           const json = JSON.stringify({ schemaVersion: 1, vms: [snapshot] });
           await writeFile(manifestPath, json);
           return {
             snapshot,
+            receipt: { path: manifestPath, sha256: digest(json) },
             inventory: readDEntryNativeRetentionManifest(
               manifestPath,
               digest(json),
             ),
           };
         }
-        const { snapshot, inventory } = await capture();
         const release = await sealBuild(join(root, 'release'), configuration);
         const previous = await sealBuild(
           join(root, 'previous'),
@@ -912,6 +917,34 @@ for (const lane of ['legacy', 'account'] as const) {
           args: [entrypoint],
           profile: '',
         });
+        if (lane === 'account') {
+          const output = await mkdtemp(join(root, 'official-capture-'));
+          const capture = await captureNativeRetention({
+            source: previous,
+            generation: oldGeneration,
+            output,
+            sql,
+            ext4Reader: debugfs,
+          });
+          const manifest = JSON.parse(await readFile(capture.path, 'utf8'));
+          expect(manifest.vms).toHaveLength(1);
+          recoveredBirths = manifest.vms[0].recoveredBirths;
+          expect(recoveredBirths).toEqual([expect.objectContaining(birth)]);
+          expect(await readFile(capture.path + '.sha256', 'utf8')).toContain(
+            capture.sha256.slice(7),
+          );
+          expect(manifest.vms[0].nativeStorageDigests).toEqual(
+            nativeStorageDigests,
+          );
+          await cp(join(output, vmId, 'birth'), join(captureRoot, 'birth'), {
+            recursive: true,
+          });
+        }
+        const {
+          snapshot,
+          inventory,
+          receipt: approvedCapture,
+        } = await capture();
         const options = {
           release,
           previous,
@@ -1055,9 +1088,12 @@ for (const lane of ['legacy', 'account'] as const) {
           control.mockReturnValue(controlArtifact);
         }
         expect(await inspectSeal()).toEqual(oldBytes);
-        await expect(
-          applyPersonVmReleaseResign(primary, options),
-        ).resolves.toMatchObject({
+        const refreshedOutput = await mkdtemp(join(root, 'refreshed-capture-'));
+        const changed = await applyPersonVmReleaseResign(primary, {
+          ...options,
+          publish: { output: refreshedOutput, approved: approvedCapture },
+        });
+        expect(changed).toMatchObject({
           resignedVmCount: 1,
           dEntry: {
             sessions: [
@@ -1075,6 +1111,15 @@ for (const lane of ['legacy', 'account'] as const) {
         expect(JSON.parse(updated.toString('utf8')).launch?.workDisk).toEqual(
           launchSeal?.workDisk,
         );
+        const refreshed = readDEntryNativeRetentionManifest(
+          changed.refreshedCapture!.path,
+          changed.refreshedCapture!.sha256,
+        );
+        expect(refreshed!.get(vmId)?.referenceDigest).toBe(digest(updated));
+        expect(refreshed!.get(vmId)?.recoveredBirths).toEqual(
+          inventory!.get(vmId)?.recoveredBirths,
+        );
+        expect(await readFile(captureSeal)).toEqual(oldBytes);
         expect(await readBirth()).toEqual(storedBirth);
         await expect(
           inspectPersonVmReleaseRollback({
@@ -1203,6 +1248,102 @@ for (const lane of ['legacy', 'account'] as const) {
         await applyPersonVmReleaseResign(primary, nextOperation);
         const candidateBytes = await inspectSeal();
         await bootAndRead(next);
+        const everyday = join(root, 'everyday-journal');
+        await cp(sessions, everyday, { recursive: true });
+        const writerCtx = new Context();
+        try {
+          await writerCtx.plugin(persistence, { root: everyday }).await();
+          const store = writerCtx.get(
+            'sessionPersistence',
+          ) as SessionPersistence;
+          await using writer = await store.open(
+            SessionId(nativeSessionId),
+            'write',
+            { signal },
+          );
+          const prior = await writer.read(0, undefined, { signal });
+          const seq = prior.events.at(-1)!.seq + 1;
+          await writer.append([
+            {
+              type: 'agent/inbox/spliced',
+              seq: SessionSeq(seq),
+              time: Date.now(),
+              data: {
+                target: 'next-turn',
+                start: 0,
+                inserted: [
+                  createUserMessage({
+                    content: [
+                      { type: 'text', text: '日常聊天写入后的下一次部署' },
+                    ],
+                    source: { kind: 'user' },
+                  }),
+                ],
+              },
+            },
+          ]);
+          await writer.flush();
+        } finally {
+          await writerCtx.fiber.dispose();
+        }
+        mount = await disks.attach(disk, signal);
+        const originalWork = await readFile(join(mount, 'work-4.1.ext4'));
+        await importJournals(
+          join(mount, 'work-4.1.ext4'),
+          everyday,
+          '/.allrice-host-private/dsh/sessions',
+          true,
+        );
+        await disks.detach(disk, signal);
+        mount = undefined;
+        const normal = { ...options, liveRetention: true };
+        await expect(
+          checkNativeReleaseCandidate(primary, {
+            ...normal,
+            phase: 'pre-stop',
+          }),
+        ).resolves.toMatchObject({ dEntry: { verified: 1 } });
+        await expect(
+          checkNativeReleaseCandidate(primary, { ...normal, phase: 'stopped' }),
+        ).resolves.toMatchObject({
+          dEntry: {
+            verified: 1,
+            sessions: [
+              expect.objectContaining({
+                checks: expect.objectContaining({
+                  actualVmStorage: true,
+                  nativeHistory: true,
+                }),
+              }),
+            ],
+          },
+        });
+        await expect(
+          checkNativeReleaseCandidate(primary, {
+            ...options,
+            dEntryRetention: refreshed,
+            phase: 'stopped',
+          }),
+        ).rejects.toThrow('vm_source_image_identity');
+        const nextCapture = await captureNativeRetention({
+          source: release,
+          generation: newGeneration,
+          output: await mkdtemp(join(root, 'next-capture-')),
+          prior: changed.refreshedCapture,
+          sql,
+          ext4Reader: debugfs,
+        });
+        expect(
+          readDEntryNativeRetentionManifest(
+            nextCapture.path,
+            nextCapture.sha256,
+          )?.get(vmId)?.recoveredBirths,
+        ).toEqual(refreshed!.get(vmId)?.recoveredBirths);
+        // Rollback also binds the ext4 metadata to the original work image.
+        mount = await disks.attach(disk, signal);
+        await writeFile(join(mount, 'work-4.1.ext4'), originalWork);
+        await disks.detach(disk, signal);
+        mount = undefined;
         await verifyActualVmStorage(
           disks,
           {

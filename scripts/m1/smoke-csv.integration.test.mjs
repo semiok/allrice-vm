@@ -1,8 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { createRequire } from 'node:module';
 import { crc32, deflateSync } from 'node:zlib';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { assertRuntimeFixtureDatabase } from '../../packages/database/src/runtime-fixture-database.ts';
+import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest';
+import { createRuntimeFixtureDatabase } from '../../packages/database/src/runtime.fixture.ts';
+import { createRunAuthorityFixture } from '../../packages/database/src/run-authority.fixture.ts';
+import * as client from '../../packages/database/src/core/client.ts';
+import {
+  authenticateSession,
+  createSession,
+} from '../../packages/database/src/identity.ts';
+import { createEmployeeInstance } from '../../packages/database/src/employees/employee-instances.ts';
+import { createChatSession } from '../../packages/database/src/workspace/service.ts';
 import {
   findSmokeCsvDelivery,
   smokeCsvProofSql,
@@ -10,42 +17,12 @@ import {
 } from './smoke-reply.mjs';
 
 const suite =
-  process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
-    ? describe.sequential
-    : describe.skip;
-const id = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
-const [
-  org,
-  workspace,
-  owner,
-  sessionId,
-  userMessageId,
-  assistantMessageId,
-  runId,
-  objectId,
-  version,
-] = Array.from({ length: 9 }, (_, i) => id(i + 1));
-const prompt = '冒烟测试 scope：按渠道汇总这个 CSV，画一张柱状图。';
-const base = 'https://allrice.invalid';
-const href = `/api/v1/files/${objectId}/download`;
-const caption = '渠道下单量柱状图';
-const markdown = `![${caption}](${href})`;
-const input = {
-  sessionId,
-  userMessageId,
-  assistantMessageId,
-  runId,
-  prompt,
-  account: 'smoke',
-};
-const observed = {
-  userMessageId,
-  assistantMessageId,
-  runId,
-  links: [],
-  images: [],
-  captions: [caption],
-};
+  process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
+const prompt = "冒烟测试：汇总这个 CSV，画柱状图（'渠道'）。";
+const fileName = '渠道汇总.png';
+const nativeSessionId = 'dsh-smoke-native-session';
+const turn = 3;
+const artifact = 'sha256:' + 'a'.repeat(64);
 const chunk = (type, data = Buffer.alloc(0)) => {
   const result = Buffer.alloc(data.length + 12);
   result.writeUInt32BE(data.length);
@@ -54,10 +31,7 @@ const chunk = (type, data = Buffer.alloc(0)) => {
   result.writeUInt32BE(crc32(result.subarray(4, -4)), result.length - 4);
   return result;
 };
-function png(
-  width = 1,
-  imageData = deflateSync(Buffer.from([0, 0, 0, 0, 255])),
-) {
+function png(width = 1) {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width);
   header.writeUInt32BE(1, 4);
@@ -66,275 +40,257 @@ function png(
   return Buffer.concat([
     Buffer.from('89504e470d0a1a0a', 'hex'),
     chunk('IHDR', header),
-    chunk('IDAT', imageData),
+    chunk('IDAT', deflateSync(Buffer.from([0, 0, 0, 0, 255]))),
     chunk('IEND'),
   ]);
 }
-const metadata = (bytes) => ({
+const bytes = png();
+const metadata = {
   mediaType: 'image/png',
   sizeBytes: bytes.length,
-  checksum: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
-});
+  checksum: 'sha256:' + createHash('sha256').update(bytes).digest('hex'),
+};
+const rollback = Error('roll back isolated smoke assertion');
 
-suite('CSV smoke exact-turn PNG delivery proof', () => {
-  let sql, schema, fromMarkdown;
+suite('4.x CSV smoke proof on the migrated PostgreSQL schema', () => {
+  let fixture, db, input, observed, ids, scope;
   beforeAll(async () => {
-    const url = process.env.ALLRICE_TEST_DATABASE_URL;
-    assertRuntimeFixtureDatabase(new URL(url));
-    const postgres = createRequire(
-      new URL('../../packages/database/package.json', import.meta.url),
-    )('postgres');
-    sql = postgres(url, { max: 1 });
-    schema = `smoke_csv_${randomUUID().replaceAll('-', '')}`;
-    await sql.unsafe(`create schema ${schema}`);
-    await sql.unsafe(`set search_path to ${schema}`);
-    // Minimal physical columns of the existing read-only query, no product migrations or Runs.
-    await sql.unsafe(`
-      create table allrice_users(id uuid,username text);
-      create table allrice_chat_sessions(id uuid,organization_id uuid,workspace_id uuid,owner_id uuid);
-      create table allrice_runs(id uuid,organization_id uuid,workspace_id uuid,owner_id uuid,state text);
-      create table allrice_employee_runs(run_id uuid,organization_id uuid,workspace_id uuid,owner_id uuid,session_id uuid,user_message_id uuid,assistant_message_id uuid,status text);
-      create table allrice_messages(id uuid,organization_id uuid,workspace_id uuid,owner_id uuid,session_id uuid,role text,status text,content jsonb);
-      create table allrice_workbench_artifacts(version_id uuid,organization_id uuid,workspace_id uuid,owner_id uuid,run_id uuid);
-      create table allrice_deliverable_versions(id uuid,organization_id uuid,workspace_id uuid,owner_id uuid,object_id uuid,session_id uuid,format text,file_name text);
-      create table allrice_storage_objects(id uuid,organization_id uuid,workspace_id uuid,owner_id uuid,media_type text,size_bytes bigint,checksum text,state text,immutable boolean,category text,deleted_at timestamptz,retention_until timestamptz);
-      create table allrice_file_references(object_id uuid,session_id uuid,organization_id uuid,workspace_id uuid,owner_id uuid);
-    `);
-    const webRequire = createRequire(
-      new URL('../../apps/web/package.json', import.meta.url),
+    fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    db = fixture.db;
+    vi.spyOn(client, 'getDatabase').mockReturnValue(db);
+    const { org, workspace, user } = await createRunAuthorityFixture(db, {
+      configure: false,
+    });
+    const login = await createSession(user);
+    const context = await authenticateSession(login.token, {
+      organizationId: org,
+      workspaceId: workspace,
+    });
+    const instance = await createEmployeeInstance(context, {
+      expectedOwnerId: user,
+      workspaceId: workspace,
+      requestId: randomUUID(),
+      profile: { name: 'CSV smoke' },
+    });
+    const employee = instance.id;
+    const version = instance.source.employeeVersionId;
+    const { id: threadId } = await createChatSession(
+      context,
+      {
+        workspaceId: workspace,
+        employeeInstanceId: employee,
+        title: 'CSV smoke',
+      },
+      { executionGeneration: '4.0' },
     );
-    ({ fromMarkdown } = await import(
-      webRequire.resolve('mdast-util-from-markdown')
-    ));
-  }, 30_000);
+    const [vm, task, request, run, step, object, deliverable] = Array.from(
+      { length: 7 },
+      () => randomUUID(),
+    );
+    const account = 'smoke-fixture';
+    await db`update allrice_users set username=${account} where id=${user}`;
+    scope = { org, workspace, user };
+    ids = { task, run, step, object, deliverable, request };
+    input = { threadId, nativeSessionId, turn, prompt, account };
+    observed = { nativeSessionId, turn, files: [fileName] };
+    const preset =
+      'allrice-employee-' + employee + '-r' + instance.revision + '-' + version;
+    await db`insert into allrice_d_entry_employee_presets
+      (id,organization_id,workspace_id,person_id,employee_instance_id,employee_revision,employee_version_id,instructions)
+      values(${preset},${org},${workspace},${user},${employee},${instance.revision},${version},'CSV smoke')`;
+    await db`insert into person_virtual_machines
+      (vm_id,person_id,organization_id,phase,disk_tier,native_created,disk_retained,instance_id,lease_epoch)
+      values(${vm},${user},${org},'stopped','warm',true,true,gen_random_uuid(),1)`;
+    await db`insert into allrice_d_entry_employee_root_claims(thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+      values(${threadId},${threadId},${vm},'native-workspace',${preset})`;
+    await db`insert into allrice_d_entry_employee_sessions
+      (thread_id,organization_id,workspace_id,person_id,employee_instance_id,vm_id,native_session_id,
+       cwd,native_workspace_id,preset_id,birth_artifact)
+       values(${threadId},${org},${workspace},${user},${employee},${vm},${nativeSessionId},
+        ${'/work/employees/' + employee},'native-workspace',${preset},
+        ${db.json({ artifactId: artifact, birthGeneration: 'dsh-0.3.0-rc.4-123abcd' })})`;
+    await db`insert into allrice_d_entry_task_quotas(person_id,next_position) values(${user},1)`;
+    const requestInput = {
+      request: {
+        content: [
+          { type: 'file', receiptId: 'csv' },
+          { type: 'text', text: prompt },
+        ],
+      },
+    };
+    await db`insert into allrice_d_entry_task_queue
+      (id,position,dispatch_position,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
+       vm_id,native_session_id,source,request_id,login_session_id,input,state,native_attempt_id,native_operation,
+       native_instance_id,native_epoch,native_generation,native_receipt_id,native_message_id,native_cursor)
+      values(${task},1,1,${org},${workspace},${user},${employee},${threadId},${vm},${nativeSessionId},
+       'prompt',${request},${login.id},${db.json(requestInput)},'succeeded',gen_random_uuid(),'dispatch',
+       gen_random_uuid(),1,gen_random_uuid(),'accepted-native-request','native-user-message',1)`;
+    const spec = {
+      generation: '4.0',
+      source: 'dsh-native-prompt',
+      threadId,
+      vmId: vm,
+      employeeInstanceId: employee,
+      rootSessionId: nativeSessionId,
+      nativeRequestId: request,
+      loginSessionId: login.id,
+    };
+    await db`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
+      values(${run},${org},${workspace},${user},'succeeded',${db.json(spec)})`;
+    await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+      values(${step},${org},${workspace},${run},1,'step.started',
+        ${db.json({ source: 'dsh-native-attempt', kind: 'assistant', sessionId: nativeSessionId, turn })})`;
+  }, 90_000);
   afterAll(async () => {
-    try {
-      if (schema) await sql.unsafe(`drop schema if exists ${schema} cascade`);
-    } finally {
-      await sql?.end();
-    }
+    vi.restoreAllMocks();
+    await fixture?.close();
   }, 30_000);
-  beforeEach(async () => {
-    await sql.unsafe(
-      'truncate allrice_users,allrice_chat_sessions,allrice_runs,allrice_employee_runs,allrice_messages,allrice_workbench_artifacts,allrice_deliverable_versions,allrice_storage_objects,allrice_file_references',
-    );
-    await sql`insert into allrice_users values(${owner},'smoke')`;
-    await sql`insert into allrice_chat_sessions values(${sessionId},${org},${workspace},${owner})`;
-    await sql`insert into allrice_runs values(${runId},${org},${workspace},${owner},'succeeded')`;
-    await sql`insert into allrice_employee_runs values(${runId},${org},${workspace},${owner},${sessionId},${userMessageId},${assistantMessageId},'succeeded')`;
-    await sql`insert into allrice_messages values(${userMessageId},${org},${workspace},${owner},${sessionId},'user','completed',${sql.json({ text: prompt })}),
-      (${assistantMessageId},${org},${workspace},${owner},${sessionId},'assistant','completed',${sql.json({ text: markdown })})`;
-    await sql`insert into allrice_workbench_artifacts values(${version},${org},${workspace},${owner},${runId})`;
-    await sql`insert into allrice_deliverable_versions values(${version},${org},${workspace},${owner},${objectId},${sessionId},'png','渠道汇总.png')`;
-    const meta = metadata(png());
-    await sql`insert into allrice_storage_objects values(${objectId},${org},${workspace},${owner},'image/png',${meta.sizeBytes},${meta.checksum},'ready',true,'exports',null,null)`;
-    await sql`insert into allrice_file_references values(${objectId},${sessionId},${org},${workspace},${owner})`;
-  });
-  const proof = async (overrides = {}) =>
-    (await sql.unsafe(smokeCsvProofSql({ ...input, ...overrides })))[0]?.proof;
-  const find = (record, changes = {}) =>
+  async function publish(tx, overrides = {}) {
+    const { org, workspace, user } = scope;
+    const { object, run, step, deliverable } = ids;
+    const {
+      state = 'ready',
+      immutable = true,
+      category = 'exports',
+      mediaType = 'image/png',
+      expired = false,
+      stepId = step,
+    } = overrides;
+    const createdAt = expired
+      ? new Date(Date.now() - 2 * 86_400_000)
+      : new Date();
+    const expires = expired ? new Date(Date.now() - 86_400_000) : null;
+    await tx`insert into allrice_storage_objects(id,organization_id,workspace_id,owner_id,object_key,category,
+      media_type,size_bytes,checksum,state,immutable,created_at,retention_until)
+      values(${object},${org},${workspace},${user},${'smoke/' + object},${category},${mediaType},
+        ${metadata.sizeBytes},${metadata.checksum},${state},${immutable},${createdAt},${expires})`;
+    await tx`insert into allrice_deliverable_versions(id,organization_id,workspace_id,owner_id,object_id,series_id,
+      version,session_id,format,file_name)
+      values(${deliverable},${org},${workspace},${user},${object},gen_random_uuid(),1,${input.threadId},'png',${fileName})`;
+    await tx`insert into allrice_workbench_artifacts(version_id,organization_id,workspace_id,owner_id,run_id,kind,
+      provenance,request_id,request_digest)
+      values(${deliverable},${org},${workspace},${user},${run},'file',
+        ${db.json({ kind: 'tool_result', runId: run, stepId, operationId: null })},
+        ${'dsh-delivery:' + 'a'.repeat(64) + ':' + 'b'.repeat(64)},${artifact})`;
+  }
+
+  async function withDelivery(test, overrides) {
+    await expect(
+      db.begin(async (transaction) => {
+        await publish(transaction, overrides);
+        await test(transaction);
+        throw rollback;
+      }),
+    ).rejects.toBe(rollback);
+  }
+
+  const proof = async (tx, changes = {}) =>
+    (await tx.unsafe(smokeCsvProofSql({ ...input, ...changes })))[0]?.proof;
+  const find = (proof, changes = {}) =>
     findSmokeCsvDelivery({
       observed,
-      proof: record,
-      sessionId,
-      base,
-      fromMarkdown,
+      proof,
+      threadId: input.threadId,
       ...changes,
     });
 
-  it.each(['exports', 'artifacts'])(
-    'proves one exact user→Run→assistant and its generated session PNG in %s',
-    async (category) => {
-      await sql`update allrice_storage_objects set category=${category}`;
-      const record = await proof();
-      expect(record).toMatchObject({
-        sessionId,
-        userMessageId,
-        assistantMessageId,
-        runId,
-        objects: [
-          {
-            id: objectId,
-            runId,
-            sessionId,
-            state: 'ready',
-            immutable: true,
-            format: 'png',
-          },
-        ],
+  it('joins a successful account task and this turn’s published PNG', () =>
+    withDelivery(async (tx) => {
+      const confirmed = await proof(tx);
+      expect(confirmed).toMatchObject({
+        taskId: ids.task,
+        requestId: ids.request,
       });
-      expect(find(record)).toMatchObject({
-        id: objectId,
-        href: `${base}${href}`,
-        kind: 'native-caption',
+      expect(find(confirmed)).toMatchObject({
+        ...metadata,
+        id: ids.object,
+        runId: ids.run,
+        fileName,
       });
       expect(
-        validateSmokeCsvPng(png(), record.objects[0], 'image/png'),
+        validateSmokeCsvPng(bytes, find(confirmed), 'image/png'),
       ).toMatchObject({ width: 1, height: 1 });
-    },
+    }));
+
+  it('rejects a different login owner, root, prompt or turn', () =>
+    withDelivery(async (tx) => {
+      for (const changed of [
+        { account: 'foreign-smoke-owner' },
+        { threadId: randomUUID() },
+        { nativeSessionId: 'another-native-session' },
+        { prompt: 'another prompt' },
+      ])
+        expect(await proof(tx, changed)).toBeUndefined();
+      const wrongTurn = await proof(tx, { turn: turn + 1 });
+      expect(wrongTurn.objects).toEqual([]);
+      expect(() => find(wrongTurn)).toThrow('csv_turn_not_confirmed');
+    }));
+
+  it.each([
+    ["update allrice_d_entry_task_queue set state='failed'", 'task'],
+    ["update allrice_runs set state='failed'", 'run'],
+  ])('refuses damaged %s evidence', (change, relation) =>
+    withDelivery(async (tx) => {
+      await tx.unsafe(change);
+      const record = await proof(tx);
+      if (relation === 'task') expect(record).toBeUndefined();
+      else expect(record.objects).toEqual([]);
+      expect(() => find(record)).toThrow();
+    }),
   );
+
   it.each([
-    'sessionId',
-    'userMessageId',
-    'assistantMessageId',
-    'runId',
-    'prompt',
-    'account',
-  ])('rejects a different %s at the real SQL boundary', async (key) => {
-    expect(
-      await proof({ [key]: key.endsWith('Id') ? id(99) : 'different' }),
-    ).toBeUndefined();
-  });
-  it.each([
-    [
-      'allrice_messages',
-      `session_id='${id(99)}'`,
-      `id='${assistantMessageId}'`,
-    ],
-    ['allrice_messages', "status='failed'", `id='${assistantMessageId}'`],
-    ['allrice_messages', "role='user'", `id='${assistantMessageId}'`],
-    ['allrice_messages', `owner_id='${id(99)}'`, `id='${userMessageId}'`],
-    ['allrice_runs', "state='failed'", 'true'],
-    ['allrice_employee_runs', "status='running'", 'true'],
-    ['allrice_chat_sessions', `workspace_id='${id(99)}'`, 'true'],
-  ])(
-    'rejects mismatched/completing turn rows: %s %s',
-    async (table, change, where) => {
-      await sql.unsafe(`update ${table} set ${change} where ${where}`);
-      expect(await proof()).toBeUndefined();
-    },
-  );
-  it.each([
-    ['allrice_workbench_artifacts', `run_id='${id(99)}'`],
-    ['allrice_workbench_artifacts', `owner_id='${id(99)}'`],
-    ['allrice_deliverable_versions', `session_id='${id(99)}'`],
-    ['allrice_deliverable_versions', `object_id='${id(99)}'`],
-    ['allrice_file_references', `session_id='${id(99)}'`],
-    ['allrice_file_references', `organization_id='${id(99)}'`],
-    ['allrice_storage_objects', `workspace_id='${id(99)}'`],
-    ['allrice_storage_objects', "media_type='image/jpeg'"],
-    ['allrice_storage_objects', "state='pending'"],
-    ['allrice_storage_objects', 'immutable=false'],
-    ['allrice_storage_objects', "category='uploads'"],
-    [
-      'allrice_storage_objects',
-      "retention_until=clock_timestamp()-interval '1 day'",
-    ],
-  ])(
-    'rejects unrelated or unavailable delivery rows: %s %s',
-    async (table, change) => {
-      await sql.unsafe(`update ${table} set ${change}`);
-      const record = await proof();
+    { state: 'pending' },
+    { immutable: false },
+    { mediaType: 'image/jpeg' },
+    { category: 'uploads' },
+    { expired: true },
+    { stepId: randomUUID() },
+  ])('refuses unavailable or unrelated delivery %j', (overrides) =>
+    withDelivery(async (tx) => {
+      const record = await proof(tx);
       expect(record.objects).toEqual([]);
-      expect(() => find(record)).toThrow('csv_current_png_delivery_missing');
-    },
+      expect(() => find(record)).toThrow('csv_visible_delivery_not_confirmed');
+    }, overrides),
   );
-  it('keeps ordinary named anchors and extensionless img URLs', async () => {
-    const record = await proof();
-    expect(
-      find(
-        { ...record, text: `[下载柱状图](${href})` },
-        {
-          observed: {
-            ...observed,
-            captions: [],
-            links: [{ href: `${href}?name=result.png`, text: '下载柱状图' }],
-          },
-        },
-      ).kind,
-    ).toBe('anchor');
-    expect(
-      find(record, { observed: { ...observed, captions: [], images: [href] } })
-        .kind,
-    ).toBe('img');
+
+  it('requires one visible file from this turn, not text or a duplicate name', () =>
+    withDelivery(async (tx) => {
+      const confirmed = await proof(tx);
+      for (const files of [[], ['old.png'], [fileName, fileName]]) {
+        expect(() =>
+          find(confirmed, { observed: { ...observed, files } }),
+        ).toThrow('csv_visible_delivery_not_confirmed');
+      }
+    }));
+
+  it('rejects wrong MIME, byte count, checksum, corrupt CRC, truncation and invalid dimensions', () => {
+    expect(() => validateSmokeCsvPng(bytes, metadata, 'image/jpeg')).toThrow();
     expect(() =>
-      find(record, {
-        observed: {
-          ...observed,
-          captions: [],
-          images: [`/api/v1/files/${id(99)}/download`],
-        },
-      }),
+      validateSmokeCsvPng(bytes, { ...metadata, sizeBytes: 4 }, 'image/png'),
     ).toThrow();
     expect(() =>
-      find(record, {
-        observed: {
-          ...observed,
-          captions: [],
-          images: [`https://elsewhere.invalid${href}`],
-        },
-      }),
-    ).toThrow();
-    expect(() =>
-      find(record, { observed: { ...observed, runId: id(99) } }),
-    ).toThrow('csv_turn_not_confirmed');
-    expect(() =>
-      find(record, { observed: { ...observed, assistantMessageId: id(99) } }),
-    ).toThrow('csv_turn_not_confirmed');
-  });
-  it.each([
-    `\`${markdown}\``,
-    `\`\`\`md\n${markdown}\n\`\`\``,
-    `<!-- ${markdown} -->`,
-    `[${caption}](${href})`,
-  ])(
-    'does not turn code, comments or an ordinary unnamed link into an image: %s',
-    async (text) => {
-      const record = await proof();
-      expect(() => find({ ...record, text })).toThrow(
-        'csv_current_png_delivery_missing',
-      );
-    },
-  );
-  it('parses reference images, but requires a same-origin delivery and exact native caption', async () => {
-    const record = await proof();
-    expect(
-      find({ ...record, text: `![${caption}][image]\n\n[image]: ${href}` })
-        .kind,
-    ).toBe('native-caption');
-    expect(() =>
-      find({
-        ...record,
-        text: `![${caption}](https://elsewhere.invalid${href})`,
-      }),
-    ).toThrow();
-    expect(() =>
-      find(record, {
-        observed: { ...observed, captions: [`earlier ${caption}`] },
-      }),
-    ).toThrow();
-    expect(() =>
-      find({
-        ...record,
-        text: `${markdown}\n\n![${caption}](/api/v1/files/${id(99)}/download)`,
-      }),
-    ).toThrow();
-  });
-  it('rejects wrong HTTP/ledger MIME, size/hash, corrupt CRC, truncation and invalid dimensions', () => {
-    const bytes = png(),
-      meta = metadata(bytes);
-    for (const invalid of [
-      { ...meta, mediaType: 'image/jpeg' },
-      { ...meta, sizeBytes: bytes.length + 1 },
-      { ...meta, checksum: `sha256:${'0'.repeat(64)}` },
-    ])
-      expect(() => validateSmokeCsvPng(bytes, invalid, 'image/png')).toThrow();
-    expect(() =>
-      validateSmokeCsvPng(bytes, meta, 'application/octet-stream'),
+      validateSmokeCsvPng(
+        bytes,
+        { ...metadata, checksum: artifact },
+        'image/png',
+      ),
     ).toThrow();
     const corrupt = Buffer.from(bytes);
-    corrupt[45] ^= 1;
-    expect(() =>
-      validateSmokeCsvPng(corrupt, metadata(corrupt), 'image/png'),
-    ).toThrow('csv_png_crc_invalid');
-    for (const invalid of [
-      Buffer.from('not a PNG'),
-      bytes.subarray(0, -1),
-      Buffer.concat([bytes, Buffer.from('tail')]),
-      png(8193),
-    ])
-      expect(() =>
-        validateSmokeCsvPng(invalid, metadata(invalid), 'image/png'),
-      ).toThrow();
+    corrupt[30] ^= 1;
+    const check = (value) =>
+      validateSmokeCsvPng(
+        value,
+        {
+          mediaType: 'image/png',
+          sizeBytes: value.length,
+          checksum:
+            'sha256:' + createHash('sha256').update(value).digest('hex'),
+        },
+        'image/png',
+      );
+    expect(() => check(corrupt)).toThrow();
+    expect(() => check(bytes.subarray(0, -1))).toThrow();
+    expect(() => check(png(8193))).toThrow();
   });
 });

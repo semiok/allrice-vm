@@ -3,13 +3,16 @@ import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import {
   access,
+  cp,
   lstat,
   mkdir,
   mkdtemp,
   open,
+  readFile,
   readdir,
   realpath,
   rm,
+  writeFile,
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -39,7 +42,7 @@ import {
   readNativeJournalContractHighWater,
   readSealedPersonVmReleaseStorage,
   resolveDEntryNativeBirthDigest,
-  type readDEntryNativeRetentionManifest,
+  readDEntryNativeRetentionManifest,
 } from '@allrice/database';
 import {
   ACCOUNT_WORK_DISK_NAME,
@@ -459,6 +462,7 @@ export async function extractDEntryJournalTree(
   includeWorkspace: boolean,
   signal: AbortSignal,
   executable = releaseExt4Reader,
+  workspaceOutput?: string,
 ) {
   // Hdiutil only opens the backing APFS volume. The Guest work filesystem is
   // ext4. Debugfs reads its inodes directly and is never given -w.
@@ -578,7 +582,7 @@ export async function extractDEntryJournalTree(
       (e) => e.name === 'workspace.json' && e.kind === 0o100000,
     );
     if (!record) throw Error('native_workspace_unreadable');
-    workspace = join(output, 'workspace.json');
+    workspace = workspaceOutput ?? join(output, 'workspace.json');
     await dump(join(storage, record.name), workspace, record.size);
   }
   return digestDEntryNativeStorage(root, workspace);
@@ -726,8 +730,12 @@ async function checkVmSnapshot(
   }
 }
 
-async function readSnapshotSeal(vm: VmSnapshot) {
-  const reference = join(vm.root, 'microsandbox/allrice-readonly-dsh.json');
+const vmReferencePath = 'microsandbox/allrice-readonly-dsh.json';
+const sha256 = (bytes: Buffer) =>
+  'sha256:' + createHash('sha256').update(bytes).digest('hex');
+
+async function readSnapshotSeal(vm: Pick<VmSnapshot, 'root'>) {
+  const reference = join(vm.root, vmReferencePath);
   if ((await realpath(reference)) !== reference)
     throw Error('vm_snapshot_reference');
   const file = await open(reference, readOnlyRegular);
@@ -781,17 +789,7 @@ export async function verifyActualVmStorage(
     ).catch((error: unknown) => {
       throw Error(releaseFailure(error, 'vm_retained_configuration'));
     });
-    const ref = join(mount, 'microsandbox/allrice-readonly-dsh.json');
-    const stat = await checkedStat(ref);
-    if (
-      !stat.isFile() ||
-      stat.nlink !== 1n ||
-      stat.uid !== BigInt(process.getuid?.() ?? -1) ||
-      stat.dev !== (await checkedStat(mount)).dev ||
-      (stat.mode & 0o7777n) !== 0o600n ||
-      stat.size > 1024n * 1024n ||
-      (await fileDigest(ref)) !== vm.referenceDigest
-    )
+    if ((await readMountedSeal(mount)).digest !== vm.referenceDigest)
       throw Error('vm_snapshot_reference');
     return (
       await verifyMountedVmStorage(
@@ -811,6 +809,22 @@ export async function verifyActualVmStorage(
     ? disks.withResignMount(disk, operationId, false, signal, inspect)
     : disks.withReleaseReadOnlyMount(disk, signal, inspect);
 }
+
+async function readMountedSeal(mount: string) {
+  const stat = await checkedStat(join(mount, vmReferencePath));
+  if (
+    !stat.isFile() ||
+    stat.nlink !== 1n ||
+    stat.uid !== BigInt(process.getuid?.() ?? -1) ||
+    stat.dev !== (await checkedStat(mount)).dev ||
+    (stat.mode & 0o7777n) !== 0o600n ||
+    stat.size > 1024n * 1024n
+  )
+    throw Error('vm_snapshot_reference');
+  const bytes = await readSnapshotSeal({ root: mount });
+  return { bytes, digest: sha256(bytes) };
+}
+
 async function verifyMountedVmStorage(
   mount: string,
   receipt: { volumeUuid: string; inode: string; legacyDevice?: string },
@@ -823,6 +837,7 @@ async function verifyMountedVmStorage(
   work: WorkDiskReference | undefined,
   signal: AbortSignal,
   executable?: string,
+  exportTo?: string,
 ) {
   const account = session.lane === 'account';
   if (account && !work) throw Error('vm_work_disk_layout');
@@ -843,29 +858,36 @@ async function verifyMountedVmStorage(
     ).catch(() => {
       throw Error('vm_work_disk_layout');
     }));
-  const output = await realpath(
-    await mkdtemp(join(tmpdir(), 'allrice-release-dsh-')),
-  );
+  const output =
+    exportTo ??
+    (await realpath(await mkdtemp(join(tmpdir(), 'allrice-release-dsh-'))));
+  let storageDigest: string;
   try {
     const nativeHome = account
       ? '/.allrice-host-private/dsh'
       : '/work/.allrice/employees/' + session.employeeInstanceId + '/dsh';
+    storageDigest = await extractDEntryJournalTree(
+      workPath,
+      nativeHome,
+      output,
+      account,
+      signal,
+      executable,
+      exportTo && account
+        ? join(exportTo, 'storages/workspace.json')
+        : undefined,
+    );
     if (
-      (await extractDEntryJournalTree(
-        workPath,
-        nativeHome,
-        output,
-        account,
-        signal,
-        executable,
-      )) !== vm.nativeStorageDigests[storageKey(session)]
+      !exportTo &&
+      storageDigest !== vm.nativeStorageDigests[storageKey(session)]
     )
       throw Error('vm_actual_storage_capture_digest');
   } finally {
-    await rm(output, { recursive: true, force: true });
+    if (!exportTo) await rm(output, { recursive: true, force: true });
   }
   return {
     workPath,
+    storageDigest,
     workProof: measured && {
       reference: {
         hostPath: join(originalMount, ACCOUNT_WORK_DISK_NAME),
@@ -882,7 +904,10 @@ async function verifyMountedVmStorage(
 
 async function openDEntryCandidateReader(
   entrypoint: string,
-  snapshot: Awaited<ReturnType<typeof checkVmSnapshot>>,
+  snapshot: Pick<
+    Awaited<ReturnType<typeof checkVmSnapshot>>,
+    'root' | 'workspace'
+  >,
 ) {
   const require = createRequire(entrypoint);
   const load = (id: string) => import(pathToFileURL(require.resolve(id)).href);
@@ -1029,6 +1054,7 @@ async function checkDEntrySessions(
     candidateHost: CandidateVmHost | null;
     phase?: 'pre-stop' | 'stopped';
     vmDiskRoot?: string;
+    birthOnly?: boolean;
     resign?: ResignVerification;
     sql: NonNullable<ReleaseCheckOptions['sql']>;
   },
@@ -1111,6 +1137,10 @@ async function checkDEntrySessions(
         runtimeGeneration: result.runtimeGeneration,
         profileId: 'account',
       });
+      if (options.birthOnly) {
+        result.status = compatibility;
+        continue;
+      }
       const vm = inventory?.get(session.vmId);
       if (
         !vm ||
@@ -1410,6 +1440,7 @@ type ReleaseCheckOptions = {
   dEntryRetention?: SnapshotInventory;
   vmDiskRoot?: string;
   ext4Reader?: string;
+  liveRetention?: boolean;
 };
 type ResignVerification = {
   plan?: true;
@@ -1514,20 +1545,40 @@ async function checkRelease(
       );
     }
   }
-  const dEntry = await checkDEntrySessions(
-    primary,
-    [...contexts.dEntrySessions, ...contexts.dEntryLegacyRoots],
-    options.dEntryRetention ?? dEntryNativeRetentionManifest,
-    {
-      candidateHost,
-      phase: options.phase,
-      vmDiskRoot: options.release ? undefined : options.vmDiskRoot,
-      sql,
-      resign:
-        resign ??
-        (options.ext4Reader ? { ext4Reader: options.ext4Reader } : undefined),
-    },
-  );
+  const sessions = [...contexts.dEntrySessions, ...contexts.dEntryLegacyRoots];
+  const approved = options.dEntryRetention ?? dEntryNativeRetentionManifest;
+  const fresh =
+    options.liveRetention && options.phase === 'stopped' && candidateHost
+      ? await realpath(
+          await mkdtemp(join(tmpdir(), 'allrice-stopped-retention-')),
+        )
+      : undefined;
+  const dEntry = await (async () => {
+    try {
+      const inventory = fresh
+        ? await measureStoppedRetention(
+            candidateHost!,
+            contexts,
+            sql,
+            approved,
+            fresh,
+            options.ext4Reader,
+          )
+        : approved;
+      return await checkDEntrySessions(primary, sessions, inventory, {
+        candidateHost,
+        phase: options.phase,
+        birthOnly: options.liveRetention && options.phase !== 'stopped',
+        vmDiskRoot: options.release ? undefined : options.vmDiskRoot,
+        sql,
+        resign:
+          resign ??
+          (options.ext4Reader ? { ext4Reader: options.ext4Reader } : undefined),
+      });
+    } finally {
+      if (fresh) await rm(fresh, { recursive: true, force: true });
+    }
+  })();
   const unconfirmed = contexts.dEntryUnconfirmed;
   const orphanedReceipts = contexts.dEntryOrphanedReceipts;
   if (dEntry.incompatible || unconfirmed.length || orphanedReceipts.length) {
@@ -1582,6 +1633,7 @@ async function checkRelease(
 type ManagedResignOptions = {
   previous: Pick<ReleaseSource, 'root' | 'sourceSha'>;
   onPrepared?(): Promise<void>;
+  publish?: { output: string; approved: CaptureIdentity };
   rollbackReadOnly?: boolean;
   committedPrimary?: ReleasePrimary;
   release: ReleaseSource;
@@ -1680,7 +1732,7 @@ export async function planPersonVmReleaseResign(
 
 async function withStoppedResignLease<T>(
   sql: NonNullable<ReleaseCheckOptions['sql']>,
-  vm: VmSnapshot,
+  vm: Pick<VmSnapshot, 'vmId' | 'organizationId' | 'personId'>,
   tier: 'warm' | 'cold',
   work: (guard: () => Promise<void>) => Promise<T>,
 ) {
@@ -1730,13 +1782,10 @@ type ResignStorage = Pick<
   'lane' | 'vmId' | 'employeeInstanceId'
 >;
 
-async function readResignRoster(
+async function readRetentionRoster(
   sql: NonNullable<ReleaseCheckOptions['sql']>,
-  inventory: SnapshotInventory,
-  stopped: boolean,
-  allowUncaptured = false,
 ) {
-  const retained = await sql<
+  return sql<
     {
       vm_id: string;
       person_id: string;
@@ -1750,6 +1799,476 @@ async function readResignRoster(
        and egress_receipt is null and holds='[]'::jsonb) as stopped
     from person_virtual_machines
     where disk_retained and native_created order by vm_id`;
+}
+
+const originalBirthGeneration = 'dsh-0.2.1-rc.2-687f282';
+
+async function measureStoppedRetention(
+  host: NonNullable<CandidateVmHost>,
+  contexts: ContextInventory,
+  sql: NonNullable<ReleaseCheckOptions['sql']>,
+  approved: SnapshotInventory,
+  output: string,
+  ext4Reader?: string,
+  capture?: {
+    generation: string;
+    dshVersion: string;
+    recovered: Map<string, Map<string, string>>;
+  },
+) {
+  if (contexts.controlPartitions.some(({ writerClosed }) => !writerClosed))
+    throw Error('DSH_NATIVE_RESIGN_WRITER_NOT_CLOSED');
+  const roster = await readRetentionRoster(sql);
+  const candidate = retainedVmHost(host, capture?.dshVersion);
+  const sessions = new Map<string, DEntrySession[]>();
+  for (const row of [
+    ...contexts.dEntrySessions,
+    ...contexts.dEntryLegacyRoots,
+  ]) {
+    if (row.purged) continue;
+    const rows = sessions.get(row.vmId);
+    if (rows) rows.push(row);
+    else sessions.set(row.vmId, [row]);
+  }
+  const inventory = new Map<string, VmSnapshot>();
+  for (const row of roster) {
+    const {
+      vm_id: vmId,
+      person_id: personId,
+      organization_id: organizationId,
+      disk_tier: tier,
+    } = row;
+    if (!row.stopped || (tier !== 'warm' && tier !== 'cold'))
+      throw Error('DSH_NATIVE_RESIGN_WRITER_NOT_CLOSED');
+    const owner = { vmId, personId, organizationId };
+    const root = join(output, vmId);
+    const prior = approved?.get(vmId);
+    const roots = sessions.get(vmId) ?? [];
+    if (
+      (prior &&
+        (prior.personId !== personId ||
+          prior.organizationId !== organizationId)) ||
+      roots.some(
+        (session) =>
+          session.personId !== personId ||
+          session.organizationId !== organizationId ||
+          session.diskTier !== tier,
+      )
+    )
+      throw Error('vm_snapshot_identity');
+    const snapshot = await withStoppedResignLease(
+      sql,
+      owner,
+      tier,
+      async (guard) => {
+        const source = join(candidate.root, tier, vmId + '.sparseimage');
+        const sourceImage = await dEntrySourceImageIdentity(source);
+        const originalMount = join(candidate.root, 'mounts', vmId);
+        const signal = AbortSignal.timeout(180_000);
+        const vm = await candidate.disk.withReleaseReadOnlyMount(
+          { vmId, tier },
+          signal,
+          async (mount, backing, receipt) => {
+            if (
+              backing.inode !== sourceImage.inode ||
+              backing.device !== sourceImage.device
+            )
+              throw Error('vm_work_disk_backing');
+            const seal = await readMountedSeal(mount);
+            const binding = JSON.parse(seal.bytes.toString('utf8'));
+            const work =
+              binding.launch === undefined
+                ? undefined
+                : workDiskReference.parse(binding.launch.workDisk);
+            const lane = work ? 'account' : 'legacy';
+            if (roots.some((session) => session.lane !== lane))
+              throw Error('DSH_NATIVE_RESIGN_MIXED_VM_LAYOUT');
+            await readRetainedMicrosandboxConfiguration(
+              owner,
+              mount,
+              originalMount,
+              candidate.microsandboxConfiguration({ lane, organizationId }),
+              true,
+            );
+            let workProof;
+            if (work) {
+              const file = await readPersonVmWorkDiskFile(mount, signal);
+              if (
+                work.hostPath !== join(originalMount, ACCOUNT_WORK_DISK_NAME) ||
+                work.inode !== file.inode ||
+                work.accountImage.inode !== receipt.inode ||
+                ('volumeUuid' in work.accountImage
+                  ? work.accountImage.volumeUuid !== receipt.volumeUuid
+                  : work.accountImage.device !==
+                    (receipt.legacyDevice ?? backing.device))
+              )
+                throw Error('vm_work_disk_identity');
+              workProof = {
+                reference: {
+                  hostPath: work.hostPath,
+                  inode: file.inode,
+                  accountImage: {
+                    volumeUuid: receipt.volumeUuid,
+                    inode: receipt.inode,
+                  },
+                },
+                legacyDevice: receipt.legacyDevice,
+              };
+              await candidate.verifyAccountLaunch(signal);
+            }
+            const verified = await candidate.verifyGuest(
+              binding,
+              owner,
+              signal,
+              workProof,
+            );
+            const snapshot: VmSnapshot = {
+              ...owner,
+              root,
+              sourceImage,
+              referenceDigest: seal.digest,
+              workDiskDigest: work && nativeRootDigest(binding.launch.workDisk),
+              nativeStorageDigests: {},
+              recoveredBirths: new Map(prior?.recoveredBirths),
+            };
+            await mkdir(dirname(join(root, vmReferencePath)), {
+              recursive: true,
+              mode: 0o700,
+            });
+            await writeFile(join(root, vmReferencePath), seal.bytes, {
+              mode: 0o600,
+            });
+            const grouped = new Map<string, DEntrySession[]>();
+            for (const session of roots) {
+              const key = storageKey(session);
+              const stored = grouped.get(key);
+              if (stored) stored.push(session);
+              else grouped.set(key, [session]);
+            }
+            for (const [key, stored] of grouped) {
+              const session = stored[0]!;
+              const home = snapshotStorageHome(root, session);
+              await mkdir(home, { recursive: true, mode: 0o700 });
+              if (work) await mkdir(join(home, 'storages'), { mode: 0o700 });
+              const proof = await verifyMountedVmStorage(
+                mount,
+                receipt,
+                snapshot,
+                session,
+                originalMount,
+                work,
+                signal,
+                ext4Reader,
+                home,
+              );
+              snapshot.nativeStorageDigests[key] = proof.storageDigest;
+              if (!capture) continue;
+              const reader = await openDEntryCandidateReader(
+                currentDshNativeLaunch('restricted').args[0]!,
+                {
+                  root: join(home, 'sessions'),
+                  workspace: work
+                    ? join(home, 'storages/workspace.json')
+                    : undefined,
+                },
+              );
+              try {
+                for (const storedSession of stored) {
+                  if (
+                    !storedSession.originDigest ||
+                    !Object.values(storedSession.checks).every(Boolean)
+                  )
+                    throw Error('business_reference_mismatch');
+                  await reader.check(storedSession, signal);
+                }
+              } finally {
+                await reader.dispose();
+              }
+            }
+            if (capture) {
+              const missing = roots.filter(
+                (session) =>
+                  session.birthArtifact == null &&
+                  !snapshot.recoveredBirths.has(session.originDigest!),
+              );
+              if (missing.length) {
+                // Only the original publisher can vouch for a pre-0290 birth.
+                // A new seal cannot retroactively prove an old session's birth.
+                if (
+                  capture.generation !== originalBirthGeneration ||
+                  verified.dshVersion !== '0.2.1-rc.2'
+                )
+                  throw Error('DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_MISSING');
+                const artifactId = 'sha256:' + binding.artifactSha256;
+                const birth = join(root, 'birth', binding.artifactSha256);
+                const descriptor = await readFile(
+                  host.native.readonlyDshDirectory.descriptorPath,
+                );
+                if (sha256(descriptor) !== 'sha256:' + binding.descriptorSha256)
+                  throw Error('vm_snapshot_reference');
+                await mkdir(birth, { recursive: true, mode: 0o700 });
+                await writeFile(
+                  join(birth, 'allrice-readonly-dsh.json'),
+                  seal.bytes,
+                  { mode: 0o600 },
+                );
+                await writeFile(join(birth, 'descriptor.json'), descriptor, {
+                  mode: 0o600,
+                });
+                const references = new Map<string, string>();
+                capture.recovered.set(vmId, references);
+                for (const session of missing) {
+                  const origin = session.originDigest!;
+                  snapshot.recoveredBirths.set(origin, {
+                    artifactId,
+                    birthGeneration: originalBirthGeneration,
+                  });
+                  references.set(origin, seal.digest);
+                }
+              }
+            }
+            return snapshot;
+          },
+        );
+        if (
+          nativeRootDigest(await dEntrySourceImageIdentity(source)) !==
+          nativeRootDigest(sourceImage)
+        )
+          throw Error('vm_source_image_identity');
+        await guard();
+        return vm;
+      },
+    );
+    inventory.set(vmId, snapshot);
+    sessions.delete(vmId);
+  }
+  if (
+    sessions.size ||
+    nativeRootDigest(await readRetentionRoster(sql)) !==
+      nativeRootDigest(roster)
+  )
+    throw Error('DSH_NATIVE_RESIGN_VM_ROSTER_CHANGED');
+  return inventory;
+}
+
+function snapshotStorageHome(root: string, session: ResignStorage) {
+  return session.lane === 'account'
+    ? join(root, 'work/.allrice-host-private/dsh')
+    : join(root, 'work/.allrice/employees', session.employeeInstanceId, 'dsh');
+}
+
+type CaptureRecord = Omit<VmSnapshot, 'root' | 'recoveredBirths'> & {
+  recoveredBirths: {
+    originDigest: string;
+    artifactId: string;
+    birthGeneration: string;
+    vmReferenceDigest: string;
+  }[];
+};
+type CaptureManifest = { schemaVersion: 1; vms: CaptureRecord[] };
+type CaptureIdentity = { path: string; sha256: string };
+
+async function readCapture(capture?: CaptureIdentity | null) {
+  if (!capture) return undefined;
+  if ((await realpath(capture.path)) !== capture.path)
+    throw Error('vm_snapshot_reference');
+  const bytes = await readFile(capture.path);
+  if (sha256(bytes) !== capture.sha256) throw Error('vm_snapshot_reference');
+  const inventory = readDEntryNativeRetentionManifest(
+    capture.path,
+    capture.sha256,
+  );
+  return {
+    manifest: JSON.parse(bytes.toString('utf8')) as CaptureManifest,
+    inventory,
+  };
+}
+
+async function writeCapture(output: string, vms: CaptureRecord[]) {
+  const path = join(output, 'retention-manifest.json');
+  const bytes = Buffer.from(
+    JSON.stringify({ schemaVersion: 1, vms }, null, 2) + '\n',
+  );
+  const digest = sha256(bytes);
+  await writeFile(path, bytes, { mode: 0o600, flag: 'wx', flush: true });
+  readDEntryNativeRetentionManifest(path, digest);
+  await writeFile(
+    path + '.sha256',
+    digest.slice(7) + '  retention-manifest.json\n',
+    {
+      mode: 0o600,
+      flag: 'wx',
+      flush: true,
+    },
+  );
+  return { path, sha256: digest };
+}
+
+export async function captureNativeRetention(options: {
+  source: ManagedResignOptions['previous'];
+  generation: string;
+  output: string;
+  prior?: CaptureIdentity | null;
+  sql?: ReleaseCheckOptions['sql'];
+  ext4Reader?: string;
+}) {
+  const sql = options.sql ?? getDatabase();
+  const previous = await readPreviousResignHost(
+    options.source,
+    options.generation,
+    AbortSignal.timeout(120_000),
+  );
+  const lane = await readDEntryCutoverState(sql);
+  const host = makeReleaseVmHost(previous.configuration, lane);
+  await verifyProductionPersonVmHostArtifacts(
+    host.native,
+    AbortSignal.timeout(30_000),
+  );
+  const readContexts = () =>
+    inspectNativeContextCompatibility(
+      {
+        generation: options.generation,
+        storageRoots: [configuredDshRuntimeRoot()],
+        employeePreviewRoot: employeePreviewStorageRoot(),
+      },
+      sql,
+    );
+  const contexts = await readContexts();
+  if (
+    contexts.dEntryUnconfirmed.length ||
+    contexts.dEntryOrphanedReceipts.length
+  )
+    throw Error('DSH_NATIVE_D_ENTRY_INCOMPATIBLE');
+  const prior = await readCapture(options.prior);
+  const recovered = new Map<string, Map<string, string>>();
+  const inventory = await measureStoppedRetention(
+    host,
+    contexts,
+    sql,
+    prior?.inventory ?? null,
+    options.output,
+    options.ext4Reader,
+    {
+      generation: options.generation,
+      dshVersion: previous.dshVersion,
+      recovered,
+    },
+  );
+  const vms: CaptureRecord[] = [];
+  for (const { root, recoveredBirths, ...vm } of inventory.values()) {
+    const historical =
+      prior?.manifest.vms.find((row) => row.vmId === vm.vmId)
+        ?.recoveredBirths ?? [];
+    for (const artifactId of new Set(
+      historical.map((birth) => birth.artifactId),
+    )) {
+      const relativePath = join('birth', artifactId.slice(7));
+      await cp(
+        join(prior!.inventory!.get(vm.vmId)!.root, relativePath),
+        join(root, relativePath),
+        { recursive: true, force: false, errorOnExist: true },
+      );
+    }
+    vms.push({
+      ...vm,
+      recoveredBirths: [
+        ...historical,
+        ...Array.from(
+          recovered.get(vm.vmId) ?? [],
+          ([originDigest, vmReferenceDigest]) => ({
+            ...recoveredBirths.get(originDigest)!,
+            originDigest,
+            vmReferenceDigest,
+          }),
+        ),
+      ],
+    });
+  }
+  // Historical birth witnesses survive retirement of the current VM row.
+  for (const priorVm of prior?.manifest.vms ?? []) {
+    if (inventory.has(priorVm.vmId) || !priorVm.recoveredBirths.length)
+      continue;
+    await cp(
+      join(prior!.inventory!.get(priorVm.vmId)!.root, 'birth'),
+      join(options.output, priorVm.vmId, 'birth'),
+      { recursive: true },
+    );
+    vms.push(priorVm);
+  }
+  if (nativeRootDigest(await readContexts()) !== nativeRootDigest(contexts))
+    throw Error('DSH_NATIVE_CONTEXT_INVENTORY_CHANGED');
+  return writeCapture(options.output, vms);
+}
+
+async function publishResignedCapture(
+  output: string,
+  approved: CaptureIdentity,
+  refreshed: NonNullable<SnapshotInventory>,
+  references: Map<string, Buffer>,
+) {
+  const original = (await readCapture(approved))!;
+  const manifests = [];
+  for (const vm of original.manifest.vms) {
+    const root = join(output, vm.vmId);
+    const reference = references.get(vm.vmId);
+    const snapshot = refreshed.get(vm.vmId);
+    const previous = original.inventory!.get(vm.vmId)!;
+    // Expired disks can still own birth receipts. Their historical subtrees
+    // are copied as evidence without treating an absent volume as retained.
+    if (!snapshot || !reference) {
+      if (vm.recoveredBirths.length)
+        await cp(join(previous.root, 'birth'), join(root, 'birth'), {
+          recursive: true,
+        });
+      manifests.push(vm);
+      continue;
+    }
+    await cp(previous.root, root, {
+      recursive: true,
+      force: false,
+      errorOnExist: true,
+    });
+    await rm(join(root, vmReferencePath), { force: true });
+    await writeFile(join(root, vmReferencePath), reference, {
+      mode: 0o600,
+      flag: 'wx',
+      flush: true,
+    });
+    if (sha256(await readSnapshotSeal({ root })) !== snapshot.referenceDigest)
+      throw Error('vm_snapshot_reference');
+    for (const [key, digest] of Object.entries(vm.nativeStorageDigests)) {
+      const lane = key === vm.vmId + '/account' ? 'account' : 'legacy';
+      const home = snapshotStorageHome(root, {
+        lane,
+        vmId: vm.vmId,
+        employeeInstanceId: key.split('/').at(-1)!,
+      });
+      if (
+        (await digestDEntryNativeStorage(
+          join(home, 'sessions'),
+          lane === 'account'
+            ? join(home, 'storages/workspace.json')
+            : undefined,
+        )) !== digest
+      )
+        throw Error('vm_storage_capture_digest');
+    }
+    manifests.push({
+      ...vm,
+      sourceImage: snapshot.sourceImage,
+      referenceDigest: snapshot.referenceDigest,
+    });
+  }
+  return writeCapture(output, manifests);
+}
+
+async function readResignRoster(
+  sql: NonNullable<ReleaseCheckOptions['sql']>,
+  inventory: SnapshotInventory,
+  stopped: boolean,
+  allowUncaptured = false,
+) {
+  const retained = await readRetentionRoster(sql);
   return retained.flatMap((row) => {
     if (stopped && row.stopped !== true)
       throw Error('DSH_NATIVE_RESIGN_WRITER_NOT_CLOSED');
@@ -2224,7 +2743,15 @@ export async function applyPersonVmReleaseResign(
       operationId: options.operationId,
     },
   );
-  return { ...checked, resignedVmCount };
+  const refreshedCapture =
+    options.publish &&
+    (await publishResignedCapture(
+      options.publish.output,
+      options.publish.approved,
+      refreshed,
+      references,
+    ));
+  return { ...checked, resignedVmCount, refreshedCapture };
 }
 
 export async function inspectPersonVmReleaseRollback(

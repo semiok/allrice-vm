@@ -75,7 +75,15 @@ beforeEach(() => {
               return read;
             },
             put(value: unknown, key: string) {
-              commit = () => records.set(key, value);
+              if (key.startsWith('allrice:account-draft-handoff:')) {
+                tail = tail.then(() => {
+                  records.set(key, value);
+                  transaction.oncomplete?.();
+                });
+              } else commit = () => records.set(key, value);
+            },
+            delete(key: string) {
+              commit = () => records.delete(key);
             },
           };
         },
@@ -2291,6 +2299,163 @@ it('renews the authenticated draft without an exact Session or a navigation', as
   expect(history.pushState).not.toHaveBeenCalled();
   f.cancel();
 });
+
+it.each([
+  'same-route',
+  'other-login',
+  'other-workspace',
+  'other-employee',
+  '403',
+  '404',
+  'logout',
+] as const)(
+  'fences a document renewal with one-shot draft custody (%s)',
+  async (scenario) => {
+    const values = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, data: string) => values.set(key, data),
+      removeItem: (key: string) => values.delete(key),
+    });
+    const f = fixture(false, false, false, 'draft');
+    const login = f.workbench.loginSessionId!;
+    const replace = vi.fn();
+    Object.assign(location, { replace });
+    const readAuthority = f.workbench.queryReadAuthority!();
+    const saved = {
+      text: '原始草稿 @企业资料\n第二行',
+      files: [
+        new File(['原始附件'], 'reference.csv', {
+          type: 'text/csv',
+          lastModified: 123,
+        }),
+      ],
+      model: {
+        key: 'openai/high',
+        model: 'gpt-6.2-sol',
+        label: 'OpenAI API',
+        provider: 'openai',
+        reasoningEffort: 'high',
+      },
+      operationId: crypto.randomUUID(),
+      requestId: crypto.randomUUID(),
+      receivedCreation: true as const,
+      checkingReceipt: true as const,
+    };
+    const readDraft = vi.fn(() => {
+      expect(readAuthority.aborted).toBe(false);
+      return saved;
+    });
+    f.workbench.bindDraftHandoff!(readDraft);
+    let finishRenewal!: (reply: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finishRenewal = resolve;
+    });
+    const next: AccountBootstrap = {
+      ...f.bootstrap,
+      accountId: crypto.randomUUID(),
+      profile: { ...f.bootstrap.profile, manifestSha256: 'b'.repeat(64) },
+    };
+    const original = fetch;
+    const receipt = vi.fn(async (_url: string, init: RequestInit) => {
+      expect(init.method).toBe('GET');
+      return Response.json({ receipt: null });
+    });
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+      if (url.endsWith('/renew')) return pending;
+      if (url.startsWith('/api/v1/me/native-task-queue?'))
+        return receipt(url, init);
+      return original(url, init);
+    });
+    const socket = f.mux();
+    f.publishMux(
+      socket,
+      f.connectionId,
+      f.initialProjection,
+      crypto.randomUUID(),
+    );
+    socket.close(1012);
+    await vi.waitFor(() => expect(readAuthority.aborted).toBe(true));
+    expect(readDraft).toHaveBeenCalledOnce();
+    const marker = 'allrice:account-draft-handoff:v1';
+    await vi.waitFor(() => expect(values.has(marker)).toBe(true));
+    expect(values.get(marker)).not.toContain(saved.text);
+    if (scenario === 'logout') {
+      expect(f.workbench.confirmLogout!(login)).toBe(true);
+    }
+    const denied = scenario === '403' || scenario === '404';
+    finishRenewal(
+      denied
+        ? new Response(null, { status: Number(scenario) })
+        : Response.json(next),
+    );
+    if (denied || scenario === 'logout') {
+      await vi.waitFor(() => expect(f.workbench.signal.aborted).toBe(true));
+      expect(values.has(marker)).toBe(false);
+      expect(replace).not.toHaveBeenCalled();
+      return;
+    }
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
+    expect(new URL(replace.mock.calls[0]![0]).searchParams.get('mode')).toBe(
+      'draft',
+    );
+    const scope = {
+      ...next.initial,
+      ...(scenario === 'other-employee'
+        ? { employeeInstanceId: f.next.threadId }
+        : {}),
+      ...(scenario === 'other-workspace'
+        ? { workspaceId: crypto.randomUUID() }
+        : {}),
+    };
+    const reopened = createAccountWorkbenchBrowser(
+      { ...next, initial: scope },
+      scenario === 'other-login' ? crypto.randomUUID() : login,
+      { root: '', bundles: [] },
+    );
+    try {
+      const signal = new AbortController().signal;
+      const restored = await reopened.workbench.consumeDraftHandoff!(
+        scope,
+        signal,
+      );
+      expect(values.has(marker)).toBe(false);
+      expect(
+        reopened.workbench.consumeDraftHandoff!(scope, signal),
+      ).toBeUndefined();
+      if (scenario !== 'same-route') {
+        expect(restored).toBeUndefined();
+        expect(receipt).not.toHaveBeenCalled();
+        return;
+      }
+      expect(restored).toEqual(saved);
+      expect(await restored!.files[0]!.text()).toBe('原始附件');
+      expect(
+        await reopened.workbench.readDraftReceipt!(
+          scope,
+          signal,
+          restored!.operationId,
+          false,
+          restored!.requestId,
+        ),
+      ).toEqual({
+        threadId: saved.operationId,
+        requestId: saved.requestId,
+        state: 'checking',
+      });
+      expect(receipt).toHaveBeenCalledOnce();
+      const query = new URL(receipt.mock.calls[0]![0], location.origin)
+        .searchParams;
+      expect(query.get('threadId')).toBe(saved.operationId);
+      expect(query.get('requestId')).toBe(saved.requestId);
+      expect(
+        f.requests.filter(({ body }) => body.endpoint === 'session/prompt'),
+      ).toEqual([]);
+    } finally {
+      reopened.profileTransport.cancel();
+    }
+  },
+);
 
 it.each([
   ['reload', 'checking'],

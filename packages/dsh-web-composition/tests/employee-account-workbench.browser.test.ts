@@ -2499,6 +2499,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'tabs-rejected'
           | 'tabs-rejected-retry'
           | 'retired'
+          | 'renew'
           | 'employee'
           | 'login',
       ) =>
@@ -4920,7 +4921,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const sharedDraft = scenario === 'tabs' || rejectedBeforeQueue;
             const retryInFirstTab =
               scenario === 'tabs' || scenario === 'tabs-rejected-retry';
-            const restoreModel = scenario === 'retired';
+            const restoreModel = scenario === 'retired' || scenario === 'renew';
             const withdrawAuthority =
               scenario === 'employee' || scenario === 'login';
             const seed = explicitCreates.length;
@@ -5260,6 +5261,122 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 '[data-allrice-draft-pending]',
               );
               if (!rejectedBeforeQueue) await retire.waitFor();
+              if (scenario === 'renew') {
+                const scope = { workspaceId, employeeInstanceId };
+                // The entry's normal draft redirect mounts a second document.
+                await page.route(
+                  (url) =>
+                    url.pathname === '/chatflow/4.0' &&
+                    !url.searchParams.has('openError'),
+                  (route) =>
+                    route.fulfill({
+                      contentType: 'text/html',
+                      body: `<script>location.replace(${JSON.stringify('/chatflow/4.0/account?' + new URLSearchParams({ ...scope, mode: 'draft' }))})</script>`,
+                    }),
+                );
+                await page.route(
+                  origin + '/api/v1/d-entry/account/renew',
+                  (route) =>
+                    route.fulfill({
+                      status: 202,
+                      json: { state: 'preparing' },
+                    }),
+                );
+                await page.route(
+                  origin + '/api/v1/d-entry/account/prepare',
+                  (route) => route.fulfill({ json: { state: 'ready' } }),
+                );
+                const renewalReceipt = page.waitForRequest((call) => {
+                  const url = new URL(call.url());
+                  return (
+                    url.pathname === '/api/v1/me/native-task-queue' &&
+                    url.searchParams.get('threadId') === created.threadId &&
+                    url.searchParams.get('requestId') === id &&
+                    call.method() === 'GET'
+                  );
+                });
+                const navigation = page.waitForEvent('framenavigated', {
+                  predicate: (frame) =>
+                    frame === page.mainFrame() &&
+                    new URL(frame.url()).searchParams.get('mode') === 'draft',
+                  timeout: 20_000,
+                });
+                const renewReply = (route: Route) =>
+                  route.fulfill({
+                    status: 409,
+                    headers: { 'x-allrice-account-renew': '1' },
+                  });
+                await page.route(rpcUrl, renewReply, { times: 1 });
+                await page.evaluate(
+                  (selection) => {
+                    void window.__ALLRICE_ACCOUNT_WORKBENCH__!
+                      .readDraftModelCatalog!(
+                      selection,
+                      new AbortController().signal,
+                    ).catch(() => {});
+                  },
+                  {
+                    ...scope,
+                    employeeVersionId: directory.workspace.employees.find(
+                      ({ instanceId }) => instanceId === employeeInstanceId,
+                    )!.currentVersion.id,
+                  },
+                );
+                await navigation;
+                await renewalReceipt;
+                await retire.waitFor();
+                await pendingDraft
+                  .getByText(content, { exact: true })
+                  .waitFor();
+                await pendingDraft
+                  .getByText('retained-original.png', { exact: true })
+                  .waitFor();
+                expect(
+                  await page.evaluate(() =>
+                    sessionStorage.getItem('allrice:account-draft-handoff:v1'),
+                  ),
+                ).toBeNull();
+                allowRetirement = true;
+                await retire.click();
+                await pendingDraft.waitFor({ state: 'hidden' });
+                await expect
+                  .poll(() => local.getByRole('textbox').inputValue())
+                  .toBe(content);
+                await local
+                  .getByRole('button', {
+                    name: '移除附件 retained-original.png',
+                  })
+                  .waitFor();
+                await expect
+                  .poll(() =>
+                    local.getByLabel('选择模型', { exact: true }).innerText(),
+                  )
+                  .toMatch(/OpenAI API/);
+                expect(posts).toBe(1);
+                expect(
+                  await taskQueue.readPromptReceipt(
+                    context,
+                    created.threadId,
+                    id,
+                  ),
+                ).toMatchObject({
+                  state: 'cancelled',
+                  nativeAccepted: false,
+                  nativeNotAccepted: true,
+                });
+                await page.reload();
+                await local.getByRole('textbox').waitFor();
+                expect(await local.getByRole('textbox').inputValue()).toBe('');
+                expect(
+                  await local
+                    .getByRole('button', {
+                      name: '移除附件 retained-original.png',
+                    })
+                    .count(),
+                ).toBe(0);
+                expect(posts).toBe(1);
+                return;
+              }
               if (sharedDraft) {
                 const other = await page.context().newPage();
                 let readRetirement = false;
@@ -14367,6 +14484,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         'drops a late draft receipt after the employee grant is withdrawn',
       ],
       ['login', 'drops a late draft receipt after changing logins'],
+      [
+        'renew',
+        'restores a pending employee draft across document renewal and checks the original receipt',
+      ],
     ] as const) {
       it(name, { timeout: 120_000 }, runAccountFixture(scenario));
     }
