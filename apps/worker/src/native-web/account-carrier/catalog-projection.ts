@@ -260,9 +260,10 @@ export function projectAccountJobRows(
 export function catalogSessionTitles({
   roots,
   workspace,
-}: Pick<DEntryAccountDirectory, 'roots' | 'workspace'>) {
+}: Pick<DEntryAccountDirectory, 'roots'> &
+  Partial<Pick<DEntryAccountDirectory, 'workspace'>>) {
   const titles = new Map(
-    workspace.sessions.map(({ id, title }) => [id, title]),
+    workspace?.sessions.map(({ id, title }) => [id, title]),
   );
   return new Map(
     roots.flatMap(({ nativeSessionId, threadId }) => {
