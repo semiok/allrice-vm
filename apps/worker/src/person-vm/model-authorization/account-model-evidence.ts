@@ -14,6 +14,7 @@ import {
   type ManagedStreamSelection,
 } from '../native-model-turn/managed-stream.js';
 
+import type * as BrandModel from './account-model-brand.js';
 import type { AccountNativeModelGuest } from './contracts.js';
 
 export type AccountModelAttempt = NonNullable<
@@ -62,9 +63,7 @@ export function accountModelCapabilities(selection: AccountModelSelection) {
     material: material?.length ? material : undefined,
     async prepare(
       input: Omit<
-        Parameters<
-          typeof import('./account-model-brand.js').prepareBrandModelPolicy
-        >[0],
+        Parameters<typeof BrandModel.prepareBrandModelPolicy>[0],
         'wanted' | 'sources'
       >,
     ) {

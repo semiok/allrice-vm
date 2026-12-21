@@ -4,9 +4,7 @@ import { build } from './esbuild-browser-fixture';
 import type { Page } from 'playwright-core';
 import { employeeWebKernelOptions } from '../build-web-entry.mjs';
 
-export async function buildManagedAccountAssets(_legacyFixtureOption?: {
-  retainedBrandFixture: true;
-}) {
+export async function buildManagedAccountAssets() {
   const kernel = await build({
     ...employeeWebKernelOptions,
     absWorkingDir: fileURLToPath(new URL('..', import.meta.url)),

@@ -496,21 +496,20 @@ async function runBrandHistoryTurn(input: {
       );
       expect(result.attachments).toEqual([]);
       const followId = randomUUID();
-      const stream = principal
-        .streamPage(
-          {
-            kind: 'page',
-            scopeId: pageIssue.scopeId,
-            endpoint: 'session/follow',
-            followId,
-            args: {
-              allriceFollowPublication: true,
-              request: { address: { kind: 'session', sessionId } },
-            },
+      const follow = principal.streamPage(
+        {
+          kind: 'page',
+          scopeId: pageIssue.scopeId,
+          endpoint: 'session/follow',
+          followId,
+          args: {
+            allriceFollowPublication: true,
+            request: { address: { kind: 'session', sessionId } },
           },
-          signal,
-        )
-        [Symbol.asyncIterator]();
+        },
+        signal,
+      );
+      const stream = follow[Symbol.asyncIterator]();
       try {
         const snapshot = await stream.next();
         if (snapshot.done) throw Error('Missing native follow snapshot');

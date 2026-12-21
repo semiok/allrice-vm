@@ -4315,9 +4315,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               )
             ).status,
           ).toBe(404);
-          const managed = await buildManagedAccountAssets({
-            retainedBrandFixture: true,
-          });
+          const managed = await buildManagedAccountAssets();
           const deviceAppearanceKey =
             'allrice:account-workbench-appearance:' + viewerId;
           const styles = [...index.matchAll(/href="([^"]+\.css)"/g)]

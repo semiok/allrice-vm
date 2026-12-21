@@ -786,7 +786,7 @@ suite(
       }
     });
 
-    it('measures the real skill and plugin panel reads and writes', async (test) => {
+    it('measures the real skill and plugin panel reads and writes', async () => {
       const owner = await person();
       await release(owner);
       const instance = await createEmployeeInstance(owner.context, {
@@ -7195,7 +7195,7 @@ suite(
         writing.mockRestore();
       }
     });
-    it('lists, publishes and quotes BrandMedia exported .md/.png deliverables and non-text uploads over 4.0 panels HTTP', async (test) => {
+    it('lists, publishes and quotes BrandMedia exported .md/.png deliverables and non-text uploads over 4.0 panels HTTP', async () => {
       const p = await person();
       await release(p);
       const storage = runtimeFixtureStorage(f.db);

@@ -1,4 +1,3 @@
-import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { createAccountBrandMedia } from '../../account-brand-media.js';
 import type { AccountBrandMediaGrantReceipt } from '../brand-media-wire.js';
 import type {

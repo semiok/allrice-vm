@@ -4,6 +4,7 @@ import type * as Database from '@allrice/database';
 import { withDatabaseShortRead } from '@allrice/database';
 import { expect, it, vi } from 'vitest';
 import type { NativeWebModelAdapter } from '../launch.js';
+import type * as BrandMediaGrant from './brand-media-grant.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 import {
   prepareAccountGuestVocationalRead,
@@ -18,7 +19,7 @@ vi.mock('@allrice/database', async (original) => ({
   withDatabaseShortRead: vi.fn(),
 }));
 vi.mock('./brand-media-grant.js', async (original) => ({
-  ...(await original<typeof import('./brand-media-grant.js')>()),
+  ...(await original<typeof BrandMediaGrant>()),
   readGuestBrandMediaGrant: vi.fn(),
 }));
 vi.mock('./sessions.js', () => ({
