@@ -120,6 +120,7 @@ export async function lockDEntryTeamEmployees(
     tx,
     true,
     signal,
+    true,
   );
   signal.throwIfAborted();
   if (!released) return result;

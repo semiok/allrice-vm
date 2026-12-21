@@ -71,10 +71,26 @@ export async function readOrdinaryReadyStorageObject(
   sql: FilePolicyDatabase,
   purpose?: 'brand-media',
 ) {
+  const [row] = await readOrdinaryReadyStorageObjects(
+    context,
+    [objectId],
+    sql,
+    purpose,
+  );
+  return row;
+}
+
+export async function readOrdinaryReadyStorageObjects(
+  context: Pick<ContentIdentity, 'organizationId' | 'workspaceId'>,
+  objectIds: readonly string[],
+  sql: FilePolicyDatabase,
+  purpose?: 'brand-media',
+) {
+  if (!objectIds.length) return [];
   const scienceReceipts = await scienceReceiptSchemaReady(sql);
-  const rows = await sql<StorageObjectRow[]>`
+  return sql<StorageObjectRow[]>`
     select o.* from allrice_storage_objects o
-    where id = ${UuidSchema.parse(objectId)}
+    where id=any(${objectIds.map((id) => UuidSchema.parse(id))}::uuid[])
       and organization_id = ${context.organizationId}
       and (${context.workspaceId}::uuid is null or workspace_id = ${context.workspaceId})
       and state = 'ready'
@@ -87,7 +103,6 @@ export async function readOrdinaryReadyStorageObject(
       and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
       ${scienceReceipts ? sql`and not exists(select 1 from allrice_science_delivery_receipts s where s.organization_id=o.organization_id and s.workspace_id=o.workspace_id and s.draft_object_id=o.id and s.deliverable_version_id is null)` : sql``}
   `;
-  return rows[0];
 }
 
 export interface WorkbenchFilePolicy {
@@ -227,12 +242,21 @@ export async function readDerivedOrigins(
   lock: boolean,
 ): ReturnType<typeof readDEntryDerivedFileAuthorities> {
   if (!ids.length) return { allowed: new Map(), denied: new Set() };
-  // Stay on the caller's snapshot and lock scope when one is already held.
-  return 'savepoint' in sql
-    ? readDEntryDerivedFileAuthorities(sql, scope, ids, lock)
-    : sql.begin('isolation level repeatable read read only', (tx) =>
-        readDEntryDerivedFileAuthorities(tx, scope, ids),
-      );
+  // postgres exposes begin only on its root API. Dedicated transactions have
+  // their own marker because their guarded SQL handle exposes queries only.
+  // Load the marker after initialization since caller owners also read files.
+  const { isDedicatedCallerTransaction } =
+    await import('./business-runtime/caller-transaction.ts');
+  if (isDedicatedCallerTransaction(sql) || !('begin' in sql))
+    return readDEntryDerivedFileAuthorities(
+      sql as TransactionSql,
+      scope,
+      ids,
+      lock,
+    );
+  return sql.begin('isolation level repeatable read read only', (tx) =>
+    readDEntryDerivedFileAuthorities(tx, scope, ids),
+  );
 }
 
 /**

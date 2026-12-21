@@ -233,6 +233,13 @@ type DedicatedCallerDatabase = Pick<
   'options' | 'PostgresError'
 >;
 
+const dedicatedCallerTransactions = new WeakSet<object>();
+
+/** Recognize the guarded handle without inspecting or widening its SQL API. */
+export function isDedicatedCallerTransaction(sql: Sql | TransactionSql) {
+  return dedicatedCallerTransactions.has(sql);
+}
+
 /** @internal Keep bounded dispatch writers tied to the dedicated PostgreSQL socket. */
 export async function withDedicatedCallerWriter<T>(
   db: DedicatedCallerDatabase,
@@ -405,7 +412,9 @@ export async function withDedicatedCallerTransaction<T>(
     await session`begin`;
     began = true;
     signal?.throwIfAborted();
-    const result = await work(guardedSession(session));
+    const tx = guardedSession(session);
+    dedicatedCallerTransactions.add(tx);
+    const result = await work(tx);
     accepting = false;
     await drain();
     if (failures.length) throw failures[0];

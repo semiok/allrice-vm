@@ -252,13 +252,14 @@ export async function readDEntryReturnFileProofBatch(
     )
   )
     throw new DataAccessError('authorization_denied');
-  const rows = await tx<
+  const proofRows = (pin: boolean) => tx<
     {
       id: string;
       rootIndex: number;
       referenceId: string | null;
       delegated: unknown;
       retentionUntil: Date | null;
+      objectId: string | null;
       derivedObjectId: string | null;
     }[]
   >`
@@ -276,7 +277,7 @@ export async function readDEntryReturnFileProofBatch(
           ownerId: account.personId,
         })}
     ), same_workspace as (
-    select event.id,event.index,o.retention_until,
+    select event.id,event.index,o.id as object_id,o.retention_until,
       case when ${dEntryDerivedExportObject(tx, tx`o.id`)} then o.id else null end as derived_object_id
     from proofs event
     join allrice_storage_objects o on o.id=(event.payload->>'objectId')::uuid
@@ -294,7 +295,7 @@ export async function readDEntryReturnFileProofBatch(
         (event.payload->>'artifactRunId' is null and o.category='uploads' and exists (
           select 1 from allrice_file_references f where f.object_id=o.id and f.session_id=s.id
             and f.organization_id=o.organization_id and f.workspace_id=o.workspace_id and f.owner_id=o.owner_id
-          ${lock ? tx`for share of f nowait` : tx``}))
+          ${pin ? tx`for share of f nowait` : tx``}))
         or exists (
           select 1 from allrice_deliverable_versions v
           where v.object_id=o.id and v.session_id=s.id and v.owner_id=o.owner_id
@@ -305,19 +306,24 @@ export async function readDEntryReturnFileProofBatch(
               select 1 from allrice_workbench_artifacts a where a.version_id=v.id
                 and a.run_id=(event.payload->>'artifactRunId')::uuid
                 and a.organization_id=o.organization_id and a.workspace_id=o.workspace_id and a.owner_id=o.owner_id
-              ${lock ? tx`for share of a nowait` : tx``}))
-          ${lock ? tx`for share of v nowait` : tx``})
+              ${pin ? tx`for share of a nowait` : tx``}))
+          ${pin ? tx`for share of v nowait` : tx``})
       )
       and ${privateStorageObjectPredicate(tx, tx`o.id`)}
-    order by o.id,event.id ${lock ? tx`for share of o,s nowait` : tx``}
+    order by o.id,event.id ${pin ? tx`for share of o,s nowait` : tx``}
     )
     select id,index as "rootIndex",null::text as "referenceId",null::jsonb as delegated,
-      retention_until as "retentionUntil",derived_object_id as "derivedObjectId" from same_workspace
-    union all
-    select id,index,payload->>'referenceId',payload->'delegated',null::timestamptz,null::uuid from proofs
-    where pg_input_is_valid(payload->>'referenceId','uuid')`;
+      retention_until as "retentionUntil",object_id as "objectId",derived_object_id as "derivedObjectId" from same_workspace
+    ${
+      pin
+        ? tx``
+        : tx`union all
+    select id,index,payload->>'referenceId',payload->'delegated',null::timestamptz,null::uuid,null::uuid from proofs
+    where pg_input_is_valid(payload->>'referenceId','uuid')`
+    }`;
+  const discovered = await proofRows(false);
   const refs = new Map<number, Set<string>>();
-  for (const { referenceId, rootIndex } of rows) {
+  for (const { referenceId, rootIndex } of discovered) {
     if (!referenceId) continue;
     const ids = refs.get(rootIndex) ?? new Set<string>();
     ids.add(referenceId);
@@ -332,43 +338,12 @@ export async function readDEntryReturnFileProofBatch(
     lock,
   );
   const byId = new Map(current.map((item) => [item.reference.id, item]));
-  const inherited = await readDEntryDerivedFileAuthorities(
-    tx,
-    { organizationId: account.organizationId, personId: account.personId },
-    rows.flatMap(({ derivedObjectId }) =>
-      derivedObjectId ? [derivedObjectId] : [],
-    ),
-    lock,
-  );
   for (const { root } of requests) result.set(root.nativeSessionId, new Map());
-  for (const {
-    id,
-    rootIndex,
-    referenceId,
-    delegated,
-    retentionUntil,
-    derivedObjectId,
-  } of rows) {
-    const proofs = result.get(requests[rootIndex]!.root.nativeSessionId)!;
-    if (referenceId === null) {
-      const upstream = derivedObjectId
-        ? inherited.allowed.get(derivedObjectId)
-        : undefined;
-      if (derivedObjectId && !upstream) continue;
-      proofs.set(id, {
-        id,
-        referenceId,
-        deadline: Math.min(
-          upstream?.deadline ?? Infinity,
-          retentionUntil?.getTime() ?? Infinity,
-        ),
-        derived: Boolean(upstream),
-      });
-      continue;
-    }
+  for (const { id, rootIndex, referenceId, delegated } of discovered) {
+    if (!referenceId) continue;
     const source = byId.get(referenceId);
     if (!source || !isDeepStrictEqual(delegated, source.evidence)) continue;
-    proofs.set(id, {
+    result.get(requests[rootIndex]!.root.nativeSessionId)!.set(id, {
       id,
       referenceId,
       deadline: source.deadline,
@@ -381,6 +356,53 @@ export async function readDEntryReturnFileProofBatch(
   });
   if (forwarded.length)
     await readForwardedReturnFileProofs(tx, account, forwarded, result, lock);
+
+  const inherited = await readDEntryDerivedFileAuthorities(
+    tx,
+    { organizationId: account.organizationId, personId: account.personId },
+    discovered.flatMap(({ derivedObjectId }) =>
+      derivedObjectId ? [derivedObjectId] : [],
+    ),
+    lock,
+  );
+  // Resolve the cross-workspace and inherited authority before taking any
+  // same-workspace storage/session pins. Recheck local facts while pinning.
+  const local = new Map(
+    discovered
+      .filter(({ objectId }) => objectId !== null)
+      .map((row) => [row.rootIndex + ':' + row.id, row]),
+  );
+  const pinned = lock && local.size ? await proofRows(true) : local.values();
+  for (const {
+    id,
+    rootIndex,
+    objectId,
+    retentionUntil,
+    derivedObjectId,
+  } of pinned) {
+    const previous = local.get(rootIndex + ':' + id);
+    if (
+      !previous ||
+      previous.objectId !== objectId ||
+      previous.derivedObjectId !== derivedObjectId
+    )
+      continue;
+    const upstream = derivedObjectId
+      ? inherited.allowed.get(derivedObjectId)
+      : undefined;
+    if (derivedObjectId && !upstream) continue;
+    const proofs = result.get(requests[rootIndex]!.root.nativeSessionId)!;
+    if (proofs.has(id)) continue;
+    proofs.set(id, {
+      id,
+      referenceId: null,
+      deadline: Math.min(
+        upstream?.deadline ?? Infinity,
+        retentionUntil?.getTime() ?? Infinity,
+      ),
+      derived: Boolean(upstream),
+    });
+  }
   return result;
 }
 

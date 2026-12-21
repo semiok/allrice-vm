@@ -16,7 +16,7 @@ import {
 } from './d-entry-data-action.ts';
 import {
   promoteDEntryToolStorage,
-  reserveDEntryToolStorage,
+  reserveDEntryToolStorageBatch,
   writeDEntryToolStorage,
 } from './d-entry-tool-storage.ts';
 import { getDatabase } from './core/client.ts';
@@ -125,7 +125,7 @@ function dataObject(
   return object;
 }
 
-async function readPublishedData(
+export async function readPublishedData(
   tx: TransactionSql,
   authority: DEntryDataAction,
   tool: DEntryDataTool,
@@ -473,6 +473,10 @@ export async function stageDEntryNativeData(
     bytes: content.bytes,
   }));
   const isExport = tool === 'workspace.export.create';
+  const isProjectSnapshot =
+    tool === 'workspace.project' &&
+    contents.length === 1 &&
+    contents[0]?.part === undefined;
   const reserve = async (tx: TransactionSql) => {
     await tx`set local lock_timeout = '2000ms'`;
     await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
@@ -484,9 +488,11 @@ export async function stageDEntryNativeData(
       tool,
       async () => {
         let assertFilesCurrent: (() => void) | undefined;
-        if (isExport) {
+        if (isExport || isProjectSnapshot) {
           const previous = await readPublishedData(tx, authority, tool);
           if (previous) return previous;
+        }
+        if (isExport) {
           const { content } = contents[0]!;
           const sources = await lockDEntryWorkspaceExportFileSources(
             tx,
@@ -504,8 +510,11 @@ export async function stageDEntryNativeData(
             parent?.assertCurrent();
           };
         }
-        for (const { object } of outputs)
-          await reserveDEntryToolStorage(tx, object);
+        await reserveDEntryToolStorageBatch(
+          tx,
+          outputs.map(({ object }) => object),
+          'exports',
+        );
         assertFilesCurrent?.();
       },
       true,

@@ -16,21 +16,44 @@ export const defaultReleasePolicy = {
   selections: [],
 };
 
+type ReleaseDatabase = ReturnType<typeof getDatabase> | postgres.TransactionSql;
+
+async function lockReleasePolicy(sql: ReleaseDatabase, nowait: boolean) {
+  // The advisory pin also serializes with publication of the first row.
+  if (!nowait) {
+    await sql`select pg_advisory_xact_lock_shared(hashtextextended(${dEntryReleasePolicyKey},0))`;
+    return;
+  }
+  const [row] = await sql<{ locked: boolean }[]>`
+    select pg_try_advisory_xact_lock_shared(hashtextextended(${dEntryReleasePolicyKey},0)) as locked`;
+  if (!row?.locked)
+    throw Object.assign(
+      new Error('D entry release policy is being published'),
+      {
+        code: '55P03',
+      },
+    );
+}
+
+function releaseRowLock(sql: ReleaseDatabase, lock: boolean, nowait: boolean) {
+  if (!lock) return sql``;
+  return nowait ? sql`for share nowait` : sql`for share`;
+}
+
 export async function readStoredReleasePolicy(
   sql: ReturnType<typeof getDatabase> | postgres.TransactionSql,
   lock = false,
   signal?: AbortSignal,
+  nowait = false,
 ) {
   signal?.throwIfAborted();
-  // A missing settings row cannot serialize with the first publication.
-  if (lock)
-    await sql`select pg_advisory_xact_lock_shared(hashtextextended(${dEntryReleasePolicyKey},0))`;
+  if (lock) await lockReleasePolicy(sql, nowait);
   signal?.throwIfAborted();
   const [row] = await sql<
     { value: string }[]
   >`select value::text as value from allrice_settings
     where scope_type='system' and scope_id is null and key=${dEntryReleasePolicyKey}
-    ${lock ? sql`for share` : sql``}`;
+    ${releaseRowLock(sql, lock, nowait)}`;
   return row?.value ?? JSON.stringify(defaultReleasePolicy);
 }
 
@@ -71,12 +94,13 @@ export function dEntryOrganizationReleaseQuery(
   sql: ReturnType<typeof getDatabase> | postgres.TransactionSql,
   organizationId: string,
   lock: boolean,
+  nowait = false,
 ) {
   return sql<DEntryOrganizationReleaseRow[]>`
     with policy as materialized (
       select value::text as value from allrice_settings
       where scope_type='system' and scope_id is null and key=${dEntryReleasePolicyKey}
-      ${lock ? sql`for share` : sql``}
+      ${releaseRowLock(sql, lock, nowait)}
     )
     select
       (select value from policy limit 1) as value,
@@ -105,16 +129,16 @@ export async function readDEntryOrganizationRelease(
   sql: ReturnType<typeof getDatabase> | postgres.TransactionSql = getDatabase(),
   lock = false,
   signal?: AbortSignal,
+  nowait = false,
 ): Promise<{ policy: DEntryRolloutPolicy; released: boolean }> {
   signal?.throwIfAborted();
-  // A missing settings row cannot serialize with the first publication.
-  if (lock)
-    await sql`select pg_advisory_xact_lock_shared(hashtextextended(${dEntryReleasePolicyKey},0))`;
+  if (lock) await lockReleasePolicy(sql, nowait);
   signal?.throwIfAborted();
   const [row] = await dEntryOrganizationReleaseQuery(
     sql,
     target.organizationId,
     lock,
+    nowait,
   );
   return resolveDEntryOrganizationRelease(row, target);
 }

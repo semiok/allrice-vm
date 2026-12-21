@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   ProjectWorkspaceCommandSchema,
   projectSourceLimits,
@@ -6,6 +7,7 @@ import {
   type ProjectVersionRef,
   type RuntimeContentRef,
   type StoragePort,
+  type WorkbenchArtifact,
 } from '@allrice/contracts';
 import { readArtifactBytes } from './artifact-review.ts';
 import type { TransactionSql } from 'postgres';
@@ -19,6 +21,7 @@ import {
 } from './d-entry-data-action.ts';
 import {
   publishDEntryNativeData,
+  readPublishedData,
   stageDEntryNativeData,
   type RenderedDEntryData,
 } from './d-entry-data-publication.ts';
@@ -95,6 +98,17 @@ export async function readDEntryRecordedProjectSource(
   storage: StoragePort,
 ) {
   const fact = await readDEntryProjectSourceFact(tx, session, source);
+  return { ...fact, document: await readProjectDocument(storage, fact) };
+}
+
+type ProjectSourceFact = Awaited<
+  ReturnType<typeof readDEntryProjectSourceFact>
+>;
+
+async function readProjectDocument(
+  storage: StoragePort,
+  fact: ProjectSourceFact,
+) {
   const document = parseProjectSnapshotBytes(
     await readArtifactBytes(
       storage,
@@ -103,7 +117,7 @@ export async function readDEntryRecordedProjectSource(
     ),
   );
   if (document.projectId !== fact.projectId) fail('project_mismatch');
-  return { ...fact, document };
+  return document;
 }
 
 /** Pure source work uses the exact native caller and scope. Saved versions
@@ -114,15 +128,13 @@ export async function executeDEntryProjectWorkspace(
   db = getDatabase(),
 ) {
   const args = ProjectWorkspaceCommandSchema.parse(authority.arguments);
-  const { organizationId, workspaceId, personId } = authority.claim.session;
+  const { claim } = authority;
+  const { organizationId, workspaceId, personId } = claim.session;
   const { runId } = authority;
   const tool = 'workspace.project';
-  const readRecordedSource = (tx: TransactionSql, source: RuntimeContentRef) =>
-    readDEntryRecordedProjectSource(
-      tx,
-      authority.claim.session,
-      source,
-      storage,
+  const readAction = <T>(read: (tx: TransactionSql) => Promise<T>) =>
+    db.begin((tx) =>
+      withDEntryDataAction(tx, authority, tool, () => read(tx), 'read'),
     );
   async function assertProjectOpen(
     tx: TransactionSql,
@@ -134,11 +146,17 @@ export async function executeDEntryProjectWorkspace(
           and organization_id=${organizationId} and workspace_id=${workspaceId} and owner_id=${personId} for share`;
     if (!head) fail('project_not_open');
   }
-  async function readProject(tx: TransactionSql, project: ProjectVersionRef) {
+  async function readProjectFact(
+    tx: TransactionSql,
+    project: ProjectVersionRef,
+  ) {
     await assertProjectOpen(tx, project);
-    const current = await readRecordedSource(tx, project.snapshot);
-    if (current.document.projectId !== project.projectId)
-      fail('project_mismatch');
+    const current = await readDEntryProjectSourceFact(
+      tx,
+      claim.session,
+      project.snapshot,
+    );
+    if (current.projectId !== project.projectId) fail('project_mismatch');
     return current;
   }
   if (args.action === 'deliver') {
@@ -164,77 +182,84 @@ export async function executeDEntryProjectWorkspace(
       part: 'source' | 'report' | 'diff';
       content: RenderedDEntryData;
     };
-    const { outputs, sourceDigest, report } = await db.begin((tx) =>
-      withDEntryDataAction(tx, authority, tool, async () => {
-        const { document } = await readProject(tx, project);
-        const baseline = args.baseline
-          ? (await readProject(tx, args.baseline)).document
-          : null;
-        if (baseline && baseline.projectId !== document.projectId)
-          fail('project_mismatch');
-        await assertOutputParent(tx, document.projectId);
-        const changeSummary = `项目版本 ${project.snapshot.id}；源码 ${document.sourceDigest}`;
-        const raw = await projectExecutionReport(
-          {
-            organizationId,
-            workspaceId,
-            runId,
-            policySnapshot: { subjectId: personId },
-          },
-          project,
-          tx,
-        );
-        const report = {
-          ...raw,
-          executions: raw.executions.filter(
-            ({ sourceDigest }) => sourceDigest === document.sourceDigest,
-          ),
-        };
-        const outputs: Part[] = [
-          {
-            part: 'source',
-            content: {
-              bytes: projectSourceArchive(document),
-              fileName: 'project-source.zip',
-              format: 'zip',
-              mediaType: 'application/zip',
-              changeSummary,
-              ...(parentId ? { parentObjectId: parentId } : {}),
-            },
-          },
-          {
-            part: 'report',
-            content: {
-              bytes: Buffer.from(JSON.stringify(report, null, 2)),
-              fileName: 'project-test-report.json',
-              format: 'json',
-              mediaType: 'application/json',
-              changeSummary,
-            },
-          },
-        ];
-        const diff = baseline && projectSourceDiff(baseline, document);
-        if (diff)
-          outputs.push({
-            part: 'diff',
-            content: {
-              bytes: Buffer.from(diff),
-              fileName: 'project-changes.diff',
-              format: 'text',
-              mediaType: 'text/plain',
-              changeSummary,
-            },
-          });
-        return { outputs, sourceDigest: document.sourceDigest, report };
-      }),
-    );
+    const readInputs = async (tx: TransactionSql) => {
+      const source = await readProjectFact(tx, project);
+      const baseline = args.baseline
+        ? await readProjectFact(tx, args.baseline)
+        : null;
+      if (baseline && baseline.projectId !== source.projectId)
+        fail('project_mismatch');
+      await assertOutputParent(tx, source.projectId);
+      return { source, baseline };
+    };
+    const { inputs, rawReport } = await readAction(async (tx) => {
+      const inputs = await readInputs(tx);
+      const rawReport = await projectExecutionReport(
+        {
+          organizationId,
+          workspaceId,
+          runId,
+          policySnapshot: { subjectId: personId },
+        },
+        project,
+        tx,
+      );
+      return { inputs, rawReport };
+    });
+    const document = await readProjectDocument(storage, inputs.source);
+    const baseline = inputs.baseline
+      ? await readProjectDocument(storage, inputs.baseline)
+      : null;
+    const { sourceDigest } = document;
+    const changeSummary = `项目版本 ${project.snapshot.id}；源码 ${sourceDigest}`;
+    const report = {
+      ...rawReport,
+      executions: rawReport.executions.filter(
+        (execution) => execution.sourceDigest === sourceDigest,
+      ),
+    };
+    const outputs: Part[] = [
+      {
+        part: 'source',
+        content: {
+          bytes: projectSourceArchive(document),
+          fileName: 'project-source.zip',
+          format: 'zip',
+          mediaType: 'application/zip',
+          changeSummary,
+          ...(parentId ? { parentObjectId: parentId } : {}),
+        },
+      },
+      {
+        part: 'report',
+        content: {
+          bytes: Buffer.from(JSON.stringify(report, null, 2)),
+          fileName: 'project-test-report.json',
+          format: 'json',
+          mediaType: 'application/json',
+          changeSummary,
+        },
+      },
+    ];
+    const diff = baseline && projectSourceDiff(baseline, document);
+    if (diff)
+      outputs.push({
+        part: 'diff',
+        content: {
+          bytes: Buffer.from(diff),
+          fileName: 'project-changes.diff',
+          format: 'text',
+          mediaType: 'text/plain',
+          changeSummary,
+        },
+      });
     await stageDEntryNativeData(authority, tool, storage, outputs, db);
     return db.begin(async (tx) => {
+      await tx`set local lock_timeout = '2000ms'`;
       await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
       return withDEntryDataAction(tx, authority, tool, async () => {
-        await readProject(tx, project);
-        if (args.baseline) await readProject(tx, args.baseline);
-        await assertOutputParent(tx, project.projectId);
+        if (!isDeepStrictEqual(inputs, await readInputs(tx)))
+          fail('source_changed');
         const files = [];
         for (const { part, content } of outputs) {
           const artifact = await publishDEntryNativeData(
@@ -287,41 +312,10 @@ export async function executeDEntryProjectWorkspace(
     args.action === 'search'
   ) {
     const project = args.project;
-    const authorize = () =>
-      db.begin((tx) =>
-        withDEntryDataAction(
-          tx,
-          authority,
-          tool,
-          async () => {
-            await assertProjectOpen(tx, project);
-            const fact = await readDEntryProjectSourceFact(
-              tx,
-              authority.claim.session,
-              project.snapshot,
-            );
-            if (fact.projectId !== project.projectId) fail('project_mismatch');
-            return fact;
-          },
-          'read',
-        ),
-      );
+    const authorize = () => readAction((tx) => readProjectFact(tx, project));
     const fact = await authorize();
-    const document = parseProjectSnapshotBytes(
-      await readArtifactBytes(
-        storage,
-        fact.object,
-        projectSourceLimits.snapshotBytes,
-      ),
-    );
-    const current = await authorize();
-    if (
-      current.object.id !== fact.object.id ||
-      current.object.key !== fact.object.key ||
-      current.versionId !== fact.versionId
-    )
-      fail('source_changed');
-    if (document.projectId !== project.projectId) fail('project_mismatch');
+    const document = await readProjectDocument(storage, fact);
+    if (!isDeepStrictEqual(fact, await authorize())) fail('source_changed');
     if (args.action === 'list')
       return {
         project: args.project,
@@ -376,9 +370,169 @@ export async function executeDEntryProjectWorkspace(
           : null,
     };
   }
-  return db.begin(async (tx) => {
-    let prepared: ProjectSnapshot | undefined;
-    const artifact = await publishDEntryNativeData(
+  function snapshotRef(artifact: WorkbenchArtifact): RuntimeContentRef {
+    return {
+      kind: 'artifact',
+      id: artifact.id,
+      checksum: artifact.object.checksum!,
+    };
+  }
+
+  function savedProject(
+    artifact: WorkbenchArtifact,
+    document: ProjectSnapshot,
+  ) {
+    return {
+      project: {
+        projectId: document.projectId,
+        snapshot: snapshotRef(artifact),
+      } satisfies ProjectVersionRef,
+      sourceDigest: document.sourceDigest,
+      version: artifact.version.version,
+      fileCount: document.files.length,
+      saved: true,
+      executed: false,
+    };
+  }
+
+  async function replayProject(previous: WorkbenchArtifact) {
+    const reference = snapshotRef(previous);
+    const authorize = () =>
+      readAction(async (tx) => {
+        const receipt = await readPublishedData(tx, authority, tool);
+        if (receipt?.id !== previous.id) fail('publication_unavailable');
+        return readDEntryProjectSourceFact(tx, claim.session, reference);
+      });
+    const fact = await authorize();
+    const document = await readProjectDocument(storage, fact);
+    if (!isDeepStrictEqual(fact, await authorize())) fail('source_changed');
+    return savedProject(previous, document);
+  }
+
+  const readInputs = async (tx: TransactionSql, write: boolean) => {
+    const files: {
+      path: string;
+      object: Awaited<ReturnType<typeof readDEntryRunInputFile>>;
+    }[] = [];
+    if (args.action === 'apply') {
+      const source = await readProjectFact(tx, args.expectedHead);
+      const [head] = await tx<
+        { head_artifact_id: string; head_checksum: string }[]
+      >`
+        select head_artifact_id,head_checksum from allrice_project_workspace_heads
+        where root_run_id=${runId} and project_id=${source.projectId}
+          and organization_id=${organizationId} and workspace_id=${workspaceId}
+          and owner_id=${personId} ${write ? tx`for update` : tx``}`;
+      if (
+        head?.head_artifact_id !== source.versionId ||
+        head.head_checksum !== args.expectedHead.snapshot.checksum
+      )
+        fail('head_conflict');
+      const [edits] = await tx<{ n: number }[]>`
+        select coalesce(sum(revision),0)::int as n from allrice_project_workspace_heads
+        where root_run_id=${runId} and organization_id=${organizationId} and workspace_id=${workspaceId} and owner_id=${personId}`;
+      if (!edits || edits.n >= projectWorkflowBudget.edits)
+        fail('workflow_budget_exhausted');
+      return { source, files };
+    }
+    if (args.source) {
+      const source = await readDEntryProjectSourceFact(
+        tx,
+        claim.session,
+        args.source,
+      );
+      return { source, files };
+    }
+    for (const file of args.files ?? []) {
+      if ('text' in file) continue;
+      const object = await readDEntryRunInputFile(tx, runId, claim, file);
+      files.push({ path: file.path, object });
+    }
+    return { source: null, files };
+  };
+
+  // Read the committed receipt before CAS, so replay still works after
+  // another edit advances the head. The same check runs before promotion.
+  const selected = await readAction(async (tx) => {
+    const previous = await readPublishedData(tx, authority, tool);
+    return previous
+      ? { previous, inputs: null }
+      : { previous: null, inputs: await readInputs(tx, false) };
+  });
+  if (selected.previous) return replayProject(selected.previous);
+  const { inputs } = selected;
+
+  let prepared: ProjectSnapshot;
+  if (inputs.source) {
+    const prior = await readProjectDocument(storage, inputs.source);
+    if (args.action === 'apply')
+      prepared = applyProjectProposal(
+        prior,
+        args.proposal,
+        args.expectedHead.snapshot,
+      );
+    else
+      prepared = makeProjectSnapshot(prior.projectId, prior.files, {
+        source: args.source,
+        ...(prior.inputs ? { inputs: prior.inputs } : {}),
+      });
+  } else {
+    const files: ProjectSnapshot['files'] = [];
+    const references: RuntimeContentRef[] = [];
+    if (args.action === 'open')
+      for (const file of args.files ?? []) {
+        if (!('text' in file)) continue;
+        if (file.text.includes('\0')) fail('binary_file');
+        files.push(
+          projectSourceFile(file.path, Buffer.from(file.text, 'utf8')),
+        );
+      }
+    for (const { path, object } of inputs.files) {
+      files.push(
+        projectSourceFile(
+          path,
+          await readArtifactBytes(
+            storage,
+            object,
+            projectSourceLimits.fileBytes,
+          ),
+        ),
+      );
+      references.push({
+        kind: 'storage_object',
+        id: object.id,
+        checksum: object.checksum!,
+      });
+    }
+    prepared = makeProjectSnapshot(
+      cloudStableId(`a5-project:${runId}:${claim.callKey}`),
+      files,
+      references.length ? { inputs: references } : {},
+    );
+  }
+  const content = {
+    bytes: Buffer.from(JSON.stringify(prepared)),
+    fileName: `project-${prepared.projectId}.json`,
+    format: 'json',
+    mediaType: 'application/json',
+    changeSummary:
+      args.action === 'apply' ? '保存项目源码修改' : '保存项目源码与锁文件',
+    ...(args.action === 'apply' && {
+      parentObjectId: inputs.source!.object.id,
+    }),
+  } satisfies RenderedDEntryData;
+  const previous = await stageDEntryNativeData(
+    authority,
+    tool,
+    storage,
+    [{ content }],
+    db,
+  );
+  if (previous) return replayProject(previous);
+
+  const artifact = await db.begin(async (tx) => {
+    await tx`set local lock_timeout = '2000ms'`;
+    return publishDEntryNativeData(
       tx,
       authority,
       tool,
@@ -391,92 +545,16 @@ export async function executeDEntryProjectWorkspace(
               admission: async () => fail('forbidden'),
             }),
             task,
-            authority.claim.expiresAt,
+            claim.expiresAt,
             db,
             tx,
           ),
         );
-        let parentObjectId: string | undefined;
-        if (args.action === 'apply') {
-          const prior = await readProject(tx, args.expectedHead);
-          const [head] = await tx<
-            { head_artifact_id: string; head_checksum: string }[]
-          >`
-          select head_artifact_id,head_checksum from allrice_project_workspace_heads
-          where root_run_id=${runId} and project_id=${prior.document.projectId}
-            and organization_id=${organizationId} and workspace_id=${workspaceId}
-            and owner_id=${personId} for update`;
-          if (
-            head?.head_artifact_id !== prior.versionId ||
-            head.head_checksum !== args.expectedHead.snapshot.checksum
-          )
-            fail('head_conflict');
-          const [edits] = await tx<{ n: number }[]>`
-          select coalesce(sum(revision),0)::int as n from allrice_project_workspace_heads
-          where root_run_id=${runId} and organization_id=${organizationId} and workspace_id=${workspaceId} and owner_id=${personId}`;
-          if (!edits || edits.n >= projectWorkflowBudget.edits)
-            fail('workflow_budget_exhausted');
-          prepared = applyProjectProposal(
-            prior.document,
-            args.proposal,
-            args.expectedHead.snapshot,
-          );
-          parentObjectId = prior.object.id;
-        } else if (args.source) {
-          const { document } = await readRecordedSource(tx, args.source);
-          prepared = makeProjectSnapshot(document.projectId, document.files, {
-            source: args.source,
-            ...(document.inputs ? { inputs: document.inputs } : {}),
-          });
-        } else {
-          const files: ProjectSnapshot['files'] = [];
-          const inputs: RuntimeContentRef[] = [];
-          for (const file of args.files ?? []) {
-            if ('text' in file) {
-              if (file.text.includes('\0')) fail('binary_file');
-              files.push(
-                projectSourceFile(file.path, Buffer.from(file.text, 'utf8')),
-              );
-            } else {
-              const object = await readDEntryRunInputFile(
-                tx,
-                runId,
-                authority.claim,
-                file,
-              );
-              const bytes = await readArtifactBytes(
-                storage,
-                object,
-                projectSourceLimits.fileBytes,
-              );
-              files.push(projectSourceFile(file.path, bytes));
-              inputs.push({
-                kind: 'storage_object',
-                id: object.id,
-                checksum: file.checksum,
-              });
-            }
-          }
-          prepared = makeProjectSnapshot(
-            cloudStableId(`a5-project:${runId}:${authority.claim.callKey}`),
-            files,
-            inputs.length ? { inputs } : {},
-          );
-        }
-        return {
-          bytes: Buffer.from(JSON.stringify(prepared)),
-          fileName: `project-${prepared.projectId}.json`,
-          format: 'json',
-          mediaType: 'application/json',
-          changeSummary:
-            args.action === 'apply'
-              ? '保存项目源码修改'
-              : '保存项目源码与锁文件',
-          ...(parentObjectId ? { parentObjectId } : {}),
-        };
+        if (!isDeepStrictEqual(inputs, await readInputs(tx, true)))
+          fail('source_changed');
+        return content;
       },
       async (version) => {
-        if (!prepared) fail('publication_unavailable');
         const { projectId } = prepared;
         if (args.action === 'apply') {
           await tx`update allrice_project_workspace_heads set head_artifact_id=${version.id},
@@ -494,32 +572,11 @@ export async function executeDEntryProjectWorkspace(
         resource_type,resource_id,decision,reason,request_id,metadata)
         values(${organizationId},${workspaceId},${personId},'project.a5.saved','deliverable_version',
           ${version.id},'recorded','exact_native_project_source',${authority.requestId},
-          ${tx.json({ projectId, checksum: version.checksum, runId, witnessId: authority.claim.witnessId })})`;
+          ${tx.json({ projectId, checksum: version.checksum, runId, witnessId: claim.witnessId })})`;
       },
+      undefined,
+      true,
     );
-    const document =
-      prepared ??
-      (
-        await readRecordedSource(tx, {
-          kind: 'artifact',
-          id: artifact.id,
-          checksum: artifact.object.checksum!,
-        })
-      ).document;
-    return {
-      project: {
-        projectId: document.projectId,
-        snapshot: {
-          kind: 'artifact',
-          id: artifact.id,
-          checksum: artifact.object.checksum!,
-        },
-      } satisfies ProjectVersionRef,
-      sourceDigest: document.sourceDigest,
-      version: artifact.version.version,
-      fileCount: document.files.length,
-      saved: true,
-      executed: false,
-    };
   });
+  return savedProject(artifact, prepared);
 }

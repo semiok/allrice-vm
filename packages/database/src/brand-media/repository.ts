@@ -123,12 +123,13 @@ export async function readTopic(
   tx: Tx,
   scope: BrandMediaScope,
   id: string,
-  lock = true,
+  lock: boolean | 'update-nowait' = true,
 ) {
   const [row] = await tx<
     TopicRow[]
   >`select *,${createdAt(tx)} from allrice_brand_media_topics
-    where ${scopeWhere(tx, scope)} and id=${id} ${lock ? tx`for update` : tx``}`;
+    where ${scopeWhere(tx, scope)} and id=${id}
+    ${lock === 'update-nowait' ? tx`order by id for update nowait` : lock ? tx`for update` : tx``}`;
   if (!row) fail('not_found');
   return topicDto(row);
 }
@@ -136,7 +137,7 @@ export async function readArticle(
   tx: Tx,
   scope: BrandMediaScope,
   id: string,
-  lock: boolean | 'share',
+  lock: boolean | 'share' | 'update-nowait',
   predicate?: RecordPredicate,
 ) {
   const [row] = await tx<
@@ -144,7 +145,7 @@ export async function readArticle(
   >`select *,${articleTimes(tx)} from allrice_brand_media_articles
     where ${scopeWhere(tx, scope)} and id=${id}
       ${predicate ? tx`and (${predicate})` : tx``}
-      ${lock === 'share' ? tx`for share` : lock ? tx`for update` : tx``}`;
+      ${lock === 'share' ? tx`for share` : lock === 'update-nowait' ? tx`order by id for update nowait` : lock ? tx`for update` : tx``}`;
   if (!row) fail('not_found');
   return articleDto(row);
 }
@@ -374,7 +375,23 @@ export async function applyBrandMediaUserCommand(
         ${topic.id},${topic.candidate.title},${action.requirements},${tx.json(action.references)})`;
     return { kind: 'article', article: await readArticle(tx, scope, id, true) };
   }
-  const article = await readArticle(tx, scope, action.articleId, true);
+  // Discover the relationship without holding an article lock. Both
+  // publication readers and deletion pin the topic before its article.
+  const topic =
+    action.operation === 'article.delete'
+      ? await readTopic(
+          tx,
+          scope,
+          (await readArticle(tx, scope, action.articleId, false)).topicId,
+          'update-nowait',
+        )
+      : null;
+  const article = await readArticle(
+    tx,
+    scope,
+    action.articleId,
+    topic ? 'update-nowait' : true,
+  );
   assertRevision(article.revision, action.expectedRevision);
   if (
     article.publication.state === 'published' &&
@@ -385,7 +402,7 @@ export async function applyBrandMediaUserCommand(
   )
     fail('invalid_state');
   if (action.operation === 'article.delete') {
-    const topic = await readTopic(tx, scope, article.topicId);
+    if (topic?.id !== article.topicId) fail('version_conflict');
     const removed = await tx`delete from allrice_brand_media_articles
       where ${scopeWhere(tx, scope)} and id=${article.id} and revision=${action.expectedRevision}`;
     if (removed.count !== 1) fail('version_conflict');

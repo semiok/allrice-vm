@@ -19,6 +19,7 @@ import {
   nilObjectId,
   staticBrowserImageV1,
   type BrowserObservation,
+  type StoragePort,
   cloudPlatform,
   cloudToolchainImageV1,
 } from '@allrice/contracts';
@@ -79,6 +80,7 @@ import {
   readDEntryDelegatedArtifacts,
   readAccountBrandMediaGrant,
   readDEntryReturnFileProofs,
+  recordDEntryDerivedFileMentions,
   pinDEntryReturnFileProofValidity,
   readSkillDispatchFence,
   matchesSkillDispatchFence,
@@ -101,6 +103,7 @@ import { Document, Packer, Paragraph } from 'docx';
 import { unzipSync } from 'fflate';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
+import { withDedicatedCallerTransaction } from '../../../../packages/database/src/business-runtime/caller-transaction.ts';
 import { transactionRetryCounts } from '../../../../packages/database/src/core/transaction-retries.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import {
@@ -2595,9 +2598,38 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         }
         if (kind === 'project' || kind === 'export') {
           if (kind === 'project') {
+            const io = { get: 0, exists: 0, put: 0 };
+            const observedStorage: StoragePort = Object.create(storage);
+            const assertUnlocked = async (
+              operation: keyof typeof io,
+              id: string,
+            ) => {
+              io[operation]++;
+              await db.begin(async (tx) => {
+                expect(
+                  await tx`select pg_try_advisory_xact_lock(
+                  hashtextextended(${organizationId + ':' + workspaceId}::text,42)) as free`,
+                ).toEqual([{ free: true }]);
+                const [row] =
+                  await tx`select id from allrice_storage_objects where id=${id} for update nowait`;
+                expect(row?.id).toBe(id);
+              });
+            };
+            observedStorage.get = async (object) => {
+              await assertUnlocked('get', object.id);
+              return storage.get(object);
+            };
+            observedStorage.exists = async (object) => {
+              await assertUnlocked('exists', object.id);
+              return storage.exists(object);
+            };
+            observedStorage.put = async (object, bytes) => {
+              await assertUnlocked('put', object.id);
+              return storage.put(object, bytes);
+            };
             const stored = await executeDEntryProjectWorkspace(
               authority,
-              storage,
+              observedStorage,
               db,
             );
             expect(stored).toMatchObject({
@@ -2606,6 +2638,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               fileCount: 2,
               version: 1,
             });
+            expect(io).toEqual({ get: 0, exists: 1, put: 1 });
             expect(
               await executeDEntryProjectWorkspace(authority, storage, db),
             ).toEqual(stored);
@@ -2897,7 +2930,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             const deliver = await witness(deliverArgs);
             const delivery = await executeDEntryProjectWorkspace(
               deliver,
-              storage,
+              observedStorage,
               db,
             );
             if (!('artifacts' in delivery))
@@ -2914,6 +2947,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               'project-source.zip',
               'project-test-report.json',
             ]);
+            expect(io).toEqual({ get: 1, exists: 3, put: 3 });
             const [object] = await db<
               { object_key: string }[]
             >`select object_key from allrice_storage_objects where id=${archive!.objectId}`;
@@ -2951,6 +2985,71 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               { version: 1, series_id: versions[0]!.series_id },
               { version: 2, series_id: versions[0]!.series_id },
             ]);
+
+            const edit = (text: string) =>
+              witness({
+                action: 'apply',
+                expectedHead: stored.project,
+                proposal: {
+                  files: [
+                    {
+                      path: 'src/main.mjs',
+                      before: 'export const ready = true;\n',
+                      after: text,
+                    },
+                  ],
+                },
+              });
+            const losingEdit = await edit('export const ready = false;\n');
+            const winningEdit = await edit('export const ready = 2;\n');
+            const staged = deferred();
+            const release = deferred();
+            const delayedStorage: StoragePort = Object.create(observedStorage);
+            delayedStorage.put = async (object, bytes) => {
+              await observedStorage.put(object, bytes);
+              staged.resolve();
+              await release.promise;
+            };
+            const losing = executeDEntryProjectWorkspace(
+              losingEdit,
+              delayedStorage,
+              db,
+            );
+            void losing.catch(() => {});
+            try {
+              await Promise.race([staged.promise, losing]);
+              const winner = await executeDEntryProjectWorkspace(
+                winningEdit,
+                observedStorage,
+                db,
+              );
+              expect(winner).toMatchObject({ saved: true, version: 2 });
+              release.resolve();
+              await expect(losing).rejects.toMatchObject({
+                code: 'head_conflict',
+              });
+              expect(io).toEqual({ get: 3, exists: 5, put: 5 });
+              await expect(
+                executeDEntryProjectWorkspace(winningEdit, observedStorage, db),
+              ).resolves.toEqual(winner);
+              expect(
+                await db`select revision,head_artifact_id from allrice_project_workspace_heads where root_run_id=${runId}`,
+              ).toEqual([
+                { revision: 1, head_artifact_id: winner.project.snapshot.id },
+              ]);
+              console.info(
+                '[project-storage] isolated PostgreSQL',
+                JSON.stringify({
+                  open: { get: 0, exists: 1, put: 1 },
+                  deliver: { get: 1, exists: 2, put: 2 },
+                  apply: { get: 1, exists: 1, put: 1 },
+                  storageIoWhileLocked: 0,
+                }),
+              );
+            } finally {
+              release.resolve();
+              await Promise.allSettled([losing]);
+            }
           } else {
             const dispatch = await db.begin((transaction) =>
               prepareDEntryVocationalBackend(
@@ -4756,6 +4855,16 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           );
         const sent = vi.fn(async () => {});
         const file = () => readWorkbenchFile(f.context, output.objectId);
+        const readFileInAllTransactions = [
+          file,
+          () =>
+            db.begin((tx) => readWorkbenchFile(f.context, output.objectId, tx)),
+          () =>
+            withDedicatedCallerTransaction(db, (tx) => {
+              expect(() => tx.begin).toThrow('authorization_denied');
+              return readWorkbenchFile(f.context, output.objectId, tx);
+            }),
+        ];
         const portalPreview = () =>
           readWorkbenchFileForPortal(f.context, output.objectId, 'employee');
         const directory = () =>
@@ -4771,7 +4880,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         ).toMatchObject({
           derived: true,
         });
-        expect((await file()).object).toMatchObject({ id: output.objectId });
+        const rootFile = await file();
+        expect(rootFile.object).toMatchObject({ id: output.objectId });
+        for (const read of readFileInAllTransactions.slice(1))
+          expect(await read()).toEqual(rootFile);
         const legacyFiles = () => listWorkspaceFiles(f.context, workspaceId);
         const legacyVersions = () =>
           listDeliverableVersions({
@@ -4809,6 +4921,29 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         expect(await badge()).toContain(output.objectId);
         await mention(sent);
         expect(sent).toHaveBeenCalledTimes(1);
+        const defaultSend = vi.fn(async () => {});
+        await withEmployeeFileMentions(
+          f.context,
+          {
+            workspaceId,
+            employeeInstanceId: f.a.employeeInstanceId,
+            threadId: f.a.threadId,
+            employeeVersionId: f.a.preset.employeeVersionId,
+          },
+          [{ kind: 'deliverable', ...output }],
+          signal,
+          async () => {},
+          defaultSend,
+        );
+        expect(defaultSend).toHaveBeenCalledWith(
+          [
+            expect.objectContaining({
+              object: expect.objectContaining({ id: output.objectId }),
+            }),
+          ],
+          expect.any(Function),
+          expect.any(AbortSignal),
+        );
         await db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${output.objectId}`;
         await expect(
           getStoredFileForDownload(f.context, output.objectId),
@@ -4816,6 +4951,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         await expect(mention(sent)).rejects.toMatchObject({
           code: 'not_found',
         });
+        for (const read of readFileInAllTransactions)
+          await expect(read()).rejects.toMatchObject({ code: 'not_found' });
         expect(sent).toHaveBeenCalledTimes(1);
         expect(await current()).toHaveLength(1);
         await db`update allrice_storage_objects set retention_until=null where id=${output.objectId}`;
@@ -4844,6 +4981,50 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           await expect(current()).rejects.toMatchObject({ code: '55P03' });
         });
         expect(await current()).toHaveLength(1);
+        for (const lock of ['advisory', 'settings'] as const) {
+          await db.begin(async (holder) => {
+            if (lock === 'advisory')
+              await holder`select pg_advisory_xact_lock(hashtextextended(${dEntryReleasePolicyKey},0))`;
+            else
+              expect(
+                await holder`select id from allrice_settings
+                where scope_type='system' and key=${dEntryReleasePolicyKey} for update`,
+              ).toHaveLength(1);
+            await expect(
+              db.begin(async (tx) => {
+                await tx`set local statement_timeout = '1000ms'`;
+                return readDEntryReturnFileProofs(tx, f.a, [proof], true);
+              }),
+            ).rejects.toMatchObject({ code: '55P03' });
+          });
+          expect(await lineage()).toEqual([proof]);
+        }
+        const [localProof] = await db.begin((tx) =>
+          recordDEntryDerivedFileMentions(tx, f.a, runId, randomUUID(), [
+            { ...output, fileThreadId: f.a.threadId },
+          ]),
+        );
+        if (!localProof) throw Error('Missing same-workspace proof');
+        const mixed = () =>
+          db.begin(async (tx) => {
+            await tx`set local statement_timeout = '1000ms'`;
+            return readDEntryReturnFileProofs(
+              tx,
+              f.a,
+              [proof, localProof],
+              true,
+            );
+          });
+        await db.begin(async (holder) => {
+          await holder`select pg_advisory_xact_lock(hashtextextended(${dEntryReleasePolicyKey},0))`;
+          await holder`select id from allrice_storage_objects where id=${output.objectId} for update`;
+          // The mixed proof must fail on policy before it reaches the local row.
+          await expect(mixed()).rejects.toMatchObject({
+            code: '55P03',
+            message: 'D entry release policy is being published',
+          });
+        });
+        expect(await mixed()).toEqual([proof, localProof]);
 
         await db`update allrice_employee_assignments set active=false
           where id=(select assignment_id from allrice_employee_instances where id=${f.b.employeeInstanceId})`;
