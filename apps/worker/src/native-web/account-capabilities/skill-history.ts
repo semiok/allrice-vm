@@ -393,6 +393,18 @@ export function readSkillHistory(
   return history;
 }
 
+export function provedResourceResultLookup(
+  events: readonly SessionEvent[],
+  sessionId: Session['id'],
+) {
+  let sequences: ReadonlySet<number> | undefined;
+  return (sequence: number) =>
+    (sequences ??= readSkillHistory(
+      events,
+      sessionId,
+    ).provedResourceResults).has(sequence);
+}
+
 function indexSkillHistory(
   events: readonly SessionEvent[],
   sessionId?: Session['id'],

@@ -16,6 +16,7 @@ import type { BrandMediaHistoryProof } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { NativeCompactionInput } from './account-capabilities/capability-policy.js';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
@@ -24,6 +25,7 @@ import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
 import type {} from '@deepseek-ai/dsh-tool-skill';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
+import { provedResourceResultLookup } from './account-capabilities/skill-history.js';
 import {
   brandMediaHistoryGrants,
   brandMediaHistoryKey,
@@ -351,7 +353,7 @@ export function createAccountBrandMedia(
 
   function classify(
     events: readonly SessionEvent[],
-    sessionId: string,
+    sessionId: SessionId,
     grant: string | null,
     restoreHistory: boolean,
   ) {
@@ -366,6 +368,9 @@ export function createAccountBrandMedia(
         readTool: readTool.name,
         dataTools: toolNames,
         restoreHistory,
+        ...(restoreHistory && {
+          provedResourceResult: provedResourceResultLookup(events, sessionId),
+        }),
       },
     );
   }

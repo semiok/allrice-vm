@@ -361,6 +361,7 @@ export function readAccountToolDisclosure(
   const toolResults = new Map<
     number,
     {
+      turn: number;
       restricted: boolean;
       brandDataTool?: string;
       independentData?: boolean;
@@ -403,6 +404,7 @@ export function readAccountToolDisclosure(
   let hasIndependentData = false;
   let hasUnprovedIndependentData = false;
   let hasCurrentIndependentData = false;
+  let currentTurn: number | undefined;
   let firstInput = true;
   const hide = (id: string, sequence: number) => {
     hidden.add(id);
@@ -540,6 +542,7 @@ export function readAccountToolDisclosure(
     }
     switch (event.type) {
       case 'turn/start':
+        currentTurn = event.data.turn;
         firstInput = true;
         afterRestrictedCall = false;
         afterMemoryFrame = false;
@@ -884,12 +887,14 @@ export function readAccountToolDisclosure(
             ? toolResults.get(source)
             : undefined;
         const {
+          turn,
           restricted,
           brandDataTool,
           independentData,
           memory,
           fileHistory,
         } = previous ?? {
+          turn: event.data.turn,
           restricted: calls.get(toolCallId) ?? afterRestrictedCall,
           brandDataTool: brandDataCalls.get(toolCallId),
           independentData: independentCalls.has(toolCallId),
@@ -897,6 +902,7 @@ export function readAccountToolDisclosure(
           fileHistory: afterFileHistory,
         };
         toolResults.set(event.seq, {
+          turn,
           restricted,
           brandDataTool,
           independentData,
@@ -910,12 +916,17 @@ export function readAccountToolDisclosure(
         // be restated in later assistant text. Brand proof cannot regrant them.
         if (independentData && !isError) {
           hasIndependentData = true;
-          if (
-            !hasUnprovedIndependentData &&
-            !brandMedia?.provedResourceResult?.(event.seq)
-          )
+          if (!brandMedia?.provedResourceResult?.(event.seq)) {
             hasUnprovedIndependentData = true;
-          hasCurrentIndependentData = true;
+            hasCurrentIndependentData = true;
+          } else if (
+            !previous ||
+            currentTurn === undefined ||
+            turn >= currentTurn
+          ) {
+            // A proven native replacement keeps the original execution turn.
+            hasCurrentIndependentData = true;
+          }
         }
         if (brandDataTool && !isError) {
           const records =

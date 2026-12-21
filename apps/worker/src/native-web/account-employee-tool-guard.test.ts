@@ -43,6 +43,7 @@ import {
   type GatewayModelInput,
 } from '@allrice/model-gateway';
 import { CompactionId } from '@deepseek-ai/dsh-compaction';
+import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner';
 import { Context } from '@deepseek-ai/cordis';
 import { GoalId } from '@deepseek-ai/dsh-goal';
 import {
@@ -66,6 +67,7 @@ import * as ToolSkill from '@deepseek-ai/dsh-tool-skill';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SessionQuery from '@deepseek-ai/dsh-session-query-sqlite';
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
+import TokenMeter from '@deepseek-ai/dsh-token-meter';
 import ToolRuntime, {
   defineTool,
   type ToolExecutionInput,
@@ -124,6 +126,7 @@ import {
   type DisclosureKind,
 } from './account-capabilities/tool-disclosure.js';
 import {
+  accountTeamResultMeta,
   accountTeamToolHistory,
   observeAccountTeamHistory,
   type ReadRelayModelDisclosure,
@@ -3057,13 +3060,22 @@ it('reads Team tool ownership once per prompt and omits unapproved tool definiti
   }
 });
 
-const priorResourceCases = [
-  {
-    label: 'workspace Skill',
-    name: 'mcp__allrice__vocational_workspace_skill_read',
-    operation: 'read',
-    kind: 'skill',
-  },
+type PriorResource = {
+  label: string;
+  name: string;
+  operation: string;
+  kind: 'skill' | 'file' | 'unproved';
+  prune?: 'next-turn' | 'same-turn';
+  brand?: true;
+};
+const workspaceSkillResource: PriorResource = {
+  label: 'workspace Skill',
+  name: 'mcp__allrice__vocational_workspace_skill_read',
+  operation: 'read',
+  kind: 'skill',
+};
+const priorResourceCases: PriorResource[] = [
+  workspaceSkillResource,
   {
     label: 'personal Skill',
     name: 'mcp__allrice__vocational_author_personal_skill',
@@ -3082,7 +3094,22 @@ const priorResourceCases = [
     operation: 'create',
     kind: 'unproved',
   },
-] as const;
+  {
+    ...workspaceSkillResource,
+    label: 'workspace Skill pruned during the next turn',
+    prune: 'next-turn',
+  },
+  {
+    ...workspaceSkillResource,
+    label: 'workspace Skill pruned in the original turn',
+    prune: 'same-turn',
+  },
+  {
+    ...workspaceSkillResource,
+    label: 'workspace Skill then Brand',
+    brand: true,
+  },
+];
 
 it.for(priorResourceCases)(
   'carries derived history to Team and Office after an earlier $label',
@@ -3090,16 +3117,29 @@ it.for(priorResourceCases)(
 );
 
 async function exerciseDerivedHistory(
-  prior: (typeof priorResourceCases)[number],
+  prior: PriorResource,
   { onTestFinished }: TestContext,
 ) {
   const { ctx } = await createToolRuntime();
   onTestFinished(() => ctx.fiber.dispose());
   await ctx.plugin(SessionStore);
   await ctx.plugin(LlmRuntime);
+  if (prior.prune) {
+    await ctx.plugin(TokenMeter).await();
+    await ctx
+      .plugin(ToolResultPruner, {
+        thresholdChars: 256,
+        headChars: 32,
+        tailChars: 32,
+      })
+      .await();
+  }
+  if (prior.brand) await ctx.plugin(SkillRegistry, {}).await();
   provideFixtureSessionQuery(ctx);
   const session = await createFixtureSession(ctx, SessionId(randomUUID()), {});
   const agent = { id: session.id, session } as Agent;
+  if (prior.brand)
+    Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
   ctx.provide('agents', {
     get: (id: SessionId) => (id === agent.id ? agent : undefined),
   } as Context['agents']);
@@ -3150,6 +3190,24 @@ async function exerciseDerivedHistory(
       : undefined,
   );
   let current = true;
+  let brandedInput: string | undefined;
+  const brandGrant = 'sha256:' + 'c'.repeat(64);
+  const readBrand = vi.fn(async () => (current ? [proof] : []));
+  const brand = prior.brand
+    ? createBrandMediaPolicy(
+        createAccountBrandMedia(
+          ctx,
+          {
+            input: () => brandedInput,
+            grant: async () => (brandedInput ? brandGrant : null),
+            read: readBrand,
+          },
+          signal,
+          accountBrandMediaDescriptor,
+        ),
+        () => (brandedInput ? { grant: brandGrant } : undefined),
+      )
+    : undefined;
   const prepare = installAccountEmployeeToolGuard(ctx, {
     admitted: () => new Map(),
     delegationDepthOf: () => 0,
@@ -3165,6 +3223,7 @@ async function exerciseDerivedHistory(
       appendPluginRecord(sender, accountHistoryRecord, receipt),
     readMaterialHistory: async () => (current ? [proof] : []),
     readRelayModelDisclosure: readDisclosure,
+    ...(brand && { capabilities: [brand] }),
     vocational: {
       definitions: () => vocational,
       definition: (_agent, name) =>
@@ -3233,6 +3292,39 @@ async function exerciseDerivedHistory(
     if (!admitted) throw Error('Missing guarded model request');
     return admitted as Awaited<ReturnType<typeof project>>;
   }
+  let listCallId: ToolCallId | undefined;
+  function expectListPair(
+    messages: GenerateOptions['messages'],
+    present: boolean,
+  ) {
+    expect(listCallId).toBeDefined();
+    expect(
+      messages.some(
+        (message) =>
+          message.role === 'assistant' &&
+          message.content.some(
+            (block) =>
+              block.type === 'tool-call' &&
+              block.id === listCallId &&
+              block.name === team.name &&
+              block.arguments === '{"operation":"list"}',
+          ),
+      ),
+    ).toBe(present);
+    expect(
+      messages.some(
+        (message) =>
+          message.role === 'tool' &&
+          message.toolCallId === listCallId &&
+          message.content.some(
+            (block) =>
+              block.type === 'text' && block.text === 'Team list receipt',
+          ),
+      ),
+    ).toBe(present);
+  }
+  const sameTurn = prior.prune === 'same-turn';
+  const priorTurn = sameTurn ? 2 : 1;
   async function step(
     turn: number,
     index: number,
@@ -3255,6 +3347,8 @@ async function exerciseDerivedHistory(
       turn === 2 ? [proof] : [],
     );
     const callId = ToolCallId(randomUUID());
+    const isList = name === team.name && operation === 'list';
+    if (isList) listCallId = callId;
     const args = { operation };
     const committed = session.append(
       'assistant/message',
@@ -3295,12 +3389,15 @@ async function exerciseDerivedHistory(
       arguments: args,
       callId,
     });
+    let resultText = isList ? 'Team list receipt' : 'fixture receipt';
+    if (prior.prune && name === prior.name)
+      resultText = 'earlier Skill resource '.repeat(80);
     const message = createToolResultMessage({
       callId,
       isError: result.isError,
-      content: [{ type: 'text', text: 'fixture receipt' }],
+      content: [{ type: 'text', text: resultText }],
     });
-    if (turn === 1)
+    if (turn === priorTurn && name === prior.name)
       appendPluginRecord(session, skillHistoryRecord, {
         version: 1,
         phase: 'resource',
@@ -3318,6 +3415,10 @@ async function exerciseDerivedHistory(
         turn,
         step: index,
         message,
+        ...(name === team.name &&
+          !result.isError && {
+            meta: accountTeamResultMeta(result.meta, grant.epoch, [], isList),
+          }),
       },
       { ...append, sourceEventSeqs: [call.seq] },
     );
@@ -3325,22 +3426,32 @@ async function exerciseDerivedHistory(
     return result;
   }
 
-  const priorInput = beginTurn(1, 'run an earlier vocational tool');
+  const priorInput = beginTurn(
+    priorTurn,
+    sameTurn ? encoded : 'run an earlier vocational tool',
+  );
   expect(
-    await step(1, 1, priorInput, prior.name, prior.operation, false),
+    await step(priorTurn, 1, priorInput, prior.name, prior.operation, false),
   ).toMatchObject({
     isError: false,
   });
-  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
-  const firstInput = beginTurn(2, encoded);
-  expect(await step(2, 1, firstInput, team.name, 'list', false)).toMatchObject({
-    isError: false,
-  });
+  if (!sameTurn)
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  const firstInput = sameTurn ? priorInput : beginTurn(2, encoded);
+  if (prior.prune)
+    expect(ctx.toolResultPruner.pruneSession(session).pruned).toHaveLength(1);
+  expect(
+    await step(2, sameTurn ? 2 : 1, firstInput, team.name, 'list', false),
+  ).toMatchObject({ isError: false });
   expect(readDisclosure).not.toHaveBeenCalled();
-  if (prior.kind === 'unproved') {
-    expect(
-      JSON.stringify((await finalize(firstInput)).request.messages),
-    ).not.toContain('protected file context');
+  const afterList = await finalize(firstInput);
+  const keepList = prior.kind !== 'unproved' && !sameTurn;
+  expectListPair(afterList.request.messages, keepList);
+  if (!keepList) {
+    if (!sameTurn)
+      expect(JSON.stringify(afterList.request.messages)).not.toContain(
+        'protected file context',
+      );
     return;
   }
   expect(
@@ -3357,6 +3468,23 @@ async function exerciseDerivedHistory(
     await step(2, 4, firstInput, team.name, 'delegate', true),
   ).toMatchObject({ isError: true });
   session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+  if (prior.brand) {
+    brandedInput = beginTurn(3, '@brand-media 查看已有品牌记录');
+    const branded = (await finalize(brandedInput)).request;
+    expect(branded.tools?.map(({ name }) => name)).toContain(
+      accountBrandMediaDescriptor.readTool.name,
+    );
+    expectListPair(branded.messages, true);
+    expect(readBrand).toHaveBeenCalledWith(
+      agent,
+      brandGrant,
+      { history: [proof] },
+      expect.any(AbortSignal),
+    );
+    current = false;
+    expectListPair((await finalize(brandedInput)).request.messages, false);
+    return;
+  }
   const later = beginTurn(
     3,
     'export the same content without selecting the file again',
