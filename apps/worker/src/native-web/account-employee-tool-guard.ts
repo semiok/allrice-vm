@@ -22,8 +22,12 @@ import {
   isAccountAntCollabTool,
   type createAccountAntCollab,
 } from './account-ant-collab.js';
-import type { createAccountBrandMedia } from './account-brand-media.js';
-import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
+import {
+  accountCapabilities,
+  canTransferProtectedReply,
+  type CapabilityPolicy,
+  type NativeCompactionInput,
+} from './account-capabilities/capability-policy.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import type {
@@ -77,9 +81,6 @@ import {
 import type { AppendSkillHistory } from './account-capabilities/skill-history.js';
 import {
   accountDisclosurePolicy,
-  brandMediaCompactionPolicy,
-  brandMediaHistoryGrants,
-  projectedBrandRequests,
   readAccountToolDisclosure,
   redactAccountToolDenials,
   requiresHumanAccountInput,
@@ -113,12 +114,12 @@ export {
 } from './account-capabilities/registry.js';
 
 import {
+  accountHistoryDisclosure,
   projectOfflineAccountHistory,
   withoutHumanAccountTools,
   type ReadMaterialHistory,
 } from './account-capabilities/history-projection.js';
 import { hasPersonalMemoryInput } from './account-capabilities/memory-frames.js';
-import { canTransferProtectedReply } from './account-capabilities/brand-media-wire.js';
 import {
   classifyAccountToolTurn,
   type AccountToolTurn,
@@ -179,9 +180,6 @@ type AssemblyReads = {
   preparedTeamIntent?(
     context: ToolAssemblyContext,
   ): BuiltInDelegationEvidence | DEntryAdmittedTeamIntent | null | undefined;
-  preparedBrandMedia?(
-    context: ToolAssemblyContext,
-  ): AccountBrandMediaGrantReceipt | undefined;
   preparedVocational?(
     context: ToolAssemblyContext,
   ): PreparedVocationalTools | undefined;
@@ -191,7 +189,7 @@ export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
     admitted: () => ReadonlyMap<string, ToolDefinition>;
-    brandMedia?: ReturnType<typeof createAccountBrandMedia>;
+    capabilities?: readonly CapabilityPolicy[];
     readMaterialHistory?: ReadMaterialHistory;
     readToolTurn?(sessionId: string): AccountToolTurn;
     goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
@@ -284,11 +282,16 @@ export function installAccountEmployeeToolGuard(
   function goalRound(agent: Agent) {
     return options?.goalDefinition?.(agent, 'get_goal') !== undefined;
   }
+  const capabilities = options?.capabilities ?? accountCapabilities(ctx);
+  const guardedTool = ({ name, arguments: args }: ToolExecution) =>
+    capabilities.find((capability) => capability.guardsTool(name, args));
+  const isolated = (agent: Agent) =>
+    capabilities.some((capability) => capability.isolates(agent));
   function toolVisibility(agent: Agent | undefined, sessionId = agent?.id) {
     return classifyAccountToolTurn(
       sessionId ? options?.readToolTurn?.(sessionId) : undefined,
       Boolean(agent && goalRound(agent)),
-      Boolean(agent && options?.brandMedia?.isAiRoot(agent)),
+      Boolean(agent && isolated(agent)),
       options?.readToolTurn === undefined,
     );
   }
@@ -314,7 +317,7 @@ export function installAccountEmployeeToolGuard(
       agent.session.header.parentSession === undefined &&
       options.delegationDepthOf(agent) === 0 &&
       !goalRound(agent) &&
-      (options.brandMedia?.isOrdinaryRoot(agent) ?? true);
+      capabilities.every((policy) => policy.canPrepareOrdinaryTools(agent));
 
     const prepare = async (agent: Agent, caller: AbortSignal) => {
       const signal = AbortSignal.any([caller, options.lifetime]);
@@ -469,7 +472,7 @@ export function installAccountEmployeeToolGuard(
     depth: (agent: Agent) => options.delegationDepthOf(agent),
     permitsInput: permitsAccountInput,
     vocational: options.vocational,
-    brandMedia: options.brandMedia,
+    capabilities,
     hasTeamReturn: (agent: Agent) =>
       options.teamReturnHistory?.(agent) !== undefined,
     subagent: ordinarySubagentDefinition,
@@ -480,16 +483,15 @@ export function installAccountEmployeeToolGuard(
       ? selectAccountTool(ctx, agent, name, toolPolicy)
       : null;
   }
-  const protectedMaterialDispatches = new WeakMap<AbortSignal, Agent>();
+  const protectedSourceDispatches = new WeakMap<AbortSignal, Agent>();
   const hasProtectedContext = (agent: Agent, signal: AbortSignal) =>
-    protectedMaterialDispatches.get(signal) === agent ||
-    options?.brandMedia?.hasProtectedContext(agent, signal) === true;
+    protectedSourceDispatches.get(signal) === agent ||
+    capabilities.some((capability) =>
+      capability.protectsContext(agent, signal),
+    );
   function noteGuardDenial(exec: ToolExecution) {
     const { agent, name, signal } = exec;
-    if (
-      requiresHumanAccountInput(name) ||
-      options?.brandMedia?.requiresGrant(name, exec.arguments)
-    ) {
+    if (requiresHumanAccountInput(name) || guardedTool(exec)) {
       failures?.noteDenied(exec);
     } else if (isSubagentTool(name) || isAccountAntCollabTool(name)) {
       failures?.noteDenied(exec, {
@@ -517,13 +519,11 @@ export function installAccountEmployeeToolGuard(
     'tools/pre-execute',
     (exec, next) => {
       const agent = exec.agent;
+      const policy = guardedTool(exec);
       if (
         !agent ||
-        !(
-          !permitsAccountInput(agent, exec.name) ||
-          (options.brandMedia?.requiresGrant(exec.name, exec.arguments) &&
-            !options.brandMedia.hasDispatchGrant(agent, exec.signal, exec.name))
-        )
+        (permitsAccountInput(agent, exec.name) &&
+          (!policy || policy.permitsExecution(agent, exec.signal, exec.name)))
       )
         return next();
       failures?.noteDenied(exec);
@@ -1019,28 +1019,26 @@ export function installAccountEmployeeToolGuard(
         !initial.aiRoot &&
         initial.turn === 'other' &&
         options.teamReturnHistory?.(agent);
-      // Keep previously published BrandMedia reader schemas for transcript
-      // stability on automated, mixed, and Team return turns. Outbound
-      // requests still strip the reader and execution requires a live grant.
-      const retainBrandReader =
+      const retainCapabilityTools =
         initial.automated || initial.turn === 'mixed' || Boolean(initialReturn);
       const before = agent && options.antCollab?.definitions(agent);
-      if (
-        agent &&
-        (await options.brandMedia?.observe(
-          agent,
-          signal,
-          !retainBrandReader,
-          options.preparedBrandMedia?.(context),
-          readSignal,
-          initial.human,
-          !initial.automated &&
-            !initial.aiRoot &&
-            initial.turn !== 'mixed' &&
-            agent.session.header.parentSession === undefined,
-        ))
-      )
-        return ctx.systemPrompt.assemble(context);
+      if (agent && scope === agent) {
+        let changed = false;
+        for (const capability of capabilities)
+          changed =
+            (await capability.observeTools({
+              agent,
+              context,
+              readSignal,
+              human: initial.human,
+              memory:
+                !initial.automated &&
+                !initial.aiRoot &&
+                initial.turn !== 'mixed',
+              retain: retainCapabilityTools,
+            })) || changed;
+        if (changed) return ctx.systemPrompt.assemble(context);
+      }
       const { automated, aiRoot, human: humanTools } = toolVisibility(agent);
       const special = automated || aiRoot;
       const teamReturn = !special && initialReturn;
@@ -1438,23 +1436,32 @@ export function installAccountEmployeeToolGuard(
         }
       }
       const step = context.toolStep;
-      if (
-        step?.agent === agent &&
-        scope === agent &&
-        (humanTools || returningVocational || canRetainReturnProtected)
-      ) {
-        active.throwIfAborted();
-        const refreshed = ctx.tools
-          .getAll(agent)
-          .filter(
-            (definition) =>
-              returnDefinitions.get(definition.name) === definition ||
-              (humanTools && team?.get(definition.name) === definition) ||
-              ((humanTools || returningVocational) &&
-                options.vocational?.definition(agent, definition.name) ===
-                  definition),
-          );
-        refreshAccountPromptToolStep(step, refreshed);
+      if (step?.agent === agent && scope === agent) {
+        const refreshExisting =
+          humanTools || returningVocational || canRetainReturnProtected;
+        if (refreshExisting || capabilities.length) {
+          active.throwIfAborted();
+          const refreshed = ctx.tools
+            .getAll(agent)
+            .filter(
+              (definition) =>
+                returnDefinitions.get(definition.name) === definition ||
+                (humanTools && team?.get(definition.name) === definition) ||
+                ((humanTools || returningVocational) &&
+                  options.vocational?.definition(agent, definition.name) ===
+                    definition) ||
+                capabilities.some(
+                  (capability) =>
+                    capability.definition(
+                      agent,
+                      definition.name,
+                      retainCapabilityTools,
+                    ) === definition,
+                ),
+            );
+          if (refreshExisting || refreshed.length)
+            refreshAccountPromptToolStep(step, refreshed);
+        }
       }
       const declared =
         context.toolStep?.agent === agent
@@ -1488,8 +1495,9 @@ export function installAccountEmployeeToolGuard(
         .filter((schema) => {
           if (delegated && requiresRootAgent(schema.name)) return false;
           if (
-            options.brandMedia &&
-            !options.brandMedia.permitsTool(agent, schema.name)
+            capabilities.some(
+              (capability) => !capability.permitsTool(agent, schema.name),
+            )
           )
             return false;
           if (retainedHuman.some((prior) => matchesSchema(schema, prior)))
@@ -1508,19 +1516,23 @@ export function installAccountEmployeeToolGuard(
           const subagent = subagentEpoch
             ? ordinarySubagentDefinition(agent, schema.name)
             : undefined;
-          // The adapter still removes the reader from the outbound request.
-          // Retain its registered schema in the native scheduled transcript
-          // so a timer firing does not look like a plugin uninstall.
-          const brand = options.brandMedia?.definition(
-            agent,
-            schema.name,
-            Boolean(retainBrandReader),
-          );
+          const contributed = capabilities
+            .map((capability) =>
+              capability.definition(agent, schema.name, retainCapabilityTools),
+            )
+            .find((definition) => definition !== undefined);
           const goal =
             scope === agent
               ? options.goalDefinition?.(agent, schema.name)
               : undefined;
-          if (!managed && !ant && !goal && !vocational && !brand && !subagent)
+          if (
+            !managed &&
+            !ant &&
+            !goal &&
+            !vocational &&
+            !contributed &&
+            !subagent
+          )
             return false;
           const definition = ctx.tools.get(schema.name, agent);
           if (
@@ -1530,7 +1542,7 @@ export function installAccountEmployeeToolGuard(
               definition !== subagent &&
               definition !== goal &&
               definition !== vocational &&
-              definition !== brand)
+              definition !== contributed)
           )
             return false;
           // The native prompt snapshots schemas before asynchronous listeners
@@ -1763,15 +1775,14 @@ export function installAccountEmployeeToolGuard(
       ((isAccountAntCollabTool(exec.name) || isSubagentTool(exec.name)) &&
         hasProtectedContext(access.agent, previous)) ||
       (canTransferProtectedReply(exec.name) &&
-        (protectedMaterialDispatches.get(previous) === access.agent ||
-          options.brandMedia?.blocksProtectedTransfer(
-            access.agent,
-            previous,
+        (protectedSourceDispatches.get(previous) === access.agent ||
+          capabilities.some((capability) =>
+            capability.blocksTransfer(access.agent, previous),
           ))) ||
       (requiresHumanAccountInput(exec.name) &&
         options.vocational?.definition(access.agent, exec.name) ===
           access.definition &&
-        protectedMaterialDispatches.get(previous) === access.agent)
+        protectedSourceDispatches.get(previous) === access.agent)
     ) {
       failures?.noteDenied(exec);
       throw Error(unavailable);
@@ -1854,7 +1865,8 @@ export function installAccountEmployeeToolGuard(
         access.definition;
       const returning = vocational && returnAllowsTool(access.agent, exec.name);
       if (vocational)
-        options.brandMedia?.assertVocationalAllowed(access.agent, previous);
+        for (const capability of capabilities)
+          capability.assertVocationalAllowed(access.agent, previous);
       const observed =
         shell ||
         access.ant ||
@@ -1902,7 +1914,8 @@ export function installAccountEmployeeToolGuard(
             return rejectBeforeDispatch();
         }
         if (vocational) {
-          options.brandMedia?.assertVocationalAllowed(access.agent, previous);
+          for (const capability of capabilities)
+            capability.assertVocationalAllowed(access.agent, previous);
           await options.vocational!.refresh(
             access.agent,
             readSignal,
@@ -2057,9 +2070,10 @@ export function installAccountEmployeeToolGuard(
             committedScheduleId(result.value, exec.name, undefined)
           )
             return result;
-        } else
-          result = options.brandMedia?.requiresGrant(exec.name, exec.arguments)
-            ? await options.brandMedia.execute(
+        } else {
+          const policy = guardedTool(exec);
+          result = policy
+            ? await policy.execute(
                 access.agent,
                 previous,
                 active,
@@ -2086,6 +2100,7 @@ export function installAccountEmployeeToolGuard(
                       dispatch,
                     )
                   : await dispatch();
+        }
         if (subagent && exec.name === 'list_agents' && !result.isError) {
           const projectLabels = async (
             nativeRows: ToolExecutionSuccess['value'][],
@@ -2213,6 +2228,7 @@ export function installAccountEmployeeToolGuard(
     input?: {
       personalMemoryInput?: string;
       automationInputId?: string;
+      compactionInput?: NativeCompactionInput;
       signal: AbortSignal;
     },
   ) {
@@ -2272,11 +2288,23 @@ export function installAccountEmployeeToolGuard(
         event.type === 'user/message' &&
         isRetainedSessionReference(event.data.source),
     );
-    if (request.signal) protectedMaterialDispatches.delete(request.signal);
+    if (request.signal) protectedSourceDispatches.delete(request.signal);
     const projectHistory =
-      !options.brandMedia && input && options.joinContextSections
-        ? (outgoing: GenerateOptions) =>
-            projectOfflineAccountHistory({
+      input && join
+        ? async (outgoing: GenerateOptions) => {
+            for (const capability of capabilities) {
+              const projected = await capability.projectHistory({
+                original,
+                request: outgoing,
+                agent,
+                events,
+                human: visibility.human || humanCompaction,
+                join,
+                ...input,
+              });
+              if (projected) return projected;
+            }
+            return projectOfflineAccountHistory({
               original,
               request: outgoing,
               events,
@@ -2297,9 +2325,10 @@ export function installAccountEmployeeToolGuard(
               reader: visibility.human
                 ? options.readMaterialHistory
                 : undefined,
-              join: options.joinContextSections!,
+              join,
               signal: input.signal,
-            })
+            });
+          }
         : undefined;
     const readTeamReturn = options.teamReturnHistory;
     const teamReturn =
@@ -2937,25 +2966,22 @@ export function installAccountEmployeeToolGuard(
       )
         throw Error(unavailable);
     }
-    options.brandMedia?.noteTeamProjection(original, projected.request);
     return {
       request: projected.request,
       completeRequest,
       projectHistory,
       finalize(final: GenerateOptions) {
-        const brandMediaGrant = brandMediaHistoryGrants.get(final);
+        const disclosure = accountHistoryDisclosure(final);
         let appendPersonalMemory:
           | ((
               digest: string | undefined,
               currentMaterial?: readonly ModelSourceHistoryProof[],
             ) => void)
           | undefined;
-        const brandHistoryProjected = projectedBrandRequests.has(final);
         if (
           agent &&
           request.signal &&
-          (hasProtectedContext(agent, request.signal) ||
-            (projectHistory && Boolean(brandMediaGrant?.history.length)))
+          (hasProtectedContext(agent, request.signal) || disclosure.hasSources)
         ) {
           const keep = ({ name }: ToolSchema) =>
             !isAccountAntCollabTool(name) && !isSubagentTool(name);
@@ -2970,7 +2996,6 @@ export function installAccountEmployeeToolGuard(
             }),
           };
         }
-        // BrandMedia can remove both earlier disclosures and proposed tools.
         // Authorize the messages and record the schemas that actually leave.
         const finalTeam = active?.tools.filter((schema) =>
           final.tools?.includes(schema),
@@ -3225,8 +3250,8 @@ export function installAccountEmployeeToolGuard(
           }),
           recordDispatch() {
             if (request.signal && !request.purpose) {
-              if (agent && projectHistory && brandMediaGrant?.history.length)
-                protectedMaterialDispatches.set(request.signal, agent);
+              if (agent && disclosure.hasSources)
+                protectedSourceDispatches.set(request.signal, agent);
               if (active && finalTeam?.length)
                 offeredTeamTools.set(request.signal, {
                   ...active,
@@ -3244,14 +3269,12 @@ export function installAccountEmployeeToolGuard(
             if (protectedHistory && !vocationalReturn) {
               protectedKinds.push(protectGoalHistory ? 'goal' : 'human-tools');
             }
-            if (brandHistoryProjected) protectedKinds.push('brand-media');
+            protectedKinds.push(...disclosure.kinds);
             if (projectHistory && request.purpose === 'compaction')
               protectedKinds.push('personal-memory');
-            const brandCompaction =
-              brandHistoryProjected && request.purpose === 'compaction';
             const recordDisclosure =
               protectedKinds.length > 0 ||
-              brandMediaGrant ||
+              disclosure.hasReceipt ||
               request.purpose === 'compaction';
             const teamTools =
               active && finalTeam?.length
@@ -3289,10 +3312,7 @@ export function installAccountEmployeeToolGuard(
                       ...record,
                       protectedKinds,
                       disclosurePolicy: accountDisclosurePolicy,
-                      ...(brandMediaGrant && { brandMediaGrant }),
-                      ...(brandCompaction && {
-                        brandMediaCompaction: brandMediaCompactionPolicy,
-                      }),
+                      ...disclosure.journal,
                     } as const)
                   : record;
               if (recordsHistory)
@@ -3364,7 +3384,7 @@ export async function installAccountEmployeeTools(
     readCurrent: ReadCurrent;
     lifetime: AbortSignal;
     goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
-    brandMedia?: ReturnType<typeof createAccountBrandMedia>;
+    capabilities?: readonly CapabilityPolicy[];
     readMaterialHistory?: ReadMaterialHistory;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
@@ -3400,11 +3420,10 @@ export async function installAccountEmployeeTools(
   );
   const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
     admitted: () => registry.admitted,
-    brandMedia: input.brandMedia,
+    capabilities: input.capabilities ?? accountCapabilities(ctx),
     readMaterialHistory: input.readMaterialHistory,
     assemblyReadSignal: input.assemblyReadSignal,
     preparedTeamIntent: input.preparedTeamIntent,
-    preparedBrandMedia: input.preparedBrandMedia,
     preparedVocational: input.preparedVocational,
     readToolTurn: input.readToolTurn,
     joinContextSections: input.joinContextSections,

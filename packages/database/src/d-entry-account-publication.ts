@@ -142,11 +142,30 @@ export const DEntryAccountPublicationSchema = z.strictObject({
     .optional(),
 });
 
+type BrandMediaPanelRead = (
+  tx: TransactionSql,
+  signal: AbortSignal,
+) => Promise<{ body: string; assertCurrent?: () => void }>;
+
 // This receipt stays within the Web request and is never parsed from a
 // Worker header or native socket frame.
 const DEntryAccountHttpPublicationSchema =
   DEntryAccountPublicationSchema.extend({
     pageHistory: DEntryPageHistoryPublicationSchema.optional(),
+    brandMediaPanel: z
+      .strictObject({
+        read: z.custom<BrandMediaPanelRead>(
+          (read) => typeof read === 'function',
+        ),
+        error: z.custom<
+          (cause: unknown) => Promise<{
+            status: number;
+            headers: Record<string, string>;
+            body: string | null;
+          }>
+        >((map) => typeof map === 'function'),
+      })
+      .optional(),
     scienceCitation: z
       .strictObject({
         employeeInstanceId: UuidSchema,
@@ -984,7 +1003,10 @@ export async function publishDEntryAccountOutput(
   input: DEntryAccountHttpPublication,
   token: string,
   signal: AbortSignal,
-  enqueue: (modelVisibility?: readonly boolean[]) => void,
+  enqueue: (
+    modelVisibility?: readonly boolean[],
+    brandMediaBody?: string,
+  ) => void,
   sql = getDatabase(),
   budget?: DEntryAccountReadBudget,
   streamTerminal?: true,
@@ -998,6 +1020,22 @@ export async function publishDEntryAccountOutput(
   const { delegation, delegationTeam, sources } = scope;
   const pageHistory = scope.pageHistory;
   const citation = scope.scienceCitation;
+  const brandMediaPanel = scope.brandMediaPanel;
+  if (
+    brandMediaPanel &&
+    (owner ||
+      sources.length ||
+      brandMedia ||
+      citation ||
+      pageHistory ||
+      scope.modelDisclosure ||
+      scope.navigation ||
+      scope.renewedAccountId ||
+      delegation ||
+      delegationTeam ||
+      streamTerminal)
+  )
+    return deny();
   if (
     pageHistory &&
     (owner ||
@@ -1306,6 +1344,14 @@ export async function publishDEntryAccountOutput(
           Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry)
       )
         throw new DataAccessError('authentication_required');
+      if (brandMediaPanel) {
+        return {
+          publishBefore: login.publishBefore,
+          issue: undefined,
+          checkModelDisclosure: undefined,
+          brandMediaResponse: await brandMediaPanel.read(tx, active),
+        };
+      }
       if (citation) {
         // Catalog NOWAIT locks serialize assignment and deployment changes
         // without waiting on a writer while the pack and instance are pinned.
@@ -1502,6 +1548,7 @@ export async function publishDEntryAccountOutput(
     publishBefore,
     issue,
     checkModelDisclosure,
+    brandMediaResponse,
   }: Awaited<ReturnType<typeof authorize>>) {
     signal.throwIfAborted();
     if (confirmedDenial) throw confirmedDenial;
@@ -1512,7 +1559,8 @@ export async function publishDEntryAccountOutput(
       throw Error('D_ENTRY_ACCOUNT_LOGIN_WINDOW_UNCERTAIN');
     if (issue) throw issue;
     if (portalExpired()) throw new DataAccessError('authentication_required');
-    enqueue(checkModelDisclosure?.());
+    brandMediaResponse?.assertCurrent?.();
+    enqueue(checkModelDisclosure?.(), brandMediaResponse?.body);
   }
 
   try {
@@ -1684,6 +1732,7 @@ export function bindDEntryAccountHttpPublication(
   scope: DEntryAccountHttpPublication,
 ) {
   const custody = webScope.getStore();
-  if (!custody && scope.scienceCitation) return deny();
+  if (!custody && (scope.scienceCitation || scope.brandMediaPanel))
+    return deny();
   if (custody) custody.scope = DEntryAccountHttpPublicationSchema.parse(scope);
 }

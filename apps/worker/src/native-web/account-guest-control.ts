@@ -736,13 +736,7 @@ export async function apply(ctx: Context, config: Configuration) {
       },
       watchBinding: (binding) => toolLeaseObserver.watch?.(binding),
       readPrep: (id, signal, model, picker) =>
-        turnReader.readPrep(
-          id,
-          signal,
-          Boolean(config.brandMedia),
-          model,
-          picker,
-        ),
+        turnReader.readPrep(id, signal, false, model, picker),
       readDispatch: turnReader.readDispatch,
       async readClaimBinding({ sessionId, scopeId, requestId }, signal) {
         const active = AbortSignal.any([
@@ -1163,6 +1157,12 @@ export async function apply(ctx: Context, config: Configuration) {
       closing.signal,
       () => readBrandMediaOrigin,
       z,
+      (context) => {
+        const prep = turnContext?.prepFor(context);
+        return prep && !('status' in prep)
+          ? (prep.brandMediaGrant ?? undefined)
+          : undefined;
+      },
     ));
   const {
     admitMemoryTools,
@@ -1176,25 +1176,17 @@ export async function apply(ctx: Context, config: Configuration) {
     hasScienceProxy,
   } = await installAccountEmployeeTools(ctx, {
     antCollab: ant,
-    brandMedia,
-    ...(!brandMedia && {
-      readMaterialHistory: createAccountGuestMaterialHistory(
-        config,
-        closing.signal,
-        () => readBrandMediaOrigin,
-        z,
-      ),
-    }),
+    readMaterialHistory: createAccountGuestMaterialHistory(
+      config,
+      closing.signal,
+      () => readBrandMediaOrigin,
+      z,
+    ),
     ...(turnContext && {
       assemblyReadSignal: turnContext.assemblyReadSignal,
       preparedTeamIntent: (context) => {
         const prep = turnContext.prepFor(context);
         if (prep && !('status' in prep)) return prep.teamIntent ?? null;
-      },
-      preparedBrandMedia: (context) => {
-        const prep = turnContext.prepFor(context);
-        if (prep && !('status' in prep))
-          return prep.brandMediaGrant ?? undefined;
       },
       preparedVocational: (context) => {
         const prep = turnContext.prepFor(context);
@@ -2833,19 +2825,6 @@ export async function apply(ctx: Context, config: Configuration) {
       recordManagedTurnFailure: turnContext.recordManagedFailure,
     }),
     ...(brandMedia && {
-      prepareAccountModelHistory: (
-        request: GenerateOptions,
-        automationInputId?: string,
-        active?: AbortSignal,
-        personalMemoryInput?: string,
-      ) =>
-        brandMedia.prepare(
-          request,
-          joinContextSections,
-          automationInputId,
-          active,
-          personalMemoryInput,
-        ),
       brandMediaSearchGrant: brandMedia.searchGrant,
     }),
     setAntProof(

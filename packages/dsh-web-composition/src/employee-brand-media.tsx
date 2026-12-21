@@ -9,7 +9,11 @@ import { useEmployeeCapabilitiesPluginLayer } from '../../../apps/web/app/chatfl
 import { useCapabilityEscape } from '../../../apps/web/app/chatflow/use-capability-escape';
 import { EmployeePluginSection } from '../../../apps/web/app/chatflow/employee-capability-presentation';
 import { IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
-import { brandMediaModule, brandMediaRelease } from '@allrice/contracts';
+import {
+  brandMediaConversationSelector,
+  brandMediaModule,
+  brandMediaRelease,
+} from '@allrice/contracts';
 import {
   EmployeePluginUnavailableError,
   sameEmployeePluginGrant,
@@ -17,7 +21,10 @@ import {
   type EmployeePluginGrant,
   type EmployeePluginSelection,
 } from './employee-plugin-carrier-authority';
-import type { EmployeePluginCarrier } from './employee-plugin-carrier';
+import type {
+  EmployeePluginCarrier,
+  EmployeePluginRegistration,
+} from './employee-plugin-carrier';
 import {
   employeePluginDirectoryChanged,
   employeePluginGrantChanged,
@@ -38,6 +45,7 @@ import { BrandMediaReadError } from './employee-brand-media-files';
 import css from './employee-brand-media.module.css';
 
 const moduleId = brandMediaRelease.moduleId;
+const conversationHint = `在对话首行输入 ${brandMediaConversationSelector}，下一行写下要查询的品牌资料。`;
 type LauncherFocus = {
   selection: EmployeePluginSelection;
   grant: EmployeePluginGrant;
@@ -129,7 +137,10 @@ export function observeBrandMediaGrant(
   });
 }
 
-export function bindEmployeeBrandMedia(ctx: Context) {
+export function bindEmployeeBrandMedia(
+  ctx: Context,
+  capability?: Pick<EmployeePluginRegistration, 'bootstrap' | 'readAuthority'>,
+) {
   return ctx.inject(['allriceEmployeePluginCarrier'], (native) => {
     native.effect(() => {
       // The main slot can unmount during a transport interruption. Retain
@@ -141,6 +152,7 @@ export function bindEmployeeBrandMedia(ctx: Context) {
           : window.__ALLRICE_ACCOUNT_WORKBENCH__?.loginSessionId;
       return native.allriceEmployeePluginCarrier.register({
         moduleId,
+        ...capability,
         Opening: EmployeeBrandMediaOpening,
         Panel: (panel) => (
           <EmployeeBrandMediaWorkspace
@@ -358,7 +370,7 @@ export function EmployeeBrandMediaLauncher({
                   {
                     id: moduleId,
                     name: brandMediaModule.displayName,
-                    description: '想选题、写文章、安排发布计划',
+                    description: `想选题、写文章、安排发布计划。${conversationHint}`,
                     href: '#brand-media',
                     onOpen: () => void open(),
                     onPrefetchStart: schedulePrefetch,
@@ -377,6 +389,7 @@ export function EmployeeBrandMediaLauncher({
             ref={trigger}
             variant="outline"
             aria-label={`打开 ${brandMediaModule.displayName}`}
+            title={conversationHint}
             disabled={opening}
             icon={<IconChevronRightOutlineRegular size={16} />}
             onPointerEnter={schedulePrefetch}

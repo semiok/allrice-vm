@@ -1,4 +1,3 @@
-import type * as Contracts from '@allrice/contracts';
 import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import { accountMuxSeatStream, brandMediaRelease } from '@allrice/contracts';
 import { IdentityError } from '@allrice/database';
@@ -43,14 +42,6 @@ import {
   subscribeScheduleDirectory,
 } from './schedule-directory';
 import { createAccountWorkbenchTiming } from './account-workbench-timing';
-
-const retainedBrandNavigation = vi.hoisted(() => ({ published: false }));
-vi.mock('@allrice/contracts', async (original) => ({
-  ...(await original<typeof Contracts>()),
-  get brandMediaPluginPublished() {
-    return retainedBrandNavigation.published;
-  },
-}));
 
 beforeEach(() => {
   const records = new Map<string, unknown>();
@@ -2617,10 +2608,10 @@ it.each([
   },
 );
 
-it('requests the navigation ticket and admits the ordinary mux with BrandMedia offline', () => {
+it('preserves the ordinary mux navigation ticket with the published BrandMedia entry', () => {
   const f = fixture();
-  expect(f.workbench.openBrandMedia).toBeUndefined();
-  expect(f.workbench.brandMediaReadAuthority).toBeUndefined();
+  expect(f.workbench.openBrandMedia).toBeTypeOf('function');
+  expect(f.workbench.brandMediaReadAuthority).toBeTypeOf('function');
   expect(f.socketUrls).toHaveLength(1);
   expect(f.socketUrls[0]?.searchParams.get('brandMedia')).toBe('1');
   expect(f.workbench.signal.aborted).toBe(false);
@@ -2628,13 +2619,6 @@ it('requests the navigation ticket and admits the ordinary mux with BrandMedia o
 });
 
 describe('BrandMedia account navigation', () => {
-  beforeEach(() => {
-    retainedBrandNavigation.published = true;
-  });
-  afterEach(() => {
-    retainedBrandNavigation.published = false;
-  });
-
   it('uses the same admitted owner and carrier lease for hover and open, including the initial month', async () => {
     const f = fixture();
     const port = f.workbench;

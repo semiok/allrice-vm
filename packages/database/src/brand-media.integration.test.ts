@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type * as Contracts from '@allrice/contracts';
 import {
   BrandMediaPublicationSchema,
   BrandMediaUserCommandSchema,
@@ -11,6 +10,7 @@ import {
   transitionBrandMediaPublication,
   type BrandMediaArticle,
   type BrandMediaPublicationChange,
+  type BrandMediaTopic,
   type DEntryIdentity,
 } from '@allrice/contracts';
 import { DataAccessError } from './data.ts';
@@ -26,6 +26,7 @@ import { createChatSession } from './workspace/service.ts';
 import { requireDEntryNativeIdentity } from './d-entry.ts';
 import {
   addEmployeeInstanceModule,
+  assertPinnedBrandMediaSources,
   commandBrandMediaUser,
   exportBrandMediaArticle,
   renderBrandMediaExportMarkdown,
@@ -49,11 +50,6 @@ import {
   claimReferenceProcessing,
   finishReferenceProcessing,
 } from './reference-processing.ts';
-
-vi.mock('@allrice/contracts', async (original) => ({
-  ...(await original<typeof Contracts>()),
-  brandMediaPluginPublished: true,
-}));
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -532,6 +528,160 @@ suite('MET-224 s1.3 business storage contract', () => {
         values(${objectId},${actor.context.organizationId},${actor.scope.workspaceId},${actor.context.actor.id},${key},'uploads','image/png',${bytes.byteLength},${checksum},'private','ready',true)`;
       return { objectId, checksum };
     }
+
+    it.for(['upload', 'reference'] as const)(
+      'pins 0, 1, 8 and 50 %s AI inputs without a per-source query or connection',
+      async (kind) => {
+        const useDatabase = vi
+          .spyOn(dbClient, 'getDatabase')
+          .mockReturnValue(f.db);
+        try {
+          const actor = await setupWorkspaceActor();
+          const { context, scope } = actor;
+          const target = {
+            ...scope,
+            organizationId: context.organizationId,
+            ownerId: context.actor.id,
+          };
+          const pins: Extract<
+            BrandMediaTopic['references'][number],
+            { origin: 'reference' | 'upload' }
+          >[] = [];
+          const storage = runtimeFixtureStorage(f.db)!;
+          const text = '已核定的参考资料';
+          for (let index = 0; index < 50; index++) {
+            if (kind === 'upload') {
+              pins.push({
+                origin: 'upload',
+                file: await seedUploadedImage(actor),
+              });
+              continue;
+            }
+            const ref = await publishReference(
+              context,
+              {
+                workspaceId: scope.workspaceId,
+                requestId: randomUUID(),
+                origin: 'upload',
+                fileName: `品牌资料-${index}.txt`,
+                mediaType: 'text/plain',
+                contentBase64: Buffer.from(text).toString('base64'),
+                audience: { scope: 'personal', departmentIds: [] },
+              },
+              storage,
+            );
+            const claim = await claimReferenceProcessing();
+            if (!claim) throw Error('Missing published reference processing');
+            await finishReferenceProcessing(
+              claim,
+              [{ content: text, start: 0, end: text.length }],
+              {
+                text,
+                kind: 'text',
+                warnings: [],
+                units: [{ label: '正文', start: 0, end: text.length }],
+              },
+            );
+            pins.push({
+              origin: 'reference',
+              sourceId: ref.sourceId,
+              revisionId: ref.revisionId,
+            });
+          }
+          const published = new Set(
+            pins.flatMap((pin) =>
+              pin.origin === 'reference' ? [pin.revisionId] : [],
+            ),
+          );
+          let fingerprints: string[] = [];
+          let connections = new Set<number>();
+          const traced = dbClient.createDedicatedDatabase({
+            options: {
+              ...f.db.options,
+              debug(connection, sql) {
+                connections.add(connection);
+                fingerprints.push(sql);
+              },
+            },
+          });
+          try {
+            let baseline: string[] | undefined;
+            for (const size of [0, 1, 8, 50]) {
+              fingerprints = [];
+              connections = new Set();
+              const started = performance.now();
+              const locks = await traced.begin(async (tx) => {
+                await assertPinnedBrandMediaSources(
+                  tx,
+                  context,
+                  target,
+                  pins.slice(0, size),
+                  published,
+                );
+                const [locks] = await tx<{ depth: number; waiting: number }[]>`
+              select count(*) filter(where granted)::int depth,
+                count(*) filter(where not granted)::int waiting
+              from pg_locks where pid=pg_backend_pid()`;
+                return locks!;
+              });
+              expect(connections.size).toBe(1);
+              expect(locks.waiting).toBe(0);
+              if (size === 0) {
+                expect(fingerprints).not.toContainEqual(
+                  expect.stringContaining('allrice_storage_objects'),
+                );
+              } else {
+                expect(fingerprints).toContainEqual(
+                  expect.stringContaining(
+                    kind === 'upload' ? 'o.id=any(' : 'r.id=any(',
+                  ),
+                );
+                baseline ??= fingerprints;
+                expect(fingerprints).toEqual(baseline);
+              }
+              console.info('[U5-C] AI source pin budget', {
+                kind,
+                size,
+                sqlCount: fingerprints.length,
+                connections: connections.size,
+                lockDepth: locks.depth,
+                elapsedMs: Math.round(performance.now() - started),
+              });
+            }
+            const last = pins.at(-1)!;
+            const mismatched =
+              last.origin === 'reference'
+                ? { ...last, sourceId: randomUUID() }
+                : {
+                    ...last,
+                    file: {
+                      ...last.file,
+                      checksum: 'sha256:' + '0'.repeat(64),
+                    },
+                  };
+            await expect(
+              traced.begin((tx) =>
+                assertPinnedBrandMediaSources(
+                  tx,
+                  context,
+                  target,
+                  [...pins.slice(0, -1), mismatched],
+                  published,
+                ),
+              ),
+            ).rejects.toMatchObject(
+              kind === 'upload'
+                ? { code: 'source_unavailable' }
+                : { name: 'Error' },
+            );
+          } finally {
+            await traced.end();
+          }
+        } finally {
+          useDatabase.mockRestore();
+        }
+      },
+    );
 
     it('sanitizes filenames cleanly and renders deterministic Markdown', () => {
       expect(

@@ -1,3 +1,4 @@
+import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { BrandMediaHistoryProof } from '@allrice/contracts';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import {
@@ -6,12 +7,16 @@ import {
   historicalBrandTools,
 } from './brand-media-wire.js';
 import {
+  hasPersonalMemoryInput,
   omitHistoryFrames,
   projectPersonalMemoryHistory,
+  selectPersonalMemoryFrames,
+  usesPersonalMemory,
 } from './memory-frames.js';
 import {
   accountHistoryRecord,
   brandMediaHistoryGrants,
+  brandMediaCompactionPolicy,
   brandMediaHistoryLimit,
   brandMediaHistoryKey,
   fileInputs,
@@ -34,6 +39,7 @@ import {
   repeatedAccountTool,
   requiresHumanAccountInput,
   type AccountToolDisclosure,
+  type DisclosureKind,
 } from './tool-disclosure.js';
 import { isVocationalTool } from './vocational-policy.js';
 
@@ -163,7 +169,9 @@ export function projectAccountBrandMediaRequest(
       const authorizedReply =
         allowed &&
         index < currentInput &&
-        message.role === 'assistant' &&
+        message.id &&
+        (message.role === 'assistant' ||
+          (message.role === 'user' && source?.kind === 'compact-checkpoint')) &&
         projection.disclosure?.authorized.has(message.id);
       if (
         message.role === 'user' &&
@@ -179,6 +187,13 @@ export function projectAccountBrandMediaRequest(
         !authorizedReply &&
         message.id &&
         projection.disclosure?.hidden.has(message.id)
+      )
+        return [];
+      if (
+        message.role === 'user' &&
+        source?.kind === 'compact-checkpoint' &&
+        message.id &&
+        projection.withheldFrames?.has(message.id)
       )
         return [];
       if (
@@ -448,6 +463,81 @@ function hasBrandRecord(event: SessionEvent) {
   return hasHistoricalBrandProof(record.data.brandMediaGrant);
 }
 
+const recordedBrandHistory = new WeakMap<readonly SessionEvent[], boolean>();
+export function hasRecordedBrandHistory(events: readonly SessionEvent[]) {
+  const checked = recordedBrandHistory.get(events);
+  if (checked !== undefined) return checked;
+  const found = events.some(
+    (event) =>
+      hasBrandRecord(event) ||
+      (event.type === 'assistant/message' &&
+        isBrandHistoryMessage(event.data.message)) ||
+      (event.type === 'user/message' && isBrandHistoryMessage(event.data)) ||
+      (event.type === 'tool/call' &&
+        historicalBrandTools.some((name) => name === event.data.name)),
+  );
+  recordedBrandHistory.set(events, found);
+  return found;
+}
+
+/** Apply the existing personal-memory policy to the frames a source policy
+ * can retain. Neither access decision confers the other capability. */
+export function accountMemoryFrameProjection(input: {
+  request: GenerateOptions;
+  originalMessages: GenerateOptions['messages'];
+  root: Agent | undefined;
+  eligible: boolean;
+  currentHumanInput: boolean;
+  personalMemoryInput: string | undefined;
+}) {
+  const {
+    root,
+    eligible,
+    request,
+    originalMessages,
+    currentHumanInput,
+    personalMemoryInput,
+  } = input;
+  const allowed = Boolean(
+    eligible &&
+    root &&
+    root.id === request.sessionId &&
+    root.session.header.parentSession === undefined &&
+    (currentHumanInput ||
+      hasPersonalMemoryInput(originalMessages, root, personalMemoryInput)),
+  );
+  return {
+    allowed,
+    withholdUnprovedFrame(digest: string | undefined, exactInput: boolean) {
+      return (allowed && !exactInput) || usesPersonalMemory(digest);
+    },
+    select(
+      digestFor: (id: string) => string | undefined,
+      withheld: Set<string>,
+    ) {
+      return selectPersonalMemoryFrames(request, allowed, digestFor, withheld);
+    },
+  };
+}
+
+export function accountHistoryDisclosure(request: GenerateOptions) {
+  const receipt = brandMediaHistoryGrants.get(request);
+  const projected = projectedBrandRequests.has(request);
+  const kinds: DisclosureKind[] = projected ? ['brand-media'] : [];
+  return {
+    kinds,
+    hasSources: Boolean(receipt?.history.length),
+    hasReceipt: receipt !== undefined,
+    journal: {
+      ...(receipt && { brandMediaGrant: receipt }),
+      ...(projected &&
+        request.purpose === 'compaction' && {
+          brandMediaCompaction: brandMediaCompactionPolicy,
+        }),
+    },
+  };
+}
+
 /** The model's ordinary history and the native journal have the same IDs.
  * Check the original, pre-Team view so a removed call still taints derivatives.
  * Only the presence of actual source evidence activates the source policy. */
@@ -471,15 +561,7 @@ export async function projectOfflineAccountHistory(input: {
       historicalBrandTools.some((tool) => tool === name),
     ) ||
     original.messages.some(isBrandHistoryMessage) ||
-    events?.some(
-      (event) =>
-        hasBrandRecord(event) ||
-        (event.type === 'assistant/message' &&
-          isBrandHistoryMessage(event.data.message)) ||
-        (event.type === 'user/message' && isBrandHistoryMessage(event.data)) ||
-        (event.type === 'tool/call' &&
-          historicalBrandTools.some((name) => name === event.data.name)),
-    );
+    (events && hasRecordedBrandHistory(events));
   const hasFileSources = events?.some((event) => {
     if (event.type !== 'user/message') return false;
     const kind: string = event.data.source.kind;

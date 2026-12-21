@@ -1,5 +1,9 @@
 import { inspectNativeSession } from './native-session-observation.js';
-import { projectAccountBrandMediaRequest } from './account-capabilities/history-projection.js';
+import {
+  accountMemoryFrameProjection,
+  hasRecordedBrandHistory,
+  projectAccountBrandMediaRequest,
+} from './account-capabilities/history-projection.js';
 import {
   hasSkillName,
   isBrandSkillCall,
@@ -12,17 +16,14 @@ import type { BrandMediaHistoryProof } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import type { NativeCompactionInput } from './account-capabilities/capability-policy.js';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
 import type {} from '@deepseek-ai/dsh-tool-skill';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
-import {
-  hasPersonalMemoryInput,
-  selectPersonalMemoryFrames,
-  usesPersonalMemory,
-} from './account-capabilities/memory-frames.js';
 import {
   brandMediaHistoryGrants,
   brandMediaHistoryKey,
@@ -65,6 +66,12 @@ export function accountBrandMediaUnavailable(
     );
   return Error(unavailable);
 }
+export class BrandMediaAuthorityUnconfirmed extends Error {
+  constructor() {
+    super('暂时无法复核品牌自媒体权限，请重试本次请求。');
+  }
+}
+
 export type AccountBrandMediaDescriptor = Readonly<{
   readTool: Pick<ToolDefinition, 'name' | 'description' | 'parameters'>;
   writeTool?: Pick<ToolDefinition, 'name' | 'description' | 'parameters'>;
@@ -120,12 +127,14 @@ type AccountBrandMediaAuthority = {
     signal: AbortSignal,
     phase: 'assembly' | 'dispatch',
     prepared?: AccountBrandMediaGrantReceipt,
+    compactionInput?: NativeCompactionInput,
   ): Promise<string | null>;
   read(
     agent: Agent,
     grant: string | undefined,
     input: unknown,
     signal: AbortSignal,
+    compactionInput?: NativeCompactionInput,
   ): Promise<unknown>;
   rootKind?(
     agent: Agent,
@@ -190,6 +199,17 @@ export function createAccountBrandMedia(
   >();
   const isAiRoot = (agent: Agent) =>
     authority.rootKind?.(agent) === 'brand-media';
+  function takeListing(agent: Agent, signal?: AbortSignal) {
+    if (signal) {
+      assembled.delete(signal);
+      permitted.delete(signal);
+      aiApprovals.delete(signal);
+      protectedContext.delete(signal);
+    }
+    const previous = listening.get(agent)?.grant;
+    listening.delete(agent);
+    return previous;
+  }
   function currentListing(agent: Agent) {
     const current = listening.get(agent);
     return current?.signal?.aborted ? undefined : current;
@@ -329,28 +349,59 @@ export function createAccountBrandMedia(
     return true;
   }
 
-  // The native loop freezes tool identities immediately after claiming an
-  // input. Stage definitions for the root; only a checked grant selects a
-  // declaration, skill listing, or executable capability for this step.
-  ctx.on(
-    'agent/inbox/claimed',
-    ({ agent, message }) => {
-      if (
-        agent.session.header.parentSession !== undefined ||
-        message.source?.kind !== 'user'
-      )
-        return;
-      const kind = authority.rootKind?.(agent);
-      if (kind !== 'brand-media') mount(agent);
-      if (kind === 'brand-media' || kind === 'unconfirmed') mountWriter(agent);
-    },
-    { global: true },
-  );
+  function classify(
+    events: readonly SessionEvent[],
+    sessionId: string,
+    grant: string | null,
+    restoreHistory: boolean,
+  ) {
+    return readAccountToolDisclosure(
+      events,
+      (name, args) =>
+        toolNames.includes(name) || isBrandSkillCall(name, args, skillName),
+      'brand-media',
+      {
+        sessionId,
+        grant,
+        readTool: readTool.name,
+        dataTools: toolNames,
+        restoreHistory,
+      },
+    );
+  }
 
   return {
     isAiRoot,
+    hasRestorableHistory(
+      request: GenerateOptions,
+      events: readonly SessionEvent[],
+    ) {
+      if (!request.sessionId || !hasRecordedBrandHistory(events)) return false;
+      const { brandFrames } = classify(events, request.sessionId, null, false);
+      return request.messages.some(({ id }) => {
+        const frame = id && brandFrames.get(id);
+        return (
+          frame &&
+          frame.confirmedBrand &&
+          !frame.unproven &&
+          (frame.memoryDigest !== undefined || frame.checkpoint)
+        );
+      });
+    },
+    withdrawTools(
+      agent: Agent,
+      signal: AbortSignal | undefined,
+      retain: boolean,
+    ) {
+      if (takeListing(agent, signal)) catalog.get(agent)?.invalidate();
+      if (!retain) readerPublished.delete(agent);
+    },
     isOrdinaryRoot(agent: Agent) {
       return (authority.rootKind?.(agent) ?? 'ordinary') === 'ordinary';
+    },
+    hasAssemblyGrant(agent: Agent, signal: AbortSignal | undefined) {
+      const observation = signal && assembled.get(signal);
+      return observation?.agent === agent && Boolean(observation.grant);
     },
     noteTeamProjection(input: GenerateOptions, projected: GenerateOptions) {
       if (input.messages !== projected.messages)
@@ -382,18 +433,12 @@ export function createAccountBrandMedia(
       human = true,
       memory = false,
     ) {
-      if (signal) {
-        assembled.delete(signal);
-        permitted.delete(signal);
-        aiApprovals.delete(signal);
-      }
       const readSignal = assemblySignal ?? signal;
       const active = readSignal
         ? AbortSignal.any([readSignal, lifetime])
         : lifetime;
       active.throwIfAborted();
-      const previous = listening.get(agent)?.grant;
-      listening.delete(agent);
+      const previous = takeListing(agent, signal);
       const initialKind = authority.rootKind?.(agent);
       const aiRoot = initialKind === 'brand-media';
       const rootMemory =
@@ -508,6 +553,11 @@ export function createAccountBrandMedia(
       automationInputId?: string,
       dispatchSignal?: AbortSignal,
       personalMemoryInput?: string,
+      past?: {
+        events: readonly SessionEvent[];
+        restoreFor?: Agent;
+        compactionInput?: NativeCompactionInput | undefined;
+      },
     ) {
       if (request.purpose === 'session-title' && request.sessionId) {
         const agent = ctx.get('agents')?.get(request.sessionId);
@@ -523,14 +573,24 @@ export function createAccountBrandMedia(
         permitted.delete(request.signal);
         aiApprovals.delete(request.signal);
       }
-      const assembly =
-        !request.purpose && request.signal && assembled.get(request.signal);
-      const aiRoot = assembly && isAiRoot(assembly.agent);
+      const historyOnly = Boolean(past?.restoreFor);
+      const assembly = past?.restoreFor
+        ? { agent: past.restoreFor, grant: null, human: true, memory: true }
+        : !request.purpose && request.signal && assembled.get(request.signal);
+      const aiRoot = !historyOnly && assembly && isAiRoot(assembly.agent);
       const proof =
         assembly && (assembly.human || aiRoot) ? assembly : undefined;
       const caller = dispatchSignal ?? request.signal;
       const signal = caller ? AbortSignal.any([caller, lifetime]) : lifetime;
-      const input = proof ? authority.input(proof.agent) : undefined;
+      const compactionInput =
+        historyOnly &&
+        request.purpose === 'compaction' &&
+        past?.compactionInput?.sessionId === proof?.agent.id
+          ? past?.compactionInput
+          : undefined;
+      const input = proof
+        ? (authority.input(proof.agent) ?? compactionInput?.messageId)
+        : undefined;
       const findInput = (messageId: string | undefined) =>
         messageId
           ? request.messages.findIndex(
@@ -538,7 +598,10 @@ export function createAccountBrandMedia(
                 id === messageId && role === 'user' && source?.kind === 'user',
             )
           : -1;
-      const currentInput = findInput(input);
+      const currentInput =
+        historyOnly && request.purpose === 'compaction' && input
+          ? request.messages.length
+          : findInput(input);
       const lastUserInput =
         currentInput >= 0
           ? currentInput
@@ -557,6 +620,7 @@ export function createAccountBrandMedia(
         .slice(lastUserInput + 1)
         .some(hasBrandCall);
       const active =
+        !historyOnly &&
         proof &&
         proof.grant &&
         input &&
@@ -625,28 +689,39 @@ export function createAccountBrandMedia(
       // Team may have removed the only visible BrandMedia call. Use the
       // pre-projection messages to decide whether to inspect the native log.
       const historyInput = beforeTeam.get(request) ?? request.messages;
-      const historyGrant =
-        admitted && proof
-          ? {
-              sessionId: admitted.agent.id,
-              grant: admitted.grant,
-            }
-          : undefined;
-      const acceptsMemory = Boolean(
-        assembly &&
-        (assembly.human || assembly.memory) &&
-        assembly.agent.id === request.sessionId &&
-        assembly.agent.session?.header?.parentSession === undefined &&
-        !automationInputId &&
-        (currentInput >= 0 ||
-          hasPersonalMemoryInput(
-            historyInput,
-            assembly.agent,
-            personalMemoryInput,
-          )),
-      );
       const restoreHistory =
-        proof?.human === true && acceptsMemory && currentInput >= 0;
+        proof?.human === true && currentInput >= 0 && !automationInputId;
+      const grantOptions: [
+        prepared?: AccountBrandMediaGrantReceipt,
+        earlyInput?: NativeCompactionInput,
+      ] = compactionInput ? [undefined, compactionInput] : [];
+      const retainedGrant =
+        historyOnly &&
+        restoreHistory &&
+        proof &&
+        proof.agent.id === request.sessionId
+          ? await authority.grant(
+              proof.agent,
+              signal,
+              'dispatch',
+              ...grantOptions,
+            )
+          : null;
+      // A checked history grant never seeds the current execution slot.
+      const historyGrant = admitted?.grant ?? (retainedGrant || undefined);
+      const privacy = accountMemoryFrameProjection({
+        request,
+        originalMessages: historyInput,
+        root: assembly ? assembly.agent : undefined,
+        eligible: Boolean(
+          assembly &&
+          !request.purpose &&
+          (assembly.human || assembly.memory) &&
+          !automationInputId,
+        ),
+        currentHumanInput: currentInput >= 0,
+        personalMemoryInput,
+      });
       const history =
         request.sessionId &&
         (automationInputId ||
@@ -659,32 +734,24 @@ export function createAccountBrandMedia(
                 message.source?.kind ?? '',
               ),
           )) &&
-        ((assembly && assembly.agent.id === request.sessionId
-          ? assembly.agent.session?.snapshotEvents?.()
-          : undefined) ??
+        (past?.events ??
+          (assembly && assembly.agent.id === request.sessionId
+            ? assembly.agent.session?.snapshotEvents?.()
+            : undefined) ??
           (ctx.get('sessionQuery')
             ? await inspectNativeSession(ctx, request.sessionId, signal)
             : undefined
           )?.events);
       signal.throwIfAborted();
-      const disclosure = history
-        ? readAccountToolDisclosure(
-            history,
-            (name, args) =>
-              toolNames.includes(name) ||
-              isBrandSkillCall(name, args, skillName),
-            'brand-media',
-            proof && (historyGrant || restoreHistory)
-              ? {
-                  sessionId: proof.agent.id,
-                  grant: historyGrant?.grant ?? null,
-                  readTool: readTool.name,
-                  dataTools: toolNames,
-                  restoreHistory,
-                }
-              : undefined,
-          )
-        : undefined;
+      const disclosure =
+        history && request.sessionId
+          ? classify(
+              history,
+              request.sessionId,
+              historyGrant ?? null,
+              restoreHistory,
+            )
+          : undefined;
       const sources = new Map<string, BrandMediaHistoryProof>();
       const currentResults = new Map<string, string>();
       const sourceFrames = new Map<string, BrandMediaFrame>();
@@ -694,24 +761,29 @@ export function createAccountBrandMedia(
       // The journal associates proof with stable result IDs, while native
       // call IDs need only be unique within one assistant message.
       for (const [index, message] of request.messages.entries()) {
+        const id = message.id;
         const frame =
-          message.role === 'assistant'
-            ? disclosure?.brandFrames.get(message.id)
+          id &&
+          (message.role === 'assistant' ||
+            message.source?.kind === 'compact-checkpoint')
+            ? disclosure?.brandFrames.get(id)
             : undefined;
         const rejectedBrandFrame = frame?.branded && !frame.sameGrant;
         if (
           message.role === 'assistant' &&
           rejectedBrandFrame &&
-          ((acceptsMemory && !restoreHistory) ||
-            usesPersonalMemory(frame.memoryDigest))
+          privacy.withholdUnprovedFrame(frame.memoryDigest, restoreHistory)
         )
           withheldFrames.add(message.id);
         if (
-          message.role === 'assistant' &&
+          id &&
           frame &&
-          (frame.history.length || frame.replayed || frame.unproven)
+          (frame.history.length ||
+            frame.replayed ||
+            frame.unproven ||
+            (historyOnly && frame.confirmedBrand))
         )
-          sourceFrames.set(message.id, frame);
+          sourceFrames.set(id, frame);
         if (index < currentInput) continue;
         if (message.role === 'assistant') {
           assistantId = message.id;
@@ -737,7 +809,11 @@ export function createAccountBrandMedia(
             sources.set(brandMediaHistoryKey(pin), pin);
       }
       function canRestore(frame: BrandMediaFrame) {
-        if (!restoreHistory || !frame.memoryDigest || frame.unproven)
+        if (
+          !restoreHistory ||
+          (!frame.memoryDigest && !frame.checkpoint) ||
+          frame.unproven
+        )
           return false;
         if (frame.branded) return frame.sameGrant;
         return (
@@ -754,8 +830,7 @@ export function createAccountBrandMedia(
       collect(
         request.messages
           .flatMap((message) =>
-            message.role === 'assistant' &&
-            disclosure?.authorized.has(message.id)
+            message.id && disclosure?.authorized.has(message.id)
               ? [message.id]
               : [],
           )
@@ -779,11 +854,12 @@ export function createAccountBrandMedia(
         try {
           const result = await authority.read(
             sourceReader,
-            admitted?.grant,
+            historyGrant,
             {
               history: [...requested.values()],
             },
             signal,
+            ...(compactionInput ? ([compactionInput] as const) : []),
           );
           if (Array.isArray(result))
             for (const pin of result) {
@@ -791,8 +867,9 @@ export function createAccountBrandMedia(
               if (parsed && requested.has(brandMediaHistoryKey(parsed)))
                 live.add(brandMediaHistoryKey(parsed));
             }
-        } catch {
+        } catch (error) {
           signal.throwIfAborted();
+          if (error instanceof BrandMediaAuthorityUnconfirmed) throw error;
           logAccountBrandMediaUnavailable('history-current-source');
         }
       }
@@ -809,9 +886,7 @@ export function createAccountBrandMedia(
       for (const [id, frame] of sourceFrames)
         if (!canRestore(frame) || !current(frame.history))
           withheldFrames.add(id);
-      const memoryFrames = selectPersonalMemoryFrames(
-        request,
-        acceptsMemory,
+      const memoryFrames = privacy.select(
         (id) => disclosure?.brandFrames.get(id)?.memoryDigest,
         withheldFrames,
       );
@@ -824,7 +899,9 @@ export function createAccountBrandMedia(
       );
       const replayed =
         [...sourceFrames].some(
-          ([id, frame]) => frame.replayed && !withheldFrames.has(id),
+          ([id, frame]) =>
+            (frame.replayed || (frame.checkpoint && frame.confirmedBrand)) &&
+            !withheldFrames.has(id),
         ) ||
         request.messages.some(
           (message, index) =>
@@ -839,7 +916,9 @@ export function createAccountBrandMedia(
         turn.replayed = true;
       }
       const hasSourceHistory = [...sourceFrames].some(
-        ([id, frame]) => !withheldFrames.has(id) && frame.history.length > 0,
+        ([id, frame]) =>
+          !withheldFrames.has(id) &&
+          (frame.history.length > 0 || (historyOnly && frame.confirmedBrand)),
       );
       const hideTransferTools =
         brandDerived ||
@@ -864,12 +943,13 @@ export function createAccountBrandMedia(
       }
       const projected = projectAccountBrandMediaRequest(
         request,
-        Boolean(admitted),
+        Boolean(historyGrant),
         join,
         descriptor,
         currentInput,
         hideTransferTools,
         {
+          ...(historyOnly && { hideReader: true as const }),
           automationInputId,
           disclosure: disclosure && { ...disclosure, authorized },
           blockTransfer,
@@ -879,20 +959,21 @@ export function createAccountBrandMedia(
       );
       if (
         (history || request.purpose === 'compaction') &&
-        (!admitted || !hideTransferTools)
+        (!historyGrant || !hideTransferTools)
       )
         projectedBrandRequests.add(projected);
       const carried = new Map<string, BrandMediaHistoryProof>();
+      let restoredBrand = false;
       for (const message of projected.messages) {
+        const id = message.id;
+        if (!id || withheldFrames.has(id)) continue;
+        const frame = sourceFrames.get(id);
+        if (frame?.confirmedBrand) restoredBrand = true;
         const pins =
-          message.role === 'assistant'
-            ? (sourceFrames.get(message.id)?.history ??
-              (authorized.has(message.id)
-                ? disclosure?.brandSources.get(message.id)
-                : undefined))
-            : message.role === 'tool' && currentResults.has(message.id)
-              ? disclosure?.brandSources.get(message.id)
-              : undefined;
+          frame?.history ??
+          (authorized.has(id) || currentResults.has(id)
+            ? disclosure?.brandSources.get(id)
+            : undefined);
         for (const pin of pins ?? [])
           carried.set(brandMediaHistoryKey(pin), pin);
       }
@@ -906,7 +987,7 @@ export function createAccountBrandMedia(
       )
         brandMediaHistoryGrants.set(projected, {
           sessionId: proof.agent.id,
-          grant: historyGrant?.grant ?? null,
+          grant: historyGrant ?? null,
           version: 1,
           human: proof.human,
           replayed,
@@ -914,9 +995,12 @@ export function createAccountBrandMedia(
         });
       return {
         request: projected,
-        ...(admitted && { grant: admitted.grant }),
+        ...(historyGrant &&
+          (!historyOnly || restoredBrand) && {
+            grant: historyGrant,
+          }),
         ...(carriedHistory && { history: carriedHistory }),
-        ...(acceptsMemory && { memoryFrames }),
+        ...(privacy.allowed && { memoryFrames }),
       };
     },
   };

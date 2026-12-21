@@ -35,6 +35,7 @@ import {
   readAccountModelForRoot,
   readAccountModelChoiceForGuest,
 } from '../account-model-selection.js';
+import { brandMediaTurnSource } from './brand-media-grant.js';
 import type { ManagedCarrierOffer } from '../account-capabilities/managed-carrier-wire.js';
 import {
   accountTurnBindingPending,
@@ -171,9 +172,6 @@ export async function pushAccountTurnPreparation(input: {
   );
   try {
     const preparedVocational = carrier ? undefined : await catalogRead;
-    const brandMedia = brandMediaPluginPublished
-      ? await import('./brand-media-grant.js')
-      : undefined;
     const prepared = await withDEntryAccountReadPublication(
       getDatabase(),
       signal,
@@ -247,13 +245,6 @@ export async function pushAccountTurnPreparation(input: {
           armed.thread_id !== task.thread_id
         )
           return;
-        // The committed intake row already proved this is an ordinary root.
-        // A BrandMedia AI occurrence cannot stage the ordinary inbox candidate.
-        const brandMediaGrant = brandMedia
-          ? await brandMedia.readGuestBrandMediaGrant(tx, binding, {
-              ordinaryRoot: true,
-            })
-          : null;
         const route = selectable
           ? await readAccountModelForRoot(binding, adapter, tx, true)
           : null;
@@ -277,6 +268,12 @@ export async function pushAccountTurnPreparation(input: {
           context,
         );
         const input = armed.input ?? {};
+        const brandMediaGrant =
+          brandMediaPluginPublished && brandMediaTurnSource(input) === 'read'
+            ? await (
+                await import('./brand-media-grant.js')
+              ).readGuestBrandMediaGrant(tx, binding, { ordinaryRoot: true })
+            : null;
         const teamIntent =
           readBuiltInDelegationEvidence(input, binding, {
             id: task.id,
@@ -531,9 +528,7 @@ export function readAccountTurnContext(
               if (conflicting) throw denied();
               return {
                 sessionBinding,
-                ordinaryPrompt: Boolean(
-                  task && !Object.hasOwn(task.input, 'brandMediaAi'),
-                ),
+                brandSource: brandMediaTurnSource(task?.input),
                 teamIntent:
                   task &&
                   (readBuiltInDelegationEvidence(task.input, binding, task) ??
@@ -551,7 +546,7 @@ export function readAccountTurnContext(
       );
       if (observed === accountTurnBindingBlocked)
         return accountTurnBindingPending;
-      const { sessionBinding, teamIntent, ordinaryPrompt } = observed;
+      const { sessionBinding, teamIntent, brandSource } = observed;
       if (claim) return { sessionBinding, modelRoute: null };
 
       const verifyBeforeModelRetry = async (
@@ -590,7 +585,7 @@ export function readAccountTurnContext(
 
       const optionalUntil = receivedAt + optionalTurnProjectionMs;
       const brand =
-        brandMediaPluginPublished && body.args.brandMedia
+        brandMediaPluginPublished && brandSource
           ? optionalProjection(active, optionalUntil, async (checking) => {
               const { readGuestBrandMediaGrant } =
                 await import('./brand-media-grant.js');
@@ -600,35 +595,32 @@ export function readAccountTurnContext(
                   readGuestBrandMediaGrant(
                     tx,
                     binding,
-                    ordinaryPrompt ? { ordinaryRoot: true } : undefined,
+                    brandSource === 'page-action'
+                      ? { aiRoot: true }
+                      : { ordinaryRoot: true },
                   ),
                 getDatabase(),
               );
             })
           : null;
-      const readVocational = () =>
-        optionalProjection(active, optionalUntil, (checking) =>
-          readPreparedVocational(binding, adapter, requestId, checking),
-        );
-      // Ordinary and unpublished profiles start both applicable reads in
-      // parallel. A requested BrandMedia projection must first establish
-      // whether the root can use vocational tools. An unresolved grant leaves
-      // the Guest its existing independent, bounded authority read.
       const vocation =
-        brand && !ordinaryPrompt
-          ? brand.then((grant) =>
-              grant === projectionUnavailable
-                ? grant
-                : grant.aiRoot
-                  ? []
-                  : readVocational(),
-            )
-          : readVocational();
+        brand && brandSource === 'page-action'
+          ? []
+          : optionalProjection(active, optionalUntil, (checking) =>
+              readPreparedVocational(binding, adapter, requestId, checking),
+            );
       const reads = [vocation, model, brand] as const;
       try {
         const [vocationalTools, selected, grant] = await Promise.all(reads);
         active.throwIfAborted();
-        const brandMediaGrant = grant === projectionUnavailable ? null : grant;
+        const brandMediaGrant =
+          grant === projectionUnavailable
+            ? {
+                ...(brandSource === 'page-action' && { aiRoot: true as const }),
+                grant: null,
+                unconfirmed: true as const,
+              }
+            : grant;
         return {
           sessionBinding: {
             ...sessionBinding,

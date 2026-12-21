@@ -1,24 +1,23 @@
 import {
+  brandMediaPluginPublished,
   decodeEmployeeFileMention,
   type ContentPrincipal,
+  type DEntryEmployeeSessionBinding,
+  type DEntryIdentity,
   type RequestContext,
+  type ModelSourceHistoryProof,
 } from '@allrice/contracts';
 import {
   assertBrandMediaAiTicket,
   authorizeAccountBrandMediaHistory,
+  createApplicationBuiltinModuleAuthority,
   lockBrandMediaAiSettlement,
   readBrandMediaAiSourceDeadline,
-  createApplicationBuiltinModuleAuthority,
   readAccountBrandMediaGrant,
 } from '@allrice/database';
 import type { NativeModelAttemptKind } from '../../native-web/owner.js';
 import { type BusinessTransaction } from '../production-dentry-business.js';
 
-import {
-  brandMediaPluginPublished,
-  type DEntryEmployeeSessionBinding,
-  type DEntryIdentity,
-} from '@allrice/contracts';
 import {
   denied,
   type AccountModelSelection,
@@ -26,70 +25,101 @@ import {
 
 const modules = createApplicationBuiltinModuleAuthority('worker');
 
-export async function prepareBrandModelHistory(input: {
+export async function prepareBrandModelPolicy(input: {
   wanted: AccountModelSelection;
-  brandMediaAi: unknown;
+  source: unknown;
   context: RequestContext;
+  session: DEntryEmployeeSessionBinding;
   identity: DEntryIdentity;
+  taskId: string;
   signal: AbortSignal;
   human: boolean;
   special: boolean;
   kind: NativeModelAttemptKind;
+  sources: ModelSourceHistoryProof[];
 }) {
   const {
     wanted,
-    brandMediaAi,
+    source,
     context,
+    session,
     identity,
-    signal: active,
+    taskId,
+    signal,
     human,
     special,
     kind,
+    sources,
   } = input;
-  if (!brandMediaPluginPublished) return denied();
-  const brandMediaHistoryScope =
-    wanted.brandMediaGrant &&
-    human &&
-    !special &&
-    !brandMediaAi &&
-    kind === 'assistant';
-  if (wanted.brandMediaHistory && !brandMediaHistoryScope) return denied();
-  const mentions = new Set(
-    wanted.brandMediaHistory?.flatMap((proof) => {
-      if (proof.kind === 'link') return ['material'];
-      if (proof.kind !== 'quote') return [];
-      try {
-        const mention = decodeEmployeeFileMention(proof.encoded);
-        if (mention) return [mention.pin.kind];
-      } catch {
-        return denied();
-      }
+  const isolated = source !== undefined;
+  if (
+    !brandMediaPluginPublished ||
+    !wanted.brandMediaGrant ||
+    special ||
+    !human ||
+    kind === 'session-title' ||
+    (isolated && kind !== 'assistant')
+  )
+    return denied();
+
+  const quotedDeliverable = sources.some((pin) => {
+    if (pin.kind !== 'quote') return false;
+    try {
+      const mention = decodeEmployeeFileMention(pin.encoded);
+      if (!mention) return denied();
+      return mention.pin.kind === 'deliverable';
+    } catch {
       return denied();
-    }),
-  );
-  if (mentions.has('material'))
-    await modules.require(
-      { moduleId: 'enterprise-materials', context, identity },
-      active,
-    );
-  if (mentions.has('deliverable'))
+    }
+  });
+  if (quotedDeliverable)
     await modules.require(
       { moduleId: 'deliverables', context, identity },
-      active,
+      signal,
     );
-  if (
-    brandMediaAi &&
-    (!wanted.brandMediaGrant || special || kind !== 'assistant')
-  ) {
-    console.warn('[person-vm] BrandMedia AI model authorization denied', {
-      purpose: kind,
-      hasBrandMediaGrant: Boolean(wanted.brandMediaGrant),
-    });
-    return denied();
-  }
+
+  return {
+    isolated,
+    nativeFlags: { brandMediaAi: isolated },
+    locksOnRead: isolated,
+    requiresCompleteModelRequest: true,
+    async assertCurrent(
+      tx: BusinessTransaction,
+      active: AbortSignal,
+      locked: boolean,
+      readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
+    ) {
+      signal.throwIfAborted();
+      const assertOccurrence = isolated
+        ? await assertBrandAiModel(
+            tx,
+            source,
+            context,
+            session,
+            taskId,
+            active,
+            locked,
+          )
+        : undefined;
+      const assertSources = await assertBrandModelGrants(
+        tx,
+        { brandMediaGrant: wanted.brandMediaGrant, brandMediaHistory: sources },
+        context,
+        session,
+        active,
+        locked,
+        readLockedPrincipal,
+      );
+      if (!assertOccurrence && !assertSources) return;
+      return () => {
+        assertOccurrence?.();
+        assertSources?.();
+      };
+    },
+  };
 }
 
-export async function assertBrandAiModel(
+async function assertBrandAiModel(
   tx: BusinessTransaction,
   ticket: unknown,
   context: RequestContext,
@@ -110,9 +140,12 @@ export async function assertBrandAiModel(
   if (locked) return await readBrandMediaAiSourceDeadline(tx, current);
 }
 
-export async function assertBrandModelGrants(
+async function assertBrandModelGrants(
   tx: BusinessTransaction,
-  wanted: Pick<AccountModelSelection, 'brandMediaGrant' | 'brandMediaHistory'>,
+  wanted: {
+    brandMediaGrant: string | undefined;
+    brandMediaHistory: readonly ModelSourceHistoryProof[];
+  },
   context: RequestContext,
   teamEmployee: DEntryEmployeeSessionBinding,
   active: AbortSignal,
@@ -125,7 +158,7 @@ export async function assertBrandModelGrants(
     if (grant !== wanted.brandMediaGrant) return denied();
     active.throwIfAborted();
   }
-  if (wanted.brandMediaHistory) {
+  if (wanted.brandMediaHistory.length) {
     const history = await authorizeAccountBrandMediaHistory(
       tx,
       context,
