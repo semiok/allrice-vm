@@ -480,6 +480,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expectedModelFrames?: number;
         beforeTool?: () => Promise<void>;
         beforeReference?: (frames: number) => Promise<void>;
+        modelTools?: (names: readonly string[]) => void;
         issuerRevoked?: true;
         issuerDenial?: 'AUTHORIZATION_DENIED';
         nativeCalls: NativeCall[];
@@ -823,6 +824,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const teamOnThisTurn = teamEnabled && !turn.delegated;
             const names: string[] =
               body.tools?.map(({ name }: { name: string }) => name) ?? [];
+            turn.modelTools?.(names);
             expect(names).not.toContain('wait_agent');
             const staleListAgents = upgradeGrantTimeout && turn.frames === 2;
             const withoutSubagents = Boolean(turn.delegated || staleListAgents);
@@ -1201,6 +1203,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           accountHostKey: host,
           accountVocationalControl: true,
           accountSubagentControl: true,
+          accountSteerControl: true,
           additionalAccountEmployees: [
             colleagueProfile,
             secondColleagueProfile,
@@ -1635,6 +1638,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'upstreamUnavailable'
           | 'beforeTool'
           | 'beforeReference'
+          | 'modelTools'
           | 'nativeCalls'
           | 'reply'
           | 'runtimeDispatch'
@@ -1854,6 +1858,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         options?: {
           receiver?: DEntryEmployeeSessionBinding;
           beforeTool?: () => Promise<void>;
+          beforeReference?: Turn['beforeReference'];
+          modelTools?: Turn['modelTools'];
           moreCalls?: NativeCall[];
           prompt?: string;
           reply?: Turn['reply'];
@@ -1921,6 +1927,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ? [nativeCall, ...(options?.moreCalls ?? [])]
               : [],
             beforeTool: options?.beforeTool,
+            beforeReference: options?.beforeReference,
+            modelTools: options?.modelTools,
             reply: options?.reply,
           },
           signal,
@@ -3491,12 +3499,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         reply: afterRevoke,
       });
       expect(afterRevoke).toHaveBeenCalledOnce();
-      const resource = await submitSkill({
+      const readResource = {
         operation: 'read_resource',
         skillName: name,
         resourcePath: 'templates/check.txt',
         offset: null,
-      });
+      };
+      const resource = await submitSkill(readResource);
       const resourceStart = JSON.parse(resource.result!.text);
       expect(resourceStart).toMatchObject({
         kind: 'skill-resource',
@@ -3504,6 +3513,181 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         nextOffset: 16_384,
         resourcePin: expect.stringMatching(/^sha256:/),
       });
+      for (const batches of [[], [1], [2], [1, 1], [15]]) {
+        const memoryFact =
+          batches.length === 1
+            ? (
+                {
+                  1: '周报以北京时间统计',
+                  2: '周报指标保留两位小数',
+                } as Partial<Record<number, string>>
+              )[batches[0]!]
+            : undefined;
+        const admitted: {
+          requestId: string;
+          text: string;
+          messageId: string;
+        }[] = [];
+        const settled: Promise<'ended' | 'discarded'>[] = [];
+        const declarationOrder: string[][] = [];
+        const result = await prompt(
+          false,
+          false,
+          { name: 'skill', args: { name } },
+          {
+            prompt: '读取周报核对技能，再使用其模板。',
+            moreCalls: [
+              { name: employeeSkillAuthorTool, args: readResource },
+              ...(memoryFact
+                ? [
+                    {
+                      name: 'mcp__allrice__memory_remember',
+                      args: { action: 'remember', summary: memoryFact },
+                    },
+                  ]
+                : []),
+            ],
+            modelTools: (names) => declarationOrder.push([...names]),
+            async beforeReference(frames) {
+              const count = batches[frames];
+              if (!count) return;
+              const allriceOccurrence = turns.get(sessionId)?.messageId;
+              if (!allriceOccurrence)
+                throw Error('Missing accepted Steer target');
+              for (let index = 0; index < count; index++) {
+                const requestId = randomUUID();
+                const text = memoryFact
+                  ? `请记住：${memoryFact}。核对编号 ${requestId}`
+                  : '追加周报核对项 ' + requestId;
+                const content = [{ type: 'text' as const, text }];
+                const ticket = await queue.enqueuePrompt(
+                  context,
+                  session,
+                  {
+                    requestId,
+                    input: {
+                      request: { sessionId, requestId, content, mode: 'queue' },
+                    },
+                  },
+                  signal,
+                );
+                const begin = await queue.beginSteerQueued(
+                  host,
+                  context,
+                  ticket.id,
+                  session.threadId,
+                );
+                if (begin.kind !== 'armed')
+                  throw Error('Expected a running root for Steer');
+                const scopeId = begin.attempt.attemptId;
+                const observer = fixture.owner.observeAccountPrompt(
+                  {
+                    adapterId: fixture.owner.modelAdapterId!,
+                    sessionId,
+                    requestId,
+                    scopeId,
+                    steerTargetMessageId: allriceOccurrence,
+                    prepareTurn: false,
+                  },
+                  fixture.owner.revoked,
+                  false,
+                  true,
+                );
+                settled.push(observer.settled);
+                await observer.ready;
+                const receipt = z
+                  .object({
+                    kind: z.literal('steered'),
+                    messageId: z.string(),
+                    cursor: z.number(),
+                  })
+                  .parse(
+                    await fixtureControl(
+                      'steer-running-turn',
+                      {
+                        binding: session,
+                        sessionId,
+                        requestId,
+                        scopeId,
+                        allriceOccurrence,
+                        content,
+                      },
+                      signal,
+                    ),
+                  );
+                expect(
+                  await queue.commitSteerQueued(host, ticket.id, scopeId, {
+                    ...receipt,
+                    receiptId: receipt.messageId,
+                  }),
+                ).toBe(true);
+                admitted.push({
+                  requestId,
+                  text,
+                  messageId: receipt.messageId,
+                });
+              }
+            },
+            reply(messages) {
+              for (const entry of admitted)
+                expect(JSON.stringify(messages)).toContain(entry.text);
+              return '已读取当前轮次要求的模板。';
+            },
+          },
+        );
+        expect(result.terminal.reason).toBe('completed');
+        expect(result.results[1]).toMatchObject({
+          isError: false,
+          text: expect.stringContaining(marker),
+        });
+        expect(declarationOrder).toHaveLength(memoryFact ? 4 : 3);
+        for (const names of declarationOrder)
+          expect(names).toEqual(declarationOrder[0]);
+        expect(await Promise.all(settled)).toEqual(admitted.map(() => 'ended'));
+        const [evidence] = await db`
+          select payload from allrice_run_events
+          where run_id=${result.runId} and payload->>'source'='dsh-native-execution-evidence-v1'
+            and payload->>'kind'='request'
+          order by sequence desc limit 1`;
+        const last = admitted.at(-1);
+        expect(evidence?.payload).toMatchObject({
+          contributingRequestIds: expect.arrayContaining(
+            admitted.map(({ requestId }) => requestId),
+          ),
+          human:
+            batches.at(-1) === 1
+              ? {
+                  kind: 'adopted-steering',
+                  occurrence: { messageId: last?.messageId },
+                }
+              : { kind: 'ordinary-human-message' },
+        });
+        if (memoryFact) {
+          const stored = await db`select summary from allrice_memories
+            where instance_id=${employee.id} and summary=${memoryFact} and archived_at is null`;
+          if (batches[0] === 1) {
+            expect(result.results[2]).toMatchObject({ isError: false });
+            expect(stored).toEqual([{ summary: memoryFact }]);
+            const [write] = await db`select payload->'tool'->'human' as human
+              from allrice_run_events where run_id=${result.runId}
+                and payload->>'source'='dsh-native-execution-evidence-v1'
+                and payload->>'kind'='memory-tool'`;
+            expect(write?.human).toMatchObject({
+              kind: 'adopted-steering',
+              occurrence: {
+                requestId: last?.requestId,
+                messageId: last?.messageId,
+              },
+            });
+          } else {
+            expect(result.results[2]).toMatchObject({
+              isError: true,
+              text: expect.stringContaining('当前唯一已采用的真人纯文本'),
+            });
+            expect(stored).toEqual([]);
+          }
+        }
+      }
       const resourceCatalog = (messages: unknown) =>
         z
           .array(z.object({ source: z.unknown() }))

@@ -490,10 +490,15 @@ if mode.exists():
             with self.subTest(cleanup=cleanup):
                 receipt = self.home / ('cleanup-%s.json' % expected)
                 subprocess.run([sys.executable, str(HERE / 'deploy-result.py'), 'start', str(receipt), 'deploy1'], check=True)
-                command = ('source "$1"; RESULT_FILE="$2"; RESULT_ID=deploy1; '
-                           'release_lock() { ' + cleanup + '; }; exit 5')
+                command = (
+                    'source "$1"; RESULT_FILE="$2"; RESULT_ID=deploy1; '
+                    'launch_absent() { return 113; }; '
+                    'release_lock() { local probe; '
+                    'probe=$(launch_absent) || [ "$?" -eq 113 ]; '
+                    + cleanup + '; }; exit 5')
                 proc = subprocess.run(['/bin/bash', '-c', command, 'sh', str(HERE / 'deploy-dev'), str(receipt)], capture_output=True, text=True)
                 self.assertEqual(proc.returncode, expected, proc.stderr)
+                self.assertEqual(proc.stdout.count('terminal result:'), 1)
                 data = json.loads(receipt.read_text())
                 self.assertEqual((data['status'], data['exitCode'], data['initialExitCode']), ('completed', expected, 5))
 

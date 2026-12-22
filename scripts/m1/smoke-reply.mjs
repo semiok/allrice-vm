@@ -99,7 +99,8 @@ function smokeArtifactProofSql(
 
   const literal = (value) => `'${value.replaceAll("'", "''")}'`;
   const presented = `(
-    a.request_id ~ '^dsh-delivery:[a-f0-9]{64}:[a-f0-9]{64}$'
+    a.kind='file'
+    and a.request_id ~ '^dsh-delivery:[a-f0-9]{64}:[a-f0-9]{64}$'
     and exists (select 1 from allrice_run_events e
       where e.id::text=a.provenance->>'stepId' and e.run_id=r.id
         and e.organization_id=r.organization_id and e.workspace_id=r.workspace_id
@@ -110,7 +111,7 @@ function smokeArtifactProofSql(
   const delivery = office
     ? `(
     ${presented}
-    or exists (
+    or (a.kind in ('document','file') and exists (
       select 1 from allrice_run_events e
       where e.run_id=r.id and e.organization_id=r.organization_id and e.workspace_id=r.workspace_id
         and e.event_type='harness.native'
@@ -119,7 +120,7 @@ function smokeArtifactProofSql(
           'session',jsonb_build_object('nativeSessionId',q.native_session_id,'threadId',q.thread_id))
         and a.request_id in ('d-entry-data:' || (e.payload->>'callKey'),
           'd-entry-data:' || (e.payload->>'callKey') || ':delegated-sources')
-    )
+    ))
   )`
     : presented;
   return `with prompt_task as (
@@ -152,7 +153,7 @@ function smokeArtifactProofSql(
         and r.execution_spec @> jsonb_build_object('generation','4.0','source','dsh-native-prompt',
           'threadId',q.thread_id,'vmId',q.vm_id,'employeeInstanceId',q.employee_instance_id,
           'rootSessionId',q.native_session_id,'nativeRequestId',q.request_id,'loginSessionId',q.login_session_id)
-        and a.kind='file' and ${delivery}
+        and ${delivery}
         and v.session_id=q.thread_id and v.format=${literal(office ? 'docx' : 'png')}
         and o.media_type=${literal(office ? docxMediaType : 'image/png')}
         and o.state='ready' and o.deleted_at is null and o.immutable and o.category='exports'
@@ -164,9 +165,12 @@ function smokeArtifactProofSql(
 }
 
 export const smokeCsvProofSql = (input) => smokeArtifactProofSql(input);
+export const smokeOfficeProofSql = (input) =>
+  smokeArtifactProofSql(input, true);
 
 function readSmokeArtifactProof(input, kind) {
-  const query = smokeArtifactProofSql(input, kind === 'office');
+  const query =
+    kind === 'office' ? smokeOfficeProofSql(input) : smokeCsvProofSql(input);
   if (!process.env.SMOKE_DATABASE_URL)
     throw Error(kind + '_database_unavailable');
   try {

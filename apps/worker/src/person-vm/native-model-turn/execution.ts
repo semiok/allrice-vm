@@ -2407,15 +2407,38 @@ export function createProductionNativeModelExecution(
                     (checking) => assertAdmission(checking),
                   )
                 : null;
-              if (canChoose && !preference) return reject();
+              const route = preference?.selected ?? fallback;
+              if (
+                (canChoose && !preference) ||
+                !sameModelRoute(wanted, route)
+              ) {
+                if (!native.accountSubagent || managed) return reject();
+                // Only the verified child's own model route can carry this
+                // reason. Grant metadata also appears on ordinary roots.
+                logModelReferenceFailure(
+                  stage,
+                  new ModelGatewayError('AUTHORIZATION_DENIED'),
+                  active,
+                );
+                return {
+                  context,
+                  async dispatch(response, current) {
+                    current.throwIfAborted();
+                    response.writeHead(403, {
+                      'cache-control': 'no-store',
+                      'x-allrice-model-denial':
+                        'D_ENTRY_ACCOUNT_SUBAGENT_MODEL_DENIED',
+                    });
+                    response.end();
+                  },
+                };
+              }
               if (
                 accountAdmission.offerModelRoute &&
                 !maintenance &&
                 !isDeepStrictEqual(accountAdmission.offerModelRoute, preference)
               )
                 return reject();
-              const route = preference?.selected ?? fallback;
-              if (!sameModelRoute(wanted, route)) return reject();
               if (
                 managed &&
                 !isDeepStrictEqual(
@@ -3012,15 +3035,20 @@ export function createProductionNativeModelExecution(
                   );
                 if (recoveredOriginalRequestId && !evidence?.request.human)
                   return reject();
-                const human = evidence?.request.human?.occurrence;
+                const adoptedHuman = evidence?.request.human;
+                const human = adoptedHuman?.occurrence;
                 const humanAuthor =
                   human &&
-                  (accountPrompt ? [scope] : coalesced).find(
-                    (member) =>
-                      member.sessionId === human.sessionId &&
-                      member.scopeId === human.scopeId &&
-                      member.requestId === human.requestId,
-                  );
+                  (accountPrompt
+                    ? isDeepStrictEqual(observation?.human, adoptedHuman)
+                      ? scope
+                      : undefined
+                    : coalesced.find(
+                        (member) =>
+                          member.sessionId === human.sessionId &&
+                          member.scopeId === human.scopeId &&
+                          member.requestId === human.requestId,
+                      ));
                 if (evidence?.origin.moduleConfigRevisionRef && humanAuthor) {
                   entry.memoryEvidence = evidence;
                   entry.memoryAuthor = humanAuthor;

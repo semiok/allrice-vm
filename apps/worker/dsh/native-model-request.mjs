@@ -32,6 +32,18 @@ import {
   withVocationalToolPublication,
 } from './native-tool-proof.mjs';
 
+export function nativeModelDenial(session, selection, response) {
+  const reason = response.headers.get('x-allrice-model-denial');
+  if (
+    response.status === 403 &&
+    session.header.origin === 'subagent' &&
+    selection.subagentGrantEpoch &&
+    reason === 'D_ENTRY_ACCOUNT_SUBAGENT_MODEL_DENIED'
+  )
+    return reason;
+  return 'Native managed model call was denied';
+}
+
 async function readManagedImage(scope, request, value, owned) {
   const { ref, target } = value;
   const limit = 20 * 1024 * 1024;
@@ -453,6 +465,7 @@ export function mountNativeModel({
           value.id.length !== 36 ||
           typeof value.requestId !== 'string' ||
           value.requestId.length > 256 ||
+          value.steerTargetMessageId !== undefined ||
           account?.withTurnPrep ||
           !managed?.readAccountModel
         )
@@ -981,17 +994,16 @@ export function mountNativeModel({
                   }),
                 observation: origin.request && {
                   request: origin.request.request,
+                  originalHuman: null,
                   ...promptFacts.attest(
                     found.session,
                     value.nativeAttemptId,
                     value.cursor,
                     value.turn,
-                    origin.request.human,
-                    origin.request.memoryWriteText,
+                    origin,
                   ),
                   firstMemoryAttempt:
                     origin.request.firstMemoryAttempt === true,
-                  originalHuman: origin.request.originalHuman ?? null,
                   ...(origin.request.vocationalFiles && {
                     vocationalFiles: true,
                   }),
@@ -1063,7 +1075,7 @@ export function mountNativeModel({
                 value.nativeAttemptId,
                 value.cursor,
                 value.turn,
-                human,
+                origin,
               ).proofState !== 'adopted' ||
               !isDeepStrictEqual(human.occurrence, value.occurrence)
             )
@@ -1260,11 +1272,7 @@ export function mountNativeModel({
           });
           if (!response.ok) {
             await response.body?.cancel();
-            throw Error(
-              selection.subagentGrantEpoch
-                ? 'D_ENTRY_ACCOUNT_SUBAGENT_MODEL_DENIED'
-                : 'Native managed model call was denied',
-            );
+            throw Error(nativeModelDenial(session, selection, response));
           }
           const { reference } = await response.json();
           active.throwIfAborted();

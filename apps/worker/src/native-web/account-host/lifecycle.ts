@@ -907,7 +907,7 @@ export function createAccountHostLifecycle(
       signal.throwIfAborted();
       return {
         revision,
-        busy: activity.complete && activity.work.size > 0,
+        busy: activity.work.size > 0,
         quiet:
           activity.complete &&
           !activity.work.size &&

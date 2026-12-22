@@ -1,13 +1,18 @@
-import { accountNativePromptRequestId } from './native-inbox-facts.mjs';
+import {
+  accountNativePromptRequestId,
+  isNativeScheduleChangeNotice,
+} from './native-inbox-facts.mjs';
 import { hasDirectNativeParent } from './allrice-agent-tree.mjs';
 import { Buffer } from 'node:buffer';
 import { ReadableStream } from 'node:stream/web';
 import { TextEncoder } from 'node:util';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { isNativeRuntimeContext } from './allrice-native-run-journal.mjs';
 import {
   adoptedInput,
   isNativeContinuationInput,
+  nativePromptOccurrence,
 } from './native-input-origin.mjs';
 import { original, isNativeOrdinaryRoot } from './native-object-identity.mjs';
 
@@ -24,6 +29,10 @@ import {
   nativeMemoryCallReference,
   unknownMemoryReply,
 } from './native-tool-proof.mjs';
+
+// One root and MAX_ADMITTED_STEERS_PER_TURN. Keep one overflow entry
+// so a later claim cannot erase evidence of an oversized or competing batch.
+const maxTurnInputs = 16;
 
 /** Carry only the inbox facts for an exact scoped prompt through the existing
  * authenticated owner transport. A waiter is registered before dispatch. */
@@ -113,6 +122,18 @@ export function observeNativePrompts(
   }
   const matches = (agent, message) =>
     sources.get(messageKey(agent, message)) ?? [];
+  function retainObserver(observer, session, turn) {
+    if (observer.unclaim) return;
+    let active = turns.get(session);
+    if (!active) turns.set(session, (active = new Map()));
+    let claimed = active.get(turn);
+    if (!claimed) active.set(turn, (claimed = new Set()));
+    claimed.add(observer);
+    observer.unclaim = () => {
+      claimed.delete(observer);
+      if (claimed.size === 0) active.delete(turn);
+    };
+  }
   scope.on(
     'agent/inbox/inserted',
     ({ agent, message }) => {
@@ -123,6 +144,8 @@ export function observeNativePrompts(
             : observer.existing.has(message.id)) ||
           (observer.itemId && observer.itemId !== message.id) ||
           observer.turn !== undefined ||
+          observer.steerTargetMessageId !==
+            message.source?.principal?.steerTargetMessageId ||
           (observer.continuation &&
             !agent.inbox.nextTurn.some(({ id }) => id === message.id))
         )
@@ -140,6 +163,7 @@ export function observeNativePrompts(
               : inTurn
                 ? 'ordinary-human-message'
                 : 'adopted-steering';
+          observer.insertedDigest = adoptedInput(message)?.digest;
         }
         if (observer.itemId) continue;
         observer.itemId = message.id;
@@ -152,34 +176,53 @@ export function observeNativePrompts(
     'agent/inbox/claimed',
     ({ agent, message, turn }) => {
       const session = original(agent.session);
-      if (capture?.() && !isNativeRuntimeContext(message.source)) {
-        const previous = inboxClaims.get(session);
-        inboxClaims.set(session, {
-          turn,
-          pending: true,
-          // Claims are synchronous before the committed step/start event.
-          messageId:
-            previous?.turn === turn && previous.pending ? null : message.id,
-        });
-      }
       const claiming = [...matches(agent, message)].filter(
         (observer) =>
-          observer.itemId === message.id && observer.turn === undefined,
+          observer.itemId === message.id &&
+          observer.turn === undefined &&
+          observer.steerTargetMessageId ===
+            message.source?.principal?.steerTargetMessageId &&
+          (observer.steerTurn === undefined || observer.steerTurn === turn),
       );
+      if (
+        capture?.() &&
+        !isNativeRuntimeContext(message.source) &&
+        !isNativeScheduleChangeNotice(message)
+      ) {
+        const previous = inboxClaims.get(session);
+        const state =
+          previous?.turn === turn
+            ? previous
+            : { turn, claims: [], pending: [], remember: { unknown: null } };
+        if (state.claims.length + state.pending.length <= maxTurnInputs) {
+          const digest = adoptedInput(message)?.digest;
+          const witness = claiming.length === 1 ? claiming[0] : null;
+          const claim = Object.freeze({
+            occurrence: nativePromptOccurrence(session, message, turn),
+            steerTargetMessageId:
+              message.source?.principal?.steerTargetMessageId,
+            digest,
+            kind: witness?.humanKind,
+            observer:
+              digest &&
+              witness?.insertedDigest === digest &&
+              original(scope.agents.get(session.id)) === original(agent)
+                ? witness
+                : null,
+          });
+          inboxClaims.set(
+            session,
+            Object.freeze({
+              ...state,
+              pending: Object.freeze([...state.pending, claim]),
+            }),
+          );
+        }
+      }
       if (claiming.length === 1) claiming[0].selectModel?.(agent);
       for (const observer of claiming) {
         observer.turn = turn;
-        if (capture?.())
-          observer.contentDigest = adoptedInput(message)?.digest ?? null;
-        let active = turns.get(session);
-        if (!active) turns.set(session, (active = new Map()));
-        let claimed = active.get(turn);
-        if (!claimed) active.set(turn, (claimed = new Set()));
-        claimed.add(observer);
-        observer.unclaim = () => {
-          claimed.delete(observer);
-          if (claimed.size === 0) active.delete(turn);
-        };
+        retainObserver(observer, session, turn);
         observer.send(
           'claimed ' + JSON.stringify({ messageId: message.id, turn }),
         );
@@ -213,8 +256,21 @@ export function observeNativePrompts(
     (session, event) => {
       const native = original(session);
       if (event.type === 'step/start') {
-        const claim = inboxClaims.get(native);
-        if (claim?.turn === event.data.turn) claim.pending = false;
+        const state = inboxClaims.get(native);
+        if (state?.turn === event.data.turn && state.pending.length)
+          inboxClaims.set(
+            native,
+            Object.freeze({
+              ...state,
+              claims: Object.freeze([
+                ...state.claims,
+                ...state.pending.map((claim) =>
+                  Object.freeze({ ...claim, step: event.data.step }),
+                ),
+              ]),
+              pending: Object.freeze([]),
+            }),
+          );
       }
       if (event.type !== 'turn/end') return;
       if (inboxClaims.get(native)?.turn === event.data.turn)
@@ -222,7 +278,7 @@ export function observeNativePrompts(
       for (const observer of turns
         .get(original(session))
         ?.get(event.data.turn) ?? [])
-        observer.finish('ended');
+        observer.finish(observer.turn === undefined ? undefined : 'ended');
     },
     { global: true },
   );
@@ -296,6 +352,7 @@ export function observeNativePrompts(
             turn: frame.turn,
             step: frame.step,
             cursor: session.seq - 1,
+            inbox: inboxClaims.get(session),
             memoryTools: memoryAssemblies.get(session),
             memoryToolWitness: beforeMemoryAssembly.get(session),
             calls: new Map(),
@@ -422,53 +479,107 @@ export function observeNativePrompts(
       }),
     );
   }
-  function attest(session, id, cursor, turn, human, memoryWriteText = null) {
-    if (!human) return { human: null, proofState: 'no-unique-text' };
-    const attempt = attempts.get(original(session));
+  function prove(session, attempt, cursor, turn, origin) {
+    const { human, inputClaims, competingInput, originalHuman } =
+      origin?.request ?? {};
+    const unavailable = (proofState) => ({ human: null, proofState });
+    if (competingInput) return unavailable('competing-inbox-input');
+    if (!human) return unavailable('no-unique-text');
+    const native = original(session);
+    const inbox = attempt?.inbox;
     if (
       !attempt ||
-      attempt.id !== id ||
       attempt.cursor !== cursor ||
       attempt.turn !== turn ||
-      human.occurrence.parentSessionId
+      human.occurrence.sessionId !== session.id ||
+      human.occurrence.parentSessionId ||
+      original(scope.agents.get(session.id)?.session) !== native
     )
-      return { human: null, proofState: 'no-matching-attempt' };
-    const { occurrence } = human;
-    const allClaims = inboxClaims.get(original(session));
+      return unavailable('no-matching-attempt');
     if (
-      allClaims?.turn !== turn ||
-      allClaims.messageId !== occurrence.messageId
+      !inbox ||
+      inbox !== inboxClaims.get(native) ||
+      inbox.turn !== turn ||
+      inbox.pending.length ||
+      !inputClaims?.length ||
+      inbox.claims.length !== inputClaims.length ||
+      inbox.claims.length > maxTurnInputs ||
+      origin.delegated ||
+      origin.inherited?.length ||
+      origin.scheduled?.length ||
+      origin.goal
     )
-      return { human: null, proofState: 'competing-inbox-input' };
-    const key = sourceKey(
-      occurrence.sessionId,
-      undefined,
-      occurrence.scopeId,
-      occurrence.requestId,
+      return unavailable('competing-inbox-input');
+    const claims = inbox.claims;
+    const [root] = claims;
+    if (
+      claims.some((claim, index) => {
+        const { proof, step, steerTargetMessageId } = inputClaims[index];
+        return (
+          !isDeepStrictEqual(claim.occurrence, proof.occurrence) ||
+          proof.occurrence.turn !== turn ||
+          proof.sequence > cursor ||
+          claim.step !== step ||
+          step > attempt.step ||
+          claim.digest !== proof.digest ||
+          claim.steerTargetMessageId !== steerTargetMessageId ||
+          (index === 0
+            ? steerTargetMessageId !== undefined ||
+              (claims.length > 1 && claim.kind !== 'ordinary-human-message')
+            : claim.kind !== 'adopted-steering' ||
+              steerTargetMessageId !== root.occurrence?.messageId ||
+              claim.observer?.steerTargetMessageId !== steerTargetMessageId)
+        );
+      }) ||
+      ['messageId', 'scopeId', 'requestId'].some(
+        (key) =>
+          new Set(claims.map(({ occurrence }) => occurrence[key])).size !==
+          claims.length,
+      )
+    )
+      return unavailable('competing-inbox-input');
+    if (
+      claims.some(({ observer, kind }) => !kind || !observers.has(observer?.id))
+    )
+      return unavailable('no-matching-claim');
+    const selected = claims.find(({ occurrence }) =>
+      isDeepStrictEqual(occurrence, human.occurrence),
     );
-    const claims = [...(sources.get(key) ?? [])].filter(
-      (observer) =>
-        observer.turn === turn &&
-        observer.itemId === occurrence.messageId &&
-        observer.contentDigest === human.digest &&
-        observer.humanKind,
-    );
-    if (claims.length !== 1)
-      return { human: null, proofState: 'no-matching-claim' };
-    attempt.observer = claims[0];
-    if (teamReturnClaimAllowed(session.id, occurrence)) {
-      if (claims[0].humanKind !== 'ordinary-human-message')
-        return { human: null, proofState: 'no-matching-claim' };
-      attempt.teamReturn = { ...human, kind: 'team-return' };
+    if (!selected) return unavailable('no-matching-claim');
+    const { observer, kind } = selected;
+    if (teamReturnClaimAllowed(session.id, human.occurrence)) {
+      if (claims.length !== 1 || kind !== 'ordinary-human-message')
+        return unavailable('no-matching-claim');
       return {
+        observer,
         human: null,
-        teamReturn: attempt.teamReturn,
+        teamReturn: { ...human, kind: 'team-return' },
         proofState: 'adopted',
       };
     }
-    attempt.human = { ...human, kind: claims[0].humanKind };
-    attempt.memoryWriteText = memoryWriteText;
-    return { human: attempt.human, proofState: 'adopted' };
+    return {
+      observer,
+      human: { ...human, kind },
+      originalHuman,
+      proofState: 'adopted',
+    };
+  }
+  function attest(session, id, cursor, turn, origin) {
+    const attempt = attempts.get(original(session));
+    const { observer, ...result } = prove(
+      session,
+      attempt?.id === id ? attempt : undefined,
+      cursor,
+      turn,
+      origin,
+    );
+    if (observer) {
+      attempt.observer = observer;
+      attempt.human = result.human;
+      attempt.teamReturn = result.teamReturn;
+      attempt.memoryWriteText = origin.request.memoryWriteText;
+    }
+    return result;
   }
   const read = (value, request, selectModel) => {
     const notFound = () => new globalThis.Response(null, { status: 404 });
@@ -483,6 +594,13 @@ export function observeNativePrompts(
       typeof value.scopeId !== 'string' ||
       value.scopeId.length !== 36 ||
       typeof value.requestId !== 'string' ||
+      (value.steerTargetMessageId !== undefined &&
+        (typeof value.steerTargetMessageId !== 'string' ||
+          !value.steerTargetMessageId ||
+          value.steerTargetMessageId.length > 256 ||
+          value.parentSessionId !== undefined ||
+          value.continuation !== undefined ||
+          value.allowPreStepCompaction !== undefined)) ||
       (value.continuation !== undefined &&
         (value.continuation !== true || value.parentSessionId !== undefined)) ||
       (value.resumeMessageId !== undefined &&
@@ -573,14 +691,19 @@ export function observeNativePrompts(
           key,
           continuation: value.continuation === true,
           resumeMessageId: value.resumeMessageId,
+          steerTargetMessageId: value.steerTargetMessageId,
           existing,
           selectModel,
           allowPreStepCompaction: value.allowPreStepCompaction === true,
           handlerRecords: 0,
           registryResult: false,
           memoryReplies: new Map(),
-          rememberOutcomeUnknown: null,
-          async publishMemoryCall(fact, nativeSignal, argumentsFromTool) {
+          async publishMemoryCall(
+            fact,
+            nativeSignal,
+            argumentsFromTool,
+            rememberState,
+          ) {
             if (value.memoryCalls !== true) return null;
             const vocational = isVocationalTool(fact.name);
             const remember =
@@ -620,7 +743,7 @@ export function observeNativePrompts(
                 // Tool registration changes can suppress a reply within the
                 // same turn. Record the dispatched write's status here.
                 if (remember && isUnknownMemoryResult(ref)) {
-                  observer.rememberOutcomeUnknown ??=
+                  rememberState.unknown ??=
                     fact.dispatch.version === quotedMemoryVersion &&
                     ref?.outcome !== 'unknown'
                       ? {
@@ -656,6 +779,14 @@ export function observeNativePrompts(
         };
         observers.set(id, observer);
         group.add(observer);
+        if (agent && observer.steerTargetMessageId) {
+          const session = original(agent.session);
+          const state = inboxClaims.get(session);
+          if (state) {
+            observer.steerTurn = state.turn;
+            retainObserver(observer, session, state.turn);
+          }
+        }
         signal.addEventListener('abort', abort, { once: true });
         send('ready');
       },
@@ -699,29 +830,16 @@ export function observeNativePrompts(
       );
     },
     vocationalClaim(session, origin) {
-      const occurrence = origin?.request?.human?.occurrence;
-      if (
-        !occurrence ||
-        occurrence.sessionId !== session.id ||
-        occurrence.parentSessionId ||
-        origin.delegated ||
-        origin.inherited.length ||
-        origin.scheduled?.length ||
-        origin.goal
-      )
-        return false;
-      const native = original(session);
-      const claim = inboxClaims.get(native);
-      const attempt = attempts.get(native);
-      if (
-        claim?.messageId !== occurrence.messageId ||
-        claim.turn !== occurrence.turn ||
-        attempt?.turn !== occurrence.turn
-      )
-        return false;
-      if (teamReturnClaimAllowed(session.id, occurrence))
-        return origin.prompts.length === 1 ? 'team-return' : false;
-      return vocationalClaimAllowed(session.id);
+      const attempt = attempts.get(original(session));
+      const proof = prove(
+        session,
+        attempt,
+        attempt?.cursor,
+        origin?.turn,
+        origin,
+      );
+      if (proof.teamReturn) return 'team-return';
+      return !!proof.human && vocationalClaimAllowed(session.id);
     },
     recordVocationalDispatch(session, tools) {
       const attempt = attempts.get(original(session));

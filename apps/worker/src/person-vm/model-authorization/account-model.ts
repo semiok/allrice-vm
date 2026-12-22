@@ -714,14 +714,36 @@ export function createProductionAccountModel(
         targetTask.input.teamReturnToLead === true
       )
         return denied();
+      if (
+        kind === 'assistant' &&
+        !parent &&
+        !rootRelay &&
+        !accountTaskContinuationCut(targetTask) &&
+        (attempt?.observation?.proofState !== 'adopted' ||
+          !adoption ||
+          !isDeepStrictEqual(
+            attempt.observation.originalHuman?.occurrence,
+            prompted,
+          ) ||
+          (adoption.kind === 'ordinary-human-message'
+            ? !isDeepStrictEqual(adoption.occurrence, prompted)
+            : !extraPrompts.some((extra) =>
+                isDeepStrictEqual(extra, adoption.occurrence),
+              )))
+      )
+        return denied();
       const admitted = readAdmittedSteers(targetTask.input);
-      const seenScopes = new Set<string>();
+      const seenScopes = new Set([prompted?.scopeId]);
+      const seenRequests = new Set([prompted?.requestId]);
+      const seenMessages = new Set([prompted?.messageId]);
       const extraLogins = new Set<string>();
       for (const extra of extraPrompts) {
         if (
           typeof extra.scopeId !== 'string' ||
           !extra.scopeId ||
-          seenScopes.has(extra.scopeId)
+          seenScopes.has(extra.scopeId) ||
+          seenRequests.has(extra.requestId) ||
+          seenMessages.has(extra.messageId)
         )
           return denied();
         const match = admitted.find(
@@ -731,12 +753,24 @@ export function createProductionAccountModel(
         );
         if (!match) return denied();
         seenScopes.add(extra.scopeId);
+        seenRequests.add(extra.requestId);
+        seenMessages.add(extra.messageId);
         if (match.loginSessionId !== targetTask.loginSessionId) {
           extraLogins.add(match.loginSessionId);
         }
       }
       return [...extraLogins];
     }
+    if (
+      prompted &&
+      kind === 'assistant' &&
+      !parent &&
+      !rootRelay &&
+      !messages &&
+      !accountTaskContinuationCut(task) &&
+      attempt.observation?.proofState === 'competing-inbox-input'
+    )
+      return denied();
     const steerLoginSessionIds = verifyAdmittedSteers(task);
     const pinnedModel = readAccountTaskModelSelection(task);
     if (
@@ -1540,7 +1574,12 @@ export function createProductionAccountModel(
         ReturnType<typeof assertMaterialModelHistory>
       >['derivedFiles'];
     }> {
-      await lockTaskAdmission(signal, tx, false);
+      await lockTaskAdmission(
+        signal,
+        tx,
+        false,
+        steerLoginSessionIds.length > 0,
+      );
       if (!office) return;
       const history = wanted.teamHistoryReturns?.length
         ? await assertTeamModelHistory(tx, signal, {
@@ -1993,8 +2032,10 @@ export function createProductionAccountModel(
       !messages &&
       !rootRelay &&
       prompted &&
+      adoption &&
       attempt.observation?.proofState === 'adopted'
-        ? (signal: AbortSignal) => guest.accountMemoryPrompt?.(prompted, signal)
+        ? (signal: AbortSignal) =>
+            guest.accountMemoryPrompt?.(adoption.occurrence, signal, prompted)
         : undefined;
     const memoryPrompt = wanted.managed
       ? undefined

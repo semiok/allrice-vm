@@ -5,10 +5,11 @@ import {
   proveNativeMemoryFact,
 } from './allrice-native-web-owner.mjs';
 const start = { type: 'turn/start' };
-const step = { type: 'step/start' };
+const step = { type: 'step/start', data: { turn: 1, step: 1 } };
 const text = (id, seq, kind = 'user', value = '周报先列风险') => ({
   type: 'user/message',
   seq,
+  surfaceOp: 'append',
   data: { id, source: { kind }, content: [{ type: 'text', text: value }] },
 });
 const human = text('first', 1);

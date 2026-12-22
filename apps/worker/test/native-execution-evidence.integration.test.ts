@@ -372,6 +372,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           retry = false,
           moduleConfigRevisionRef = 'sha256:' + '2'.repeat(64),
           originalHuman?: Omit<typeof adopted, 'kind'>,
+          contributingRequestIds = [userRequest],
         ) =>
           db.begin(async (tx) => {
             await tx`select id from allrice_runs where id=${runId} for update`;
@@ -391,7 +392,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 attemptId: value.native.attemptId!,
                 cursor: value.native.attemptCursor!,
                 turn: value.native.attemptTurn!,
-                contributingRequestIds: [userRequest],
+                contributingRequestIds,
               })}
             from allrice_run_events where run_id=${runId}`;
             return recordNativeExecutionRequest(
@@ -399,7 +400,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               run,
               value,
               { ...origin, human, moduleConfigRevisionRef },
-              [userRequest],
+              contributingRequestIds,
               retry,
               originalHuman,
               managedTools,
@@ -585,12 +586,21 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           false,
           'later-config',
           original,
+          [userRequest, steer.occurrence.requestId],
         );
         expect(steered).toMatchObject({
           firstIssue: false,
           origin: receipt.origin,
           request: { b: runId, human: steer },
         });
+        const unboundSteer = await write(
+          call(5),
+          steer,
+          false,
+          'later-config',
+          original,
+        );
+        expect(unboundSteer?.request.human).toBeNull();
         const tool = {
           attemptId: first.native.attemptId!,
           assistantSequence: 9,
@@ -797,6 +807,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           { kind: 'memory-root', b: runId, executionRef },
           ambiguous.request,
           steered?.request,
+          unboundSteer?.request,
           {
             kind: 'tool',
             b: runId,

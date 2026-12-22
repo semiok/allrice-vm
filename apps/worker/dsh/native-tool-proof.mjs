@@ -374,13 +374,19 @@ export function nativeToolExecution({
     const observer = attempt?.observer;
     const adopted = attempt?.teamReturn ?? attempt?.human;
     const definition = original(scope.tools.get(exec.name, exec.agent));
+    const currentClaim = () =>
+      !!attempt?.inbox &&
+      attempts.get(session) === attempt &&
+      inboxClaims.get(session) === attempt.inbox &&
+      original(scope.agents.get(session.id)) === original(exec.agent) &&
+      attempt.inbox.claims.every(({ observer }) => observers.has(observer?.id));
     if (
       !definition ||
       call?.name !== exec.name ||
       !observer ||
       !adopted ||
+      !currentClaim() ||
       (attempt.teamReturn && !publishedVocationalTools.has(definition)) ||
-      original(scope.agents.get(session.id)) !== original(exec.agent) ||
       !observers.has(observer.id) ||
       (observer.registryResult && !witnessedNativeTools.has(definition))
     )
@@ -419,7 +425,7 @@ export function nativeToolExecution({
         sealedVersion ||
         exec.signal.aborted ||
         !capture() ||
-        !observers.has(observer.id) ||
+        !currentClaim() ||
         (!publishedMemoryTools.has(wrapped) &&
           !publishedVocationalTools.has(wrapped) &&
           observer.handlerRecords >= 7)
@@ -427,10 +433,7 @@ export function nativeToolExecution({
         return false;
       sealedVersion = version;
       if (publishedVocationalTools.get(wrapped) === version) {
-        const claimed = inboxClaims.get(session);
         if (
-          claimed?.turn !== attempt.turn ||
-          claimed.messageId !== adopted.occurrence.messageId ||
           !isNativeOrdinaryRoot(session.header) ||
           (attempt.teamReturn
             ? !attempt.vocationalTools?.some(
@@ -470,9 +473,7 @@ export function nativeToolExecution({
           )
           .then((result) =>
             capture() &&
-            observers.has(observer.id) &&
-            attempts.get(session) === attempt &&
-            inboxClaims.get(session) === claimed &&
+            currentClaim() &&
             original(scope.tools.get(exec.name, exec.agent)) === wrapped
               ? acceptReply(result)
               : null,
@@ -486,13 +487,8 @@ export function nativeToolExecution({
           attempt.memoryTools?.[toolId] !== wrapped
         )
           return false;
-        const claimed = inboxClaims.get(session);
-        if (
-          claimed?.turn !== attempt.turn ||
-          claimed.messageId !== attempt.human.occurrence.messageId
-        )
-          return false;
         const remember = inHost && toolId === 'memory_remember';
+        const rememberState = attempt.inbox.remember;
         // A sibling may still be running. Use the assistant's committed
         // batch for the same-step schedule write before any result exists.
         if (
@@ -516,7 +512,7 @@ export function nativeToolExecution({
         // arguments already committed in the same assistant message.
         if (remember && !matchesCommittedToolArguments(call, args))
           return false;
-        if (remember && observer.rememberOutcomeUnknown)
+        if (remember && rememberState.unknown)
           return acceptReply({
             outcome: 'rejected',
             code: 'MEMORY_PREDECESSOR_UNKNOWN',
@@ -545,19 +541,18 @@ export function nativeToolExecution({
             },
             exec.signal,
             inHost ? { value: args } : undefined,
+            rememberState,
           )
           .catch(() => null)
           .then((ref) => {
             if (
               capture() &&
-              observers.has(observer.id) &&
-              attempts.get(session) === attempt &&
-              inboxClaims.get(session) === claimed &&
+              currentClaim() &&
               currentMemoryTools(attempt.memoryToolWitness)
             ) {
               if (remember && isUnknownMemoryResult(ref))
                 return acceptReply(
-                  observer.rememberOutcomeUnknown ?? unknownMemoryReply(ref),
+                  rememberState.unknown ?? unknownMemoryReply(ref),
                 );
               return inHost ? acceptReply(ref) : ref;
             }
@@ -573,7 +568,6 @@ export function nativeToolExecution({
     } finally {
       nativeToolBodyClaims.delete(exec.token);
     }
-    const claimed = inboxClaims.get(session);
     if (
       resourceReceipt &&
       !result.isError &&
@@ -592,9 +586,7 @@ export function nativeToolExecution({
       !exec.signal.aborted &&
       !lifetime.aborted &&
       capture() &&
-      attempts.get(session) === attempt &&
-      claimed?.turn === attempt.turn &&
-      claimed.messageId === adopted.occurrence.messageId &&
+      currentClaim() &&
       definition === original(scope.tools.get(exec.name, exec.agent)) &&
       observers.has(observer.id) &&
       (vocational || currentMemoryTools(attempt.memoryToolWitness))
@@ -687,8 +679,7 @@ export function nativeToolExecution({
       !result.isError &&
       !exec.signal.aborted &&
       capture() &&
-      claimed?.turn === attempt.turn &&
-      claimed.messageId === adopted.occurrence.messageId &&
+      currentClaim() &&
       definition === original(scope.tools.get(exec.name, exec.agent)) &&
       observers.has(observer.id) &&
       (sealedVersion || !observer.registryResult)

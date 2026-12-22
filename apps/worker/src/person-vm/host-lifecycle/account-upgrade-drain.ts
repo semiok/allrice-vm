@@ -336,6 +336,8 @@ export function createAccountUpgradeActivity(input: {
         // Read activity again after proving the catalog has no enabled entry.
         const sample = await readNative(host, signal, { owner });
         signal.throwIfAborted();
+        if (sample.busy)
+          throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
         if (!sample.quiet || sample.revision !== census.revision)
           throw unknown();
         assertCurrent(host, sample.revision);

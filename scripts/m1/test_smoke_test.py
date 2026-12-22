@@ -68,6 +68,35 @@ esac
         return subprocess.run([sys.executable, '-c', SMOKE_PY] + list(args),
                               env=env, capture_output=True, text=True, timeout=60)
 
+    @unittest.skipUnless(shutil.which('node'), 'node is not installed')
+    def test_node_proof_queries_only_accept_document_on_the_office_claim_path(self):
+        stub = os.path.join(self.tmp, 'bin/psql')
+        with open(stub, 'w') as file:
+            file.write("""#!/bin/sh
+for arg; do query=$arg; done
+case "$query" in
+  *"a.kind in ('document','file')"*"workspace.export.create"*"d-entry-data:"*)
+    echo '{"objects":[{"id":"exported-document"}]}' ;;
+  *"a.kind='file'"*"v.format='png'"*) echo '{"objects":[]}' ;;
+  *) exit 9 ;;
+esac
+""")
+        result = subprocess.run(
+            ['node', '--input-type=module', '-e', """
+              const {readSmokeOfficeProof, readSmokeCsvProof} = await import(process.argv[1]);
+              const input = {threadId: process.argv[2], nativeSessionId: 'native',
+                             turn: 1, prompt: 'deliver the document', account: 'smoke'};
+              console.log(JSON.stringify([readSmokeOfficeProof(input), readSmokeCsvProof(input)]));
+            """, os.path.join(HERE, 'smoke-reply.mjs'), A],
+            env=dict(os.environ, SMOKE_DATABASE_URL='postgres://stub',
+                     PATH=os.path.join(self.tmp, 'bin') + ':' + os.environ['PATH']),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [
+            {'objects': [{'id': 'exported-document'}]}, {'objects': []},
+        ])
+
     def write_result(self, name, entries, stamp='2026-12-21T00:00:00Z', account='smoke', **extra):
         directory = os.path.join(self.tmp, 'smoke', name)
         os.makedirs(directory, exist_ok=True)

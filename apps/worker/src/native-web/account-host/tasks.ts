@@ -118,6 +118,7 @@ import type { NativeWebOwner } from '../owner.js';
 import {
   deferredPromptFact,
   waitForPromptFact,
+  type NativePromptObservation,
 } from '../prompt-observation.js';
 import {
   accountDiscardTurnPreparation,
@@ -2748,6 +2749,8 @@ export function createAccountHostTaskRuntime(
           ),
         );
       let guestSent = false;
+      let retainObserver = false;
+      let observer: NativePromptObservation | undefined;
       try {
         // Phase 2: strictly outside PG TX — validate prompt content & receipts,
         // then invoke synchronous Guest steer-running-turn.
@@ -2800,7 +2803,27 @@ export function createAccountHostTaskRuntime(
           }
         }
 
+        const adapterId = owner.modelAdapterId;
+        if (!adapterId) throw unavailable();
+        observer = owner.observeAccountPrompt(
+          {
+            adapterId,
+            sessionId: binding.nativeSessionId,
+            requestId: task.requestId,
+            scopeId: attempt.attemptId,
+            steerTargetMessageId: target.messageId,
+            prepareTurn: false,
+          },
+          owner.revoked,
+          input.configuration.nativeMemoryEnabled,
+          Boolean(entry.adapter?.vocationalTools?.length),
+        );
+        await waitForPromptFact(observer.ready, signal);
+        signal.throwIfAborted();
+        owner.revoked.throwIfAborted();
+        // A lost reply can still mean this exact occurrence reached the inbox.
         guestSent = true;
+        retainObserver = true;
         const steered = nativeSteerResult.parse(
           await call(
             entry,
@@ -2838,6 +2861,7 @@ export function createAccountHostTaskRuntime(
         }
 
         // Phase 3b: Guest confirmed NOT steered -> roll back fence cleanly.
+        retainObserver = false;
         await rollbackAttempt();
         console.info('[person-vm] account queued steer unavailable', {
           executionId: task.id,
@@ -2907,6 +2931,7 @@ export function createAccountHostTaskRuntime(
         throw new AccountSteerUnconfirmedError({ cause: error });
       } finally {
         inFlightSteers.delete(attempt.attemptId);
+        if (observer && !retainObserver) await observer.close();
       }
     }
     let inspectPriorGoals = true;
