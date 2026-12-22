@@ -122,15 +122,16 @@ export function createTurnReferenceContext(dependencies: {
     const { request, fileScope, pins } = filesAdmission;
     const { account, business } = entry;
     const read = account?.guest.readVocationalFilesFor;
-    const occurrence = request.human?.occurrence;
+    const human = request.human;
     if (
       !vocational ||
       !account?.vocationalSource ||
       !business ||
       !read ||
-      !occurrence
+      !human
     )
       return reject();
+    const { occurrence } = human;
     const assertFileSkill = async (
       signal: AbortSignal,
       tx?: BusinessTransaction,
@@ -174,6 +175,8 @@ export function createTurnReferenceContext(dependencies: {
         ...account.vocationalSource,
         session: account.session,
         runId: call.execution.runId,
+        humanKind: human.kind,
+        scopeId: occurrence.scopeId,
         messageId: occurrence.messageId,
         requestId: occurrence.requestId,
         files,

@@ -1706,6 +1706,25 @@ it('keeps the model configuration and rejects competing or non-text input for th
       },
     ]).human,
   ).toBeNull();
+  const unsupported = {
+    ...user,
+    data: { ...first, content: [{ type: 'image', mediaType: 'image/png' }] },
+  };
+  const competing = {
+    type: 'user/message',
+    surfaceOp: 'append',
+    data: userPrompt('unexplained-input'),
+  };
+  expect(observe([header, start, unsupported]).competingInput).toBeUndefined();
+  for (const batch of [
+    [unsupported, competing],
+    [competing, unsupported],
+  ])
+    expect(observe([header, start, ...batch])).toMatchObject({
+      human: null,
+      memoryWriteText: null,
+      competingInput: true,
+    });
   expect(
     observe([
       header,
@@ -1882,7 +1901,7 @@ function steerFixture() {
         prompts.push(occurrence);
     }
   }
-  function attest(step) {
+  function attest(step, { otherAttempt, cursorOffset = 0 } = {}) {
     const journal = events.map((event, seq) => ({ ...event, seq }));
     const cursor = journal.length - 1;
     const attemptId = 'root:' + step;
@@ -1898,11 +1917,18 @@ function steerFixture() {
       1,
       origin,
     );
+    const proof = f.observe.attest(
+      f.agent.session,
+      otherAttempt ?? attemptId,
+      cursor + cursorOffset,
+      1,
+      origin,
+    );
     return {
-      ...f.observe.attest(f.agent.session, attemptId, cursor, 1, origin),
+      ...proof,
       writeText: origin.request.memoryWriteText,
       files: origin.request.vocationalFiles,
-      vocational: f.observe.vocationalClaim(f.agent.session, origin),
+      vocational: f.observe.vocationalClaimFor(f.agent.session, proof),
     };
   }
   insert(rootIssue, root, 'nextTurn');
@@ -2048,8 +2074,52 @@ it('carries the precise file witness for a Steer without an eligible memory writ
       writeText: null,
       vocational: true,
     });
+    for (const mismatch of [{ otherAttempt: 'root:1' }, { cursorOffset: -1 }])
+      expect(f.attest(2, mismatch)).toMatchObject({
+        proofState: 'no-matching-attempt',
+        vocational: false,
+      });
   } finally {
     await f.close();
+  }
+});
+
+it('closes an unbound Steer at the next end of that session only', async () => {
+  const f = promptFixture(true);
+  const issue = { ...f.issue(), steerTargetMessageId: 'completed-root' };
+  const steer = f.open(issue);
+  const root = f.open(f.issue());
+  try {
+    expect(await f.next(steer)).toBe('ready');
+    expect(await f.next(root)).toBe('ready');
+    f.events.emit(
+      'session/event',
+      { id: 'different-session' },
+      {
+        type: 'turn/end',
+        data: { turn: 1 },
+      },
+    );
+    const staged = f.message(issue);
+    staged.source.principal.steerTargetMessageId = issue.steerTargetMessageId;
+    f.emit('inserted', staged);
+    expect(await f.next(steer)).toContain('inserted ');
+    f.end(2);
+    expect(await steer.read()).toEqual({ done: true, value: undefined });
+    expect(
+      f.observe(
+        { ...issue, action: 'prompt-outcome' },
+        { signal: f.lifetime.signal },
+      ).status,
+    ).toBe(404);
+    const unmatched = vi.fn();
+    void root.closed.then(unmatched);
+    await Promise.resolve();
+    expect(unmatched).not.toHaveBeenCalled();
+  } finally {
+    f.lifetime.abort();
+    await steer.cancel();
+    await root.cancel();
   }
 });
 

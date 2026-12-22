@@ -1661,10 +1661,13 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           );
           const [longInput, pdfInput] = await publishDEntryVocationalInputs(
             {
+              ...f.initial,
               session: f.a,
               taskId: queued.id,
               taskClaimId: reserved.claimId,
               runId,
+              humanKind: 'ordinary-human-message',
+              scopeId: armed.attempt!.attemptId,
               messageId: accepted.messageId,
               requestId,
               signal,
@@ -2050,10 +2053,13 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         }
         if (outcome === 'native_upload') {
           const exact = {
+            ...f.initial,
             session: f.a,
             taskId: queued.id,
             taskClaimId: reserved.claimId,
             runId,
+            humanKind: 'ordinary-human-message' as const,
+            scopeId: armed.attempt!.attemptId,
             messageId: accepted.messageId,
             requestId,
             signal,

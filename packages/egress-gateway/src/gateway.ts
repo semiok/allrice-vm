@@ -104,6 +104,12 @@ async function sendError(
     return;
   }
   try {
+    if (
+      error instanceof EgressError &&
+      error.code === 'DENIED' &&
+      error.modelDenial === 'D_ENTRY_ACCOUNT_SUBAGENT_MODEL_DENIED'
+    )
+      res.setHeader('x-allrice-model-denial', error.modelDenial);
     await sendEgressResponse(
       res,
       {

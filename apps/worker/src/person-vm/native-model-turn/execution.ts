@@ -2415,23 +2415,10 @@ export function createProductionNativeModelExecution(
                 if (!native.accountSubagent || managed) return reject();
                 // Only the verified child's own model route can carry this
                 // reason. Grant metadata also appears on ordinary roots.
-                logModelReferenceFailure(
-                  stage,
-                  new ModelGatewayError('AUTHORIZATION_DENIED'),
-                  active,
+                throw new EgressError(
+                  'DENIED',
+                  'D_ENTRY_ACCOUNT_SUBAGENT_MODEL_DENIED',
                 );
-                return {
-                  context,
-                  async dispatch(response, denialSignal) {
-                    denialSignal.throwIfAborted();
-                    response.writeHead(403, {
-                      'cache-control': 'no-store',
-                      'x-allrice-model-denial':
-                        'D_ENTRY_ACCOUNT_SUBAGENT_MODEL_DENIED',
-                    });
-                    response.end();
-                  },
-                };
               }
               if (
                 accountAdmission.offerModelRoute &&

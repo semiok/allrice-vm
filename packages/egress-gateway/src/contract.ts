@@ -6,6 +6,8 @@ import type {
 } from '@allrice/person-vm';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
+type EgressModelDenial = 'D_ENTRY_ACCOUNT_SUBAGENT_MODEL_DENIED';
+
 export class EgressError extends Error {
   constructor(
     readonly code:
@@ -15,6 +17,7 @@ export class EgressError extends Error {
       | 'INVALID_RESPONSE'
       | 'LIMIT_EXCEEDED'
       | 'POLICY_INVALID',
+    readonly modelDenial?: EgressModelDenial,
   ) {
     super(code);
     this.name = 'EgressError';

@@ -2559,6 +2559,7 @@ export function createAccountHostTaskRuntime(
       requireCutover: true,
     });
     const inFlightSteers = new Set<string>();
+    const steerObservers = new Map<string, NativePromptObservation>();
     const terminalStates = new Set(['succeeded', 'failed', 'cancelled']);
     const retrySteerTx = <T>(
       site: string,
@@ -2634,6 +2635,7 @@ export function createAccountHostTaskRuntime(
             ),
           signal,
         );
+        await steerObservers.get(pending.attempt.attemptId)?.close();
         if (source === 'orphan-sweep') {
           console.info('[person-vm] account queued steer orphan reconciled', {
             executionId: pending.taskId,
@@ -2824,6 +2826,13 @@ export function createAccountHostTaskRuntime(
         // A lost reply can still mean this exact occurrence reached the inbox.
         guestSent = true;
         retainObserver = true;
+        const tracked = observer;
+        steerObservers.set(attempt.attemptId, tracked);
+        const forget = () => {
+          if (steerObservers.get(attempt.attemptId) === tracked)
+            steerObservers.delete(attempt.attemptId);
+        };
+        void tracked.settled.then(forget, forget);
         const steered = nativeSteerResult.parse(
           await call(
             entry,

@@ -46,6 +46,7 @@ export function observeNativePrompts(
   const observers = new Map();
   const sources = new Map();
   const turns = new WeakMap();
+  const unboundSteers = new Map();
   const attempts = new WeakMap();
   const memoryAssemblies = new WeakMap();
   const beforeMemoryAssembly = new Map();
@@ -124,6 +125,7 @@ export function observeNativePrompts(
     sources.get(messageKey(agent, message)) ?? [];
   function retainObserver(observer, session, turn) {
     if (observer.unclaim) return;
+    observer.releaseUnbound?.();
     let active = turns.get(session);
     if (!active) turns.set(session, (active = new Map()));
     let claimed = active.get(turn);
@@ -279,6 +281,8 @@ export function observeNativePrompts(
         .get(original(session))
         ?.get(event.data.turn) ?? [])
         observer.finish(observer.turn === undefined ? undefined : 'ended');
+      for (const observer of unboundSteers.get(session.id) ?? [])
+        observer.finish();
     },
     { global: true },
   );
@@ -581,6 +585,11 @@ export function observeNativePrompts(
     }
     return result;
   }
+  function vocationalClaimFor(session, proof) {
+    if (proof?.proofState !== 'adopted') return false;
+    if (proof.teamReturn) return 'team-return';
+    return !!proof.human && vocationalClaimAllowed(session.id);
+  }
   const read = (value, request, selectModel) => {
     const notFound = () => new globalThis.Response(null, { status: 404 });
     if (
@@ -681,6 +690,7 @@ export function observeNativePrompts(
           group.delete(observer);
           if (group.size === 0) sources.delete(key);
           observer.unclaim?.();
+          observer.releaseUnbound?.();
           return true;
         };
         const abort = () => {
@@ -779,12 +789,21 @@ export function observeNativePrompts(
         };
         observers.set(id, observer);
         group.add(observer);
-        if (agent && observer.steerTargetMessageId) {
-          const session = original(agent.session);
-          const state = inboxClaims.get(session);
+        if (observer.steerTargetMessageId) {
+          const session = agent && original(agent.session);
+          const state = session && inboxClaims.get(session);
           if (state) {
             observer.steerTurn = state.turn;
             retainObserver(observer, session, state.turn);
+          } else {
+            let unbound = unboundSteers.get(sessionId);
+            if (!unbound) unboundSteers.set(sessionId, (unbound = new Set()));
+            unbound.add(observer);
+            observer.releaseUnbound = () => {
+              observer.releaseUnbound = undefined;
+              unbound.delete(observer);
+              if (!unbound.size) unboundSteers.delete(sessionId);
+            };
           }
         }
         signal.addEventListener('abort', abort, { once: true });
@@ -805,6 +824,7 @@ export function observeNativePrompts(
   };
   return Object.assign(read, {
     attest,
+    vocationalClaimFor,
     canCompactBeforeStep(occurrence) {
       const {
         sessionId,
@@ -838,8 +858,7 @@ export function observeNativePrompts(
         origin?.turn,
         origin,
       );
-      if (proof.teamReturn) return 'team-return';
-      return !!proof.human && vocationalClaimAllowed(session.id);
+      return vocationalClaimFor(session, proof);
     },
     recordVocationalDispatch(session, tools) {
       const attempt = attempts.get(original(session));

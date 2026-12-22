@@ -673,6 +673,7 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
   );
   const inputClaims = [];
   let competingInput = false;
+  let unsupportedInput = false;
   let step;
   let cleanMemoryTurn = true;
   let lastScheduleCall = -1;
@@ -715,7 +716,10 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
       continue;
     }
     occurrences.delete(event.data.id);
-    if (!input) return empty;
+    if (!input) {
+      unsupportedInput = true;
+      continue;
+    }
     inputClaims.push({
       proof: { occurrence, sequence: event.seq, digest: input.digest },
       step,
@@ -725,6 +729,7 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
   }
   if (competingInput || occurrences.size)
     return { ...empty, competingInput: true };
+  if (unsupportedInput) return empty;
   const [first] = inputClaims;
   const tail = inputClaims.at(-1);
   const latest = inputClaims.at(-2)?.step === tail?.step ? null : tail;

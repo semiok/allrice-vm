@@ -960,9 +960,18 @@ export function mountNativeModel({
             const inherited = new Set(
               origin.inherited.map((prompt) => JSON.stringify(prompt)),
             );
-            const vocationalClaim = promptFacts.vocationalClaim(
+            const attested =
+              origin.request &&
+              promptFacts.attest(
+                found.session,
+                value.nativeAttemptId,
+                value.cursor,
+                value.turn,
+                origin,
+              );
+            const vocationalClaim = promptFacts.vocationalClaimFor(
               found.session,
-              origin,
+              attested,
             );
             return globalThis.Response.json(
               {
@@ -995,25 +1004,23 @@ export function mountNativeModel({
                 observation: origin.request && {
                   request: origin.request.request,
                   originalHuman: null,
-                  ...promptFacts.attest(
-                    found.session,
-                    value.nativeAttemptId,
-                    value.cursor,
-                    value.turn,
-                    origin,
-                  ),
+                  ...attested,
                   firstMemoryAttempt:
                     origin.request.firstMemoryAttempt === true,
                   ...(origin.request.vocationalFiles && {
                     vocationalFiles: true,
                   }),
-                  memoryToolVersions: origin.request.vocationalFiles
-                    ? null
-                    : promptFacts.memoryToolVersions(
-                        found.session,
-                        value.nativeAttemptId,
-                        origin.request.toolSchemas,
-                      ),
+                  // An adopted Steer can reopen the original Run's memory
+                  // index. Its attachment still rules out a memory write.
+                  memoryToolVersions:
+                    origin.request.vocationalFiles &&
+                    attested.human?.kind !== 'adopted-steering'
+                      ? null
+                      : promptFacts.memoryToolVersions(
+                          found.session,
+                          value.nativeAttemptId,
+                          origin.request.toolSchemas,
+                        ),
                   ...(modelAdapter.vocationalTools?.length &&
                     vocationalClaim && {
                       vocationalToolVersions:
