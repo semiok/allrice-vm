@@ -1,5 +1,6 @@
 import {
   DEntryGoalScopeSchema,
+  isNativeContinuationRequest,
   sameDEntryAccountHost,
   type DEntryGoalScope,
 } from '@allrice/contracts';
@@ -197,6 +198,30 @@ export function matchesCurrentUncertainDispatch(
     Number(row.native_epoch) === host.leaseEpoch &&
     row.native_message_id === null &&
     row.no_acceptance_retryable === null
+  );
+}
+
+export function matchesUncertainContinuationResume(
+  row: Row,
+  host: DEntryTaskHost,
+  acceptance: DEntryTaskNativeAcceptance | null,
+) {
+  const source = row.checkpoint?.source;
+  return (
+    acceptance !== null &&
+    row.source === 'prompt' &&
+    isNativeContinuationRequest(row.input.request) &&
+    row.native_operation === 'resume' &&
+    row.native_generation === host.generation &&
+    row.native_instance_id === host.instanceId &&
+    Number(row.native_epoch) === host.leaseEpoch &&
+    row.no_acceptance_retryable === null &&
+    acceptance.messageId === row.native_message_id &&
+    acceptance.receiptId === row.native_receipt_id &&
+    acceptance.cursor === Number(row.native_cursor) &&
+    source?.messageId === acceptance.messageId &&
+    source.receiptId === acceptance.receiptId &&
+    source.cursor === acceptance.cursor
   );
 }
 

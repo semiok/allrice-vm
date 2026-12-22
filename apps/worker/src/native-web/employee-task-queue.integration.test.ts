@@ -7988,6 +7988,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'retry',
     'retry adopted before arm',
     'retry with a lost resume ACK',
+    'retry with a locally observed resume ACK',
     'retry with a retained checkpoint and a lost resume ACK',
   ] as const)(
     'authorizes recovery only from the joined original %s and its current durable arm',
@@ -8106,6 +8107,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       if (retry) {
         expect(armed.attempt).toMatchObject(acceptance);
         const lostAck = kind.includes('lost resume ACK');
+        if (kind.includes('locally observed')) {
+          expect(await queue.uncertain(replacement, armed)).toBe(true);
+          expect(
+            await queue.accepted(replacement, armed, {
+              ...acceptance,
+              cursor: acceptance.cursor + 1,
+            }),
+          ).toBe(false);
+        }
         if (!lostAck)
           expect(await queue.accepted(replacement, armed, acceptance)).toBe(
             true,
@@ -27007,10 +27017,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         },
       };
       await db`update allrice_runs set state='failed' where id=${armed.id}`;
+      const [withSteer] = await queue.readActiveAttempts(host, active, {
+        ticket: armed,
+      });
       expect(
         await queue.terminal(
           host,
-          armed,
+          withSteer!,
           'failed',
           accepted.receiptId,
           accepted,

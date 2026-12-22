@@ -12,6 +12,7 @@ import {
   claim,
   isCurrentDEntryInboxDispatch,
   matchesCurrentUncertainDispatch,
+  matchesUncertainContinuationResume,
   matchesStoredAcceptance,
   recoverableDelegationAttempt,
 } from './receipts.ts';
@@ -171,8 +172,8 @@ export function createExecutionMethods(
           previous.no_acceptance_retryable !== null)
       )
         return null;
-      // Delegation recovers its original receipt under its own witness checks.
-      // The ordinary prompt path still requires a current dispatch attempt.
+      // Delegation and retry resume can reconcile their original receipt
+      // under their own witness checks. Other prompts require a dispatch.
       if (
         options.delegationAcceptance &&
         (previous.source !== 'delegation' ||
@@ -183,7 +184,12 @@ export function createExecutionMethods(
         previous.state === 'uncertain' &&
         to === 'running' &&
         !options.delegationAcceptance &&
-        !matchesCurrentUncertainDispatch(previous, host)
+        !matchesCurrentUncertainDispatch(previous, host) &&
+        !matchesUncertainContinuationResume(
+          previous,
+          host,
+          options.acceptance ?? null,
+        )
       )
         return null;
       if (
