@@ -440,7 +440,7 @@ try {
     const decoded = await page.evaluate(decodeSmokeCsvPng, [...bytes]);
     if (decoded.width !== png.width || decoded.height !== png.height)
       throw Error('csv_png_decode_mismatch');
-    await openSmokeThread(page, base, selection);
+    await openSmokeThread(page, base, selection, observed.nativeSessionId);
     const reloaded = await waitForReply(prompt, 30_000);
     findSmokeCsvDelivery({ observed: reloaded, proof, threadId });
     return {
@@ -462,7 +462,7 @@ try {
     await newWork();
     const marker = `冒烟提醒-${tag}`;
     const prompt = `1 分钟后提醒我：${marker}。`;
-    await run(prompt);
+    const { nativeSessionId } = await run(prompt);
     const selection = smokeThread(page);
     const deadline = Date.now() + 180_000;
     while (Date.now() < deadline) {
@@ -470,7 +470,7 @@ try {
       if (delivered) return { prompt, pass: true };
       await page.waitForTimeout(5_000);
     }
-    await openSmokeThread(page, base, selection);
+    await openSmokeThread(page, base, selection, nativeSessionId);
     const { delivered } = await replyAfter(prompt, marker);
     return {
       prompt,
