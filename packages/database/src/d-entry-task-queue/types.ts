@@ -74,7 +74,7 @@ export type DEntryTaskExecutionTransition = Readonly<{
   previousGeneration: string;
   previousState: DEntryTaskQueueState;
   previousAttempt: DEntryQueuedNativeAttempt | null;
-  priorNoAcceptance: boolean;
+  priorNoAcceptance: DEntryTaskNoAcceptance | null;
   closeUnconfirmedDispatch?: true;
   notAcceptedReceiptId: string | null;
   acceptance: DEntryTaskNativeAcceptance | null;

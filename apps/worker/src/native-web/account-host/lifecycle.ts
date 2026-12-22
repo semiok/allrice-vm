@@ -1074,10 +1074,8 @@ export function createAccountHostLifecycle(
         and vm_id=${host.vmId} and native_session_id=${prior.nativeSessionId} and source='prompt'
         and state in ('dispatching','uncertain') and claim_generation=${prior.generation}
         and native_generation=${prior.generation} and native_attempt_id is not null
-        and (
-          (native_operation='dispatch' and native_message_id is null and no_acceptance_retryable is null)
-          or native_operation='resume'
-        )`,
+        and no_acceptance_retryable is null
+        and ((native_operation='dispatch' and native_message_id is null) or native_operation='resume')`,
     );
     if (!offer) return null;
     const continuation = isNativeContinuationRequest(offer.request);

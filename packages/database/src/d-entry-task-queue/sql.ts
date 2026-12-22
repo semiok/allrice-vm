@@ -4,6 +4,7 @@ import type { TransactionSql } from 'postgres';
 import type { DEntryTaskQueueState, RequestContext } from '@allrice/contracts';
 import { deny } from './errors.ts';
 import {
+  readNoAcceptance,
   unofferedPromptResume,
   matchesScheduleRootReceipt,
   nativeAttempt,
@@ -63,7 +64,7 @@ export function advance(
     previousGeneration: previous.claim_generation!,
     previousState: previous.state,
     previousAttempt: nativeAttempt(previous),
-    priorNoAcceptance: previous.no_acceptance_retryable !== null,
+    priorNoAcceptance: readNoAcceptance(previous),
     notAcceptedReceiptId,
     closeUnconfirmedDispatch,
     acceptance,
@@ -162,6 +163,13 @@ export function authorizedQueueThread(
  * or this generation's definite proof that it never offered the retry again. */
 export async function lockJoinedUncertainFence(tx: TransactionSql, task: Row) {
   const unoffered = unofferedPromptResume(task);
+  const joined = tx`exists (
+    select 1 from allrice_d_entry_account_execution_fences prior
+    where prior.person_id=f.person_id and prior.organization_id=f.organization_id
+      and prior.vm_id=f.vm_id and prior.native_session_id=f.native_session_id
+      and prior.execution_id=f.execution_id and prior.superseded_by=f.generation
+      and prior.recovery in ('needs-reconciliation','resume-native')
+  )`;
   const [fence] = await tx<{ generation: string }[]>`
     select f.generation from allrice_d_entry_account_execution_fences f
     where f.person_id=${task.person_id} and f.organization_id=${task.organization_id}
@@ -169,19 +177,14 @@ export async function lockJoinedUncertainFence(tx: TransactionSql, task: Row) {
       and f.native_session_id=${task.native_session_id}
       and f.generation=${task.claim_generation}
       and f.superseded_by is null
-      and ((f.stage='effect-unknown' and ${task.native_generation}::uuid <> f.generation and exists (
-          select 1 from allrice_d_entry_account_execution_fences prior
-          where prior.person_id=f.person_id and prior.organization_id=f.organization_id
-            and prior.vm_id=f.vm_id and prior.native_session_id=f.native_session_id
-            and prior.execution_id=f.execution_id and prior.superseded_by=f.generation
-            and prior.recovery in ('needs-reconciliation','resume-native')
-      )) ${
-        unoffered
-          ? tx`or (f.stage in ('dispatching','effect-unknown')
-            and ${task.native_generation}::uuid=f.generation
-            and f.message_id=${unoffered.messageId} and f.cursor=${unoffered.cursor})`
-          : tx``
-      })
+      and ((f.stage='effect-unknown' and ${task.native_generation}::uuid <> f.generation and ${joined})
+        ${
+          unoffered
+            ? tx`or (f.stage in ('dispatching','effect-unknown')
+              and (${task.native_generation}::uuid=f.generation or ${joined})
+              and f.message_id=${unoffered.messageId} and f.cursor=${unoffered.cursor})`
+            : tx``
+        })
     for update of f`;
   return fence;
 }
@@ -248,11 +251,12 @@ export async function writeTransitionRow(
     if (postponedPosition === null)
       throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
   }
-  const continuation =
+  const scopedPrompt =
     previous.source === 'prompt' &&
-    isNativeContinuationRequest(previous.input.request);
+    (isNativeContinuationRequest(previous.input.request) ||
+      typeof previous.input.requeuedPromptRequestId === 'string');
   const resumed =
-    options.arm === 'resume' && continuation
+    options.arm === 'resume' && scopedPrompt
       ? options.checkpoint?.source
       : undefined;
   const originalScope = resumed?.operation === 'dispatch' && resumed.attemptId;
@@ -304,7 +308,7 @@ export async function writeTransitionRow(
         originalScope
           ? tx`input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(${originalScope}::text)),`
           : options.arm === 'dispatch' &&
-              (previous.source === 'delegation' || continuation)
+              (previous.source === 'delegation' || scopedPrompt)
             ? tx`input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(claim_id::text)),`
             : options.input
               ? tx`input=${tx.json(options.input)},`

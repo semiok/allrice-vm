@@ -1448,6 +1448,27 @@ function accessRestorations() {
   };
 }
 
+function accessRevocations() {
+  const frames = Array.from({ length: 70 }, (_, index) =>
+    JSON.stringify({
+      type: 'item',
+      streamId: 'access',
+      value: {
+        type: 'remove',
+        resource: { kind: 'session', id: 'root-' + index },
+      },
+    }),
+  );
+  return {
+    frames,
+    sources: [],
+    envelope: {
+      streamId: 'access',
+      frameBatches: [frames.slice(0, 64), frames.slice(64)],
+    },
+  };
+}
+
 it('publishes 70 access deltas after the opening baseline under one proof transaction per batch', async () => {
   const f = await openAccountMuxFixture();
   const { browser, send, baseline } = f;
@@ -1463,30 +1484,18 @@ it('publishes 70 access deltas after the opening baseline under one proof transa
   expect(received).toEqual(['batch-1', 'batch-2', 'batch-3']);
   expect(f.publishAccount).toHaveBeenCalledTimes(1);
 
-  const removals = Array.from({ length: 70 }, (_, index) =>
-    JSON.stringify({
-      type: 'item',
-      streamId: 'access',
-      value: {
-        type: 'remove',
-        resource: { kind: 'session', id: 'root-' + index },
-      },
-    }),
-  );
+  await f.openAccessWithBaseline();
+  const { frames: removals, envelope: revocations } = accessRevocations();
   const allRevoked = new Promise((resolve) => {
     browser.on('message', () => {
-      if (received.length === 73) resolve();
+      if (received.length === 74) resolve();
     });
   });
-  send({
-    streamId: 'access',
-    frameBatches: [removals.slice(0, 64), removals.slice(64)],
-  });
+  send(revocations);
   await allRevoked;
-  expect(received.slice(3)).toEqual(removals);
-  expect(f.publishAccount).toHaveBeenCalledTimes(2);
+  expect(received.slice(3)).toEqual([baseline, ...removals]);
+  expect(f.publishAccount).toHaveBeenCalledTimes(3);
 
-  await f.openAccessWithBaseline();
   const restorations = accessRestorations();
   const allRestored = new Promise((resolve) => {
     browser.on('message', () => {
@@ -1495,7 +1504,7 @@ it('publishes 70 access deltas after the opening baseline under one proof transa
   });
   send(restorations.envelope, restorations.sources);
   await allRestored;
-  expect(received.slice(73)).toEqual([baseline, ...restorations.frames]);
+  expect(received.slice(74)).toEqual(restorations.frames);
   expect(f.publishAccount).toHaveBeenCalledTimes(4);
 
   // A later denied publication cannot release any of its queued frames.
@@ -1509,15 +1518,56 @@ it('publishes 70 access deltas after the opening baseline under one proof transa
     'batch-1',
     'batch-2',
     'batch-3',
-    ...removals,
     baseline,
+    ...removals,
     ...restorations.frames,
   ]);
 });
 
-it('drops access restorations queued or authorized for a cancelled stream without stopping sibling streams', async () => {
+it.each(['restoration', 'revocation'])(
+  'drops an access %s queued or authorized for a cancelled stream without stopping sibling streams',
+  async (kind) => {
+    const f = await openAccountMuxFixture();
+    await f.openAccessWithBaseline();
+    const entered = deferred();
+    const release = deferred();
+    f.publishAccount.mockImplementationOnce(
+      async (_proof, _token, _signal, write) => {
+        entered.resolve();
+        await release.promise;
+        write();
+      },
+    );
+    const batch =
+      kind === 'restoration' ? accessRestorations() : accessRevocations();
+    const received = [];
+    f.browser.on('message', (message) => received.push(message.toString()));
+    try {
+      f.send(batch.envelope, batch.sources);
+      await entered.promise;
+      f.send(batch.envelope, batch.sources);
+      await f.drainWorkerFrames();
+      await f.sendUplink({ type: 'cancel', streamId: 'access' });
+      // The id is absent from the live map when this batch arrives.
+      f.send(batch.envelope, batch.sources);
+      await f.drainWorkerFrames();
+      const alive = '{"type":"item","streamId":"sibling","value":"alive"}';
+      f.send({ streamId: 'sibling', frames: [alive] });
+      await f.openAccess();
+      f.send({ frame: f.baseline });
+      release.resolve();
+      await vi.waitFor(() => expect(received).toEqual([alive, f.baseline]));
+      expect(f.browser.readyState).toBe(WebSocket.OPEN);
+      expect(f.publishAccount).toHaveBeenCalledTimes(4);
+    } finally {
+      release.resolve();
+    }
+  },
+);
+
+it('drops the opening baseline and queued access deltas when their stream is cancelled before the write', async () => {
   const f = await openAccountMuxFixture();
-  await f.openAccessWithBaseline();
+  await f.openAccess();
   const entered = deferred();
   const release = deferred();
   f.publishAccount.mockImplementationOnce(
@@ -1527,29 +1577,46 @@ it('drops access restorations queued or authorized for a cancelled stream withou
       write();
     },
   );
-  const restorations = accessRestorations();
   const received = [];
   f.browser.on('message', (message) => received.push(message.toString()));
   try {
-    f.send(restorations.envelope, restorations.sources);
+    f.send({ frame: f.baseline });
     await entered.promise;
-    f.send(restorations.envelope, restorations.sources);
+    const restoration = accessRestorations();
+    f.send(restoration.envelope, restoration.sources);
+    f.send(accessRevocations().envelope);
     await f.drainWorkerFrames();
     await f.sendUplink({ type: 'cancel', streamId: 'access' });
-    // The id is absent from the live map when this batch arrives.
-    f.send(restorations.envelope, restorations.sources);
+    f.send(restoration.envelope, restoration.sources);
+    f.send(accessRevocations().envelope);
     await f.drainWorkerFrames();
-    const alive = '{"type":"item","streamId":"sibling","value":"alive"}';
-    f.send({ streamId: 'sibling', frames: [alive] });
     await f.openAccess();
+    const sibling = '{"type":"item","streamId":"sibling","value":"alive"}';
+    f.send({ streamId: 'sibling', frames: [sibling] });
     f.send({ frame: f.baseline });
     release.resolve();
-    await vi.waitFor(() => expect(received).toEqual([alive, f.baseline]));
+    await vi.waitFor(() => expect(received).toEqual([sibling, f.baseline]));
     expect(f.browser.readyState).toBe(WebSocket.OPEN);
-    expect(f.publishAccount).toHaveBeenCalledTimes(4);
+    expect(f.publishAccount).toHaveBeenCalledTimes(3);
   } finally {
     release.resolve();
   }
+});
+
+it('drops a cancelled access stream even if its opening frame arrives after the cancel', async () => {
+  const f = await openAccountMuxFixture();
+  await f.openAccess();
+  await f.sendUplink({ type: 'cancel', streamId: 'access' });
+  const next = once(f.browser, 'message');
+  const restoration = accessRestorations();
+  f.send({ frame: f.baseline });
+  f.send(restoration.envelope, restoration.sources);
+  f.send(accessRevocations().envelope);
+  const sibling = '{"type":"item","streamId":"sibling","value":"alive"}';
+  f.send({ streamId: 'sibling', frames: [sibling] });
+  expect((await next)[0].toString()).toBe(sibling);
+  expect(f.browser.readyState).toBe(WebSocket.OPEN);
+  expect(f.publishAccount).toHaveBeenCalledTimes(1);
 });
 
 it('drops a late access restoration when cancellation follows the baseline write but precedes publication completion', async () => {
@@ -1582,16 +1649,28 @@ it('drops a late access restoration when cancellation follows the baseline write
   }
 });
 
-it.each(['unknown', 'before baseline', 'cancelled before baseline', 'mixed'])(
-  'rejects a %s access restoration before publishing any upsert',
+it.each([
+  'unknown',
+  'before baseline',
+  'revocation before baseline',
+  'cancelled before baseline',
+  'mixed',
+])(
+  'rejects a %s access batch before publishing any grant delta',
   async (scenario) => {
     const f = await openAccountMuxFixture();
     if (scenario === 'mixed') await f.openAccessWithBaseline();
     else if (scenario !== 'unknown') await f.openAccess();
     if (scenario === 'cancelled before baseline')
       await f.sendUplink({ type: 'cancel', streamId: 'access' });
-    const restoration = accessRestorations();
-    if (scenario === 'mixed')
+    const restoration =
+      scenario === 'revocation before baseline'
+        ? accessRevocations()
+        : accessRestorations();
+    if (
+      scenario === 'mixed' &&
+      'accessRestorationBatches' in restoration.envelope
+    )
       restoration.envelope.accessRestorationBatches[1][5] = JSON.stringify({
         type: 'item',
         streamId: 'access',

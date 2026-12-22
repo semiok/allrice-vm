@@ -98,6 +98,32 @@ it('checks the original and native identities of a requeued prompt while verifyi
       SessionLogOffset(0),
     ),
   ).toThrow('native_history_receipt');
+  const resumed = {
+    ...queue,
+    operation: 'resume',
+    attemptId: randomUUID(),
+  };
+  expect(() =>
+    checkNativeReceipts(
+      { ...session, receipts: [resumed, fence] },
+      journal(message),
+      SessionLogOffset(0),
+    ),
+  ).not.toThrow();
+  expect(() =>
+    checkNativeReceipts(
+      { ...session, receipts: [{ ...resumed, scopeId: randomUUID() }, fence] },
+      journal(message),
+      SessionLogOffset(0),
+    ),
+  ).toThrow('native_history_receipt');
+  expect(() =>
+    checkNativeReceipts(
+      { ...session, receipts: [{ ...resumed, scopeId: null }, fence] },
+      journal(message),
+      SessionLogOffset(0),
+    ),
+  ).toThrow('native_history_resume_receipt');
   const altered = { ...message, source: { ...source, rpcId: randomUUID() } };
   altered.source.principal = {
     ...source.principal,

@@ -214,7 +214,8 @@ export async function inspectDEntryNativeSessions(
           'scopeId',case when q.input ? 'steeredInto'
             or (q.source='prompt' and q.native_operation='dispatch') then q.native_attempt_id::text
             when q.source='delegation' or (q.source='prompt' and q.native_operation='resume'
-              and q.input#>>'{request,mode}'='queue' and q.input#>'{request,content}'='[]'::jsonb)
+              and (q.input ? 'requeuedPromptRequestId' or
+                (q.input#>>'{request,mode}'='queue' and q.input#>'{request,content}'='[]'::jsonb)))
               then q.input->>'nativeDispatchScopeId' end,
           'taskId',q.id,'steeredInto',q.input->'steeredInto',
           'admittedSteers',target.input->'admittedSteers',

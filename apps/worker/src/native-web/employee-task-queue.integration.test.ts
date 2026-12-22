@@ -372,7 +372,10 @@ import {
   nativeDispatchInboxOutcome,
   readAccountNativeInbox,
 } from './account-capabilities/native-proof.js';
-import { readPendingAccountRecovery } from './account-pending-recovery.js';
+import {
+  readAccountRecoveryCut,
+  readPendingAccountRecovery,
+} from './account-pending-recovery.js';
 import { installAccountToolFailureBudget } from './account-tool-failure-budget.js';
 import type * as AccountTerminalProvider from './account-terminal-provider.js';
 import type { createAccountVocationalTools } from './account-capabilities/registry.js';
@@ -852,6 +855,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       taskQueue = queue,
       productionRecovery?: ReturnType<typeof createAccountRecoveryAuthority>,
       discardRevokedRecovery?: DEntryTaskNativeInbox['discardRevokedRecovery'],
+      retireUnsentSteerUploads?: DEntryTaskNativeInbox['retireUnsentSteerUploads'],
     ) =>
       createEmployeeTaskDispatcher({
         host: lease,
@@ -867,6 +871,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           observe,
           resume,
           discardRevokedRecovery,
+          retireUnsentSteerUploads,
           prepareOutsideDispatchFence,
         },
         onUncertainDispatch,
@@ -1398,7 +1403,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           receiptId: demand.scopeId,
           retryable: true,
         }),
-      ).toBe(true);
+      ).toBe('queued');
       f.send.mockImplementation(async (task, active, authority) => {
         try {
           await authority!.withInboxAuthority!(async (_, tx) =>
@@ -8497,8 +8502,280 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await f.state(original.id)).toBe('uncertain');
   }, 30_000);
 
+  it.each(['local no-offer', 'verified dispatch'] as const)(
+    'retires a transferred steer upload after the retry budget is spent (%s)',
+    async (failure) => {
+      const f = await setup();
+      const requestId = randomUUID();
+      const ticket = await f.queue.enqueuePrompt(
+        f.context,
+        f.a,
+        {
+          requestId,
+          input: {
+            request: {
+              sessionId: f.a.nativeSessionId,
+              requestId,
+              mode: 'queue',
+              content: [{ type: 'file', receiptId: randomUUID() }],
+            },
+          },
+        },
+        signal,
+      );
+      // Seed the internal metadata produced by a proven Inbox transfer.
+      await isolated.db`update allrice_d_entry_task_queue
+        set input=jsonb_set(input,'{requeuedPromptRequestId}',to_jsonb(${randomUUID()}::text))
+        where id=${ticket.id}`;
+      const retire = vi.fn<
+        NonNullable<DEntryTaskNativeInbox['retireUnsentSteerUploads']>
+      >(async (task) => {
+        expect(task.id).toBe(ticket.id);
+        expect(task.requestId).toBe(requestId);
+        expect(await f.state(ticket.id)).toBe('failed');
+      });
+      const worker = f.worker(
+        f.initial,
+        undefined,
+        undefined,
+        undefined,
+        f.queue,
+        undefined,
+        undefined,
+        retire,
+      );
+      const verified = (task: DEntryTaskClaim) => ({
+        ...witness(task),
+        kind: 'not-accepted' as const,
+        receiptId: task.attempt!.attemptId,
+        retryable: true as const,
+        verifiedDispatch: true as const,
+      });
+      f.send.mockImplementationOnce(async (task) => verified(task));
+      await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+      expect(await f.state(ticket.id)).toBe('queued');
+      expect(retire).not.toHaveBeenCalled();
+      f.send.mockImplementationOnce(async (task) =>
+        failure === 'verified dispatch'
+          ? verified(task)
+          : {
+              ...witness(task),
+              kind: 'not-accepted',
+              retryable: true,
+              localNoOffer: true,
+            },
+      );
+      await vi.waitFor(
+        async () => {
+          expect(await worker.dispatchOne(signal)).toBe(true);
+        },
+        { timeout: 5_000 },
+      );
+      expect(await f.state(ticket.id)).toBe('failed');
+      expect(retire).toHaveBeenCalledOnce();
+    },
+    30_000,
+  );
+
+  it.each(['before discard', 'after discard'] as const)(
+    'preserves an unoffered retry across three Hosts (%s)',
+    async (crash) => {
+      const f = await setup();
+      const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+      const requestId = randomUUID();
+      const ticket = await queue.enqueuePrompt(
+        f.context,
+        f.a,
+        {
+          requestId,
+          input: {
+            request: {
+              sessionId: f.a.nativeSessionId,
+              mode: 'queue',
+              content: [],
+            },
+          },
+        },
+        signal,
+      );
+      const first = (await queue.arm(
+        f.initial,
+        (await queue.reserve(f.initial))!,
+        'dispatch',
+      ))!;
+      const scopeId = first.attempt!.attemptId;
+      const input = createUserMessage({
+        source: {
+          kind: 'retry',
+          rpcId: requestId,
+          principal: { kind: 'allrice-d-entry', scopeId },
+        } as UserMessage['source'],
+        content: [],
+      });
+      const cursor = 0;
+      const acceptance = { receiptId: input.id, messageId: input.id, cursor };
+      const wanted = {
+        requestId,
+        scopeId,
+        nativeSessionId: f.a.nativeSessionId,
+        messageId: input.id,
+        cursor,
+        continuation: true as const,
+      };
+      const events: SessionEvent[] = [
+        {
+          type: 'agent/inbox/spliced',
+          seq: SessionSeq(cursor),
+          time: 0,
+          data: { target: 'next-turn', start: 0, inserted: [input] },
+        },
+      ];
+      const journal = { events, inheritedEventCount: SessionLogOffset(0) };
+      const cut = readPendingAccountRecovery(journal, wanted);
+      if (!cut) throw Error('Missing original native Inbox cut');
+      const remove = () =>
+        events.push({
+          type: 'agent/inbox/spliced',
+          seq: SessionSeq(1),
+          time: 1,
+          data: {
+            target: 'next-turn',
+            start: 0,
+            removedCount: 1,
+            inserted: [],
+            outcome: 'canceled',
+          },
+        });
+      await expect(queue.accepted(f.initial, first, acceptance)).resolves.toBe(
+        true,
+      );
+      const second = await f.takeover(true);
+      const [initialFence] = await f.hostStore.readRecoveryCandidates(second);
+      await f.hostStore.recordRecovery(second, initialFence!, {
+        state: 'resume-native',
+        cursor,
+      });
+      const reclaimed = await queue.recoverNext(second);
+      if (reclaimed?.kind !== 'reconcile' || !reclaimed.task.attempt)
+        throw Error('Missing original acceptance');
+      const checkpoint = {
+        checkpointId: cut.checkpointId,
+        source: reclaimed.task.attempt,
+        evidenceId: input.id,
+      };
+      const armed = (await queue.arm(
+        second,
+        reclaimed.task,
+        'resume',
+        checkpoint,
+      ))!;
+      await revokeSession(f.login.token);
+      const send = vi.fn(async () => input.id);
+      await expect(
+        createAccountRecoveryAuthority(f.hostStore).withCurrent(
+          second,
+          f.a,
+          armed,
+          checkpoint,
+          signal,
+          send,
+        ),
+      ).rejects.toThrow();
+      expect(send).not.toHaveBeenCalled();
+      const unoffered = { retryable: false, receiptId: cut.checkpointId };
+      await expect(
+        queue.noteNoAcceptance(second, armed, unoffered),
+      ).resolves.toBe(true);
+      if (crash === 'after discard') remove();
+
+      const third = await f.takeover(true);
+      const [prior] = await f.hostStore.readRecoveryCandidates(third);
+      const job = await f.hostStore.read(third.personId);
+      // An Inbox observation computed before the no-offer write can still
+      // reach the database CAS. The original splice cannot replace that proof.
+      await expect(
+        f.hostStore.recoverPromptAcceptance(
+          third,
+          job!.jobId!,
+          prior!,
+          {
+            ...acceptance,
+            attemptId: armed.attempt!.attemptId,
+            resumedScopeId: scopeId,
+          },
+          signal,
+        ),
+      ).resolves.toBeNull();
+      await f.hostStore.recordRecovery(third, prior!, {
+        state: 'needs-reconciliation',
+      });
+      const discard = vi.fn<
+        NonNullable<DEntryTaskNativeInbox['discardRevokedRecovery']>
+      >(async (task, proof) => {
+        expect(task).toMatchObject({
+          state: 'recovering',
+          noAcceptance: unoffered,
+          checkpoint,
+        });
+        await f.hostStore.withWriter(third, async ({ tx }) => {
+          await assertAccountRecoveryArm(
+            tx,
+            third,
+            f.a,
+            task,
+            proof,
+            'discard',
+          );
+          expect(
+            await tx`select stage, message_id, cursor::int
+              from allrice_d_entry_account_execution_fences
+              where execution_id=${ticket.id} and generation=${third.generation}`,
+          ).toEqual([{ stage: 'dispatching', message_id: input.id, cursor }]);
+        });
+        const current = readAccountRecoveryCut(journal, wanted);
+        expect(current).toMatchObject({
+          kind: crash === 'before discard' ? 'pending' : 'discarded',
+          checkpointId: cut.checkpointId,
+        });
+        if (current?.kind === 'pending') remove();
+        expect(readAccountRecoveryCut(journal, wanted)).toMatchObject({
+          kind: 'discarded',
+          checkpointId: cut.checkpointId,
+        });
+        return {
+          kind: 'failed',
+          executionId: task.id,
+          attemptId: task.attempt!.attemptId,
+          receiptId: input.id,
+          acceptance,
+        };
+      });
+      const dispatcher = f.worker(
+        third,
+        undefined,
+        undefined,
+        undefined,
+        queue,
+        createAccountRecoveryAuthority(f.hostStore),
+        discard,
+      );
+      await expect(dispatcher.recoverOne(signal)).resolves.toBe(true);
+      expect(discard).toHaveBeenCalledOnce();
+      expect(f.resume).not.toHaveBeenCalled();
+      expect(events).toHaveLength(2);
+      expect(await f.state(ticket.id)).toBe('failed');
+      expect(
+        await isolated.db`select stage, message_id, cursor::int
+        from allrice_d_entry_account_execution_fences where execution_id=${ticket.id}
+        and generation=${third.generation}`,
+      ).toEqual([{ stage: 'finished', message_id: input.id, cursor }]);
+    },
+    30_000,
+  );
+
   it.each([
     'human',
+    'requeued human',
     'retry',
     'retry adopted before arm',
     'retry arm commit reply lost',
@@ -8535,6 +8812,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             signal,
           )
         : await f.prompt(f.a, requestId);
+      const nativeRequestId =
+        kind === 'requeued human' ? randomUUID() : undefined;
+      if (nativeRequestId)
+        await isolated.db`update allrice_d_entry_task_queue
+          set input=jsonb_set(input,'{requeuedPromptRequestId}',to_jsonb(${nativeRequestId}::text))
+          where id=${ticket.id}`;
       const reserved = (await queue.reserve(f.initial))!;
       const first = (await queue.arm(f.initial, reserved, 'dispatch'))!;
       const expected = {
@@ -8855,17 +9138,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             workspaceId: f.a.workspaceId,
           },
         ))!;
-        if (retry) {
-          await expect(
-            queue.uncertain(replacement, armed, checkpoint.checkpointId),
-          ).resolves.toBe(true);
-        } else {
-          expect(
-            await db`select stage from allrice_d_entry_account_execution_fences
-              where execution_id=${ticket.id} and generation=${replacement.generation}`,
-          ).toEqual([{ stage: 'dispatching' }]);
-          expect(await f.state(ticket.id)).toBe('dispatching');
-        }
+        expect(
+          await db`select stage from allrice_d_entry_account_execution_fences
+            where execution_id=${ticket.id} and generation=${replacement.generation}`,
+        ).toEqual([{ stage: 'dispatching' }]);
+        expect(await f.state(ticket.id)).toBe('dispatching');
         await expect(
           queue.skipUncertain(currentOwner, armed.id, f.a.threadId),
         ).resolves.toBe('requested');
@@ -8979,6 +9256,29 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ).rejects.toThrow();
         expect(resumed).toHaveBeenCalledTimes(2);
         return;
+      }
+      if (nativeRequestId) {
+        await expect(
+          queue.accepted(replacement, armed, acceptance),
+        ).resolves.toBe(true);
+        const inventory = await db.begin((tx) =>
+          inspectDEntryNativeSessions(tx, true, true),
+        );
+        expect(
+          inventory.find((root) => root.nativeSessionId === f.a.nativeSessionId)
+            ?.receipts,
+        ).toContainEqual(
+          expect.objectContaining({
+            kind: 'queue',
+            operation: 'resume',
+            taskId: ticket.id,
+            requestId,
+            nativeRequestId,
+            scopeId: first.attempt!.attemptId,
+            checkpointSource: null,
+            fenceMatched: true,
+          }),
+        );
       }
       await revokeSession(f.login.token);
       await expect(
@@ -9756,7 +10056,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         receiptId: armed.attempt!.attemptId,
         retryable: true,
       }),
-    ).toBe(true);
+    ).toBe('queued');
     let requeued: DEntryTaskClaim | null = null;
     await vi.waitFor(
       async () => {

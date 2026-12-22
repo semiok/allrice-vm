@@ -745,9 +745,23 @@ function executionWriter(
           returning execution_id`;
         if (!moved) return denied();
         const resume = prior.recovery === 'resume-native';
+        const checkpoint = change.checkpoint;
+        // Adopting an unoffered resume keeps the original accepted cut
+        // without creating a new unknown effect.
+        const unoffered =
+          change.source === 'prompt' &&
+          change.attempt?.operation === 'resume' &&
+          checkpoint &&
+          change.priorNoAcceptance?.receiptId === checkpoint.checkpointId &&
+          checkpoint.source.receiptId === prior.message_id &&
+          checkpoint.source.messageId === prior.message_id &&
+          checkpoint.source.cursor !== null &&
+          checkpoint.source.cursor === Number(prior.cursor) &&
+          prior.message_id !== null &&
+          prior.cursor !== null;
         await insert(
           ref,
-          resume ? 'accepted' : 'effect-unknown',
+          resume ? 'accepted' : unoffered ? 'dispatching' : 'effect-unknown',
           prior.message_id,
           resume
             ? Number(prior.recovery_cursor)
@@ -1755,14 +1769,14 @@ export function createDEntryAccountHostStore(
             native_cursor=${proof.cursor},updated_at=clock_timestamp()
             ${
               resumed
-                ? tx`,input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(${proof.resumedScopeId!}::text)),
-                     no_acceptance_retryable=null,no_acceptance_receipt=null`
+                ? tx`,input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(${proof.resumedScopeId!}::text))`
                 : tx``
             }
           where id=${prior.executionId} and person_id=${key.personId} and organization_id=${key.organizationId}
             and vm_id=${key.vmId} and native_session_id=${prior.nativeSessionId} and source='prompt'
             and state in ('dispatching','uncertain') and claim_generation=${prior.generation}
             and native_generation=${prior.generation} and native_attempt_id=${proof.attemptId}
+            and no_acceptance_retryable is null
             ${
               resumed
                 ? tx`and native_operation='resume'
@@ -1777,8 +1791,7 @@ export function createDEntryAccountHostStore(
                     and ((native_message_id=${proof.messageId} and native_cursor=${proof.cursor}
                       and native_receipt_id=${proof.messageId}) or
                       (native_message_id is null and native_cursor is null and native_receipt_id is null))`
-                : tx`and native_operation='dispatch' and native_message_id is null and native_cursor is null
-                    and no_acceptance_retryable is null`
+                : tx`and native_operation='dispatch' and native_message_id is null and native_cursor is null`
             }
           returning id`;
         if (!ticket) return null;

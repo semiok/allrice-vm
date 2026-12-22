@@ -655,24 +655,17 @@ export function createExecutionMethods(
         throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
       const retry =
         proof.retryable && ticket.input[dispatchReplayedKey] !== true;
-      return Boolean(
-        await change(
-          host,
-          ticket,
-          retry ? queueTransitions.retryUnsent : queueTransitions.failUnsent,
-          {
-            unconfirmedDispatch: true,
-            notAcceptedReceiptId: proof.receiptId,
-            ...(retry
-              ? {
-                  markDispatchReplayed: true,
-                  resetAttempt: true,
-                  postpone: true,
-                }
-              : { promptNotAccepted: true }),
-          },
-        ),
-      );
+      const transition = retry
+        ? queueTransitions.retryUnsent
+        : queueTransitions.failUnsent;
+      const updated = await change(host, ticket, transition, {
+        unconfirmedDispatch: true,
+        notAcceptedReceiptId: proof.receiptId,
+        ...(retry
+          ? { markDispatchReplayed: true, resetAttempt: true, postpone: true }
+          : { promptNotAccepted: true }),
+      });
+      return updated ? transition.to : null;
     },
 
     /** Retire this delivery without fabricating a Guest rejection or receipt.

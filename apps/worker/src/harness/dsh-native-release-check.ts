@@ -264,7 +264,9 @@ export function checkNativeReceipts(
       fact.kind === 'queue' &&
       fact.operation === 'resume' &&
       (!fact.fenceMatched ||
-        (fact.continuation && !fact.scopeId && !checkpointScope) ||
+        ((fact.continuation || fact.nativeRequestId) &&
+          !fact.scopeId &&
+          !checkpointScope) ||
         (checkpoint &&
           (checkpoint.messageId !== fact.id ||
             checkpoint.cursor !== fact.cursor ||

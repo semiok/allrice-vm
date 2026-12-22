@@ -66,6 +66,15 @@ export function assertDEntryTaskNativeAcceptance(
     throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
 }
 
+export function readNoAcceptance(row: Row) {
+  return row.no_acceptance_retryable === null
+    ? null
+    : {
+        retryable: row.no_acceptance_retryable,
+        receiptId: row.no_acceptance_receipt,
+      };
+}
+
 export function claim(row: Row): DEntryTaskClaim {
   if (!row.claim_id || !active.some((state) => state === row.state))
     throw Error('D_ENTRY_TASK_QUEUE_INVALID_CLAIM');
@@ -86,13 +95,7 @@ export function claim(row: Row): DEntryTaskClaim {
     claimId: row.claim_id,
     generation: row.claim_generation!,
     attempt: nativeAttempt(row),
-    noAcceptance:
-      row.no_acceptance_retryable === null
-        ? null
-        : {
-            retryable: row.no_acceptance_retryable,
-            receiptId: row.no_acceptance_receipt,
-          },
+    noAcceptance: readNoAcceptance(row),
     checkpoint: row.checkpoint,
   };
 }
