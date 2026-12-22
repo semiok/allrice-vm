@@ -1,9 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
-import {
-  isNativeContinuationInput,
-  type DEntryEmployeeSessionBinding as Binding,
-} from '@allrice/contracts';
+import type { DEntryEmployeeSessionBinding as Binding } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { LlmFailure } from '@deepseek-ai/dsh-llm';
 import type { LlmRetryEventData } from '@deepseek-ai/dsh-llm-retry';
@@ -16,6 +13,7 @@ import {
   type AccountPickerReceipt,
 } from './model-wire.js';
 import { isNativeTurnAdvisory } from './tool-disclosure.js';
+import { isNativeContinuationInput } from './session-binding-wire.js';
 import {
   accountTurnBindingPending,
   accountTurnContextReceipts,

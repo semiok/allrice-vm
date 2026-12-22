@@ -213,6 +213,9 @@ export async function verifyDraftComposerParity(
         await page.evaluate(() => document.fonts.ready);
         const stock = [];
         await native.waitFor();
+        await native
+          .locator('[aria-haspopup="menu"] [data-model-id]')
+          .waitFor({ state: 'attached' });
         for (const [index, { text }] of states.entries()) {
           const editor = native.locator(
             '[data-composer-input][contenteditable="true"]',
@@ -234,6 +237,9 @@ export async function verifyDraftComposerParity(
           await native.getByRole('switch', { name: switchName }).count(),
         ).toBe(0);
         const editor = draft.getByRole('textbox');
+        await draft.locator('[data-draft-model-effort]').waitFor({
+          state: 'attached',
+        });
         // A visible textarea can still sit behind the native mobile drawer
         // while it closes. Use a real pointer action before entering text.
         await editor.click();

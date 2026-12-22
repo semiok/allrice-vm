@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-api-session-controller';
-import { isNativeContinuationInput } from '@allrice/contracts';
+import { isNativeContinuationInput } from './account-capabilities/session-binding-wire.js';
 
 type Inspection = Pick<
   Awaited<ReturnType<typeof inspectNativeSession>>,

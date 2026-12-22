@@ -14,15 +14,13 @@ import type {
 } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { SessionId, SessionStore } from '@deepseek-ai/dsh-session';
-import {
-  isNativeContinuationInput,
-  type DEntryTaskTerminalOutcome,
-} from '@allrice/contracts';
+import type { DEntryTaskTerminalOutcome } from '@allrice/contracts';
 import {
   dEntryMemberCancelRecord,
   DEntryDelegationReturnTextLimit,
 } from '../account-delegation-wire.js';
 import { readAccountRecoveryCut } from '../account-pending-recovery.js';
+import { isNativeContinuationInput } from './session-binding-wire.js';
 import { isNativeCompactionRecord } from './tool-disclosure.js';
 
 export const accountEmployeeToolUnavailable =
