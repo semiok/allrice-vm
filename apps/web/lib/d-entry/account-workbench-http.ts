@@ -1511,7 +1511,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       );
     const query = exactProfileQuery(request.url);
     const parsed = accountStartupSelectionSchema.safeParse(query);
-    const requestedTarget = parsed.success
+    const requestedTarget: DEntrySelectionInput = parsed.success
       ? accountStartupTarget(parsed.data)
       : DEntrySelectionInputSchema.omit({ threadId: true }).parse(query);
     requested = requestedTarget;

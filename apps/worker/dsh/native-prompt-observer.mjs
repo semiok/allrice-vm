@@ -4,8 +4,10 @@ import { ReadableStream } from 'node:stream/web';
 import { TextEncoder } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { isNativeRuntimeContext } from './allrice-native-run-journal.mjs';
-import { adoptedInput } from './native-input-origin.mjs';
-import { isNativeContinuationInput } from '@allrice/contracts/native-runtime';
+import {
+  adoptedInput,
+  isNativeContinuationInput,
+} from './native-input-origin.mjs';
 import { original, isNativeOrdinaryRoot } from './native-object-identity.mjs';
 
 import {

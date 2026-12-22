@@ -9,7 +9,6 @@ export {
   ReferenceImageFailureSchema,
 } from './reference-image.ts';
 export { ModelTransportFailureCodeSchema } from './model-diagnostics.ts';
-export { isNativeContinuationInput } from './d-entry-continuation.ts';
 export {
   isModelConnectionFailure,
   modelConnectionInterruptedCopy,

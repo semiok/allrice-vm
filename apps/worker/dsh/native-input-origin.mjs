@@ -4,7 +4,6 @@ import { isDeepStrictEqual } from 'node:util';
 import { isNativeRuntimeContext } from './allrice-native-run-journal.mjs';
 import { isNativeOrdinaryRoot, original } from './native-object-identity.mjs';
 import { isNativeScheduleMutation } from './native-tool-proof.mjs';
-import { isNativeContinuationInput } from '@allrice/contracts/native-runtime';
 
 function nativeOriginInput(source) {
   return ['user', 'retry', 'agent-message', 'subagent-settled'].includes(
@@ -14,6 +13,19 @@ function nativeOriginInput(source) {
 
 function isNativeRpcPrompt(source) {
   return source?.kind === 'user' && typeof source.rpcId === 'string';
+}
+
+export function isNativeContinuationInput({ source, content }) {
+  return (
+    source?.kind === 'retry' &&
+    typeof source.rpcId === 'string' &&
+    source.rpcId.length > 0 &&
+    source.principal?.kind === 'allrice-d-entry' &&
+    typeof source.principal.scopeId === 'string' &&
+    source.principal.scopeId.length > 0 &&
+    Array.isArray(content) &&
+    content.length === 0
+  );
 }
 
 export function nativePromptOccurrence(session, message, turn) {

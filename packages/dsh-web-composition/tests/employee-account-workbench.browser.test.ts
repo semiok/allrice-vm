@@ -2492,6 +2492,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       (
         selectedScenario?:
           | 'cold-draft'
+          | 'composer-parity'
           | 'timeout'
           | 'background'
           | 'root'
@@ -4939,6 +4940,46 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             page.waitForURL(
               (url) => url.searchParams.get('threadId') === threadId,
             );
+          if (selectedScenario === 'composer-parity') {
+            const root = directory.roots[0]!;
+            await page.goto(
+              origin +
+                '/?' +
+                new URLSearchParams({
+                  workspaceId,
+                  employeeInstanceId,
+                  threadId: root.threadId,
+                }),
+            );
+            await waitForFocusedRoot(root);
+            await verifyDraftComposerParity(page, {
+              nativeAccent: employeeColorPalette.amber.value,
+              draftAccent: employeeColorPalette.amber.value,
+              async openDraft() {
+                const expand = page.getByRole('button', {
+                  name: '展开侧边栏',
+                  exact: true,
+                });
+                if (await expand.isVisible()) await expand.click();
+                await page
+                  .getByRole('button', { name: /和 产品策划 开新会话/ })
+                  .click();
+                await localSessionDraft(page).getByRole('textbox').waitFor();
+              },
+              async openNative() {
+                await page.evaluate(() => history.back());
+                await waitForThreadAddress(root.threadId);
+                await waitForFocusedRoot(root);
+              },
+              async setTheme(mode) {
+                await page.evaluate(
+                  (theme) => window.__a6Observed!.setTheme(theme),
+                  mode,
+                );
+              },
+            });
+            return;
+          }
           if (selectedScenario === 'cold-draft') {
             phase = 'cold-draft';
             const query = new URLSearchParams({
@@ -14893,6 +14934,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     );
 
     for (const [scenario, name] of [
+      [
+        'composer-parity',
+        'aligns the new-session draft and admitted native composer across desktop and mobile',
+      ],
       [
         'cold-draft',
         'admits cold draft streams, account settings and automation without opening a thread',
