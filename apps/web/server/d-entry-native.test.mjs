@@ -2,12 +2,14 @@
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
 import { randomUUID } from 'node:crypto';
-import { get as httpGet } from 'node:http';
-import { once } from 'node:events';
+import { createServer, get as httpGet } from 'node:http';
+import { EventEmitter, once } from 'node:events';
 import { URLSearchParams } from 'node:url';
 import {
   accountBrowserPresencePing,
   accountDocumentRoutingHeader,
+  accountMuxSeatStream,
+  accountMuxStreamLimit,
   accountPortalDeadlineHeader,
 } from '@allrice/contracts';
 import {
@@ -34,6 +36,10 @@ import {
   nativeEntryServer,
   deferred,
 } from '../../worker/src/d-entry/native-entry.fixture.ts';
+import {
+  captureDEntryAccountPublicationOwner,
+  createDEntryAccountWorkbenchHandlers,
+} from '../../worker/src/d-entry/account-workbench-http.ts';
 import { dEntryClientMount } from '../lib/d-entry/admission.ts';
 
 const cleanups = [];
@@ -1320,6 +1326,20 @@ it.for([
   },
 );
 
+function connectAccountBrowser(f, query) {
+  const browser = new WebSocket(
+    f.origin.replace('http:', 'ws:') + '/api/v1/d-entry/account-mux?' + query,
+    {
+      headers: {
+        cookie: 'allrice_session=original_browser_session_token',
+        origin: f.origin,
+      },
+    },
+  );
+  cleanups.push(() => browser.terminate());
+  return browser;
+}
+
 async function openAccountMuxFixture() {
   const f = await fixture();
   const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
@@ -1341,16 +1361,7 @@ async function openAccountMuxFixture() {
     workspaceId: f.worker.identity.workspaceId,
   });
   const joined = once(worker, 'connection');
-  const browser = new WebSocket(
-    f.origin.replace('http:', 'ws:') + '/api/v1/d-entry/account-mux?' + query,
-    {
-      headers: {
-        cookie: 'allrice_session=original_browser_session_token',
-        origin: f.origin,
-      },
-    },
-  );
-  cleanups.push(() => browser.terminate());
+  const browser = connectAccountBrowser(f, query);
   const opened = once(browser, 'open');
   const [peer, request] = await joined;
   await opened;
@@ -1412,11 +1423,111 @@ async function openAccountMuxFixture() {
     browser,
     send,
     sendUplink,
+    takeUplink: async () => JSON.parse((await once(peer, 'message'))[0]),
     drainWorkerFrames,
     openAccess,
     openAccessWithBaseline,
     baseline,
   };
+}
+
+async function openProductionAccountMuxFixture() {
+  const f = await fixture();
+  const { personId, organizationId, workspaceId } = f.worker.identity;
+  const scope = { accountId: randomUUID(), organizationId, workspaceId };
+  const host = {
+    organizationId,
+    personId,
+    vmId: randomUUID(),
+    instanceId: randomUUID(),
+    generation: randomUUID(),
+    leaseEpoch: 1,
+  };
+  const lifetime = new globalThis.AbortController();
+  const connected = deferred();
+  const uplink = new EventEmitter();
+  const document = {
+    scope,
+    personId,
+    loginSessionId: randomUUID(),
+    vmId: host.vmId,
+    revoked: lifetime.signal,
+    async assertCurrent() {
+      captureDEntryAccountPublicationOwner({
+        host,
+        jobId: 'access-wire-fixture',
+      });
+    },
+    async directory() {
+      return {
+        revision: 1,
+        workspace: {
+          organizationId,
+          workspaceId,
+          viewerId: personId,
+          employees: [],
+          sessions: [],
+        },
+        roots: [],
+      };
+    },
+    async mux(port) {
+      connected.resolve(port);
+      for await (const message of port.incoming)
+        uplink.emit('message', message);
+    },
+  };
+  const owner = {
+    lookup: (id) => (id === scope.accountId ? document : undefined),
+  };
+  const handlers = createDEntryAccountWorkbenchHandlers(lifetime.signal, {
+    owner: () => owner,
+    authenticate: async () => ({
+      actor: { type: 'user', id: personId },
+      organizationId,
+      workspaceId,
+      sessionId: document.loginSessionId,
+      requestId: randomUUID(),
+      memberships: [],
+      authenticatedAt: new Date().toISOString(),
+    }),
+    assertOpen: async () => {},
+    publishAccount: async (_proof, _token, signal, write) => {
+      signal.throwIfAborted();
+      write();
+    },
+  });
+  const worker = createServer();
+  worker.on('upgrade', (request, socket, head) => {
+    void handlers.upgrade(request, socket, head, false);
+  });
+  worker.listen(0, '127.0.0.1');
+  await once(worker, 'listening');
+  cleanups.push(async () => {
+    await handlers.close();
+    lifetime.abort();
+    await new Promise((resolve) => worker.close(resolve));
+  });
+  vi.stubEnv(
+    'ALLRICE_WORKER_INTERNAL_URL',
+    'http://127.0.0.1:' + worker.address().port,
+  );
+  f.probe.mockImplementationOnce(
+    async () => new Response(null, { status: 204 }),
+  );
+  const browser = connectAccountBrowser(f, new URLSearchParams(scope));
+  await once(browser, 'message'); // No permission frames precede the directory.
+  const port = await connected.promise;
+
+  async function sendUplink(message) {
+    const observed = once(uplink, 'message');
+    browser.send(JSON.stringify(message));
+    expect((await observed)[0]).toMatchObject({
+      type: message.type,
+      streamId: message.streamId,
+    });
+  }
+  return { ...f, browser, port, sendUplink };
 }
 
 function accessRestorations() {
@@ -1468,6 +1579,110 @@ function accessRevocations() {
     },
   };
 }
+
+it.each([
+  'active',
+  'cancel before write',
+  'cancel after write',
+  'cancel before arrival',
+])(
+  'uses the production Worker envelope for a sourced baseline and permission batches (%s)',
+  async (scenario) => {
+    const f = await openProductionAccountMuxFixture();
+    const restorations = accessRestorations();
+    const removals = accessRevocations();
+    const baseline = JSON.stringify({
+      type: 'item',
+      streamId: 'access',
+      value: {
+        type: 'baseline',
+        owner: false,
+        grants: [
+          { resource: { kind: 'global' }, actions: ['settings/describe'] },
+          {
+            resource: {
+              kind: 'session',
+              id: restorations.sources[0].nativeSessionId,
+            },
+            actions: ['schedule/list'],
+          },
+        ],
+      },
+    });
+    await f.sendUplink({
+      type: 'open',
+      streamId: 'access',
+      endpoint: 'remoteAccess/follow',
+      payload: { args: {} },
+    });
+    const cancel = () => f.sendUplink({ type: 'cancel', streamId: 'access' });
+    const entered = deferred();
+    const release = deferred();
+    const received = [];
+    f.browser.on('message', (data) => received.push(data.toString()));
+    try {
+      if (scenario === 'cancel before arrival') await cancel();
+      if (
+        scenario === 'cancel before write' ||
+        scenario === 'cancel after write'
+      ) {
+        f.publishAccount.mockImplementationOnce(
+          async (_proof, _token, _signal, write) => {
+            if (scenario === 'cancel after write') write();
+            entered.resolve();
+            await release.promise;
+            if (scenario === 'cancel before write') write();
+          },
+        );
+      }
+      await f.port.sendBatch(
+        [baseline],
+        undefined,
+        restorations.sources.slice(0, 1),
+        'access',
+      );
+      if (
+        scenario === 'cancel before write' ||
+        scenario === 'cancel after write'
+      ) {
+        await entered.promise;
+        if (scenario === 'cancel after write')
+          await vi.waitFor(() => expect(received).toEqual([baseline]));
+        await f.port.sendBatch(
+          restorations.frames,
+          undefined,
+          restorations.sources,
+          'access',
+        );
+        await cancel();
+      }
+      await f.port.sendBatch(
+        restorations.frames,
+        undefined,
+        restorations.sources,
+        'access',
+      );
+      await f.port.sendBatch(removals.frames, undefined, [], 'access');
+      const sibling = '{"type":"item","streamId":"sibling","value":"alive"}';
+      await f.port.send(sibling, undefined, undefined, undefined, []);
+      release.resolve();
+      await vi.waitFor(() =>
+        expect(received).toEqual([
+          ...(scenario === 'active' || scenario === 'cancel after write'
+            ? [baseline]
+            : []),
+          ...(scenario === 'active'
+            ? [...restorations.frames, ...removals.frames]
+            : []),
+          sibling,
+        ]),
+      );
+      expect(f.browser.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      release.resolve();
+    }
+  },
+);
 
 it('publishes 70 access deltas after the opening baseline under one proof transaction per batch', async () => {
   const f = await openAccountMuxFixture();
@@ -1565,6 +1780,192 @@ it.each(['restoration', 'revocation'])(
   },
 );
 
+it.each(['single remove', 'ordinary batch'])(
+  'isolates an in-flight %s when the browser reopens the same permission stream',
+  async (kind) => {
+    const f = await openAccountMuxFixture();
+    await f.openAccessWithBaseline();
+    const grant = JSON.stringify({
+      type: 'item',
+      streamId: 'access',
+      value: {
+        type: 'upsert',
+        grant: { resource: { kind: 'global' }, actions: ['settings/describe'] },
+      },
+    });
+    const remove = JSON.stringify({
+      type: 'item',
+      streamId: 'access',
+      value: { type: 'remove', resource: { kind: 'global' } },
+    });
+    const batch = { streamId: 'access', frames: [grant, remove] };
+    const first = once(f.browser, 'message');
+    f.send({ frame: grant });
+    expect((await first)[0].toString()).toBe(grant);
+    const next = once(f.browser, 'message');
+    f.send({ frame: remove });
+    expect((await next)[0].toString()).toBe(remove);
+
+    const entered = deferred();
+    const release = deferred();
+    f.publishAccount.mockImplementationOnce(
+      async (_proof, _token, _signal, write) => {
+        entered.resolve();
+        await release.promise;
+        write();
+      },
+    );
+    const received = [];
+    f.browser.on('message', (message) => received.push(message.toString()));
+    try {
+      f.send(kind === 'single remove' ? { frame: remove } : batch);
+      await entered.promise;
+      await f.sendUplink({ type: 'cancel', streamId: 'access' });
+      await f.openAccess();
+      f.send({ frame: f.baseline });
+      f.send(batch);
+      release.resolve();
+      await vi.waitFor(() =>
+        expect(received).toEqual([f.baseline, grant, remove]),
+      );
+      expect(f.browser.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      release.resolve();
+    }
+  },
+);
+
+it('discards late access batches after a source loses its grant and Web ends that stream', async () => {
+  const f = await openAccountMuxFixture();
+  await f.openAccessWithBaseline();
+  const restoration = accessRestorations();
+  const received = [];
+  f.browser.on('message', (message) => received.push(message.toString()));
+  f.publishAccount.mockRejectedValueOnce(
+    new DEntryAccountPublicationSourceDenied(),
+  );
+  const cancelled = f.takeUplink();
+  f.send(restoration.envelope, restoration.sources);
+  expect(await cancelled).toEqual({ type: 'cancel', streamId: 'access' });
+  f.send(restoration.envelope, restoration.sources);
+  f.send(accessRevocations().envelope);
+  const sibling = '{"type":"item","streamId":"sibling","value":"alive"}';
+  f.send({ streamId: 'sibling', frames: [sibling] });
+  await vi.waitFor(() =>
+    expect(received).toEqual(['{"type":"end","streamId":"access"}', sibling]),
+  );
+  expect(f.browser.readyState).toBe(WebSocket.OPEN);
+});
+
+function seatFrame(value) {
+  return {
+    frame: JSON.stringify({
+      type: 'item',
+      streamId: accountMuxSeatStream,
+      value,
+    }),
+  };
+}
+
+it.each(['lease busy', 'source withdrawn'])(
+  'drops old permission frames and reopens only after a protected release when opening fails (%s)',
+  async (failure) => {
+    const f = await openAccountMuxFixture();
+    const seats = once(f.browser, 'message');
+    f.send(seatFrame({ type: 'mux-seats', limit: accountMuxStreamLimit }));
+    await seats;
+    await f.openAccess();
+    const entered = deferred();
+    const release = deferred();
+    f.publishAccount.mockImplementationOnce(
+      async (_proof, _token, _signal, _write, _sharedAt, budget) => {
+        entered.resolve();
+        await release.promise;
+        if (failure === 'source withdrawn')
+          throw new DEntryAccountPublicationSourceDenied();
+        budget.start();
+        throw new DEntryAccountHostLeaseBusy();
+      },
+    );
+    if (failure === 'lease busy')
+      f.publishAccount.mockImplementationOnce(
+        async (_proof, _token, _signal, _write, _sharedAt, budget) => {
+          budget.start();
+          throw new DEntryAccountHostLeaseBusy();
+        },
+      );
+    const restoration = accessRestorations();
+    const received = [];
+    f.browser.on('message', (message) => received.push(message.toString()));
+    try {
+      const baseline = { streamId: 'access', frames: [f.baseline] };
+      f.send(baseline, restoration.sources.slice(0, 1));
+      await entered.promise;
+      f.send(restoration.envelope, restoration.sources);
+      f.send(accessRevocations().envelope);
+      await f.drainWorkerFrames();
+      const cancelled = f.takeUplink();
+      release.resolve();
+      expect(await cancelled).toEqual({ type: 'cancel', streamId: 'access' });
+      // The Worker may have put these on the wire before consuming the cancel.
+      f.send(restoration.envelope, restoration.sources);
+      f.send(accessRevocations().envelope);
+      const sibling = '{"type":"item","streamId":"sibling","value":"alive"}';
+      f.send({ streamId: 'sibling', frames: [sibling] });
+      await vi.waitFor(() => expect(received).toEqual([sibling]));
+      const reopened = f.takeUplink();
+      f.send(seatFrame({ type: 'stream-released', streamId: 'access' }));
+      expect(await reopened).toMatchObject({
+        type: 'open',
+        streamId: 'access',
+      });
+      f.send(baseline, restoration.sources.slice(0, 1));
+      f.send(restoration.envelope, restoration.sources);
+      await vi.waitFor(() =>
+        expect(received).toEqual([sibling, f.baseline, ...restoration.frames]),
+      );
+      expect(f.browser.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      release.resolve();
+    }
+  },
+);
+
+it('waits for the old seat release before forwarding a browser reopen with the same id', async () => {
+  const f = await openAccountMuxFixture();
+  const seats = once(f.browser, 'message');
+  f.send(seatFrame({ type: 'mux-seats', limit: accountMuxStreamLimit }));
+  await seats;
+  await f.openAccess();
+  await f.sendUplink({ type: 'cancel', streamId: 'access' });
+  f.browser.send(
+    JSON.stringify({
+      type: 'open',
+      streamId: 'access',
+      endpoint: 'remoteAccess/follow',
+      payload: { args: {} },
+    }),
+  );
+  // Flush the browser uplink before the Worker sends the old baseline.
+  await f.sendUplink({
+    type: 'open',
+    streamId: 'sibling',
+    endpoint: 'workspace/follow',
+    payload: { args: {} },
+  });
+  const received = [];
+  f.browser.on('message', (message) => received.push(message.toString()));
+  f.send({ frame: f.baseline });
+  f.send(accessRevocations().envelope);
+  f.send({ frame: '{"type":"end","streamId":"access"}' });
+  const reopened = f.takeUplink();
+  f.send(seatFrame({ type: 'stream-released', streamId: 'access' }));
+  expect(await reopened).toMatchObject({ type: 'open', streamId: 'access' });
+  f.send({ frame: f.baseline });
+  await vi.waitFor(() => expect(received).toEqual([f.baseline]));
+  expect(f.browser.readyState).toBe(WebSocket.OPEN);
+});
+
 it('drops the opening baseline and queued access deltas when their stream is cancelled before the write', async () => {
   const f = await openAccountMuxFixture();
   await f.openAccess();
@@ -1653,6 +2054,9 @@ it.each([
   'unknown',
   'before baseline',
   'revocation before baseline',
+  'ordinary batch before baseline',
+  'single delta before baseline',
+  'wrong opening stream ID',
   'cancelled before baseline',
   'mixed',
 ])(
@@ -1682,7 +2086,21 @@ it.each([
     const received = [];
     f.browser.on('message', (body) => received.push(body.toString()));
     const closed = once(f.browser, 'close');
-    f.send(restoration.envelope, restoration.sources);
+    if (scenario === 'single delta before baseline') {
+      f.send({ frame: restoration.frames[0] }, restoration.sources.slice(0, 1));
+    } else if (scenario === 'ordinary batch before baseline') {
+      f.send(
+        { streamId: 'access', frames: restoration.frames.slice(0, 2) },
+        restoration.sources.slice(0, 2),
+      );
+    } else if (scenario === 'wrong opening stream ID') {
+      f.send(
+        { streamId: 'other', frames: [f.baseline] },
+        restoration.sources.slice(0, 1),
+      );
+    } else {
+      f.send(restoration.envelope, restoration.sources);
+    }
     expect((await closed)[0]).toBe(1011);
     expect(received).toEqual([]);
     expect(f.publishAccount).toHaveBeenCalledTimes(

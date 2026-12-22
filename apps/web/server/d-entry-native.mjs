@@ -53,6 +53,7 @@ import {
   DEntryAccountPublicationSchema,
   DEntryAccountPublicationSourceDenied,
   DEntryAccountPublicationStale,
+  DEntryAccountPublicationUnavailable,
   publishDEntryAccountOutput,
   publishDEntryAccountSocketOutput,
 } from '@allrice/database';
@@ -122,6 +123,58 @@ function readAccountAccessBatch(frame) {
   )
     throw Error('D_ENTRY_PUBLICATION_SCOPE');
   return values;
+}
+
+function accountAccessItemKind(item) {
+  if (item?.type !== 'item') return;
+  const { value } = item;
+  if (
+    value?.type === 'baseline' &&
+    value.owner === false &&
+    Array.isArray(value.grants)
+  )
+    return 'opening';
+  const resource =
+    value?.type === 'upsert'
+      ? value.grant?.resource
+      : value?.type === 'remove'
+        ? value.resource
+        : undefined;
+  if (resource?.kind === 'global' || resource?.kind === 'session')
+    return 'delta';
+}
+
+function readAccountAccessDelivery(frame, firstItem) {
+  const batch = readAccountAccessBatch(frame);
+  if (batch) return { streamId: frame.streamId, batch, opening: false };
+  const kind = accountAccessItemKind(firstItem);
+  if (!kind) return;
+  const { streamId } = firstItem;
+  const opening = kind === 'opening';
+  const frames = frame.frames;
+  if (
+    typeof streamId !== 'string' ||
+    !streamId ||
+    streamId.length > 256 ||
+    frame.pin !== undefined ||
+    frame.type !== undefined ||
+    (frames === undefined
+      ? frame.streamId !== undefined || typeof frame.frame !== 'string'
+      : frame.frame !== undefined ||
+        frame.streamId !== streamId ||
+        !Array.isArray(frames) ||
+        frames.length > 64 ||
+        (opening && frames.length !== 1) ||
+        frames.slice(1).some((value) => {
+          const item = parseRemoteStreamServerMessage(value);
+          return (
+            item.streamId !== streamId ||
+            accountAccessItemKind(item) !== 'delta'
+          );
+        }))
+  )
+    throw Error('D_ENTRY_PUBLICATION_SCOPE');
+  return { streamId, opening };
 }
 
 const navigationRelays = new Map();
@@ -638,7 +691,7 @@ export function createDEntryNativeGateway({
             abort.signal,
             publicationStop.signal,
           ]);
-          const publishSocket = (proof, enqueue, streamTerminal) =>
+          const publishSocket = (proof, enqueue, streamTerminal, options) =>
             publishDEntryAccountSocketOutput(
               publish,
               proof,
@@ -646,6 +699,7 @@ export function createDEntryNativeGateway({
               publicationSignal,
               enqueue,
               streamTerminal,
+              options,
             );
           // Subscribe before Worker Upgrade can deliver its first frame.
           // History SQL checks must leave follow and revocation controls free.
@@ -774,44 +828,48 @@ export function createDEntryNativeGateway({
             if (publicationPeer && !binary && !revoked) {
               try {
                 frame = JSON.parse(message.toString());
-                const batch = readAccountAccessBatch(frame);
                 streamId =
                   frame.pin?.streamId ??
                   frame.streamId ??
                   frame.frame?.streamId;
-                let item;
+                let firstItem;
+                const firstFrame = frame.frame ?? frame.frames?.[0];
                 if (
-                  typeof frame.frame === 'string' &&
-                  frame.frame.startsWith('{')
+                  typeof firstFrame === 'string' &&
+                  firstFrame.startsWith('{')
                 ) {
                   try {
-                    item = JSON.parse(frame.frame);
+                    firstItem = JSON.parse(firstFrame);
                   } catch {
                     /* Opaque payload. */
                   }
                 }
-                streamId ??= item?.streamId;
-                const opening =
-                  item?.type === 'item' &&
-                  item.value?.type === 'baseline' &&
-                  item.value.owner === false &&
-                  Array.isArray(item.value.grants);
-                if (batch || opening) {
-                  const generation = sharedStreams.get(streamId);
-                  if (!generation && cancelledAccessStreams.has(streamId)) {
-                    if (opening) cancelledAccessStreams.set(streamId, true);
-                    if (cancelledAccessStreams.get(streamId)) return;
+                streamId ??= firstItem?.streamId;
+                const generation = sharedStreams.get(streamId);
+                const cancelled = cancelledAccessStreams.get(streamId);
+                const terminal =
+                  (firstItem?.type === 'error' || firstItem?.type === 'end') &&
+                  (generation?.endpoint === 'remoteAccess/follow' || cancelled);
+                const permission =
+                  readAccountAccessDelivery(frame, firstItem) ??
+                  (terminal
+                    ? { streamId: firstItem.streamId, terminal: true }
+                    : undefined);
+                if (permission) {
+                  if (permission.streamId !== streamId)
+                    throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                  if (generation?.reopening) return;
+                  if (!generation && cancelled) {
+                    if (permission.opening) cancelled.opening = true;
+                    if (cancelled.opening || permission.terminal) return;
                   }
                   if (
                     generation?.endpoint !== 'remoteAccess/follow' ||
-                    (opening &&
-                      (frame.streamId !== undefined ||
-                        frame.frames !== undefined ||
-                        frame.pin !== undefined))
+                    (permission.opening && generation.accessOpening)
                   )
                     throw Error('D_ENTRY_PUBLICATION_SCOPE');
-                  access = { generation, batch, opening, streamId };
-                  if (opening) generation.accessOpening = true;
+                  access = { ...permission, generation };
+                  if (permission.opening) generation.accessOpening = true;
                 }
               } catch (error) {
                 if (accountFrames.listenerCount('error'))
@@ -1063,6 +1121,17 @@ export function createDEntryNativeGateway({
                 deniedStreams.delete(deniedStreams.values().next().value);
               deniedStreams.add(streamId);
             }
+            function retireAccessStream(streamId, stream) {
+              if (stream?.endpoint !== 'remoteAccess/follow') return;
+              if (cancelledAccessStreams.size >= accountDownlinkMaxQueuedFrames)
+                cancelledAccessStreams.delete(
+                  cancelledAccessStreams.keys().next().value,
+                );
+              cancelledAccessStreams.set(streamId, {
+                opening: stream.accessOpening || stream.reopening,
+                awaitingRelease: managedSeats,
+              });
+            }
             function trackSharedStream(message) {
               try {
                 const frame = parseRemoteStreamClientMessage(
@@ -1074,32 +1143,31 @@ export function createDEntryNativeGateway({
                     sharedStreams.size < accountMuxStreamLimit &&
                     sharedAccountStreams.has(frame.endpoint)
                   ) {
-                    cancelledAccessStreams.delete(frame.streamId);
+                    const reopening =
+                      frame.endpoint === 'remoteAccess/follow' &&
+                      managedSeats &&
+                      cancelledAccessStreams.get(frame.streamId)
+                        ?.awaitingRelease === true;
                     sharedStreams.set(frame.streamId, {
                       open: message,
                       endpoint: frame.endpoint,
                       opened: false,
                       accessOpening: false,
                       accessOpened: false,
-                      reopening: false,
+                      reopening,
                       retried: false,
                     });
+                    if (reopening) {
+                      denyStream(frame.streamId);
+                      return false;
+                    }
+                    cancelledAccessStreams.delete(frame.streamId);
                   }
                 } else if (frame.type === 'cancel') {
-                  const stream = sharedStreams.get(frame.streamId);
-                  if (stream?.endpoint === 'remoteAccess/follow') {
-                    if (
-                      cancelledAccessStreams.size >=
-                      accountDownlinkMaxQueuedFrames
-                    )
-                      cancelledAccessStreams.delete(
-                        cancelledAccessStreams.keys().next().value,
-                      );
-                    cancelledAccessStreams.set(
-                      frame.streamId,
-                      stream.accessOpening,
-                    );
-                  }
+                  retireAccessStream(
+                    frame.streamId,
+                    sharedStreams.get(frame.streamId),
+                  );
                   sharedStreams.delete(frame.streamId);
                 }
               } catch {
@@ -1187,6 +1255,7 @@ export function createDEntryNativeGateway({
               const { streamId } = frame;
               if (deniedStreams.has(streamId)) return;
               denyStream(streamId);
+              retireAccessStream(streamId, sharedStreams.get(streamId));
               sharedStreams.delete(streamId);
               if (cancelWorker) cancelStream(streamId);
               // The terminal receipt contains no source bytes. It still
@@ -1266,8 +1335,12 @@ export function createDEntryNativeGateway({
                   !publicationPeer ||
                   isAccountRevocation(message, binary)
                 ) {
-                  if (to === worker && publicationPeer)
-                    trackSharedStream(message);
+                  if (
+                    to === worker &&
+                    publicationPeer &&
+                    trackSharedStream(message) === false
+                  )
+                    continue;
                   await send(message);
                   continue;
                 }
@@ -1286,6 +1359,18 @@ export function createDEntryNativeGateway({
                     (proof.portalExpiresAt === undefined
                       ? undefined
                       : String(proof.portalExpiresAt))
+                )
+                  throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                const currentAccess = () =>
+                  !access ||
+                  (sharedStreams.get(access.streamId) === access.generation &&
+                    !access.generation.reopening &&
+                    !deniedStreams.has(access.streamId));
+                if (!currentAccess()) continue;
+                if (
+                  access &&
+                  !access.opening &&
+                  !access.generation.accessOpened
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
                 if (delivered.type === 'follow-publication-terminal') {
@@ -1319,12 +1404,6 @@ export function createDEntryNativeGateway({
                   await finishStream(terminal, proof, send, false);
                   continue;
                 }
-                const currentAccess = () =>
-                  !access ||
-                  sharedStreams.get(access.streamId) === access.generation;
-                if (!currentAccess()) continue;
-                if (access?.batch && !access.generation.accessOpened)
-                  throw Error('D_ENTRY_PUBLICATION_SCOPE');
                 const streamId = access?.batch
                   ? access.streamId
                   : delivered.streamId;
@@ -1445,9 +1524,6 @@ export function createDEntryNativeGateway({
                 const control = !proof.sources.length
                   ? frameLog.seatControl
                   : undefined;
-                const reopening =
-                  control?.type === 'stream-released' &&
-                  sharedStreams.get(control.streamId);
                 if (isolatedStreamId && deniedStreams.has(isolatedStreamId))
                   continue;
                 // Legacy single-frame terminals can still be queued behind a
@@ -1483,12 +1559,19 @@ export function createDEntryNativeGateway({
                     throw Error('D_ENTRY_PUBLICATION_CLOSED');
                   if (globalThis.performance.now() >= deadline)
                     throw new FollowPinExpired();
-                  if (
-                    reopening?.reopening &&
-                    sharedStreams.get(control.streamId) === reopening
-                  ) {
+                  const releasing = control?.type === 'stream-released';
+                  const reopening =
+                    releasing && sharedStreams.get(control.streamId);
+                  if (releasing) {
+                    const cancelled = cancelledAccessStreams.get(
+                      control.streamId,
+                    );
+                    if (cancelled) cancelled.awaitingRelease = false;
+                  }
+                  if (reopening?.reopening) {
                     reopening.reopening = false;
                     deniedStreams.delete(control.streamId);
+                    cancelledAccessStreams.delete(control.streamId);
                     // The protected seat acknowledgement proves the previous
                     // Worker stream ended. Keep the browser's logical seat.
                     sent = new Promise((resolve, reject) =>
@@ -1512,6 +1595,11 @@ export function createDEntryNativeGateway({
                   // A browser can receive this baseline and cancel its stream
                   // before the publication transaction returns.
                   if (access?.opening) access.generation.accessOpened = true;
+                  if (
+                    control?.type === 'mux-seats' &&
+                    control.limit === accountMuxStreamLimit
+                  )
+                    managedSeats = true;
                   void sent.catch(() => {});
                 };
                 try {
@@ -1537,7 +1625,13 @@ export function createDEntryNativeGateway({
                         throw error;
                       },
                     );
-                  } else await publishSocket(proof, enqueue);
+                  } else
+                    await publishSocket(
+                      proof,
+                      enqueue,
+                      undefined,
+                      access && { isolate: true },
+                    );
                 } catch (error) {
                   if (sent === undefined && !currentAccess()) continue;
                   const sourceLost =
@@ -1549,6 +1643,8 @@ export function createDEntryNativeGateway({
                   const temporary =
                     error instanceof FollowPinExpired ||
                     error instanceof DEntryAccountHostLeaseBusy ||
+                    (access &&
+                      error instanceof DEntryAccountPublicationUnavailable) ||
                     (observationStale && proof.sources.length > 0);
                   if (
                     sent === undefined &&
@@ -1610,6 +1706,7 @@ export function createDEntryNativeGateway({
                       send,
                     );
                   }
+                  if (!currentAccess()) continue;
                   if (shared?.endpoint === '$events' && shared.opened) {
                     // The event consumer lives as long as the carrier.
                     continue;
@@ -1620,8 +1717,18 @@ export function createDEntryNativeGateway({
                     managedSeats &&
                     !shared.retried
                   ) {
-                    shared.reopening = true;
-                    shared.retried = true;
+                    const next =
+                      shared.endpoint === 'remoteAccess/follow'
+                        ? {
+                            ...shared,
+                            accessOpening: false,
+                            accessOpened: false,
+                          }
+                        : shared;
+                    next.reopening = true;
+                    next.retried = true;
+                    retireAccessStream(isolatedStreamId, shared);
+                    sharedStreams.set(isolatedStreamId, next);
                     denyStream(isolatedStreamId);
                     cancelStream(isolatedStreamId);
                     continue;
@@ -1651,11 +1758,6 @@ export function createDEntryNativeGateway({
                 frameLog.phase = 'browser-send';
                 await sent;
                 if (
-                  control?.type === 'mux-seats' &&
-                  control.limit === accountMuxStreamLimit
-                )
-                  managedSeats = true;
-                if (
                   accountFrame?.type === 'directory' &&
                   (!publishedDirectory ||
                     accountFrame.directory.revision >=
@@ -1665,8 +1767,10 @@ export function createDEntryNativeGateway({
                 if (shared && streamFrames) {
                   for (const item of streamFrames) {
                     if (item.type === 'item') shared.opened = true;
-                    else if (sharedStreams.get(isolatedStreamId) === shared)
+                    else if (sharedStreams.get(isolatedStreamId) === shared) {
+                      retireAccessStream(isolatedStreamId, shared);
                       sharedStreams.delete(isolatedStreamId);
+                    }
                   }
                 }
               }
