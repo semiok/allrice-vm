@@ -930,7 +930,7 @@ suite('4.1 single-document workbench entry', () => {
               kind: 'opening',
               ...coldContext,
               selection,
-              href: path + '/account?' + new URLSearchParams(selection),
+              href: path + '?' + new URLSearchParams(selection),
             },
           });
         }
@@ -962,7 +962,7 @@ suite('4.1 single-document workbench entry', () => {
         return route.fulfill({
           contentType: 'text/html; charset=utf-8',
           body:
-            url.pathname === path + '/account'
+            url.pathname === path && url.searchParams.get('mode') === 'draft'
               ? '<!doctype html><h1>员工工作台</h1>'
               : `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/entry.css"><div id="root"></div><script>window.resolveEntry=true;window.initiallyFailed=${failure === 'server'}</script><script type="module" src="/entry.js"></script>`,
         });
@@ -1005,7 +1005,10 @@ suite('4.1 single-document workbench entry', () => {
               },
         ]);
         release();
-        await page.waitForURL((url) => url.pathname === path + '/account');
+        await page.waitForURL(
+          (url) =>
+            url.pathname === path && url.searchParams.get('mode') === 'draft',
+        );
         expect(Object.fromEntries(new URL(page.url()).searchParams)).toEqual(
           coldSelection,
         );
@@ -1292,7 +1295,7 @@ suite('4.1 single-document workbench entry', () => {
           if (
             url.pathname === '/chatflow/4.0/account' ||
             (url.pathname === '/' &&
-              url.searchParams.has('threadId') &&
+              url.searchParams.get('mode') === 'draft' &&
               !url.searchParams.has('prepare'))
           ) {
             if (url.pathname === '/chatflow/4.0/account') {
