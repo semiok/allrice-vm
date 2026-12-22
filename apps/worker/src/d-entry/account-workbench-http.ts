@@ -1,7 +1,7 @@
 import { closeUpgradeTransports } from '../worker-shutdown.js';
 import { AsyncResource } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
-import { on } from 'node:events';
+import { addAbortListener, on } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
@@ -3105,7 +3105,17 @@ export function createDEntryAccountWorkbenchHandlers(
               streamId,
               ...(options?.activity && { activity: true }),
             });
+          const beforeEnqueue = new AbortController();
+          const cancel = () => beforeEnqueue.abort(delivery.reason);
+          using cancelBeforeEnqueue = addAbortListener(delivery, cancel);
+          if (delivery.aborted) cancel();
+          using publicationLink = createLinkedAbortSignal([
+            active,
+            beforeEnqueue.signal,
+          ]);
+          const publishing = publicationLink.signal;
           const enqueue = () => {
+            publishing.throwIfAborted();
             if (
               dependencies.owner() !== owner ||
               peers.get(scope.accountId) !== ws ||
@@ -3114,6 +3124,9 @@ export function createDEntryAccountWorkbenchHandlers(
               throw unavailable();
             if (pin && performance.now() >= pin.deadline)
               throw new FollowPublicationUnavailable('follow-pin-expired');
+            // A stream cancel can discard an unsent frame. Once it is
+            // enqueued, settle the guarded read under the mux lifetime.
+            cancelBeforeEnqueue[Symbol.dispose]();
             // Web measures the original Guest hold from its own claim ACK.
             sendStarted = performance.now();
             if (receipt) {
@@ -3155,7 +3168,7 @@ export function createDEntryAccountWorkbenchHandlers(
               'follow-pin-expired',
             );
             const expiring = AbortSignal.timeout(remaining);
-            const pinned = AbortSignal.any([delivery, expiring]);
+            const pinned = AbortSignal.any([publishing, expiring]);
             await publishAccount(proof, token, pinned, enqueue).catch(
               (error: unknown) => {
                 if (
@@ -3171,7 +3184,7 @@ export function createDEntryAccountWorkbenchHandlers(
             await publishAccount(
               proof,
               token,
-              delivery,
+              publishing,
               enqueue,
               options?.followTerminal ? true : undefined,
             );

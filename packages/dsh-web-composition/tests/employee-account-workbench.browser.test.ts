@@ -3445,6 +3445,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
           }
           let offerOfficialApi = true;
+          let holdDraftCatalog:
+            { received(): void; release: Promise<void> } | undefined;
           const modelSelection = {
             connectionId,
             openAiSolHigh: () => offerOfficialApi,
@@ -4640,6 +4642,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     contentType,
                     requestPhase,
                   );
+                if (
+                  operation === 'rpc' &&
+                  fields.endpoint === accountDraftModelCatalogEndpoint &&
+                  holdDraftCatalog
+                ) {
+                  const hold = holdDraftCatalog;
+                  holdDraftCatalog = undefined;
+                  hold.received();
+                  await whileFixtureOpen(hold.release);
+                  rpcSignal?.throwIfAborted();
+                }
                 if (
                   operation === 'rpc' &&
                   fields.endpoint === 'session/selectModel' &&
@@ -14054,25 +14067,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await taskForBrowserRpc.close();
           }
           phase = 'warm-idle-new-session';
-          const draftReads: { endpoint: string; status: number }[] = [];
-          const observeDraftReads = (response: PlaywrightResponse) => {
-            if (
-              response.url().startsWith(origin + '/api/v1/me/native-task-queue')
-            ) {
-              draftReads.push({
-                endpoint: 'prompt-receipt',
-                status: response.status(),
-              });
-            } else if (response.url() === teamRpcUrl) {
-              const request = response.request().postDataJSON();
-              if (request?.endpoint === accountDraftModelCatalogEndpoint)
-                draftReads.push({
-                  endpoint: accountDraftModelCatalogEndpoint,
-                  status: response.status(),
-                });
-            }
-          };
-          page.on('response', observeDraftReads);
           const measureDistribution =
             process.env.ALLRICE_RUN_IDLE_OPEN_SAMPLES === '1';
           const warmRoots = [...cohortRoots.values()];
@@ -14116,6 +14110,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           // Isolate the intentional stale-revision response on a fresh mux.
           const previousMux = fixtureMuxSignal;
           const previousMuxClosed = fixtureMuxClosed;
+          const previousStatusEmitter = emitNativeStatus;
           if (!previousMux || !previousMuxClosed)
             throw Error('Missing the account mux for the warm cohort');
           await page.goto(origin + idlePath, commit);
@@ -14153,28 +14148,71 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(fixtureMuxSignal).not.toBe(previousMux);
           expect(fixtureMuxSignal?.aborted).toBe(false);
           await expandComposerSidebar();
-          await page
-            .getByRole('button', { name: /和 产品策划 开新会话/ })
-            .click();
           const offDraft = localSessionDraft(page);
           const offSwitch = offDraft.getByRole('switch', {
             name: '当前会话的团队任务',
           });
-          expect(await offSwitch.count()).toBe(0);
           const offText = '请单独整理这份资料，保留每条记录的来源。';
-          await offDraft.getByRole('textbox').fill(offText);
           const offModel = offDraft.getByLabel('选择模型', { exact: true });
+          const catalogReplies = () =>
+            calls.filter(
+              ({ phase, method }) =>
+                phase === 'draft-model-revision' &&
+                method === accountDraftModelCatalogEndpoint,
+            );
+          const firstCatalog = Promise.withResolvers<void>();
+          const releaseCatalog = Promise.withResolvers<void>();
+          holdDraftCatalog = {
+            received: firstCatalog.resolve,
+            release: releaseCatalog.promise,
+          };
           try {
-            // Draft editability precedes the independent model catalog read.
-            // Check that the model is enabled once that read has settled.
+            await page
+              .getByRole('button', { name: /和 产品策划 开新会话/ })
+              .click();
+            expect(await offSwitch.count()).toBe(0);
+            await offDraft.getByRole('textbox').fill(offText);
+            await waitForAccountFixture(
+              'the first draft model catalog reply',
+              firstCatalog.promise,
+            );
+            expect(emitNativeStatus).toBeTypeOf('function');
+            expect(emitNativeStatus).not.toBe(previousStatusEmitter);
+            const invalidation = await page.evaluateHandle(() => {
+              const { promise, resolve } = Promise.withResolvers<void>();
+              const off = window.__ALLRICE_ACCOUNT_WORKBENCH__!
+                .subscribeDraftModelCatalog!(() => {
+                off();
+                resolve();
+              });
+              return { promise, off };
+            });
+            try {
+              // Native status invalidates a catalog while the first reply
+              // is still outstanding on this freshly admitted mux.
+              emitNativeStatus!(foreground.nativeSessionId, false);
+              await waitForAccountFixture(
+                'the native draft model catalog invalidation',
+                invalidation.evaluate(({ promise }) => promise),
+              );
+            } finally {
+              releaseCatalog.resolve();
+              await invalidation.evaluate(({ off }) => off()).catch(() => {});
+              await invalidation.dispose();
+            }
             const modelLoad = performance.now();
             await offDraft
               .getByTitle('正在加载模型…', { exact: true })
               .waitFor({ state: 'hidden' });
             await expect.poll(() => offModel.isEnabled()).toBe(true);
+            expect(catalogReplies().length).toBeGreaterThanOrEqual(2);
+            expect(catalogReplies().at(-1)).toMatchObject({
+              status: 200,
+              wireOk: true,
+            });
             console.info('A8 warm draft model catalog ready', {
               waitMs: Math.round(performance.now() - modelLoad),
-              draftReads,
+              catalogReplies: catalogReplies(),
             });
           } catch (error) {
             throw Error(
@@ -14183,12 +14221,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 formBusy: await offDraft
                   .locator('form')
                   .getAttribute('aria-busy'),
-                draftReads,
+                catalogReplies: catalogReplies(),
               }),
               { cause: error },
             );
           } finally {
-            page.off('response', observeDraftReads);
+            releaseCatalog.resolve();
+            holdDraftCatalog = undefined;
           }
           await offModel.click();
           await page

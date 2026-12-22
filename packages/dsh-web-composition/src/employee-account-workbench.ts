@@ -1121,7 +1121,9 @@ export function bindEmployeeAccountWorkbench(
           employeeInstanceId,
           'draft-model-catalog',
         );
-        if (fresh) catalog.clearResourceData('models');
+        // Clearing data leaves the in-flight query attached to its old key.
+        // Rotate the key so a refresh cannot join a read that may no longer commit.
+        if (fresh) catalog.evictResource('models');
         view.patch({
           modelsLoading: true,
           ...(changedAccount && { models: [], currentModel: undefined }),
@@ -1133,6 +1135,7 @@ export function bindEmployeeAccountWorkbench(
             staleTime: 1_500,
             async read(active) {
               const value = await lookup(target, active);
+              active.throwIfAborted();
               if (!value) catalog.clearResourceData('models');
               return value ?? { options: [], current: null };
             },

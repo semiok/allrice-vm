@@ -74,6 +74,7 @@ import {
   readDEntryAccountDirectory,
   readContentPrincipal,
   requireDEntryNativeIdentity,
+  waitForDEntryAccountRead,
   withDatabaseShortRead,
   withContentPrincipalReadSnapshot,
 } from '@allrice/database';
@@ -2498,6 +2499,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     const finishReconnect = deferred<void>();
     const parallelRunningPublished = deferred<void>();
     const parallelDetached = deferred<void>();
+    const controlCancelled = deferred<void>();
+    const controlStream = 'after-focused-withdrawal';
+    const controlStreamId = controlStream + '-1';
+    let drainCancelledControl = false;
     try {
       const { context, login, host, jobId, createRoot } =
         await accountResource(db);
@@ -3018,7 +3023,24 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         lifetime: signal,
         async openCarrier(...args) {
           accountCarrier = await openCarrier(...args);
-          return accountCarrier;
+          const carrier = accountCarrier;
+          return {
+            ...carrier,
+            mux: (socket) =>
+              carrier.mux({
+                ...socket,
+                incoming: (async function* () {
+                  for await (const frame of socket.incoming) {
+                    yield frame;
+                    if (
+                      frame.type === 'cancel' &&
+                      frame.streamId === controlStreamId
+                    )
+                      controlCancelled.resolve();
+                  }
+                })(),
+              }),
+          };
         },
         runtime: {
           service: {
@@ -3073,6 +3095,19 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               budget,
               streamTerminal,
             );
+          if (
+            drainCancelledControl &&
+            proof.sources.length === 1 &&
+            proof.sources[0]?.threadId === other.threadId
+          ) {
+            drainCancelledControl = false;
+            await publish();
+            // Hold the publication's return after enqueue and outside the
+            // database transaction until the browser cancels this stream.
+            await waitForDEntryAccountRead(controlCancelled.promise, active);
+            active.throwIfAborted();
+            return;
+          }
           const projectsModel = proof.sources.some(
             ({ modelSelectionRevision }) =>
               modelSelectionRevision !== undefined,
@@ -3817,13 +3852,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           { timeout: 5_000 },
         )
         .toEqual({ withdrawn: true, surviving: true });
-      const afterWithdrawal = observeControl('after-focused-withdrawal');
+      drainCancelledControl = true;
+      const afterWithdrawal = observeControl(controlStream);
       await expect
         .poll(() => afterWithdrawal.deltas)
         .toContainEqual({ ...ordinaryProjection, seq: 2 });
       expect(afterWithdrawal.baselines).toEqual([baseline]);
       expect(afterWithdrawal.failures).toEqual([]);
       await afterWithdrawal.snapshots.dispose();
+      expect(drainCancelledControl).toBe(false);
+      await expect
+        .poll(() => frames)
+        .toContainEqual({
+          type: 'item',
+          streamId: accountMuxSeatStream,
+          value: { type: 'stream-released', streamId: controlStreamId },
+        });
       expect(closeCodes).toEqual([]);
       // Restore only the fixture's previous grants. Lose the socket while
       // both next turns are live, then re-open against their stale checkpoints.
@@ -3891,6 +3935,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       publishWithdrawnChild.resolve();
       releaseWeb.resolve();
       afterFollowFailure.resolve();
+      controlCancelled.resolve();
       try {
         for (const close of cleanup.reverse()) await close();
       } finally {
