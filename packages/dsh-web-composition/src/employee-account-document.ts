@@ -60,8 +60,8 @@ export function startAccountDocument(
   window.addEventListener(
     'pagehide',
     () => {
-      retire();
       void entry.close();
+      retire();
     },
     { once: true },
   );

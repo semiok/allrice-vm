@@ -37,6 +37,64 @@ export function expectAccountSurfaceLight(page: Page) {
   );
 }
 
+export async function expectUncachedAccountSystem(
+  page: Page,
+  navigate: () => Promise<unknown>,
+  editor: Locator,
+  viewerId: string,
+) {
+  const pending = deferred();
+  const release = deferred();
+  const rpc = '**/api/v1/d-entry/account/rpc';
+  const hold = async (route: Route) => {
+    if (route.request().postDataJSON()?.endpoint === 'settings/describe') {
+      pending.resolve();
+      await release.promise;
+    }
+    await route.fallback();
+  };
+  const key = 'allrice:account-workbench-appearance:' + viewerId;
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.route(rpc, hold);
+  try {
+    await openBeforeAccountEntry(page, navigate, 'dark');
+    await waitForAccountFixture(
+      'initial Host appearance request',
+      pending.promise,
+      10_000,
+    );
+    await expectAccountPluginLoading(page, 'dark');
+    expect(
+      await page.evaluate(
+        (key) => ({
+          cached: localStorage.getItem(key),
+          source: document.documentElement.dataset.dsThemeSource,
+          scheme: document.documentElement.style.colorScheme,
+        }),
+        key,
+      ),
+    ).toEqual({ cached: null, source: 'system', scheme: 'dark' });
+  } finally {
+    release.resolve();
+    await page.unroute(rpc, hold);
+  }
+  await editor.waitFor();
+  await workbenchLoading(page).waitFor({ state: 'hidden' });
+  await page.waitForFunction(
+    (key) => localStorage.getItem(key) === 'system',
+    key,
+  );
+  for (const colorScheme of ['dark', 'light', 'dark', 'light'] as const) {
+    await page.emulateMedia({ colorScheme });
+    await page.waitForFunction(
+      (theme) =>
+        document.documentElement.style.colorScheme === theme &&
+        document.body.hasAttribute('data-ds-dark-theme') === (theme === 'dark'),
+      colorScheme,
+    );
+  }
+}
+
 export async function chooseAccountLightAppearance(page: Page) {
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.waitForFunction(() =>

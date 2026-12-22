@@ -3535,7 +3535,14 @@ export function bindEmployeeAccountWorkbench(
                     type === 'event' &&
                     (event.type === 'turn/start' || event.type === 'turn/end'),
                 )?.event;
-              if (boundary?.type === 'turn/start') return boundary.seq;
+              if (boundary?.type === 'turn/start') {
+                if (
+                  boundary.data.turn === 1 &&
+                  view.root.target.nativeSessionId === id
+                )
+                  taskQueue?.observeFirstTurnStop(view);
+                return boundary.seq;
+              }
               if (view.root.target.nativeSessionId !== id) return null;
             }),
           );

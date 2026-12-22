@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type {} from '@deepseek-ai/dsh-api-session-controller/client';
+import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client';
 import type {
   PropsRenderFactories,
   PropsRuntime,
@@ -15,7 +15,10 @@ import {
 } from 'react';
 import { NativeTaskQueueStatus } from '../../../apps/web/app/chatflow/4.0/native-task-queue-status';
 import { useNativeTaskQueue } from '../../../apps/web/lib/d-entry/use-native-task-queue';
-import type { EmployeeAccountSelection } from './employee-account-workbench';
+import type {
+  EmployeeAccountActiveRoot,
+  EmployeeAccountSelection,
+} from './employee-account-workbench';
 import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
 import {
   accountFirstPromptCheckingNoticeDelayMs,
@@ -100,6 +103,44 @@ export type SessionTaskQueueRefreshHandle = Readonly<{
   cancelEnqueueBurst(requestId: string): void;
 }>;
 
+function readNativeFirstPrompt(
+  eventSource: SessionBinding['eventSource'] | undefined,
+  requestId: string | undefined,
+) {
+  if (!requestId || !eventSource) return;
+  let received = false;
+  let turn: number | undefined;
+  for (const { event } of eventSource.getSnapshot().entries) {
+    if (received) {
+      if (event.type === 'turn/start') return 'received';
+      if (event.type === 'turn/end') {
+        if (turn !== undefined && event.data.turn !== turn) return 'received';
+        const { reason } = event.data;
+        if (reason.kind === 'error') return 'failed';
+        if (
+          turn === 1 &&
+          reason.kind === 'aborted' &&
+          reason.reason?.kind === 'user'
+        )
+          return 'stopped';
+        return 'received';
+      }
+    } else if (event.type === 'turn/start' || event.type === 'step/start') {
+      turn = event.data.turn;
+    } else if (event.type === 'turn/end') {
+      turn = undefined;
+    } else if (
+      event.type === 'user/message' &&
+      event.data.source.kind === 'user' &&
+      'rpcId' in event.data.source &&
+      event.data.source.rpcId === requestId
+    ) {
+      received = true;
+    }
+  }
+  if (received) return turn === 1 ? 'first-turn-open' : 'received';
+}
+
 /**
  * Silently converge user-cancelled queued prompts (`gateway/cancelled` /
  * `ENTRY_TASK_CANCELLED`) so DSH retires the optimistic submission echo and
@@ -120,6 +161,7 @@ export function bindCancelledQueuedPromptConvergence(
     tracker: AccountFirstPromptTracker;
     selection: EmployeeAccountSelection;
     queueReady?: WeakSet<AccountWorkbenchRoot>;
+    hasStoppedFirstTurn?(sessionId: string, requestId: string): boolean;
   },
   submissionObservers?: WeakMap<AbortSignal, SubmissionObserver>,
 ) {
@@ -200,7 +242,25 @@ export function bindCancelledQueuedPromptConvergence(
         view && view.root.target.nativeSessionId === sessionId
           ? view.root
           : undefined;
-      const previous = root && first?.tracker.read(root);
+      let previous = root && first?.tracker.read(root);
+      if (
+        first &&
+        view &&
+        root &&
+        sessionId &&
+        previous?.phase === 'checking' &&
+        first.hasStoppedFirstTurn?.(sessionId, previous.requestId)
+      ) {
+        // Stop hides the notice. An explicit new send can ask for the
+        // original receipt before the usual admission check runs.
+        const checking = signal
+          ? AbortSignal.any([signal, view.signal])
+          : view.signal;
+        await first.tracker.reconcile(root, checking);
+        if (checking.aborted || first.selection.getSnapshot() !== view)
+          return { kind: 'error', text: '当前会话的发送权限已变化。' };
+        previous = first.tracker.read(root);
+      }
       if (previous?.phase === 'sending' || previous?.phase === 'checking')
         return { kind: 'error', text: '正在核对首条消息，请稍候。' };
       const track =
@@ -398,10 +458,35 @@ export function bindEmployeeAccountTaskQueue(
   const queueReady = new WeakSet<AccountWorkbenchRoot>();
   const queueReadyListeners = new Set<() => void>();
   const submissionObservers = new WeakMap<AbortSignal, SubmissionObserver>();
+  const stopListeners = new Set<() => void>();
+  let stoppingFirstTurn: EmployeeAccountActiveRoot | undefined;
+  let stopTimer: ReturnType<typeof setTimeout> | undefined;
+  function publishStop(view?: EmployeeAccountActiveRoot) {
+    stoppingFirstTurn = view;
+    stopListeners.forEach((listener) => listener());
+  }
+  function subscribeStop(listener: () => void) {
+    stopListeners.add(listener);
+    return () => stopListeners.delete(listener);
+  }
+  ctx.effect(() => () => clearTimeout(stopTimer), 'first prompt Stop display');
   bindCancelledQueuedPromptConvergence(
     ctx,
     refreshers,
-    firstPrompt && { tracker: firstPrompt, selection, queueReady },
+    firstPrompt && {
+      tracker: firstPrompt,
+      selection,
+      queueReady,
+      hasStoppedFirstTurn(sessionId, requestId) {
+        const binding = ctx.sessions.binding(
+          sessionId as Parameters<typeof ctx.sessions.binding>[0],
+        );
+        return (
+          binding?.sessionId === sessionId &&
+          readNativeFirstPrompt(binding.eventSource, requestId) === 'stopped'
+        );
+      },
+    },
     submissionObservers,
   );
   const publishIdleQueue = bindEmployeeTurnContinuation(ctx, selection, (id) =>
@@ -483,30 +568,25 @@ export function bindEmployeeAccountTaskQueue(
     const requestId = localPrompt?.requestId ?? durablePrompt?.requestId;
     const receipt =
       durablePrompt?.requestId === requestId ? durablePrompt : undefined;
-    const eventSource = active && ctx.sessions.binding(sessionId)?.eventSource;
+    const binding = active && ctx.sessions.binding(sessionId);
+    const eventSource =
+      binding && binding.sessionId === sessionId
+        ? binding.eventSource
+        : undefined;
     const nativePrompt = useSyncExternalStore(
       eventSource ? (listener) => eventSource.subscribe(listener) : noSubscribe,
-      () => {
-        if (!requestId || !eventSource) return;
-        let received = false;
-        for (const { event } of eventSource.getSnapshot().entries) {
-          if (received) {
-            if (event.type === 'turn/start') break;
-            if (event.type === 'turn/end')
-              return event.data.reason.kind === 'error' ? 'failed' : 'received';
-          } else if (
-            event.type === 'user/message' &&
-            event.data.source.kind === 'user' &&
-            'rpcId' in event.data.source &&
-            event.data.source.rpcId === requestId
-          ) {
-            received = true;
-          }
-        }
-        return received ? 'received' : undefined;
-      },
+      () => readNativeFirstPrompt(eventSource, requestId),
     );
     const received = nativePrompt !== undefined;
+    const stopped = nativePrompt === 'stopped';
+    const stopRequested = useSyncExternalStore(
+      subscribeStop,
+      () => active !== null && stoppingFirstTurn === active,
+    );
+    // A Stop's queue receipt can overtake its journal event. Only an observed
+    // first-turn cancel request gets a brief wait for that terminal event.
+    const awaitingNativeEnd =
+      stopRequested && nativePrompt === 'first-turn-open';
     const phase = accountFirstPromptDisplayPhase(
       localPrompt ?? undefined,
       receipt,
@@ -519,7 +599,7 @@ export function bindEmployeeAccountTaskQueue(
       noticeAt: number | undefined;
     }>();
     useEffect(() => {
-      if (phase !== 'checking' || !requestId || !promptScope) return;
+      if (stopped || phase !== 'checking' || !requestId || !promptScope) return;
       const remaining =
         checkingNoticeAt === undefined
           ? accountFirstPromptCheckingNoticeDelayMs
@@ -533,7 +613,7 @@ export function bindEmployeeAccountTaskQueue(
           });
       }, remaining);
       return () => clearTimeout(timer);
-    }, [phase, requestId, promptScope, checkingNoticeAt]);
+    }, [stopped, phase, requestId, promptScope, checkingNoticeAt]);
     useEffect(() => {
       if (!active || !firstPrompt || !localPrompt || !received) return;
       if (localPrompt.phase !== 'failed')
@@ -677,6 +757,7 @@ export function bindEmployeeAccountTaskQueue(
     );
 
     const showChecking =
+      !stopped &&
       phase === 'checking' &&
       visibleCheck &&
       requestId === visibleCheck.requestId &&
@@ -685,7 +766,9 @@ export function bindEmployeeAccountTaskQueue(
       !visibleCheck.scope.aborted;
     const showFailure =
       (phase === 'rejected' && !received) ||
-      (nativePrompt !== 'failed' &&
+      (!stopped &&
+        !awaitingNativeEnd &&
+        nativePrompt !== 'failed' &&
         (phase === 'failed' ||
           (phase === 'checking' && receipt?.state === 'failed')));
     const showOptimisticPrompt =
@@ -809,6 +892,19 @@ export function bindEmployeeAccountTaskQueue(
     ),
   );
   return {
+    observeFirstTurnStop(view: EmployeeAccountActiveRoot) {
+      if (
+        view.signal.aborted ||
+        firstPrompt?.read(view.root)?.phase === 'failed'
+      )
+        return;
+      clearTimeout(stopTimer);
+      publishStop(view);
+      stopTimer = setTimeout(
+        () => publishStop(),
+        accountFirstPromptCheckingNoticeDelayMs,
+      );
+    },
     observeSubmission(
       signal: AbortSignal,
       begin: SubmissionObserver['begin'],

@@ -47,7 +47,7 @@ import {
   saveAccountDraftHandoff,
   type AccountDraftHandoffPointer,
 } from './account-draft-handoff';
-import { appendAccountBundle } from '../../../../packages/dsh-web-composition/src/employee-account-theme';
+import { appendAccountBundle } from '../../../../packages/dsh-web-composition/src/employee-account-bundle';
 import type { Session } from '../../app/chatflow/chatflow-types';
 import {
   employeeChoice,

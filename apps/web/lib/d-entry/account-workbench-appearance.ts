@@ -48,15 +48,16 @@ export async function readAccountWorkbenchAppearance(
 function projectAccountAppearance(
   viewerId: string,
   read: typeof accountWorkbenchAppearance,
+  appearance?: Appearance,
 ) {
-  const choice = read(viewerId);
-  if (!choice) return;
+  const choice = appearance ?? read(viewerId) ?? 'system';
   const dark =
     choice === 'dark' ||
     (choice === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.dataset.dsThemeSource = choice;
   document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
   document.body.toggleAttribute('data-ds-dark-theme', dark);
+  if (appearance) read(viewerId, appearance);
 }
 
 export function accountWorkbenchAppearanceMarkup(
@@ -65,22 +66,15 @@ export function accountWorkbenchAppearanceMarkup(
 ) {
   const viewer = JSON.stringify(viewerId).replaceAll('<', '\\u003c');
   const remembered = accountWorkbenchAppearance.toString();
-  const project = appearance
-    ? `(${remembered})(${viewer},${JSON.stringify(appearance)});`
-    : `(${projectAccountAppearance.toString()})(${viewer},${remembered});`;
-  const system =
-    appearance === 'system'
-      ? `document.body.toggleAttribute('data-ds-dark-theme', matchMedia('(prefers-color-scheme: dark)').matches);`
-      : '';
+  const project = `(${projectAccountAppearance.toString()})(${viewer},${remembered},${JSON.stringify(appearance)});`;
+  const source = appearance ?? 'system';
   // Match the native RC.4 palette before the presenter installs its tokens.
-  const canvas = `<style>:root{--ar-account-boot-bg:#fff}:root[data-ds-theme-source="dark"]{--ar-account-boot-bg:#141414}@media(prefers-color-scheme:dark){:root[data-ds-theme-source="system"]{--ar-account-boot-bg:#141414}}body{background-color:var(--dsw-alias-bg-base,var(--ar-account-boot-bg));--dsh-boot-bg:var(--ar-account-boot-bg)}</style>`;
+  const canvas = `<style>:root{--ar-account-boot-bg:#fff;color-scheme:light}:root[data-ds-theme-source="dark"]{--ar-account-boot-bg:#141414;color-scheme:dark}@media(prefers-color-scheme:dark){:root[data-ds-theme-source="system"]{--ar-account-boot-bg:#141414;color-scheme:dark}}body{background-color:var(--dsw-alias-bg-base,var(--ar-account-boot-bg));--dsh-boot-bg:var(--ar-account-boot-bg)}</style>`;
   return {
-    root: appearance ? ` data-ds-theme-source="${appearance}"` : '',
-    head: appearance
-      ? `<meta name="color-scheme" content="${appearance === 'system' ? 'light dark' : appearance}">`
-      : '',
+    root: ` data-ds-theme-source="${source}"`,
+    head: `<meta name="color-scheme" content="${source === 'system' ? 'light dark' : source}">`,
     body: appearance === 'dark' ? ' data-ds-dark-theme' : '',
-    beforeApp: `<script>${system}${project}</script>`,
+    beforeApp: `<script>${project}</script>`,
     canvas,
   };
 }

@@ -149,6 +149,7 @@ import {
   expectFailedAccountEntryModule,
   expectRenamedAccountSession,
   expectStableLightReload,
+  expectUncachedAccountSystem,
   renameAccountSessionFromConversation,
 } from './account-presentation.browser-cases';
 import { createBrowserArtifacts } from './browser-artifacts';
@@ -258,6 +259,12 @@ declare global {
       claim?: boolean;
     };
     __a6Observed?: {
+      toggleSidebar(): void;
+      settingsSlots(): {
+        shells: number;
+        launchers: number;
+        teardown: number[];
+      };
       selections: { threadId: string; at: number }[];
       setTheme(mode: 'light' | 'dark'): void;
       clearDraft(): void;
@@ -344,6 +351,74 @@ const suite =
     : describe.skip;
 
 suite('Account document presentation', () => {
+  it('paints system without storage and keeps confirmed appearance isolated per viewer', async () => {
+    const browser = await chromium.launch({
+      executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+    });
+    try {
+      const page = await browser.newPage();
+      const origin = 'http://account-appearance.test';
+      await page.route(origin + '/**', (route) => {
+        const url = new URL(route.request().url());
+        const choice = url.searchParams.get('appearance');
+        const theme = accountWorkbenchAppearanceMarkup(
+          choice === 'dark' || choice === 'light' ? choice : undefined,
+          url.searchParams.get('viewer') ?? 'fresh',
+        );
+        return route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: `<!doctype html><html${theme.root}><head>${theme.head}${theme.canvas}</head><body${theme.body}>${theme.beforeApp}</body></html>`,
+        });
+      });
+      async function verify(
+        os: 'light' | 'dark',
+        source: 'light' | 'dark' | 'system',
+        query = '',
+      ) {
+        await page.emulateMedia({ colorScheme: os });
+        await page.goto(origin + '/' + query);
+        const dark = (source === 'system' ? os : source) === 'dark';
+        expect(
+          await page.evaluate(() => ({
+            source: document.documentElement.dataset.dsThemeSource,
+            scheme: getComputedStyle(document.documentElement).colorScheme,
+            dark: document.body.hasAttribute('data-ds-dark-theme'),
+            canvas: getComputedStyle(document.body).backgroundColor,
+          })),
+        ).toEqual({
+          source,
+          scheme: dark ? 'dark' : 'light',
+          dark,
+          canvas: dark ? 'rgb(20, 20, 20)' : 'rgb(255, 255, 255)',
+        });
+      }
+      await verify('dark', 'system');
+      await verify('light', 'system');
+      expect(await page.evaluate(() => localStorage.length)).toBe(0);
+      await verify('dark', 'light', '?viewer=a&appearance=light');
+      await verify('light', 'dark', '?viewer=b&appearance=dark');
+      await verify('dark', 'light', '?viewer=a');
+      await verify('light', 'dark', '?viewer=b');
+      await verify('dark', 'system', '?viewer=c');
+      expect(
+        await page.evaluate(() => Object.entries(localStorage).sort()),
+      ).toEqual([
+        ['allrice:account-workbench-appearance:a', 'light'],
+        ['allrice:account-workbench-appearance:b', 'dark'],
+      ]);
+      await page.addInitScript(() => {
+        Object.defineProperty(window, 'localStorage', {
+          get() {
+            throw new DOMException('Storage blocked', 'SecurityError');
+          },
+        });
+      });
+      await verify('dark', 'system', '?viewer=a');
+    } finally {
+      await browser.close();
+    }
+  });
+
   it('paints the approved waiting illustration before native hydration in light and dark', async () => {
     const browser = await chromium.launch({
       executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
@@ -2493,6 +2568,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       (
         selectedScenario?:
           | 'cold-draft'
+          | 'appearance-no-storage'
+          | 'settings-lifetime'
           | 'composer-parity'
           | 'timeout'
           | 'background'
@@ -3907,6 +3984,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let benchmarkDocument: DEntryAccountDocument | undefined;
           let fixtureMuxSignal: AbortSignal | undefined;
           let fixtureMuxClosed: Promise<void> | undefined;
+          let setSettingsAccess:
+            ((allowed: boolean) => Promise<void>) | undefined;
+          const settingsAccessReady = Promise.withResolvers<void>();
           let recordBenchmarkReceipt:
             ((receipt: BrandMediaWorkspaceBootstrapResult) => void) | undefined;
           const accountDocument: DEntryAccountDocument = {
@@ -4144,6 +4224,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const ownedFrames = new PassThrough({ objectMode: true });
               const streams = new Set<string>();
               const eventStreams = new Set<string>();
+              const accessStreams = new Set<string>();
               const directoryWatchStreams = new Set<string>();
               const controlled = modelCarrier!.mux({
                 ...socket,
@@ -4201,6 +4282,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     if (frame.type === 'open') {
                       if (frame.endpoint === '$events')
                         eventStreams.add(frame.streamId);
+                      if (
+                        selectedScenario === 'settings-lifetime' &&
+                        frame.endpoint === 'remoteAccess/follow'
+                      )
+                        accessStreams.add(frame.streamId);
                       if (frame.endpoint === 'workspaceFiles/changes')
                         directoryWatchStreams.add(frame.streamId);
                       if (
@@ -4228,7 +4314,49 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   for await (const [bytes, binary] of replies) {
                     if (binary || !Buffer.isBuffer(bytes))
                       throw Error('Unexpected native frame');
-                    await send(bytes.toString('utf8'));
+                    const text = bytes.toString('utf8');
+                    if (accessStreams.size) {
+                      const frame = JSON.parse(text);
+                      if (
+                        accessStreams.has(frame.streamId) &&
+                        frame.type === 'item' &&
+                        frame.value?.type === 'baseline'
+                      ) {
+                        const grant = (allowed: boolean) => ({
+                          resource: { kind: 'global' },
+                          actions: [
+                            'settings/read',
+                            'settings/mutate',
+                            ...(allowed ? ['settings/describe'] : []),
+                          ],
+                        });
+                        setSettingsAccess = (allowed) =>
+                          Promise.resolve(
+                            send(
+                              JSON.stringify({
+                                ...frame,
+                                value: {
+                                  type: 'upsert',
+                                  grant: grant(allowed),
+                                },
+                              }),
+                            ),
+                          );
+                        await send(
+                          JSON.stringify({
+                            ...frame,
+                            value: {
+                              type: 'baseline',
+                              owner: false,
+                              grants: [grant(true)],
+                            },
+                          }),
+                        );
+                        settingsAccessReady.resolve();
+                        continue;
+                      }
+                    }
+                    await send(text);
                   }
                 };
                 await Promise.race([write(), read()]);
@@ -4444,7 +4572,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   await opened.json(),
                 );
                 const appearance =
-                  requestPhase === 'appearance-cold-resume'
+                  requestPhase === 'appearance-cold-resume' ||
+                  requestPhase === 'appearance-no-storage' ||
+                  requestPhase === 'cold-draft'
                     ? undefined
                     : await readAccountWorkbenchAppearance(
                         bootstrap.accountId,
@@ -5021,6 +5151,38 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             return;
           }
+          if (selectedScenario === 'appearance-no-storage') {
+            phase = 'appearance-no-storage';
+            await page.addInitScript(() => {
+              Object.defineProperty(window, 'localStorage', {
+                configurable: true,
+                get() {
+                  throw new DOMException('Storage blocked', 'SecurityError');
+                },
+              });
+            });
+            await page.emulateMedia({ colorScheme: 'dark' });
+            const root = directory.roots[0]!;
+            await expectAccountBootLoading(
+              page,
+              () => page.goto(origin, { waitUntil: 'commit' }),
+              editor(root),
+              'dark',
+              await createBrowserArtifacts(),
+            );
+            await waitForFocusedRoot(root);
+            expect(
+              await page.evaluate(() => ({
+                source: document.documentElement.dataset.dsThemeSource,
+                scheme: document.documentElement.style.colorScheme,
+                dark: document.body.hasAttribute('data-ds-dark-theme'),
+              })),
+            ).toEqual({ source: 'system', scheme: 'dark', dark: true });
+            await page.emulateMedia({ colorScheme: 'light' });
+            await expectAccountSurfaceLight(page);
+            expect(errors).toEqual([]);
+            return;
+          }
           if (selectedScenario === 'cold-draft') {
             phase = 'cold-draft';
             const query = new URLSearchParams({
@@ -5028,10 +5190,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               employeeInstanceId,
               mode: 'draft',
             });
-            await page.emulateMedia({ colorScheme: 'light' });
-            await page.goto(origin + '/?' + query);
             const draftEditor = localSessionDraft(page).getByRole('textbox');
-            await draftEditor.waitFor();
+            await expectUncachedAccountSystem(
+              page,
+              () => page.goto(origin + '/?' + query, { waitUntil: 'commit' }),
+              draftEditor,
+              viewerId,
+            );
             await expect.poll(() => browserEventFrames.length).toBe(1);
             const settings = page.getByRole('button', {
               name: '设置',
@@ -5118,6 +5283,93 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await page.getByText(/缓存命中\s+\d+%|\d+\s+tok\/s/).count(),
             ).toBe(0);
             expect(selectErrors).toEqual([]);
+            expect(errors).toEqual([]);
+            return;
+          }
+          if (selectedScenario === 'settings-lifetime') {
+            phase = 'settings-lifetime';
+            await page.goto(origin);
+            const first = directory.roots[0]!;
+            const other = directory.roots.find(
+              (root) => root.employeeInstanceId !== first.employeeInstanceId,
+            )!;
+            const trigger = page.locator('#chat-sidebar').getByRole('button', {
+              name: '设置',
+              exact: true,
+            });
+            const modal = page.locator('[data-shortcut-modal="settings"]');
+            const slots = () =>
+              page.evaluate(() => window.__a6Observed?.settingsSlots());
+            await waitForAccountFixture(
+              'native settings access baseline',
+              settingsAccessReady.promise,
+              10_000,
+            );
+            await trigger.waitFor();
+            await expect
+              .poll(slots)
+              .toEqual({ shells: 1, launchers: 1, teardown: [] });
+            await trigger.click();
+            await modal.waitFor();
+            await page.keyboard.press('Escape');
+            await modal.waitFor({ state: 'detached' });
+
+            for (const root of [other, first, other, first]) {
+              await clickSidebarSession(
+                root === first ? /产品策划.*个工作/ : /数据分析.*个工作/,
+                root.threadId,
+              );
+              await waitForFocusedRoot(root);
+            }
+            await page.evaluate(() => window.__a6Observed!.toggleSidebar());
+            await trigger.click();
+            await modal.waitFor();
+            await setSettingsAccess!(false);
+            await modal.waitFor({ state: 'detached' });
+            await trigger.waitFor({ state: 'detached' });
+            await expect
+              .poll(slots)
+              .toEqual({ shells: 0, launchers: 0, teardown: [0] });
+            await setSettingsAccess!(true);
+            await trigger.waitFor();
+            await expect
+              .poll(slots)
+              .toEqual({ shells: 1, launchers: 1, teardown: [0] });
+            await page.evaluate(() => window.__a6Observed!.toggleSidebar());
+            await trigger.click();
+            await modal.waitFor();
+
+            expect(
+              await page.evaluate(() => {
+                window.dispatchEvent(
+                  new PageTransitionEvent('pagehide', { persisted: true }),
+                );
+                return document.querySelectorAll(
+                  '[data-shortcut-modal="settings"]',
+                ).length;
+              }),
+            ).toBe(0);
+            await page.waitForFunction(
+              () => document.querySelector('#app')?.childElementCount === 0,
+            );
+            await Promise.all([
+              page.waitForEvent('load'),
+              page.evaluate(() =>
+                window.dispatchEvent(
+                  new PageTransitionEvent('pageshow', { persisted: true }),
+                ),
+              ),
+            ]);
+            await trigger.waitFor();
+            await expect
+              .poll(slots)
+              .toEqual({ shells: 1, launchers: 1, teardown: [] });
+            expect(await modal.count()).toBe(0);
+            expect(
+              consoleErrors.filter((message) =>
+                message.includes('disposed registration'),
+              ),
+            ).toEqual([]);
             expect(errors).toEqual([]);
             return;
           }
@@ -15022,6 +15274,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     );
 
     for (const [scenario, name] of [
+      [
+        'appearance-no-storage',
+        'keeps native system appearance when local storage is blocked',
+      ],
+      [
+        'settings-lifetime',
+        'unmounts native settings before revocation and pagehide, then restores one shell',
+      ],
       [
         'composer-parity',
         'aligns the new-session draft and admitted native composer across desktop and mobile',

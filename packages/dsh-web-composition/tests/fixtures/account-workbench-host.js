@@ -8,7 +8,7 @@ import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const require = createRequire(argv[1]);
-const { LlmAdapter, isAgentLoopRequest } = await import(
+const { LlmAdapter, isAgentLoopRequest, resolveRetryPolicy } = await import(
   pathToFileURL(require.resolve('@deepseek-ai/dsh-llm')).href
 );
 
@@ -44,6 +44,7 @@ export function apply(
     sidebarSchedules = false,
     teamLeadSession,
     keepaliveHistoryCount = 0,
+    firstPromptLifecycle = false,
   } = {},
 ) {
   const isolationRuns = new Map();
@@ -98,6 +99,16 @@ export function apply(
   });
 
   class FixtureModel extends LlmAdapter {
+    providerRetryPolicy(provider) {
+      // Exercise the native composer retry after a durable failed turn.
+      if (firstPromptLifecycle && provider === 'account-workbench-fixture')
+        return resolveRetryPolicy(
+          { mode: 'normal', maxRetries: 0 },
+          'first-prompt browser fixture',
+        );
+      return super.providerRetryPolicy(provider);
+    }
+
     async listModels(provider) {
       if (provider === 'openai-codex')
         return [
@@ -174,6 +185,55 @@ export function apply(
         lastMessage.content.some(
           (part) => part.type === 'text' && part.text === text,
         );
+      const hasFixturePrompt = (text) =>
+        request.messages.some(
+          (message) =>
+            message.role === 'user' &&
+            message.content.some(
+              (part) => part.type === 'text' && part.text === text,
+            ),
+        );
+      if (
+        firstPromptLifecycle &&
+        hasFixturePrompt('首条处理失败且原生终态延迟')
+      ) {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: {
+              code: 'HTTP_400',
+              status: 400,
+              message: '夹具原生首轮失败',
+            },
+          },
+        };
+        return;
+      }
+      if (firstPromptLifecycle && hasFixturePrompt('等待原生停止的流式首问')) {
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text: '首问已开始流式输出' };
+        await setTimeout(60_000, undefined, { signal });
+        const text = '首问已开始流式输出';
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+      if (firstPromptLifecycle && hasFixturePrompt('重试原生可恢复首问')) {
+        try {
+          await access(join(fixture, 'release-first-prompt-retry'));
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: { code: 'TIMEOUT', message: '夹具原生请求超时' },
+            },
+          };
+          return;
+        }
+      }
       const schedule = hasText('在当前会话创建定时任务验收卡片');
       if (schedule || hasText('把这一项委派给同事')) {
         const name = schedule ? 'schedule_create' : toolName;
@@ -379,6 +439,8 @@ export function apply(
           workspaceId: workspace.id,
           agentPreset: 'standard',
         });
+        if (firstPromptLifecycle)
+          employeeBySession.set(reference.sessionId, employee);
         const referenceTitle = 'A6 reference ' + employee.toUpperCase();
         await ctx.sessionController.rename({
           sessionId: reference.sessionId,
