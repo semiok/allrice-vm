@@ -18,7 +18,8 @@ import {
 import entryStyles from '../employee-entry-status.module.css';
 import { HEAD as bootstrapHead } from '../../../api/v1/d-entry/profile/bootstrap/route';
 import { GET as legacyAccount, HEAD as accountHead } from '../account/route';
-import { GET as presentedHost } from '../api/present.host/route';
+import { GET as legacyPresentedHost } from '../api/present.host/route';
+import { GET as presentedHost } from '../../../api/present.host/route';
 import { controlAccountWorkbench } from '../../../../lib/d-entry/account-workbench-http';
 import {
   accountWorkbenchEntryScript,
@@ -945,25 +946,29 @@ it.each([401, 403, 404, 410])(
   },
 );
 
-it('retains the authenticated headless native metadata response', async () => {
-  const original = new Request(
-    'https://allrice.test/chatflow/4.0/api/present.host',
-  );
-  const response = await presentedHost(original);
-  expect(authenticated).toHaveBeenCalledExactlyOnceWith(original);
-  expect(response.headers.get('cache-control')).toBe('private, no-store');
-  expect(await response.json()).toEqual({
-    name: 'AllRice',
-    available: false,
-    fileManager: null,
-  });
+it.each([
+  ['/api/present.host', presentedHost],
+  ['/chatflow/4.0/api/present.host', legacyPresentedHost],
+] as const)(
+  'requires authentication for headless metadata at %s',
+  async (path, route) => {
+    const original = new Request('https://allrice.test' + path);
+    const response = await route(original);
+    expect(authenticated).toHaveBeenCalledExactlyOnceWith(original);
+    expect(response.headers.get('cache-control')).toBe('private, no-store');
+    expect(await response.json()).toEqual({
+      name: 'AllRice',
+      available: false,
+      fileManager: null,
+    });
 
-  authenticated.mockRejectedValueOnce(
-    new DataAccessError('authentication_required'),
-  );
-  expect((await presentedHost(original)).status).toBe(401);
-  expect(requestAccount).not.toHaveBeenCalled();
-});
+    authenticated.mockRejectedValueOnce(
+      new DataAccessError('authentication_required'),
+    );
+    expect((await route(original)).status).toBe(401);
+    expect(requestAccount).not.toHaveBeenCalled();
+  },
+);
 
 it('redirects an external legacy account GET with its query before opening a Host', async () => {
   const response = await legacyAccount(request());
