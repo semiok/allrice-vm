@@ -1285,21 +1285,22 @@
 }
 
 .draftControls {
+  --ar-draft-control-gap: var(--ar-space-3);
   flex-wrap: wrap;
   justify-content: space-between;
   padding: var(--ar-space-1) var(--ar-space-2) var(--ar-space-2);
   container-type: inline-size;
 }
 
-.draftTools > label {
-  /* Match the second gap around the native permission and plan seat. */
-  margin-inline-start: var(--ar-space-3);
-}
-
 .draftTrailing {
   flex: none;
   max-inline-size: 100%;
   margin-inline-start: auto;
+}
+
+.draftTrailing [data-slot='workbench-select-trigger'] {
+  /* Match the native InputBar gap on each side of its activity slot. */
+  margin-inline-end: var(--ar-draft-control-gap);
 }
 
 .draftFrame .draftTrailing [data-slot='workbench-select-trigger'] {
@@ -1374,11 +1375,8 @@
 @container (width <= 560px) {
   .draftTools,
   .draftTrailing {
+    --ar-draft-control-gap: var(--ar-space-2);
     gap: var(--ar-space-2);
-  }
-
-  .draftTools > label {
-    margin-inline-start: var(--ar-space-2);
   }
 }
 
