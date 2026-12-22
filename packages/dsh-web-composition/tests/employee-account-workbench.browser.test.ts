@@ -14441,7 +14441,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               offText,
             );
             expect(await offSwitch.count()).toBe(0);
-            expect(await offModel.innerText()).toMatch(/OpenAI API.*High/);
+            expect(await offModel.innerText()).toMatch(/OpenAI API\s+High$/);
             expect(await savedEmployeeChoices()).toEqual(
               pickerBeforeExplicitSend,
             );
@@ -14670,7 +14670,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 : `Zero-history model catalog HTTP ${admitted.status()} ${await admitted.text()}`,
             ).toBe(true);
             await expect.poll(() => picker.isEnabled()).toBe(true);
-            expect(await picker.innerText()).toMatch(/GPT-6\.2 Sol.*High/);
+            expect(await picker.innerText()).toMatch(/GPT-6\.2 Sol.*?\s+High$/);
             const fields = admitted.request().postDataJSON();
             // Finish the model read before injecting a separate focus refresh.
             // Keep the guide unresolved and observe the genuine status reply.
@@ -14712,7 +14712,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               name: /GPT-6\.2 Sol.*OpenAI API/,
             });
             await authorized.click();
-            expect(await picker.innerText()).toMatch(/OpenAI API.*High/);
+            expect(await picker.innerText()).toMatch(/OpenAI API\s+High$/);
             await expect.poll(() => coldPackRead).toBe(true);
             expect(
               await catalogBox.getAttribute('data-guide-catalog-state'),
