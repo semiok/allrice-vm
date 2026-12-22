@@ -126,6 +126,7 @@ import {
   type DisclosureKind,
 } from './account-capabilities/tool-disclosure.js';
 import { projectOfflineAccountHistory } from './account-capabilities/history-projection.js';
+import { emptyMemoryDigest as checkedEmptyMemoryDigest } from './account-capabilities/memory-frames.js';
 import {
   accountTeamResultMeta,
   accountTeamToolHistory,
@@ -1694,7 +1695,7 @@ it.each(['delegated', 'checked ordinary deliverable'] as const)(
             phase: 'assistant',
             anchor,
             disclosurePolicy: accountDisclosurePolicy,
-            modelMemoryDigest: emptyMemoryDigest,
+            modelMemoryDigest: checkedEmptyMemoryDigest,
             currentMaterialHistory: { sessionId: session.id, history: [] },
           });
         }
