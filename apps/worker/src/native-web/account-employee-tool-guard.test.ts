@@ -125,6 +125,7 @@ import {
   readAccountToolDisclosure,
   type DisclosureKind,
 } from './account-capabilities/tool-disclosure.js';
+import { projectOfflineAccountHistory } from './account-capabilities/history-projection.js';
 import {
   accountTeamResultMeta,
   accountTeamToolHistory,
@@ -1612,153 +1613,202 @@ async function managedFixture(
   };
 }
 
-it('keeps the native reminder visible on a delegated turn and suppresses only committed in-context skill loads', async () => {
-  const h = await managedFixture('read-only', undefined, undefined, true);
-  try {
-    const { session } = h.agent;
-    let turn = 1;
-    session.append('turn/start', { turn });
-    const messages: GenerateOptions['messages'] = [];
-    let step = 0;
-    const load = async (context = messages, skillName = h.skill.name) => {
-      const invocation = new AbortController().signal;
-      const request: GenerateOptions = {
-        provider: 'fixture',
-        model: 'fixture',
-        sessionId: h.agent.id,
-        messages: [...context],
-        signal: invocation,
-      };
-      const projected = await h.installed.prepareTeamModelRequest!(request);
-      const { request: outbound } = await h.installed.prepareSkillHistory(
-        projected?.request ?? request,
-        invocation,
-      );
-      h.installed.observeSkillLoadContext(outbound, invocation);
-      const callId = ToolCallId(randomUUID());
-      const name = 'skill';
-      const args = { name: skillName };
-      const assistant = createAssistantMessage({
-        source: { provider: 'fixture', model: 'fixture' },
-        content: [
-          {
-            type: 'tool-call',
-            id: callId,
-            name,
-            arguments: JSON.stringify(args),
-          },
-        ],
-      });
-      session.append(
-        'assistant/message',
-        { message: assistant, turn, step: ++step, stream: [] },
-        { surfaceOp: 'append' },
-      );
-      const { seq } = session.append('tool/call', {
-        turn,
-        step,
-        callId,
-        name,
-        arguments: JSON.stringify(args),
-      });
-      const result = await executeNativeTool(h.ctx.tools, {
-        agent: h.agent,
-        name,
-        callId,
-        arguments: args,
-        signal: invocation,
-      });
-      const message = createToolResultMessage({
-        callId,
-        content: result.content,
-        isError: result.isError,
-      });
-      session.append(
-        'tool/result',
-        { turn, step, message },
-        { surfaceOp: 'append', sourceEventSeqs: [seq] },
-      );
-      messages.push(assistant, message, ...(result.additionalContexts ?? []));
-      return { result, outbound };
-    };
-    for (let attempt = 1; attempt <= 4; attempt++)
-      expect(
-        (await load(messages, 'missing-skill-' + attempt)).result,
-      ).toMatchObject({
-        isError: true,
-      });
-    const first = (await load()).result;
-    expect(first, JSON.stringify(first)).toMatchObject({ isError: false });
-    for (let count = 2; count <= 6; count++) {
-      h.invalidateSkillCatalog();
-      const { result, outbound } = await load();
-      if (count === 4)
-        expect(outbound.messages).toContainEqual(
-          expect.objectContaining({
-            source: expect.objectContaining({
-              kind: 'repeat-tool-reminder',
-              summary: 'skill × 3',
-            }),
-          }),
+it.each(['delegated', 'checked ordinary deliverable'] as const)(
+  'keeps native reminders and suppresses committed in-context skill loads for a %s turn',
+  async (scenario) => {
+    const h = await managedFixture('read-only', undefined, undefined, true);
+    try {
+      const { session } = h.agent;
+      const checked = scenario === 'checked ordinary deliverable';
+      let turn = 1;
+      session.append('turn/start', { turn });
+      const messages: GenerateOptions['messages'] = [];
+      if (checked) {
+        const user = createUserMessage({
+          source: { kind: 'user' },
+          content: [
+            {
+              type: 'text',
+              text: encodeEmployeeFileMention({
+                threadId: h.binding.threadId,
+                label: '冒烟测试.docx',
+                pin: {
+                  kind: 'deliverable',
+                  objectId: randomUUID(),
+                  checksum: 'sha256:' + 'a'.repeat(64),
+                },
+              }),
+            },
+          ],
+        });
+        session.append('user/message', user, { surfaceOp: 'append' });
+        messages.push(user);
+      }
+      let step = 0;
+      const load = async (context = messages, skillName = h.skill.name) => {
+        const invocation = new AbortController().signal;
+        const request: GenerateOptions = {
+          provider: 'fixture',
+          model: 'fixture',
+          sessionId: h.agent.id,
+          messages: [...context],
+          signal: invocation,
+        };
+        const projected = await h.installed.prepareTeamModelRequest!(request);
+        const candidate = projected?.request ?? request;
+        const reconciled = checked
+          ? (
+              await projectOfflineAccountHistory({
+                original: request,
+                request: candidate,
+                events: session.snapshotEvents(),
+                acceptsMemory: true,
+                join: joinContextSections,
+                signal: invocation,
+              })
+            ).request
+          : candidate;
+        const { request: outbound } = await h.installed.prepareSkillHistory(
+          reconciled,
+          invocation,
         );
-      expect(result).toMatchObject({
+        h.installed.observeSkillLoadContext(outbound, invocation);
+        const callId = ToolCallId(randomUUID());
+        const name = 'skill';
+        const args = { name: skillName };
+        const assistant = createAssistantMessage({
+          source: { provider: 'fixture', model: 'fixture' },
+          content: [
+            {
+              type: 'tool-call',
+              id: callId,
+              name,
+              arguments: JSON.stringify(args),
+            },
+          ],
+        });
+        step++;
+        if (checked) {
+          const anchor = session.append('step/start', { turn, step }).seq;
+          appendPluginRecord(session, accountHistoryRecord, {
+            phase: 'assistant',
+            anchor,
+            disclosurePolicy: accountDisclosurePolicy,
+            modelMemoryDigest: emptyMemoryDigest,
+            currentMaterialHistory: { sessionId: session.id, history: [] },
+          });
+        }
+        session.append(
+          'assistant/message',
+          { message: assistant, turn, step, stream: [] },
+          { surfaceOp: 'append' },
+        );
+        const { seq } = session.append('tool/call', {
+          turn,
+          step,
+          callId,
+          name,
+          arguments: JSON.stringify(args),
+        });
+        const result = await executeNativeTool(h.ctx.tools, {
+          agent: h.agent,
+          name,
+          callId,
+          arguments: args,
+          signal: invocation,
+        });
+        const message = createToolResultMessage({
+          callId,
+          content: result.content,
+          isError: result.isError,
+        });
+        session.append(
+          'tool/result',
+          { turn, step, message },
+          { surfaceOp: 'append', sourceEventSeqs: [seq] },
+        );
+        messages.push(assistant, message, ...(result.additionalContexts ?? []));
+        return { result, outbound };
+      };
+      for (let attempt = 1; attempt <= 4; attempt++)
+        expect(
+          (await load(messages, 'missing-skill-' + attempt)).result,
+        ).toMatchObject({
+          isError: true,
+        });
+      const first = (await load()).result;
+      expect(first, JSON.stringify(first)).toMatchObject({ isError: false });
+      for (let count = 2; count <= 6; count++) {
+        h.invalidateSkillCatalog();
+        const { result, outbound } = await load();
+        if (count === 4)
+          expect(outbound.messages).toContainEqual(
+            expect.objectContaining({
+              source: expect.objectContaining({
+                kind: 'repeat-tool-reminder',
+                summary: 'skill × 3',
+              }),
+            }),
+          );
+        expect(result).toMatchObject({
+          isError: true,
+          error: { info: { code: 'SKILL_ALREADY_LOADED' } },
+        });
+        expect(result.content).toEqual([
+          {
+            type: 'text',
+            text: '该技能已在当前上下文中且版本未变，请直接推进任务，勿重复加载。',
+          },
+        ]);
+      }
+      expect(h.agent.cancel).not.toHaveBeenCalled();
+      // An orphaned result is insufficient, as is a retained ID with replaced bytes.
+      expect(
+        (await load(messages.filter(({ role }) => role === 'tool'))).result,
+      ).toMatchObject({ isError: false });
+      const pruned = messages.map((message) =>
+        message.role === 'tool'
+          ? { ...message, content: [{ type: 'text' as const, text: 'Pruned' }] }
+          : message,
+      );
+      expect((await load(pruned)).result).toMatchObject({ isError: false });
+      for (let index = 0; index < 4; index++)
+        expect((await load([])).result).toMatchObject({ isError: false });
+      h.changeSkillVersion();
+      expect((await load()).result).toMatchObject({ isError: false });
+      session.append('compaction/end', {
+        compactionId: CompactionId(randomUUID()),
+        turn,
+      });
+      expect((await load()).result).toMatchObject({
         isError: true,
         error: { info: { code: 'SKILL_ALREADY_LOADED' } },
       });
-      expect(result.content).toEqual([
-        {
-          type: 'text',
-          text: '该技能已在当前上下文中且版本未变，请直接推进任务，勿重复加载。',
-        },
-      ]);
+      session.append('turn/end', { turn, reason: { kind: 'completed' } });
+      session.append('turn/start', { turn: ++turn });
+      expect((await load()).result).toMatchObject({
+        error: { info: { code: 'SKILL_ALREADY_LOADED' } },
+      });
+      const notice = createUserMessage({
+        content: [{ type: 'text', text: '继续核对。' }],
+        source: { kind: 'user' },
+      });
+      session.append('user/message', notice, { surfaceOp: 'append' });
+      messages.push(notice);
+      expect((await load()).result).toMatchObject({
+        error: { info: { code: 'SKILL_ALREADY_LOADED' } },
+      });
+      expect(h.agent.cancel).not.toHaveBeenCalled();
+      h.disableSkill();
+      const revoked = (await load()).result;
+      expect(revoked).toMatchObject({ isError: true });
+      expect(JSON.stringify(revoked)).not.toContain('SKILL_ALREADY_LOADED');
+      expect(JSON.stringify(revoked)).not.toContain(h.skill.content);
+    } finally {
+      await h.close();
     }
-    expect(h.agent.cancel).not.toHaveBeenCalled();
-    // An orphaned result is insufficient, as is a retained ID with replaced bytes.
-    expect(
-      (await load(messages.filter(({ role }) => role === 'tool'))).result,
-    ).toMatchObject({ isError: false });
-    const pruned = messages.map((message) =>
-      message.role === 'tool'
-        ? { ...message, content: [{ type: 'text' as const, text: 'Pruned' }] }
-        : message,
-    );
-    expect((await load(pruned)).result).toMatchObject({ isError: false });
-    for (let index = 0; index < 4; index++)
-      expect((await load([])).result).toMatchObject({ isError: false });
-    h.changeSkillVersion();
-    expect((await load()).result).toMatchObject({ isError: false });
-    session.append('compaction/end', {
-      compactionId: CompactionId(randomUUID()),
-      turn,
-    });
-    expect((await load()).result).toMatchObject({
-      isError: true,
-      error: { info: { code: 'SKILL_ALREADY_LOADED' } },
-    });
-    session.append('turn/end', { turn, reason: { kind: 'completed' } });
-    session.append('turn/start', { turn: ++turn });
-    expect((await load()).result).toMatchObject({
-      error: { info: { code: 'SKILL_ALREADY_LOADED' } },
-    });
-    const notice = createUserMessage({
-      content: [{ type: 'text', text: '继续核对。' }],
-      source: { kind: 'user' },
-    });
-    session.append('user/message', notice, { surfaceOp: 'append' });
-    messages.push(notice);
-    expect((await load()).result).toMatchObject({
-      error: { info: { code: 'SKILL_ALREADY_LOADED' } },
-    });
-    expect(h.agent.cancel).not.toHaveBeenCalled();
-    h.disableSkill();
-    const revoked = (await load()).result;
-    expect(revoked).toMatchObject({ isError: true });
-    expect(JSON.stringify(revoked)).not.toContain('SKILL_ALREADY_LOADED');
-    expect(JSON.stringify(revoked)).not.toContain(h.skill.content);
-  } finally {
-    await h.close();
-  }
-});
+  },
+);
 
 it.each(['authority', 'post-execute'])(
   'loads the skill again after %s rejects its first result in the same assistant batch',
