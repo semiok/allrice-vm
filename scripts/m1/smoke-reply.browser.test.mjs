@@ -1,8 +1,11 @@
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { URLSearchParams } from 'node:url';
 import {
   beforeAll,
@@ -18,9 +21,11 @@ import {
   readSmokeReply,
   findSmokeCsvDelivery,
   downloadSmokeDelivery,
+  downloadSmokeDocx,
   isSmokeDeliveryDownload,
   validateSmokeCsvPng,
   decodeSmokeCsvPng,
+  verifySmokeDocx,
 } from './smoke-reply.mjs';
 import {
   openSmokeThread,
@@ -69,6 +74,43 @@ const tail = (turn, name) =>
   );
 const conversation = (rows) =>
   `<div data-conversation-content data-conversation-session="${nativeSessionId}">${rows}</div>`;
+
+async function docxFixture(defect) {
+  const root = await mkdtemp(join(tmpdir(), 'allrice-docx-fixture-'));
+  try {
+    await mkdir(join(root, '_rels'));
+    await mkdir(join(root, 'word'));
+    const parts = {
+      '[Content_Types].xml':
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+      '_rels/.rels':
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>',
+      'word/document.xml':
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>冒烟测试</w:t></w:r></w:p></w:body></w:document>',
+    };
+    if (defect === 'truncated-document')
+      parts['word/document.xml'] = parts['word/document.xml'].replace(
+        '</w:document>',
+        '',
+      );
+    if (defect === 'relationship-type')
+      parts['_rels/.rels'] = parts['_rels/.rels'].replace(
+        'http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument',
+        'https://example.invalid/officeDocument',
+      );
+    await Promise.all(
+      Object.entries(parts).map(([part, value]) =>
+        writeFile(join(root, part), value),
+      ),
+    );
+    execFileSync('zip', ['-q', 'sample.docx', ...Object.keys(parts)], {
+      cwd: root,
+    });
+    return await readFile(join(root, 'sample.docx'));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
 
 suite(
   '4.x smoke through native conversation controls and turn evidence',
@@ -257,6 +299,153 @@ suite(
       );
       expect((await read()).delivered).toBe(true);
     }, 30_000);
+
+    it.each(['reply-link', 'presented-file'])(
+      'downloads an authenticated real DOCX from the exact turn (%s)',
+      async (source) => {
+        const fileName = '冒烟测试.docx';
+        const objectId = id(4);
+        const bytes = await docxFixture();
+        const checksum =
+          'sha256:' + createHash('sha256').update(bytes).digest('hex');
+        let catalogSession = selection.threadId;
+        let catalogChecksum = checksum;
+        const formal = `/api/v1/files/${objectId}/download?name=${encodeURIComponent(fileName)}`;
+        const scoped = `/api/v1/d-entry/panels/${selection.employeeInstanceId}/deliverables/${objectId}/download?${new URLSearchParams(selection)}`;
+        const catalog = `/api/v1/d-entry/panels/${selection.employeeInstanceId}/deliverables?${new URLSearchParams({ ...selection, objectId })}`;
+        const requested = [];
+        const server = createServer((request, response) => {
+          if (request.url === '/')
+            return response
+              .writeHead(200, { 'Content-Type': 'text/html' })
+              .end('');
+          if (request.url === '/favicon.ico')
+            return response.writeHead(204).end();
+          requested.push(request.url);
+          if (!request.headers.cookie?.includes('smoke_auth=yes'))
+            return response.writeHead(401).end();
+          if (request.url === catalog)
+            return response
+              .writeHead(200, { 'Content-Type': 'application/json' })
+              .end(
+                JSON.stringify({
+                  files: [
+                    {
+                      objectId,
+                      origin: 'business-deliverable',
+                      sizeBytes: bytes.length,
+                      checksum: catalogChecksum,
+                      sources: [{ ...selection, sessionId: catalogSession }],
+                    },
+                  ],
+                }),
+              );
+          if (request.url !== (source === 'reply-link' ? formal : scoped))
+            return response.writeHead(404).end();
+          return response
+            .writeHead(200, {
+              'Content-Type':
+                'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+              'Content-Disposition':
+                "attachment; filename*=UTF-8''" + encodeURIComponent(fileName),
+            })
+            .end(bytes);
+        }).listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        const origin = 'http://127.0.0.1:' + server.address().port;
+        try {
+          await page.goto(origin);
+          await page
+            .context()
+            .addCookies([
+              { url: origin, name: 'smoke_auth', value: 'yes', httpOnly: true },
+            ]);
+          await page.setContent(
+            conversation(
+              user(1, 'old prompt') +
+                assistant(
+                  1,
+                  '<a href="/api/v1/files/' + id(5) + '/download">old.docx</a>',
+                ) +
+                user(2, prompt) +
+                done(2) +
+                (source === 'reply-link'
+                  ? assistant(
+                      2,
+                      `<a href="https://unrelated.invalid${formal}">outside.docx</a><a href="${formal}">${fileName}</a>`,
+                    )
+                  : assistant(2, '文档已生成') + tail(2, fileName)),
+            ) +
+              `<header aria-label="文件操作" hidden><span>${fileName}</span><button aria-label="下载"></button></header>`,
+          );
+          await page.evaluate(
+            ({ fileName, scoped }) => {
+              const { document } = globalThis;
+              const toolbar = document.querySelector('header');
+              document
+                .querySelector('[data-turn-tail="2"] button')
+                ?.addEventListener('click', () => {
+                  toolbar.hidden = false;
+                });
+              toolbar.querySelector('button').onclick = async () => {
+                const response = await fetch(scoped);
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(await response.blob());
+                link.download = fileName;
+                link.click();
+                URL.revokeObjectURL(link.href);
+              };
+            },
+            { fileName, scoped },
+          );
+          const transcript = page.locator(smokeConversation);
+          const observed = await transcript.evaluate(readSmokeReply, {
+            prompt,
+          });
+          await expect(
+            downloadSmokeDocx(page, transcript, origin, selection, observed),
+          ).resolves.toMatchObject({
+            source,
+            fileName,
+            sizeBytes: bytes.length,
+          });
+          expect(requested).toEqual([
+            ...(source === 'reply-link'
+              ? [catalog, formal]
+              : [scoped, catalog]),
+          ]);
+          catalogSession = id(5);
+          await expect(
+            downloadSmokeDocx(page, transcript, origin, selection, observed),
+          ).rejects.toThrow(
+            source === 'reply-link'
+              ? 'office_docx_delivery_missing'
+              : 'office_docx_delivery_unconfirmed',
+          );
+          catalogSession = selection.threadId;
+          catalogChecksum = 'sha256:' + '0'.repeat(64);
+          await expect(
+            downloadSmokeDocx(page, transcript, origin, selection, observed),
+          ).rejects.toThrow('office_docx_delivery_unconfirmed');
+          await expect(
+            verifySmokeDocx(page, Buffer.from('PK fake docx')),
+          ).rejects.toThrow('office_docx_not_zip');
+          await expect(
+            verifySmokeDocx(page, bytes.subarray(0, -32)),
+          ).rejects.toThrow();
+          await expect(
+            verifySmokeDocx(page, await docxFixture('truncated-document')),
+          ).rejects.toThrow('office_docx_invalid_ooxml');
+          await expect(
+            verifySmokeDocx(page, await docxFixture('relationship-type')),
+          ).rejects.toThrow('office_docx_invalid_ooxml');
+        } finally {
+          server.close();
+          await once(server, 'close');
+        }
+      },
+      30_000,
+    );
 
     it('downloads from the PNG toolbar when both preview download buttons are visible', async () => {
       const origin = 'https://smoke-files.invalid';

@@ -72,8 +72,8 @@ export function accountWorkbenchAppearanceMarkup(
     appearance === 'system'
       ? `document.body.toggleAttribute('data-ds-dark-theme', matchMedia('(prefers-color-scheme: dark)').matches);`
       : '';
-  // Match rc.2's boot canvas until its original presenter installs tokens.
-  const canvas = `<style>:root{--ar-account-boot-bg:#fff}:root[data-ds-theme-source="dark"]{--ar-account-boot-bg:#151517}@media(prefers-color-scheme:dark){:root[data-ds-theme-source="system"]{--ar-account-boot-bg:#151517}}body{background-color:var(--dsw-alias-bg-base,var(--ar-account-boot-bg));--dsh-boot-bg:var(--ar-account-boot-bg)}</style>`;
+  // Match the native RC.4 palette before the presenter installs its tokens.
+  const canvas = `<style>:root{--ar-account-boot-bg:#fff}:root[data-ds-theme-source="dark"]{--ar-account-boot-bg:#141414}@media(prefers-color-scheme:dark){:root[data-ds-theme-source="system"]{--ar-account-boot-bg:#141414}}body{background-color:var(--dsw-alias-bg-base,var(--ar-account-boot-bg));--dsh-boot-bg:var(--ar-account-boot-bg)}</style>`;
   return {
     root: appearance ? ` data-ds-theme-source="${appearance}"` : '',
     head: appearance

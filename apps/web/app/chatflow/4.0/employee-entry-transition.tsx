@@ -14,11 +14,13 @@ import {
   accountStartupTarget,
   accountFirstEntryResult,
   accountPreparationResult,
+  UuidSchema,
   type AccountStartupSelection,
 } from '@allrice/contracts';
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
 import { clearAccountDraftHandoff } from '../../../lib/d-entry/account-draft-handoff';
 import {
+  broadcastAuthEpoch,
   createAuthAuthoritySourceId,
   subscribeAuthEpoch,
 } from '../../../lib/d-entry/auth-authority-broadcast';
@@ -39,6 +41,7 @@ const subscribeToPortal = () => () => {};
 const browserHasPortal = () =>
   typeof document !== 'undefined' && !!document.body;
 const serverHasPortal = () => false;
+const entryAuthSourceId = createAuthAuthoritySourceId();
 
 type EntryClientTimingPhase =
   | 'first-prepare-start'
@@ -138,7 +141,7 @@ function useAccountEntryLifetime(
       if (clearLoginView) flushSync(clearLoginView);
     };
     subscribeAuthEpoch({
-      sourceId: createAuthAuthoritySourceId(),
+      sourceId: entryAuthSourceId,
       signal: controller.signal,
       onAuthEpochChanged() {
         const cleared = clearAccountDraftHandoff();
@@ -170,6 +173,67 @@ function useAccountEntryLifetime(
 
 const accountEntryPath = '/chatflow/4.0';
 
+function useEntryLogout(
+  authority: { current: AbortController | null },
+  knownSessionId?: string,
+) {
+  const inFlight = useRef(false);
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+  return {
+    pending,
+    failed,
+    async run() {
+      const signal = authority.current?.signal;
+      if (!signal || signal.aborted || inFlight.current) return;
+      inFlight.current = true;
+      setPending(true);
+      setFailed(false);
+      try {
+        let sessionId = knownSessionId;
+        let revoked = false;
+        if (!sessionId) {
+          const current = await fetch('/api/v1/auth/session', {
+            credentials: 'same-origin',
+            cache: 'no-store',
+            signal,
+          });
+          if (current.status !== 401) {
+            if (!current.ok) throw Error('Login check failed');
+            sessionId = UuidSchema.parse(
+              (await current.json()).context?.sessionId,
+            );
+          }
+        }
+        if (sessionId) {
+          const response = await fetch('/api/v1/auth/logout', {
+            method: 'POST',
+            credentials: 'same-origin',
+            redirect: 'error',
+            headers: { 'x-allrice-expected-session-id': sessionId },
+            signal,
+          });
+          if (response.status !== 204 && response.status !== 401)
+            throw Error('Logout failed');
+          revoked = response.status === 204;
+        }
+        signal.throwIfAborted();
+        await clearAccountDraftHandoff();
+        signal.throwIfAborted();
+        if (revoked) broadcastAuthEpoch('logout', entryAuthSourceId);
+        window.location.replace(
+          '/login?' + new URLSearchParams({ next: accountEntryPath }),
+        );
+      } catch {
+        if (!signal.aborted) setFailed(true);
+      } finally {
+        inFlight.current = false;
+        if (!signal.aborted) setPending(false);
+      }
+    },
+  };
+}
+
 export function EmployeeAccountEntry({
   initiallyFailed = false,
 }: {
@@ -185,6 +249,7 @@ export function EmployeeAccountEntry({
     setFailure(undefined);
   }, []);
   const { authority } = useAccountEntryLifetime(undefined, clear);
+  const logout = useEntryLogout(authority);
 
   function retryFromEntry() {
     // Rediscover under the current login from the bare entry path. The next
@@ -262,7 +327,14 @@ export function EmployeeAccountEntry({
   }, [attempt, authority, initiallyFailed]);
 
   if (failure)
-    return <EntryStatus status={failure} settled retry={retryFromEntry} />;
+    return (
+      <EntryStatus
+        status={failure}
+        settled
+        retry={retryFromEntry}
+        logout={failure === 'failed' ? logout : undefined}
+      />
+    );
   if (view?.kind === 'first-employee') return <EmployeeFirstStart {...view} />;
 
   return (
@@ -315,6 +387,7 @@ export function EmployeeAccountOpening({
   const [retries, setRetries] = useState(0);
   const attempt = entryAttempt + retries;
   const { authority, warm, stop } = useAccountEntryLifetime(startupAssets);
+  const logout = useEntryLogout(authority, sessionId);
   useEffect(() => {
     const lifetime = authority.current;
     if (!lifetime || lifetime.signal.aborted) return;
@@ -441,6 +514,7 @@ export function EmployeeAccountOpening({
       <EntryStatus
         status={failed ? 'failed' : 'opening'}
         settled={failed}
+        logout={failed ? logout : undefined}
         retry={
           onRetry ??
           (() => {

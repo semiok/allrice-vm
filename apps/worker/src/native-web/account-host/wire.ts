@@ -18,7 +18,7 @@ export const inboxFacts = z.strictObject({
   cursor: z.number().int().nonnegative(),
   observedCursor: z.number().int().nonnegative(),
   terminal: DEntryTaskTerminalOutcomeSchema.nullable(),
-  terminalTurn: z.int().nonnegative().optional(),
+  terminalTurn: z.int().nonnegative().nullable().optional(),
 });
 const reverseWriteArgs = z.strictObject({
   id: nativeId,

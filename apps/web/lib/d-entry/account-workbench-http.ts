@@ -1627,42 +1627,40 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       ).finally(() => {
         assetsMs = Math.max(0, Math.round(performance.now() - assetsStartedAt));
       }),
-      'threadId' in selection
-        ? readAccountWorkbenchAppearance(bootstrap.accountId, async (rpc) => {
-            const upstream = await requestAccountWorkbench(
-              { ...input, signal: appearanceSignal },
-              'rpc',
-              { ...rpc, workspaceId: selection.workspaceId },
-              { allowAuthorityRejection: true },
-            );
-            if (!upstream.ok) {
-              void upstream.body?.cancel().catch(() => {});
-              if (accountRenewal(upstream))
-                throw new AccountAppearanceDocumentLost();
-              if (upstream.status === 401)
-                throw new DataAccessError('authentication_required');
-              if ([403, 404, 410].includes(upstream.status))
-                throw new DataAccessError('authorization_denied');
-              return;
-            }
-            return readDEntryWorkerJson(upstream, (reply) => reply);
-          })
-            .catch((error: unknown) => {
-              input.signal.throwIfAborted();
-              if (
-                accountDocumentCanWait(error) ||
-                error instanceof DEntryDependencyUnavailable
-              )
-                return undefined;
-              throw error;
-            })
-            .finally(() => {
-              appearanceMs = Math.max(
-                0,
-                Math.round(performance.now() - appearanceStartedAt),
-              );
-            })
-        : undefined,
+      readAccountWorkbenchAppearance(bootstrap.accountId, async (rpc) => {
+        const upstream = await requestAccountWorkbench(
+          { ...input, signal: appearanceSignal },
+          'rpc',
+          { ...rpc, workspaceId: selection.workspaceId },
+          { allowAuthorityRejection: true },
+        );
+        if (!upstream.ok) {
+          void upstream.body?.cancel().catch(() => {});
+          if (accountRenewal(upstream))
+            throw new AccountAppearanceDocumentLost();
+          if (upstream.status === 401)
+            throw new DataAccessError('authentication_required');
+          if ([403, 404, 410].includes(upstream.status))
+            throw new DataAccessError('authorization_denied');
+          return;
+        }
+        return readDEntryWorkerJson(upstream, (reply) => reply);
+      })
+        .catch((error: unknown) => {
+          input.signal.throwIfAborted();
+          if (
+            accountDocumentCanWait(error) ||
+            error instanceof DEntryDependencyUnavailable
+          )
+            return undefined;
+          throw error;
+        })
+        .finally(() => {
+          appearanceMs = Math.max(
+            0,
+            Math.round(performance.now() - appearanceStartedAt),
+          );
+        }),
     ]).catch((error: unknown) => {
       if (error instanceof AccountAppearanceDocumentLost) return undefined;
       throw error;

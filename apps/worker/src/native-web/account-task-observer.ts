@@ -16,6 +16,7 @@ import type {
 } from './account-capabilities/native-proof.js';
 import {
   sameDEntryAccountHost,
+  UuidSchema,
   type DEntryTaskTerminalOutcome,
 } from '@allrice/contracts';
 
@@ -27,7 +28,7 @@ type ReadInbox = (
   messageId: string;
   cursor: number;
   terminal: DEntryTaskTerminalOutcome | null;
-  terminalTurn?: number;
+  terminalTurn?: number | null;
   coldReminder?: true;
   interruptedSteers?: InterruptedSteerReceipt[];
 } | null>;
@@ -135,6 +136,12 @@ export function createAccountTaskObserver(input: {
       task.vmId === input.host.vmId &&
       (attempt.generation !== input.host.generation ||
         sameDEntryAccountHost(input.host, { ...task, ...attempt }));
+    const dispatchScopeId =
+      task.source === 'delegation'
+        ? UuidSchema.safeParse(task.input.nativeDispatchScopeId).data
+        : task.source === 'prompt' && attempt.operation === 'dispatch'
+          ? attempt.attemptId
+          : undefined;
     const steers =
       input.requeueInterruptedSteers && task.source === 'prompt'
         ? readAdmittedSteers(task.input).map(
@@ -149,11 +156,7 @@ export function createAccountTaskObserver(input: {
       ? {
           cursor: attempt.cursor,
           ...(steers.length && { steers }),
-          ...(attempt.operation === 'dispatch' &&
-            (task.source === 'prompt' ||
-              task.input.nativeDispatchScopeId === attempt.attemptId) && {
-              dispatchScopeId: attempt.attemptId,
-            }),
+          ...(dispatchScopeId && { dispatchScopeId }),
         }
       : undefined;
     const wanted: NativeInboxLookup = {

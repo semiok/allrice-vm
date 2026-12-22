@@ -124,6 +124,14 @@ export function EmployeeSidebar({
     ctx.layout.panelInfo.subscribe,
     ctx.layout.panelInfo.getSnapshot,
   );
+  const hasSchedules = () =>
+    ctx.slots
+      .entries('main')
+      .some(({ options }) => options.key === 'schedules');
+  const schedulesReady = useSyncExternalStore(
+    (listener) => ctx.slots.subscribe('main', listener),
+    hasSchedules,
+  );
   const compact = useSyncExternalStore(
     subscribeCompact,
     compactSnapshot,
@@ -258,11 +266,16 @@ export function EmployeeSidebar({
               }
         }
         onOpenArchive={management?.openArchive ?? port.openArchive}
-        onOpenAutomations={() => {
-          ctx.layout.selectPanel(
-            'schedules' as Parameters<typeof ctx.layout.selectPanel>[0],
-          );
-        }}
+        onOpenAutomations={
+          schedulesReady
+            ? () => {
+                if (hasSchedules())
+                  ctx.layout.selectPanel(
+                    'schedules' as Parameters<typeof ctx.layout.selectPanel>[0],
+                  );
+              }
+            : undefined
+        }
         automationsActive={panel.activePanelId === 'schedules'}
         onOpenVocationalSkills={openManagement}
         onPrefetchVocationalSkills={port.prefetchVocationalSkills}

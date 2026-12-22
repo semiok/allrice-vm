@@ -97,6 +97,7 @@ export async function activatePendingAccountRecovery(
   message: UserMessage,
   flush: () => Promise<boolean>,
   signal: AbortSignal,
+  onWake?: () => void,
 ) {
   if (
     agent.status !== 'idle' ||
@@ -110,6 +111,7 @@ export async function activatePendingAccountRecovery(
   const original = agent.inbox.nextTurn[0]!;
   if (!agent.inbox.remove(original.id))
     throw Error('D_ENTRY_ACCOUNT_NATIVE_RESUME_UNCONFIRMED');
+  onWake?.();
   agent.followup(original);
   const moved = agent.session
     .snapshotEvents()

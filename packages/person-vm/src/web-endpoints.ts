@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, rename, rm } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
@@ -370,14 +370,149 @@ async function reserve(port: number, signal: AbortSignal) {
   }
 }
 
-/** Allocate the physical pool only for a new sandbox. A stopped pool can
- * reassign slots after the previous VM process and its owners have exited. */
+type ReservedPort = Awaited<ReturnType<typeof reserve>>;
+
+async function probe(port: number, signal: AbortSignal) {
+  try {
+    return await reserve(port, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error;
+  }
+}
+
+async function reserveNewPort(excluded: Set<number>, signal: AbortSignal) {
+  // Leave the OS's ephemeral pool available to outbound connections.
+  const first = randomInt(24_000, 49_000);
+  for (let attempt = 0; attempt < 128; attempt++) {
+    const candidate = 24_000 + ((first - 24_000 + attempt) % 25_000);
+    if (excluded.has(candidate)) continue;
+    const handle = await probe(candidate, signal);
+    if (handle) return handle;
+  }
+  // Preserve allocation when a host's preferred range is saturated.
+  for (let attempt = 0; attempt < 32; attempt++) {
+    const handle = await reserve(0, signal);
+    if (!excluded.has(handle.port)) return handle;
+    await handle.close();
+  }
+  return invalid();
+}
+
+async function withPortReservations<T>(
+  use: (reserved: ReservedPort[]) => Promise<T>,
+) {
+  const reserved: ReservedPort[] = [];
+  let operation: PromiseSettledResult<T>;
+  try {
+    operation = { status: 'fulfilled', value: await use(reserved) };
+  } catch (reason) {
+    operation = { status: 'rejected', reason };
+  }
+  const results = await Promise.allSettled(
+    reserved.map((item) => item.close()),
+  );
+  const failures = results.flatMap((result) =>
+    result.status === 'rejected' ? [result.reason] : [],
+  );
+  if (failures.length)
+    throw new PersonVmError('CLEANUP_INCOMPLETE', {
+      cause: new AggregateError([
+        ...(operation.status === 'rejected' ? [operation.reason] : []),
+        ...failures,
+      ]),
+    });
+  if (operation.status === 'rejected') throw operation.reason;
+  return operation.value;
+}
+
+type StoppedWebPorts = {
+  name: string;
+  inspect(): Promise<unknown>;
+  rebind(
+    removals: readonly number[],
+    additions: readonly WebPort[],
+  ): Promise<void>;
+};
+
+async function reconcileStoppedPorts(
+  prior: SlotManifest,
+  sandbox: StoppedWebPorts,
+  signal: AbortSignal,
+): Promise<SlotManifest> {
+  const inspection = (await sandbox.inspect()) as WebEndpointInspection;
+  if (
+    inspection?.name !== sandbox.name ||
+    !['Stopped', 'Created', 'Crashed'].includes(inspection.status ?? '')
+  )
+    invalid();
+  const registered = readWebEndpointConfig(inspection.config, prior.slots);
+  const byGuest = new Map(registered.map((slot) => [slot.guestPort, slot]));
+  const guests = new Set(prior.slots.map(({ guestPort }) => guestPort));
+  if (registered.some(({ guestPort }) => !guests.has(guestPort))) invalid();
+  return withPortReservations(async (reserved) => {
+    const excluded = new Set([
+      ...registered.map(({ hostPort }) => hostPort),
+      ...prior.slots.map(({ hostPort }) => hostPort),
+    ]);
+    const removals: number[] = [];
+    const additions: WebPort[] = [];
+    const slots: WebPort[] = [];
+    for (const { guestPort } of prior.slots) {
+      const current = byGuest.get(guestPort);
+      const healthy = current && (await probe(current.hostPort, signal));
+      if (healthy) {
+        reserved.push(healthy);
+        slots.push(current);
+      } else {
+        const replacement = await reserveNewPort(excluded, signal);
+        reserved.push(replacement);
+        excluded.add(replacement.port);
+        if (current) removals.push(current.hostPort);
+        const slot = { hostPort: replacement.port, guestPort };
+        additions.push(slot);
+        slots.push(slot);
+      }
+    }
+    signal.throwIfAborted();
+    if (additions.length) {
+      await sandbox.rebind(removals, additions);
+      assertWebEndpointInspection(
+        await sandbox.inspect(),
+        sandbox.name,
+        { slots, endpoints: [] },
+        false,
+      );
+    }
+    const hosts = new Map(
+      slots.map(({ hostPort, guestPort }) => [guestPort, hostPort]),
+    );
+    if (
+      prior.slots.every(
+        ({ hostPort, guestPort }) => hosts.get(guestPort) === hostPort,
+      )
+    )
+      return prior;
+    // The desired sandbox config is authoritative on the next attempt if the
+    // process exits after modify but before the replacement receipt is durable.
+    return {
+      ...prior,
+      slots,
+      endpoints: prior.endpoints.map((entry) => ({
+        ...entry,
+        hostPort: hosts.get(entry.guestPort)!,
+      })),
+    };
+  });
+}
+
+/** Reconcile published host ports and reassign employees only while stopped. */
 export async function prepareWebEndpoints(input: {
   directory: string;
   binding: PersonVmBinding;
   roster: PersonVmWebRoster;
   state: 'absent' | 'stopped' | 'running' | 'unknown';
   employeePortSlots?: number;
+  stoppedSandbox?: StoppedWebPorts;
   signal: AbortSignal;
 }): Promise<PersonVmWebEndpointReceipt> {
   input.signal.throwIfAborted();
@@ -396,19 +531,23 @@ export async function prepareWebEndpoints(input: {
   const converting = input.state === 'stopped' && prior?.version === 1;
   if (input.state !== 'absent' && !converting) {
     if (!prior) throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
-    if (prior.digest === roster.digest) return receipt(input.binding, prior);
-    if (input.state !== 'stopped' || prior.version !== 2)
+    const checked =
+      input.state === 'stopped' &&
+      prior.version === 2 &&
+      prior.upgrade !== 'pending' &&
+      input.stoppedSandbox
+        ? await reconcileStoppedPorts(prior, input.stoppedSandbox, input.signal)
+        : prior;
+    if (checked.digest === roster.digest && checked === prior)
+      return receipt(input.binding, prior);
+    if (input.state !== 'stopped' || checked.version !== 2)
       throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
-    const next = assignStoppedRoster(prior, roster);
+    const next = assignStoppedRoster(checked, roster);
     input.signal.throwIfAborted();
     await write(input.directory, next);
     return receipt(input.binding, next);
   }
-  const reserved: Awaited<ReturnType<typeof reserve>>[] = [];
-  let prepared: PersonVmWebEndpointReceipt | undefined;
-  let failed = false,
-    failure: unknown;
-  try {
+  return withPortReservations(async (reserved) => {
     const count =
       input.employeePortSlots ??
       readPlatformPersonVmConfiguration().employeePortSlots;
@@ -422,11 +561,20 @@ export async function prepareWebEndpoints(input: {
       throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
     const slots: WebPort[] = [];
     const previousSlots = prior?.version === 2 ? prior.slots : prior?.endpoints;
+    const excluded = new Set(
+      previousSlots?.flatMap(({ hostPort, guestPort }) => [
+        hostPort,
+        guestPort,
+      ]),
+    );
     for (let index = 0; index < count; index++) {
       input.signal.throwIfAborted();
       const previous = previousSlots?.[index];
-      const handle = await reserve(previous?.hostPort ?? 0, input.signal);
+      const handle = previous
+        ? await reserve(previous.hostPort, input.signal)
+        : await reserveNewPort(excluded, input.signal);
       reserved.push(handle);
+      excluded.add(handle.port);
       slots.push({
         hostPort: port(handle.port),
         guestPort: previous?.guestPort ?? handle.port,
@@ -449,26 +597,8 @@ export async function prepareWebEndpoints(input: {
     );
     await write(input.directory, value);
     input.signal.throwIfAborted();
-    prepared = receipt(input.binding, value);
-  } catch (error) {
-    failed = true;
-    failure = error;
-  }
-  const results = await Promise.allSettled(
-    reserved.map((handle) => handle.close()),
-  );
-  const closeFailures = results.flatMap((result) =>
-    result.status === 'rejected' ? [result.reason] : [],
-  );
-  if (closeFailures.length)
-    throw new PersonVmError('CLEANUP_INCOMPLETE', {
-      cause: new AggregateError([
-        ...(failed ? [failure] : []),
-        ...closeFailures,
-      ]),
-    });
-  if (failed) throw failure;
-  return prepared!;
+    return receipt(input.binding, value);
+  });
 }
 
 function assignStoppedRoster(
@@ -503,6 +633,58 @@ function assignStoppedRoster(
   };
 }
 
+type WebEndpointInspection = {
+  name?: string;
+  status?: string;
+  config?: unknown;
+  active_config?: unknown;
+};
+
+function readWebEndpointConfig(config: unknown, slots?: readonly WebPort[]) {
+  const network = (
+    config as {
+      network?: {
+        ports?: unknown;
+        policy?: { default_ingress?: unknown; rules?: unknown };
+      };
+    } | null
+  )?.network;
+  const ports = network?.ports;
+  if (!Array.isArray(ports)) invalid();
+  const actual = ports.map((entry) => {
+    if (entry?.host_bind !== '127.0.0.1' || entry.protocol !== 'tcp') invalid();
+    return {
+      hostPort: port(entry.host_port),
+      guestPort: port(entry.guest_port),
+    };
+  });
+  checkPorts(actual);
+  if (slots) {
+    const policy = network?.policy;
+    if (policy?.default_ingress !== 'deny' || !Array.isArray(policy.rules))
+      invalid();
+    const ingress = policy.rules
+      .filter((rule) => rule?.direction !== 'egress')
+      .map((rule) => {
+        if (
+          rule?.action !== 'allow' ||
+          rule.direction !== 'ingress' ||
+          rule.destination?.cidr !== '127.0.0.1/32' ||
+          JSON.stringify(rule.protocols) !== '["tcp"]' ||
+          !Array.isArray(rule.ports) ||
+          rule.ports.length !== 1 ||
+          rule.ports[0]?.start !== rule.ports[0]?.end
+        )
+          invalid();
+        return port(rule.ports[0].start);
+      })
+      .sort((a, b) => a - b);
+    const allowed = slots.map((slot) => slot.guestPort).sort((a, b) => a - b);
+    if (JSON.stringify(ingress) !== JSON.stringify(allowed)) invalid();
+  }
+  return actual;
+}
+
 /** Public v0.7.16 inspect flattens SandboxSpec; pending_changes does not cover
  * ports. Compare the actual desired AND running config explicitly. */
 export function assertWebEndpointInspection(
@@ -511,69 +693,22 @@ export function assertWebEndpointInspection(
   expected: Pick<PersonVmWebEndpointReceipt, 'slots' | 'endpoints'>,
   running: boolean,
 ) {
-  const result = value as {
-    name?: string;
-    status?: string;
-    config?: unknown;
-    active_config?: unknown;
-  };
+  const result = value as WebEndpointInspection;
   if (
     !result ||
     result.name !== expectedName ||
     (running && result.status !== 'Running')
   )
     invalid();
-  const wanted = (expected.slots ?? expected.endpoints)
-    .map((entry) => `127.0.0.1:${entry.hostPort}:${entry.guestPort}:tcp`)
-    .sort();
+  const pairs = (ports: readonly WebPort[]) =>
+    ports
+      .map(({ hostPort, guestPort }) => `${hostPort}:${guestPort}`)
+      .sort()
+      .join(',');
+  const wanted = pairs(expected.slots ?? expected.endpoints);
   function compare(config: unknown) {
-    const network = (
-      config as {
-        network?: {
-          ports?: unknown;
-          policy?: { default_ingress?: unknown; rules?: unknown };
-        };
-      } | null
-    )?.network;
-    const ports = network?.ports;
-    if (!Array.isArray(ports)) invalid();
-    const actual = ports
-      .map(
-        (entry: {
-          host_bind: string;
-          host_port: number;
-          guest_port: number;
-          protocol: string;
-        }) =>
-          `${entry.host_bind}:${port(entry.host_port)}:${port(entry.guest_port)}:${entry.protocol}`,
-      )
-      .sort();
-    if (JSON.stringify(actual) !== JSON.stringify(wanted)) invalid();
-    if (expected.slots) {
-      const policy = network?.policy;
-      if (policy?.default_ingress !== 'deny' || !Array.isArray(policy.rules))
-        invalid();
-      const ingress = policy.rules
-        .filter((rule) => rule?.direction !== 'egress')
-        .map((rule) => {
-          if (
-            rule?.action !== 'allow' ||
-            rule.direction !== 'ingress' ||
-            rule.destination?.cidr !== '127.0.0.1/32' ||
-            JSON.stringify(rule.protocols) !== '["tcp"]' ||
-            !Array.isArray(rule.ports) ||
-            rule.ports.length !== 1 ||
-            rule.ports[0]?.start !== rule.ports[0]?.end
-          )
-            invalid();
-          return port(rule.ports[0].start);
-        })
-        .sort((a, b) => a - b);
-      const allowed = expected.slots
-        .map((slot) => slot.guestPort)
-        .sort((a, b) => a - b);
-      if (JSON.stringify(ingress) !== JSON.stringify(allowed)) invalid();
-    }
+    if (pairs(readWebEndpointConfig(config, expected.slots)) !== wanted)
+      invalid();
   }
   compare(result.config);
   if (running) compare(result.active_config);

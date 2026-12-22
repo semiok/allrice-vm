@@ -508,13 +508,16 @@ export function createAccountVocationalTools(
   };
   ctx.on(
     'agent/created',
-    async ({ agent, signal }) => {
+    async ({ agent, source, signal }) => {
       if (
         mountVocational &&
         catalog.size &&
-        !agent.session.header.parentSession
+        !agent.session.header.parentSession &&
+        source !== 'startup'
       ) {
-        // RC.4 captures the first native ToolStep before prompt assembly.
+        // A fresh Agent is announced before the Worker commits its A1 root.
+        // First-prompt preparation mounts its tools after that commit. Restore
+        // existing roots here before RC.4 captures their native ToolStep.
         const active = AbortSignal.any([lifetime, ...(signal ? [signal] : [])]);
         await refreshVocationalPolicy(
           vocationalRegistration,

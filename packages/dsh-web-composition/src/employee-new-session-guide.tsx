@@ -672,6 +672,13 @@ function NewSessionGuide({
     if (!sessionId || !current()) return;
     if (id === 'skills' || id === 'schedules') {
       setDetail(undefined);
+      if (
+        id === 'schedules' &&
+        !ctx.slots.entries('main').some(({ options }) => options.key === id)
+      ) {
+        setNotice('自动化任务正在加载，请稍后重试。');
+        return;
+      }
       ctx.layout.selectPanel(
         id === 'skills' ? vocationalSkillsPanel : ('schedules' as MainPanelId),
       );

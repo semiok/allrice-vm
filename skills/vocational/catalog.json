@@ -22,10 +22,10 @@
       "category": "文档办公",
       "tags": ["Word", "Excel", "PowerPoint", "PDF"],
       "tier": "builtin",
-      "version": "1.7.9",
+      "version": "1.7.10",
       "requiredToolRefs": [],
-      "sourceChecksum": "sha256:0adb52905d946bf2f57a2f7619c3fb2f46bac523c5e21efdc278644688d1cbf2",
-      "contentChecksum": "sha256:e28757f88f6035d4700a8ef014dc647735ac317c2c19a26c1004980a7497f4fe",
+      "sourceChecksum": "sha256:78a4a3c639c6d7115aa532cd8a24e383ef3f6fc88ce0144fe31c8d542bd6382c",
+      "contentChecksum": "sha256:bae9260163ac01ddaaa226f1b19c682d110ceeceb88785573cb9b64ed61bb69b",
       "resources": [
         {
           "path": "references/LICENSE.dsh",
@@ -76,10 +76,10 @@
       "category": "研究与证据",
       "tags": ["网页", "出处", "事实核对"],
       "tier": "builtin",
-      "version": "1.1.4",
+      "version": "1.1.5",
       "requiredToolRefs": [],
-      "sourceChecksum": "sha256:818ecee9aa321b41cdc61a3a1c277d5b746acdaa3e9e5cf2f764d090329622f1",
-      "contentChecksum": "sha256:72e1f6ec5f11e6729a2c18fa989ae84d1579e3f659d38ab9c28ce7987245179d",
+      "sourceChecksum": "sha256:80df7be00f6b59e56f2581a329a599c736c9b408fe1efb27e0741ad3207bfc53",
+      "contentChecksum": "sha256:a0eb7d168daf492c70f9ed07be798dba341ed1d7e6b461e0e7e24c7a5205390f",
       "resources": [],
       "directory": "skills/vocational/web-research"
     },

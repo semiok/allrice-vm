@@ -455,7 +455,12 @@ it.each(['first-entry', 'bootstrap'] as const)(
       );
       expect(response.status, response.headers.get('location') ?? '').toBe(200);
       expect(await response.text()).toContain('allrice-account-bootstrap');
-      expect(operations).toEqual(['first-entry', 'prepare', 'bootstrap']);
+      expect(operations).toEqual([
+        'first-entry',
+        'prepare',
+        'bootstrap',
+        'rpc',
+      ]);
     } finally {
       clearTimeout(deferredResponse);
       server.closeAllConnections();
@@ -720,8 +725,12 @@ it.each([
 );
 
 it('publishes a draft document without reading or pinning a native Session', async () => {
-  requestAccount.mockImplementation(async (_input, operation) => {
+  requestAccount.mockImplementation(async (_input, operation, fields) => {
     if (operation === 'prepare') return Response.json({ state: 'ready' });
+    if (operation === 'rpc' && fields.endpoint === 'settings/describe')
+      return Response.json(
+        settingsReply(JSON.parse(fields.envelope).rpcId, 'dark'),
+      );
     if (operation !== 'bootstrap')
       throw Error('Unexpected native Session call');
     return Response.json(draftAdmission());
@@ -741,12 +750,22 @@ it('publishes a draft document without reading or pinning a native Session', asy
   ).toEqual([
     ['prepare', { selection: draftSelection }],
     ['bootstrap', { selection: draftSelection }],
+    [
+      'rpc',
+      {
+        accountId,
+        workspaceId: selection.workspaceId,
+        endpoint: 'settings/describe',
+        envelope: expect.any(String),
+      },
+    ],
   ]);
   const html = await response.text();
   const state = html.match(
     /id="allrice-account-bootstrap">([^<]+)<\/script>/,
   )?.[1];
   expect(JSON.parse(state!).bootstrap.initial).toEqual(draftSelection);
+  expect(html).toContain('data-ds-theme-source="dark"');
   expect(html).not.toContain(selection.threadId);
   expect(html).not.toContain('native-session');
 });

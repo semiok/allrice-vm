@@ -114,6 +114,12 @@ it('opens every published vocational package with the actual rc.2 personal Skill
   expect(officeBody).toContain(
     'the revised DOCX and its same-directory `manifest.json` with top-level `citations`',
   );
+  for (const name of ['office', 'web-research']) {
+    const skill = skills.find((candidate) => candidate.name === name)!;
+    const body = await readOfficialSkillBody(skill, selected.read);
+    expect(body).toContain('当前已加载');
+    expect(body).not.toContain('请使用原生 `skill` 加载 `' + name + '`');
+  }
   const synthesis = skills.find(({ name }) => name === 'research-synthesis')!;
   const synthesisBody = await readOfficialSkillBody(synthesis, selected.read);
   expect(synthesisBody).toContain(

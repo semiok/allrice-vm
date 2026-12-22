@@ -113,13 +113,10 @@ type SourceTeam = {
 type TeamStop = {
   readonly task: Task;
   readonly stop: AbortController;
-  phase: 'stopping' | 'failed' | 'finished';
+  phase: 'stopping' | 'failed';
   binding?: SessionBinding;
   turn?: number;
   dispatching?: true;
-};
-type DispatchedStop = {
-  phase: 'stopping' | 'finished';
 };
 type ObservedGrant = {
   epoch?: string;
@@ -258,7 +255,7 @@ export function bindEmployeeDelegationSidebar(
   const directoryReader = port.readDelegation;
   // Keep the dispatch receipt across selections in this account document.
   // It carries no session reference, roster data or permission to dispatch.
-  const dispatchedStops = new Map<string, DispatchedStop>();
+  const dispatchedStops = new Set<string>();
   lifetime.addEventListener('abort', () => dispatchedStops.clear(), {
     once: true,
   });
@@ -525,10 +522,9 @@ export function bindEmployeeDelegationSidebar(
   }
 
   function teamStopStatus(source: EmployeeAccountActiveRoot, task: Task) {
-    return (
-      dispatchedStops.get(stopKey(source, task))?.phase ??
-      teams.get(source)?.stops.get(task.id)?.phase
-    );
+    return dispatchedStops.has(stopKey(source, task))
+      ? 'stopping'
+      : teams.get(source)?.stops.get(task.id)?.phase;
   }
 
   function memberInTeam(
@@ -1149,7 +1145,7 @@ export function bindEmployeeDelegationSidebar(
         attempt.phase !== 'stopping' ||
         !attempt.dispatching ||
         attempt.stop.signal.aborted ||
-        attempt.turn === undefined ||
+        !attempt.binding ||
         runningSessionTurn(attempt.binding)?.seq !== attempt.turn
       )
         continue;
@@ -1212,7 +1208,12 @@ export function bindEmployeeDelegationSidebar(
                   ? current
                   : undefined,
               );
-            if (turn?.type === 'turn/end' || removed) return resolve(undefined);
+            if (
+              turn?.type === 'turn/end' ||
+              removed ||
+              (expected === undefined && openState === 'open' && !hasMore)
+            )
+              return resolve(undefined);
             if (
               signal.aborted ||
               openState !== 'open' ||
@@ -1347,11 +1348,6 @@ export function bindEmployeeDelegationSidebar(
     const id = task.nativeSessionId as SessionReference['sessionId'];
     const knownBinding = ctx.sessions.binding(id);
     const knownTurn = latestSessionTurn(knownBinding);
-    if (
-      knownTurn?.type === 'turn/end' &&
-      knownBinding?.session.getSnapshot().openState === 'open'
-    )
-      return;
     const expected =
       knownTurn?.type === 'turn/start' ? knownTurn.seq : undefined;
     if (
@@ -1386,7 +1382,7 @@ export function bindEmployeeDelegationSidebar(
         findRoot(task, state) === root
       );
     };
-    let sent: DispatchedStop | undefined;
+    let sent = false;
     let binding: SessionBinding | undefined;
     let turn: ReturnType<typeof runningSessionTurn>;
     const refresh = () => void readTeam(source, owner).catch(() => {});
@@ -1436,10 +1432,9 @@ export function bindEmployeeDelegationSidebar(
         expected ?? prior?.turn,
         acquisition,
       );
-      if (!turn || (attempt.turn !== undefined && attempt.turn !== turn.seq))
-        return;
+      if (attempt.turn !== undefined && attempt.turn !== turn?.seq) return;
       attempt.binding = binding;
-      attempt.turn = turn.seq;
+      attempt.turn = turn?.seq;
 
       // A roster read that began before the native turn proof is unsuitable.
       // Re-read only the same team, then let the Worker's exact occurrence
@@ -1452,11 +1447,11 @@ export function bindEmployeeDelegationSidebar(
       if (!matches()) return;
       await readTeam(source, acquisition);
       acquisition.throwIfAborted();
-      if (!matches() || runningSessionTurn(binding)?.seq !== turn.seq) return;
+      if (!matches() || runningSessionTurn(binding)?.seq !== turn?.seq) return;
       if (route instanceof AbortSignal) route.throwIfAborted();
       if (dispatchedStops.has(key)) return;
-      sent = { phase: 'stopping' };
-      dispatchedStops.set(key, sent);
+      sent = true;
+      dispatchedStops.add(key);
       attempt.dispatching = true;
       const result = await waitForSidebarRead(
         binding.session.cancel(),
@@ -1464,9 +1459,8 @@ export function bindEmployeeDelegationSidebar(
       );
       attempt.dispatching = undefined;
       if (!result.ok && result.error.code === 'session/not-found') {
-        if (dispatchedStops.get(key) === sent) dispatchedStops.delete(key);
+        dispatchedStops.delete(key);
         attempt.phase = 'failed';
-        refresh();
       }
     } catch {
       // After dispatch a transport error is an unknown result. Keep the same
@@ -1487,13 +1481,13 @@ export function bindEmployeeDelegationSidebar(
             turn,
             AbortSignal.any([active, AbortSignal.timeout(6000)]),
           );
-          attempt.phase = 'finished';
-          sent.phase = 'finished';
         } catch {
           // The visible drawer or popover continues reading the original task.
         }
-        refresh();
       }
+      // Live turn events can prompt a refresh. Only the roster's durable
+      // task state clears the pending cancellation.
+      if (sent) refresh();
       attempt.binding = undefined;
       attempt.stop.abort();
       if (owner.aborted && state.stops.get(task.id) === attempt)
@@ -1623,7 +1617,7 @@ export function bindEmployeeDelegationSidebar(
         );
         return (
           <div className={css.transcript} data-team-conversation="">
-            {member && stopTaskInDrawer && stopStatus !== 'finished' && (
+            {member && stopTaskInDrawer && (
               <header className={css.stopToolbar}>
                 {stopStatus === 'failed' && (
                   <span role="alert">停止失败，请重试。</span>

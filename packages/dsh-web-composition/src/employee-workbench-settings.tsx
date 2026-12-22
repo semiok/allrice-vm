@@ -112,7 +112,8 @@ export function applyEmployeeWorkbenchSettings(ctx: Context) {
         if (signal.aborted) return null;
         const mounted = right.mounted.getSnapshot();
         if (mounted && port.isCurrentRoot(mounted)) return mounted;
-        return scope.layout.panelInfo.getSnapshot().activePanelId !== null
+        return !outer ||
+          scope.layout.panelInfo.getSnapshot().activePanelId !== null
           ? globalPanel
           : null;
       };

@@ -138,7 +138,7 @@ function omitEvent({ event: { seq } }: z.infer<typeof wireRecord>) {
       seq,
       time: 0,
       ignorable: true,
-      data: null,
+      data: {},
     },
   };
 }

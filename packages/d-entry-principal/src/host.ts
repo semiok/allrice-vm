@@ -110,7 +110,7 @@ const cancelReply = cancel.result.create();
 const accountCancelArgs = z.strictObject({
   request: object,
   allriceOccurrence: z.string().min(1).max(256),
-  allriceTurnStart: z.number().int().nonnegative(),
+  allriceTurnStart: z.number().int().nonnegative().nullable(),
   allriceMemberAttemptId: UuidSchema.optional(),
 });
 
@@ -119,6 +119,7 @@ function hasUnopenedAccountClaim(
   events: readonly SessionEvent[],
   turnStart: number,
   messageId: string,
+  memberAttemptId?: string,
 ): boolean {
   type InboxItem = Extract<
     SessionEvent,
@@ -132,7 +133,8 @@ function hasUnopenedAccountClaim(
   for (const event of events) {
     if (
       event.seq > turnStart &&
-      (event.type === 'step/start' || event.type === 'user/message')
+      (event.type === 'user/message' ||
+        (memberAttemptId === undefined && event.type === 'step/start'))
     )
       return false;
     if (event.type !== 'agent/inbox/spliced') continue;
@@ -154,7 +156,9 @@ function hasUnopenedAccountClaim(
       !('rpcId' in item.source) ||
       typeof item.source.rpcId !== 'string' ||
       item.source.principal?.kind !== 'allrice-d-entry' ||
-      !('scopeId' in item.source.principal)
+      !('scopeId' in item.source.principal) ||
+      (memberAttemptId !== undefined &&
+        item.source.principal.scopeId !== memberAttemptId)
     )
       return false;
     claimed = true;
@@ -2621,6 +2625,7 @@ class PrincipalService extends TypertRemoteService {
         { sessionId },
       );
     const agents = this.ctx.get('agents');
+    const sessions = this.ctx.get('sessions');
     const agent = agents?.get(sessionId);
     const query = this.ctx.get('sessionQuery') as
       | {
@@ -2638,14 +2643,64 @@ class PrincipalService extends TypertRemoteService {
       | undefined;
     const workspace = this.ctx.get('workspaceRegistry') as
       FollowWorkspaceRegistry | undefined;
-    if (!agent || agent.status !== 'running' || !query || !workspace)
-      throw notCurrent();
+    if (!agent || !query || !workspace) throw notCurrent();
     using observed = await query.observeSession(sessionId, {
       signal,
       projectionMode: 'none',
     });
     if (observed.source !== 'live') throw notCurrent();
     const events = observed.events;
+    const session = agent.session;
+    async function confirmMemberStop() {
+      if (
+        !sessions ||
+        !(await sessions.flush(session)) ||
+        sessions.get(sessionId) !== session
+      )
+        throw new RemoteError(
+          'gateway/service-unavailable',
+          'The member stop was not durably confirmed.',
+          { endpoint: 'session/cancel' },
+        );
+      signal.throwIfAborted();
+    }
+    const matchesMember = (message: {
+      id: string;
+      source: Extract<SessionEvent, { type: 'user/message' }>['data']['source'];
+    }) =>
+      message.id === allriceOccurrence &&
+      message.source?.kind === 'user' &&
+      'rpcId' in message.source &&
+      message.source.principal?.kind === 'allrice-d-entry' &&
+      'scopeId' in message.source.principal &&
+      message.source.principal.scopeId === allriceMemberAttemptId;
+    if (allriceTurnStart === null) {
+      const pending = agent.inbox.nextTurn.find(matchesMember);
+      if (
+        allriceMemberAttemptId === undefined ||
+        agents?.get(sessionId) !== agent ||
+        !sessions ||
+        agent.session.seq !== events.length ||
+        workspace.archivedSessionIds.includes(sessionId) ||
+        this.publicationPins?.archivePending(sessionId) ||
+        !pending
+      )
+        throw notCurrent();
+      signal.throwIfAborted();
+      appendPluginRecord(agent.session, dEntryMemberCancelRecord, {
+        attemptId: allriceMemberAttemptId,
+        messageId: allriceOccurrence,
+        turnStart: null,
+      });
+      if (!agent.inbox.remove(pending.id)) throw notCurrent();
+      await confirmMemberStop();
+      return {
+        kind: 'page',
+        endpoint: 'session/cancel',
+        value: { accepted: true },
+        attachments: [],
+      };
+    }
     const boundary = events.findLast(
       (event) => event.type === 'turn/start' || event.type === 'turn/end',
     );
@@ -2664,7 +2719,6 @@ class PrincipalService extends TypertRemoteService {
       );
     const unopened =
       !adopted &&
-      allriceMemberAttemptId === undefined &&
       Number.isSafeInteger(observed.inheritedEventCount) &&
       observed.inheritedEventCount >= 0 &&
       observed.inheritedEventCount <= allriceTurnStart &&
@@ -2672,6 +2726,7 @@ class PrincipalService extends TypertRemoteService {
         events.slice(observed.inheritedEventCount),
         allriceTurnStart,
         allriceOccurrence,
+        allriceMemberAttemptId,
       );
     // The journal links A4's accepted message to the open native turn.
     // The final sequence/Agent check and native cancel share a synchronous
@@ -2685,7 +2740,7 @@ class PrincipalService extends TypertRemoteService {
       agent.session.seq !== events.length ||
       workspace.archivedSessionIds.includes(sessionId) ||
       (allriceMemberAttemptId !== undefined &&
-        this.publicationPins?.archivePending(sessionId))
+        (!sessions || this.publicationPins?.archivePending(sessionId)))
     )
       throw notCurrent();
     signal.throwIfAborted();
@@ -2714,12 +2769,14 @@ class PrincipalService extends TypertRemoteService {
       void agent.whenIdle().then(discardReturned, discardReturned);
     // DSH also uses the user abort cause when archiving. Attribute this
     // exact native stop separately, in the same synchronous step as cancel.
-    if (accepted && allriceMemberAttemptId !== undefined)
+    if (accepted && allriceMemberAttemptId !== undefined) {
       appendPluginRecord(agent.session, dEntryMemberCancelRecord, {
         attemptId: allriceMemberAttemptId,
         messageId: allriceOccurrence,
         turnStart: allriceTurnStart,
       });
+      await confirmMemberStop();
+    }
     return {
       kind: 'page',
       endpoint: 'session/cancel',

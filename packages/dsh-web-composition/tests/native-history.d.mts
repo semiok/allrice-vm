@@ -12,6 +12,7 @@ export function prepareNativeHistory(
   root: string,
   mobile?: boolean,
   managedDeliveryPaths?: boolean,
+  redactedHistory?: boolean,
 ): Promise<{
   workspace: string;
   sessions: string;

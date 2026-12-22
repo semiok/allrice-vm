@@ -141,6 +141,16 @@ else if(a[0]==='inspect'){
  console.log(JSON.stringify({name:v.name,status:v.status,config:{network:{ports,policy},mounts,resources},active_config:v.status==='Running'?{network:{ports:active,policy},mounts:activeMounts,resources}:null,pending_changes:[]}));
 }
 else if(a[0]==='start'){v.retained=true;v.status='Running';}
+else if(a[0]==='modify'&&a.includes('--port-rm')){
+ if(v.status!=='Stopped'||a[1]!==v.name||!a.includes('--next-start'))process.exit(42);
+ const removed=new Set(a.flatMap((arg,i)=>arg==='--port-rm'?[a[i+1]]:[]));
+ v.ports=v.ports.filter(p=>!removed.has(p.host_bind+':'+p.host_port+'/'+p.protocol));
+ v.ports.push(...a.flatMap((arg,i)=>arg==='-p'?[a[i+1].split(':')]:[]).map(([host_bind,h,g])=>({host_bind,host_port:Number(h),guest_port:Number(g),protocol:'tcp'})));
+ const lost=mode==='lose-port-modify-receipt'&&!v.lostPortReceipt;
+ v.lostPortReceipt=true;save();
+ if(lost)process.exit(45);
+ console.log(JSON.stringify({sandbox:v.name,policy:'next_start',applied:true,conflicts:[]}));
+}
 else if(a[0]==='stop'){if(!['lost-id-unknown-stop','workdir-lost-id-unknown-stop','auth-unknown-stop','web-inspect-unknown-stop'].includes(mode))v.status='Stopped';}
 else if(a[0]==='ping'){if(v.status!=='Running')process.exit(41);}
 else if(a[0]==='cp'){
@@ -1225,6 +1235,11 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
       ),
     );
     expect(mappings).toHaveLength(20);
+    expect(
+      startup!.receipt.slots!.every(
+        ({ hostPort }) => hostPort >= 24_000 && hostPort < 49_000,
+      ),
+    ).toBe(true);
     expect(startup!.receipt.endpoints).toHaveLength(assigned.entries.length);
     expect(
       creation.flatMap((arg, index) =>
@@ -1275,6 +1290,85 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
       (await f.calls()).filter((args) => args[0] === 'create'),
     ).toHaveLength(1);
   });
+  it.each(['ok', 'lose-port-modify-receipt'])(
+    'rebinds an occupied stopped port and recovers a lost modify receipt (%s)',
+    async (mode) => {
+      const f = await bootstrapFixture(mode, undefined, undefined, {
+        employeePortSlots: 2,
+      });
+      const assigned = roster(f, 2);
+      const binding = {
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+        personId: f.rc.actor.id,
+        organizationId: f.rc.organizationId,
+      };
+      await f.native.prepare(binding, f.mount, signal());
+      const prior = await f.native.prepareWebEndpoints(
+        binding,
+        assigned,
+        signal(),
+      );
+      await f.native.create(binding, currentReceipt(binding), signal(), prior);
+      await f.native.stop(binding, signal());
+      const [blocked, free] = prior.slots!;
+      const path = join(
+        f.mount,
+        'microsandbox/allrice-native-web-endpoints.json',
+      );
+      const saved = await readFile(path);
+      const listener = createServer();
+      listener.listen(blocked!.hostPort, '127.0.0.1');
+      await once(listener, 'listening');
+      try {
+        if (mode === 'lose-port-modify-receipt') {
+          await expect(
+            f.native.prepareWebEndpoints(binding, assigned, signal()),
+          ).rejects.toThrow();
+          expect(await readFile(path)).toEqual(saved);
+        }
+        const repaired = await f.native.prepareWebEndpoints(
+          binding,
+          assigned,
+          signal(),
+        );
+        const replacement = repaired.slots![0]!;
+        expect(replacement).toMatchObject({ guestPort: blocked!.guestPort });
+        expect(replacement.hostPort).toBeGreaterThanOrEqual(24_000);
+        expect(replacement.hostPort).toBeLessThan(49_000);
+        expect(replacement.hostPort).not.toBe(blocked!.hostPort);
+        expect(repaired.slots![1]).toEqual(free);
+        expect(repaired.endpoints[0]).toEqual({
+          ...prior.endpoints[0],
+          ...replacement,
+        });
+        expect(JSON.parse(await readFile(path, 'utf8')).slots).toEqual(
+          repaired.slots,
+        );
+        expect(
+          await f.native.prepareWebEndpoints(binding, assigned, signal()),
+        ).toEqual(repaired);
+        const changes = (await f.calls()).filter(([verb]) => verb === 'modify');
+        expect(changes).toEqual([
+          [
+            'modify',
+            changes[0]?.[1],
+            '--port-rm',
+            `127.0.0.1:${blocked!.hostPort}/tcp`,
+            '-p',
+            `127.0.0.1:${replacement.hostPort}:${replacement.guestPort}`,
+            '--next-start',
+            '--format',
+            'json',
+          ],
+        ]);
+      } finally {
+        listener.close();
+        await once(listener, 'close');
+      }
+    },
+  );
   it('原生create规则只按已保存的guest G而非host H；保留/32精确TCP与原出口（非policy运行验收）', async () => {
     const f = await bootstrapFixture(),
       assigned = roster(f, 1);

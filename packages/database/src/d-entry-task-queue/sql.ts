@@ -192,7 +192,7 @@ export type TransitionOptions = {
   unconfirmedDispatch?: true;
   closeUnconfirmedDispatch?: true;
   promptNotAccepted?: true;
-  terminalTurn?: number;
+  terminalTurn?: number | null;
   postpone?: true;
 };
 
@@ -292,7 +292,8 @@ export async function writeTransitionRow(
           : options.markDispatchReplayed
             ? tx`input=jsonb_set(input, array[${dispatchReplayedKey}]::text[], 'true'::jsonb),`
             : options.terminalTurn !== undefined
-              ? tx`input=jsonb_set(input, array[${terminalTurnKey}]::text[], to_jsonb(${options.terminalTurn}::bigint)),`
+              ? tx`input=jsonb_set(input, array[${terminalTurnKey}]::text[],
+                  coalesce(to_jsonb(${options.terminalTurn}::bigint), 'null'::jsonb)),`
               : tx``
       }
       ${postponedPosition !== null ? tx`dispatch_position=${postponedPosition},eligible_at=clock_timestamp()+interval '1 second',` : tx``}

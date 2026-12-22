@@ -554,7 +554,7 @@ export function bindEmployeeDelegationTeam(
         {...actions}
         task={task}
         stop={
-          stopStatus && stopStatus !== 'finished'
+          stopStatus
             ? {
                 pending: stopStatus === 'stopping',
                 failed: stopStatus === 'failed',

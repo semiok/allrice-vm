@@ -2089,43 +2089,59 @@ async function verifyNativeRemoval(source: 'prompt' | 'delegation') {
   }
 }
 
-it('settles an exact claimed team return whose native turn failed before appending the notice', () => {
-  const claim: SessionEvent = {
-    type: 'agent/inbox/spliced',
-    seq: SessionSeq(2),
-    time: 2,
-    data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] },
-  };
-  const blocked: SessionEvent = {
-    ...completed,
-    data: { turn: 1, reason: { kind: 'blocked' } },
-  };
-  const wanted = {
-    ...original,
-    source: 'delegation',
-    teamReturn: true,
-  } as const;
-  expect(
-    nativeInboxFacts(log([insertion, start, claim]), wanted)?.terminal,
-  ).toBeNull();
-  expect(
-    nativeInboxFacts(log([insertion, start, claim, blocked]), wanted)?.terminal,
-  ).toBe('failed');
-  const cancelled: SessionEvent = {
-    ...claim,
-    data: { ...claim.data, outcome: 'canceled' },
-  };
-  expect(
-    nativeInboxFacts(log([insertion, start, cancelled, blocked]), wanted)
-      ?.terminal,
-  ).toBeNull();
-  expect(
-    nativeInboxFacts(log([insertion, start, claim, blocked]), {
-      ...wanted,
-      teamReturn: undefined,
-    })?.terminal,
-  ).toBeNull();
-});
+it.each([false, true])(
+  'settles a claimed delegation before the first native message (team return: %s)',
+  (teamReturn) => {
+    const claim: SessionEvent = {
+      type: 'agent/inbox/spliced',
+      seq: SessionSeq(2),
+      time: 2,
+      data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] },
+    };
+    const blocked: SessionEvent = {
+      ...completed,
+      data: { turn: 1, reason: { kind: 'blocked' } },
+    };
+    const wanted = {
+      ...original,
+      source: 'delegation',
+      teamReturn: teamReturn ? true : undefined,
+    } as const;
+    expect(
+      nativeInboxFacts(log([insertion, start, claim]), wanted)?.terminal,
+    ).toBeNull();
+    expect(
+      nativeInboxFacts(log([insertion, start, claim, blocked]), wanted)
+        ?.terminal,
+    ).toBe('failed');
+    expect(
+      nativeInboxFacts(
+        log([
+          insertion,
+          start,
+          claim,
+          { ...insertion, seq: SessionSeq(3) },
+          { ...blocked, seq: SessionSeq(4) },
+        ]),
+        wanted,
+      )?.terminal,
+    ).toBeNull();
+    const cancelled: SessionEvent = {
+      ...claim,
+      data: { ...claim.data, outcome: 'canceled' },
+    };
+    expect(
+      nativeInboxFacts(log([insertion, start, cancelled, blocked]), wanted)
+        ?.terminal,
+    ).toBeNull();
+    expect(
+      nativeInboxFacts(log([insertion, start, claim, blocked]), {
+        ...wanted,
+        messageId: 'different-accepted-input',
+      })?.terminal,
+    ).toBeUndefined();
+  },
+);
 
 it('settles a prompt canceled while its claimed turn is compacting before the first step', () => {
   const claim: SessionEvent = {
@@ -3072,10 +3088,13 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
         typeof session.requestHeader
       >,
   );
+  const runMaintenance = vi.fn(async () => {});
   const agent = {
     id: SessionId(binding.nativeSessionId),
     options: {},
     session,
+    status: 'idle',
+    runMaintenance,
   } as unknown as Agent;
   const secret = 'd'.repeat(64);
   let skillEnabled = true;
@@ -3340,6 +3359,19 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
           principal: { kind: 'allrice-d-entry', scopeId: returnScope },
         } as never,
       });
+      ctx.emit('agent/inbox/inserted', {
+        agent,
+        message: returnMessage,
+      });
+      expect(runMaintenance).not.toHaveBeenCalled();
+      ctx.emit('agent/inbox/inserted', {
+        agent,
+        message: createUserMessage({
+          content: returnMessage.content,
+          source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
+        }),
+      });
+      expect(runMaintenance).toHaveBeenCalledOnce();
       ctx.emit('agent/inbox/claimed', {
         agent,
         message: returnMessage,

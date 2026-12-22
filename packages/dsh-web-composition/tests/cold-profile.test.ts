@@ -189,6 +189,7 @@ async function coldProfile(nodeRenderer = false) {
   // An explicit CSS-resource sink, not a DOM renderer or a native Client mount.
   const document = {
     documentElement: {
+      hasAttribute: () => false,
       classList: {
         add: (name: string) => profileClasses.add(name),
         remove: (name: string) => profileClasses.delete(name),

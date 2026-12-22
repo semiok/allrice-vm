@@ -444,6 +444,7 @@ import {
   summary as principalSessionSummary,
 } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { createDEntryPrincipalControl } from '../d-entry/principal-control.js';
+import { createAccountDelegationToolFence } from './account-capabilities/team-lease.js';
 import type { AccountHostInput, Entry } from './account-host/state.js';
 import {
   createAccountHostTaskRuntime,
@@ -972,6 +973,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   async function openNativeMemberInbox(
     nativeSessionId: string,
     test: TestContext,
+    rejectBeforeStep = false,
   ) {
     const root = await mkdtemp(join(tmpdir(), 'allrice-member-inbox-'));
     const ctx = new Context();
@@ -1000,6 +1002,28 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       agentOptions: { provider: 'fixture', model: 'unused' },
     });
     const journal = () => readNativeDelegationJournal(ctx, id, test.signal);
+    const delegation = createAccountDelegationToolFence();
+    if (rejectBeforeStep) {
+      ctx.on(
+        'agent/inbox/claimed',
+        ({ agent, message, turn }) => delegation.claimed(agent, message, turn),
+        { global: true },
+      );
+      ctx.on(
+        'agent/error',
+        ({ agent, turn }) => delegation.failClaim(agent, turn),
+        { global: true },
+      );
+      ctx.on(
+        'agent/pre-step',
+        ({ agent }) => {
+          if (delegation.blocks(agent))
+            throw Error('Fixture refuses the claimed member step');
+          throw Error('Unexpected second attempt at the rejected member input');
+        },
+        { global: true },
+      );
+    }
     return {
       journal,
       async offer(task: DEntryTaskClaim, text: string, viaController = false) {
@@ -1027,11 +1051,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             test.signal,
           );
         } else {
+          if (rejectBeforeStep)
+            delegation.prepare(nativeSessionId, scopeId, requestId);
           agent.send(
             createUserMessage({ source, content }),
             'next-turn',
-            false,
+            rejectBeforeStep,
           );
+        }
+        if (rejectBeforeStep) {
+          await agent.whenIdle();
+          expect(agent.inbox.nextTurn).toEqual([]);
         }
         const receipt = nativeDelegationReceipt(await journal(), {
           requestId: task.requestId,
@@ -1508,6 +1538,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   );
   it('cancels a queued built-in member after the Lead has stopped', (test) =>
     verifyMemberRevocation('cancelled-lead', test));
+  it('releases the account slot when a claimed built-in member fails before its first message', (test) =>
+    verifyMemberRevocation('failed-member-start', test));
   it.for(['stopped-lead-dispatch', 'failed-lead-dispatch'] as const)(
     'checks the Lead Run outcome before the native member offer (%s)',
     verifyMemberRevocation,
@@ -1517,6 +1549,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     removal:
       | (typeof memberRemovalCases)[number]
       | 'cancelled-lead'
+      | 'failed-member-start'
       | 'stopped-lead-dispatch'
       | 'failed-lead-dispatch',
     test: TestContext,
@@ -1661,7 +1694,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       return;
     }
-    const inbox = await openNativeMemberInbox(f.b.nativeSessionId, test);
+    const inbox = await openNativeMemberInbox(
+      f.b.nativeSessionId,
+      test,
+      removal === 'failed-member-start',
+    );
     const receipt = await inbox.offer(memberArmed, '复核单据');
     const target = {
       nativeSessionId: f.b.nativeSessionId,
@@ -1670,6 +1707,25 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       cursor: receipt.cursor,
     };
     expect(await queue.accepted(host, memberArmed, receipt)).toBe(true);
+    if (removal === 'failed-member-start') {
+      await settleLead('succeeded');
+      f.observe.mockImplementation(
+        createAccountTaskObserver({
+          host,
+          readInbox: async (_root, wanted) =>
+            nativeInboxFacts(await inbox.journal(), wanted),
+          readCheckpoint: async () => null,
+          readTeam: async () => ({ busy: false, revision: 0 }),
+          readActivity: async () => ({ complete: true, work: new Set() }),
+        }),
+      );
+      await f.worker().observeRunning(active, [member.id]);
+      await expect(f.state(member.id)).resolves.toBe('failed');
+      await expect(queue.readHostActivity(host)).resolves.toMatchObject({
+        active: 0,
+      });
+      return;
+    }
     if (removal === 'takeover-after-lead-stop') {
       const readModelAdmission = () =>
         queue.readModelAdmission(
@@ -23216,7 +23272,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           )?.event,
         ).toMatchObject({
           type: 'plugin:allrice/history-unavailable',
-          data: null,
+          data: {},
         });
       const reusedQuestion = ToolCallId('forked-question');
       function settleQuestion(

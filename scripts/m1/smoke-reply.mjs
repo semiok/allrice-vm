@@ -1,5 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { crc32 } from 'node:zlib';
 
 // Runs inside the mounted DSH conversation. The native turn coordinate links
@@ -52,6 +55,18 @@ export function readSmokeReply(transcript, { prompt, marker }) {
     ).map((button) =>
       button.getAttribute('aria-label').slice('侧栏预览 '.length),
     ),
+    fileLinks: visible(
+      sameTurn.flatMap((row) =>
+        row.dataset.chatFlowKind === 'assistant-step' &&
+        !row.hasAttribute('data-turn-process-member') &&
+        row.dataset.chatGroupPart !== 'reasoning'
+          ? [...row.querySelectorAll('[data-text-interaction-source] a[href]')]
+          : [],
+      ),
+    ).map((link) => ({
+      href: link.getAttribute('href'),
+      text: link.innerText.trim(),
+    })),
     delivered: Boolean(
       marker &&
       rows.some(
@@ -180,14 +195,245 @@ export function findSmokeCsvDelivery({ observed, proof, threadId }) {
 
 export function isSmokeDeliveryDownload(response, base, selection, objectId) {
   const url = new URL(response.url());
+  const prefix = `/api/v1/d-entry/panels/${selection.employeeInstanceId}/deliverables/`;
+  const file = url.pathname.slice(prefix.length, -'/download'.length);
   return (
     url.origin === new URL(base).origin &&
-    url.pathname ===
-      `/api/v1/d-entry/panels/${selection.employeeInstanceId}/deliverables/${objectId}/download` &&
+    url.pathname === `${prefix}${file}/download` &&
+    (objectId ? file === objectId : uuid.test(file)) &&
     url.searchParams.get('workspaceId') === selection.workspaceId &&
     url.searchParams.get('threadId') === selection.threadId &&
     response.request().method() === 'GET'
   );
+}
+
+const docxMediaType =
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+
+export async function verifySmokeDocx(page, bytes) {
+  if (
+    bytes.length > 32 * 1024 * 1024 ||
+    !bytes.subarray(0, 4).equals(Buffer.from('504b0304', 'hex'))
+  )
+    throw Error('office_docx_not_zip');
+  const directory = await mkdtemp(join(tmpdir(), 'allrice-smoke-office-'));
+  try {
+    const file = join(directory, 'delivery.docx');
+    await writeFile(file, bytes, { mode: 0o600 });
+    const unzip = (...args) =>
+      execFileSync('unzip', args, {
+        encoding: 'utf8',
+        timeout: 10_000,
+        maxBuffer: 8 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    const entries = unzip('-Z1', file).trim().split('\n');
+    for (const name of [
+      '[Content_Types].xml',
+      '_rels/.rels',
+      'word/document.xml',
+    ])
+      if (entries.filter((entry) => entry === name).length !== 1)
+        throw Error('office_docx_parts_missing');
+    unzip('-tqq', file);
+    const types = unzip('-p', file, '\\[Content_Types\\].xml');
+    const relationships = unzip('-p', file, '_rels/.rels');
+    const document = unzip('-p', file, 'word/document.xml');
+    const valid = await page.evaluate(
+      ({ types, relationships, document, contentType }) => {
+        const parser = new globalThis.DOMParser();
+        const [packageTypes, packageLinks, word] = [
+          types,
+          relationships,
+          document,
+        ].map((part) => parser.parseFromString(part, 'application/xml'));
+        if (
+          [packageTypes, packageLinks, word].some((part) =>
+            part.querySelector('parsererror'),
+          )
+        )
+          return false;
+        const declaresWord = [
+          ...packageTypes.getElementsByTagNameNS(
+            'http://schemas.openxmlformats.org/package/2006/content-types',
+            'Override',
+          ),
+        ].some(
+          (entry) =>
+            entry.getAttribute('PartName') === '/word/document.xml' &&
+            entry.getAttribute('ContentType') === contentType,
+        );
+        const linksWord = [
+          ...packageLinks.getElementsByTagNameNS(
+            'http://schemas.openxmlformats.org/package/2006/relationships',
+            'Relationship',
+          ),
+        ].some(
+          (entry) =>
+            [
+              'http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument',
+              'http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument',
+            ].includes(entry.getAttribute('Type')) &&
+            entry.getAttribute('TargetMode') !== 'External' &&
+            ['word/document.xml', '/word/document.xml'].includes(
+              entry.getAttribute('Target'),
+            ),
+        );
+        const namespace = word.documentElement.namespaceURI;
+        if (
+          !declaresWord ||
+          !linksWord ||
+          word.documentElement.localName !== 'document' ||
+          ![
+            'http://schemas.openxmlformats.org/wordprocessingml/2006/main',
+            'http://purl.oclc.org/ooxml/wordprocessingml/main',
+          ].includes(namespace)
+        )
+          return false;
+        const body = word.documentElement.getElementsByTagNameNS(
+          namespace,
+          'body',
+        )[0];
+        return (
+          body &&
+          [...body.getElementsByTagNameNS(namespace, 't')].some((entry) =>
+            entry.textContent?.trim(),
+          )
+        );
+      },
+      {
+        types,
+        relationships,
+        document,
+        contentType: docxMediaType.replace(/\.document$/, '.document.main+xml'),
+      },
+    );
+    if (!valid) throw Error('office_docx_invalid_ooxml');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+  return { sizeBytes: bytes.length };
+}
+
+async function findOfficeDelivery(page, origin, selection, objectId) {
+  const url = new URL(
+    `/api/v1/d-entry/panels/${selection.employeeInstanceId}/deliverables`,
+    origin,
+  );
+  for (const [key, value] of Object.entries(selection))
+    url.searchParams.set(key, value);
+  url.searchParams.set('objectId', objectId);
+  const response = await page.request.get(url.href, {
+    maxRedirects: 0,
+    timeout: 30_000,
+  });
+  try {
+    if (response.status() !== 200)
+      throw Error(`office_docx_catalog_http_${response.status()}`);
+    return (await response.json()).files?.find(
+      (file) =>
+        file.objectId === objectId &&
+        file.origin === 'business-deliverable' &&
+        file.sources?.some(
+          (source) =>
+            source.sessionId === selection.threadId &&
+            source.employeeInstanceId === selection.employeeInstanceId,
+        ),
+    );
+  } finally {
+    await response.dispose();
+  }
+}
+
+async function verifyOfficeDelivery(page, file, bytes) {
+  if (
+    !file ||
+    file.sizeBytes !== bytes.length ||
+    file.checksum !==
+      `sha256:${createHash('sha256').update(bytes).digest('hex')}`
+  )
+    throw Error('office_docx_delivery_unconfirmed');
+  return verifySmokeDocx(page, bytes);
+}
+
+export async function downloadSmokeDocx(
+  page,
+  transcript,
+  base,
+  selection,
+  observed,
+) {
+  if (!selection || !Number.isSafeInteger(observed.turn))
+    throw Error('office_docx_delivery_missing');
+  const origin = new URL(base).origin;
+  for (const { href, text } of observed.fileLinks) {
+    const url = URL.parse(href, origin);
+    if (!url || url.origin !== origin || url.username || url.password) continue;
+    const match = /^\/api\/v1\/files\/([^/]+)\/download$/.exec(url.pathname);
+    if (!match || !uuid.test(match[1])) continue;
+    const hintedName = url.searchParams.get('name') ?? text;
+    if (/\.\w{1,8}$/u.test(hintedName) && !/\.docx$/iu.test(hintedName))
+      continue;
+    const delivery = await findOfficeDelivery(
+      page,
+      origin,
+      selection,
+      match[1],
+    );
+    if (!delivery) continue;
+    const response = await page.request.get(url.href, {
+      maxRedirects: 0,
+      timeout: 30_000,
+    });
+    try {
+      if (response.status() !== 200)
+        throw Error(`office_docx_download_http_${response.status()}`);
+      const headers = response.headers();
+      const name = /filename\*=UTF-8''([^;]+)/iu.exec(
+        headers['content-disposition'] ?? '',
+      );
+      const fileName = name ? decodeURIComponent(name[1]) : hintedName;
+      if (
+        !/\.docx$/iu.test(fileName) &&
+        headers['content-type']?.split(';')[0] !== docxMediaType
+      )
+        continue;
+      return {
+        source: 'reply-link',
+        fileName,
+        ...(await verifyOfficeDelivery(page, delivery, await response.body())),
+      };
+    } finally {
+      await response.dispose();
+    }
+  }
+  const fileName = observed.files.find((name) => /\.docx$/iu.test(name));
+  if (!fileName) throw Error('office_docx_delivery_missing');
+  await transcript
+    .locator(`[data-turn-tail="${observed.turn}"]`)
+    .getByRole('button', { name: '侧栏预览 ' + fileName, exact: true })
+    .click();
+  const [response, download] = await downloadSmokeDelivery(
+    page,
+    base,
+    selection,
+    { fileName },
+  );
+  if (response.status() !== 200)
+    throw Error(`office_docx_download_http_${response.status()}`);
+  if (download.suggestedFilename() !== fileName || (await download.failure()))
+    throw Error('office_docx_download_failed');
+  const objectId = new URL(response.url()).pathname.split('/').at(-2);
+  const delivery = await findOfficeDelivery(page, origin, selection, objectId);
+  return {
+    source: 'presented-file',
+    fileName,
+    ...(await verifyOfficeDelivery(
+      page,
+      delivery,
+      await readFile(await download.path()),
+    )),
+  };
 }
 
 export async function downloadSmokeDelivery(page, base, selection, delivery) {
