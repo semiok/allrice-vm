@@ -138,7 +138,19 @@ it('recovers the same empty queued retry after a lost reply and fences conflicti
     source: {
       kind: 'retry',
       rpcId: requestId,
-      principal: { kind: 'allrice-d-entry', scopeId },
+      principal: {
+        kind: 'allrice-d-entry',
+        scopeId,
+        identity: {
+          organizationId: randomUUID(),
+          workspaceId: randomUUID(),
+          personId: randomUUID(),
+          employeeInstanceId: randomUUID(),
+          employeeRevision: 1,
+          employeeVersionId: randomUUID(),
+          threadId: randomUUID(),
+        },
+      },
     },
   });
   const target = {
@@ -190,7 +202,7 @@ it('recovers the same empty queued retry after a lost reply and fences conflicti
       type: 'turn/start',
       seq: SessionSeq(1),
       time: 0,
-      data: { turn: 1, reason: 'user' },
+      data: { turn: 1 },
     },
     {
       type: 'user/message',
