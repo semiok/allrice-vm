@@ -8141,6 +8141,35 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           noAcceptance: { retryable: true, receiptId: checkpoint.checkpointId },
           checkpoint,
         });
+        async function retainedReceipts() {
+          const inventory = await db.begin((tx) =>
+            inspectDEntryNativeSessions(tx, true, true),
+          );
+          return inventory.find(
+            ({ nativeSessionId }) => nativeSessionId === f.a.nativeSessionId,
+          )?.receipts;
+        }
+        const originalResumeReceipt = {
+          kind: 'queue',
+          taskId: ticket.id,
+          id: acceptance.messageId,
+          cursor: acceptance.cursor,
+          source: 'prompt',
+          continuation: true,
+          operation: 'resume',
+          scopeId: first.attempt!.attemptId,
+          fenceMatched: true,
+        };
+        expect(await retainedReceipts()).toContainEqual(
+          expect.objectContaining({
+            ...originalResumeReceipt,
+            checkpointSource: expect.objectContaining({
+              ...acceptance,
+              attemptId: first.attempt!.attemptId,
+              operation: 'dispatch',
+            }),
+          }),
+        );
         f.resume.mockImplementationOnce(async (task) => ({
           kind: 'accepted',
           executionId: task.id,
@@ -8150,6 +8179,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await runtime.observeRunning(signal);
         expect(f.resume).toHaveBeenCalledOnce();
         expect(await f.state(ticket.id)).toBe('running');
+        expect(await retainedReceipts()).toContainEqual(
+          expect.objectContaining({
+            ...originalResumeReceipt,
+            checkpointSource: null,
+          }),
+        );
         return;
       }
       const armed = (await queue.arm(

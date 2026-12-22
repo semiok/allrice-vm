@@ -1384,7 +1384,9 @@ it('carries a stripped restricted source across human turns while retaining inde
     session.append(
       'user/message',
       createUserMessage({
-        source: { kind: 'schedule' },
+        source: { kind: 'schedule' } as unknown as ReturnType<
+          typeof createUserMessage
+        >['source'],
         content: [
           {
             type: 'text',
@@ -1410,6 +1412,7 @@ it('carries a stripped restricted source across human turns while retaining inde
     const ordinaryHistory = [...messages];
     expect(await project()).toEqual(ordinaryHistory);
 
+    const beforeRestricted = session.snapshotEvents().length;
     tool(2, 3, 'materials_project_query', 'Restricted source');
     session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
     const followup = begin(3, 'Summarize the report');
@@ -1421,6 +1424,61 @@ it('carries a stripped restricted source across human turns while retaining inde
       ...ordinaryHistory,
       followup,
       independent,
+    ]);
+
+    const shadowedSeqs = session
+      .snapshotEvents()
+      .slice(beforeRestricted)
+      .flatMap(({ seq, surfaceOp }) => (surfaceOp === 'append' ? [seq] : []));
+    const shadowedRange = {
+      start: shadowedSeqs[0]!,
+      end: shadowedSeqs.at(-1)!,
+    };
+    const compactionId = CompactionId('continuation');
+    const checkpoint = createUserMessage({
+      source: { kind: 'compact-checkpoint', compactionId },
+      content: [{ type: 'text', text: 'Independent compacted summary' }],
+    });
+    const compaction = session.append('compaction/start', {
+      compactionId,
+      turn: 3,
+    });
+    appendPluginRecord(session, accountHistoryRecord, {
+      phase: 'compaction',
+      anchor: compaction.seq,
+      claims: {},
+      disclosurePolicy: accountDisclosurePolicy,
+      protectedKinds: ['human-tools'],
+    });
+    const summary = session.append('compaction/summary', {
+      compactionId,
+      summary: [...checkpoint.content],
+      rawOutput: [...checkpoint.content],
+      llmStreamCall: true,
+      shadowedRange,
+      shadowedSeqs,
+      shadowedTokenCount: 128,
+      provider: 'openai',
+      model: 'fixture',
+    });
+    session.append('user/message', checkpoint, {
+      surfaceOp: {
+        op: 'replace',
+        startSeq: shadowedRange.start,
+        endSeq: shadowedRange.end,
+      },
+      sourceEventSeqs: [compaction.seq, summary.seq, ...shadowedSeqs],
+    });
+    session.append('compaction/end', { compactionId, turn: 3 });
+    session.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
+    messages.splice(ordinaryHistory.length, messages.length, checkpoint);
+    const next = begin(4, 'Continue the compacted report');
+    const normal = reply(4, 1, 'Ordinary reply after safe compaction');
+    expect(await project()).toEqual([
+      ...ordinaryHistory,
+      checkpoint,
+      next,
+      normal,
     ]);
   } finally {
     await ctx.fiber.dispose();
