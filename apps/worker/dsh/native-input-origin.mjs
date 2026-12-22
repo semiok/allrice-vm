@@ -1,3 +1,5 @@
+import { accountNativePromptRequestId } from './native-inbox-facts.mjs';
+import { isNativeScheduleChangeNotice } from './native-inbox-facts.mjs';
 import { hasDirectNativeParent } from './allrice-agent-tree.mjs';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -6,11 +8,26 @@ import { isNativeOrdinaryRoot, original } from './native-object-identity.mjs';
 import { isNativeScheduleMutation } from './native-tool-proof.mjs';
 
 function nativeOriginInput(source) {
-  return ['user', 'agent-message', 'subagent-settled'].includes(source?.kind);
+  return ['user', 'retry', 'agent-message', 'subagent-settled'].includes(
+    source?.kind,
+  );
 }
 
 function isNativeRpcPrompt(source) {
   return source?.kind === 'user' && typeof source.rpcId === 'string';
+}
+
+export function isNativeContinuationInput({ source, content }) {
+  return (
+    source?.kind === 'retry' &&
+    typeof source.rpcId === 'string' &&
+    source.rpcId.length > 0 &&
+    source.principal?.kind === 'allrice-d-entry' &&
+    typeof source.principal.scopeId === 'string' &&
+    source.principal.scopeId.length > 0 &&
+    Array.isArray(content) &&
+    content.length === 0
+  );
 }
 
 export function nativePromptOccurrence(session, message, turn) {
@@ -21,7 +38,11 @@ export function nativePromptOccurrence(session, message, turn) {
       : undefined;
   if (
     (!isNativeOrdinaryRoot(session.header) && !parentSessionId) ||
-    !isNativeRpcPrompt(source) ||
+    (!isNativeRpcPrompt(source) &&
+      !(
+        isNativeOrdinaryRoot(session.header) &&
+        isNativeContinuationInput(message)
+      )) ||
     source.principal?.kind !== 'allrice-d-entry' ||
     typeof source.principal.scopeId !== 'string' ||
     typeof message.id !== 'string' ||
@@ -29,11 +50,13 @@ export function nativePromptOccurrence(session, message, turn) {
     turn < 1
   )
     return null;
+  const requestId = accountNativePromptRequestId(source);
+  if (requestId === undefined) return null;
   return {
     sessionId: session.id,
     ...(parentSessionId && { parentSessionId }),
     scopeId: source.principal.scopeId,
-    requestId: source.rpcId,
+    requestId,
     messageId: message.id,
     turn,
   };
@@ -75,45 +98,81 @@ export function readScheduledMessage(message) {
   }
 }
 
-/** RC.4 also stamps management notices with the Schedule source. */
-export function isNativeScheduleChangeNotice(message) {
-  const block = message.content?.[0];
-  if (
-    message.source?.kind !== 'schedule' ||
-    message.content?.length !== 1 ||
-    block?.type !== 'text' ||
-    typeof block.text !== 'string' ||
-    block.text.length > 2048
-  )
-    return false;
-  const lines = block.text.split('\n');
-  const idField = 'schedule_id_json: ';
-  const titleField = 'schedule_title_json: ';
-  if (
-    lines.length !== 6 ||
-    lines[0] !== '[SCHEDULE CHANGE]' ||
-    !/^change: (created|updated|deleted)$/u.test(lines[3]) ||
-    !lines[4].startsWith(idField) ||
-    !lines[5].startsWith(titleField)
-  )
-    return false;
-  try {
-    const id = JSON.parse(lines[4].slice(idField.length));
-    const title = JSON.parse(lines[5].slice(titleField.length));
-    return (
-      typeof id === 'string' &&
-      id.length > 0 &&
-      id.length <= 256 &&
-      typeof title === 'string' &&
-      title.length > 0
-    );
-  } catch {
-    return false;
-  }
-}
-
 function collectPrompt(occurrences, occurrence) {
   occurrences.set(JSON.stringify(occurrence), occurrence);
+}
+
+// DSH injects slash-selected instructions separately from the admitted
+// Inbox input. The skill-history policy checks their revision for replay.
+function isNativeSkillInstructions(event) {
+  const { source, content } = event.data;
+  return (
+    event.surfaceOp === 'append' &&
+    source?.kind === 'skill-invocation' &&
+    source.form === 'instructions' &&
+    typeof source.name === 'string' &&
+    source.name.length > 0 &&
+    content?.length === 1 &&
+    content[0].type === 'text' &&
+    typeof content[0].text === 'string'
+  );
+}
+
+/** A native retry can reopen file input from its own contiguous failure chain. */
+function continuedTurns(events, cursor, turn, ownFrom, readDirect) {
+  const prior = [];
+  for (; turn > 0; turn--) {
+    while (cursor >= ownFrom && events[cursor]?.type !== 'turn/end') {
+      if (events[cursor]?.type === 'turn/start') return;
+      cursor--;
+    }
+    const end = events[cursor--];
+    if (end?.data.turn !== turn || end.data.reason.kind !== 'error') return;
+    const inputs = [];
+    let failure;
+    for (; cursor >= ownFrom; cursor--) {
+      const event = events[cursor];
+      if (event.type === 'turn/start') {
+        if (event.data.turn !== turn) return;
+        break;
+      }
+      if (event.type === 'turn/end') return;
+      if (failure === undefined) {
+        if (event.type === 'assistant/attempt') failure = true;
+        if (event.type === 'step/start' || event.type === 'assistant/message')
+          failure = false;
+      }
+      if (event.type !== 'user/message') continue;
+      if (
+        isNativeRuntimeContext(event.data.source, event) ||
+        isNativeScheduleChangeNotice(event.data) ||
+        isNativeSkillInstructions(event)
+      )
+        continue;
+      if (
+        event.surfaceOp !== 'append' ||
+        (!isNativeRpcPrompt(event.data.source) &&
+          !isNativeContinuationInput(event.data))
+      )
+        return;
+      inputs.push(event);
+    }
+    if (cursor < ownFrom || !inputs.length || !failure) return;
+    inputs.reverse();
+    const [first, ...steers] = inputs;
+    if (steers.some(({ data }) => !isNativeRpcPrompt(data.source))) return;
+    const occurrences = inputs.map((event) => readDirect(event, turn));
+    if (occurrences.some((entry) => !entry)) return;
+    if (first.data.source.kind === 'user') {
+      if (!first.data.content.length) return;
+      prior.push(occurrences);
+      return prior.reverse();
+    }
+    // Empty retry messages carry no file input. Keep a group only if that
+    // failed turn also adopted a real steer.
+    if (steers.length) prior.push(occurrences);
+    cursor--;
+  }
 }
 
 // The controller's follow window is for display. Read adopted input from the
@@ -183,6 +242,7 @@ export function readPromptOrigins(
   let delegated = false;
   let unclassified = false;
   let onlyTeamRelays = true;
+  let retry;
   const subagentEpochs = new Set();
   const relayMessageIds = [];
   for (let seq = start.seq + 1; seq <= cursor; seq++) {
@@ -226,12 +286,15 @@ export function readPromptOrigins(
       continue;
     }
     if (!nativeOriginInput(source)) {
-      unclassified ||= !isNativeRuntimeContext(source, event);
+      unclassified ||=
+        !isNativeRuntimeContext(source, event) &&
+        !isNativeSkillInstructions(event);
       continue;
     }
-    if (isNativeRpcPrompt(source)) {
+    if (isNativeRpcPrompt(source) || source?.kind === 'retry') {
       const occurrence = readDirect(event, turn);
       if (!occurrence) return null;
+      if (isNativeContinuationInput(event.data)) retry = occurrence;
       collectPrompt(prompts, occurrence);
       continue;
     }
@@ -256,11 +319,22 @@ export function readPromptOrigins(
   if (scheduled.length && (inherited.size || delegated || unclassified))
     return null;
   if (goal && (prompts.size || scheduled.length || unclassified)) return null;
+  const directPrompts = [...prompts.values()];
+  const continued =
+    purpose === 'assistant' &&
+    retry &&
+    directPrompts[0] === retry &&
+    !inherited.size &&
+    !scheduled.length &&
+    !unclassified
+      ? continuedTurns(events, start.seq - 1, turn - 1, ownFrom, readDirect)
+      : undefined;
   return {
     turn,
-    prompts: [...prompts.values()],
+    prompts: directPrompts,
     delegated,
     inherited: [...inherited.values()],
+    ...(continued && { continuedTurns: continued }),
     ...(inherited.size && onlyTeamRelays && { teamRelay: true }),
     ...(subagentEpochs.size === 1 &&
       !subagentEpochs.has(undefined) && {
@@ -339,8 +413,29 @@ export async function observePromptOrigins(
       const waiting = direct
         ? null
         : delegations.pendingTeamPrompts(live, turn);
-      if (direct) origin = { ...origin, prompts: [direct] };
-      else if (waiting?.length)
+      if (direct) {
+        const { continuation, ...prompt } = direct;
+        origin = { ...origin, prompts: [prompt] };
+        if (continuation) {
+          const start = observed.events.findLast(
+            (event) =>
+              event.seq < cursor &&
+              event.type === 'turn/start' &&
+              event.data.turn === turn,
+          );
+          const prior =
+            start &&
+            continuedTurns(
+              observed.events,
+              start.seq - 1,
+              turn - 1,
+              observed.inheritedEventCount,
+              (event, sourceTurn) =>
+                nativePromptOccurrence(live, event.data, sourceTurn),
+            );
+          if (prior) origin.continuedTurns = prior;
+        }
+      } else if (waiting?.length)
         origin = {
           ...origin,
           prompts: waiting,
@@ -813,7 +908,11 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     const state = turns.get(session);
     if (!state?.firstInput)
       return { kind: agent.status === 'running' ? 'unproven' : 'clear' };
-    if (state.firstInput === 'prompt' || state.firstInput === 'schedule')
+    if (
+      state.firstInput === 'prompt' ||
+      state.firstInput === 'retry' ||
+      state.firstInput === 'schedule'
+    )
       return { kind: 'clear' };
     const origin = collect(
       session,
@@ -1013,7 +1112,13 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         return;
       const direct = nativePromptOccurrence(session, message, turn);
       // An undefined slot has seen no claim. Any competing input closes it.
-      state.preStepPrompt = state.preStepPrompt === undefined ? direct : null;
+      state.preStepPrompt =
+        state.preStepPrompt === undefined && direct
+          ? {
+              ...direct,
+              ...(isNativeContinuationInput(message) && { continuation: true }),
+            }
+          : null;
       const schedule = readScheduledMessage(message);
       if (state.preStepOpen) {
         if (message.source?.kind === 'schedule') {
@@ -1055,7 +1160,12 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
           state.automationInputId = message.id;
         }
       } else if (nativeOriginInput(message.source)) {
-        state.firstInput ??= direct === null ? 'delegated' : 'prompt';
+        state.firstInput ??=
+          direct === null
+            ? 'delegated'
+            : message.source.kind === 'retry'
+              ? 'retry'
+              : 'prompt';
         if (direct) collectPrompt(state.directClaims, direct);
         else {
           state.brandMediaBlocked = true;
@@ -1135,6 +1245,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
             root: root(session),
             prompts: [direct],
             claims:
+              event.data.source.kind !== 'retry' &&
               isNativeOrdinaryRoot(session.header) &&
               observedClaim(session, event.data, state.turn)
                 ? [direct]
@@ -1166,7 +1277,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     };
   }
 
-  function antOrigin(id) {
+  function directOrigin(id, allowContinuation = false) {
     const agent = liveAgent(id);
     if (!agent || agent.status !== 'running') return null;
     const session = original(agent.session);
@@ -1176,6 +1287,8 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     const cursor = origin ? origin.root.seq - 1 : -1;
     if (
       !state ||
+      (state.firstInput !== 'prompt' &&
+        (!allowContinuation || state.firstInput !== 'retry')) ||
       !origin ||
       origin.prompts.length < 1 ||
       origin.prompts.length > 16 ||
@@ -1197,21 +1310,33 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       cursor,
     };
   }
+  function antOrigin(id) {
+    return directOrigin(id);
+  }
   function brandMediaOrigin(id, phase) {
     const agent = liveAgent(id);
     if (!agent || agent.status !== 'running') return null;
     const session = original(agent.session);
     const state = turns.get(session);
+    if (!state || !isNativeOrdinaryRoot(session.header)) return null;
+    const continuationMaterial =
+      phase === 'material-dispatch' &&
+      state.firstInput === 'retry' &&
+      !state.automatedInput &&
+      !state.unprovenClaim &&
+      state.directClaims.size > 0;
     if (
-      !isNativeOrdinaryRoot(session.header) ||
-      state?.firstInput !== 'prompt' ||
-      state.brandMediaBlocked ||
-      state.directClaims.size !== 1
+      !continuationMaterial &&
+      (state.firstInput !== 'prompt' ||
+        state.brandMediaBlocked ||
+        state.directClaims.size !== 1)
     )
       return null;
     // rc.2 claims the inbox before prompt assembly. The durable message and
     // cursor become available only after assembly, before model dispatch.
-    return phase === 'assembly' ? state.stop.signal : antOrigin(id);
+    return phase === 'assembly'
+      ? state.stop.signal
+      : directOrigin(id, phase === 'material-dispatch');
   }
   function personalMemoryInput(id) {
     const agent = liveAgent(id);
@@ -1233,6 +1358,13 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     const state = agent && turns.get(original(agent.session));
     if (state?.automatedInput === 'schedule' && state.directClaims.size)
       return 'mixed';
+    if (
+      state?.firstInput === 'retry' &&
+      !state.automatedInput &&
+      !state.unprovenClaim &&
+      state.directClaims.size > 0
+    )
+      return 'continuation';
     return (
       state?.automatedInput ??
       (state?.firstInput === 'prompt' ? 'human' : 'other')

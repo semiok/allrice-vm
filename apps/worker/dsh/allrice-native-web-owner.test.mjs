@@ -34,6 +34,7 @@ import LlmRuntime, {
   CONTEXT_WINDOW_EXCEEDED_CODE,
   IMAGE_OFFLOAD_REQUIRED_CODE,
   LlmAdapter,
+  LlmError,
   ToolCallId,
   createMessage,
   createUserMessage,
@@ -192,6 +193,101 @@ it('keeps the admitted prompt of a long turn and excludes queued and future inpu
     delegated: false,
     inherited: [],
   });
+});
+
+it('retains original and steered file sources across a long sequence of empty retries', () => {
+  const failed = (turn, input, ...steers) => [
+    { type: 'turn/start', data: { turn } },
+    ...[input, ...steers].map((data) => ({
+      type: 'user/message',
+      data,
+      surfaceOp: 'append',
+    })),
+    { type: 'assistant/attempt', data: { turn } },
+    { type: 'turn/end', data: { turn, reason: { kind: 'error' } } },
+  ];
+  const text = (requestId) => ({
+    ...userPrompt(requestId),
+    content: [{ type: 'text', text: 'authorized file mention' }],
+  });
+  const retry = (turn) => ({
+    ...userPrompt('retry-' + turn),
+    source: { ...userPrompt('retry-' + turn).source, kind: 'retry' },
+    content: [],
+  });
+  const events = [
+    ...failed(
+      1,
+      text('original'),
+      {
+        id: 'slash-instructions',
+        source: {
+          kind: 'skill-invocation',
+          name: 'office',
+          form: 'instructions',
+        },
+        content: [
+          {
+            type: 'text',
+            text: '<skill_content name="office">Read a document</skill_content>',
+          },
+        ],
+      },
+      text('first-steer'),
+    ),
+    ...failed(2, retry(2), text('retry-steer')),
+    ...Array.from({ length: 65 }, (_, index) =>
+      failed(index + 3, retry(index + 3)),
+    ).flat(),
+    { type: 'turn/start', data: { turn: 68 } },
+    { type: 'user/message', data: retry(68), surfaceOp: 'append' },
+    { type: 'user/message', data: text('current-steer'), surfaceOp: 'append' },
+    {
+      type: 'user/message',
+      data: {
+        id: 'current-instructions',
+        source: {
+          kind: 'skill-invocation',
+          name: 'office',
+          form: 'instructions',
+        },
+        content: [
+          {
+            type: 'text',
+            text: '<skill_content name="office">Read the file</skill_content>',
+          },
+        ],
+      },
+      surfaceOp: 'append',
+    },
+  ].map((event, seq) => ({ ...event, seq }));
+  expect(
+    readPromptOrigins(
+      events,
+      events.length - 1,
+      68,
+      'assistant',
+      undefined,
+      0,
+      readDirect(promptRoot),
+    )?.continuedTurns?.map((group) => group.map(({ requestId }) => requestId)),
+  ).toEqual([
+    ['original', 'first-steer'],
+    ['retry-2', 'retry-steer'],
+  ]);
+  const lastEnd = events.findLastIndex(({ type }) => type === 'turn/end');
+  events[lastEnd].data.reason.kind = 'completed';
+  expect(
+    readPromptOrigins(
+      events,
+      events.length - 1,
+      68,
+      'assistant',
+      undefined,
+      0,
+      readDirect(promptRoot),
+    )?.continuedTurns,
+  ).toBeUndefined();
 });
 
 it('counts only the durable delivery when RC.4 also admits a Schedule change notice', () => {
@@ -1149,6 +1245,46 @@ it.each([true, false])(
     }
   },
 );
+
+it('observes only a newly reinserted retry and grants early compaction to its exact claim', async () => {
+  const f = promptFixture();
+  const issue = { ...f.issue(), continuation: true };
+  const retry = f.message(issue);
+  retry.source.kind = 'retry';
+  retry.content = [];
+  f.agent.inbox.nextTurn.push(retry);
+  const reader = f.open({
+    ...issue,
+    resumeMessageId: retry.id,
+    allowPreStepCompaction: true,
+  });
+  const claim = {
+    ...nativePromptOccurrence(f.agent.session, retry, 1),
+    continuation: true,
+  };
+  try {
+    expect(await f.next(reader)).toBe('ready');
+    expect(await f.outcome(issue)).toEqual({ messageId: null });
+    f.emit('claimed', retry, 1);
+    expect(f.observe.canCompactBeforeStep(claim)).toBe(false);
+    const unrelated = { ...retry, id: randomUUID() };
+    f.agent.inbox.nextTurn.push(unrelated);
+    f.emit('inserted', unrelated, 1);
+    expect(await f.outcome(issue)).toEqual({ messageId: null });
+    f.emit('inserted', retry, 1);
+    expect(await f.outcome(issue)).toEqual({ messageId: retry.id });
+    f.emit('claimed', retry, 1);
+    expect(f.observe.canCompactBeforeStep(claim)).toBe(true);
+    expect(
+      f.observe.canCompactBeforeStep({ ...claim, continuation: false }),
+    ).toBe(false);
+    expect(await f.next(reader)).toContain('inserted ');
+    expect(await f.next(reader)).toContain('claimed ');
+  } finally {
+    f.lifetime.abort();
+    await reader.cancel();
+  }
+});
 
 it('attests vocational declarations only for the exact current direct human claim', () => {
   const f = promptFixture(true);
@@ -2450,7 +2586,7 @@ it.each([
       await installNativeSessionRuntime(ctx, dir);
       await ctx.plugin(TokenMeter).await();
       await ctx
-        .plugin(accountCompactionEngine(BasicCompaction), {
+        .plugin(accountCompactionEngine(BasicCompaction, LlmError), {
           thresholdRatio: 0.4,
           headroomTokens: 100,
           retainTokens: 60,
@@ -2760,7 +2896,8 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
           plugin,
           `import Basic from ${JSON.stringify(native.href)};
 import { accountCompactionEngine } from ${JSON.stringify(new URL('./native-compaction.mjs', import.meta.url).href)};
-export default accountCompactionEngine(Basic);`,
+import { LlmError } from ${JSON.stringify(pathToFileURL(createRequire(native).resolve('@deepseek-ai/dsh-llm')).href)};
+export default accountCompactionEngine(Basic, LlmError);`,
         );
         await ctx.agentPresets.register({
           id: name,
@@ -2775,7 +2912,7 @@ export default accountCompactionEngine(Basic);`,
         });
       } else
         await ctx
-          .plugin(accountCompactionEngine(BasicCompaction), pressure)
+          .plugin(accountCompactionEngine(BasicCompaction, LlmError), pressure)
           .await();
       ctx.provide('sessionQuery', {
         async observeSession(id) {
@@ -3187,6 +3324,15 @@ export default accountCompactionEngine(Basic);`,
         'compaction',
         'compaction',
       ]);
+
+      expect(
+        agent.session
+          .snapshotEvents()
+          .findLast(({ type }) => type === 'turn/end')?.data.reason,
+      ).toMatchObject({
+        kind: 'error',
+        error: { code: 'MODEL_SWITCH_COMPACTION_FAILED' },
+      });
       const cold = await reopen();
       cold.model.select(selectedAfterFailure);
       cold.send(scheduleMessage('retry-after-reopen'), 'next-turn', true);
@@ -4522,4 +4668,23 @@ it('anchors antOrigin to prompts[0] across steered root prompts while keeping br
   });
   // brandMediaOrigin strictly forbids >1 direct claim.
   expect(f.brandMediaOrigin('root', 'dispatch')).toBeNull();
+});
+
+it('uses the original retry for material replay after a steer while denying brand dispatch', () => {
+  const f = fixture();
+  const root = f.agent('root');
+  root.status = 'running';
+  f.append(root, 'turn/start', { turn: 1 });
+  const retry = userPrompt('retry-first');
+  retry.source.kind = 'retry';
+  retry.content = [];
+  f.input(root, retry, 1);
+  f.input(root, userPrompt('direct-steer'), 1);
+  expect(f.brandMediaOrigin('root', 'material-dispatch')).toMatchObject({
+    rootSessionId: 'root',
+    requestId: 'retry-first',
+    messageId: 'message-retry-first',
+  });
+  expect(f.brandMediaOrigin('root', 'dispatch')).toBeNull();
+  expect(f.antOrigin('root')).toBeNull();
 });

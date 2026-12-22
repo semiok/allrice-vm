@@ -59,7 +59,7 @@ export function EmployeeFirstStart({
             });
             setStarting(true);
             setOpen(false);
-            window.location.assign(`/chatflow/4.0?${query}`);
+            window.location.assign(`/?${query}`);
           }}
         />
       )}

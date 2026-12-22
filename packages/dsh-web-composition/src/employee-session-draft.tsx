@@ -28,6 +28,8 @@ export type DraftModel = {
   reasoningEffort?: string;
 };
 
+const composerPlaceholder = '发消息或创建任务, / 调用指令, @ 文件或对话';
+
 export function waitForDraftSnapshot<T>(
   read: () => T | undefined,
   subscribe: (listener: () => void) => () => void,
@@ -336,146 +338,165 @@ export function EmployeeSessionDraftView({
           onDone={() => setRetirementNotice(0)}
         />
       )}
-      <div className={`${css.column} ${css.draftDock}`}>
-        {input.failure && (
-          <Notice tone={input.failure === 'check' ? 'neutral' : 'danger'}>
-            {input.failure === 'check'
-              ? '暂时无法确认会话是否已创建。'
-              : input.failure === 'retry-create'
-                ? '仍未确认会话创建结果。可以重试原请求。'
-                : input.failure === 'create'
-                  ? '暂时无法创建会话。可以重试。'
-                  : '暂时无法发送首条消息。可以重试。'}
-          </Notice>
-        )}
-        <Frame
-          className={css.draftFrame}
-          aria-busy={input.busy}
-          onSubmit={(event) => {
-            event.preventDefault();
-            submit();
-          }}
-        >
-          {!input.busy && input.files.length > 0 && (
-            <ul className={css.draftFiles}>
-              {input.files.map((file, index) => (
-                <li key={index}>
-                  <DshButton
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    aria-label={`移除附件 ${file.name}`}
-                    onClick={() =>
-                      draft.patch({
-                        files: input.files.filter((_, i) => i !== index),
-                      })
-                    }
-                  >
-                    {file.name} ×
-                  </DshButton>
-                </li>
-              ))}
-            </ul>
+      <div className={css.draftDockSeat}>
+        <div className={`${css.column} ${css.draftDock}`}>
+          {input.failure && (
+            <Notice tone={input.failure === 'check' ? 'neutral' : 'danger'}>
+              {input.failure === 'check'
+                ? '暂时无法确认会话是否已创建。'
+                : input.failure === 'retry-create'
+                  ? '仍未确认会话创建结果。可以重试原请求。'
+                  : input.failure === 'create'
+                    ? '暂时无法创建会话。可以重试。'
+                    : '暂时无法发送首条消息。可以重试。'}
+            </Notice>
           )}
-          <div className={css.draftEditor} ref={field}>
-            <DshTextarea
-              data-composer-input=""
-              aria-label="写下第一条消息"
-              placeholder="发消息或创建任务, / 调用指令, @ 文件或对话"
-              name="draft"
-              autoComplete="off"
-              rows={1}
-              value={input.busy ? '' : input.text}
-              readOnly={input.busy || input.restoring}
-              onChange={(event) => {
-                if (editable()) draft.patch({ text: event.target.value });
-              }}
-              onCompositionStart={() => {
-                composingUntil.current = Infinity;
-              }}
-              onCompositionEnd={() => {
-                composingUntil.current = Date.now() + 10;
-              }}
-              onKeyDown={(event) => {
-                if (
-                  event.key === 'Enter' &&
-                  !event.shiftKey &&
-                  !event.nativeEvent.isComposing &&
-                  event.keyCode !== 229 &&
-                  Date.now() >= composingUntil.current
-                ) {
-                  event.preventDefault();
-                  submit();
-                }
-              }}
-            />
-          </div>
-          <div className={css.draftControls} ref={controls}>
-            <input
-              ref={attachments}
-              type="file"
-              multiple
-              hidden
-              onChange={(event) => {
-                if (editable())
-                  draft.patch({
-                    files: [
-                      ...draft.snapshot().files,
-                      ...(event.target.files ?? []),
-                    ],
-                  });
-                event.target.value = '';
-              }}
-            />
-            <div className={css.draftTools}>
-              <DshButton
-                type="button"
-                variant="ghost"
-                size="sm"
-                data-composer-action="attach"
-                aria-label="添加附件"
-                disabled={input.busy || input.restoring}
-                onClick={() => attachments.current?.click()}
-              >
-                <IconPlusOutlineMedium size={14} />
-              </DshButton>
+          <Frame
+            className={css.draftFrame}
+            aria-busy={input.busy}
+            onSubmit={(event) => {
+              event.preventDefault();
+              submit();
+            }}
+          >
+            {!input.busy && input.files.length > 0 && (
+              <ul className={css.draftFiles}>
+                {input.files.map((file, index) => (
+                  <li key={index}>
+                    <DshButton
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`移除附件 ${file.name}`}
+                      onClick={() =>
+                        draft.patch({
+                          files: input.files.filter((_, i) => i !== index),
+                        })
+                      }
+                    >
+                      {file.name} ×
+                    </DshButton>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className={css.draftEditor} data-input-scroll="" ref={field}>
+              <div className={css.draftGrow}>
+                <DshTextarea
+                  data-composer-input=""
+                  aria-label="写下第一条消息"
+                  placeholder={composerPlaceholder}
+                  name="draft"
+                  autoComplete="off"
+                  rows={1}
+                  value={input.busy ? '' : input.text}
+                  readOnly={input.busy || input.restoring}
+                  onChange={(event) => {
+                    if (editable()) draft.patch({ text: event.target.value });
+                  }}
+                  onCompositionStart={() => {
+                    composingUntil.current = Infinity;
+                  }}
+                  onCompositionEnd={() => {
+                    composingUntil.current = Date.now() + 10;
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === 'Enter' &&
+                      !event.shiftKey &&
+                      !event.nativeEvent.isComposing &&
+                      event.keyCode !== 229 &&
+                      Date.now() >= composingUntil.current
+                    ) {
+                      event.preventDefault();
+                      submit();
+                    }
+                  }}
+                />
+                <span
+                  className={css.draftPlaceholder}
+                  data-composer-placeholder=""
+                  data-draft-composer-placeholder=""
+                  aria-hidden
+                >
+                  {composerPlaceholder}
+                </span>
+              </div>
             </div>
-            <div className={css.draftTrailing}>
-              <ModelPicker
-                selected={selectedModel}
-                models={input.models}
-                loading={input.modelsLoading}
-                disabled={input.busy || input.restoring || !input.models.length}
-                onSelect={(key) => {
-                  if (!editable()) return;
-                  const model = input.models.find(
-                    (option) => option.key === key,
-                  );
-                  if (model) draft.patch({ model });
+            <div className={css.draftControls} ref={controls}>
+              <input
+                ref={attachments}
+                type="file"
+                multiple
+                hidden
+                onChange={(event) => {
+                  if (editable())
+                    draft.patch({
+                      files: [
+                        ...draft.snapshot().files,
+                        ...(event.target.files ?? []),
+                      ],
+                    });
+                  event.target.value = '';
                 }}
               />
-              {input.failure ? (
-                <DshButton type="submit" size="sm" disabled={!canSend}>
-                  {input.failure === 'check'
-                    ? '核对状态'
-                    : input.failure === 'retry-create'
-                      ? '重试原请求'
-                      : '重试'}
-                </DshButton>
-              ) : (
+              <div className={css.draftTools}>
                 <DshButton
-                  type="submit"
-                  variant="primary"
-                  data-composer-action="send"
-                  aria-label="发送消息"
-                  disabled={!canSend}
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-composer-action="attach"
+                  aria-label="添加附件"
+                  disabled={input.busy || input.restoring}
+                  onClick={() => attachments.current?.click()}
                 >
-                  <span aria-hidden="true">↑</span>
+                  <IconPlusOutlineMedium size={14} />
                 </DshButton>
-              )}
+              </div>
+              <div className={css.draftTrailing}>
+                <ModelPicker
+                  selected={selectedModel}
+                  models={input.models}
+                  loading={input.modelsLoading}
+                  disabled={
+                    input.busy || input.restoring || !input.models.length
+                  }
+                  onSelect={(key) => {
+                    if (!editable()) return;
+                    const model = input.models.find(
+                      (option) => option.key === key,
+                    );
+                    if (model) draft.patch({ model });
+                  }}
+                />
+                {input.failure ? (
+                  <DshButton type="submit" size="sm" disabled={!canSend}>
+                    {input.failure === 'check'
+                      ? '核对状态'
+                      : input.failure === 'retry-create'
+                        ? '重试原请求'
+                        : '重试'}
+                  </DshButton>
+                ) : (
+                  <DshButton
+                    type="submit"
+                    variant="primary"
+                    data-composer-action="send"
+                    aria-label="发送消息"
+                    disabled={!canSend}
+                  >
+                    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
+                      <path
+                        d="M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z"
+                        fill="currentColor"
+                      />
+                    </svg>
+                  </DshButton>
+                )}
+              </div>
             </div>
-          </div>
-        </Frame>
+          </Frame>
+        </div>
       </div>
     </section>
   );

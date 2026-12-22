@@ -9,7 +9,8 @@ import ChatFlowPage from './page';
 import ChatFlowEmployeesPage from './employees/page';
 import ChatFlowGovernancePage from './governance/page';
 import HomePage from '../page';
-import EmployeeNativeEntryPage from './4.0/page';
+import LegacyWorkbenchPage from './4.0/page';
+import EmployeeNativeEntryPage from './4.0/employee-entry-page';
 import { controlAccountWorkbench } from '../../lib/d-entry/account-workbench-http';
 import { EmployeeFirstStart } from './4.0/employee-first-start';
 import {
@@ -112,7 +113,7 @@ async function openEntry(selectors: Record<string, string | string[]> = {}) {
   }
   if (response.status === 409) {
     expect(response.headers.get('x-allrice-entry-recover')).toBe('1');
-    throw Error('/chatflow/4.0');
+    throw Error('/');
   }
   const status =
     response.status === 403
@@ -130,33 +131,52 @@ describe('ChatFlow 4.2 default entry routing', () => {
     entry.host = 'localhost';
   });
 
-  it('redirects /, /chatflow, /chatflow/employees, and /chatflow/governance directly to /chatflow/4.0 across all hosts without 3.x fallback', async () => {
+  it('uses the employee entry at root and redirects legacy workbench bookmarks with their selectors', async () => {
+    const searchParams = Promise.resolve(savedSelection);
     for (const host of [
       'localhost',
       'allrice.bplabs.xyz',
       'allricevm.bplabs.xyz',
     ]) {
       entry.host = host;
-      await expect(HomePage()).rejects.toThrow('/chatflow/4.0');
-      await expect(
-        ChatFlowPage({ searchParams: Promise.resolve({}) }),
-      ).rejects.toThrow('/chatflow/4.0');
-      await expect(
-        ChatFlowPage({
-          searchParams: Promise.resolve({
-            employee: '',
-            session: 'legacy-bookmark',
-          }),
-        }),
-      ).rejects.toThrow('/chatflow/4.0');
-      expect(() => ChatFlowEmployeesPage()).toThrow('/chatflow/4.0');
-      expect(() => ChatFlowGovernancePage()).toThrow('/chatflow/4.0');
+      const home = await HomePage({ searchParams });
+      expect(home.props.children[1].type).toBe(EmployeeNativeEntryPage);
+      await expect(LegacyWorkbenchPage({ searchParams })).rejects.toThrow(
+        new Error('/?' + new URLSearchParams(savedSelection)),
+      );
+      await expect(ChatFlowPage({ searchParams })).rejects.toThrow(
+        new Error('/?' + new URLSearchParams(savedSelection)),
+      );
+      expect(() => ChatFlowEmployeesPage()).toThrow(new Error('/'));
+      expect(() => ChatFlowGovernancePage()).toThrow(new Error('/'));
     }
+    entry.host = 'allrice-admin.bplabs.xyz';
+    await expect(HomePage({ searchParams })).rejects.toThrow(
+      new Error('/runtime-console'),
+    );
     expect(entry.released).not.toHaveBeenCalled();
     expect(entry.find).not.toHaveBeenCalled();
   });
 
-  it('routes /r/[id] reference deep-links directly to authenticated download and forwards only valid same-org workspaceId', async () => {
+  it('preserves the complete selection when a legacy bookmark has retired aliases', async () => {
+    const searchParams = Promise.resolve({
+      ...savedSelection,
+      session: 'old-thread',
+      employee: 'old-employee',
+      organizationId: 'legacy-organization',
+    });
+    const target = '/?' + new URLSearchParams(savedSelection);
+    await expect(ChatFlowPage({ searchParams })).rejects.toHaveProperty(
+      'message',
+      target,
+    );
+    await expect(LegacyWorkbenchPage({ searchParams })).rejects.toHaveProperty(
+      'message',
+      target,
+    );
+  });
+
+  it('routes reference downloads and recovers legacy chat bookmarks', async () => {
     const organizationId = '10000000-0000-4000-8000-000000000000';
     const workspaceId = '10000000-0000-4000-8000-000000000001';
     const referenceSource = '10000000-0000-4000-8000-000000000002';
@@ -177,25 +197,34 @@ describe('ChatFlow 4.2 default entry routing', () => {
       ChatFlowPage({
         searchParams: Promise.resolve({ workspaceId }),
       }),
-    ).rejects.toThrow(`/chatflow/4.0?workspaceId=${workspaceId}`);
-    // Cross-org workspaceId without reference target must not be forwarded as a same-org workspaceId.
+    ).rejects.toThrow(`/?workspaceId=${workspaceId}`);
     await expect(
       ChatFlowPage({
         searchParams: Promise.resolve({ organizationId, workspaceId }),
       }),
-    ).rejects.toThrow('/chatflow/4.0');
+    ).rejects.toHaveProperty('message', '/');
     await expect(
       ChatFlowPage({
         searchParams: Promise.resolve({ workspaceId: 'not-a-uuid' }),
       }),
-    ).rejects.toThrow('/chatflow/4.0');
+    ).rejects.toHaveProperty('message', '/');
     await expect(
       ChatFlowPage({
         searchParams: Promise.resolve({
           workspaceId: [workspaceId, workspaceId],
         }),
       }),
-    ).rejects.toThrow('/chatflow/4.0');
+    ).rejects.toHaveProperty('message', '/');
+    await expect(
+      ChatFlowPage({
+        searchParams: Promise.resolve({ employee: '', session: 'old' }),
+      }),
+    ).rejects.toHaveProperty('message', '/');
+    await expect(
+      ChatFlowPage({
+        searchParams: Promise.resolve({ workspaceId, session: 'old' }),
+      }),
+    ).rejects.toHaveProperty('message', '/?workspaceId=' + workspaceId);
   });
   it('offers the first employee form only with an authorized creation workspace', async () => {
     entry.context.mockResolvedValue({
@@ -265,8 +294,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     const page = await openEntry();
     expect(page.type).toBe(EmployeeAccountOpening);
     expect(page.props.href).toBe(
-      '/chatflow/4.0/account?' +
-        new URLSearchParams({ mode: 'draft', ...selected }),
+      '/?' + new URLSearchParams({ mode: 'draft', ...selected }),
     );
   });
   it('uses directory discovery for a new tab regardless of the legacy shared selection', async () => {
@@ -302,9 +330,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     expect(entry.prepareAssignments).toHaveBeenCalledWith(owner);
     expect(page.type).toBe(EmployeeAccountOpening);
     expect(page.props).toEqual({
-      href:
-        '/chatflow/4.0/account?' +
-        new URLSearchParams({ mode: 'draft', ...selected }),
+      href: '/?' + new URLSearchParams({ mode: 'draft', ...selected }),
       startupAssets: ['/sealed-account-entry'],
       organizationId: 'organization',
       sessionId: 'login',
@@ -335,7 +361,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     expect(page.type).toBe(EmployeeAccountOpening);
     expect(page.props).toEqual({
       selection: draft,
-      href: '/chatflow/4.0/account?' + new URLSearchParams(draft),
+      href: '/?' + new URLSearchParams(draft),
       organizationId,
       sessionId,
       startupAssets: ['/sealed-account-entry'],
@@ -347,7 +373,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
       new IdentityError('tenant_context_invalid'),
     );
     const input = { searchParams: Promise.resolve({}) };
-    await expect(ChatFlowPage(input)).rejects.toThrow('/chatflow/4.0');
+    await expect(ChatFlowPage(input)).rejects.toThrow('/');
     const denied = await EmployeeNativeEntryPage(input);
     expect(denied.props).toEqual({ status: 'denied' });
     expect(entry.find).not.toHaveBeenCalled();
@@ -357,7 +383,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     'reauthenticates a saved entry with an old %s marker and keeps its selectors in next',
     async (openError) => {
       entry.context.mockResolvedValue(null);
-      const next = '/chatflow/4.0?' + new URLSearchParams(savedSelection);
+      const next = '/?' + new URLSearchParams(savedSelection);
       await expect(
         EmployeeNativeEntryPage({
           searchParams: Promise.resolve({ ...savedSelection, openError }),
@@ -377,9 +403,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     );
     expect(entry.find).not.toHaveBeenCalled();
     expect(page.type).toBe(EmployeeAccountOpening);
-    expect(page.props.href).toBe(
-      '/chatflow/4.0/account?' + new URLSearchParams(savedSelection),
-    );
+    expect(page.props.href).toBe('/?' + new URLSearchParams(savedSelection));
   });
 
   it.each([
@@ -393,7 +417,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
       entry.find.mockResolvedValue(null);
       entry.createWorkspace.mockResolvedValue('current-workspace');
       await expect(openEntry({ ...savedSelection, openError })).rejects.toThrow(
-        /^\/chatflow\/4\.0$/,
+        /^\/$/,
       );
       expect(entry.find).toHaveBeenCalledExactlyOnceWith(currentLogin);
       expect(entry.createWorkspace).toHaveBeenCalledExactlyOnceWith(
@@ -501,11 +525,13 @@ describe('ChatFlow 4.2 default entry routing', () => {
     expect(forged.props.selection).toEqual(savedSelection);
   });
 
-  it.each([
+  it.each<Record<string, string | string[]>>([
     { threadId: ['one', 'two'], openError: 'denied' },
     { openError: ['failed', 'denied'] },
     { workspaceId: 'invalid', openError: 'failed' },
     { threadId: '', openError: 'denied' },
+    { mode: 'draft' },
+    { prepare: '1', mode: 'draft' },
   ])('rejects malformed selectors and markers %j', async (overrides) => {
     entry.context.mockResolvedValue(currentLogin);
     const page = await openEntry({ ...savedSelection, ...overrides });
@@ -547,8 +573,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     expect(entry.prepareAssignments).toHaveBeenCalledTimes(3);
     expect(page.type).toBe(EmployeeAccountOpening);
     expect(page.props.href).toBe(
-      '/chatflow/4.0/account?' +
-        new URLSearchParams({ mode: 'draft', ...selected }),
+      '/?' + new URLSearchParams({ mode: 'draft', ...selected }),
     );
   });
 

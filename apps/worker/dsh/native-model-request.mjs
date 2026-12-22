@@ -1,3 +1,4 @@
+import { isNativeScheduleChangeNotice } from './native-inbox-facts.mjs';
 import { Buffer } from 'node:buffer';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { URL } from 'node:url';
@@ -16,7 +17,6 @@ import {
 
 import { installDeferredAutomationCompaction } from './native-compaction.mjs';
 import {
-  isNativeScheduleChangeNotice,
   observeDelegatedInputs,
   observePromptOrigins,
   readSkillInputAdmission,
@@ -961,6 +961,9 @@ export function mountNativeModel({
                 rootSessionId: origin.rootSessionId,
                 sourceTurn: origin.turn,
                 prompts: origin.prompts,
+                ...(origin.continuedTurns && {
+                  continuedTurns: origin.continuedTurns,
+                }),
                 ...(origin.scheduled && { scheduled: origin.scheduled }),
                 ...(origin.goal && { goal: origin.goal }),
                 ...(origin.subagentGrantEpoch && {

@@ -42,6 +42,26 @@ export function employeeEntryQuery(query: string, prepare: boolean) {
   return { params, selection: selection.data, operationId: operation.data };
 }
 
+/** If a proxy strips document headers, the prepared URL can land here again. */
+export function allowAccountDocumentHandoff(
+  href: string,
+  sessionId: string,
+  retry: boolean,
+) {
+  const atDestination =
+    new URL(href, window.location.href).href === window.location.href;
+  const key = 'allrice.account-document-handoff';
+  const destination = JSON.stringify([sessionId, href]);
+  try {
+    if (atDestination && !retry && sessionStorage.getItem(key) === destination)
+      return false;
+    sessionStorage.setItem(key, destination);
+    return true;
+  } catch {
+    return !atDestination || retry;
+  }
+}
+
 export async function readEmployeeEntryIdentity(
   selection: DEntrySelectionInput,
   signal: AbortSignal,

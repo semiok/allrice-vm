@@ -83,9 +83,7 @@ export async function verifyDraftComposerParity(
         requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
       );
       const input = card.querySelector('[data-composer-input]')!;
-      const scroll = local
-        ? input.parentElement!
-        : card.querySelector('[data-input-scroll]')!;
+      const scroll = card.querySelector('[data-input-scroll]')!;
       const row = card.lastElementChild!;
       const tools = local
         ? row.querySelector('[data-composer-action="attach"]')!.parentElement!
@@ -95,10 +93,25 @@ export async function verifyDraftComposerParity(
       const send = local
         ? card.querySelector('[data-composer-action="send"]')!
         : trailing.lastElementChild!;
+      const model = trailing.querySelector(
+        local
+          ? '[data-slot="workbench-select-trigger"]'
+          : '[aria-haspopup="menu"]',
+      )!;
+      const effort = local
+        ? model.querySelector('[data-draft-model-effort]')
+        : model.querySelector(':scope > span:nth-of-type(2)');
+      const modelName = local
+        ? model.querySelector('[data-draft-model-name]')
+        : model.querySelector('[data-model-id]');
+      const placeholder = local
+        ? card.querySelector('[data-draft-composer-placeholder]')
+        : input.nextElementSibling;
       const bounds = card.getBoundingClientRect();
       const shape = (node: Element) => {
-        const { x, y, width, height } = node.getBoundingClientRect();
-        return { left: x - bounds.x, top: y - bounds.y, width, height };
+        const { left, top, right, bottom, width, height } =
+          node.getBoundingClientRect();
+        return { left, top, right, bottom, width, height };
       };
       const css = (node: Element, keys: string[]) => {
         const style = getComputedStyle(node);
@@ -113,9 +126,7 @@ export async function verifyDraftComposerParity(
       probe.remove();
       return {
         expectedSend,
-        x: bounds.x,
-        width: bounds.width,
-        height: bounds.height,
+        cardBox: shape(card),
         bottom: innerHeight - bounds.bottom,
         viewport: [innerWidth, document.documentElement.scrollWidth],
         card: css(card, [
@@ -148,6 +159,36 @@ export async function verifyDraftComposerParity(
           style: css(row, ['padding', 'flex-wrap', 'gap', 'justify-content']),
         },
         groups: [css(tools, ['column-gap']), css(trailing, ['column-gap'])],
+        placeholder:
+          placeholder && getComputedStyle(placeholder).visibility === 'visible'
+            ? {
+                box: shape(placeholder),
+                style: css(placeholder, ['color', 'font-size', 'line-height']),
+              }
+            : null,
+        model: {
+          box: shape(model),
+          name: modelName
+            ? { box: shape(modelName), text: modelName.textContent }
+            : null,
+          style: css(model, [
+            'font-size',
+            'line-height',
+            'font-weight',
+            'padding',
+            'gap',
+          ]),
+          effort:
+            effort &&
+            getComputedStyle(effort).display !== 'none' &&
+            getComputedStyle(effort.parentElement!).display !== 'none'
+              ? {
+                  box: shape(effort),
+                  clipped: effort.scrollWidth > effort.clientWidth,
+                  text: effort.textContent,
+                }
+              : null,
+        },
         attach: {
           box: shape(attach),
           style: css(attach, ['background-color', 'color']),
@@ -179,6 +220,9 @@ export async function verifyDraftComposerParity(
         await page.evaluate(() => document.fonts.ready);
         const stock = [];
         await native.waitFor();
+        await native
+          .locator('[aria-haspopup="menu"] [data-model-id]')
+          .waitFor({ state: 'attached' });
         for (const [index, { text }] of states.entries()) {
           const editor = native.locator(
             '[data-composer-input][contenteditable="true"]',
@@ -200,9 +244,14 @@ export async function verifyDraftComposerParity(
           await native.getByRole('switch', { name: switchName }).count(),
         ).toBe(0);
         const editor = draft.getByRole('textbox');
-        // A visible textarea can still sit behind the native mobile drawer
-        // while it closes. Use a real pointer action before entering text.
-        await editor.click();
+        await draft.locator('[data-draft-model-effort]').waitFor({
+          state: 'attached',
+        });
+        await expect
+          .poll(() =>
+            editor.evaluate((node) => document.activeElement === node),
+          )
+          .toBe(true);
         for (const [index, { text }] of states.entries()) {
           await editor.fill(text);
           await expect.poll(() => editor.inputValue()).toBe(text);
@@ -221,6 +270,33 @@ export async function verifyDraftComposerParity(
             });
         }
         await editor.fill('');
+        if (width === 390 && theme === 'light') {
+          const model = draft.locator('[data-slot="workbench-select-trigger"]');
+          await model.hover();
+          expect(
+            await model.evaluate(
+              (node) => getComputedStyle(node, '::before').height,
+            ),
+          ).toBe('28px');
+          const guide = localSessionDraft(page);
+          await guide.locator('[data-guide-page]').first().click();
+          const back = guide.getByRole('button', {
+            name: '返回新会话',
+            exact: true,
+          });
+          const menu = page.getByRole('button', {
+            name: '展开侧边栏',
+            exact: true,
+          });
+          const [backBox, menuBox] = await Promise.all([
+            back.boundingBox(),
+            menu.boundingBox(),
+          ]);
+          expect(backBox!.x).toBeGreaterThanOrEqual(
+            menuBox!.x + menuBox!.width,
+          );
+          await back.click();
+        }
         await options.openNative();
       }
     }
@@ -234,31 +310,65 @@ export async function verifyDraftComposerParity(
     for (const { width, theme, state, stock, local } of results) {
       const label = `${width} ${theme} state ${state}`;
       expect(local.viewport, label).toEqual([width, width]);
-      expect(local.x, label).toBeCloseTo(stock.x, 0);
-      expect(local.width, label).toBeCloseTo(stock.width, 0);
-      expect(local.height, label).toBeCloseTo(stock.height, 0);
       expect(stock.bottom, label).toBeCloseTo(30, 0);
-      expect(local.bottom, label).toBeCloseTo(
-        width === 390 ? 56 : stock.bottom,
-        0,
-      );
+      const sameBox = (
+        actual: typeof local.cardBox,
+        reference: typeof stock.cardBox,
+        part: string,
+      ) => {
+        for (const dimension of [
+          'left',
+          'top',
+          'right',
+          'bottom',
+          'width',
+          'height',
+        ] as const)
+          expect(
+            Math.abs(actual[dimension] - reference[dimension]),
+            `${label} ${part} ${dimension}`,
+          ).toBeLessThanOrEqual(0.5);
+      };
+      sameBox(local.cardBox, stock.cardBox, 'card');
       for (const key of ['card', 'groups'] as const)
         expect(local[key], label).toEqual(stock[key]);
       expect(stock.send.style[0], `${label} native accent`).toBe(
         stock.expectedSend,
       );
-      for (const key of ['input', 'scroll', 'row', 'attach', 'send'] as const) {
+      for (const key of [
+        'input',
+        'scroll',
+        'row',
+        'attach',
+        'model',
+        'send',
+      ] as const) {
         const expected =
           key === 'send'
             ? [local.expectedSend, stock.send.style[1]]
             : stock[key].style;
         expect(local[key].style, `${label} ${key}`).toEqual(expected);
-        for (const dimension of ['left', 'top', 'width', 'height'] as const)
-          expect(
-            local[key].box[dimension],
-            `${label} ${key} ${dimension}`,
-          ).toBeCloseTo(stock[key].box[dimension], 0);
+        sameBox(local[key].box, stock[key].box, key);
       }
+      if (state === 0) {
+        expect(local.placeholder, `${label} draft placeholder`).not.toBeNull();
+        expect(stock.placeholder, `${label} native placeholder`).not.toBeNull();
+        expect(local.placeholder!.style, label).toEqual(
+          stock.placeholder!.style,
+        );
+        sameBox(local.placeholder!.box, stock.placeholder!.box, 'placeholder');
+      }
+      expect(local.model.effort, `${label} draft effort`).toMatchObject({
+        clipped: false,
+        text: 'High',
+      });
+      expect(stock.model.effort, `${label} native effort`).toMatchObject({
+        clipped: false,
+        text: 'High',
+      });
+      sameBox(local.model.effort!.box, stock.model.effort!.box, 'effort');
+      expect(local.model.name?.text, label).toBe(stock.model.name?.text);
+      sameBox(local.model.name!.box, stock.model.name!.box, 'model name');
       expect(local.scroll.scrollable, label).toBe(state === 2);
       expect(stock.scroll.scrollable, label).toBe(state === 2);
     }

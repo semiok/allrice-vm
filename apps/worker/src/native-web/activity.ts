@@ -1,3 +1,4 @@
+import { isNativeScheduleChangeNotice } from './native-inbox-facts.mjs';
 import { createLinkedAbortSignal } from '@allrice/person-vm';
 import type { JobListFrame } from '@deepseek-ai/dsh-api-job-controller/types';
 import type { GoalView } from '@deepseek-ai/dsh-goal/types';
@@ -75,6 +76,7 @@ function pendingWork(inbox: unknown): NativeWork | undefined {
         typeof item.id !== 'string'
       )
         throw new TypeError('Invalid native inbox message');
+      if (isNativeScheduleChangeNotice(item)) continue;
       const source = item.source;
       if (source && typeof source === 'object' && !Array.isArray(source)) {
         if (source.kind === 'schedule') return 'schedule';

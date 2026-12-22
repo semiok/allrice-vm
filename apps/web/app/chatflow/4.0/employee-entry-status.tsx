@@ -31,8 +31,8 @@ export type EmployeeEntryStatus =
   | 'closing'
   | 'unknown';
 
-const entryPath = '/chatflow/4.0';
-const signInPath = '/login?next=%2Fchatflow%2F4.0';
+const entryPath = '/';
+const signInPath = '/login?next=%2F';
 const navigation = {
   'sign-in': { href: signInPath, label: '重新登录', icon: 'login' },
   'switch-account': { href: signInPath, label: '切换账号', icon: 'swap' },

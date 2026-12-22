@@ -106,7 +106,7 @@ export const teamFeature: WorkbenchFeature<TeamPorts> = {
                   employeeInstanceId,
                   threadId,
                 });
-                location.assign('/chatflow/4.0?' + query);
+                location.assign('/?' + query);
               }
               return;
             }

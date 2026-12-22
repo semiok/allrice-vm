@@ -833,7 +833,7 @@ function accountMuxSource(source) {
   // Scope each item after iteration yields. Wrap the whole item so its
   // delivery and title projection retain the same endpoint across awaits.
   const item =
-    /for await \(const item of stream\) \{\s+if \(item\.scopeId !== scopeId \|\|\s+!isRemoteJsonValue\(item\.value\)\)\s+throw denied\(\);\s+const current = authority/u.exec(
+    /for await \(const item of stream\) \{\s+if \(item\.scopeId !== scopeId \|\|\s+!isRemoteJsonValue\(item\.value\)\)\s+throw denied\(\);(?=\s+const (?:accessCatalog = endpoint|current = authority))/u.exec(
       source,
     )?.[0];
   const itemEnd =
@@ -845,20 +845,37 @@ function accountMuxSource(source) {
   if (!item || !itemEnd || first < 0 || last < first)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED account-mux-item');
   const itemBody = source.slice(first, last);
-  const continues = itemBody.split('continue;');
-  if (continues.length !== 2)
+  const modelOnly = /if \(!rest\.length\)\s+continue;/u.exec(itemBody)?.[0];
+  if (!modelOnly)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED account-mux-model-only');
+  let tracedItem = replaceObservation(
+    itemBody,
+    modelOnly,
+    modelOnly.replace('continue;', 'return;'),
+    'account-mux-model-only',
+  );
+  const revokeOnly =
+    /await revokeAccess\(\(\) => ids, \(\) => !active\.aborted\);\s+continue;/u.exec(
+      itemBody,
+    )?.[0];
+  if (revokeOnly)
+    tracedItem = replaceObservation(
+      tracedItem,
+      revokeOnly,
+      revokeOnly.replace('continue;', 'return;'),
+      'account-mux-revoke-only',
+    );
+  if (tracedItem.includes('continue;'))
     throw Error('BENCH_TRACE_ANCHOR_CHANGED account-mux-item-continue');
   return replaceObservation(
     source,
     itemBody + itemEnd[0],
-    continues
-      .join('return;')
-      .replace(
-        'for await (const item of stream) {',
-        'for await (const item of stream) {\nawait ' +
-          use +
-          '.readUnderOwner(benchMux, "item", async () => {',
-      ) +
+    tracedItem.replace(
+      'for await (const item of stream) {',
+      'for await (const item of stream) {\nawait ' +
+        use +
+        '.readUnderOwner(benchMux, "item", async () => {',
+    ) +
       '\n});\n}' +
       itemEnd[1],
     'account-mux-item',
@@ -3814,9 +3831,15 @@ export function workerTraceHooks(checkout, probe) {
             retire,
           'a4-model-sync-retire',
         );
+        const invoke =
+          /const finishSend = startInboxStage\('wire-send'\);\s+offered = true;/u.exec(
+            source,
+          )?.[0];
+        if (!invoke)
+          throw Error('BENCH_TRACE_ANCHOR_CHANGED a4-inbox-offer-invoke');
         for (const [marker, phase] of [
           ["stage = 'inbox-offer';", 'start'],
-          ['offered = true;', 'invoke'],
+          [invoke, 'invoke'],
         ])
           source = replaceObservation(
             source,

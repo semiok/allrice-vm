@@ -40,6 +40,10 @@ export function startEmployeeAccountWebEntry(
 
   scope.__ALLRICE_ACCOUNT_WORKBENCH__ = workbench;
   document.documentElement.setAttribute('data-allrice-account-workbench', '');
+  document.documentElement.toggleAttribute(
+    'data-allrice-opening-initial-thread',
+    'threadId' in workbench.initial,
+  );
   container.classList.add('allrice-account-workbench-content');
   scope.__DSH_TRANSPORT__ = profile.transport;
   const upload = profile.uploadAttachment && {
@@ -52,6 +56,9 @@ export function startEmployeeAccountWebEntry(
       delete scope.__ALLRICE_ACCOUNT_WORKBENCH__;
       document.documentElement.removeAttribute(
         'data-allrice-account-workbench',
+      );
+      document.documentElement.removeAttribute(
+        'data-allrice-opening-initial-thread',
       );
       container.classList.remove('allrice-account-workbench-content');
     }

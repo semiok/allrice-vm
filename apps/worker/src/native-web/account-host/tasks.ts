@@ -20,6 +20,7 @@ import {
   DEntryTeamReturnAuthorizationSchema,
   BrandMediaAiTicketSchema,
   sameDEntryAccountVm,
+  UuidSchema,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionBinding,
   type DEntryTaskSteer,
@@ -47,6 +48,7 @@ import {
   recordDEntryA2ModelSync,
   settleDEntryA2ModelSync,
   readDEntryEmployeeSessionOrigin,
+  readCurrentPersonVmWakeEmployee,
   readDEntryLoginDispatchDeadline,
   pinDEntryReturnFileProofValidity,
   withRetryableTransaction,
@@ -76,6 +78,9 @@ import {
   type AccountModelSyncOperation,
 } from '../account-capabilities/model-wire.js';
 import {
+  accountTaskContinuation,
+  accountTaskContinuationCut,
+  accountTaskInboxAcceptance,
   createAccountTaskObserver,
   readAccountDispatchReceipt,
 } from '../account-task-observer.js';
@@ -603,12 +608,24 @@ export function createAccountHostTaskRuntime(
         unconfirmed?: true;
       }
     >();
+    const resumeReceipts = new Map<
+      string,
+      {
+        kind: 'accepted';
+        executionId: string;
+        attemptId: string;
+        receiptId: string;
+        messageId: string;
+        cursor: number;
+      }
+    >();
     const revokedPromptAttempts = new Set<string>();
     owner.revoked.addEventListener(
       'abort',
       () => {
         for (const { done } of promptTerminals.values()) done.resolve();
         revokedPromptAttempts.clear();
+        resumeReceipts.clear();
       },
       { once: true },
     );
@@ -684,6 +701,7 @@ export function createAccountHostTaskRuntime(
       acceptance: { messageId: string; cursor: number },
       signal: AbortSignal,
       teamReturn = false,
+      continuation?: { scopeId: string; continuation: true },
     ) {
       const proof = z
         .object({ checkpointId: z.hex().length(64) })
@@ -699,6 +717,7 @@ export function createAccountHostTaskRuntime(
               messageId: acceptance.messageId,
               cursor: acceptance.cursor,
               ...(teamReturn && { teamReturn: true }),
+              ...continuation,
             },
             signal,
             owner,
@@ -732,6 +751,7 @@ export function createAccountHostTaskRuntime(
           acceptance,
           signal,
           teamReturn,
+          accountTaskContinuationCut(task),
         );
       },
       readTeam: (root, signal) => antActivity(entry, owner, signal, root),
@@ -764,6 +784,13 @@ export function createAccountHostTaskRuntime(
                 source: task.source,
                 requestId: task.requestId,
                 scopeId: attempt.attemptId,
+                ...(task.source === 'prompt' &&
+                  task.input.requeuedPromptRequestId !== undefined && {
+                    nativeRequestId: UuidSchema.parse(
+                      task.input.requeuedPromptRequestId,
+                    ),
+                  }),
+                ...accountTaskContinuation(task),
               },
               signal,
               owner,
@@ -799,7 +826,6 @@ export function createAccountHostTaskRuntime(
           : { kind: 'accepted' as const, ...receipt };
       }
       if (accountSkipRequested(task)) {
-        if (task.state === 'recovering') return { kind: 'unknown' } as const;
         if (
           await settleRequestedAccountSkip(
             input.store,
@@ -1030,9 +1056,26 @@ export function createAccountHostTaskRuntime(
       const retained =
         task.attempt && promptTerminals.get(task.attempt.attemptId);
       const read = async (active: AbortSignal) => {
+        const attempt = task.attempt;
+        const resumed = attempt && resumeReceipts.get(attempt.attemptId);
+        if (attempt && resumed) {
+          const original = accountTaskInboxAcceptance(task);
+          if (task.state === 'running')
+            resumeReceipts.delete(resumed.attemptId);
+          else if (
+            (task.state === 'dispatching' || task.state === 'uncertain') &&
+            !accountSkipRequested(task) &&
+            resumed.executionId === task.id &&
+            resumed.messageId === original?.messageId &&
+            resumed.cursor === original.cursor
+          )
+            return resumed;
+        }
         const observed = await observeNativeTask(task, active, joinedOffer);
-        if (observed.kind === 'failed' || observed.kind === 'succeeded')
+        if (observed.kind === 'failed' || observed.kind === 'succeeded') {
+          if (resumed) resumeReceipts.delete(resumed.attemptId);
           retained?.done.resolve();
+        }
         return observed;
       };
       if (task.state === 'recovering')
@@ -1197,10 +1240,18 @@ export function createAccountHostTaskRuntime(
             binding.nativeSessionId,
             source === 'delegation' ? task.id : undefined,
           );
-          const prompt = TYPERT_REMOTE.methods['session/prompt']
+          const nativeRequestId =
+            task.source === 'prompt' &&
+            task.input.requeuedPromptRequestId !== undefined
+              ? UuidSchema.parse(task.input.requeuedPromptRequestId)
+              : undefined;
+          const requeuedPrompt = nativeRequestId
+            ? { requestId: task.requestId, nativeRequestId }
+            : undefined;
+          const promptSchema = TYPERT_REMOTE.methods['session/prompt']
             .input({ strict: true })
-            .create()
-            .parse({ request: task.input.request });
+            .create();
+          const prompt = promptSchema.parse({ request: task.input.request });
           const receipts = [
             ...new Set(
               prompt.request.content
@@ -1276,11 +1327,17 @@ export function createAccountHostTaskRuntime(
               : undefined;
           stage = 'prompt-scope';
           const scopeId = attempt.attemptId;
+          const continuation = accountTaskContinuation(task);
+          if (!prompt.request.content.length && !continuation.continuation)
+            return noAcceptance(false);
+          const ordinaryText =
+            prompt.request.content.length > 0 &&
+            prompt.request.content.every((part) => part.type === 'text');
           const prepareTurn =
             source === 'prompt' &&
             !task.input.brandMediaAi &&
             !report &&
-            prompt.request.content.every((part) => part.type === 'text');
+            ordinaryText;
           const carrier = prepareTurn ? owner.managedStreamCarrier : undefined;
           const needsPicker = accountModelSelectionEnabled(
             entry.adapter,
@@ -1342,6 +1399,7 @@ export function createAccountHostTaskRuntime(
               scopeId,
               access: 'execute',
               ...(carrier && { managedTurn: 2 }),
+              ...(requeuedPrompt && { requeuedPrompt }),
               identity: {
                 organizationId: binding.organizationId,
                 workspaceId: binding.workspaceId,
@@ -1360,8 +1418,13 @@ export function createAccountHostTaskRuntime(
             authority.context,
             task.requestId,
             {
-              memory: input.configuration.nativeMemoryEnabled,
-              vocational: Boolean(entry.adapter?.vocationalTools?.length),
+              ...continuation,
+              memory:
+                !continuation.continuation &&
+                input.configuration.nativeMemoryEnabled,
+              vocational:
+                !continuation.continuation &&
+                Boolean(entry.adapter?.vocationalTools?.length),
               allowPreStepCompaction:
                 source === 'prompt' && task.input.brandMediaAi === undefined,
               prepareTurn: prepareTurn && !carrier,
@@ -1565,15 +1628,19 @@ export function createAccountHostTaskRuntime(
               const invocation = {
                 endpoint: 'session/prompt',
                 scopeId,
-                args: report
-                  ? {
-                      ...prompt,
-                      request: {
-                        ...prompt.request,
-                        content: [{ type: 'text' as const, text: report.text }],
-                      },
-                    }
-                  : prompt,
+                args: promptSchema.parse({
+                  ...prompt,
+                  request: {
+                    ...prompt.request,
+                    ...(report && {
+                      content: [{ type: 'text' as const, text: report.text }],
+                    }),
+                    ...(nativeRequestId && {
+                      requestId: nativeRequestId,
+                      mode: 'queue' as const,
+                    }),
+                  },
+                }),
               } as const;
               if (needsPicker && !modelSync && !reuseSyncedModel)
                 throw denied();
@@ -1746,6 +1813,7 @@ export function createAccountHostTaskRuntime(
               // currently authorized tools before the final Queue write gate.
               const prepareAttachedTools =
                 !prepareTurn &&
+                !continuation.continuation &&
                 source === 'prompt' &&
                 !task.input.brandMediaAi &&
                 !report;
@@ -1799,6 +1867,7 @@ export function createAccountHostTaskRuntime(
                     sessionId: binding.nativeSessionId,
                     scopeId,
                     requestId: task.requestId,
+                    ...continuation,
                   },
                   caller: preparing,
                   carrier,
@@ -2013,7 +2082,11 @@ export function createAccountHostTaskRuntime(
                     typeof error === 'object' &&
                     'code' in error &&
                     typeof error.code === 'string' &&
-                    isCertainNativePromptRejection(invocation, error.code);
+                    isCertainNativePromptRejection(
+                      invocation,
+                      error.code,
+                      'details' in error ? error.details : undefined,
+                    );
                   if (rejected) throw error;
                   reportInboxFailure(
                     'inbox-offer',
@@ -2198,15 +2271,35 @@ export function createAccountHostTaskRuntime(
         }
       },
       observe: observeTask,
-      async discardRevokedDelegation(task, checkpoint, signal) {
-        const issuer = DEntryDelegationOriginSchema.parse(
-          task.input.delegation,
+      async retireUnsentSteerUploads(task, signal) {
+        const { request } = TYPERT_REMOTE.methods['session/prompt']
+          .input({ strict: true })
+          .create()
+          .parse({ request: task.input.request });
+        if (!request.content.some(({ type }) => type === 'file')) return;
+        const { binding } = await taskOrigin(entry, task, true);
+        await call(
+          entry,
+          'retire-steer-uploads',
+          { binding, requestId: task.requestId },
+          signal,
+          owner,
+          assertAttached,
         );
+      },
+      async discardRevokedRecovery(task, checkpoint, signal) {
+        const continuation = accountTaskContinuationCut(task);
+        if (task.input.teamReturnToLead === true) {
+          const issuer = DEntryDelegationOriginSchema.parse(
+            task.input.delegation,
+          );
+          if (task.requestId !== dEntryTeamReturnRequestId(issuer.runId))
+            throw denied();
+        }
         const { messageId, cursor } = checkpoint.source;
         if (
-          !usesDelegationRecoveryCut(task) ||
-          (task.input.teamReturnToLead === true &&
-            task.requestId !== dEntryTeamReturnRequestId(issuer.runId)) ||
+          (task.source !== 'prompt' && !usesDelegationRecoveryCut(task)) ||
+          (accountTaskContinuation(task).continuation && !continuation) ||
           task.checkpoint?.checkpointId !== checkpoint.checkpointId ||
           task.attempt?.operation !== 'resume' ||
           !messageId ||
@@ -2233,9 +2326,16 @@ export function createAccountHostTaskRuntime(
           .parse(
             await call(
               entry,
-              // Retained Guests use this command for the same exact Inbox cut.
-              'discard-team-return',
+              continuation
+                ? 'discard-unoffered-continuation'
+                : task.source === 'prompt'
+                  ? 'discard-unoffered-prompt'
+                  : 'discard-team-return',
               {
+                ...(continuation ??
+                  (task.source === 'prompt' && {
+                    scopeId: checkpoint.source.attemptId,
+                  })),
                 binding,
                 preset,
                 checkpointId: checkpoint.checkpointId,
@@ -2263,58 +2363,192 @@ export function createAccountHostTaskRuntime(
       },
       authorizeResumeAtSend: true,
       async resume(task, checkpointId, signal, markOffered, tx, authorizeSend) {
-        const source = task.checkpoint?.source;
+        const checkpoint = task.checkpoint;
+        const attempt = task.attempt;
+        const source = checkpoint?.source;
+        const continuation = accountTaskContinuationCut(task);
         if (
-          !task.attempt ||
-          task.attempt.operation !== 'resume' ||
-          task.checkpoint?.checkpointId !== checkpointId ||
+          attempt?.operation !== 'resume' ||
+          checkpoint?.checkpointId !== checkpointId ||
           !source?.messageId ||
-          source.cursor === null
+          source.cursor === null ||
+          (accountTaskContinuation(task).continuation && !continuation)
         )
           throw unavailable();
+        const { messageId: resumeMessageId, cursor } = source;
         const { binding } = await taskOrigin(entry, task, false, tx, signal);
-        const moved = z
-          .strictObject({
-            messageId: nativeId,
-            cursor: z.number().int().nonnegative(),
-          })
-          .parse(
-            await call(
-              entry,
-              'resume',
-              {
-                binding,
-                checkpointId,
-                nativeSessionId: binding.nativeSessionId,
-                requestId: task.requestId,
-                messageId: source.messageId,
-                cursor: source.cursor,
-                ...(task.source === 'delegation' && { delegated: true }),
-                ...(task.input.teamReturnToLead === true && {
-                  teamReturn: accountTeamReturnHistoryProof(task),
-                }),
-              },
-              signal,
-              owner,
-              tx
-                ? (active) => assertRecoveryHostCurrent(active, tx)
-                : undefined,
-              markOffered,
-              authorizeSend,
-            ),
+        const resume = async (active: AbortSignal, onOffer: () => void) => {
+          const moved = await call(
+            entry,
+            'resume',
+            {
+              binding,
+              checkpointId,
+              nativeSessionId: binding.nativeSessionId,
+              requestId: task.requestId,
+              messageId: source.messageId,
+              cursor: source.cursor,
+              ...continuation,
+              ...(task.source === 'delegation' && { delegated: true }),
+              ...(task.input.teamReturnToLead === true && {
+                teamReturn: accountTeamReturnHistoryProof(task),
+              }),
+            },
+            active,
+            owner,
+            tx
+              ? (checking) => assertRecoveryHostCurrent(checking, tx)
+              : undefined,
+            onOffer,
+            authorizeSend,
           );
-        if (
-          moved.messageId !== source.messageId ||
-          moved.cursor !== source.cursor
-        )
-          throw unavailable();
-        return {
-          kind: 'accepted',
-          executionId: task.id,
-          attemptId: task.attempt.attemptId,
-          receiptId: moved.messageId,
-          ...moved,
+          const proof = z
+            .strictObject({
+              messageId: nativeId,
+              cursor: z.number().int().nonnegative(),
+            })
+            .parse(moved);
+          if (
+            proof.messageId !== source.messageId ||
+            proof.cursor !== source.cursor
+          )
+            throw unavailable();
+          return {
+            kind: 'accepted' as const,
+            executionId: task.id,
+            attemptId: attempt.attemptId,
+            receiptId: proof.messageId,
+            ...proof,
+          };
         };
+        if (!continuation) return resume(signal, markOffered);
+        if (!task.loginSessionId || !authorizeSend) throw denied();
+        const context: RequestContext = {
+          requestId: task.id,
+          sessionId: task.loginSessionId,
+          actor: { type: 'user', id: binding.personId },
+          organizationId: binding.organizationId,
+          workspaceId: binding.workspaceId,
+          memberships: [],
+          authenticatedAt: new Date().toISOString(),
+        };
+        const employee = await withDatabaseShortRead(
+          signal,
+          async (database, active) => {
+            await assertRecoveryHostCurrent(active, database);
+            if (!(await readContentPrincipal(context, database))?.writable)
+              throw denied();
+            const current = await readCurrentPersonVmWakeEmployee(
+              database,
+              entry.host,
+              binding.employeeInstanceId,
+              false,
+              active,
+            );
+            if (current?.workspaceId !== binding.workspaceId) throw denied();
+            return current;
+          },
+          getDatabase(),
+        );
+        const terminal = { done: deferredPromptFact<void>() };
+        const attemptId = attempt.attemptId;
+        promptTerminals.set(attemptId, terminal);
+        void terminal.done.promise.then(() =>
+          promptTerminals.delete(attemptId),
+        );
+        const acceptResume = () => {
+          const receipt = {
+            kind: 'accepted' as const,
+            executionId: task.id,
+            attemptId,
+            receiptId: resumeMessageId,
+            messageId: resumeMessageId,
+            cursor: cursor,
+          };
+          resumeReceipts.set(attemptId, receipt);
+          return receipt;
+        };
+        let offered = false;
+        try {
+          return await withAccountPromptScope(
+            owner,
+            {
+              scopeId: continuation.scopeId,
+              access: 'execute',
+              identity: {
+                organizationId: binding.organizationId,
+                workspaceId: binding.workspaceId,
+                personId: binding.personId,
+                employeeInstanceId: binding.employeeInstanceId,
+                threadId: binding.threadId,
+                employeeRevision: employee.employeeRevision,
+                employeeVersionId: employee.employeeVersionId,
+              },
+              root: {
+                nativeSessionId: binding.nativeSessionId,
+                rootOriginDigest: dEntryBusinessRootDigest(binding),
+                rootBindingRef: binding.preset.agentPreset,
+              },
+            },
+            context,
+            task.requestId,
+            {
+              continuation: true,
+              resumeMessageId,
+              memory: false,
+              allowPreStepCompaction: true,
+              prepareTurn: false,
+            },
+            signal,
+            async (_scope, observer, _accept, beginOffer, retain) => {
+              void observer.settled.then(
+                () => terminal.done.resolve(),
+                () => {},
+              );
+              try {
+                await resume(beginOffer(signal), () => {
+                  offered = true;
+                  markOffered();
+                });
+                return acceptResume();
+              } catch (error) {
+                if (!offered) throw error;
+                retain();
+                // A positive receipt for the original request alone cannot
+                // prove this wake ran. Require this observer's new insertion.
+                const checking = AbortSignal.any([
+                  owner.revoked,
+                  AbortSignal.timeout(nativePromptPreparationMs),
+                ]);
+                const inserted = await observer
+                  .readInsertedMessageId(checking)
+                  .catch(() => undefined);
+                if (inserted === source.messageId) {
+                  const fact = await readCurrentInbox(
+                    task.nativeSessionId,
+                    {
+                      source: 'prompt',
+                      requestId: task.requestId,
+                      messageId: inserted,
+                      ...continuation,
+                    },
+                    checking,
+                  ).catch(() => null);
+                  if (
+                    fact?.cursor === source.cursor &&
+                    fact.messageId === inserted
+                  )
+                    return acceptResume();
+                }
+                throw error;
+              }
+            },
+            signal,
+            terminal.done.promise,
+          );
+        } finally {
+          if (!offered) terminal.done.resolve();
+        }
       },
     };
     const goalQueue = createDEntryTaskQueue(undefined, input.store, {

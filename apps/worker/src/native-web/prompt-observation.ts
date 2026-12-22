@@ -210,6 +210,8 @@ export function observeNativePrompt(
     parentSessionId?: string;
     scopeId: string;
     requestId: string;
+    continuation?: true;
+    resumeMessageId?: string;
     allowPreStepCompaction?: true;
   },
   signal: AbortSignal,

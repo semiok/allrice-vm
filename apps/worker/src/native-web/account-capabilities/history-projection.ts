@@ -1,3 +1,4 @@
+import { isNativeScheduleChangeNotice } from '../native-inbox-facts.mjs';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { BrandMediaHistoryProof } from '@allrice/contracts';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
@@ -54,6 +55,7 @@ export function withoutHumanAccountTools(
   disclosure?: AccountToolDisclosure,
   allowsVocational: (name: string) => boolean = () => false,
   returnReplies?: ReadonlySet<string>,
+  continuation = false,
 ): GenerateOptions {
   const keep = ({ name }: { name: string }) =>
     !requiresHumanAccountInput(name) || allowsVocational(name);
@@ -64,8 +66,12 @@ export function withoutHumanAccountTools(
     (message): GenerateOptions['messages'] => {
       if (
         message.role === 'user' &&
-        (message.source?.kind === 'user' ||
-          (message.id && disclosure?.boundaries.has(message.id)))
+        (continuation
+          ? message.source?.kind === 'compact-checkpoint' &&
+            message.id &&
+            disclosure?.boundaries.has(message.id)
+          : message.source?.kind === 'user' ||
+            (message.id && disclosure?.boundaries.has(message.id)))
       )
         afterRestrictedCall = false;
       if (message.id && disclosure?.hidden.has(message.id)) return [];
@@ -564,6 +570,7 @@ export async function projectOfflineAccountHistory(input: {
   request: GenerateOptions;
   events?: readonly SessionEvent[] | undefined;
   acceptsMemory: boolean;
+  acceptsContinuationMaterial?: boolean;
   join: typeof joinContextSections;
   reader?: ReadMaterialHistory | undefined;
   signal: AbortSignal;
@@ -581,7 +588,11 @@ export async function projectOfflineAccountHistory(input: {
     original.messages.some(isBrandHistoryMessage) ||
     (events && hasRecordedBrandHistory(events));
   const hasFileSources = events?.some((event) => {
-    if (event.type !== 'user/message') return false;
+    if (
+      event.type !== 'user/message' ||
+      isNativeScheduleChangeNotice(event.data)
+    )
+      return false;
     const kind: string = event.data.source.kind;
     return (
       (kind === 'user' || kind === 'schedule') &&
@@ -595,8 +606,9 @@ export async function projectOfflineAccountHistory(input: {
   const { classifyOfflineBrandHistory } = hasBrand
     ? await import('./brand-media-policy.js')
     : { classifyOfflineBrandHistory: undefined };
+  const acceptsMaterial = acceptsMemory || input.acceptsContinuationMaterial;
   const provedResourceResult =
-    acceptsMemory && events && sessionId && hasFileSources
+    acceptsMaterial && events && sessionId && hasFileSources
       ? provedResourceResultLookup(events, sessionId)
       : undefined;
   const disclosure =
@@ -616,7 +628,7 @@ export async function projectOfflineAccountHistory(input: {
   const candidates = new Map<string, Source[]>();
   const needed = new Map<string, Source>();
   let availableBytes = 44 * 1024;
-  if (acceptsMemory && sessionId && reader && disclosure) {
+  if (acceptsMaterial && sessionId && reader && disclosure) {
     for (const message of [...request.messages].reverse()) {
       if (message.role !== 'assistant' || disclosure.hidden.has(message.id))
         continue;

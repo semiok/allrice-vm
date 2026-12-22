@@ -178,6 +178,10 @@ export async function setupNativeWebFixture(
     accountHostKey?: DEntryAccountHostKey;
     accountControlSecret?: string;
     accountVocationalControl?: true;
+    accountSteerControl?: true;
+    openManagedCarrier?: Parameters<
+      typeof openNativeWebOwner
+    >[0]['openManagedCarrier'];
     accountSubagentControl?: true;
     additionalAccountEmployees?: readonly DEntryIdentity[];
     accountGoalEnabled?: boolean;
@@ -555,7 +559,7 @@ export async function setupNativeWebFixture(
        import {accountEmployeePresetTools,createAccountShellExecutor,createAccountSubagentAuthority,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(accountModuleUrl('account-employee-tool-guard.js'))};
        import { accountHistoryRecord } from ${JSON.stringify(accountModuleUrl('account-capabilities/team-history.js'))};
        import { skillHistoryRecord } from ${JSON.stringify(accountModuleUrl('account-capabilities/skill-history.js'))};
-       import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, nativeDelegationResult, readAccountNativeInbox, readAccountAntCollabStatus, setAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestSubagentGrant, readAccountGuestTeamGrant, readAccountGuestVocationalTools, readNativeDelegationJournal } from ${JSON.stringify(accountModuleUrl('account-guest-control.js'))};
+       import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountSteerInboxCommands, createAccountVocationalTools, nativeDelegationResult, readAccountNativeInbox, readAccountAntCollabStatus, setAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestSubagentGrant, readAccountGuestTeamGrant, readAccountGuestVocationalTools, readNativeDelegationJournal } from ${JSON.stringify(accountModuleUrl('account-guest-control.js'))};
        import { createAccountAntCollab, createAccountAntCollabPreferenceStore } from ${JSON.stringify(accountModuleUrl('account-ant-collab.js'))};
        import { assertNativeEmployeeAgent, createNativeEmployeeSessionPort, installNativeEmployeeExecutionAuthority } from ${JSON.stringify(accountModuleUrl('employee-session-native.js'))};
        export const inject = ['tools', 'fs', 'sessionProjections', 'sessionQuery', 'workingDirectory', 'shellEnv', 'userQuestions', 'allricePrincipal',
@@ -565,6 +569,7 @@ export async function setupNativeWebFixture(
          ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountVocationalControl)} ? ['connection'] : []),
          ...(${Boolean(managedModel?.vocationalTools?.length && !isolated.accountVocationalControl)} ? ['sessionController'] : []),
          ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['fileUploads'] : []),
+         ...(${isolated.accountSteerControl === true} ? ['attachments'] : []),
          ...(${Boolean(isolated.nativeMemoryEnabled || managedModel?.vocationalTools?.length || isolated.accountSubagentControl || isolated.accountBrandMedia === 'production-control')} ? ['agents'] : []),
          ...(${isolated.accountBrandMedia === 'production-control' || isolated.accountVocationalControl === true} ? ['agentPresets'] : []),
          ...(${isolated.accountVocationalControl === true} ? ['sessionController', 'sessionPersistence', 'sessions', 'storageDomain', 'workspaceRegistry'] : []),
@@ -721,6 +726,8 @@ export async function setupNativeWebFixture(
                await preferences.close();
              });
              const sessions = createNativeEmployeeSessionPort(ctx, accountEmployeePresetTools(config.plugins));
+             const steer = ${isolated.accountSteerControl === true} && createAccountSteerInboxCommands(ctx, config.host,
+               (await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-llm')).href)})).createUserMessage);
              ctx.connection.fetch.register({
                path: '/api/allrice-account/control', methods: ['POST'], requestBody: 'buffered',
                async fetch(request) {
@@ -740,6 +747,25 @@ export async function setupNativeWebFixture(
                    return Response.json({ value: body.args.storedOnly === true
                      ? await antCollab.readReturnPreference(id, grantEpoch, signal)
                      : antCollab.read(id, grantEpoch) });
+                 if (steer && Object.hasOwn(steer, body.command)) {
+                   const { binding } = body.args;
+                   const workspace = enrolled.get(binding.employeeInstanceId);
+                   if (workspace?.id !== binding.nativeWorkspaceId)
+                     return new Response(null, {status: 403});
+                   const args = { ...body.args, binding: { ...binding, cwd: workspace.cwd } };
+                   return Response.json({ value: await steer[body.command](args, signal) });
+                 }
+                 if (steer && body.command === 'has-attachment-receipts') {
+                   const { binding, receipts } = body.args;
+                   const live = ctx.agents.get(binding.nativeSessionId);
+                   return Response.json({ value: Boolean(live && receipts.every(receipt => ctx.fileUploads.resolve(live, receipt))) });
+                 }
+                 if (steer && body.command === 'fixture-native-adoptions') {
+                   const journal = await readNativeDelegationJournal(ctx, id, signal);
+                   return Response.json({ value: journal.events.slice(journal.inheritedEventCount)
+                     .filter(event => event.type === 'user/message' && body.args.messageIds.includes(event.data.id))
+                     .map(event => ({ id: event.data.id, source: event.data.source, content: event.data.content })) });
+                 }
                  if (body.command === 'read-inbox')
                    return Response.json({
                      value: await readAccountNativeInbox(ctx, body.args, signal),
@@ -941,6 +967,9 @@ export async function setupNativeWebFixture(
                throw Error('Goal definition collection changed the account tool or prompt service');
            }
            ctx.provide('allriceAccountGuestReady', {
+             ...(${Boolean(isolated.openManagedCarrier)} && {
+               acceptManagedCarrier(offer) { return offer; },
+             }),
              admitMemoryTools, prepareSkillHistory, observeSkillLoadContext, recordSkillResource, ...vocational?.tools, ...((vocational || subagents || brandMedia || ${isolated.nativeMemoryEnabled === true}) && {
                async prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent, input) {
                  return (await prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent, input)) ?? { request };
@@ -1400,6 +1429,7 @@ export async function setupNativeWebFixture(
     vm: { assertCurrentBinding: current },
     lifetime: lifetime.signal,
     cleanupTimeoutMs: 5000,
+    openManagedCarrier: isolated?.openManagedCarrier,
     beforePrompt,
   }).catch(async (error: unknown) => {
     if (!isolateProfile) throw error;

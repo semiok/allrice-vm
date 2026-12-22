@@ -68,7 +68,7 @@ function hasSummaryTarget(config, agent) {
   return Boolean(policy?.summarizationProvider ?? summarizationProvider);
 }
 
-export function accountCompactionEngine(Native) {
+export function accountCompactionEngine(Native, LlmError) {
   return class AccountCompaction extends Native {
     constructor(ctx, config) {
       super(allowDeferredSwitch(ctx), config);
@@ -108,8 +108,9 @@ export function accountCompactionEngine(Native) {
           historicalTokens -= tokens;
       }
       if (!(threshold > 0) || historicalTokens >= threshold)
-        throw Error(
+        throw new LlmError(
           `Deferred model switch history exceeds the compaction threshold (${historicalTokens} >= ${threshold} tokens)`,
+          'MODEL_SWITCH_COMPACTION_FAILED',
         );
     }
 

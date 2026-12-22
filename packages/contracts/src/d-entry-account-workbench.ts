@@ -125,6 +125,10 @@ export type AccountStartupSelection = z.infer<
   typeof accountStartupSelectionSchema
 >;
 
+// The Web HTTP server owns this request header. Proxy uses it after Next
+// has normalized the incoming URL and stripped its Flight request metadata.
+export const accountDocumentRoutingHeader = 'x-allrice-account-document-route';
+
 export function accountStartupTarget(
   selection: AccountStartupSelection,
 ): DEntrySelectionInput {
@@ -474,6 +478,77 @@ export const accountFrameSchema = z.discriminatedUnion('type', [
   }),
   z.strictObject({ type: z.literal('revoked') }),
 ]);
+
+const accountAccessRevocationFrame = z.strictObject({
+  type: z.literal('item'),
+  streamId: z.string().min(1).max(256),
+  value: z.strictObject({
+    type: z.literal('remove'),
+    resource: z.strictObject({
+      kind: z.literal('session'),
+      id: z.string().min(1).max(256),
+    }),
+  }),
+});
+
+/** Only source-free access revocations can share one publication across batches. */
+export function isAccountAccessRevocationBatch(
+  frames: readonly string[],
+  streamId: string | undefined,
+) {
+  return (
+    Boolean(streamId) &&
+    frames.every((frame) => {
+      try {
+        const parsed = accountAccessRevocationFrame.safeParse(
+          JSON.parse(frame),
+        );
+        return parsed.success && parsed.data.streamId === streamId;
+      } catch {
+        return false;
+      }
+    })
+  );
+}
+
+const accountAccessUpsertFrame = accountAccessRevocationFrame.extend({
+  value: z.strictObject({
+    type: z.literal('upsert'),
+    grant: z.strictObject({
+      resource: accountAccessRevocationFrame.shape.value.shape.resource,
+      actions: z.array(z.string()),
+    }),
+  }),
+});
+
+export function isAccountAccessRestorationBatch(
+  frames: readonly string[],
+  streamId: string | undefined,
+  sources: readonly { nativeSessionId?: string; threadId?: string }[],
+) {
+  if (!streamId || !frames.length || frames.length !== sources.length)
+    return false;
+  const authorized = new Set<string>();
+  for (const { nativeSessionId, threadId } of sources) {
+    if (!nativeSessionId || !threadId) return false;
+    authorized.add(nativeSessionId);
+  }
+  return (
+    authorized.size === frames.length &&
+    frames.every((frame) => {
+      try {
+        const parsed = accountAccessUpsertFrame.safeParse(JSON.parse(frame));
+        return (
+          parsed.success &&
+          parsed.data.streamId === streamId &&
+          authorized.delete(parsed.data.value.grant.resource.id)
+        );
+      } catch {
+        return false;
+      }
+    })
+  );
+}
 
 export type DEntryAccountBootstrap = z.infer<typeof accountBootstrapSchema>;
 export const accountPreparationRequest = z.strictObject({

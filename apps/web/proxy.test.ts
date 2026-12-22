@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server';
+import { accountDocumentRoutingHeader } from '@allrice/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -8,6 +9,24 @@ import {
 } from './proxy.js';
 import { createPortalSession } from './lib/portal/session';
 import { resolvePortal } from './lib/portal/config';
+
+it('keeps the marked admin root on the React portal entry', () => {
+  vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', '0');
+  try {
+    const host = 'allrice-admin.bplabs.xyz';
+    const response = proxy(
+      new NextRequest('https://' + host + '/', {
+        headers: { host, [accountDocumentRoutingHeader]: '1' },
+      }),
+    );
+    expect(response.headers.get('x-middleware-next')).toBe('1');
+    const forwarded = response.headers.get('x-middleware-override-headers');
+    expect(forwarded?.split(',')).toContain('host');
+    expect(forwarded?.split(',')).not.toContain(accountDocumentRoutingHeader);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 
 describe('installation maintenance machine boundary', () => {
   it('passes only exact methods to installation-key authentication without a browser cookie', () => {
@@ -323,14 +342,21 @@ describe('portal authentication response boundary', () => {
   it('uses database sessions on the shared entry without binding everyone to Snow', () => {
     const host = 'allrice.bplabs.xyz';
     expect(resolvePortal(host)).toBeNull();
+    const query = '?workspaceId=00000000-0000-4000-8000-000000000001';
+    for (const path of ['/chatflow', '/chatflow/4.0', '/chatflow/4.0/account'])
+      expect(
+        proxy(
+          new NextRequest(`https://${host}${path}${query}`, {
+            headers: { host },
+          }),
+        ).headers.get('x-middleware-next'),
+      ).toBe('1');
     const unsigned = proxy(
-      new NextRequest(`https://${host}/chatflow?session=existing`, {
-        headers: { host },
-      }),
+      new NextRequest(`https://${host}/${query}`, { headers: { host } }),
     );
     expect(
       new URL(unsigned.headers.get('location')!).searchParams.get('next'),
-    ).toBe('/chatflow?session=existing');
+    ).toBe('/' + query);
     expect(
       proxy(
         new NextRequest(`https://${host}/api/v1/auth/session`, {
@@ -601,9 +627,7 @@ it('keeps the admin login on its own host and removes the console from the emplo
         },
       ),
     );
-    expect(tenant.headers.get('location')).toBe(
-      'https://allrice.bplabs.xyz/chatflow/4.0',
-    );
+    expect(tenant.headers.get('location')).toBe('https://allrice.bplabs.xyz/');
     // A deployment's own employee entry removes the console the same way.
     vi.stubEnv('ALLRICE_EMPLOYEE_PORTAL_HOSTS', 'a.bplabs.xyz');
     expect(
@@ -612,7 +636,7 @@ it('keeps the admin login on its own host and removes the console from the emplo
           headers: { host: 'a.bplabs.xyz' },
         }),
       ).headers.get('location'),
-    ).toBe('https://a.bplabs.xyz/chatflow/4.0');
+    ).toBe('https://a.bplabs.xyz/');
   } finally {
     vi.unstubAllEnvs();
   }

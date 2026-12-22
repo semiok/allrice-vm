@@ -16,6 +16,7 @@ export function loginDestination(
     const target = new URL(next, origin);
     if (
       target.origin === origin &&
+      (target.pathname !== '/' || employeeEntry) &&
       !(employeeEntry && /^\/runtime-console(\/|$)/.test(target.pathname)) &&
       isPortalNavigationPath(target.pathname)
     )

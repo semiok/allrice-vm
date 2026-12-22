@@ -21,11 +21,25 @@
   color: var(--dsw-alias-label-primary);
   caret-color: var(--dsw-alias-state-business-primary);
   background: transparent;
+}
+
+.frame textarea[data-composer-input],
+.frame [data-composer-placeholder] {
   font-family: var(--dsw-font-family);
   font-size: var(--dsh-content-font-size, var(--dsw-font-s-14-font-size));
   line-height: calc(
     var(--dsw-font-base-16-line-height) + var(--dsh-content-font-delta, 0px)
   );
+}
+
+@media (pointer: coarse) {
+  .frame textarea[data-composer-input],
+  .frame [data-composer-placeholder] {
+    font-size: max(
+      var(--dsw-font-base-16-font-size),
+      var(--dsh-content-font-size, var(--dsw-font-s-14-font-size))
+    );
+  }
 }
 
 .frame [data-composer-input]::placeholder {
@@ -66,7 +80,10 @@
   --ar-workbench-fill: transparent;
   --ar-workbench-edge: transparent;
   min-inline-size: 0;
-  padding-inline: var(--ar-space-2);
   color: var(--dsw-alias-label-secondary);
+}
+
+.frame [data-slot='workbench-select-trigger']:not([data-size='compact']) {
+  padding-inline: var(--ar-space-2);
   font: var(--dsw-font-xs-13);
 }

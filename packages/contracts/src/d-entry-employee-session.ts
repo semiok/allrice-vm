@@ -5,6 +5,7 @@ export {
   dEntryEmployeeSessionSchemas,
   legacyPreferenceEvidenceSchema,
   builtInDelegationEvidenceSchema,
+  isNativeContinuationInput,
 } from './d-entry-employee-session-wire.ts';
 
 export const {

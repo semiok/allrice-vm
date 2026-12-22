@@ -780,11 +780,15 @@ suite('production settings owner in the installed rc.2 workbench', () => {
         sessionChecks++;
         return route.fulfill({ status: 401 });
       });
-      const entryUrl = host.origin + '/chatflow/4.0';
-      await page.route(entryUrl, (route) =>
-        route.fulfill({ body: 'synthetic 4.0 entry' }),
+      await page.goto(
+        host.origin +
+          '/?' +
+          new URLSearchParams({
+            workspaceId: id(2),
+            employeeInstanceId: id(4),
+            threadId: id(5),
+          }),
       );
-      await page.goto(host.origin);
       await page.waitForFunction(() =>
         Object.hasOwn(window, '__allriceSettingsWorkbench'),
       );
@@ -1159,8 +1163,20 @@ suite('production settings owner in the installed rc.2 workbench', () => {
       await trigger.click();
       await dialog.waitFor();
       await account.click();
+      const entryUrl = host.origin + '/';
+      expect(page.url()).not.toBe(entryUrl);
+      await page.route(entryUrl, (route) =>
+        route.fulfill({ body: 'synthetic employee entry' }),
+      );
+      const logoutResponse = page.waitForResponse(
+        (response) => response.url().endsWith('/api/v1/auth/logout'),
+        { timeout: 5000 },
+      );
       await logout.click();
-      await page.waitForURL(entryUrl);
+      expect((await logoutResponse).status()).toBe(204);
+      await expect.poll(() => sessionChecks).toBe(1);
+      await page.waitForURL(entryUrl, { waitUntil: 'commit', timeout: 5000 });
+      expect(page.url()).toBe(entryUrl);
       expect(passwordRequests).toBe(2);
       expect(logoutRequests).toBe(1);
       expect(sessionChecks).toBe(1);

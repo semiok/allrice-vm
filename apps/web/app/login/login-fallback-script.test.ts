@@ -180,7 +180,7 @@ describe('buildLoginFallbackScript', () => {
     const script = buildLoginFallbackScript();
     expect(() => new Function(script)).not.toThrow();
     expect(script).not.toContain('__name');
-    expect(script).toContain('"h":"/chatflow/4.0"');
+    expect(script).toContain('"h":"/"');
     expect(script).toContain(`"t":${LOGIN_FALLBACK_TIMEOUT_MS}`);
     expect(gzipSync(script).length).toBeLessThanOrEqual(2800);
   });
@@ -217,8 +217,8 @@ describe('buildLoginFallbackScript', () => {
       '/api/v1/auth/logout',
       '/runtime-console?view=activity',
       '/workspace/mcp?connectionId=kept&password=p1&token=t1&allrice_session=s1&api_key=k1&secret=x1',
-      '/chatflow/4.0?next=%2Fworkspace%2Fmcp%3Fpassword%3Dleak%26tab%3D1',
-      '/chatflow/4.0?next=https%3A%2F%2Fevil.test%2Fchatflow',
+      '/?next=%2Fworkspace%2Fmcp%3Fpassword%3Dleak%26tab%3D1',
+      '/?next=https%3A%2F%2Fevil.test%2Fchatflow',
       '/r/EAAAABAASACAAAAAAAAAAw',
     ];
 
@@ -227,12 +227,8 @@ describe('buildLoginFallbackScript', () => {
         const pageUrl = next
           ? `${origin}/login?next=${encodeURIComponent(next)}`
           : `${origin}/login`;
-        const expected = loginDestination(
-          next,
-          '/chatflow/4.0',
-          origin,
-          employee,
-        );
+        const homePath = employee ? '/' : '/runtime-console';
+        const expected = loginDestination(next, homePath, origin, employee);
         const result = await runFallbackSubmit({
           options: {
             entry: {
@@ -247,13 +243,38 @@ describe('buildLoginFallbackScript', () => {
           fetchImpl: async () => ({
             ok: true,
             status: 200,
-            json: async () => ({ homePath: '/chatflow/4.0' }),
+            json: async () => ({ homePath }),
           }),
         });
         expect(result.assigned, `employee=${employee} next=${next}`).toEqual([
           expected,
         ]);
       }
+    }
+
+    const deepLink = '/?workspaceId=W&employeeInstanceId=E&threadId=T';
+    for (const [homePath, destination] of [
+      ['/', deepLink],
+      ['/runtime-console', '/runtime-console'],
+    ]) {
+      const result = await runFallbackSubmit({
+        options: {
+          entry: {
+            employee: false,
+            employeeHost: 'localhost',
+            adminHost: 'localhost',
+          },
+        },
+        pageUrl: 'http://localhost/login?next=' + encodeURIComponent(deepLink),
+        username: 'alice',
+        password: 'synthetic-password',
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ homePath }),
+        }),
+      });
+      expect(result.assigned).toEqual([destination]);
     }
 
     // Defense-in-depth: tampered server homePath cannot redirect off-origin.
@@ -267,7 +288,7 @@ describe('buildLoginFallbackScript', () => {
         json: async () => ({ homePath: 'https://evil.test/phish' }),
       }),
     });
-    expect(tampered.assigned).toEqual(['/chatflow/4.0']);
+    expect(tampered.assigned).toEqual(['/']);
   });
 
   it('matches loginFailure 1:1, preserves bootstrap username payload, and unlocks if navigation throws', async () => {
@@ -338,7 +359,7 @@ describe('buildLoginFallbackScript', () => {
       fetchImpl: async () => ({
         ok: true,
         status: 200,
-        json: async () => ({ homePath: '/chatflow/4.0' }),
+        json: async () => ({ homePath: '/' }),
       }),
     });
     expect(throwResult.errEl.textContent).toBe(loginUnavailable);

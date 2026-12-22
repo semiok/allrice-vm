@@ -1610,6 +1610,10 @@ process.exit(0);
       offering: new Set<string>(),
       isUnconfirmedAccountDispatch: () => false,
       usesDelegationRecoveryCut: () => false,
+      unofferedPromptCheckpoint() {
+        expect(request.getStore()).toBe('request-id');
+        return undefined;
+      },
       async observeInbox() {
         expect(request.getStore()).toBe('request-id');
         return { kind: 'unknown' };

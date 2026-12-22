@@ -3384,7 +3384,7 @@ suite(
                     ).toBe(0);
                     await summary.click();
                     const beforeJump = delegationRequests;
-                    await page.route('**/chatflow/4.0?*', (route) =>
+                    await page.route('**/?*', (route) =>
                       route.fulfill({
                         contentType: 'text/html',
                         body: '<title>目标工作区</title>',
@@ -3393,7 +3393,7 @@ suite(
                     await Promise.all([
                       page.waitForURL(
                         (url) =>
-                          url.pathname === '/chatflow/4.0' &&
+                          url.pathname === '/' &&
                           url.searchParams.get('workspaceId') ===
                             target.workspaceId,
                       ),
@@ -3406,7 +3406,7 @@ suite(
                     ).toEqual(selection);
                     expect(delegationRequests).toBe(beforeJump + 1);
 
-                    await page.unroute('**/chatflow/4.0?*');
+                    await page.unroute('**/?*');
                     await page.goto(main);
                     await firstComposer.waitFor();
                     expect(await tab.count()).toBe(0);

@@ -601,6 +601,303 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
 describe('account browser directory', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it.each(['during', 'after'] as const)(
+    'reconciles a focus change %s the first access baseline and delivers source-free revocations',
+    async (timing) => {
+      const next = {
+        ...root,
+        threadId: randomUUID(),
+        nativeSessionId: 'newly-focused-session',
+      };
+      const final = {
+        ...root,
+        threadId: randomUUID(),
+        nativeSessionId: 'final-focused-session',
+      };
+
+      const late = {
+        ...root,
+        threadId: randomUUID(),
+        nativeSessionId: 'late-inflight-session',
+      };
+      const restoredRoots = [
+        late,
+        ...Array.from({ length: 69 }, (_, index) => ({
+          ...root,
+          threadId: randomUUID(),
+          nativeSessionId: 'restored-session-' + index,
+        })),
+      ];
+      const grant = (id: string) => ({
+        resource: { kind: 'session', id },
+        actions: ['session/get'],
+      });
+      let restored = false;
+      const baseline = (id: string) => ({
+        type: 'baseline',
+        owner: false,
+        grants: [
+          grant(id),
+          ...(restored
+            ? restoredRoots.map(({ nativeSessionId }) => grant(nativeSessionId))
+            : []),
+        ],
+      });
+      const remove = (id: string) => ({
+        type: 'remove',
+        resource: grant(id).resource,
+      });
+      const stop = new AbortController();
+      const finish = deferred<void>();
+      const waitingForInput = deferred<void>();
+      const emit = deferred<void>();
+      const emitLate = deferred<void>();
+      const lateStarted = deferred<void>();
+      const deliverLate = deferred<void>();
+      const finalSnapshot = deferred<void>();
+      const baselineStarted = deferred<void>();
+      const deliverBaseline = deferred<void>();
+      const snapshotStarted = deferred<void>();
+      const allowSnapshot = deferred<void>();
+      let visible = root;
+      const directoryRoots = () =>
+        visible === next
+          ? [root, next, late]
+          : restored
+            ? [visible, ...restoredRoots]
+            : [visible];
+      let streams = 0;
+      type Open = Parameters<typeof createProductionAccountCarrier>[0];
+      const native = {
+        host: root,
+        revoked: stop.signal,
+        assertCurrent: vi.fn(),
+        owner: {
+          acquirePrincipal: ({ scopeId }: { scopeId: string }) => ({
+            async run() {
+              return {
+                revoked: stop.signal,
+                async *streamPage() {
+                  const read = ++streams;
+                  if (read === 1) {
+                    yield { scopeId, value: baseline(root.nativeSessionId) };
+                    waitingForInput.resolve();
+                    await emit.promise;
+                    yield { scopeId, value: remove(root.nativeSessionId) };
+                    yield {
+                      scopeId,
+                      value: { type: 'upsert', grant: grant(foreignId) },
+                    };
+                    await emitLate.promise;
+                    yield {
+                      scopeId,
+                      value: {
+                        type: 'upsert',
+                        grant: grant(late.nativeSessionId),
+                      },
+                    };
+                    await finish.promise;
+                    return;
+                  }
+                  if (visible === final) finalSnapshot.resolve();
+                  if (read === 2) {
+                    snapshotStarted.resolve();
+                    await allowSnapshot.promise;
+                  }
+                  yield { scopeId, value: baseline(visible.nativeSessionId) };
+                },
+              };
+            },
+            async close() {},
+          }),
+        },
+      } as unknown as Awaited<ReturnType<Open>>;
+      vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
+        directory: 'sealed-fixture',
+      } as Awaited<ReturnType<typeof profile.readWorkerEmployeeWebSeal>>);
+      vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+        injections: [],
+      } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+      vi.spyOn(
+        database,
+        'requireDEntryAccountSessionChangeRoot',
+      ).mockImplementation(async (_context, _target, _host, check) => {
+        await check?.({} as BusinessTransaction);
+        return {
+          identity: { employeeVersionId: 'version', employeeRevision: 1 },
+          rootNativeSessionId: visible.nativeSessionId,
+        } as Awaited<
+          ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+        >;
+      });
+      vi.spyOn(database, 'readDEntryAccountDirectory').mockImplementation(
+        async () =>
+          ({
+            roots: directoryRoots(),
+          }) as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>,
+      );
+      const context = { sessionId: 'sidebar-login' } as RequestContext;
+      const carrier = await createProductionAccountCarrier(async () => native)({
+        initial: root,
+        host: {
+          ...root,
+          instanceId: 'fixture-instance',
+          generation: 'fixture-generation',
+          leaseEpoch: 1,
+        },
+        jobId: 'fixture-job',
+        workspaceId: root.workspaceId,
+        context,
+        signal: stop.signal,
+      });
+      const setDirectory = (revision: number) =>
+        carrier.didPublishDirectory?.({
+          revision,
+          roots: directoryRoots(),
+          ...(revision === 3 && { nextCursor: 'next-page' }),
+        } as DEntryAccountDirectory);
+      setDirectory(1);
+      const send = vi.fn<Parameters<typeof carrier.mux>[0]['send']>(
+        async (raw) => {
+          const frame = JSON.parse(raw);
+          if (frame.streamId === 'access' && frame.value?.type === 'baseline') {
+            baselineStarted.resolve();
+            if (timing === 'during') await deliverBaseline.promise;
+          }
+          if (frame.value?.grant?.resource?.id === late.nativeSessionId) {
+            lateStarted.resolve();
+            await deliverLate.promise;
+          }
+        },
+      );
+      const frames = () =>
+        send.mock.calls
+          .map(([raw]) => JSON.parse(raw))
+          .filter((frame) => frame.streamId === 'access')
+          .map((frame) => frame.value);
+      const sendBatch = vi.fn<
+        NonNullable<Parameters<typeof carrier.mux>[0]['sendBatch']>
+      >(async (rawFrames, _signal, sources) => {
+        for (const raw of rawFrames)
+          await send(raw, undefined, undefined, undefined, sources);
+      });
+      const mux = carrier
+        .mux({
+          signal: stop.signal,
+          current: async () => context,
+          publication: true,
+          publish: vi.fn(),
+          send,
+          sendBatch,
+          incoming: (async function* () {
+            yield {
+              type: 'open',
+              streamId: 'access',
+              endpoint: 'remoteAccess/follow',
+              payload: { args: {} },
+            } as const;
+            await finish.promise;
+          })(),
+        })
+        .catch((error: unknown) => {
+          if (!stop.signal.aborted) throw error;
+        });
+      try {
+        await baselineStarted.promise;
+        const selectNext = () => {
+          visible = next;
+          setDirectory(2);
+          carrier.setSelection?.(next, 2);
+        };
+        // Waiting for the next Guest frame proves the first baseline send
+        // completed and the stream has installed its focus observer.
+        if (timing === 'during') {
+          selectNext();
+          deliverBaseline.resolve();
+        } else {
+          await waitingForInput.promise;
+          selectNext();
+        }
+        await snapshotStarted.promise;
+        emit.resolve();
+        await expect.poll(frames).toContainEqual(remove(root.nativeSessionId));
+        expect(
+          send.mock.calls.find(
+            ([raw]) => JSON.parse(raw).value?.type === 'remove',
+          )?.[4],
+        ).toEqual([]);
+        allowSnapshot.resolve();
+        await expect.poll(frames).toContainEqual({
+          type: 'upsert',
+          grant: {
+            ...grant(next.nativeSessionId),
+            actions: ['session/get', 'schedule/list'],
+          },
+        });
+        expect(streams).toBe(3);
+        emitLate.resolve();
+        await lateStarted.promise;
+        visible = final;
+        setDirectory(3);
+        carrier.setSelection?.(final, 3);
+        await finalSnapshot.promise;
+        deliverLate.resolve();
+        await expect.poll(frames).toContainEqual({
+          type: 'upsert',
+          grant: {
+            ...grant(final.nativeSessionId),
+            actions: ['session/get', 'schedule/list'],
+          },
+        });
+        expect(frames().filter((frame) => frame.type === 'remove')).toEqual([
+          remove(root.nativeSessionId),
+          remove(next.nativeSessionId),
+          remove(late.nativeSessionId),
+        ]);
+
+        restored = true;
+        const afterWithdrawal = frames().length;
+        carrier.didPublishDirectory?.(
+          {
+            revision: 3,
+            roots: restoredRoots,
+          } as DEntryAccountDirectory,
+          'next-page',
+        );
+        await expect
+          .poll(() => frames().slice(afterWithdrawal))
+          .toEqual(
+            restoredRoots.map(({ nativeSessionId }) => ({
+              type: 'upsert',
+              grant: {
+                ...grant(nativeSessionId),
+                actions: ['session/get', 'schedule/list'],
+              },
+            })),
+          );
+        expect(frames().filter(({ type }) => type === 'baseline')).toHaveLength(
+          1,
+        );
+        const [restorations, , sources, streamId] = sendBatch.mock.lastCall!;
+        expect(restorations).toHaveLength(70);
+        expect(sources?.map(({ nativeSessionId }) => nativeSessionId)).toEqual(
+          restoredRoots.map(({ nativeSessionId }) => nativeSessionId),
+        );
+        expect(streamId).toBe('access');
+      } finally {
+        stop.abort();
+        deliverBaseline.resolve();
+        deliverLate.resolve();
+        emitLate.resolve();
+        emit.resolve();
+        allowSnapshot.resolve();
+        finish.resolve();
+        await mux;
+        await carrier.close();
+      }
+    },
+  );
+
   it('keeps an admitted focus in native workspace updates while its directory receipt trails', async () => {
     const focused = {
       ...root,
@@ -1621,7 +1918,10 @@ describe('account browser directory', () => {
       type: 'baseline',
       owner: false,
       grants: [
-        { ...grant, actions: ['session/follow', 'session/events'] },
+        {
+          ...grant,
+          actions: ['session/follow', 'session/events', 'schedule/list'],
+        },
         { resource: { kind: 'global' }, actions: ['models/catalog'] },
       ],
     });
@@ -1641,7 +1941,7 @@ describe('account browser directory', () => {
       type: 'upsert',
       grant: {
         ...grant,
-        actions: ['session/events'],
+        actions: ['session/events', 'schedule/list'],
       },
     });
     expect(() =>
@@ -1654,6 +1954,37 @@ describe('account browser directory', () => {
         allowed,
       ),
     ).toThrow();
+  });
+
+  it('advertises account automation with no sessions only while the page grant is active', () => {
+    const global = {
+      resource: { kind: 'global' },
+      actions: ['settings/describe'],
+    };
+    const directory = { roots: [] };
+    const baseline = { type: 'baseline', owner: false, grants: [] };
+    expect(
+      projectAccountCatalog('remoteAccess/follow', baseline, directory),
+    ).toEqual(baseline);
+    expect(
+      projectAccountCatalog(
+        'remoteAccess/follow',
+        { ...baseline, grants: [global] },
+        directory,
+      ),
+    ).toEqual({
+      ...baseline,
+      grants: [
+        { ...global, actions: ['settings/describe', 'schedule/catalog'] },
+      ],
+    });
+    expect(
+      projectAccountCatalog(
+        'remoteAccess/follow',
+        { type: 'remove', resource: global.resource },
+        directory,
+      ),
+    ).toEqual({ type: 'remove', resource: global.resource });
   });
 
   it('forwards only the empty native schedule-change invalidation', () => {

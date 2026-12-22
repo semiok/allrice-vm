@@ -103,11 +103,7 @@ await jsonRequest(
   },
   201,
 );
-const inviteeCookie = await login(
-  inviteeEmail,
-  inviteePassword,
-  '/chatflow/4.0',
-);
+const inviteeCookie = await login(inviteeEmail, inviteePassword, '/');
 
 // Company members reach every workspace of their company and nothing else.
 await jsonRequest('/api/v1/auth/session', {
@@ -119,11 +115,7 @@ await jsonRequest(
   403,
 );
 // A historical workspace-scoped member stays inside its own workspace.
-const scopedCookie = await login(
-  'phase0-scoped@example.com',
-  password,
-  '/chatflow/4.0',
-);
+const scopedCookie = await login('phase0-scoped@example.com', password, '/');
 await jsonRequest('/api/v1/auth/session', {
   headers: tenantHeaders(scopedCookie),
 });
@@ -135,7 +127,7 @@ await jsonRequest(
 
 // Fresh deployments default directly to 4.0/4.2: zero allowlist entries,
 // no legacy 3.x Rice auto-provisioning, legacy browser writes fail closed,
-// and retired /chatflow redirects straight to /chatflow/4.0.
+// and retired /chatflow redirects straight to /.
 const defaultPolicyResponse = await jsonRequest(
   '/api/v1/admin/d-entry-release-policy',
   { headers: tenantHeaders(loginCookie) },
@@ -186,18 +178,18 @@ const retiredLocation = retiredEntry.headers.get('location');
 if (
   retiredEntry.status !== 307 ||
   !retiredLocation ||
-  new URL(retiredLocation, baseUrl).pathname !== '/chatflow/4.0'
+  new URL(retiredLocation, baseUrl).pathname !== '/'
 ) {
   throw new Error(
-    `retired /chatflow did not redirect to /chatflow/4.0: ${retiredEntry.status} ${retiredLocation}`,
+    `retired /chatflow did not redirect to /: ${retiredEntry.status} ${retiredLocation}`,
   );
 }
-const nativeEntry = await fetch(`${baseUrl}/chatflow/4.0`, {
+const nativeEntry = await fetch(`${baseUrl}/`, {
   headers: { cookie: inviteeCookie },
   redirect: 'manual',
 });
 if (nativeEntry.status !== 200) {
-  throw new Error(`GET /chatflow/4.0: expected 200, got ${nativeEntry.status}`);
+  throw new Error(`GET /: expected 200, got ${nativeEntry.status}`);
 }
 
 // Compose smoke runs without a Person VM / microsandbox

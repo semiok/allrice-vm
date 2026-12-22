@@ -66,6 +66,7 @@ export type NativeHumanOrigin = (id: string) => {
 export type BrandMediaOrigin = {
   (id: string, phase: 'assembly'): AbortSignal | null;
   (id: string, phase: 'dispatch'): ReturnType<NativeHumanOrigin>;
+  (id: string, phase: 'material-dispatch'): ReturnType<NativeHumanOrigin>;
 };
 
 export function postAccountGuestControl(
@@ -666,7 +667,7 @@ export function createAccountGuestMaterialHistory(
 ): ReadMaterialHistory {
   const receipt = z.strictObject({ result: z.unknown() });
   return async (id, history, signal) => {
-    const source = getOrigin()?.(id, 'dispatch');
+    const source = getOrigin()?.(id, 'material-dispatch');
     if (source?.rootSessionId !== id) return [];
     const active = AbortSignal.any([signal, source.signal, lifetime]);
     const response = await postAccountGuestControl(

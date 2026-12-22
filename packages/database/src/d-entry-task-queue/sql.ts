@@ -1,8 +1,14 @@
 import { dispatchReplayedKey, terminalTurnKey } from './types.ts';
+import { isNativeContinuationRequest } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import type { DEntryTaskQueueState, RequestContext } from '@allrice/contracts';
 import { deny } from './errors.ts';
-import { matchesScheduleRootReceipt, nativeAttempt } from './receipts.ts';
+import {
+  readNoAcceptance,
+  unofferedPromptResume,
+  matchesScheduleRootReceipt,
+  nativeAttempt,
+} from './receipts.ts';
 import type {
   DEntryQueuedNativeAttempt,
   DEntryTaskCheckpoint,
@@ -58,7 +64,7 @@ export function advance(
     previousGeneration: previous.claim_generation!,
     previousState: previous.state,
     previousAttempt: nativeAttempt(previous),
-    priorNoAcceptance: previous.no_acceptance_retryable !== null,
+    priorNoAcceptance: readNoAcceptance(previous),
     notAcceptedReceiptId,
     closeUnconfirmedDispatch,
     acceptance,
@@ -153,24 +159,32 @@ export function authorizedQueueThread(
       ${lockSession ? tx`for share of s,e,a,employee` : tx``})`;
 }
 
-/** The A4 quota and task row are already locked. A recovery decision is
- * written only by a replacement Host after joining its predecessor. An
- * uncertain attempt on the live generation alone does not prove that. */
+/** Quota and task are already locked. Skip requires a joined predecessor
+ * or this generation's definite proof that it never offered the retry again. */
 export async function lockJoinedUncertainFence(tx: TransactionSql, task: Row) {
+  const unoffered = unofferedPromptResume(task);
+  const joined = tx`exists (
+    select 1 from allrice_d_entry_account_execution_fences prior
+    where prior.person_id=f.person_id and prior.organization_id=f.organization_id
+      and prior.vm_id=f.vm_id and prior.native_session_id=f.native_session_id
+      and prior.execution_id=f.execution_id and prior.superseded_by=f.generation
+      and prior.recovery in ('needs-reconciliation','resume-native')
+  )`;
   const [fence] = await tx<{ generation: string }[]>`
     select f.generation from allrice_d_entry_account_execution_fences f
     where f.person_id=${task.person_id} and f.organization_id=${task.organization_id}
       and f.execution_id=${task.id} and f.vm_id=${task.vm_id}
       and f.native_session_id=${task.native_session_id}
-      and f.generation=${task.claim_generation} and f.stage='effect-unknown'
+      and f.generation=${task.claim_generation}
       and f.superseded_by is null
-      and ${task.native_generation}::uuid <> f.generation and exists (
-          select 1 from allrice_d_entry_account_execution_fences prior
-          where prior.person_id=f.person_id and prior.organization_id=f.organization_id
-            and prior.vm_id=f.vm_id and prior.native_session_id=f.native_session_id
-            and prior.execution_id=f.execution_id and prior.superseded_by=f.generation
-            and prior.recovery in ('needs-reconciliation','resume-native')
-      )
+      and ((f.stage='effect-unknown' and ${task.native_generation}::uuid <> f.generation and ${joined})
+        ${
+          unoffered
+            ? tx`or (f.stage in ('dispatching','effect-unknown')
+              and (${task.native_generation}::uuid=f.generation or ${joined})
+              and f.message_id=${unoffered.messageId} and f.cursor=${unoffered.cursor})`
+            : tx``
+        })
     for update of f`;
   return fence;
 }
@@ -237,6 +251,15 @@ export async function writeTransitionRow(
     if (postponedPosition === null)
       throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
   }
+  const scopedPrompt =
+    previous.source === 'prompt' &&
+    (isNativeContinuationRequest(previous.input.request) ||
+      typeof previous.input.requeuedPromptRequestId === 'string');
+  const resumed =
+    options.arm === 'resume' && scopedPrompt
+      ? options.checkpoint?.source
+      : undefined;
+  const originalScope = resumed?.operation === 'dispatch' && resumed.attemptId;
   const [row] = await tx<Row[]>`
     update allrice_d_entry_task_queue set
       ${
@@ -253,11 +276,6 @@ export async function writeTransitionRow(
       ${
         options.acceptance
           ? tx`native_message_id=${options.acceptance.messageId},native_cursor=${options.acceptance.cursor},`
-          : tx``
-      }
-      ${
-        options.arm === 'dispatch' && previous.source === 'delegation'
-          ? tx`input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(claim_id::text)),`
           : tx``
       }
       ${
@@ -287,14 +305,19 @@ export async function writeTransitionRow(
             : tx``
       }
       ${
-        options.input
-          ? tx`input=${tx.json(options.input)},`
-          : options.markDispatchReplayed
-            ? tx`input=jsonb_set(input, array[${dispatchReplayedKey}]::text[], 'true'::jsonb),`
-            : options.terminalTurn !== undefined
-              ? tx`input=jsonb_set(input, array[${terminalTurnKey}]::text[],
+        originalScope
+          ? tx`input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(${originalScope}::text)),`
+          : options.arm === 'dispatch' &&
+              (previous.source === 'delegation' || scopedPrompt)
+            ? tx`input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(claim_id::text)),`
+            : options.input
+              ? tx`input=${tx.json(options.input)},`
+              : options.markDispatchReplayed
+                ? tx`input=jsonb_set(input, array[${dispatchReplayedKey}]::text[], 'true'::jsonb),`
+                : options.terminalTurn !== undefined
+                  ? tx`input=jsonb_set(input, array[${terminalTurnKey}]::text[],
                   coalesce(to_jsonb(${options.terminalTurn}::bigint), 'null'::jsonb)),`
-              : tx``
+                  : tx``
       }
       ${postponedPosition !== null ? tx`dispatch_position=${postponedPosition},eligible_at=clock_timestamp()+interval '1 second',` : tx``}
       state=${to}, updated_at=clock_timestamp()

@@ -1,10 +1,14 @@
+import { accountNativePromptRequestId } from './native-inbox-facts.mjs';
 import { hasDirectNativeParent } from './allrice-agent-tree.mjs';
 import { Buffer } from 'node:buffer';
 import { ReadableStream } from 'node:stream/web';
 import { TextEncoder } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { isNativeRuntimeContext } from './allrice-native-run-journal.mjs';
-import { adoptedInput } from './native-input-origin.mjs';
+import {
+  adoptedInput,
+  isNativeContinuationInput,
+} from './native-input-origin.mjs';
 import { original, isNativeOrdinaryRoot } from './native-object-identity.mjs';
 
 import {
@@ -60,16 +64,30 @@ export function observeNativePrompts(
     'content-type': 'text/plain; charset=utf-8',
   };
   const encoder = new TextEncoder();
-  const sourceKey = (sessionId, parentSessionId, principal, requestId) =>
-    JSON.stringify([sessionId, parentSessionId, principal, requestId]);
+  const sourceKey = (
+    sessionId,
+    parentSessionId,
+    principal,
+    requestId,
+    continuation,
+  ) =>
+    JSON.stringify([
+      sessionId,
+      parentSessionId,
+      principal,
+      requestId,
+      continuation === true,
+    ]);
   const pending = (agent) => [...agent.inbox.nextTurn, ...agent.inbox.nextStep];
   function messageKey(agent, message) {
     const { source } = message;
     const session = agent.session;
+    const continuation = isNativeContinuationInput(message);
     if (
-      source?.kind !== 'user' ||
+      (source?.kind !== 'user' && !continuation) ||
       typeof source.rpcId !== 'string' ||
-      source.principal?.kind !== 'allrice-d-entry'
+      source.principal?.kind !== 'allrice-d-entry' ||
+      (continuation && !isNativeOrdinaryRoot(session.header))
     )
       return undefined;
     const parentSessionId =
@@ -83,11 +101,14 @@ export function observeNativePrompts(
       if (!hasDirectNativeParent(scope, original(agent), parent))
         return undefined;
     }
+    const requestId = accountNativePromptRequestId(source);
+    if (requestId === undefined) return undefined;
     return sourceKey(
       session.id,
       parentSessionId,
       source.principal.scopeId,
-      source.rpcId,
+      requestId,
+      continuation,
     );
   }
   const matches = (agent, message) =>
@@ -97,12 +118,16 @@ export function observeNativePrompts(
     ({ agent, message }) => {
       for (const observer of matches(agent, message)) {
         if (
-          observer.existing.has(message.id) ||
+          (observer.resumeMessageId
+            ? observer.resumeMessageId !== message.id
+            : observer.existing.has(message.id)) ||
           (observer.itemId && observer.itemId !== message.id) ||
-          observer.turn !== undefined
+          observer.turn !== undefined ||
+          (observer.continuation &&
+            !agent.inbox.nextTurn.some(({ id }) => id === message.id))
         )
           continue;
-        if (capture?.()) {
+        if (capture?.() && !observer.continuation) {
           const inTurn = agent.inbox.nextTurn.some(
             ({ id }) => id === message.id,
           );
@@ -457,11 +482,24 @@ export function observeNativePrompts(
           value.parentSessionId === value.sessionId)) ||
       typeof value.scopeId !== 'string' ||
       value.scopeId.length !== 36 ||
-      typeof value.requestId !== 'string'
+      typeof value.requestId !== 'string' ||
+      (value.continuation !== undefined &&
+        (value.continuation !== true || value.parentSessionId !== undefined)) ||
+      (value.resumeMessageId !== undefined &&
+        (value.continuation !== true ||
+          typeof value.resumeMessageId !== 'string' ||
+          !value.resumeMessageId ||
+          value.resumeMessageId.length > 256))
     )
       return notFound();
     const { id, sessionId, parentSessionId, scopeId, requestId } = value;
-    const key = sourceKey(sessionId, parentSessionId, scopeId, requestId);
+    const key = sourceKey(
+      sessionId,
+      parentSessionId,
+      scopeId,
+      requestId,
+      value.continuation,
+    );
     if (value.action === 'memory-call-result') {
       const observer = observers.get(id);
       const ref = value.nativeRequestRef;
@@ -533,6 +571,8 @@ export function observeNativePrompts(
         const observer = {
           id,
           key,
+          continuation: value.continuation === true,
+          resumeMessageId: value.resumeMessageId,
           existing,
           selectModel,
           allowPreStepCompaction: value.allowPreStepCompaction === true,
@@ -642,10 +682,11 @@ export function observeNativePrompts(
         requestId,
         messageId,
         turn,
+        continuation,
       } = occurrence;
       if (parentSessionId !== undefined) return false;
       const group = sources.get(
-        sourceKey(sessionId, parentSessionId, scopeId, requestId),
+        sourceKey(sessionId, parentSessionId, scopeId, requestId, continuation),
       );
       return (
         group?.size === 1 &&

@@ -66,9 +66,9 @@ export function LoginForm(props: {
         window.location.assign(
           loginDestination(
             new URLSearchParams(window.location.search).get('next'),
-            result.homePath ?? props.bootstrap?.homePath ?? '/chatflow/4.0',
+            result.homePath ?? props.bootstrap?.homePath ?? '/',
             window.location.origin,
-            entry.employee,
+            entry.employee || result.homePath === '/',
           ),
         );
       } else {

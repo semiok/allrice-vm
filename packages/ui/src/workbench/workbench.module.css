@@ -394,6 +394,17 @@
   max-inline-size: 100%;
 }
 
+.selectTrigger[data-size='compact'] {
+  --ar-workbench-height: 28px;
+  block-size: var(--ar-workbench-height);
+  min-block-size: 0;
+  padding: 0 var(--ar-space-1) 0 var(--ar-space-2);
+  gap: var(--ar-space-1);
+  border-radius: var(--dsw-radius-sm);
+  font: var(--dsw-font-xs-13);
+  font-weight: 400;
+}
+
 .selectLabel {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -634,6 +645,25 @@
 .notice {
   padding: var(--ar-space-2) var(--ar-space-3);
   overflow-wrap: anywhere;
+}
+
+.notice[data-tone='warning'] {
+  padding: var(--ar-space-1) var(--ar-space-2) var(--ar-space-1)
+    var(--ar-space-3);
+  border: 1px solid
+    color-mix(in srgb, var(--dsw-alias-state-warn-label) 30%, transparent);
+  border-radius: var(--dsw-radius-md);
+  background: color-mix(
+    in srgb,
+    var(--dsw-alias-state-warn-label) 12%,
+    var(--dsw-alias-bg-base)
+  );
+  color: var(--dsw-alias-label-primary);
+  font: var(--ar-font-caption);
+}
+
+.notice[data-tone='warning'] > svg {
+  color: var(--dsw-alias-state-warn-label);
 }
 
 :is(.badge, .notice)[data-tone='danger'] {

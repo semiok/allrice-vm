@@ -12,6 +12,7 @@ import {
   claim,
   isCurrentDEntryInboxDispatch,
   matchesCurrentUncertainDispatch,
+  matchesUncertainContinuationResume,
   matchesStoredAcceptance,
   recoverableDelegationAttempt,
 } from './receipts.ts';
@@ -171,8 +172,8 @@ export function createExecutionMethods(
           previous.no_acceptance_retryable !== null)
       )
         return null;
-      // Delegation recovers its original receipt under its own witness checks.
-      // The ordinary prompt path still requires a current dispatch attempt.
+      // Delegation and retry resume can reconcile their original receipt
+      // under their own witness checks. Other prompts require a dispatch.
       if (
         options.delegationAcceptance &&
         (previous.source !== 'delegation' ||
@@ -183,7 +184,12 @@ export function createExecutionMethods(
         previous.state === 'uncertain' &&
         to === 'running' &&
         !options.delegationAcceptance &&
-        !matchesCurrentUncertainDispatch(previous, host)
+        !matchesCurrentUncertainDispatch(previous, host) &&
+        !matchesUncertainContinuationResume(
+          previous,
+          host,
+          options.acceptance ?? null,
+        )
       )
         return null;
       if (
@@ -649,24 +655,17 @@ export function createExecutionMethods(
         throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
       const retry =
         proof.retryable && ticket.input[dispatchReplayedKey] !== true;
-      return Boolean(
-        await change(
-          host,
-          ticket,
-          retry ? queueTransitions.retryUnsent : queueTransitions.failUnsent,
-          {
-            unconfirmedDispatch: true,
-            notAcceptedReceiptId: proof.receiptId,
-            ...(retry
-              ? {
-                  markDispatchReplayed: true,
-                  resetAttempt: true,
-                  postpone: true,
-                }
-              : { promptNotAccepted: true }),
-          },
-        ),
-      );
+      const transition = retry
+        ? queueTransitions.retryUnsent
+        : queueTransitions.failUnsent;
+      const updated = await change(host, ticket, transition, {
+        unconfirmedDispatch: true,
+        notAcceptedReceiptId: proof.receiptId,
+        ...(retry
+          ? { markDispatchReplayed: true, resetAttempt: true, postpone: true }
+          : { promptNotAccepted: true }),
+      });
+      return updated ? transition.to : null;
     },
 
     /** Retire this delivery without fabricating a Guest rejection or receipt.
@@ -828,7 +827,8 @@ export function createExecutionMethods(
           await tx`update allrice_d_entry_task_queue set state='queued', eligible_at='-infinity',
             native_attempt_id=null, native_operation=null, native_instance_id=null, native_epoch=null,
             native_generation=null, native_receipt_id=null, native_message_id=null, native_cursor=null,
-            input=input - ${steerAttemptKey}::text - ${steeredIntoKey}::text - 'teamReturnDismissed',
+            input=(input - ${steerAttemptKey}::text - ${steeredIntoKey}::text - 'teamReturnDismissed')
+              || jsonb_build_object('requeuedPromptRequestId', gen_random_uuid()::text),
             updated_at=clock_timestamp()
           where id in ${tx(restore)}`;
           await stageDEntryTaskWake(tx, {

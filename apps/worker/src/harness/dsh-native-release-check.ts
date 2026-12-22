@@ -76,6 +76,7 @@ import {
   parseNativeScheduleControlReference,
   verifyNativeOnceControlHistory,
 } from '../native-schedule-once-loader.js';
+import { accountNativePromptRequestId } from '../native-web/native-inbox-facts.mjs';
 import {
   indexNativeInboxAcceptances,
   isAdmittedSteer,
@@ -141,7 +142,9 @@ const receiptSchema = z.discriminatedUnion('kind', [
     cursor: receiptCursor,
     source: z.enum(['prompt', 'schedule', 'delegation']),
     requestId: receiptId,
+    nativeRequestId: z.uuid().nullish(),
     scopeId: z.uuid().nullable(),
+    continuation: z.boolean().optional(),
     operation: z.enum(['dispatch', 'resume']),
     attemptId: z.uuid(),
     legacyDelegation: z.boolean(),
@@ -168,8 +171,19 @@ const receiptSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
-function checkNativeReceipts(
-  session: DEntrySession,
+export function checkNativeReceipts(
+  session: Pick<
+    DEntrySession,
+    | 'receipts'
+    | 'organizationId'
+    | 'personId'
+    | 'workspaceId'
+    | 'employeeInstanceId'
+    | 'threadId'
+    | 'vmId'
+    | 'nativeSessionId'
+    | 'parentNativeSessionId'
+  >,
   events: readonly NativeSession.SessionEvent[],
   inheritedEventCount: NativeSession.SessionLogOffset,
 ) {
@@ -250,6 +264,9 @@ function checkNativeReceipts(
       fact.kind === 'queue' &&
       fact.operation === 'resume' &&
       (!fact.fenceMatched ||
+        ((fact.continuation || fact.nativeRequestId) &&
+          !fact.scopeId &&
+          !checkpointScope) ||
         (checkpoint &&
           (checkpoint.messageId !== fact.id ||
             checkpoint.cursor !== fact.cursor ||
@@ -269,14 +286,26 @@ function checkNativeReceipts(
       throw Error('native_history_receipt');
     const scopeId =
       fact.kind === 'fence' ? undefined : (fact.scopeId ?? checkpointScope);
+    const continuation =
+      fact.kind === 'queue' && fact.source === 'prompt' && fact.continuation
+        ? { continuation: true as const }
+        : {};
     const wanted =
       fact.kind === 'fence'
         ? {}
-        : { requestId: fact.requestId, ...(scopeId && { scopeId }) };
+        : {
+            requestId: fact.requestId,
+            ...(scopeId && { scopeId }),
+            ...(fact.kind === 'queue' &&
+              fact.nativeRequestId && {
+                nativeRequestId: fact.nativeRequestId,
+              }),
+          };
     const acceptance = findAcceptance({
       source,
       messageId: fact.id,
       ...wanted,
+      ...continuation,
       ...(fact.kind === 'steer' && { steered: true }),
       ...(fact.kind === 'queue' &&
         fact.operation === 'dispatch' &&
@@ -312,13 +341,15 @@ function checkNativeReceipts(
       const observed = message.source;
       if (observed?.kind !== sourceRecord?.kind)
         throw Error('native_history_principal');
-      if (observed?.kind !== 'user') continue;
+      if (observed?.kind !== 'user' && observed?.kind !== 'retry') continue;
+      const nativeSource =
+        observed.kind === 'retry' ? { continuation: true as const } : {};
       const principal = nativeQueuePrincipal.safeParse(
         'principal' in observed ? observed.principal : undefined,
       );
       if (
         !principal.success ||
-        !matchesNativeRequest(observed, wanted) ||
+        !matchesNativeRequest(observed, { ...wanted, ...nativeSource }) ||
         (fact.kind === 'queue' &&
           fact.source !== 'schedule' &&
           !principal.data.scopeId) ||
@@ -328,15 +359,19 @@ function checkNativeReceipts(
         )
       )
         throw Error('native_history_principal');
-      if (sourceRecord?.kind === 'user' && 'rpcId' in sourceRecord) {
+      if ('rpcId' in sourceRecord) {
+        const requestId = accountNativePromptRequestId(sourceRecord);
         const original = nativeQueuePrincipal.safeParse(
           'principal' in sourceRecord ? sourceRecord.principal : undefined,
         );
         if (
+          requestId === undefined ||
           !original.success ||
           !matchesNativeRequest(observed, {
-            requestId: sourceRecord.rpcId,
+            requestId,
+            nativeRequestId: sourceRecord.rpcId,
             scopeId: original.data.scopeId,
+            ...nativeSource,
           }) ||
           original.data.scopeId !== principal.data.scopeId
         )

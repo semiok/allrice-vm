@@ -45,7 +45,7 @@ suite('4.1 account entry cache warmup', () => {
             import { EmployeeAccountOpening } from './employee-entry-transition';
             const { startupAssets, selection } = JSON.parse(document.getElementById('fixture').textContent);
             createRoot(document.getElementById('root')).render(
-              <EmployeeAccountOpening href={'/chatflow/4.0/account?' + new URLSearchParams(selection)}
+              <EmployeeAccountOpening href={'/?' + new URLSearchParams(selection)}
                 organizationId="org" sessionId="login" selection={selection} startupAssets={startupAssets} />);
 
           `,
@@ -142,7 +142,7 @@ suite('4.1 account entry cache warmup', () => {
             res.end(
               JSON.stringify({ state: prepared ? 'ready' : 'preparing' }),
             );
-          } else if (pathname === '/chatflow/4.0/account') {
+          } else if (pathname === '/') {
             starts.push('document');
             expect(Object.fromEntries(url.searchParams)).toEqual(target);
             await account.promise;
@@ -235,12 +235,9 @@ suite('4.1 account entry cache warmup', () => {
           prepared = true;
           account.resolve();
           if (mode === 'partial') {
-            await page.waitForURL(
-              (url) => url.pathname === '/chatflow/4.0/account',
-              {
-                waitUntil: 'commit',
-              },
-            );
+            await page.waitForURL((url) => url.pathname === '/', {
+              waitUntil: 'commit',
+            });
             expect(completed.has(css)).toBe(false);
             commit.resolve();
           }

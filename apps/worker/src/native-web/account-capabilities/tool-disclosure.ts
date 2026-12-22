@@ -1,3 +1,4 @@
+import { isNativeScheduleChangeNotice } from '../native-inbox-facts.mjs';
 import {
   accountDisclosurePolicy,
   accountHistoryRecord,
@@ -329,6 +330,10 @@ export function isNativeTurnAdvisory(message: Pick<UserMessage, 'source'>) {
 
 /** The visible request can start at a compacted checkpoint. Attribute the
  * remaining reply and notice IDs against the original native journal. */
+export type AccountHistorySourcePolicy = {
+  continuation?: boolean;
+};
+
 export function readAccountToolDisclosure(
   events: readonly SessionEvent[],
   restricts: (name: string, args: string, assistantId: string) => boolean,
@@ -343,7 +348,9 @@ export function readAccountToolDisclosure(
   },
   teamReturnDenial?: string,
   session?: Session,
+  policy?: AccountHistorySourcePolicy,
 ): AccountToolDisclosure {
+  const continuation = policy?.continuation === true;
   const deniedCalls =
     teamReturnDenial === undefined
       ? undefined
@@ -355,6 +362,10 @@ export function readAccountToolDisclosure(
   const brandSources = new Map<string, BrandMediaHistoryProof[]>();
   const brandFrames = new Map<string, BrandMediaFrame>();
   const restrictedSequences = new Set<number>();
+  // Retain the provenance of stripped calls and their derivatives until
+  // a verified replacement removes those exact events from model history.
+  const continuationRestricted = new Set<number>();
+  const continuationCalls = new Set<string>();
   const fileHistorySequences = new Set<number>();
   const memorySequences = new Set<number>();
   const calls = new Map<string, boolean>();
@@ -379,7 +390,14 @@ export function readAccountToolDisclosure(
     memoryProjected: boolean;
     brandFrame?: BrandMediaFrame;
   };
-  const safeSummaries = new Map<number, CompactionProjection>();
+  const compactionSummaries = new Map<
+    number,
+    CompactionProjection & {
+      shadowed: readonly number[];
+      start: number;
+      end: number;
+    }
+  >();
   let compacting: CompactionProjection | undefined;
   let step:
     | {
@@ -406,6 +424,7 @@ export function readAccountToolDisclosure(
   let hasCurrentIndependentData = false;
   let currentTurn: number | undefined;
   let firstInput = true;
+  let humanContext = false;
   const hide = (id: string, sequence: number) => {
     hidden.add(id);
     restrictedSequences.add(sequence);
@@ -544,6 +563,7 @@ export function readAccountToolDisclosure(
       case 'turn/start':
         currentTurn = event.data.turn;
         firstInput = true;
+        humanContext = false;
         afterRestrictedCall = false;
         afterMemoryFrame = false;
         afterFileHistory = false;
@@ -554,6 +574,7 @@ export function readAccountToolDisclosure(
         hasCurrentIndependentData = false;
         step = undefined;
         calls.clear();
+        continuationCalls.clear();
         brandDataCalls.clear();
         independentCalls.clear();
         break;
@@ -592,13 +613,14 @@ export function readAccountToolDisclosure(
       case 'compaction/summary':
         if (
           compacting &&
-          (compacting.projected ||
-            compacting.memoryProjected ||
-            compacting.brandFrame) &&
           event.data.compactionId === compacting.compactionId &&
           event.data.llmStreamCall === true
         )
-          safeSummaries.set(event.seq, compacting);
+          compactionSummaries.set(event.seq, {
+            ...compacting,
+            shadowed: event.data.shadowedSeqs,
+            ...event.data.shadowedRange,
+          });
         break;
       case 'compaction/end':
         compacting = undefined;
@@ -614,6 +636,7 @@ export function readAccountToolDisclosure(
       case 'user/message': {
         const { id, source } = event.data;
         const inputKind: string = source.kind;
+        if (isNativeScheduleChangeNotice(event.data)) break;
         if (brandMedia?.protectedInput?.(event.data)) {
           unprovenBrandData = true;
           afterRestrictedCall = true;
@@ -653,15 +676,18 @@ export function readAccountToolDisclosure(
           restrictedSequences.add(event.seq);
         }
         if (inputKind === 'schedule' || inputKind === 'goal') {
+          humanContext = false;
           if (inputKind === 'schedule') scheduledInput = true;
           if (firstInput) boundaries.add(id);
           firstInput = false;
-        } else if (inputKind === 'user') {
+        } else if (inputKind === 'user' || inputKind === 'retry') {
+          if (firstInput) humanContext = true;
           firstInput = false;
         } else if (
           inputKind === 'agent-message' ||
           inputKind === 'subagent-settled'
         ) {
+          humanContext = false;
           firstInput = false;
         } else if (source.kind === 'compact-checkpoint') {
           // rc.2 cites the compaction, the summary and the replaced nodes.
@@ -670,7 +696,7 @@ export function readAccountToolDisclosure(
           const summary =
             sources?.[1] === undefined
               ? undefined
-              : safeSummaries.get(sources[1]);
+              : compactionSummaries.get(sources[1]);
           const projection =
             summary?.anchor === sources?.[0] &&
             summary?.compactionId === source.compactionId
@@ -699,6 +725,36 @@ export function readAccountToolDisclosure(
               ))
           )
             hide(id, event.seq);
+          if (
+            continuation &&
+            projection &&
+            sources &&
+            isNativeCompactionRecord(event) &&
+            typeof event.surfaceOp === 'object' &&
+            event.surfaceOp.op === 'replace' &&
+            projection.start === event.surfaceOp.startSeq &&
+            projection.end === event.surfaceOp.endSeq &&
+            projection.shadowed[0] === projection.start &&
+            projection.shadowed.at(-1) === projection.end &&
+            projection.shadowed.length === sources.length - 2 &&
+            projection.shadowed.every(
+              (seq, index) => seq === sources[index + 2],
+            )
+          ) {
+            // The replacement range follows visible surface order. A prior
+            // replacement can put a higher native sequence before a lower one.
+            let replacedRestricted = false;
+            for (const sequence of projection.shadowed) {
+              if (continuationRestricted.delete(sequence))
+                replacedRestricted = true;
+            }
+            if (replacedRestricted && !projection.projected)
+              continuationRestricted.add(event.seq);
+            if (projection.projected && !continuationRestricted.size) {
+              boundaries.add(id);
+              afterRestrictedCall = false;
+            }
+          }
         } else if (inputKind === 'tool-goal') {
           if (afterRestrictedCall || hidden.has(id)) hide(id, event.seq);
         } else {
@@ -757,13 +813,6 @@ export function readAccountToolDisclosure(
         if (afterMemoryFrame) memorySequences.add(event.seq);
         if (frame) {
           const sources = new Map<string, BrandMediaHistoryProof>();
-          const derived = new Set(
-            frame.history.flatMap((pin) =>
-              pin.kind === 'quote' && pin.derived
-                ? [derivedFileLocator(pin.encoded)]
-                : [],
-            ),
-          );
           for (const [key, pin] of turnSources) {
             // Only discard raw locators that the Host classified and checked.
             const keyForFile =
@@ -772,8 +821,7 @@ export function readAccountToolDisclosure(
                 : undefined;
             if (
               !currentStep?.materialInputsChecked ||
-              (!isMaterialLocator(pin) &&
-                (!keyForFile || !derived.has(keyForFile)))
+              (!isMaterialLocator(pin) && !keyForFile)
             )
               sources.set(key, pin);
           }
@@ -830,9 +878,17 @@ export function readAccountToolDisclosure(
                     turnSources.size > 0)) ||
                 usesMemory
               : !projected &&
-                (teamReturnDenial === undefined || afterRestrictedCall);
+                (afterRestrictedCall ||
+                  Boolean(continuation && continuationRestricted.size) ||
+                  (teamReturnDenial === undefined &&
+                    !(continuation && humanContext)));
+        const inheritsRestrictedSource = Boolean(
+          continuation && !projected && continuationRestricted.size,
+        );
+        if (inheritsRestrictedSource) continuationRestricted.add(event.seq);
         if (derived) hide(id, event.seq);
         calls.clear();
+        continuationCalls.clear();
         brandDataCalls.clear();
         independentCalls.clear();
         const withheldBrandFrame = Boolean(
@@ -842,10 +898,13 @@ export function readAccountToolDisclosure(
         for (const block of content) {
           if (block.type !== 'tool-call' || deniedCalls?.get(id)?.has(block.id))
             continue;
+          const restrictedTool = restricts(block.name, block.arguments, id);
+          if (continuation && (restrictedTool || inheritsRestrictedSource)) {
+            continuationCalls.add(block.id);
+            continuationRestricted.add(event.seq);
+          }
           const privateCall: boolean =
-            derived ||
-            withheldBrandFrame ||
-            restricts(block.name, block.arguments, id);
+            derived || withheldBrandFrame || restrictedTool;
           restricted ||= privateCall;
           calls.set(block.id, Boolean(calls.get(block.id) || privateCall));
           repeated.set(block.name, privateCall);
@@ -908,6 +967,24 @@ export function readAccountToolDisclosure(
         });
         if (memory) memorySequences.add(event.seq);
         if (fileHistory) fileHistorySequences.add(event.seq);
+        if (
+          continuation &&
+          source !== undefined &&
+          continuationRestricted.has(source)
+        ) {
+          const prune = events[event.seq - 1];
+          if (
+            previous &&
+            event.sourceEventSeqs?.length === 1 &&
+            prune?.type === 'compaction/prune' &&
+            prune.data.shadowedSeqs.length === 1 &&
+            prune.data.shadowedSeqs[0] === source
+          )
+            continuationRestricted.delete(source);
+          continuationRestricted.add(event.seq);
+        } else if (continuationCalls.has(toolCallId)) {
+          continuationRestricted.add(event.seq);
+        }
         if (restricted) hide(id, event.seq);
         // Earlier memory and vocational results can remain model input or
         // be restated in later assistant text. Brand proof cannot regrant them.

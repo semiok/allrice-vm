@@ -139,6 +139,8 @@
   disabled: true
 - id: tool-agent-team
   disabled: true
+- id: ui-agent-team
+  disabled: true
 # Managed employees cannot install recommended plugins or export plugin inventory.
 - id: tool-plugin-manager
   disabled: true

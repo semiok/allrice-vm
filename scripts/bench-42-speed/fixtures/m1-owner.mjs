@@ -1277,7 +1277,7 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
             .catch(() => false);
           check(verified, 'm1-synthetic-login-unconfirmed');
           signal.throwIfAborted();
-          const entry = await page.goto(origin + '/chatflow/4.0', {
+          const entry = await page.goto(origin + '/', {
             waitUntil: 'domcontentloaded',
           });
           check(
@@ -1295,7 +1295,11 @@ export function createM1AllRiceOwner({ personVmTemplate }) {
             await page.waitForURL(
               (url) =>
                 url.origin === origin &&
-                url.pathname === '/chatflow/4.0/account',
+                url.pathname === '/' &&
+                (url.searchParams.get('mode') === 'draft' ||
+                  url.searchParams.has('threadId')) &&
+                !url.searchParams.has('prepare') &&
+                !url.searchParams.has('openError'),
               { waitUntil: 'commit', timeout },
             );
           } catch (error) {

@@ -203,13 +203,20 @@ export async function inspectDEntryNativeSessions(
           'id',${queueMessage},'cursor',${queueCursor},
           'owner',${queueOwner},
           'source',q.source,'requestId',q.request_id,
+          'nativeRequestId',case when q.source='prompt' and not (q.input ? 'steeredInto')
+            then q.input->>'requeuedPromptRequestId' end,
+          'continuation',coalesce(q.source='prompt' and q.input#>>'{request,mode}'='queue'
+            and q.input#>'{request,content}'='[]'::jsonb,false),
           'operation',q.native_operation,'attemptId',q.native_attempt_id,
           'legacyDelegation',q.source='delegation' and not (q.input ? 'nativeDispatchScopeId'),
           'fenceMatched',${hasExecutionFences ? tx`fence.matched` : tx`false`},
           'checkpointSource',case when q.native_operation='resume' then q.checkpoint->'source' end,
           'scopeId',case when q.input ? 'steeredInto'
             or (q.source='prompt' and q.native_operation='dispatch') then q.native_attempt_id::text
-            when q.source='delegation' then q.input->>'nativeDispatchScopeId' end,
+            when q.source='delegation' or (q.source='prompt' and q.native_operation='resume'
+              and (q.input ? 'requeuedPromptRequestId' or
+                (q.input#>>'{request,mode}'='queue' and q.input#>'{request,content}'='[]'::jsonb)))
+              then q.input->>'nativeDispatchScopeId' end,
           'taskId',q.id,'steeredInto',q.input->'steeredInto',
           'admittedSteers',target.input->'admittedSteers',
           'targetMessageId',coalesce(target.native_message_id,target.checkpoint#>>'{source,messageId}')) as fact

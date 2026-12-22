@@ -1007,6 +1007,7 @@ export async function openNativeWebOwner(input: {
       recipient?: unknown;
       sourceTurn?: unknown;
       prompts?: unknown;
+      continuedTurns?: unknown;
       scheduled?: unknown;
       goal?: unknown;
       rootSessionId?: unknown;
@@ -1033,6 +1034,11 @@ export async function openNativeWebOwner(input: {
     )
       return null;
     const prompts = nativePrompts.safeParse(value?.prompts);
+    const continued = z
+      .array(nativePrompts.min(1))
+      .min(1)
+      .optional()
+      .safeParse(value?.continuedTurns);
     const scheduled = scheduledMessages.optional().safeParse(value?.scheduled);
     const goal = goalModelInput.optional().safeParse(value?.goal);
     const inherited = z
@@ -1047,6 +1053,7 @@ export async function openNativeWebOwner(input: {
           (Object.hasOwn(value, 'teamChild') ? 1 : 0) +
           (Object.hasOwn(value, 'subagentGrantEpoch') ? 1 : 0) +
           (Object.hasOwn(value, 'goal') ? 1 : 0) +
+          (Object.hasOwn(value, 'continuedTurns') ? 1 : 0) +
           (Object.hasOwn(value, 'firstWriteFence') ? 1 : 0) ||
       (Object.hasOwn(value, 'firstWriteFence') &&
         (!canFenceWrite || value.firstWriteFence !== true)) ||
@@ -1060,6 +1067,7 @@ export async function openNativeWebOwner(input: {
       typeof value.delegated !== 'boolean' ||
       (address.kind === 'subagent' && !value.delegated) ||
       !prompts.success ||
+      !continued.success ||
       !scheduled.success ||
       !goal.success ||
       (goal.data &&
@@ -1119,6 +1127,36 @@ export async function openNativeWebOwner(input: {
     )
       throw new PersonVmError('PROVIDER_FAILED');
     const witness = observation.success ? observation.data : null;
+    const continuedTurns = continued.data;
+    if (
+      continuedTurns &&
+      (attempt.kind === 'session-title' ||
+        attempt.turn === null ||
+        address.kind !== 'session' ||
+        value.delegated ||
+        scheduled.data ||
+        goal.data ||
+        (prompts.data.length === 1 && witness?.human) ||
+        continuedTurns.some((round, index) => {
+          const { turn } = round[0]!;
+          return (
+            turn >= attempt.turn! ||
+            (index > 0 && continuedTurns[index - 1]![0]!.turn >= turn) ||
+            round.some(
+              (item) =>
+                item.turn !== turn ||
+                item.sessionId !== address.sessionId ||
+                item.parentSessionId !== undefined ||
+                prompts.data.some(
+                  (current) =>
+                    current.messageId === item.messageId ||
+                    current.requestId === item.requestId,
+                ),
+            )
+          );
+        }))
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
     return {
       managedId: id.data,
       fenced: value.firstWriteFence === true,
@@ -1146,6 +1184,7 @@ export async function openNativeWebOwner(input: {
         observation: witness,
         promptIds: prompts.data.map(({ requestId }) => requestId),
         prompts: prompts.data,
+        ...(continuedTurns && { continuedTurns }),
         scheduled: scheduled.data,
       },
     };
@@ -2234,7 +2273,17 @@ export async function openNativeWebOwner(input: {
                     },
                     active,
                   );
-                const requestId = call.args.request.requestId;
+                const wireRequestId = call.args.request.requestId;
+                const requeued =
+                  issue.access === 'execute' ? issue.requeuedPrompt : undefined;
+                if (
+                  requeued &&
+                  (call.endpoint !== 'session/prompt' ||
+                    call.args.request.mode !== 'queue' ||
+                    requeued.nativeRequestId !== wireRequestId)
+                )
+                  throw new PersonVmError('AUTHORIZATION_DENIED');
+                const requestId = requeued?.requestId ?? wireRequestId;
                 let observed: NativePromptObservation | undefined;
                 const admission = await input.beforePrompt(
                   {

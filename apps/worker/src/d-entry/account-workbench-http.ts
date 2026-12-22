@@ -33,6 +33,8 @@ import {
   type AccountStartupSelection,
   accountFirstEntryResult,
   accountFramePrefix,
+  isAccountAccessRestorationBatch,
+  isAccountAccessRevocationBatch,
   accountPortalDeadlineHeader,
   accountPromptMaxEnvelopeBytes,
   accountRpcSchema,
@@ -2944,6 +2946,7 @@ export function createDEntryAccountWorkbenchHandlers(
           >;
         },
         options?: {
+          accessBatch?: 'restoration' | 'revocation';
           activity?: true;
           directory?: true;
           followTerminal?: true;
@@ -3082,16 +3085,22 @@ export function createDEntryAccountWorkbenchHandlers(
           stage = pin ? 'follow-publication' : 'publication';
           const output = pin?.frame ?? frame;
           const batchOutput = Array.isArray(output);
-          if (
-            batchOutput &&
-            (output.length < 1 ||
-              output.length > 64 ||
-              (pin && !options?.activity))
-          )
-            throw denied();
-          const payload = batchOutput
-            ? { frames: output, ...(streamId && { streamId }) }
-            : { frame: output };
+          let payload: Record<string, unknown>;
+          if (batchOutput && output.length > 64) {
+            if (pin || !options?.accessBatch || !streamId) throw denied();
+            const frameBatches = [];
+            for (let start = 0; start < output.length; start += 64)
+              frameBatches.push(output.slice(start, start + 64));
+            payload =
+              options.accessBatch === 'restoration'
+                ? { accessRestorationBatches: frameBatches, streamId }
+                : { frameBatches, streamId };
+          } else if (batchOutput) {
+            if (!output.length || (pin && !options?.activity)) throw denied();
+            payload = { frames: output, ...(streamId && { streamId }) };
+          } else {
+            payload = { frame: output };
+          }
           const wrapped = envelope + ',' + JSON.stringify(payload).slice(1);
           const receipt =
             pin &&
@@ -3326,10 +3335,29 @@ export function createDEntryAccountWorkbenchHandlers(
           ? createLinkedAbortSignal([active, caller])
           : undefined;
         const delivery = deliveryLink?.signal ?? active;
-        if (!sources || !frames.length || frames.length > 64) throw denied();
+        if (!sources || !frames.length) throw denied();
         for (const frame of frames)
           if (frame.startsWith(accountFramePrefix)) throw denied();
-        await publishFrame(frames, delivery, sources, streamId);
+        let accessBatch: 'restoration' | 'revocation' | undefined;
+        if (frames.length > 64) {
+          if (sources.length) {
+            if (!isAccountAccessRestorationBatch(frames, streamId, sources))
+              throw denied();
+            accessBatch = 'restoration';
+          } else {
+            if (!isAccountAccessRevocationBatch(frames, streamId))
+              throw denied();
+            accessBatch = 'revocation';
+          }
+        }
+        await publishFrame(
+          frames,
+          delivery,
+          sources,
+          streamId,
+          undefined,
+          accessBatch && { accessBatch },
+        );
       }
       async function sendPinnedDelegation(
         sources: DEntryAccountPublicationSource[],

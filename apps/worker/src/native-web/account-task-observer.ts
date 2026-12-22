@@ -15,10 +15,52 @@ import type {
   NativeInboxLookup,
 } from './account-capabilities/native-proof.js';
 import {
+  isNativeContinuationRequest,
   sameDEntryAccountHost,
   UuidSchema,
   type DEntryTaskTerminalOutcome,
 } from '@allrice/contracts';
+
+export function accountTaskContinuation(
+  task: Pick<DEntryTaskClaim, 'source' | 'input'>,
+) {
+  return task.source === 'prompt' &&
+    isNativeContinuationRequest(task.input.request)
+    ? { continuation: true as const }
+    : {};
+}
+
+export function accountTaskContinuationCut(
+  task: Pick<DEntryTaskClaim, 'source' | 'input' | 'attempt' | 'checkpoint'>,
+) {
+  if (!accountTaskContinuation(task).continuation) return;
+  const dispatch =
+    task.attempt?.operation === 'dispatch'
+      ? task.attempt
+      : task.checkpoint?.source;
+  const scopeId =
+    dispatch?.operation === 'dispatch'
+      ? dispatch.attemptId
+      : UuidSchema.safeParse(task.input.nativeDispatchScopeId).data;
+  if (scopeId) return { continuation: true as const, scopeId };
+}
+
+export function accountTaskInboxAcceptance(task: DEntryTaskClaim) {
+  const attempt = task.attempt;
+  if (!attempt) return;
+  const receipt = attempt.messageId
+    ? attempt
+    : attempt.operation === 'resume' && task.source === 'prompt'
+      ? task.checkpoint?.source
+      : undefined;
+  if (!receipt?.messageId || receipt.cursor === null || !receipt.receiptId)
+    return;
+  return {
+    messageId: receipt.messageId,
+    cursor: receipt.cursor,
+    receiptId: receipt.receiptId,
+  };
+}
 
 type ReadInbox = (
   root: string,
@@ -51,6 +93,11 @@ export async function readAccountDispatchReceipt(
       source,
       requestId: task.requestId,
       scopeId: attempt.attemptId,
+      ...(source === 'prompt' &&
+        task.input.requeuedPromptRequestId !== undefined && {
+          nativeRequestId: UuidSchema.parse(task.input.requeuedPromptRequestId),
+        }),
+      ...accountTaskContinuation(task),
       ...(messageId !== undefined && { messageId }),
     },
     signal,
@@ -112,12 +159,8 @@ export function createAccountTaskObserver(input: {
         }
       );
     }
-    if (
-      task.source === 'goal' ||
-      !attempt?.messageId ||
-      attempt.cursor === null ||
-      !attempt.receiptId
-    )
+    const receipt = accountTaskInboxAcceptance(task);
+    if (task.source === 'goal' || !attempt || !receipt)
       return { kind: 'unknown' };
     if (
       task.source === 'delegation' &&
@@ -136,12 +179,15 @@ export function createAccountTaskObserver(input: {
       task.vmId === input.host.vmId &&
       (attempt.generation !== input.host.generation ||
         sameDEntryAccountHost(input.host, { ...task, ...attempt }));
+    const continuation = accountTaskContinuationCut(task);
+    if (accountTaskContinuation(task).continuation && !continuation)
+      return { kind: 'unknown' };
     const dispatchScopeId =
       task.source === 'delegation'
         ? UuidSchema.safeParse(task.input.nativeDispatchScopeId).data
         : task.source === 'prompt' && attempt.operation === 'dispatch'
           ? attempt.attemptId
-          : undefined;
+          : continuation?.scopeId;
     const steers =
       input.requeueInterruptedSteers && task.source === 'prompt'
         ? readAdmittedSteers(task.input).map(
@@ -154,15 +200,16 @@ export function createAccountTaskObserver(input: {
         : [];
     const settlement = currentClaim
       ? {
-          cursor: attempt.cursor,
+          cursor: receipt.cursor,
           ...(steers.length && { steers }),
           ...(dispatchScopeId && { dispatchScopeId }),
         }
       : undefined;
     const wanted: NativeInboxLookup = {
-      messageId: attempt.messageId,
+      messageId: receipt.messageId,
       source: task.source,
       terminalDetails: true,
+      ...continuation,
       ...(task.source !== 'schedule' && { requestId: task.requestId }),
       ...(task.input.teamReturnToLead === true && { teamReturn: true }),
       ...(settlement && { settlement }),
@@ -180,8 +227,8 @@ export function createAccountTaskObserver(input: {
       );
     if (
       !fact ||
-      fact.cursor !== attempt.cursor ||
-      fact.messageId !== attempt.messageId
+      fact.cursor !== receipt.cursor ||
+      fact.messageId !== receipt.messageId
     )
       return { kind: 'unknown' };
     if (
@@ -197,9 +244,9 @@ export function createAccountTaskObserver(input: {
     const accepted = {
       executionId: task.id,
       attemptId: attempt.attemptId,
-      receiptId: attempt.receiptId,
+      receiptId: receipt.receiptId,
       acceptance: {
-        receiptId: attempt.receiptId,
+        receiptId: receipt.receiptId,
         messageId: fact.messageId,
         cursor: fact.cursor,
       },

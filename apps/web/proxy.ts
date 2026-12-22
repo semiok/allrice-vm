@@ -1,6 +1,7 @@
 import { referenceShortLinkPath } from './lib/portal/navigation-query';
 import type { NextRequest } from 'next/server';
 import { NextResponse } from 'next/server';
+import { accountDocumentRoutingHeader } from '@allrice/contracts';
 
 import {
   authenticationRequiredProblem,
@@ -28,6 +29,12 @@ const publicPaths = new Set([
   '/api/health/ready',
   '/brand/allrice-icon-v1.svg',
   '/brand/apple-touch-icon-v1.png',
+]);
+
+const legacyWorkbenchEntries = new Set([
+  '/chatflow',
+  '/chatflow/4.0',
+  '/chatflow/4.0/account',
 ]);
 
 const bridgeDevicePaths = new Set([
@@ -74,7 +81,18 @@ export function isBridgeRuntimeAssetPath(pathname: string) {
 }
 
 export function proxy(request: NextRequest) {
-  return portalGate(request) ?? NextResponse.next();
+  const gate = portalGate(request);
+  if (gate) return gate;
+  if (
+    request.nextUrl.pathname === '/' &&
+    request.headers.get(accountDocumentRoutingHeader) === '1' &&
+    resolvePortal(request.headers.get('host'))?.kind === 'platform_admin'
+  ) {
+    const headers = new Headers(request.headers);
+    headers.delete(accountDocumentRoutingHeader);
+    return NextResponse.next({ request: { headers } });
+  }
+  return NextResponse.next();
 }
 
 export function portalGate(request: NextRequest) {
@@ -90,13 +108,22 @@ export function portalGate(request: NextRequest) {
     isEmployeePortalHost(request.headers.get('host')) &&
     /^\/runtime-console(\/|$)/.test(request.nextUrl.pathname)
   )
-    return NextResponse.redirect(new URL('/chatflow/4.0', request.url));
+    return NextResponse.redirect(new URL('/', request.url));
   if (!portalAuthEnabled() && !unified) return undefined;
 
   const portal = resolvePortal(request.headers.get('host'));
   if (!portal && !unified) {
     return new NextResponse('Unknown AllRice portal host', { status: 421 });
   }
+
+  // These GET handlers only redirect. The resulting root document owns login
+  // and publication so a bookmark reaches the canonical URL before sign-in.
+  if (
+    request.method === 'GET' &&
+    (unified || portal?.kind === 'tenant') &&
+    legacyWorkbenchEntries.has(request.nextUrl.pathname)
+  )
+    return undefined;
 
   if (
     publicPaths.has(request.nextUrl.pathname) ||
@@ -174,7 +201,8 @@ export function portalGate(request: NextRequest) {
   const login = new URL('/login', request.url);
   if (
     portal.kind !== 'platform_admin' &&
-    (request.nextUrl.pathname === '/chatflow/4.0' ||
+    (request.nextUrl.pathname === '/' ||
+      request.nextUrl.pathname === '/chatflow/4.0' ||
       request.nextUrl.pathname.startsWith('/chatflow/4.0/') ||
       (request.nextUrl.pathname === '/chatflow' &&
         request.nextUrl.searchParams.has('workspaceId')))

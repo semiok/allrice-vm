@@ -2238,11 +2238,11 @@ it.skipIf(!cli)(
   },
 );
 
-it.skipIf(!cli)(
-  'loads a managed Skill when the rc.2 account model calls its native skill tool',
-  { tags: [tag], timeout: 45000 },
-  async () => {
-    const signal = AbortSignal.timeout(35000);
+it.skipIf(!cli).each(['ordinary', 'continuation'] as const)(
+  'loads a managed Skill through the native account tool after %s admission',
+  { tags: [tag], timeout: 60000 },
+  async (mode) => {
+    const signal = AbortSignal.timeout(50000);
     const evidence = deferred();
     const releaseModel = deferred();
     void evidence.promise.catch(() => {});
@@ -2275,6 +2275,7 @@ it.skipIf(!cli)(
       watch: async () => ({ close: () => true, throughCommit: async () => {} }),
     });
     let assistants = 0;
+    let seedFailure = mode === 'continuation';
     const server = createServer((request, response) => {
       void (async () => {
         const bytes: Buffer[] = [];
@@ -2287,6 +2288,22 @@ it.skipIf(!cli)(
         }
         expect(request.url).toBe('/v1/stream');
         const assistant = payload.purpose !== 'session-title';
+        if (assistant && seedFailure) {
+          response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+          response.end(
+            JSON.stringify({
+              type: 'finish',
+              reason: {
+                kind: 'error',
+                failure: {
+                  code: 'STREAM_CLOSED',
+                  message: 'Fixture interrupted the model stream',
+                },
+              },
+            }) + '\n',
+          );
+          return;
+        }
         const first = assistant && ++assistants === 1;
         if (first)
           expect(payload.tools).toEqual(
@@ -2348,46 +2365,68 @@ it.skipIf(!cli)(
     const {
       value: { sessionId },
     } = await f.owner.createRootFor(f.context, {}, signal);
-    const { activity, issue, scope } = await openPromptScope(
-      f,
-      sessionId,
-      signal,
-    );
-    cleanup.push(() => activity.close());
-    const requestId = randomUUID();
-    const observer = f.owner.observeAccountPrompt(
-      {
-        adapterId: f.owner.modelAdapterId!,
+    async function offer(continuation = false) {
+      const { activity, issue, scope } = await openPromptScope(
+        f,
         sessionId,
-        requestId,
-        scopeId: issue.scopeId,
-      },
-      signal,
-      true,
-    );
-    await observer.ready;
-    expect(
-      await scope.invoke(
+        signal,
+      );
+      cleanup.push(() => activity.close());
+      const requestId = randomUUID();
+      const observer = f.owner.observeAccountPrompt(
         {
-          endpoint: 'session/prompt',
+          adapterId: f.owner.modelAdapterId!,
+          sessionId,
+          requestId,
           scopeId: issue.scopeId,
-          args: NATIVE_REMOTE.methods['session/prompt']
-            .input({ strict: true })
-            .create()
-            .parse({
-              request: {
-                sessionId,
-                requestId,
-                mode: 'queue',
-                content: [{ type: 'text', text: 'Check the primary filing.' }],
-              },
-            }),
+          ...(continuation && { continuation: true as const }),
         },
         signal,
-      ),
-    ).toMatchObject({ endpoint: 'session/prompt', value: { accepted: true } });
+        !continuation,
+      );
+      await observer.ready;
+      const args = NATIVE_REMOTE.methods['session/prompt']
+        .input({ strict: true })
+        .create()
+        .parse({
+          request: {
+            sessionId,
+            requestId,
+            mode: 'queue',
+            content: continuation
+              ? []
+              : [{ type: 'text', text: 'Check the primary filing.' }],
+          },
+        });
+      const invoke = () =>
+        scope.invoke(
+          { endpoint: 'session/prompt', scopeId: issue.scopeId, args },
+          signal,
+        );
+      expect(await invoke()).toMatchObject({
+        endpoint: 'session/prompt',
+        value: { accepted: true },
+      });
+      return { activity, observer, invoke };
+    }
+    if (seedFailure) {
+      const seed = await offer();
+      await expect(
+        waitForPromptFact(seed.observer.settled, signal),
+      ).resolves.toBe('ended');
+      await seed.activity.close();
+      seedFailure = false;
+    }
+    const { activity, observer, invoke } = await offer(mode === 'continuation');
     await waitForPromptFact(evidence.promise, signal);
     try {
+      if (mode === 'continuation') {
+        expect(await observer.readInsertedMessageId(signal)).toEqual(
+          expect.any(String),
+        );
+        expect(await invoke()).toMatchObject({ value: { accepted: true } });
+        expect(assistants).toBe(2);
+      }
       await activity.close();
     } finally {
       releaseModel.resolve();
@@ -2396,7 +2435,7 @@ it.skipIf(!cli)(
       'ended',
     );
     expect(read).toHaveBeenCalledWith(
-      { kind: 'body', name, revision, offset: 0 },
+      { kind: 'body', name, revision },
       expect.any(AbortSignal),
     );
   },

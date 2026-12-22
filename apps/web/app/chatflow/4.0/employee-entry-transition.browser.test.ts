@@ -13,7 +13,7 @@ import { AUTH_AUTHORITY_CHANNEL } from '../../../lib/d-entry/auth-authority-broa
 import { controlAccountWorkbench } from '../../../lib/d-entry/account-workbench-http';
 import { appearanceScript } from '../../../lib/theme/theme-script';
 import { GET as account } from './account/route';
-import EmployeeNativeEntryPage from './page';
+import EmployeeNativeEntryPage from './employee-entry-page';
 import { EmployeeAccountEntry } from './employee-entry-transition';
 import type { EmployeeEntryStatus } from './employee-entry-status';
 
@@ -141,7 +141,7 @@ suite('4.1 single-document workbench entry', () => {
               <EntryStatus status={status} settled={path === '/failed'} retry={() => { root.dataset.retried = 'true'; }} />
             </EmployeeEntryTransition>);
           } else {
-            const view = <EmployeeEntryTransition><EmployeeAccountOpening href="/chatflow/4.0/account?employeeInstanceId=fixture"
+            const view = <EmployeeEntryTransition><EmployeeAccountOpening href="/?employeeInstanceId=fixture"
               organizationId="org" sessionId="login"
               selection={{workspaceId:"11111111-1111-4111-8111-111111111111",employeeInstanceId:"22222222-2222-4222-8222-222222222222",threadId:"33333333-3333-4333-8333-333333333333"}} /></EmployeeEntryTransition>;
             root.innerHTML = renderToString(view);
@@ -186,7 +186,7 @@ suite('4.1 single-document workbench entry', () => {
     async (phase, status) => {
       const page = await browser.newPage();
       const origin = 'http://entry-draft.test';
-      const entryUrl = origin + '/chatflow/4.0';
+      const entryUrl = origin + '/';
       let returned = false;
       try {
         await page.route(origin + '/**', (route) => {
@@ -201,7 +201,7 @@ suite('4.1 single-document workbench entry', () => {
             return route.fulfill({
               json: {
                 kind: 'opening',
-                href: '/chatflow/4.0/account',
+                href: '/',
                 selection: coldSelection,
                 organizationId: coldContext.organizationId,
                 sessionId: coldContext.sessionId,
@@ -212,7 +212,7 @@ suite('4.1 single-document workbench entry', () => {
             return phase === 'logout'
               ? route.fulfill({ json: { state: 'preparing' } })
               : route.fulfill({ status });
-          const open = url.pathname === '/chatflow/4.0' && !returned;
+          const open = url.pathname === '/' && !returned;
           returned ||= open;
           return route.fulfill({
             contentType: 'text/html; charset=utf-8',
@@ -363,8 +363,7 @@ suite('4.1 single-document workbench entry', () => {
         };
         const originalProof = '44444444-4444-4444-8444-444444444444';
         const renewedProof = '55555555-5555-4555-8555-555555555555';
-        const beforeHydrationUrl =
-          'http://entry.test/chatflow/4.0?before-hydration';
+        const beforeHydrationUrl = 'http://entry.test/?before-hydration';
         try {
           await page.addInitScript((waitingUrl) => {
             if (location.href === waitingUrl) {
@@ -450,17 +449,15 @@ suite('4.1 single-document workbench entry', () => {
             }
             if (path === '/api/v1/d-entry/account/prepare')
               return route.fulfill({ json: { state: 'ready' } });
-            if (path === '/chatflow/4.0/account') {
+            if (path === '/' && url.searchParams.get('mode') === 'draft') {
               requests++;
               return route.fulfill({
                 contentType: 'text/html; charset=utf-8',
                 body: '<!doctype html><h1>员工工作台</h1>',
               });
             }
-            if (path === '/chatflow/4.0' && !beforeHydration) {
-              const target =
-                '/chatflow/4.0/account?' +
-                new URLSearchParams(recoveredSelection);
+            if (path === '/' && !beforeHydration) {
+              const target = '/?' + new URLSearchParams(recoveredSelection);
               return route.fulfill({
                 contentType: 'text/html; charset=utf-8',
                 body: `<!doctype html><script>location.replace(${JSON.stringify(target)})</script>`,
@@ -649,7 +646,8 @@ suite('4.1 single-document workbench entry', () => {
             ).hydrateEntryFixture();
           });
           await page.waitForURL(
-            (url) => url.pathname === '/chatflow/4.0/account',
+            (url) =>
+              url.pathname === '/' && url.searchParams.get('mode') === 'draft',
           );
           await page.getByRole('heading', { name: '员工工作台' }).waitFor();
           expect(requests).toBe(1);
@@ -884,7 +882,7 @@ suite('4.1 single-document workbench entry', () => {
         viewport: { width: 390, height: 844 },
       });
       page.setDefaultTimeout(5_000);
-      const path = '/chatflow/4.0';
+      const path = '/';
       const original = {
         workspaceId: coldSelection.workspaceId,
         employeeInstanceId: '77777777-7777-4777-8777-777777777777',
@@ -932,7 +930,7 @@ suite('4.1 single-document workbench entry', () => {
               kind: 'opening',
               ...coldContext,
               selection,
-              href: path + '/account?' + new URLSearchParams(selection),
+              href: path + '?' + new URLSearchParams(selection),
             },
           });
         }
@@ -964,7 +962,7 @@ suite('4.1 single-document workbench entry', () => {
         return route.fulfill({
           contentType: 'text/html; charset=utf-8',
           body:
-            url.pathname === path + '/account'
+            url.pathname === path && url.searchParams.get('mode') === 'draft'
               ? '<!doctype html><h1>员工工作台</h1>'
               : `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/entry.css"><div id="root"></div><script>window.resolveEntry=true;window.initiallyFailed=${failure === 'server'}</script><script type="module" src="/entry.js"></script>`,
         });
@@ -1007,7 +1005,10 @@ suite('4.1 single-document workbench entry', () => {
               },
         ]);
         release();
-        await page.waitForURL((url) => url.pathname === path + '/account');
+        await page.waitForURL(
+          (url) =>
+            url.pathname === path && url.searchParams.get('mode') === 'draft',
+        );
         expect(Object.fromEntries(new URL(page.url()).searchParams)).toEqual(
           coldSelection,
         );
@@ -1037,7 +1038,7 @@ suite('4.1 single-document workbench entry', () => {
       const page = await browser.newPage();
       page.setDefaultTimeout(5_000);
       const origin = 'http://entry.test';
-      const path = '/chatflow/4.0';
+      const path = '/';
       let preparations = 0;
       const logoutSessions: Array<string | undefined> = [];
       let releaseRetryPreparation!: () => void;
@@ -1204,7 +1205,7 @@ suite('4.1 single-document workbench entry', () => {
                     kind: 'opening',
                     ...coldContext,
                     selection: coldSelection,
-                    href: '/chatflow/4.0/account?old-login',
+                    href: '/?old-login',
                   }
                 : {
                     kind: 'first-employee',
@@ -1224,7 +1225,7 @@ suite('4.1 single-document workbench entry', () => {
         if (path.startsWith('/api/'))
           return route.fulfill({ json: { sessions: [] } });
         if (
-          path === '/chatflow/4.0/account' ||
+          url.searchParams.has('old-login') ||
           url.searchParams.has('employeeInstanceId')
         )
           oldNavigations.push(url.href);
@@ -1237,7 +1238,7 @@ suite('4.1 single-document workbench entry', () => {
       });
       try {
         await sibling.goto('http://127.0.0.1/login-tab');
-        await page.goto('http://127.0.0.1/chatflow/4.0');
+        await page.goto('http://127.0.0.1/');
         if (operation === 'create') {
           await page
             .getByRole('button', { name: '创建 AI 员工', exact: true })
@@ -1287,13 +1288,17 @@ suite('4.1 single-document workbench entry', () => {
       let ready = false;
       let bareRedirect: string | null = null;
       let prepareCalls = 0;
-      const target =
-        '/chatflow/4.0/account?' + new URLSearchParams(coldSelection);
+      const target = '/?' + new URLSearchParams(coldSelection);
       const server = createServer((incoming, outgoing) => {
         void (async () => {
           const url = new URL(incoming.url ?? '/', origin);
-          if (url.pathname === '/chatflow/4.0/account') {
-            if (!url.search) {
+          if (
+            url.pathname === '/chatflow/4.0/account' ||
+            (url.pathname === '/' &&
+              url.searchParams.get('mode') === 'draft' &&
+              !url.searchParams.has('prepare'))
+          ) {
+            if (url.pathname === '/chatflow/4.0/account') {
               const response = await account(new Request(url));
               bareRedirect = response.headers.get('location');
               outgoing.writeHead(
@@ -1307,7 +1312,7 @@ suite('4.1 single-document workbench entry', () => {
             outgoing.setHeader('content-type', 'text/html; charset=utf-8');
             return outgoing.end('<!doctype html><h1>员工工作台</h1>');
           }
-          if (url.pathname === '/chatflow/4.0') {
+          if (url.pathname === '/') {
             expect(url.search).toBe('');
             const opening = await EmployeeNativeEntryPage({
               searchParams: Promise.resolve({}),
@@ -1366,10 +1371,10 @@ suite('4.1 single-document workbench entry', () => {
           throw Error('Cold entry fixture failed to listen');
         origin = `http://127.0.0.1:${address.port}`;
         await page.goto(origin + '/chatflow/4.0/account');
-        expect(bareRedirect).toBe('/chatflow/4.0');
+        expect(bareRedirect).toBe('/');
         await page.getByRole('heading', { name: '正在加载工作台' }).waitFor();
         await expect.poll(() => prepareCalls).toBeGreaterThan(0);
-        expect(page.url()).toBe(origin + '/chatflow/4.0');
+        expect(page.url()).toBe(origin + '/');
         ready = true;
         await page.getByRole('heading', { name: '员工工作台' }).waitFor();
         expect(page.url()).toBe(origin + target);

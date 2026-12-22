@@ -240,22 +240,27 @@ async function expectAccountPluginLoading(
 export async function expectFailedAccountEntryModule(page: Page) {
   const origin = 'http://account-loading.test';
   const entryModule = '/managed/employee-account-entry.js';
+  const selection = new URLSearchParams({
+    workspaceId: '00000000-0000-4000-8000-000000000001',
+    employeeInstanceId: '00000000-0000-4000-8000-000000000002',
+    threadId: '00000000-0000-4000-8000-000000000003',
+  });
   await page.route(origin + '/**', (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === entryModule) return route.fulfill({ status: 404 });
     return route.fulfill({
       contentType: 'text/html; charset=utf-8',
-      body: url.pathname.endsWith('/account')
-        ? accountWorkbenchEntryScript(entryModule)
-        : '<h1>暂时打不开工作台</h1>',
+      body:
+        url.pathname === '/' && !url.searchParams.has('openError')
+          ? accountWorkbenchEntryScript(entryModule)
+          : '<h1>暂时打不开工作台</h1>',
     });
   });
-  await page.goto(origin + '/chatflow/4.0/account?threadId=fixture', {
+  await page.goto(origin + '/?' + selection, {
     waitUntil: 'commit',
   });
-  await page.waitForURL(
-    origin + '/chatflow/4.0?threadId=fixture&openError=failed',
-  );
+  selection.set('openError', 'failed');
+  await page.waitForURL(origin + '/?' + selection);
   await page.getByRole('heading', { name: '暂时打不开工作台' }).waitFor();
 }
 
@@ -404,7 +409,7 @@ export async function expectStableLightReload(
     );
     before = await probe();
     expect(before).toEqual(first);
-    expect(new URL(page.url()).pathname).toBe('/chatflow/4.0/account');
+    expect(new URL(page.url()).pathname).toBe('/');
     await expectAccountPluginLoading(page, 'light', artifacts);
     if (artifacts)
       await page.screenshot({

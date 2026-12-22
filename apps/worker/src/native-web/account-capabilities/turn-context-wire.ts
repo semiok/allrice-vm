@@ -101,6 +101,7 @@ export function accountTurnPreparationWire(z: typeof Zod) {
     sessionId: id,
     scopeId: z.uuid(),
     requestId: id,
+    continuation: z.literal(true).optional(),
   });
   const preparation = accountTurnContextReceipts(z).prep;
   const fixed = z.strictObject({

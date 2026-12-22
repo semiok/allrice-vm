@@ -53,11 +53,11 @@ export function useNoProgressStop(binding: SessionBinding | undefined) {
     () => {
       const turn = latestSessionTurn(binding);
       const reason = turn?.type === 'turn/end' ? turn.data.reason : undefined;
-      return (
-        reason?.kind === 'aborted' &&
+      return reason?.kind === 'aborted' &&
         reason.reason?.kind === 'hook' &&
         reason.reason.reason === 'ACCOUNT_STEP_NO_PROGRESS'
-      );
+        ? turn?.seq
+        : undefined;
     },
   );
 }

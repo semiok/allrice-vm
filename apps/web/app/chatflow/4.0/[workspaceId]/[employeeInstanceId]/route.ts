@@ -10,7 +10,7 @@ import { getRequestContext } from '../../../../../lib/identity/session';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const workbench = '/chatflow/4.0';
+const workbench = '/';
 const employeeSelection = DEntrySelectionInputSchema.omit({ threadId: true });
 
 function navigationResponse(status: 307 | 404 | 503, location?: string) {
@@ -36,7 +36,7 @@ export async function GET(
     const context = await getRequestContext(request);
     if (!context) {
       const query = new URLSearchParams({
-        next: `${workbench}/${workspaceId}/${employeeInstanceId}`,
+        next: `/chatflow/4.0/${workspaceId}/${employeeInstanceId}`,
       });
       return navigationResponse(307, `/login?${query}`);
     }

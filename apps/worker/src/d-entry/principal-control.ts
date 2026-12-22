@@ -1,6 +1,9 @@
 import { addAbortListener } from 'node:events';
 import { dEntryStartupTiming } from './startup-timing.js';
-import { sameDEntryIdentity } from '@allrice/contracts';
+import {
+  isNativeContinuationRequest,
+  sameDEntryIdentity,
+} from '@allrice/contracts';
 import { createLinkedAbortSignal } from '@allrice/person-vm';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PromptContentPart } from '@deepseek-ai/dsh-api-session-controller/types';
@@ -203,6 +206,7 @@ type PrincipalInvocationCall =
 export function isCertainNativePromptRejection(
   call: PrincipalInvocationCall,
   code: string,
+  details?: unknown,
 ) {
   if (call.endpoint === 'subagents/prompt')
     return [
@@ -214,12 +218,24 @@ export function isCertainNativePromptRejection(
       'subagent/delivery-unavailable',
     ].includes(code);
   if (call.endpoint !== 'session/prompt') return false;
+  if (code === 'session/agent-busy')
+    return (
+      isNativeContinuationRequest(call.args.request) &&
+      details !== null &&
+      typeof details === 'object' &&
+      'reason' in details &&
+      details.reason === 'NO_CONTINUABLE_FAILURE_OR_PENDING_INPUT'
+    );
   if (code === 'gateway/bad-request') {
     // rc.2's prompt rejects this exact shape before resolving an Agent or
     // checking duplicates. This gateway code alone proves nothing.
-    return call.args.request.content.every(
-      (part: PromptContentPart) =>
-        part.type === 'text' && part.text.trim().length === 0,
+    const { content } = call.args.request;
+    return (
+      content.length > 0 &&
+      content.every(
+        (part: PromptContentPart) =>
+          part.type === 'text' && part.text.trim().length === 0,
+      )
     );
   }
   return [
@@ -927,7 +943,11 @@ export function createDEntryPrincipalControl(
                       // admission. Generic gateway failures prove no outcome.
                       if (
                         protectedCall &&
-                        isCertainNativePromptRejection(protectedCall, code)
+                        isCertainNativePromptRejection(
+                          protectedCall,
+                          code,
+                          result.error?.details,
+                        )
                       ) {
                         known = true;
                         await observation?.undispatched();

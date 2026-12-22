@@ -8,7 +8,8 @@ import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type {} from '@deepseek-ai/dsh-goal';
 import type {} from '@deepseek-ai/dsh-subagent';
 
-export type AccountToolTurn = 'human' | 'schedule' | 'mixed' | 'goal' | 'other';
+export type AccountToolTurn =
+  'human' | 'schedule' | 'mixed' | 'goal' | 'continuation' | 'other';
 
 export function isAutomatedToolTurn(turn: AccountToolTurn | undefined) {
   return turn === 'schedule' || turn === 'goal';

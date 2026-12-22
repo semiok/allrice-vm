@@ -26,7 +26,7 @@ case "${1:-}" in
     web=$(penv "$(dev_plist web)" ALLRICE_WEB_PORT)
     worker=$(penv "$(dev_plist worker)" ALLRICE_WORKER_PORT)
     creds="$HOME/allrice40-dev/qa/smoke-cred.json"; out="$HOME/allrice40-dev/qa/smoke/$ts"; extra=()
-    dbenv=$("$BIN/with-env" worker sh -c 'printf "%s\n%s\n%s\n%s\n" "$DATABASE_URL" "${ALLRICE_DSH_NATIVE_ARTIFACT_ID:-}" "${ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST:-}" "${ALLRICE_DSH_D_ENTRY_RETENTION_SHA256:-}"') || exit 2 ;;
+    dbenv=$("$BIN/with-env" worker sh -c 'printf "%s\n%s\n%s\n%s\n%s\n" "$DATABASE_URL" "${ALLRICE_DSH_NATIVE_ARTIFACT_ID:-}" "${ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST:-}" "${ALLRICE_DSH_D_ENTRY_RETENTION_SHA256:-}" "${ALLRICE_PUBLIC_URL:-}"') || exit 2 ;;
   --instance)
     task=${2:?task}; shift 2
     [[ "$task" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || exit 2
@@ -45,7 +45,7 @@ case "${1:-}" in
     qa_worker="$HOME/Library/LaunchAgents/$worker_label.plist"
     service_plist_config "$qa_web" "$web_label" ALLRICE_WEB_PORT "$web" "$qa_db" "worker-port=$worker" || exit 2
     service_plist_config "$qa_worker" "$worker_label" ALLRICE_WORKER_PORT "$worker" "$qa_db" || exit 2
-    dbenv=$(printf '%s\n%s' "$(penv "$qa_worker" DATABASE_URL)" "$(json "$f" nativeArtifactId)")
+    dbenv=$(printf '%s\n%s\n\n\n%s' "$(penv "$qa_worker" DATABASE_URL)" "$(json "$f" nativeArtifactId)" "$(penv "$qa_worker" ALLRICE_PUBLIC_URL 2>/dev/null || true)")
     extra=(); [[ " $* " == *" --only "* ]] || extra=(--only chat,continue,browser,reminder) ;;
   *) sed -n 2,17p "$0"; exit 2 ;;
 esac
@@ -53,6 +53,9 @@ export SMOKE_DATABASE_URL; SMOKE_DATABASE_URL=$(printf '%s\n' "$dbenv" | sed -n 
 export SMOKE_BIRTH_MANIFEST SMOKE_BIRTH_SHA256
 SMOKE_BIRTH_MANIFEST=$(printf '%s\n' "$dbenv" | sed -n 3p)
 SMOKE_BIRTH_SHA256=$(printf '%s\n' "$dbenv" | sed -n 4p)
+public_origin=$(printf '%s\n' "$dbenv" | sed -n 5p)
+public_args=()
+if [ -n "$public_origin" ]; then public_args=(--public-origin "$public_origin"); fi
 # A caller-given --out or --only comes later on the command line and wins.
 only=all prev=""
 for a in ${extra[@]+"${extra[@]}"} "$@"; do case "$prev" in --out) out=$a ;; --only) only=$a ;; esac; prev=$a; done
@@ -130,6 +133,7 @@ def pick(smoke, out, creds):
         if thread in found:
             binding = found[thread][0]
             print(json.dumps({key: binding[key] for key in ('workspaceId', 'employeeInstanceId', 'threadId')}))
+            print(binding['nativeSessionId'])
             print(path)
             return
         print('[smoke-test] earlier thread %s is gone or archived' % thread, file=sys.stderr)
@@ -175,8 +179,8 @@ def verify(out, seal, seed_path, started, rc):
             task_id, request_id, state, native_message_id = tasks[0]
             if state != 'succeeded' or not native_message_id:
                 raise RuntimeError('prompt task has no successful terminal receipt: ' + state)
-            if x['check'] == 'csv' and (task_id != x['taskId'] or request_id != x['requestId']):
-                raise RuntimeError('PNG delivery belongs to another prompt task')
+            if x['check'] in ('csv', 'office') and (task_id != x['taskId'] or request_id != x['requestId']):
+                raise RuntimeError('delivery belongs to another prompt task')
             x['database'] = dict(taskId=task_id, requestId=request_id, state=state, nativeMessageId=native_message_id)
             if x.get('continued'):
                 seed = next((row for row in seed_r.get('results', []) if row.get('threadId') == thread
@@ -204,8 +208,8 @@ seed="" seed_path="" cont=()
 if [ "$only" = all ] || [[ ",$only," == *,continue,* ]]; then
   seed=$(/usr/bin/python3 -c "$SMOKE_PY" pick "$(dirname "$out")" "$out" "$creds") || exit 1
   if [ -n "$seed" ]; then
-    { IFS= read -r selection && IFS= read -r seed_path; } <<<"$seed"
-    cont=(--continue-thread "$selection")
+    { IFS= read -r selection && IFS= read -r expected_native_session && IFS= read -r seed_path; } <<<"$seed"
+    cont=(--continue-thread "$selection" --expected-native-session-id "$expected_native_session")
   fi
 fi
 rc=0 started=$(date +%s)
@@ -213,7 +217,7 @@ rc=0 started=$(date +%s)
 # keep their locks until they exit, so don't unlink the inode in an EXIT trap.
 trap - EXIT
 "$NODE" "$BIN/smoke-test.mjs" --url "http://127.0.0.1:$web" --worker-url "http://127.0.0.1:$worker" \
-  --creds "$creds" --out "$out" ${cont[@]+"${cont[@]}"} ${extra[@]+"${extra[@]}"} "$@" || rc=$?
+  --creds "$creds" --out "$out" ${public_args[@]+"${public_args[@]}"} ${cont[@]+"${cont[@]}"} ${extra[@]+"${extra[@]}"} "$@" || rc=$?
 verdict=0
 /usr/bin/python3 -c "$SMOKE_PY" verify "$out" "$seal" "$seed_path" "$started" "$rc" || verdict=$?
 [ -z "${task_lock:-}" ] || qa_task_unlock "$task_lock"

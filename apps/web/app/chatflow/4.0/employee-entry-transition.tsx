@@ -24,7 +24,10 @@ import {
   createAuthAuthoritySourceId,
   subscribeAuthEpoch,
 } from '../../../lib/d-entry/auth-authority-broadcast';
-import { waitForPrewarmPoll } from '../../../lib/d-entry/entry-client';
+import {
+  allowAccountDocumentHandoff,
+  waitForPrewarmPoll,
+} from '../../../lib/d-entry/entry-client';
 import type { AccountEntryView } from '../../../lib/d-entry/account-workbench-http';
 import {
   accountLongPollObservedThresholdMs,
@@ -171,7 +174,7 @@ function useAccountEntryLifetime(
   return { authority, warm, stop };
 }
 
-const accountEntryPath = '/chatflow/4.0';
+const accountEntryPath = '/';
 
 function useEntryLogout(
   authority: { current: AbortController | null },
@@ -270,6 +273,7 @@ export function EmployeeAccountEntry({
     const controller = new AbortController();
     const signal = AbortSignal.any([login, controller.signal]);
     const query = new URLSearchParams(window.location.search);
+    query.delete('prepare', '1');
     const search = query.toString();
     async function resolve() {
       const response = await fetch(
@@ -437,7 +441,7 @@ export function EmployeeAccountOpening({
         response.status === 404
       ) {
         const entry =
-          '/chatflow/4.0?' +
+          '/?' +
           new URLSearchParams(
             accountStartupTarget(selection) as Record<string, string>,
           );
@@ -495,6 +499,8 @@ export function EmployeeAccountOpening({
         ),
       });
       signal.throwIfAborted();
+      if (!allowAccountDocumentHandoff(href, sessionId, retries > 0))
+        throw Error('Account document unavailable');
       window.location.replace(href);
     }
     void open().catch(() => {
@@ -509,6 +515,7 @@ export function EmployeeAccountOpening({
     href,
     selection,
     organizationId,
+    retries,
     sessionId,
     warm,
     stop,
@@ -620,9 +627,8 @@ export function EmployeeAccountInitialSetup({
         login.throwIfAborted();
         window.location.replace(
           response.status === 401
-            ? '/login?' + new URLSearchParams({ next: '/chatflow/4.0' })
-            : '/chatflow/4.0?' +
-                new URLSearchParams({ workspaceId, openError: 'denied' }),
+            ? '/login?' + new URLSearchParams({ next: '/' })
+            : '/?' + new URLSearchParams({ workspaceId, openError: 'denied' }),
         );
       }
       if (!response.ok) throw Error('Account setup unavailable');
@@ -722,9 +728,7 @@ export function EmployeeAccountInitialSetup({
             ),
           }),
         });
-        window.location.replace(
-          '/chatflow/4.0?' + new URLSearchParams({ workspaceId }),
-        );
+        window.location.replace('/?' + new URLSearchParams({ workspaceId }));
       } else if (next.state === 'created') {
         recordEntryClientTiming('account-first-entry', 'navigate-to-account', {
           attempt,
@@ -744,9 +748,7 @@ export function EmployeeAccountInitialSetup({
             ),
           }),
         });
-        window.location.replace(
-          '/chatflow/4.0/account?' + new URLSearchParams(next.selection),
-        );
+        window.location.replace('/?' + new URLSearchParams(next.selection));
       } else throw Error('Account setup incomplete');
     }
     void setup().catch(() => {

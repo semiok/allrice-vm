@@ -39,6 +39,7 @@ import {
 
 const focusedCatalogStreams = new Set([
   '$events',
+  'remoteAccess/follow',
   'session/control',
   'workspace/follow',
 ]);

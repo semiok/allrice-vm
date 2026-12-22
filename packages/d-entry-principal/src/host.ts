@@ -690,6 +690,10 @@ class Scope implements Projection {
         identity: Object.freeze({ ...issue.identity }),
         ...('managedTurn' in issue &&
           issue.managedTurn === 2 && { managedTurn: 2 }),
+        ...(issue.access === 'execute' &&
+          issue.requeuedPrompt && {
+            requeuedPrompt: Object.freeze({ ...issue.requeuedPrompt }),
+          }),
       });
       await parent.ctx.inject(['connection'], (scope) => {
         this.abort.signal.throwIfAborted();

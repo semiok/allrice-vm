@@ -322,6 +322,7 @@ export function createProductionAccountCarrier(
     const selectionObservers = new Set<
       (catalogChanged: boolean, catalogOnly?: boolean) => void
     >();
+    const accessObservers = new Set<(catalogChanged: boolean) => void>();
     const scheduleObservers = new Set<() => void>();
     let publishedRoots = new Map<string, AccountRoot>();
     let publishedRevision = -1;
@@ -969,6 +970,7 @@ export function createProductionAccountCarrier(
           for (const root of roots)
             publishedRoots.set(root.nativeSessionId, root);
           publishedCursor = nextCursor;
+          if (selection) for (const notify of accessObservers) notify(false);
           return;
         }
         if (revision <= publishedRevision) return;
@@ -985,7 +987,10 @@ export function createProductionAccountCarrier(
             (root) =>
               !sameActivityParent(previous.get(root.nativeSessionId), root),
           );
-        if (changed) for (const invalidate of scheduleObservers) invalidate();
+        if (changed) {
+          for (const invalidate of scheduleObservers) invalidate();
+          if (selection) for (const notify of accessObservers) notify(false);
+        }
       },
 
       close,
@@ -3444,6 +3449,77 @@ export function createProductionAccountCarrier(
                         ReturnType<typeof selectionCatalog> | undefined;
                       let deliveredCatalog:
                         ReturnType<typeof selectionCatalog> | undefined;
+                      const advertisedAccess = new Set<string>();
+                      let accessRevision = 0;
+                      let accessSent = Promise.resolve();
+                      const queueAccess = (deliver: () => Promise<boolean>) => {
+                        const sent = accessSent.then(() =>
+                          active.aborted ? false : deliver(),
+                        );
+                        accessSent = sent.then(
+                          () => {},
+                          () => {},
+                        );
+                        return sent;
+                      };
+                      const sendAccess = (
+                        render: () => JsonValue | undefined,
+                        sources: DEntryAccountPublicationSource[],
+                      ) =>
+                        queueAccess(async () => {
+                          const value = render();
+                          if (value === undefined) return false;
+                          await send(
+                            { type: 'item', streamId, value },
+                            undefined,
+                            undefined,
+                            sources,
+                          );
+                          if (browserCancel.signal.aborted) return false;
+                          if (jsonObject.parse(value).type === 'baseline')
+                            advertisedAccess.clear();
+                          for (const id of catalogSessions(endpoint, value))
+                            advertisedAccess.add(id);
+                          return true;
+                        });
+                      // A revoke only identifies a grant this socket has
+                      // already received. It carries no data from that root.
+                      const revokeAccess = (
+                        targets: () => Iterable<string>,
+                        current: () => boolean,
+                      ) =>
+                        queueAccess(async () => {
+                          if (!current()) return false;
+                          const ids = [...targets()].filter((id) =>
+                            advertisedAccess.has(id),
+                          );
+                          const frames = ids.map((id) => ({
+                            type: 'item' as const,
+                            streamId,
+                            value: {
+                              type: 'remove',
+                              resource: { kind: 'session', id },
+                            },
+                          }));
+                          if (
+                            socket.publication &&
+                            socket.sendBatch &&
+                            frames.length > 1
+                          ) {
+                            await socket.sendBatch(
+                              frames.map((frame) => JSON.stringify(frame)),
+                              browserCancel.signal,
+                              [],
+                              streamId,
+                            );
+                          } else {
+                            for (const frame of frames)
+                              await send(frame, undefined, undefined, []);
+                          }
+                          if (browserCancel.signal.aborted) return false;
+                          for (const id of ids) advertisedAccess.delete(id);
+                          return true;
+                        });
                       const notify = (
                         catalogChanged: boolean,
                         catalogOnly = false,
@@ -3477,18 +3553,23 @@ export function createProductionAccountCarrier(
                             render: () => JsonValue | undefined,
                             sources = [rootSource(expected)],
                           ) => {
-                            if (!currentFocus()) return;
+                            if (!currentFocus()) return false;
                             // Recheck the selected root after the native read.
                             await pin(context, expected, active);
-                            if (!currentFocus()) return;
+                            if (!currentFocus()) return false;
                             if (endpoint === '$events') {
                               await sendEvent(
                                 () => (currentFocus() ? render() : undefined),
                                 sources,
                               );
+                            } else if (endpoint === 'remoteAccess/follow') {
+                              return sendAccess(
+                                () => (currentFocus() ? render() : undefined),
+                                sources,
+                              );
                             } else {
                               const value = render();
-                              if (value === undefined) return;
+                              if (value === undefined) return false;
                               await send(
                                 { type: 'item', streamId, value },
                                 undefined,
@@ -3496,6 +3577,7 @@ export function createProductionAccountCarrier(
                                 sources,
                               );
                             }
+                            return !browserCancel.signal.aborted;
                           };
                           if (endpoint === '$events') {
                             if (
@@ -3579,6 +3661,111 @@ export function createProductionAccountCarrier(
                                 event: 'llm/adapters-updated',
                                 args: [],
                               }));
+                          } else if (
+                            refresh &&
+                            endpoint === 'remoteAccess/follow'
+                          ) {
+                            // Re-open the native snapshot for the newly
+                            // authorized root while the directory catches up.
+                            const observedRevision = accessRevision;
+                            const snapshotCurrent = () =>
+                              currentFocus() &&
+                              observedRevision === accessRevision &&
+                              selectionCatalog() === catalog;
+                            const view = scope.streamPage(
+                              { kind: 'page', scopeId, endpoint, args: {} },
+                              active,
+                            );
+                            for await (const item of view) {
+                              const baseline = jsonObject.parse(
+                                projectAccountCatalog(
+                                  endpoint,
+                                  item.value,
+                                  current,
+                                ),
+                              );
+                              if (
+                                item.scopeId !== scopeId ||
+                                baseline.type !== 'baseline'
+                              )
+                                throw denied();
+                              if (!snapshotCurrent()) break;
+                              const ids = catalogSessions(endpoint, baseline);
+                              const visible = new Set(ids);
+                              await revokeAccess(
+                                () =>
+                                  [...advertisedAccess].filter(
+                                    (id) => !visible.has(id),
+                                  ),
+                                snapshotCurrent,
+                              );
+                              if (!snapshotCurrent()) break;
+                              const roots = new Map(
+                                current.roots.map((root) => [
+                                  root.nativeSessionId,
+                                  root,
+                                ]),
+                              );
+                              const grants = jsonRows
+                                .parse(baseline.grants)
+                                .flatMap((grant) => {
+                                  const resource = jsonObject.parse(
+                                    grant.resource,
+                                  );
+                                  const root =
+                                    resource.kind === 'session' &&
+                                    typeof resource.id === 'string'
+                                      ? roots.get(resource.id)
+                                      : undefined;
+                                  return root ? [{ grant, root }] : [];
+                                });
+                              const restored = await queueAccess(async () => {
+                                if (!snapshotCurrent()) return false;
+                                const additions = grants.filter(
+                                  ({ root }) =>
+                                    !advertisedAccess.has(root.nativeSessionId),
+                                );
+                                if (!additions.length) return true;
+                                if (!socket.publication) {
+                                  await pin(context, expected, active);
+                                  if (!snapshotCurrent()) return false;
+                                }
+                                const frames = additions.map(({ grant }) => ({
+                                  type: 'item' as const,
+                                  streamId,
+                                  value: { type: 'upsert', grant },
+                                }));
+                                const sources = additions.map(({ root }) =>
+                                  rootSource(root),
+                                );
+                                if (frames.length > 1 && socket.sendBatch) {
+                                  await socket.sendBatch(
+                                    frames.map((frame) =>
+                                      JSON.stringify(frame),
+                                    ),
+                                    browserCancel.signal,
+                                    sources,
+                                    streamId,
+                                  );
+                                } else {
+                                  for (const [index, frame] of frames.entries())
+                                    await send(frame, undefined, undefined, [
+                                      sources[index]!,
+                                    ]);
+                                }
+                                if (browserCancel.signal.aborted) return false;
+                                for (const { root } of additions)
+                                  advertisedAccess.add(root.nativeSessionId);
+                                return true;
+                              }).catch((error: unknown) => {
+                                if (!snapshotCurrent()) return false;
+                                throw error;
+                              });
+                              if (restored) deliveredCatalog = catalog;
+                              break;
+                            }
+                            if (currentFocus() && !snapshotCurrent())
+                              notify(false);
                           } else if (refresh) {
                             const view = scope.streamPage(
                               {
@@ -3646,6 +3833,27 @@ export function createProductionAccountCarrier(
                             !isRemoteJsonValue(item.value)
                           )
                             throw denied();
+                          const accessCatalog =
+                            endpoint === 'remoteAccess/follow' &&
+                            selection &&
+                            !selectionObservers.has(notify)
+                              ? selectionCatalog()
+                              : undefined;
+                          if (endpoint === 'remoteAccess/follow') {
+                            accessRevision++;
+                            if (
+                              jsonObject.parse(item.value).type === 'remove'
+                            ) {
+                              const ids = catalogSessions(endpoint, item.value);
+                              if (ids.length) {
+                                await revokeAccess(
+                                  () => ids,
+                                  () => !active.aborted,
+                                );
+                                continue;
+                              }
+                            }
+                          }
                           const current =
                             authority || socket.publication
                               ? context
@@ -4054,6 +4262,8 @@ export function createProductionAccountCarrier(
                                       );
                                     });
                                 }
+                              } else if (endpoint === 'remoteAccess/follow') {
+                                await sendAccess(() => value, sources);
                               } else {
                                 await send(
                                   {
@@ -4127,9 +4337,21 @@ export function createProductionAccountCarrier(
                             }
                             if (
                               endpoint === '$events' ||
+                              endpoint === 'remoteAccess/follow' ||
                               endpoint === 'workspace/follow'
-                            )
+                            ) {
+                              const first = !selectionObservers.has(notify);
                               selectionObservers.add(notify);
+                              if (endpoint === 'remoteAccess/follow') {
+                                accessObservers.add(notify);
+                                if (
+                                  first &&
+                                  selection &&
+                                  selectionCatalog() !== accessCatalog
+                                )
+                                  notify(false);
+                              }
+                            }
                             if (
                               (endpoint === 'session/control' || follow) &&
                               !teamPublication &&
@@ -4160,6 +4382,7 @@ export function createProductionAccountCarrier(
                         if (deliverChildTerminal === notifyChildTerminal)
                           deliverChildTerminal = undefined;
                         selectionObservers.delete(notify);
+                        accessObservers.delete(notify);
                         localModelObservers.delete(notifyModel);
                         const observers = modelObservers.get(modelOwner);
                         observers?.delete(notifyModel);

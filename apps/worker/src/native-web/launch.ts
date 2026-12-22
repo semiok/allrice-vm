@@ -399,8 +399,10 @@ import { pathToFileURL } from 'node:url';
 import { accountCompactionEngine } from './native-compaction.mjs';
 const cli = createRequire(${JSON.stringify(config.cliPath)});
 const require = createRequire(cli.resolve('@deepseek-ai/dsh-web-app/package.json'));
-const { default: BasicCompaction } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-compaction-basic')).href);
-export default accountCompactionEngine(BasicCompaction);
+const compactionModule = require.resolve('@deepseek-ai/dsh-compaction-basic');
+const { default: BasicCompaction } = await import(pathToFileURL(compactionModule).href);
+const { LlmError } = await import(pathToFileURL(createRequire(compactionModule).resolve('@deepseek-ai/dsh-llm')).href);
+export default accountCompactionEngine(BasicCompaction, LlmError);
 `,
             },
           ]

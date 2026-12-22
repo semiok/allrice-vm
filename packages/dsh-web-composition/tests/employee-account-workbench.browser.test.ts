@@ -39,6 +39,7 @@ import {
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
   accountDraftModelCatalogEndpoint,
+  accountDraftModelCatalogResult,
   accountModelSelectionRevisionHeader,
   employeeColorPalette,
   materialsSciencePackRelease,
@@ -384,7 +385,7 @@ suite('Account document presentation', () => {
           await expectAccountBootLoading(
             page,
             () =>
-              page.goto(origin + '/chatflow/4.0/account?appearance=' + theme, {
+              page.goto(origin + '/?appearance=' + theme, {
                 waitUntil: 'commit',
               }),
             editor,
@@ -2492,6 +2493,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       (
         selectedScenario?:
           | 'cold-draft'
+          | 'composer-parity'
           | 'timeout'
           | 'background'
           | 'root'
@@ -4401,13 +4403,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 session === token &&
                 requestPhase === 'appearance-cold-wait'
               ) {
-                if (url.pathname === '/chatflow/4.0/account') {
-                  response
-                    .writeHead(307, { location: '/chatflow/4.0' + url.search })
-                    .end();
+                if (url.pathname === '/' && !url.searchParams.has('prepare')) {
+                  url.searchParams.set('prepare', '1');
+                  response.writeHead(307, { location: '/' + url.search }).end();
                   return;
                 }
-                if (url.pathname === '/chatflow/4.0') {
+                if (url.pathname === '/') {
                   // Set the fixture's cold-storage precondition in the new
                   // document. The previous rc.2 form can still publish its
                   // confirmed appearance until that document is replaced.
@@ -4417,7 +4418,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   );
                 }
               }
-              if (url.pathname === '/chatflow/4.0/account') {
+              if (url.pathname === '/') {
                 const opened = await workerPost(
                   'bootstrap',
                   {
@@ -4940,6 +4941,86 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             page.waitForURL(
               (url) => url.searchParams.get('threadId') === threadId,
             );
+          if (selectedScenario === 'composer-parity') {
+            const root = directory.roots[0]!;
+            const previous = directory.roots[1]!.nativeSessionId;
+            await page.addInitScript(
+              ({ previous, loginSessionId, workspaceId }) => {
+                const saved = JSON.stringify({ sessionId: previous });
+                localStorage.setItem('dsh.sessions.current', saved);
+                sessionStorage.setItem(
+                  `allrice:d-entry:conversation:v1:${loginSessionId}/${workspaceId}/dsh.sessions.current`,
+                  saved,
+                );
+                function scan() {
+                  const oldInput = document.querySelector(
+                    `[data-conversation-variant="main"][data-conversation-session="${previous}"] [data-composer-input]`,
+                  );
+                  if (
+                    oldInput?.getClientRects().length &&
+                    getComputedStyle(oldInput).visibility === 'visible'
+                  ) {
+                    document.documentElement.dataset.previousComposerPaint = '';
+                  }
+                  requestAnimationFrame(scan);
+                }
+                requestAnimationFrame(scan);
+              },
+              { previous, loginSessionId: state.loginSessionId, workspaceId },
+            );
+            await page.goto(
+              origin +
+                '/?' +
+                new URLSearchParams({
+                  workspaceId,
+                  employeeInstanceId,
+                  threadId: root.threadId,
+                }),
+            );
+            await waitForFocusedRoot(root);
+            await page
+              .locator(
+                `[data-conversation-variant="main"][data-conversation-session="${root.nativeSessionId}"] [data-composer-input]`,
+              )
+              .waitFor();
+            expect(
+              await page.evaluate(() => ({
+                current: JSON.parse(
+                  localStorage.getItem('dsh.sessions.current') ?? '{}',
+                ).sessionId,
+                previousPaint: document.documentElement.hasAttribute(
+                  'data-previous-composer-paint',
+                ),
+              })),
+            ).toEqual({ current: root.nativeSessionId, previousPaint: false });
+            await verifyDraftComposerParity(page, {
+              nativeAccent: employeeColorPalette.amber.value,
+              draftAccent: employeeColorPalette.amber.value,
+              async openDraft() {
+                const expand = page.getByRole('button', {
+                  name: '展开侧边栏',
+                  exact: true,
+                });
+                if (await expand.isVisible()) await expand.click();
+                await page
+                  .getByRole('button', { name: /和 产品策划 开新会话/ })
+                  .click();
+                await localSessionDraft(page).getByRole('textbox').waitFor();
+              },
+              async openNative() {
+                await page.evaluate(() => history.back());
+                await waitForThreadAddress(root.threadId);
+                await waitForFocusedRoot(root);
+              },
+              async setTheme(mode) {
+                await page.evaluate(
+                  (theme) => window.__a6Observed!.setTheme(theme),
+                  mode,
+                );
+              },
+            });
+            return;
+          }
           if (selectedScenario === 'cold-draft') {
             phase = 'cold-draft';
             const query = new URLSearchParams({
@@ -4948,7 +5029,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               mode: 'draft',
             });
             await page.emulateMedia({ colorScheme: 'light' });
-            await page.goto(origin + '/chatflow/4.0/account?' + query);
+            await page.goto(origin + '/?' + query);
             const draftEditor = localSessionDraft(page).getByRole('textbox');
             await draftEditor.waitFor();
             await expect.poll(() => browserEventFrames.length).toBe(1);
@@ -5042,7 +5123,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
           if (selectedScenario) {
             phase = 'draft-exact-receipt-' + selectedScenario;
-            await page.goto(origin + '/chatflow/4.0/account');
+            await page.goto(origin + '/');
             await waitForFocusedRoot(directory.roots[0]!);
             await runtime.close();
             expect(await taskQueue.cancel(context, queued.id)).toBe(
@@ -5070,7 +5151,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ) {
               const otherEmployee = scenario === 'renew-other-employee';
               if (otherEmployee) {
-                const draftUrl = new URL('/chatflow/4.0/account', origin);
+                const draftUrl = new URL('/', origin);
                 draftUrl.search = new URLSearchParams({
                   workspaceId,
                   employeeInstanceId,
@@ -5551,12 +5632,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 // The entry's normal draft redirect mounts a second document.
                 await page.route(
                   (url) =>
-                    url.pathname === '/chatflow/4.0' &&
+                    url.pathname === '/' &&
+                    !url.searchParams.has('mode') &&
                     !url.searchParams.has('openError'),
                   (route) =>
                     route.fulfill({
                       contentType: 'text/html',
-                      body: `<script>location.replace(${JSON.stringify('/chatflow/4.0/account?' + new URLSearchParams({ ...scope, mode: 'draft' }))})</script>`,
+                      body: `<script>location.replace(${JSON.stringify('/?' + new URLSearchParams({ ...scope, mode: 'draft' }))})</script>`,
                     }),
                 );
                 await page.route(
@@ -5694,7 +5776,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     }
                     return route.fallback();
                   });
-                  await other.goto(origin + '/chatflow/4.0/account');
+                  await other.goto(origin + '/');
                   const openOtherSidebar = other.getByRole('button', {
                     name: '展开侧边栏',
                     exact: true,
@@ -6108,7 +6190,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             'brand-installation',
           );
           try {
-            await page.goto(origin + '/chatflow/4.0/account');
+            await page.goto(origin + '/');
             await editor(roots[0]!)
               .waitFor()
               .catch(async (cause: unknown) => {
@@ -11076,7 +11158,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('status')
             .filter({ hasText: '正在打开工作台' })
             .waitFor();
-          expect(new URL(page.url()).pathname).toBe('/chatflow/4.0');
+          expect(new URL(page.url()).pathname).toBe('/');
           expect(await page.locator('html').getAttribute('data-theme')).toBe(
             'light',
           );
@@ -11669,33 +11751,80 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             if (await open.isVisible()) await open.click();
           };
-          await verifyDraftComposerParity(page, {
-            // The native session belongs to 产品策划, and this fixture leaves
-            // its first draft unopened for the catalog denial below.
-            nativeAccent: employeeColorPalette.amber.value,
-            draftAccent: employeeColorPalette.teal.value,
-            async openDraft() {
-              await expandComposerSidebar();
-              await sidebar
-                .getByRole('button', { name: /和 数据分析 开新会话/ })
-                .click();
-              await localSessionDraft(page).getByRole('textbox').waitFor();
-            },
-            async openNative() {
-              // A blank native session may leave the sidebar when hidden.
-              // The draft has its own history entry, so Back must reopen
-              // this exact saved session without prompting it.
-              await page.evaluate(() => history.back());
-              await waitForThreadAddress(created.threadId);
-              await waitForFocusedRoot(created);
-            },
-            async setTheme(mode) {
-              await page.evaluate(
-                (theme) => window.__a6Observed!.setTheme(theme),
-                mode,
-              );
-            },
-          });
+          // Compare the same model label across the two accents. Keep the
+          // draft's real authorized routes and leave 产品策划's first draft
+          // cold for the catalog-denial case below.
+          const nativeLabel = (
+            await page
+              .locator(
+                '[data-composer-card]:visible [aria-haspopup="menu"] [data-model-id]',
+              )
+              .innerText()
+          ).trim();
+          const matchDraftLabel = async (route: Route) => {
+            const request = route.request().postDataJSON();
+            if (request?.endpoint !== accountDraftModelCatalogEndpoint)
+              return route.fallback();
+            const args = JSON.parse(request.envelope).payload.args;
+            if (args.employeeInstanceId !== pendingB.employeeInstanceId)
+              return route.fallback();
+            const response = await route.fetch();
+            const wire = await response.json();
+            const catalog = accountDraftModelCatalogResult.parse(
+              wire.result.value,
+            );
+            expect(catalog.options).toHaveLength(1);
+            expect(catalog.current).toMatchObject({
+              provider: 'openai-codex',
+              model: 'gpt-6.2-sol',
+              reasoningEffort: 'high',
+            });
+            return route.fulfill({
+              response,
+              json: {
+                ...wire,
+                result: {
+                  ...wire.result,
+                  value: {
+                    options: catalog.options.map((option) => ({
+                      ...option,
+                      label: nativeLabel,
+                    })),
+                    current: { ...catalog.current, label: nativeLabel },
+                  },
+                },
+              },
+            });
+          };
+          await page.route(teamRpcUrl, matchDraftLabel);
+          try {
+            await verifyDraftComposerParity(page, {
+              nativeAccent: employeeColorPalette.amber.value,
+              draftAccent: employeeColorPalette.teal.value,
+              async openDraft() {
+                await expandComposerSidebar();
+                await sidebar
+                  .getByRole('button', { name: /和 数据分析 开新会话/ })
+                  .click();
+                await localSessionDraft(page).getByRole('textbox').waitFor();
+              },
+              async openNative() {
+                // Back reopens the exact saved session, including a blank
+                // session that leaves the sidebar while hidden.
+                await page.evaluate(() => history.back());
+                await waitForThreadAddress(created.threadId);
+                await waitForFocusedRoot(created);
+              },
+              async setTheme(mode) {
+                await page.evaluate(
+                  (theme) => window.__a6Observed!.setTheme(theme),
+                  mode,
+                );
+              },
+            });
+          } finally {
+            await page.unroute(teamRpcUrl, matchDraftLabel);
+          }
           // The local guide and input stay on the same column at a compact width.
           await page.setViewportSize(compactViewport);
           await page.locator('[data-sidebar-collapsed]').first().waitFor();
@@ -14312,7 +14441,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               offText,
             );
             expect(await offSwitch.count()).toBe(0);
-            expect(await offModel.innerText()).toMatch(/OpenAI API.*High/);
+            expect(await offModel.innerText()).toMatch(/OpenAI API\s+High$/);
             expect(await savedEmployeeChoices()).toEqual(
               pickerBeforeExplicitSend,
             );
@@ -14529,7 +14658,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const style = getComputedStyle(send);
                 return [style.width, style.height, style.borderRadius];
               });
-            expect(sendStyle).toEqual(['32px', '32px', '50%']);
+            expect(sendStyle).toEqual(['32px', '32px', '999px']);
             const catalogBox = newDraft.locator('[data-guide-catalog-state]');
             const placeholder = (await catalogBox.boundingBox())!;
             const picker = newDraft.getByLabel('选择模型', { exact: true });
@@ -14541,7 +14670,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 : `Zero-history model catalog HTTP ${admitted.status()} ${await admitted.text()}`,
             ).toBe(true);
             await expect.poll(() => picker.isEnabled()).toBe(true);
-            expect(await picker.innerText()).toMatch(/GPT-6\.2 Sol.*High/);
+            expect(await picker.innerText()).toMatch(/GPT-6\.2 Sol.*?\s+High$/);
             const fields = admitted.request().postDataJSON();
             // Finish the model read before injecting a separate focus refresh.
             // Keep the guide unresolved and observe the genuine status reply.
@@ -14583,7 +14712,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               name: /GPT-6\.2 Sol.*OpenAI API/,
             });
             await authorized.click();
-            expect(await picker.innerText()).toMatch(/OpenAI API.*High/);
+            expect(await picker.innerText()).toMatch(/OpenAI API\s+High$/);
             await expect.poll(() => coldPackRead).toBe(true);
             expect(
               await catalogBox.getAttribute('data-guide-catalog-state'),
@@ -14893,6 +15022,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     );
 
     for (const [scenario, name] of [
+      [
+        'composer-parity',
+        'aligns the new-session draft and admitted native composer across desktop and mobile',
+      ],
       [
         'cold-draft',
         'admits cold draft streams, account settings and automation without opening a thread',

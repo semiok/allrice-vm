@@ -1,5 +1,6 @@
 import {
   DEntryGoalScopeSchema,
+  isNativeContinuationRequest,
   sameDEntryAccountHost,
   type DEntryGoalScope,
 } from '@allrice/contracts';
@@ -65,6 +66,15 @@ export function assertDEntryTaskNativeAcceptance(
     throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
 }
 
+export function readNoAcceptance(row: Row) {
+  return row.no_acceptance_retryable === null
+    ? null
+    : {
+        retryable: row.no_acceptance_retryable,
+        receiptId: row.no_acceptance_receipt,
+      };
+}
+
 export function claim(row: Row): DEntryTaskClaim {
   if (!row.claim_id || !active.some((state) => state === row.state))
     throw Error('D_ENTRY_TASK_QUEUE_INVALID_CLAIM');
@@ -85,13 +95,7 @@ export function claim(row: Row): DEntryTaskClaim {
     claimId: row.claim_id,
     generation: row.claim_generation!,
     attempt: nativeAttempt(row),
-    noAcceptance:
-      row.no_acceptance_retryable === null
-        ? null
-        : {
-            retryable: row.no_acceptance_retryable,
-            receiptId: row.no_acceptance_receipt,
-          },
+    noAcceptance: readNoAcceptance(row),
     checkpoint: row.checkpoint,
   };
 }
@@ -197,6 +201,56 @@ export function matchesCurrentUncertainDispatch(
     Number(row.native_epoch) === host.leaseEpoch &&
     row.native_message_id === null &&
     row.no_acceptance_retryable === null
+  );
+}
+
+/** A resume clears its current receipt until the Guest acknowledges it.
+ * The checkpoint independently retains the original Inbox receipt. */
+export function promptResumeSource(row: Row) {
+  const source = row.checkpoint?.source;
+  return row.source === 'prompt' &&
+    row.native_operation === 'resume' &&
+    source?.messageId &&
+    source.cursor !== null &&
+    source.receiptId === source.messageId
+    ? source
+    : undefined;
+}
+
+export function unofferedPromptResume(row: Row) {
+  return row.no_acceptance_retryable === false &&
+    row.no_acceptance_receipt === row.checkpoint?.checkpointId
+    ? promptResumeSource(row)
+    : undefined;
+}
+
+export function promptInboxAcceptance(row: Row) {
+  if (row.native_message_id && row.native_cursor !== null)
+    return {
+      messageId: row.native_message_id,
+      cursor: Number(row.native_cursor),
+    };
+  const source = promptResumeSource(row);
+  return source && { messageId: source.messageId!, cursor: source.cursor! };
+}
+
+export function matchesUncertainContinuationResume(
+  row: Row,
+  host: DEntryTaskHost,
+  acceptance: DEntryTaskNativeAcceptance | null,
+) {
+  const source = isNativeContinuationRequest(row.input.request)
+    ? promptResumeSource(row)
+    : undefined;
+  return (
+    acceptance !== null &&
+    row.native_generation === host.generation &&
+    row.native_instance_id === host.instanceId &&
+    Number(row.native_epoch) === host.leaseEpoch &&
+    row.no_acceptance_retryable === null &&
+    source?.messageId === acceptance.messageId &&
+    source.receiptId === acceptance.receiptId &&
+    source.cursor === acceptance.cursor
   );
 }
 

@@ -28,6 +28,7 @@ import {
 
 it.each([
   { receiptKind: 'legacy', hasDeliverable: false },
+  { receiptKind: 'legacy', hasDeliverable: true },
   { receiptKind: 'current', hasDeliverable: false },
   { receiptKind: 'unread', hasDeliverable: false },
   { receiptKind: 'current', hasDeliverable: true },
@@ -197,7 +198,7 @@ it.each([
         signal,
       });
     const authorized = await project();
-    if (deliverable && receiptKind !== 'derived') {
+    if (deliverable && receiptKind === 'legacy') {
       expect(authorized.request.messages).toEqual([
         opening,
         independent,
@@ -210,8 +211,8 @@ it.each([
         { sessionId, grant: null, readTool: 'fixture-read', dataTools: [] },
       );
       expect(disclosure.brandFrames.get(reply.id)?.history).toEqual([
+        pin,
         { kind: 'quote', encoded: deliverable },
-        ...(receiptKind === 'current' ? [pin] : []),
       ]);
       expect(authorized).not.toHaveProperty('history');
       expect(reader).not.toHaveBeenCalled();

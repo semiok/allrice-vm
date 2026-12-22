@@ -30,6 +30,16 @@
   padding-inline-start: var(--ar-space-1);
 }
 
+@media (width < 768px) {
+  :global(
+      body:has([data-allrice-session-draft]:not([data-allrice-draft-overlay]))
+    )
+    .header
+    .guideBack[data-slot='workbench-button'] {
+    margin-inline-start: calc(44px + var(--guide-detail-inset));
+  }
+}
+
 .scroll {
   display: flex;
   flex-direction: column;
@@ -1155,19 +1165,24 @@
   overflow: hidden;
 }
 
-.draftShell {
-  --draft-seat-inset: 2px;
-  --draft-side-clearance: var(--dsh-composer-side-clearance, 16px);
+.draftDockSeat {
+  flex: none;
+  margin-block-start: auto;
+  min-inline-size: 0;
 }
 
-.draftShell .column {
-  /* Account for the native seat's trailing inset without shrinking the
-     container used to resolve the Composer's preferred width. */
-  position: relative;
-  inset-inline-end: calc(var(--draft-seat-inset) / 2);
-  inline-size: calc(
-    100% - 2 * var(--draft-side-clearance) - var(--draft-seat-inset)
-  );
+.draftShell:not(.draftOverlay) > :is(.draftDockSeat, .scroll),
+.draftShell:not(.draftOverlay) > .shell > .scroll {
+  /* The guide and dock are siblings. Give both the native scrollBody inset
+     so their content columns align even when one can scroll. */
+  margin-right: 2px;
+  padding-inline-end: var(--dsh-chat-end-inset, 0px);
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+
+  @supports selector(::-webkit-scrollbar) {
+    scrollbar-width: auto;
+  }
 }
 
 .draftDock {
@@ -1184,7 +1199,6 @@
 }
 
 .draftOverlay {
-  --draft-seat-inset: 0px;
   background: var(--dsw-alias-bg-base);
   visibility: visible;
 }
@@ -1233,12 +1247,36 @@
   margin-block-start: var(--ar-space-2);
 }
 
+.draftGrow {
+  position: relative;
+}
+
 .draftFrame .draftEditor [data-composer-input] {
   display: block;
   min-block-size: 36px;
   max-block-size: none;
   border-radius: 0;
   overflow-wrap: anywhere;
+}
+
+.draftFrame .draftEditor [data-composer-input]::placeholder {
+  color: transparent;
+}
+
+.draftPlaceholder {
+  position: absolute;
+  inset: 4px 8px auto 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+  color: var(--dsw-alias-label-caption);
+  visibility: hidden;
+}
+
+.draftFrame [data-composer-input]:placeholder-shown + .draftPlaceholder {
+  visibility: visible;
 }
 
 .draftControls,
@@ -1252,15 +1290,11 @@
 }
 
 .draftControls {
+  --ar-draft-control-gap: var(--ar-space-3);
   flex-wrap: wrap;
   justify-content: space-between;
   padding: var(--ar-space-1) var(--ar-space-2) var(--ar-space-2);
   container-type: inline-size;
-}
-
-.draftTools > label {
-  /* Match the second gap around the native permission and plan seat. */
-  margin-inline-start: var(--ar-space-3);
 }
 
 .draftTrailing {
@@ -1269,8 +1303,38 @@
   margin-inline-start: auto;
 }
 
+.draftTrailing [data-slot='workbench-select-trigger'] {
+  /* Match the native InputBar gap on each side of its activity slot. */
+  margin-inline-end: var(--ar-draft-control-gap);
+}
+
 .draftFrame .draftTrailing [data-slot='workbench-select-trigger'] {
-  max-inline-size: 220px;
+  max-inline-size: 360px;
+}
+
+.draftTrailing [data-slot='workbench-select-trigger'] > :last-child {
+  flex: none;
+  inline-size: 12px;
+  block-size: 12px;
+  color: var(--dsw-alias-label-caption);
+}
+
+.draftModelValue {
+  display: block;
+  min-inline-size: 0;
+}
+
+.draftModelText {
+  display: flex;
+  min-inline-size: 0;
+  align-items: center;
+  gap: 4px;
+}
+
+.draftModelName {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .draftFrame .draftTools [data-composer-action='attach'],
@@ -1280,8 +1344,18 @@
 }
 
 .draftFrame .draftTrailing [data-composer-action='send'] {
-  color: var(--dsw-static-neutral-00);
+  color: var(--dsw-alias-label-on-color);
   transform: none;
+}
+
+.draftFrame .draftTrailing [data-composer-action='send']:disabled {
+  opacity: 0.4;
+}
+
+.draftFrame
+  :is([data-composer-action='attach'], [data-composer-action='send']) {
+  border: 0;
+  border-radius: var(--ar-radius-pill);
 }
 
 .draftModelIcon,
@@ -1296,15 +1370,13 @@
 @container (width <= 560px) {
   .draftTools,
   .draftTrailing {
+    --ar-draft-control-gap: var(--ar-space-2);
     gap: var(--ar-space-2);
-  }
-
-  .draftTools > label {
-    margin-inline-start: var(--ar-space-2);
   }
 }
 
 .draftEffort {
+  flex: none;
   color: var(--dsw-alias-label-caption);
 }
 
@@ -1323,13 +1395,12 @@
 
 @media (width < 768px) {
   .draftShell {
-    --draft-side-clearance: var(--ar-space-3);
+    --dsh-composer-side-clearance: var(--ar-space-3);
   }
 
   .draftDock {
-    /* Leave the existing fixed panel menu below the composer. */
     padding-block-end: calc(
-      var(--ar-space-10) + var(--ar-space-4) + env(safe-area-inset-bottom)
+      30px + max(0px, var(--dsh-content-font-delta-secondary, 0px))
     );
   }
 }

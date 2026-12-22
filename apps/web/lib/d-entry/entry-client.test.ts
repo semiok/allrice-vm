@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
+  allowAccountDocumentHandoff,
   cancelEmployeeCapacityWait,
   employeeEntryQuery,
   prepareEmployeeEntry,
@@ -15,6 +16,24 @@ const query = new URLSearchParams(selection).toString();
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+it('bounds a document handoff that lands back on the React route', () => {
+  const href = '/?' + query + '&threadId=' + randomUUID();
+  const url = (suffix: string) => ({
+    href: 'https://allrice.test' + href + suffix,
+  });
+  const values = new Map<string, string>();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+  });
+  vi.stubGlobal('window', { location: url('&prepare=1') });
+  expect(allowAccountDocumentHandoff(href, 'first-login', false)).toBe(true);
+  vi.stubGlobal('window', { location: url('') });
+  expect(allowAccountDocumentHandoff(href, 'first-login', false)).toBe(false);
+  expect(allowAccountDocumentHandoff(href, 'first-login', true)).toBe(true);
+  expect(allowAccountDocumentHandoff(href, 'second-login', false)).toBe(true);
 });
 
 it('polls one ticket at 1, 2, then 3 seconds and can open after 125 seconds without another POST', async () => {

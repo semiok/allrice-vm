@@ -1,11 +1,34 @@
 /* Loaded by the account document before the native composer can paint. */
+[data-allrice-opening-initial-thread]
+  .allrice-account-workbench-content
+  [data-conversation-variant='main']
+  [data-slot='conversation.composer.bar'] {
+  visibility: hidden;
+}
+
+/* Within the native model slot the model label is the first text span and
+   the effort is the second. The trailing svg is ModelSelect's chevron. */
+.allrice-account-workbench
+  [data-slot='conversation.input.model']
+  button[aria-haspopup='menu']
+  > span:nth-of-type(2) {
+  flex-shrink: 0;
+}
+
+.allrice-account-workbench
+  [data-slot='conversation.input.model']
+  button[aria-haspopup='menu']
+  > svg:last-child {
+  inline-size: 12px;
+  block-size: 12px;
+}
+
 .allrice-account-workbench
   [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
   > [data-slot='conversation.hero.frame']
   [data-conversation-scroll]:not([data-conversation-scroll] *) {
   justify-content: flex-end;
   overflow: hidden;
-  scrollbar-gutter: auto;
 }
 
 .allrice-account-workbench

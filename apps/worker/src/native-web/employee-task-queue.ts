@@ -1,6 +1,7 @@
 import { accountUpgradeAdmission } from '../person-vm/host-lifecycle/account-upgrade-drain.js';
 import {
   DEntryTaskTerminalOutcomeSchema,
+  isNativeContinuationRequest,
   sameDEntryAccountHost,
   type DEntryTaskTerminalOutcome,
 } from '@allrice/contracts';
@@ -232,7 +233,11 @@ export interface DEntryTaskNativeInbox {
     transaction?: EmployeeInboxTransaction,
     authorizeSend?: AuthorizeNativeSend,
   ): Promise<DEntryTaskInboxReceipt>;
-  discardRevokedDelegation?(
+  retireUnsentSteerUploads?(
+    task: DEntryTaskClaim,
+    signal: AbortSignal,
+  ): Promise<void>;
+  discardRevokedRecovery?(
     task: DEntryTaskClaim,
     checkpoint: DEntryTaskCheckpoint,
     signal: AbortSignal,
@@ -296,6 +301,8 @@ export async function assertEmployeeInboxClaim(
       and thread_id=${task.threadId} and native_session_id=${task.nativeSessionId}
       and login_session_id is not distinct from ${task.loginSessionId}::uuid
       and source=${task.source} and request_id=${task.requestId}
+      and input->>'requeuedPromptRequestId' is not distinct from
+        ${typeof task.input.requeuedPromptRequestId === 'string' ? task.input.requeuedPromptRequestId : null}::text
       and claim_id=${task.claimId} and claim_generation=${host.generation}
       and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
       and native_attempt_id=${task.attempt.attemptId} and native_operation='dispatch'
@@ -559,23 +566,51 @@ export function createEmployeeTaskDispatcher(input: {
     });
   }
 
-  function settleUnacceptedDispatch(
+  async function settleUnacceptedDispatch(
     task: DEntryTaskClaim,
     proof: DEntryTaskNoAcceptance,
   ) {
-    if (proof.receiptId && !proof.retryable)
-      return settleTerminal(task, 'failed', proof.receiptId);
     // A local no-offer witness allows the reserved replay to reach the
     // original Inbox once. The queue keeps the replay bit on that ticket.
     const unusedOffer =
       task.source === 'delegation' && proof.receiptId === null;
-    return queue.unsent(
-      host,
-      task,
+    const retry =
       proof.retryable &&
-        (task.input[dispatchReplayedKey] !== true || unusedOffer),
-      proof.receiptId ?? undefined,
-    );
+      (task.input[dispatchReplayedKey] !== true || unusedOffer);
+    const settled =
+      proof.receiptId && !proof.retryable
+        ? await settleTerminal(task, 'failed', proof.receiptId)
+        : await queue.unsent(host, task, retry, proof.receiptId ?? undefined);
+    if (settled && !retry) await retireFailedSteerUploads(task);
+    return settled;
+  }
+
+  async function settleVerifiedDispatch(
+    task: DEntryTaskClaim,
+    proof: { receiptId: string; retryable: boolean },
+  ) {
+    const state = await queue.requeueVerifiedDispatch(host, task, proof);
+    if (!state) return;
+    dispatchChecks.delete(task.id);
+    if (state === 'failed') await retireFailedSteerUploads(task);
+  }
+
+  async function retireFailedSteerUploads(task: DEntryTaskClaim) {
+    if (
+      task.source === 'prompt' &&
+      typeof task.input.requeuedPromptRequestId === 'string'
+    )
+      await nativeInbox
+        .retireUnsentSteerUploads?.(task, lifetime)
+        .catch((error: unknown) =>
+          console.warn(
+            '[person-vm] failed steer upload retirement unconfirmed',
+            {
+              executionId: task.id,
+              ...accountControlDiagnostic(error, lifetime),
+            },
+          ),
+        );
   }
 
   async function settleTerminal(
@@ -686,7 +721,11 @@ export function createEmployeeTaskDispatcher(input: {
         if (checkpoint && (code === '55P03' || code === '57014')) return null;
         // The write may have committed without its PG reply. No native call
         // follows this error. Retain the original claim for an exact CAS.
-        if (!checkpoint || task.source === 'delegation')
+        if (
+          !checkpoint ||
+          task.source === 'delegation' ||
+          task.source === 'prompt'
+        )
           unoffered.set(task.id, {
             proof: {
               retryable: true,
@@ -783,10 +822,7 @@ export function createEmployeeTaskDispatcher(input: {
       } else if (receipt.kind === 'not-accepted') {
         if (receipt.verifiedDispatch) {
           dispatchCheck(armed).joined = true;
-          await commit(async () => {
-            if (await queue.requeueVerifiedDispatch(host, armed, receipt))
-              dispatchChecks.delete(armed.id);
-          });
+          await commit(() => settleVerifiedDispatch(armed, receipt));
         } else await commit(() => disposeRejection(armed, receipt));
       } else {
         throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
@@ -814,6 +850,22 @@ export function createEmployeeTaskDispatcher(input: {
     // Keep a durable dispatching marker if the database is unreachable.
     // Preserve the original error even if recording uncertainty also fails.
     try {
+      if (!invoked && checkpoint && armed.source === 'prompt') {
+        const retryable = !isDenied(error);
+        const proof = { retryable, receiptId: checkpoint.checkpointId };
+        unoffered.set(armed.id, { ticket: armed, proof });
+        if (await queue.noteNoAcceptance(host, armed, proof)) {
+          unoffered.delete(armed.id);
+          if (retryable) await queue.reconcileUncertain(host, armed.id, armed);
+          else if (
+            !signal.aborted &&
+            (await discardRevokedRecovery(armed, checkpoint, signal))
+          )
+            return true;
+        }
+        if (!signal.aborted) input.onUncertainDispatch?.(armed, error);
+        return true;
+      }
       const teamReturn = armed.input.teamReturnToLead === true;
       if (
         !invoked &&
@@ -823,7 +875,7 @@ export function createEmployeeTaskDispatcher(input: {
           ? error instanceof AccountTeamReturnRevoked
           : error instanceof DEntryDelegationIssuerRevoked) &&
         !signal.aborted &&
-        nativeInbox.discardRevokedDelegation
+        nativeInbox.discardRevokedRecovery
       ) {
         // Record the permanent denial of this unoffered resume. A successor
         // can retry removing the original item, never resume it on this proof.
@@ -834,7 +886,7 @@ export function createEmployeeTaskDispatcher(input: {
           receiptId: checkpoint.checkpointId,
           retryable: false,
         });
-        await discardRevokedDelegation(armed, checkpoint, signal);
+        await discardRevokedRecovery(armed, checkpoint, signal);
         return true;
       }
       if (
@@ -905,18 +957,18 @@ export function createEmployeeTaskDispatcher(input: {
     throw error;
   }
 
-  async function discardRevokedDelegation(
+  async function discardRevokedRecovery(
     task: DEntryTaskClaim,
     checkpoint: DEntryTaskCheckpoint,
     signal: AbortSignal,
   ) {
     const retired = await nativeInbox
-      .discardRevokedDelegation?.(task, checkpoint, signal)
+      .discardRevokedRecovery?.(task, checkpoint, signal)
       .catch((cause: unknown) => {
         input.onUncertainDispatch?.(task, cause);
         return null;
       });
-    if (!retired) return;
+    if (!retired) return false;
     assertWitness(task, retired);
     assertDEntryTaskNativeAcceptance(retired.acceptance);
     if (
@@ -926,7 +978,7 @@ export function createEmployeeTaskDispatcher(input: {
       retired.acceptance.cursor !== checkpoint.source.cursor
     )
       throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
-    await settleTerminal(
+    return settleTerminal(
       task,
       retired.kind,
       retired.receiptId,
@@ -967,11 +1019,36 @@ export function createEmployeeTaskDispatcher(input: {
     });
   }
 
+  function unofferedPromptCheckpoint(task: DEntryTaskClaim) {
+    return task.source === 'prompt' &&
+      task.attempt?.operation === 'resume' &&
+      task.checkpoint &&
+      task.noAcceptance?.retryable === false &&
+      task.noAcceptance.receiptId === task.checkpoint.checkpointId
+      ? task.checkpoint
+      : undefined;
+  }
+
+  async function settleUnofferedPrompt(
+    task: DEntryTaskClaim,
+    checkpoint: DEntryTaskCheckpoint,
+    signal: AbortSignal,
+  ) {
+    if (
+      !(await discardRevokedRecovery(task, checkpoint, signal)) &&
+      task.input.ownerSkipRequest
+    )
+      await observeInbox(task, signal);
+  }
+
   async function reconcile(
     task: DEntryTaskClaim,
     signal: AbortSignal,
     inspection?: DEntryTaskRecoveryObservation,
   ) {
+    const declinedCheckpoint = unofferedPromptCheckpoint(task);
+    if (declinedCheckpoint)
+      return settleUnofferedPrompt(task, declinedCheckpoint, signal);
     try {
       const proof = task.noAcceptance;
       if (proof && task.attempt?.operation === 'dispatch') {
@@ -1007,7 +1084,7 @@ export function createEmployeeTaskDispatcher(input: {
             throw Error('D_ENTRY_TASK_INVALID_CHECKPOINT');
           if (proof?.retryable === false) {
             if (proof.receiptId === checkpoint.checkpointId)
-              await discardRevokedDelegation(task, checkpoint, signal);
+              await discardRevokedRecovery(task, checkpoint, signal);
             return;
           }
           const unsent =
@@ -1088,6 +1165,10 @@ export function createEmployeeTaskDispatcher(input: {
           throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
       }
     } catch (error) {
+      // The arm threw before a Guest call. Its proposed attempt owns the
+      // only no-offer CAS. If the arm rolled back, leave the prior recovery
+      // decision intact so the original checkpoint can be tried again.
+      if (unoffered.has(task.id)) throw error;
       try {
         await queue.uncertain(host, task);
       } catch (settlementError) {
@@ -1241,7 +1322,9 @@ export function createEmployeeTaskDispatcher(input: {
           (task.state === 'running' ||
             (task.state === 'dispatching' &&
               task.source === 'prompt' &&
-              !task.attempt?.messageId) ||
+              (!task.attempt?.messageId ||
+                (task.attempt.operation === 'resume' &&
+                  isNativeContinuationRequest(task.input.request)))) ||
             task.state === 'recovering' ||
             task.state === 'uncertain' ||
             (task.source === 'delegation' && task.state === 'dispatching')),
@@ -1258,6 +1341,11 @@ export function createEmployeeTaskDispatcher(input: {
           ? dispatchCheck(task)
           : undefined;
         if (check && check.next > performance.now()) return;
+        const declinedCheckpoint = unofferedPromptCheckpoint(task);
+        if (declinedCheckpoint) {
+          await settleUnofferedPrompt(task, declinedCheckpoint, active);
+          return;
+        }
         const retryResume =
           (task.source === 'prompt' || task.source === 'delegation') &&
           !usesDelegationRecoveryCut(task) &&
@@ -1331,8 +1419,7 @@ export function createEmployeeTaskDispatcher(input: {
             }
           } else if (check && observed?.kind === 'not-accepted') {
             assertWitness(task, observed);
-            if (await queue.requeueVerifiedDispatch(host, task, observed))
-              dispatchChecks.delete(task.id);
+            await settleVerifiedDispatch(task, observed);
           } else if (retryResume) {
             const retry =
               task.state === 'recovering'

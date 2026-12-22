@@ -528,11 +528,11 @@ suite('production account idle ownership', () => {
         function brandOrigin(id: string, phase: 'assembly'): AbortSignal | null;
         function brandOrigin(
           id: string,
-          phase: 'dispatch',
+          phase: 'dispatch' | 'material-dispatch',
         ): ReturnType<NativeHumanOrigin>;
         function brandOrigin(
           id: string,
-          phase: 'assembly' | 'dispatch',
+          phase: 'assembly' | 'dispatch' | 'material-dispatch',
         ): AbortSignal | ReturnType<NativeHumanOrigin> {
           if (!brandInput || id !== binding.nativeSessionId || !taskClaim)
             return null;

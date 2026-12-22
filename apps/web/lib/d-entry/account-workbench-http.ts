@@ -447,7 +447,7 @@ export async function primeAccountEntry(
   }
 }
 
-const entryPath = '/chatflow/4.0';
+const entryPath = '/';
 const entryAttemptCookie = 'allrice_entry_attempt';
 const entryLookupRetry = { delaysMs: [60, 120] };
 
@@ -466,6 +466,28 @@ export function parseAccountEntryQuery(query: URLSearchParams) {
     (openError === 'missing' && proof === null)
   )
     return null;
+  if (selectors.has('prepare')) {
+    if (selectors.get('prepare') !== '1') return null;
+    selectors.delete('prepare');
+    if (
+      !accountStartupSelectionSchema.safeParse(Object.fromEntries(selectors))
+        .success
+    )
+      return null;
+  }
+  if (selectors.has('mode')) {
+    const draft = accountDraftStartupSchema.safeParse(
+      Object.fromEntries(selectors),
+    );
+    if (!draft.success || openError === 'missing') return null;
+    return {
+      selectors,
+      openError,
+      proof,
+      workspaceId: draft.data.workspaceId,
+      selection: accountStartupTarget(draft.data),
+    };
+  }
   if (!selectors.size)
     return openError === 'missing' ? null : { selectors, openError, proof };
   if (selectors.size === 1 && selectors.has('workspaceId')) {
@@ -487,6 +509,16 @@ export function parseAccountEntryQuery(query: URLSearchParams) {
         selection: selected.data,
       }
     : null;
+}
+
+export function stripLegacyWorkbenchSelectors(query: URLSearchParams) {
+  const selection = new URLSearchParams(query);
+  for (const alias of ['employee', 'session', 'organizationId']) {
+    if (selection.getAll(alias).length > 1) return query;
+    selection.delete(alias);
+  }
+  const parsed = parseAccountEntryQuery(selection)?.selection;
+  return parsed && ('mode' in parsed || parsed.threadId) ? selection : query;
 }
 
 export function accountEntryFailureStatus(error: unknown) {
@@ -742,7 +774,7 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
         ...identity,
         kind: 'opening',
         selection: startup,
-        href: entryPath + '/account?' + new URLSearchParams(startup),
+        href: entryPath + '?' + new URLSearchParams(startup),
         startupAssets,
         ...(replace && { replace }),
       },
@@ -1506,12 +1538,12 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       return reply(
         new Response(null, {
           status: 307,
-          headers: { location: '/chatflow/4.0' },
+          headers: { location: entryPath },
         }),
       );
     const query = exactProfileQuery(request.url);
     const parsed = accountStartupSelectionSchema.safeParse(query);
-    const requestedTarget = parsed.success
+    const requestedTarget: DEntrySelectionInput = parsed.success
       ? accountStartupTarget(parsed.data)
       : DEntrySelectionInputSchema.omit({ threadId: true }).parse(query);
     requested = requestedTarget;
@@ -1520,17 +1552,20 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       input.context.workspaceId !== requestedTarget.workspaceId
     )
       throw new DataAccessError('authorization_denied');
-    const waiting = () =>
-      reply(
+    const waiting = () => {
+      const query = new URLSearchParams(
+        requestedTarget as Record<string, string>,
+      );
+      if (requestedTarget.threadId) query.set('prepare', '1');
+      return reply(
         new Response(null, {
           status: 307,
           headers: {
-            location:
-              '/chatflow/4.0?' +
-              new URLSearchParams(requestedTarget as Record<string, string>),
+            location: entryPath + '?' + query,
           },
         }),
       );
+    };
     if (!parsed.success) return waiting();
     const selection = parsed.data;
 
@@ -1598,13 +1633,10 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       }
       await delay(retryDelay, undefined, { signal }).catch(() => {
         input.signal.throwIfAborted();
-        throw (
-          observationFailure ??
-          new DEntryDependencyUnavailable('native-route', {
-            cause: readyBudget.reason,
-          })
-        );
+        if (observationFailure) throw observationFailure;
+        readyBudget.throwIfAborted();
       });
+      readyBudget.throwIfAborted();
     }
     const bootstrapMs = Math.max(
       0,
@@ -1752,7 +1784,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
     )
       query.delete('mode');
     if (response.status === 401) {
-      const next = '/chatflow/4.0?' + query.toString();
+      const next = entryPath + '?' + query.toString();
       return reply(
         new Response(null, {
           status: 307,

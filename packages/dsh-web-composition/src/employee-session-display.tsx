@@ -2,8 +2,12 @@ import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
+import {
+  IconCloseOutlineRegular,
+  IconWarningTriangleOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import { dEntryNewSessionTitle, UuidSchema } from '@allrice/contracts';
-import { Button, ToolFlowStatus } from '@allrice/ui/workbench';
+import { Button, StatusNotice, ToolFlowStatus } from '@allrice/ui/workbench';
 import { employeeChoice } from '../../../apps/web/app/chatflow/employee-instances';
 import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
 import type {
@@ -17,6 +21,30 @@ import {
 import css from './employee-session-display.module.css';
 
 type NativeId = Parameters<Context['sessions']['binding']>[0];
+
+function NoProgressNotice() {
+  const [dismissed, setDismissed] = useState(false);
+  if (dismissed) return null;
+  return (
+    <StatusNotice
+      tone="warning"
+      className={css.stopNotice}
+      data-allrice-no-progress-stop=""
+    >
+      <IconWarningTriangleOutlineRegular size={16} aria-hidden />
+      <span>{noProgressStopText}</span>
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        aria-label="关闭停止提示"
+        onClick={() => setDismissed(true)}
+      >
+        <IconCloseOutlineRegular size={16} aria-hidden />
+      </Button>
+    </StatusNotice>
+  );
+}
 
 export function FirstPromptDisplay({
   phase,
@@ -90,10 +118,8 @@ export function bindEmployeeSessionDisplay(
         return (
           <>
             <span hidden ref={setAnchor} />
-            {!failed && noProgressStop && (
-              <ToolFlowStatus as="div" className={css.openNotice}>
-                {noProgressStopText}
-              </ToolFlowStatus>
+            {!failed && noProgressStop !== undefined && (
+              <NoProgressNotice key={sessionId + ':' + noProgressStop} />
             )}
             {failed &&
               flow &&

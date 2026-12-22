@@ -9,6 +9,7 @@ import {
   D_ENTRY_DELEGATION_RESERVE_THRESHOLD,
   dEntryTaskModelSelectionKey,
   dEntryDraftModelKey,
+  isNativeContinuationRequest,
   type DEntryDraftModel,
   dEntryBuiltInDelegationKey,
   readBuiltInDelegationEvidence,
@@ -46,6 +47,7 @@ import {
 import { hasUnsettledDEntryRootEffects } from '../d-entry-business-authority.ts';
 import type { DEntryTeamReturn } from '../d-entry-team-returns.ts';
 import { deny } from './errors.ts';
+import { promptInboxAcceptance, unofferedPromptResume } from './receipts.ts';
 import {
   allocateQuotaPosition,
   lockJoinedUncertainFence,
@@ -322,6 +324,11 @@ async function lockVisibleTask(
   return task;
 }
 
+function promptInboxReceipt(snapshot: DEntryTaskClaim) {
+  if (snapshot.attempt?.messageId) return snapshot.attempt;
+  return snapshot.checkpoint?.source;
+}
+
 /** A3 holds VM and Host. Admission adds identity and the visible Session,
  * then both paths lock A4 quota → task → fence. Guest I/O runs after commit. */
 async function lockUncertainSkip(
@@ -331,7 +338,7 @@ async function lockUncertainSkip(
   scope?: RequestContext,
 ) {
   if (
-    snapshot.state !== 'uncertain' ||
+    !['uncertain', 'dispatching', 'recovering'].includes(snapshot.state) ||
     snapshot.source !== 'prompt' ||
     snapshot.generation !== host.generation ||
     snapshot.vmId !== host.vmId ||
@@ -352,15 +359,18 @@ async function lockUncertainSkip(
         tx,
         host,
         snapshot,
-        queueTransitions.skipUncertain.from,
+        [snapshot.state],
         {},
         quotaLimit,
       );
     }
   }
+  const receipt = task && promptInboxAcceptance(task);
+  const observed = promptInboxReceipt(snapshot);
   if (
     !task ||
-    task.state !== 'uncertain' ||
+    task.state !== snapshot.state ||
+    (task.state !== 'uncertain' && !unofferedPromptResume(task)) ||
     task.source !== 'prompt' ||
     task.claim_id !== snapshot.claimId ||
     task.claim_generation !== host.generation ||
@@ -372,10 +382,9 @@ async function lockUncertainSkip(
     task.thread_id !== snapshot.threadId ||
     task.native_session_id !== snapshot.nativeSessionId ||
     task.native_attempt_id !== snapshot.attempt.attemptId ||
-    !task.native_message_id ||
-    task.native_message_id !== snapshot.attempt.messageId ||
-    task.native_cursor === null ||
-    Number(task.native_cursor) !== snapshot.attempt.cursor
+    !receipt ||
+    receipt.messageId !== observed?.messageId ||
+    receipt.cursor !== observed?.cursor
   )
     return null;
   const request = readOwnerSkipRequest(task);
@@ -510,8 +519,12 @@ export function createIntakeMethods(
   }> {
     signal.throwIfAborted();
     const input = DEntryTaskEnqueueSchema.parse(submitted);
+    const continuation =
+      source === 'prompt' && isNativeContinuationRequest(input.input.request);
     if (
       reservedInputKeys.some((key) => key in input.input) ||
+      (continuation &&
+        (draft || admittedTeamIntent || input.input.brandMediaAi)) ||
       (source === 'prompt' &&
         ['delegation', 'teamReturnToLead', 'teamReturnAuthorization'].some(
           (key) => key in input.input,
@@ -578,6 +591,7 @@ export function createIntakeMethods(
             and native_session_id=${binding.nativeSessionId} and login_session_id=${login}
             and ((state='cancelled' and native_prompt_not_accepted and input='{}'::jsonb)
               or input - ${terminalTurnKey} - ${dispatchReplayedKey} - 'teamReturnDismissed'
+              - 'nativeDispatchScopeId' - 'requeuedPromptRequestId'
               - ${dEntryTaskModelSelectionKey} - ${dEntryAdmittedTeamIntentKey} - ${dEntryBuiltInDelegationKey} - ${dEntryDraftModelKey}
               - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey}
               = ${tx.json(input.input)}::jsonb)) is true as same_request
@@ -689,6 +703,7 @@ export function createIntakeMethods(
       if (
         source === 'prompt' &&
         guardFirstPrompt &&
+        !continuation &&
         login &&
         !admittedTeamIntent &&
         !input.input.brandMediaAi
@@ -841,6 +856,7 @@ export function createIntakeMethods(
         context.actor.type !== 'user' ||
         context.actor.id !== address.personId ||
         context.organizationId !== address.organizationId ||
+        input.input.requeuedPromptRequestId !== undefined ||
         (input.input.brandMediaAi !== undefined) !==
           Boolean(authorizeBrandMedia)
       )
@@ -1740,7 +1756,13 @@ export function createIntakeMethods(
         const scope = { ...context, workspaceId: address.workspace_id };
         const task = await lockVisibleTask(tx, scope, taskId, thread);
         const { from } = queueTransitions.skipUncertain;
-        if (task.state !== from[0])
+        if (
+          task.state !== from[0] &&
+          !(
+            (task.state === 'dispatching' || task.state === 'recovering') &&
+            unofferedPromptResume(task)
+          )
+        )
           return task.state === 'succeeded' ||
             task.state === 'failed' ||
             task.state === 'cancelled'
@@ -1750,8 +1772,7 @@ export function createIntakeMethods(
         if (
           task.source !== 'prompt' ||
           !task.native_attempt_id ||
-          !task.native_message_id ||
-          task.native_cursor === null ||
+          !promptInboxAcceptance(task) ||
           !(await lockJoinedUncertainFence(tx, task))
         )
           return 'not_ready' as const;
@@ -1817,11 +1838,14 @@ export function createIntakeMethods(
         ? ownerSkipScope(host, snapshot, currentLoginSessionId)
         : undefined;
       const candidate = await lockUncertainSkip(tx, host, snapshot, scope);
+      const receipt = candidate && promptInboxAcceptance(candidate.task);
       if (
         !candidate ||
-        candidate.task.native_message_id !== proof.messageId ||
-        Number(candidate.task.native_cursor) !== proof.cursor ||
-        !/^[a-f0-9]{64}$/.test(proof.checkpointId)
+        receipt?.messageId !== proof.messageId ||
+        receipt.cursor !== proof.cursor ||
+        !/^[a-f0-9]{64}$/.test(proof.checkpointId) ||
+        (unofferedPromptResume(candidate.task) &&
+          candidate.task.no_acceptance_receipt !== proof.checkpointId)
       )
         return false;
       const { task, request } = candidate;
@@ -1832,6 +1856,12 @@ export function createIntakeMethods(
         queueTransitions.skipUncertain.to,
         {
           clearCheckpoint: true,
+          receiptId: proof.messageId,
+          acceptance: {
+            receiptId: proof.messageId,
+            messageId: proof.messageId,
+            cursor: proof.cursor,
+          },
           input: {
             ...task.input,
             [ownerSkipKey]: {

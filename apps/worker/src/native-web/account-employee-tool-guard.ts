@@ -1,3 +1,4 @@
+import { isNativeScheduleChangeNotice } from './native-inbox-facts.mjs';
 import { isLiveDirectSubagent } from './account-capabilities/subagent-policy.js';
 import {
   accountPromptToolStep,
@@ -36,6 +37,7 @@ import type {
   ModelSourceHistoryProof,
 } from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
+import { isNativeContinuationInput } from './account-capabilities/session-binding-wire.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
@@ -402,23 +404,22 @@ export function installAccountEmployeeToolGuard(
   // RC.4 returns claims on a pre-step exception. A definite authority refusal
   // must retire just the failed human inputs before a later send can wake them.
   if (options) {
-    type InboxMessageId = Agent['inbox']['nextTurn'][number]['id'];
+    type InboxMessage = Agent['inbox']['nextTurn'][number];
     const unopenedClaims = new WeakMap<
       Agent['session'],
-      { agent: Agent; turn: number; ids: Set<InboxMessageId> }
+      { agent: Agent; turn: number; messages: InboxMessage[] }
     >();
     ctx.on(
       'agent/inbox/claimed',
       ({ agent, turn, message }) => {
-        if (message.source.kind !== 'user') return;
         const current = unopenedClaims.get(agent.session);
         if (current?.agent === agent && current.turn === turn)
-          current.ids.add(message.id);
+          current.messages.push(message);
         else
           unopenedClaims.set(agent.session, {
             agent,
             turn,
-            ids: new Set([message.id]),
+            messages: [message],
           });
       },
       { global: true },
@@ -435,14 +436,60 @@ export function installAccountEmployeeToolGuard(
       'agent/error',
       ({ agent, turn, error }) => {
         const claims = unopenedClaims.get(agent.session);
+        if (claims?.agent !== agent || claims.turn !== turn) return;
         if (
-          claims?.agent !== agent ||
-          claims?.turn !== turn ||
-          (!(error instanceof AccountToolLeaseUnconfirmedError) &&
-            !(error instanceof AccountTurnAdmissionError))
-        )
-          return;
-        for (const id of claims.ids) agent.inbox.remove(id);
+          error instanceof AccountToolLeaseUnconfirmedError ||
+          error instanceof AccountTurnAdmissionError
+        ) {
+          for (const { id, source } of claims.messages) {
+            if (source.kind === 'user' || source.kind === 'retry')
+              agent.inbox.remove(id);
+          }
+        } else if (
+          error instanceof Error &&
+          'failure' in error &&
+          error.failure !== null &&
+          typeof error.failure === 'object' &&
+          'code' in error.failure &&
+          error.failure.code === 'MODEL_SWITCH_COMPACTION_FAILED'
+        ) {
+          const boundary = agent.session
+            .snapshotEvents()
+            .findLast(
+              ({ type }) => type === 'turn/start' || type === 'step/start',
+            );
+          const work = claims.messages.filter(
+            (message) => !isNativeScheduleChangeNotice(message),
+          );
+          const original = work.length === 1 ? work[0] : undefined;
+          const source = original?.source;
+          const uploadRequest =
+            source?.kind === 'user' &&
+            'rpcId' in source &&
+            source.principal?.kind === 'allrice-d-entry'
+              ? source.rpcId
+              : undefined;
+          if (
+            original &&
+            (uploadRequest !== undefined ||
+              isNativeContinuationInput(original)) &&
+            boundary?.type === 'turn/start' &&
+            boundary.data.turn === turn &&
+            isDeepStrictEqual(
+              agent.inbox.nextTurn.slice(0, claims.messages.length),
+              claims.messages,
+            ) &&
+            agent.inbox.remove(original.id)
+          ) {
+            if (uploadRequest !== undefined)
+              ctx.get('fileUploads')?.retirePrompt(agent, uploadRequest);
+            // Management notifications were non-waking when native injected
+            // them. Do not turn their returned copies into queued work.
+            for (const message of claims.messages) {
+              if (message !== original) agent.inbox.remove(message.id);
+            }
+          }
+        }
         unopenedClaims.delete(agent.session);
       },
       { global: true },
@@ -2413,9 +2460,12 @@ export function installAccountEmployeeToolGuard(
                   input.personalMemoryInput,
                 ),
               ),
-              reader: visibility.human
-                ? options.readMaterialHistory
-                : undefined,
+              acceptsContinuationMaterial:
+                turn === 'continuation' && !special && !outgoing.purpose,
+              reader:
+                visibility.human || turn === 'continuation'
+                  ? options.readMaterialHistory
+                  : undefined,
               join,
               signal: input.signal,
             });
@@ -2463,7 +2513,10 @@ export function installAccountEmployeeToolGuard(
         liveEvents ? session : undefined,
       );
     const filterDerivedHistory = Boolean(
-      special || turn === 'mixed' || vocationalReturn,
+      special ||
+      turn === 'mixed' ||
+      turn === 'continuation' ||
+      vocationalReturn,
     );
     const protectedHistory =
       strip &&
@@ -2485,10 +2538,14 @@ export function installAccountEmployeeToolGuard(
               undefined,
               vocationalReturn ? 'Error: ' + unavailable : undefined,
               liveEvents ? session : undefined,
+              {
+                continuation: turn === 'continuation',
+              },
             )
           : undefined,
         allowsVocational,
         returnReplies,
+        turn === 'continuation',
       );
     }
     function completeRequest(

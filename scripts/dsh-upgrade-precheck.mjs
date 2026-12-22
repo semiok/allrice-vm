@@ -143,6 +143,8 @@ const upgradeDisabled = new Map([
   ['remote-connection', '@deepseek-ai/dsh-client-remote-connection'],
   ['shared-texture', '@deepseek-ai/dsh-shared-texture'],
   ['mcp-manager', '@deepseek-ai/dsh-mcp-manager'],
+  ['tool-agent-team', '@deepseek-ai/dsh-tool-agent-team'],
+  ['ui-agent-team', '@deepseek-ai/dsh-client-ui-agent-team'],
   ['tool-plugin-manager', '@deepseek-ai/dsh-plugin-manager/tools'],
   ['action-cards', '@deepseek-ai/dsh-action-cards'],
   ['client-ui-action-cards', '@deepseek-ai/dsh-client-ui-action-cards'],
@@ -1432,7 +1434,7 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
     currentPatch,
     new Map(
       [...upgradeDisabled]
-        // RC.4 requires all 19 rows, even when a native default is off.
+        // RC.4 requires these rows even when a native default is off.
         .filter(
           ([id]) =>
             current.version === '0.3.0-rc.4' || nativeUpgradeRows.has(id),

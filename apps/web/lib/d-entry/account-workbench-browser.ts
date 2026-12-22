@@ -1676,7 +1676,7 @@ export function createAccountWorkbenchBrowser(
     if (signal.aborted || hostRoot !== root || pendingAddress?.root !== root)
       return;
     const url = draftAddress(root.target);
-    if (url.pathname !== '/chatflow/4.0/account') return;
+    if (url.pathname !== '/') return;
     if (url.href !== location.href) history.pushState(history.state, '', url);
     pendingAddress = {
       ...pendingAddress,
@@ -1718,7 +1718,7 @@ export function createAccountWorkbenchBrowser(
       Object.fromEntries(url.searchParams),
     );
     if (
-      url.pathname !== '/chatflow/4.0/account' ||
+      url.pathname !== '/' ||
       !parsed.success ||
       url.searchParams.size !== new Set(url.searchParams.keys()).size ||
       !sameSelection(parsed.data, root.target)
@@ -2060,12 +2060,12 @@ export function createAccountWorkbenchBrowser(
     });
     if (result === 'failed') query.set('openError', 'failed');
     if (result === 'ready' && !selection.threadId) query.set('mode', 'draft');
-    const path = result === 'ready' ? '/chatflow/4.0/account' : '/chatflow/4.0';
+    if (result === 'changed' && selection.threadId) query.set('prepare', '1');
     if (handoffWrite) await handoffWrite;
     if (signal.aborted) return;
     cancel();
     if (typeof location.replace === 'function')
-      location.replace(new URL(path + '?' + query, location.href).href);
+      location.replace(new URL('/?' + query, location.href).href);
   }
 
   function renewAccount() {

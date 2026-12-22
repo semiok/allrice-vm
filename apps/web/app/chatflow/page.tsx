@@ -1,5 +1,9 @@
 import { redirect } from 'next/navigation';
 import { UuidSchema, encodeReferenceShortId } from '@allrice/contracts';
+import {
+  stripLegacyWorkbenchSelectors,
+  parseAccountEntryQuery,
+} from '../../lib/d-entry/account-workbench-http';
 
 export const dynamic = 'force-dynamic';
 
@@ -27,9 +31,22 @@ export default async function ChatFlowPage({
   ) {
     redirect(`/r/${encodeReferenceShortId(referenceRevision)}?download=1`);
   }
+  const destination = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    for (const item of Array.isArray(value)
+      ? value
+      : value === undefined
+        ? []
+        : [value])
+      destination.append(key, item);
+  }
+  const canonical = stripLegacyWorkbenchSelectors(destination);
+  if (parseAccountEntryQuery(canonical))
+    redirect(canonical.size ? '/?' + canonical : '/');
+  // Bookmarks from the legacy chat only selected the workspace on this entry.
   redirect(
     workspaceId && query.organizationId === undefined
-      ? '/chatflow/4.0?' + new URLSearchParams({ workspaceId })
-      : '/chatflow/4.0',
+      ? '/?' + new URLSearchParams({ workspaceId })
+      : '/',
   );
 }

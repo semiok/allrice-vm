@@ -1,3 +1,4 @@
+import { accountNativePromptRequestId } from '../native-inbox-facts.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import type { DEntryEmployeeSessionBinding as Binding } from '@allrice/contracts';
@@ -13,6 +14,7 @@ import {
   type AccountPickerReceipt,
 } from './model-wire.js';
 import { isNativeTurnAdvisory } from './tool-disclosure.js';
+import { isNativeContinuationInput } from './session-binding-wire.js';
 import {
   accountTurnBindingPending,
   accountTurnContextReceipts,
@@ -161,10 +163,12 @@ export async function readAccountTurnClaimBinding(
   throw Error(unavailable);
 }
 
-function isManagedOccurrence({ source }: NativeInput) {
+function isManagedOccurrence(message: NativeInput) {
+  const { source } = message;
   return (
-    source.kind === 'user' &&
+    (source.kind === 'user' || isNativeContinuationInput(message)) &&
     'rpcId' in source &&
+    'principal' in source &&
     source.principal?.kind === 'allrice-d-entry' &&
     'managedTurn' in source.principal &&
     source.principal.managedTurn === 2
@@ -177,9 +181,11 @@ function matchesOccurrence(
 ) {
   const { source } = message;
   return (
-    source.kind === 'user' &&
-    'rpcId' in source &&
-    source.rpcId === candidate.locator.requestId &&
+    (candidate.locator.continuation
+      ? isNativeContinuationInput(message)
+      : source.kind === 'user') &&
+    accountNativePromptRequestId(source) === candidate.locator.requestId &&
+    'principal' in source &&
     source.principal?.kind === 'allrice-d-entry' &&
     'scopeId' in source.principal &&
     source.principal.scopeId === candidate.locator.scopeId &&

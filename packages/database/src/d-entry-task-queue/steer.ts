@@ -463,7 +463,7 @@ export function createSteerMethods(
               no_acceptance_retryable=null,
               no_acceptance_receipt=null,
               checkpoint=null,
-              input=(input - ${steerAttemptKey}) || ${tx.json(patch)}::jsonb,
+              input=(input - ${steerAttemptKey} - 'requeuedPromptRequestId') || ${tx.json(patch)}::jsonb,
               updated_at=clock_timestamp()
           where id=${queued.id}`;
         await stageDEntryTaskWake(tx, {

@@ -17,6 +17,8 @@ import {
   accountDirectorySchema,
   accountFramePrefix,
   accountFrameSchema,
+  isAccountAccessRestorationBatch,
+  isAccountAccessRevocationBatch,
   accountMuxSeatStream,
   accountMuxStreamLimit,
   accountPortalDeadlineHeader,
@@ -51,6 +53,7 @@ import {
   DEntryAccountPublicationSchema,
   DEntryAccountPublicationSourceDenied,
   DEntryAccountPublicationStale,
+  DEntryAccountPublicationUnavailable,
   publishDEntryAccountOutput,
   publishDEntryAccountSocketOutput,
 } from '@allrice/database';
@@ -79,6 +82,112 @@ const sharedAccountStreams = new Set([
 // Small terminal bursts must fit while the downstream is ahead by one write.
 const accountDownlinkMaxQueuedFrames = 512;
 const accountDownlinkMaxQueuedBytes = 16 * 1024 * 1024;
+
+function accountAccessFailureCloseCode(error) {
+  if (
+    !(error instanceof DataAccessError) ||
+    error instanceof DEntryA2WriteFrozenError ||
+    error instanceof DEntryAccountPublicationSourceDenied
+  )
+    return;
+  if (error.code === 'authentication_required') return 4401;
+  if (error.code === 'authorization_denied' || error.code === 'not_found')
+    return 4403;
+}
+
+function readAccountAccessBatch(frame) {
+  const restoration = frame.accessRestorationBatches !== undefined;
+  const batches = restoration
+    ? frame.accessRestorationBatches
+    : frame.frameBatches;
+  if (batches === undefined) return;
+  const { streamId, proof } = frame;
+  if (
+    (restoration && frame.frameBatches !== undefined) ||
+    frame.frame !== undefined ||
+    frame.frames !== undefined ||
+    frame.pin !== undefined ||
+    frame.type !== undefined ||
+    typeof streamId !== 'string' ||
+    !streamId ||
+    streamId.length > 256 ||
+    !Array.isArray(batches) ||
+    batches.length < 2 ||
+    batches.some(
+      (batch) =>
+        !Array.isArray(batch) ||
+        !batch.length ||
+        batch.length > 64 ||
+        batch.some((value) => typeof value !== 'string'),
+    ) ||
+    !Array.isArray(proof?.sources) ||
+    proof.modelDisclosure !== undefined ||
+    proof.delegation !== undefined ||
+    proof.delegationTeam !== undefined
+  )
+    throw Error('D_ENTRY_PUBLICATION_SCOPE');
+  const values = batches.flat();
+  if (
+    !(restoration
+      ? isAccountAccessRestorationBatch(values, streamId, proof.sources)
+      : !proof.sources.length &&
+        isAccountAccessRevocationBatch(values, streamId))
+  )
+    throw Error('D_ENTRY_PUBLICATION_SCOPE');
+  return values;
+}
+
+function accountAccessItemKind(item) {
+  if (item?.type !== 'item') return;
+  const { value } = item;
+  if (
+    value?.type === 'baseline' &&
+    value.owner === false &&
+    Array.isArray(value.grants)
+  )
+    return 'opening';
+  const resource =
+    value?.type === 'upsert'
+      ? value.grant?.resource
+      : value?.type === 'remove'
+        ? value.resource
+        : undefined;
+  if (resource?.kind === 'global' || resource?.kind === 'session')
+    return 'delta';
+}
+
+function readAccountAccessDelivery(frame, firstItem) {
+  const batch = readAccountAccessBatch(frame);
+  if (batch) return { streamId: frame.streamId, batch, opening: false };
+  const kind = accountAccessItemKind(firstItem);
+  if (!kind) return;
+  const { streamId } = firstItem;
+  const opening = kind === 'opening';
+  const frames = frame.frames;
+  if (
+    typeof streamId !== 'string' ||
+    !streamId ||
+    streamId.length > 256 ||
+    frame.pin !== undefined ||
+    frame.type !== undefined ||
+    (frames === undefined
+      ? frame.streamId !== undefined || typeof frame.frame !== 'string'
+      : frame.frame !== undefined ||
+        frame.streamId !== streamId ||
+        !Array.isArray(frames) ||
+        frames.length > 64 ||
+        (opening && frames.length !== 1) ||
+        frames.slice(1).some((value) => {
+          const item = parseRemoteStreamServerMessage(value);
+          return (
+            item.streamId !== streamId ||
+            accountAccessItemKind(item) !== 'delta'
+          );
+        }))
+  )
+    throw Error('D_ENTRY_PUBLICATION_SCOPE');
+  return { streamId, opening };
+}
 
 const navigationRelays = new Map();
 
@@ -594,7 +703,7 @@ export function createDEntryNativeGateway({
             abort.signal,
             publicationStop.signal,
           ]);
-          const publishSocket = (proof, enqueue, streamTerminal) =>
+          const publishSocket = (proof, enqueue, streamTerminal, options) =>
             publishDEntryAccountSocketOutput(
               publish,
               proof,
@@ -602,6 +711,7 @@ export function createDEntryNativeGateway({
               publicationSignal,
               enqueue,
               streamTerminal,
+              options,
             );
           // Subscribe before Worker Upgrade can deliver its first frame.
           // History SQL checks must leave follow and revocation controls free.
@@ -611,13 +721,15 @@ export function createDEntryNativeGateway({
           const streamDeliveries = new Map();
           const streamBacklog = new Map();
           const browserWrites = new Set();
+          let seatAnnouncementPending = false;
           function offerReadyClaims() {
             if (
               !peer ||
-              abort.signal.aborted ||
+              publicationSignal.aborted ||
               accountCloseCode !== 1000 ||
               peer.readyState !== WebSocket.OPEN ||
               worker.readyState !== WebSocket.OPEN ||
+              seatAnnouncementPending ||
               browserWrites.size
             )
               return;
@@ -648,6 +760,9 @@ export function createDEntryNativeGateway({
             });
           let queuedFrames = 0;
           let queuedBytes = 0;
+          const sharedStreams = new Map();
+          const cancelledAccessStreams = new Map();
+          let managedSeats = false;
           const closeAccountFrames = () => accountFrames.emit('close');
           const receiveAccountFrame = (message, binary) => {
             if (abort.signal.aborted) return;
@@ -722,6 +837,92 @@ export function createDEntryNativeGateway({
                 accountFrames.emit('error', error);
               return;
             }
+            let frame;
+            let streamId;
+            let access;
+            if (publicationPeer && !binary && !revoked) {
+              try {
+                frame = JSON.parse(message.toString());
+                streamId =
+                  frame.pin?.streamId ??
+                  frame.streamId ??
+                  frame.frame?.streamId;
+                let firstItem;
+                const firstFrame = frame.frame ?? frame.frames?.[0];
+                if (
+                  typeof firstFrame === 'string' &&
+                  firstFrame.startsWith('{')
+                ) {
+                  try {
+                    firstItem = JSON.parse(firstFrame);
+                  } catch {
+                    /* Opaque payload. */
+                  }
+                }
+                streamId ??= firstItem?.streamId;
+                // An announcement from the bound Worker can require waiting
+                // for a seat receipt before its browser publication completes.
+                if (
+                  !managedSeats &&
+                  frame.peer === publicationPeer &&
+                  typeof frame.frame === 'string' &&
+                  firstItem?.streamId === accountMuxSeatStream &&
+                  firstItem.type === 'item' &&
+                  firstItem.value?.type === 'mux-seats' &&
+                  firstItem.value.limit === accountMuxStreamLimit &&
+                  frame.proof?.sources?.length === 0
+                ) {
+                  managedSeats = true;
+                  seatAnnouncementPending = true;
+                  for (const retired of cancelledAccessStreams.values())
+                    retired.awaitingRelease = true;
+                }
+                const generation = sharedStreams.get(streamId);
+                const cancelled = cancelledAccessStreams.get(streamId);
+                const terminal =
+                  (firstItem?.type === 'error' || firstItem?.type === 'end') &&
+                  (generation?.endpoint === 'remoteAccess/follow' || cancelled);
+                if (
+                  terminal &&
+                  frame.frames !== undefined &&
+                  (!Array.isArray(frame.frames) ||
+                    frame.frames.length !== 1 ||
+                    frame.frame !== undefined)
+                )
+                  throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                const permission =
+                  readAccountAccessDelivery(frame, firstItem) ??
+                  (terminal
+                    ? { streamId: firstItem.streamId, terminal: true }
+                    : undefined);
+                if (permission) {
+                  if (permission.streamId !== streamId)
+                    throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                  if (generation?.reopening) return;
+                  if (!generation && cancelled) {
+                    if (permission.opening) cancelled.opening = true;
+                    if (cancelled.opening || permission.terminal) return;
+                  }
+                  if (
+                    generation?.endpoint !== 'remoteAccess/follow' ||
+                    (permission.opening && generation.accessOpening)
+                  )
+                    throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                  access = { ...permission, generation };
+                  if (permission.opening) generation.accessOpening = true;
+                }
+              } catch (error) {
+                if (accountFrames.listenerCount('error'))
+                  accountFrames.emit('error', error);
+                return;
+              }
+              if (
+                typeof streamId !== 'string' ||
+                !streamId ||
+                streamId.length > 256
+              )
+                streamId = undefined;
+            }
             if (
               queuedFrames >= accountDownlinkMaxQueuedFrames ||
               (queuedFrames &&
@@ -733,43 +934,11 @@ export function createDEntryNativeGateway({
               );
               return;
             }
-            let frame;
-            let streamId;
-            if (publicationPeer && !binary && !revoked) {
-              try {
-                frame = JSON.parse(message.toString());
-                streamId =
-                  frame.pin?.streamId ??
-                  frame.streamId ??
-                  frame.frame?.streamId;
-              } catch (error) {
-                if (accountFrames.listenerCount('error'))
-                  accountFrames.emit('error', error);
-                return;
-              }
-              if (
-                !streamId &&
-                typeof frame.frame === 'string' &&
-                frame.frame.startsWith('{')
-              ) {
-                try {
-                  streamId = JSON.parse(frame.frame)?.streamId;
-                } catch {
-                  /* Opaque payload. */
-                }
-              }
-              if (
-                typeof streamId !== 'string' ||
-                !streamId ||
-                streamId.length > 256
-              )
-                streamId = undefined;
-              if (streamId)
-                streamBacklog.set(
-                  streamId,
-                  (streamBacklog.get(streamId) ?? 0) + 1,
-                );
-            }
+            if (streamId)
+              streamBacklog.set(
+                streamId,
+                (streamBacklog.get(streamId) ?? 0) + 1,
+              );
             queuedFrames++;
             queuedBytes += message.length;
             accountFrames.emit(
@@ -779,6 +948,7 @@ export function createDEntryNativeGateway({
               frame,
               streamId,
               revoked,
+              access,
             );
           };
           if (accountFrames) {
@@ -976,8 +1146,6 @@ export function createDEntryNativeGateway({
               if (account) ping(peer);
             }
             const deniedStreams = new Set();
-            const sharedStreams = new Map();
-            let managedSeats = false;
             let publishedDirectory;
             const cancelStream = (streamId) => {
               if (worker.readyState === WebSocket.OPEN)
@@ -992,6 +1160,17 @@ export function createDEntryNativeGateway({
                 deniedStreams.delete(deniedStreams.values().next().value);
               deniedStreams.add(streamId);
             }
+            function retireAccessStream(streamId, stream) {
+              if (stream?.endpoint !== 'remoteAccess/follow') return;
+              if (cancelledAccessStreams.size >= accountDownlinkMaxQueuedFrames)
+                cancelledAccessStreams.delete(
+                  cancelledAccessStreams.keys().next().value,
+                );
+              cancelledAccessStreams.set(streamId, {
+                opening: stream.accessOpening || stream.reopening,
+                awaitingRelease: managedSeats,
+              });
+            }
             function trackSharedStream(message) {
               try {
                 const frame = parseRemoteStreamClientMessage(
@@ -1002,16 +1181,34 @@ export function createDEntryNativeGateway({
                   if (
                     sharedStreams.size < accountMuxStreamLimit &&
                     sharedAccountStreams.has(frame.endpoint)
-                  )
+                  ) {
+                    const reopening =
+                      frame.endpoint === 'remoteAccess/follow' &&
+                      managedSeats &&
+                      cancelledAccessStreams.get(frame.streamId)
+                        ?.awaitingRelease === true;
                     sharedStreams.set(frame.streamId, {
                       open: message,
                       endpoint: frame.endpoint,
                       opened: false,
-                      reopening: false,
+                      accessOpening: false,
+                      accessOpened: false,
+                      reopening,
                       retried: false,
                     });
-                } else if (frame.type === 'cancel')
+                    if (reopening) {
+                      denyStream(frame.streamId);
+                      return false;
+                    }
+                    cancelledAccessStreams.delete(frame.streamId);
+                  }
+                } else if (frame.type === 'cancel') {
+                  retireAccessStream(
+                    frame.streamId,
+                    sharedStreams.get(frame.streamId),
+                  );
                   sharedStreams.delete(frame.streamId);
+                }
               } catch {
                 // Worker still owns validation of uplink frames.
               }
@@ -1097,6 +1294,8 @@ export function createDEntryNativeGateway({
               const { streamId } = frame;
               if (deniedStreams.has(streamId)) return;
               denyStream(streamId);
+              const retired = sharedStreams.get(streamId);
+              retireAccessStream(streamId, retired);
               sharedStreams.delete(streamId);
               if (cancelWorker) cancelStream(streamId);
               // The terminal receipt contains no source bytes. It still
@@ -1114,6 +1313,11 @@ export function createDEntryNativeGateway({
                     accountCloseCode !== 1000
                   )
                     throw Error('D_ENTRY_PUBLICATION_CLOSED');
+                  if (
+                    retired?.endpoint === 'remoteAccess/follow' &&
+                    sharedStreams.has(streamId)
+                  )
+                    return;
                   sent = send(JSON.stringify(frame));
                   void sent.catch(() => {});
                 },
@@ -1136,6 +1340,7 @@ export function createDEntryNativeGateway({
                 binary,
                 deliveredFrame,
                 frameLog,
+                access,
               ] of frames) {
                 // A typed account close retires the remaining downlink. Any
                 // frame already handed off can finish, but queued frames must
@@ -1175,8 +1380,12 @@ export function createDEntryNativeGateway({
                   !publicationPeer ||
                   isAccountRevocation(message, binary)
                 ) {
-                  if (to === worker && publicationPeer)
-                    trackSharedStream(message);
+                  if (
+                    to === worker &&
+                    publicationPeer &&
+                    trackSharedStream(message) === false
+                  )
+                    continue;
                   await send(message);
                   continue;
                 }
@@ -1195,6 +1404,19 @@ export function createDEntryNativeGateway({
                     (proof.portalExpiresAt === undefined
                       ? undefined
                       : String(proof.portalExpiresAt))
+                )
+                  throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                const currentAccess = () =>
+                  !access ||
+                  (sharedStreams.get(access.streamId) === access.generation &&
+                    !access.generation.reopening &&
+                    !deniedStreams.has(access.streamId));
+                if (!currentAccess()) continue;
+                if (
+                  access &&
+                  !access.opening &&
+                  !access.terminal &&
+                  !access.generation.accessOpened
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
                 if (delivered.type === 'follow-publication-terminal') {
@@ -1228,35 +1450,36 @@ export function createDEntryNativeGateway({
                   await finishStream(terminal, proof, send, false);
                   continue;
                 }
-                const streamId =
-                  delivered.streamId === undefined
-                    ? undefined
-                    : typeof delivered.streamId === 'string' &&
-                        delivered.streamId.length > 0 &&
-                        delivered.streamId.length <= 256 &&
-                        Array.isArray(delivered.frames)
-                      ? delivered.streamId
-                      : null;
-                const batchFrames =
-                  delivered.frame === undefined &&
-                  Array.isArray(delivered.frames) &&
-                  delivered.frames.length > 0 &&
-                  delivered.frames.length <= 64 &&
-                  delivered.frames.every(
-                    (item) =>
-                      typeof item === 'string' &&
-                      !item.startsWith(accountFramePrefix),
-                  )
-                    ? delivered.frames
-                    : undefined;
+                const streamId = access?.batch
+                  ? access.streamId
+                  : delivered.streamId;
+                const batchFrames = access?.batch ?? delivered.frames;
                 const singleFrame =
                   typeof delivered.frame === 'string' &&
-                  delivered.frames === undefined
+                  batchFrames === undefined
                     ? delivered.frame
                     : undefined;
                 if (
-                  streamId === null ||
-                  (singleFrame === undefined && !batchFrames)
+                  (streamId !== undefined &&
+                    (typeof streamId !== 'string' ||
+                      !streamId ||
+                      streamId.length > 256 ||
+                      !Array.isArray(batchFrames))) ||
+                  (singleFrame === undefined &&
+                    (delivered.frame !== undefined ||
+                      !Array.isArray(batchFrames) ||
+                      !batchFrames.length ||
+                      (!access?.batch &&
+                        (batchFrames.length > 64 ||
+                          batchFrames.some(
+                            (value) =>
+                              typeof value !== 'string' ||
+                              value.startsWith(accountFramePrefix),
+                          ))))) ||
+                  (access?.batch &&
+                    (proof.modelDisclosure ||
+                      proof.delegation ||
+                      proof.delegationTeam))
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
                 frameLog.phase = 'publication';
@@ -1328,7 +1551,7 @@ export function createDEntryNativeGateway({
                   pinnedStreamId ?? streamId ?? frameLog.streamId;
                 const shared = sharedStreams.get(isolatedStreamId);
                 const streamFrames =
-                  shared || streamId
+                  !access?.batch && (shared || streamId)
                     ? values.map((value) =>
                         parseRemoteStreamServerMessage(value),
                       )
@@ -1347,9 +1570,6 @@ export function createDEntryNativeGateway({
                 const control = !proof.sources.length
                   ? frameLog.seatControl
                   : undefined;
-                const reopening =
-                  control?.type === 'stream-released' &&
-                  sharedStreams.get(control.streamId);
                 if (isolatedStreamId && deniedStreams.has(isolatedStreamId))
                   continue;
                 // Legacy single-frame terminals can still be queued behind a
@@ -1376,6 +1596,7 @@ export function createDEntryNativeGateway({
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
                 const enqueue = (modelVisibility) => {
+                  if (!currentAccess()) return;
                   publicationSignal.throwIfAborted();
                   if (
                     peer.readyState !== WebSocket.OPEN ||
@@ -1384,12 +1605,19 @@ export function createDEntryNativeGateway({
                     throw Error('D_ENTRY_PUBLICATION_CLOSED');
                   if (globalThis.performance.now() >= deadline)
                     throw new FollowPinExpired();
-                  if (
-                    reopening?.reopening &&
-                    sharedStreams.get(control.streamId) === reopening
-                  ) {
+                  const releasing = control?.type === 'stream-released';
+                  const reopening =
+                    releasing && sharedStreams.get(control.streamId);
+                  if (releasing) {
+                    const cancelled = cancelledAccessStreams.get(
+                      control.streamId,
+                    );
+                    if (cancelled) cancelled.awaitingRelease = false;
+                  }
+                  if (reopening?.reopening) {
                     reopening.reopening = false;
                     deniedStreams.delete(control.streamId);
+                    cancelledAccessStreams.delete(control.streamId);
                     // The protected seat acknowledgement proves the previous
                     // Worker stream ended. Keep the browser's logical seat.
                     sent = new Promise((resolve, reject) =>
@@ -1410,6 +1638,9 @@ export function createDEntryNativeGateway({
                     );
                     sent = send(JSON.stringify({ ...item, value }));
                   } else sent = Promise.all(values.map(send));
+                  // A browser can receive this baseline and cancel its stream
+                  // before the publication transaction returns.
+                  if (access?.opening) access.generation.accessOpened = true;
                   void sent.catch(() => {});
                 };
                 try {
@@ -1435,8 +1666,16 @@ export function createDEntryNativeGateway({
                         throw error;
                       },
                     );
-                  } else await publishSocket(proof, enqueue);
+                  } else
+                    await publishSocket(
+                      proof,
+                      enqueue,
+                      undefined,
+                      access && { isolate: true },
+                    );
                 } catch (error) {
+                  if (accountAccessFailureCloseCode(error)) throw error;
+                  if (sent === undefined && !currentAccess()) continue;
                   const sourceLost =
                     error instanceof DEntryAccountPublicationSourceDenied ||
                     error instanceof DEntryA2WriteFrozenError;
@@ -1446,6 +1685,8 @@ export function createDEntryNativeGateway({
                   const temporary =
                     error instanceof FollowPinExpired ||
                     error instanceof DEntryAccountHostLeaseBusy ||
+                    (access &&
+                      error instanceof DEntryAccountPublicationUnavailable) ||
                     (observationStale && proof.sources.length > 0);
                   if (
                     sent === undefined &&
@@ -1507,6 +1748,7 @@ export function createDEntryNativeGateway({
                       send,
                     );
                   }
+                  if (!currentAccess()) continue;
                   if (shared?.endpoint === '$events' && shared.opened) {
                     // The event consumer lives as long as the carrier.
                     continue;
@@ -1517,8 +1759,18 @@ export function createDEntryNativeGateway({
                     managedSeats &&
                     !shared.retried
                   ) {
-                    shared.reopening = true;
-                    shared.retried = true;
+                    const next =
+                      shared.endpoint === 'remoteAccess/follow'
+                        ? {
+                            ...shared,
+                            accessOpening: false,
+                            accessOpened: false,
+                          }
+                        : shared;
+                    next.reopening = true;
+                    next.retried = true;
+                    retireAccessStream(isolatedStreamId, shared);
+                    sharedStreams.set(isolatedStreamId, next);
                     denyStream(isolatedStreamId);
                     cancelStream(isolatedStreamId);
                     continue;
@@ -1544,13 +1796,9 @@ export function createDEntryNativeGateway({
                   );
                   continue;
                 }
+                if (sent === undefined && !currentAccess()) continue;
                 frameLog.phase = 'browser-send';
                 await sent;
-                if (
-                  control?.type === 'mux-seats' &&
-                  control.limit === accountMuxStreamLimit
-                )
-                  managedSeats = true;
                 if (
                   accountFrame?.type === 'directory' &&
                   (!publishedDirectory ||
@@ -1561,13 +1809,17 @@ export function createDEntryNativeGateway({
                 if (shared && streamFrames) {
                   for (const item of streamFrames) {
                     if (item.type === 'item') shared.opened = true;
-                    else sharedStreams.delete(isolatedStreamId);
+                    else if (sharedStreams.get(isolatedStreamId) === shared) {
+                      retireAccessStream(isolatedStreamId, shared);
+                      sharedStreams.delete(isolatedStreamId);
+                    }
                   }
                 }
               }
             };
             async function forwardAccount() {
               let historyDelivery;
+              let seatAnnouncementDelivery;
               let failure;
               const delivering = new Set();
               function failed(error, log) {
@@ -1585,6 +1837,7 @@ export function createDEntryNativeGateway({
                   frame,
                   streamId,
                   revoked,
+                  access,
                 ] of accountDownlink) {
                   const log = newFrameLog(streamId);
                   if (log.seatReceipt && typeof frame?.frame === 'string') {
@@ -1595,6 +1848,10 @@ export function createDEntryNativeGateway({
                     log.seatControl?.type === 'stream-released'
                       ? streamDeliveries.get(log.seatControl.streamId)
                       : undefined;
+                  const firstSeatAnnouncement =
+                    !seatAnnouncementDelivery &&
+                    log.seatControl?.type === 'mux-seats' &&
+                    log.seatControl.limit === accountMuxStreamLimit;
                   const live = Boolean(
                     frame?.pin || frame?.type === 'follow-publication-terminal',
                   );
@@ -1603,6 +1860,9 @@ export function createDEntryNativeGateway({
                   const delivery = Promise.all([
                     previous,
                     history && historyDelivery,
+                    // The browser selects legacy seat handling if a stream
+                    // delivers data before the first seat announcement.
+                    live && seatAnnouncementDelivery,
                     // Drain any older pinned writes for this logical stream
                     // before acknowledging a release or reopening its seat.
                     released,
@@ -1611,7 +1871,10 @@ export function createDEntryNativeGateway({
                       queuedFrames--;
                       queuedBytes -= message.length;
                       if (failure) return;
-                      await forward([[message, binary, frame, log]], peer);
+                      await forward(
+                        [[message, binary, frame, log, access]],
+                        peer,
+                      );
                     })
                     .catch((error) => {
                       // Allow a typed revocation to drain when a pending
@@ -1633,10 +1896,14 @@ export function createDEntryNativeGateway({
                         if (streamDeliveries.get(streamId) === delivery)
                           streamDeliveries.delete(streamId);
                       }
+                      if (firstSeatAnnouncement)
+                        seatAnnouncementPending = false;
                       offerReadyClaims();
                     });
                   delivering.add(delivery);
                   if (history) historyDelivery = delivery;
+                  if (firstSeatAnnouncement)
+                    seatAnnouncementDelivery = delivery;
                   if (streamId) streamDeliveries.set(streamId, delivery);
                 }
               } catch (error) {
@@ -1678,18 +1945,10 @@ export function createDEntryNativeGateway({
                   }
                   noteClose('downlink');
                   noteDownlinkFailure(error, false);
-                  const denied =
-                    error instanceof DataAccessError &&
-                    !(error instanceof DEntryA2WriteFrozenError) &&
-                    !(error instanceof DEntryAccountPublicationSourceDenied) &&
-                    (error.code === 'authorization_denied' ||
-                      error.code === 'not_found');
-                  const expired =
-                    error instanceof DataAccessError &&
-                    error.code === 'authentication_required';
-                  if (accountCloseCode === 4403 || denied)
+                  const accessClose = accountAccessFailureCloseCode(error);
+                  if (accountCloseCode === 4403 || accessClose === 4403)
                     closeAccountPeer(4403);
-                  else if (accountCloseCode === 4401 || expired)
+                  else if (accountCloseCode === 4401 || accessClose === 4401)
                     closeAccountPeer(4401);
                   else if (accountCloseCode === 1012) closeAccountPeer(1012);
                   else closeAccountPeer(1011);

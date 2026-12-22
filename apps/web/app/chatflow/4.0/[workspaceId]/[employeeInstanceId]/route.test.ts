@@ -128,7 +128,7 @@ it('returns through the unified portal login to the exact entry and opens the au
   expect(reads.policy).toHaveBeenCalledTimes(1);
   expect(response.status).toBe(307);
   expect(response.headers.get('location')).toBe(
-    `/chatflow/4.0?${new URLSearchParams(selection)}`,
+    `/?${new URLSearchParams(selection)}`,
   );
   expect(response.headers.get('cache-control')).toBe('private, no-store');
 });
