@@ -83,6 +83,18 @@ const sharedAccountStreams = new Set([
 const accountDownlinkMaxQueuedFrames = 512;
 const accountDownlinkMaxQueuedBytes = 16 * 1024 * 1024;
 
+function accountAccessFailureCloseCode(error) {
+  if (
+    !(error instanceof DataAccessError) ||
+    error instanceof DEntryA2WriteFrozenError ||
+    error instanceof DEntryAccountPublicationSourceDenied
+  )
+    return;
+  if (error.code === 'authentication_required') return 4401;
+  if (error.code === 'authorization_denied' || error.code === 'not_found')
+    return 4403;
+}
+
 function readAccountAccessBatch(frame) {
   const restoration = frame.accessRestorationBatches !== undefined;
   const batches = restoration
@@ -849,19 +861,31 @@ export function createDEntryNativeGateway({
                 // An announcement from the bound Worker can require waiting
                 // for a seat receipt before its browser publication completes.
                 if (
+                  !managedSeats &&
                   frame.peer === publicationPeer &&
                   firstItem?.streamId === accountMuxSeatStream &&
                   firstItem.type === 'item' &&
                   firstItem.value?.type === 'mux-seats' &&
                   firstItem.value.limit === accountMuxStreamLimit &&
                   frame.proof?.sources?.length === 0
-                )
+                ) {
                   managedSeats = true;
+                  for (const retired of cancelledAccessStreams.values())
+                    retired.awaitingRelease = true;
+                }
                 const generation = sharedStreams.get(streamId);
                 const cancelled = cancelledAccessStreams.get(streamId);
                 const terminal =
                   (firstItem?.type === 'error' || firstItem?.type === 'end') &&
                   (generation?.endpoint === 'remoteAccess/follow' || cancelled);
+                if (
+                  terminal &&
+                  frame.frames !== undefined &&
+                  (!Array.isArray(frame.frames) ||
+                    frame.frames.length !== 1 ||
+                    frame.frame !== undefined)
+                )
+                  throw Error('D_ENTRY_PUBLICATION_SCOPE');
                 const permission =
                   readAccountAccessDelivery(frame, firstItem) ??
                   (terminal
@@ -1646,6 +1670,7 @@ export function createDEntryNativeGateway({
                       access && { isolate: true },
                     );
                 } catch (error) {
+                  if (accountAccessFailureCloseCode(error)) throw error;
                   if (sent === undefined && !currentAccess()) continue;
                   const sourceLost =
                     error instanceof DEntryAccountPublicationSourceDenied ||
@@ -1790,6 +1815,7 @@ export function createDEntryNativeGateway({
             };
             async function forwardAccount() {
               let historyDelivery;
+              let seatAnnouncementDelivery;
               let failure;
               const delivering = new Set();
               function failed(error, log) {
@@ -1818,14 +1844,16 @@ export function createDEntryNativeGateway({
                     log.seatControl?.type === 'stream-released'
                       ? streamDeliveries.get(log.seatControl.streamId)
                       : undefined;
-                  const live = Boolean(
-                    frame?.pin || frame?.type === 'follow-publication-terminal',
-                  );
-                  const history = !live && !revoked;
+                  const terminal =
+                    frame?.type === 'follow-publication-terminal';
+                  const history = !frame?.pin && !terminal && !revoked;
                   const previous = streamId && streamDeliveries.get(streamId);
                   const delivery = Promise.all([
                     previous,
                     history && historyDelivery,
+                    // Before seeing the seat announcement, the browser can
+                    // treat an opening failure as a reason to reconnect.
+                    terminal && seatAnnouncementDelivery,
                     // Drain any older pinned writes for this logical stream
                     // before acknowledging a release or reopening its seat.
                     released,
@@ -1863,6 +1891,11 @@ export function createDEntryNativeGateway({
                     });
                   delivering.add(delivery);
                   if (history) historyDelivery = delivery;
+                  if (
+                    log.seatControl?.type === 'mux-seats' &&
+                    log.seatControl.limit === accountMuxStreamLimit
+                  )
+                    seatAnnouncementDelivery ??= delivery;
                   if (streamId) streamDeliveries.set(streamId, delivery);
                 }
               } catch (error) {
@@ -1904,18 +1937,10 @@ export function createDEntryNativeGateway({
                   }
                   noteClose('downlink');
                   noteDownlinkFailure(error, false);
-                  const denied =
-                    error instanceof DataAccessError &&
-                    !(error instanceof DEntryA2WriteFrozenError) &&
-                    !(error instanceof DEntryAccountPublicationSourceDenied) &&
-                    (error.code === 'authorization_denied' ||
-                      error.code === 'not_found');
-                  const expired =
-                    error instanceof DataAccessError &&
-                    error.code === 'authentication_required';
-                  if (accountCloseCode === 4403 || denied)
+                  const accessClose = accountAccessFailureCloseCode(error);
+                  if (accountCloseCode === 4403 || accessClose === 4403)
                     closeAccountPeer(4403);
-                  else if (accountCloseCode === 4401 || expired)
+                  else if (accountCloseCode === 4401 || accessClose === 4401)
                     closeAccountPeer(4401);
                   else if (accountCloseCode === 1012) closeAccountPeer(1012);
                   else closeAccountPeer(1011);

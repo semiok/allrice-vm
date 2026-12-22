@@ -1436,7 +1436,12 @@ async function openAccountMuxFixture() {
 }
 
 async function openProductionAccountMuxFixture() {
-  const f = await fixture();
+  const upstream = deferred();
+  const f = await fixture((url, options) => {
+    const socket = new WebSocket(url, options);
+    upstream.resolve(socket);
+    return socket;
+  });
   const { personId, organizationId, workspaceId } = f.worker.identity;
   const scope = { accountId: randomUUID(), organizationId, workspaceId };
   const host = {
@@ -1531,7 +1536,13 @@ async function openProductionAccountMuxFixture() {
       streamId: message.streamId,
     });
   }
-  return { ...f, browser, port, sendUplink };
+  async function drainWorkerFrames() {
+    const socket = await upstream.promise;
+    const drained = once(socket, 'pong');
+    socket.ping();
+    await drained;
+  }
+  return { ...f, browser, port, sendUplink, drainWorkerFrames };
 }
 
 function accessRestorations() {
@@ -1839,6 +1850,16 @@ it.each(['single remove', 'ordinary batch'])(
   },
 );
 
+const unavailableAccessTerminal = JSON.stringify({
+  type: 'error',
+  streamId: 'access',
+  error: {
+    code: 'gateway/unavailable',
+    message: 'ENTRY_ACTION_UNAVAILABLE',
+    details: { stage: 'publication-read-unavailable' },
+  },
+});
+
 it.each(['ordinary error', 'protected terminal'])(
   'delivers the real Worker %s before the first access baseline and admits a later open',
   async (kind) => {
@@ -1861,19 +1882,17 @@ it.each(['ordinary error', 'protected terminal'])(
     await announce;
     await open();
     const message = once(f.browser, 'message');
-    const error = JSON.stringify({
-      type: 'error',
-      streamId: 'access',
-      error: {
-        code: 'gateway/unavailable',
-        message: 'ENTRY_ACTION_UNAVAILABLE',
-        details: { stage: 'publication-read-unavailable' },
-      },
-    });
     if (kind === 'protected terminal')
-      await f.port.finishFollow(error, f.port.signal);
-    else await f.port.send(error, undefined, undefined, undefined, []);
-    expect((await message)[0].toString()).toBe(error);
+      await f.port.finishFollow(unavailableAccessTerminal, f.port.signal);
+    else
+      await f.port.send(
+        unavailableAccessTerminal,
+        undefined,
+        undefined,
+        undefined,
+        [],
+      );
+    expect((await message)[0].toString()).toBe(unavailableAccessTerminal);
     const release = once(f.browser, 'message');
     await f.port.send(
       seatFrame({ type: 'stream-released', streamId: 'access' }).frame,
@@ -1896,6 +1915,94 @@ it.each(['ordinary error', 'protected terminal'])(
     await f.port.send(sibling, undefined, undefined, undefined, []);
     await vi.waitFor(() => expect(received).toEqual([baseline, sibling]));
     expect(f.browser.readyState).toBe(WebSocket.OPEN);
+  },
+);
+
+it('publishes the first seat announcement before the protected terminal and release on an open carrier', async () => {
+  const f = await openProductionAccountMuxFixture();
+  const entered = deferred();
+  const release = deferred();
+  f.publishAccount.mockImplementationOnce(
+    async (_proof, _token, _signal, write) => {
+      entered.resolve();
+      await release.promise;
+      write();
+    },
+  );
+  const announcement = seatFrame({
+    type: 'mux-seats',
+    limit: accountMuxStreamLimit,
+  }).frame;
+  const released = seatFrame({
+    type: 'stream-released',
+    streamId: 'access',
+  }).frame;
+  const sibling = '{"type":"item","streamId":"sibling","value":"alive"}';
+  const received = [];
+  f.browser.on('message', (message) => received.push(message.toString()));
+  const send = (frame) =>
+    f.port.send(frame, undefined, undefined, undefined, []);
+  try {
+    await send(announcement);
+    await entered.promise;
+    const publicationCalls = f.publishAccount.mock.calls.length;
+    await f.sendUplink({
+      type: 'open',
+      streamId: 'access',
+      endpoint: 'remoteAccess/follow',
+      payload: { args: {} },
+    });
+    await f.sendUplink({
+      type: 'open',
+      streamId: 'sibling',
+      endpoint: 'workspace/follow',
+      payload: { args: {} },
+    });
+    await f.port.finishFollow(unavailableAccessTerminal, f.port.signal);
+    await send(released);
+    await send(sibling);
+    await f.drainWorkerFrames();
+    expect(f.publishAccount).toHaveBeenCalledTimes(publicationCalls);
+    release.resolve();
+    await vi.waitFor(() =>
+      expect(received).toEqual([
+        announcement,
+        unavailableAccessTerminal,
+        released,
+        sibling,
+      ]),
+    );
+    expect(f.browser.readyState).toBe(WebSocket.OPEN);
+  } finally {
+    release.resolve();
+  }
+});
+
+it.each([
+  ['expired login', new DataAccessError('authentication_required'), 4401],
+  ['revoked account', new DEntryAccountBrowserRevoked(), 4403],
+])(
+  'closes an account with %s even when the publishing access stream was cancelled',
+  async (_why, failure, status) => {
+    const f = await openAccountMuxFixture();
+    await f.openAccess();
+    const entered = deferred();
+    const release = deferred();
+    f.publishAccount.mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+      throw failure;
+    });
+    const closed = once(f.browser, 'close');
+    try {
+      f.send({ frame: unavailableAccessTerminal });
+      await entered.promise;
+      await f.sendUplink({ type: 'cancel', streamId: 'access' });
+      release.resolve();
+      expect((await closed)[0]).toBe(status);
+    } finally {
+      release.resolve();
+    }
   },
 );
 
@@ -2024,14 +2131,17 @@ it.each(['lease busy', 'source withdrawn'])(
   },
 );
 
-it.each(['published', 'awaiting publication'])(
+it.each(['published', 'awaiting publication', 'not announced at cancellation'])(
   'waits for the old seat release before a browser reopen with the seat announcement %s',
   async (announcement) => {
     const f = await openAccountMuxFixture();
     const entered = deferred();
     const release = deferred();
+    const holdAnnouncement = announcement !== 'published';
+    const cancelBeforeAnnouncement =
+      announcement === 'not announced at cancellation';
     const seats = once(f.browser, 'message');
-    if (announcement === 'awaiting publication')
+    if (holdAnnouncement)
       f.publishAccount.mockImplementationOnce(
         async (_proof, _token, _signal, write) => {
           entered.resolve();
@@ -2039,11 +2149,15 @@ it.each(['published', 'awaiting publication'])(
           write();
         },
       );
-    f.send(seatFrame({ type: 'mux-seats', limit: accountMuxStreamLimit }));
-    try {
-      await (announcement === 'awaiting publication' ? entered.promise : seats);
+    const cancelAccess = async () => {
       await f.openAccess();
       await f.sendUplink({ type: 'cancel', streamId: 'access' });
+    };
+    try {
+      if (cancelBeforeAnnouncement) await cancelAccess();
+      f.send(seatFrame({ type: 'mux-seats', limit: accountMuxStreamLimit }));
+      await (holdAnnouncement ? entered.promise : seats);
+      if (!cancelBeforeAnnouncement) await cancelAccess();
       f.browser.send(
         JSON.stringify({
           type: 'open',
@@ -2173,6 +2287,7 @@ it.each([
   'revocation before baseline',
   'ordinary batch before baseline',
   'single delta before baseline',
+  'terminal with delta before baseline',
   'wrong opening stream ID',
   'cancelled before baseline',
   'mixed',
@@ -2209,6 +2324,14 @@ it.each([
       f.send(
         { streamId: 'access', frames: restoration.frames.slice(0, 2) },
         restoration.sources.slice(0, 2),
+      );
+    } else if (scenario === 'terminal with delta before baseline') {
+      f.send(
+        {
+          streamId: 'access',
+          frames: [unavailableAccessTerminal, restoration.frames[0]],
+        },
+        restoration.sources.slice(0, 1),
       );
     } else if (scenario === 'wrong opening stream ID') {
       f.send(
