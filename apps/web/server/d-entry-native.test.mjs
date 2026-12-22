@@ -1527,6 +1527,7 @@ async function openProductionAccountMuxFixture() {
   const browser = connectAccountBrowser(f, new URLSearchParams(scope));
   await once(browser, 'message'); // No permission frames precede the directory.
   const port = await connected.promise;
+  const workerSocket = await upstream.promise;
 
   async function sendUplink(message) {
     const observed = once(uplink, 'message');
@@ -1537,12 +1538,11 @@ async function openProductionAccountMuxFixture() {
     });
   }
   async function drainWorkerFrames() {
-    const socket = await upstream.promise;
-    const drained = once(socket, 'pong');
-    socket.ping();
+    const drained = once(workerSocket, 'pong');
+    workerSocket.ping();
     await drained;
   }
-  return { ...f, browser, port, sendUplink, drainWorkerFrames };
+  return { ...f, browser, port, workerSocket, sendUplink, drainWorkerFrames };
 }
 
 function accessRestorations() {
@@ -1977,6 +1977,96 @@ it('publishes the first seat announcement before the protected terminal and rele
     release.resolve();
   }
 });
+
+it.each(['snapshot', 'expired pin'])(
+  'waits to issue a pinned follow claim until the first seat announcement is delivered (%s)',
+  async (outcome) => {
+    const f = await openProductionAccountMuxFixture();
+    const entered = deferred();
+    const release = deferred();
+    f.publishAccount.mockImplementationOnce(
+      async (_proof, _token, _signal, write) => {
+        entered.resolve();
+        await release.promise;
+        write();
+      },
+    );
+    const now = globalThis.performance.now.bind(globalThis.performance);
+    let elapsed = 0;
+    const clock = vi
+      .spyOn(globalThis.performance, 'now')
+      .mockImplementation(() => now() + elapsed);
+    if (outcome === 'expired pin')
+      f.publishAccount.mockImplementationOnce(
+        async (_proof, _token, _signal, write) => {
+          elapsed += 800;
+          write();
+        },
+      );
+    const announcement = seatFrame({
+      type: 'mux-seats',
+      limit: accountMuxStreamLimit,
+    }).frame;
+    const streamId = 'follow';
+    const snapshot = { type: 'item', streamId, value: 'session snapshot' };
+    const received = [];
+    f.browser.on('message', (message) => received.push(JSON.parse(message)));
+    const offered = deferred();
+    const onOffer = (message) => {
+      const frame = JSON.parse(message);
+      if (frame.type === 'follow-publication-offer') offered.resolve(frame.id);
+    };
+    f.workerSocket.on('message', onOffer);
+    const pings = vi.spyOn(f.workerSocket, 'ping');
+    try {
+      await f.port.send(announcement, undefined, undefined, undefined, []);
+      await entered.promise;
+      await f.sendUplink({
+        type: 'open',
+        streamId,
+        endpoint: 'session/follow',
+        payload: { args: {} },
+      });
+      const sent = f.port.sendPinned(
+        [],
+        f.port.signal,
+        async () => ({
+          frame: JSON.stringify(snapshot),
+          deadline: now() + 750,
+          observedMs: 0,
+          validForMs: 750,
+        }),
+        streamId,
+      );
+      void sent.catch(() => {});
+      const claim = accountPublicationClaimPrefix + (await offered.promise);
+      const claimIssued = () =>
+        pings.mock.calls.some(([data]) => data === claim);
+      expect(claimIssued()).toBe(false);
+      expect(received).toEqual([]);
+      release.resolve();
+      await sent;
+      await vi.waitFor(() => expect(received).toHaveLength(2));
+      expect(claimIssued()).toBe(true);
+      expect(received[0]).toEqual(JSON.parse(announcement));
+      expect(received[1]).toMatchObject(
+        outcome === 'snapshot'
+          ? snapshot
+          : {
+              type: 'error',
+              streamId,
+              error: { details: { stage: 'follow-pin-expired' } },
+            },
+      );
+      expect(f.browser.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      release.resolve();
+      f.workerSocket.off('message', onOffer);
+      pings.mockRestore();
+      clock.mockRestore();
+    }
+  },
+);
 
 it.each([
   ['expired login', new DataAccessError('authentication_required'), 4401],

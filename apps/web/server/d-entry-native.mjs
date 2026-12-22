@@ -721,13 +721,15 @@ export function createDEntryNativeGateway({
           const streamDeliveries = new Map();
           const streamBacklog = new Map();
           const browserWrites = new Set();
+          let seatAnnouncementPending = false;
           function offerReadyClaims() {
             if (
               !peer ||
-              abort.signal.aborted ||
+              publicationSignal.aborted ||
               accountCloseCode !== 1000 ||
               peer.readyState !== WebSocket.OPEN ||
               worker.readyState !== WebSocket.OPEN ||
+              seatAnnouncementPending ||
               browserWrites.size
             )
               return;
@@ -863,6 +865,7 @@ export function createDEntryNativeGateway({
                 if (
                   !managedSeats &&
                   frame.peer === publicationPeer &&
+                  typeof frame.frame === 'string' &&
                   firstItem?.streamId === accountMuxSeatStream &&
                   firstItem.type === 'item' &&
                   firstItem.value?.type === 'mux-seats' &&
@@ -870,6 +873,7 @@ export function createDEntryNativeGateway({
                   frame.proof?.sources?.length === 0
                 ) {
                   managedSeats = true;
+                  seatAnnouncementPending = true;
                   for (const retired of cancelledAccessStreams.values())
                     retired.awaitingRelease = true;
                 }
@@ -1844,16 +1848,21 @@ export function createDEntryNativeGateway({
                     log.seatControl?.type === 'stream-released'
                       ? streamDeliveries.get(log.seatControl.streamId)
                       : undefined;
-                  const terminal =
-                    frame?.type === 'follow-publication-terminal';
-                  const history = !frame?.pin && !terminal && !revoked;
+                  const firstSeatAnnouncement =
+                    !seatAnnouncementDelivery &&
+                    log.seatControl?.type === 'mux-seats' &&
+                    log.seatControl.limit === accountMuxStreamLimit;
+                  const live = Boolean(
+                    frame?.pin || frame?.type === 'follow-publication-terminal',
+                  );
+                  const history = !live && !revoked;
                   const previous = streamId && streamDeliveries.get(streamId);
                   const delivery = Promise.all([
                     previous,
                     history && historyDelivery,
-                    // Before seeing the seat announcement, the browser can
-                    // treat an opening failure as a reason to reconnect.
-                    terminal && seatAnnouncementDelivery,
+                    // The browser selects legacy seat handling if a stream
+                    // delivers data before the first seat announcement.
+                    live && seatAnnouncementDelivery,
                     // Drain any older pinned writes for this logical stream
                     // before acknowledging a release or reopening its seat.
                     released,
@@ -1887,15 +1896,14 @@ export function createDEntryNativeGateway({
                         if (streamDeliveries.get(streamId) === delivery)
                           streamDeliveries.delete(streamId);
                       }
+                      if (firstSeatAnnouncement)
+                        seatAnnouncementPending = false;
                       offerReadyClaims();
                     });
                   delivering.add(delivery);
                   if (history) historyDelivery = delivery;
-                  if (
-                    log.seatControl?.type === 'mux-seats' &&
-                    log.seatControl.limit === accountMuxStreamLimit
-                  )
-                    seatAnnouncementDelivery ??= delivery;
+                  if (firstSeatAnnouncement)
+                    seatAnnouncementDelivery = delivery;
                   if (streamId) streamDeliveries.set(streamId, delivery);
                 }
               } catch (error) {
