@@ -54,6 +54,7 @@ export function withoutHumanAccountTools(
   disclosure?: AccountToolDisclosure,
   allowsVocational: (name: string) => boolean = () => false,
   returnReplies?: ReadonlySet<string>,
+  continuation = false,
 ): GenerateOptions {
   const keep = ({ name }: { name: string }) =>
     !requiresHumanAccountInput(name) || allowsVocational(name);
@@ -64,8 +65,12 @@ export function withoutHumanAccountTools(
     (message): GenerateOptions['messages'] => {
       if (
         message.role === 'user' &&
-        (message.source?.kind === 'user' ||
-          (message.id && disclosure?.boundaries.has(message.id)))
+        (continuation
+          ? message.source?.kind === 'compact-checkpoint' &&
+            message.id &&
+            disclosure?.boundaries.has(message.id)
+          : message.source?.kind === 'user' ||
+            (message.id && disclosure?.boundaries.has(message.id)))
       )
         afterRestrictedCall = false;
       if (message.id && disclosure?.hidden.has(message.id)) return [];
@@ -565,6 +570,9 @@ export async function projectOfflineAccountHistory(input: {
   events?: readonly SessionEvent[] | undefined;
   acceptsMemory: boolean;
   acceptsContinuationMaterial?: boolean;
+  isScheduleChangeNotice?: NonNullable<
+    Parameters<typeof readAccountToolDisclosure>[7]
+  >['isScheduleChangeNotice'];
   join: typeof joinContextSections;
   reader?: ReadMaterialHistory | undefined;
   signal: AbortSignal;
@@ -582,7 +590,11 @@ export async function projectOfflineAccountHistory(input: {
     original.messages.some(isBrandHistoryMessage) ||
     (events && hasRecordedBrandHistory(events));
   const hasFileSources = events?.some((event) => {
-    if (event.type !== 'user/message') return false;
+    if (
+      event.type !== 'user/message' ||
+      input.isScheduleChangeNotice?.(event.data)
+    )
+      return false;
     const kind: string = event.data.source.kind;
     return (
       (kind === 'user' || kind === 'schedule') &&
@@ -601,17 +613,31 @@ export async function projectOfflineAccountHistory(input: {
     acceptsMaterial && events && sessionId && hasFileSources
       ? provedResourceResultLookup(events, sessionId)
       : undefined;
+  const policy = { isScheduleChangeNotice: input.isScheduleChangeNotice };
   const disclosure =
     events && sessionId
       ? classifyOfflineBrandHistory
-        ? classifyOfflineBrandHistory(events, sessionId, provedResourceResult)
-        : readAccountToolDisclosure(events, () => false, 'brand-media', {
+        ? classifyOfflineBrandHistory(
+            events,
             sessionId,
-            grant: null,
-            readTool: historicalBrandReader,
-            dataTools: [],
-            ...(provedResourceResult && { provedResourceResult }),
-          })
+            provedResourceResult,
+            policy,
+          )
+        : readAccountToolDisclosure(
+            events,
+            () => false,
+            'brand-media',
+            {
+              sessionId,
+              grant: null,
+              readTool: historicalBrandReader,
+              dataTools: [],
+              ...(provedResourceResult && { provedResourceResult }),
+            },
+            undefined,
+            undefined,
+            policy,
+          )
       : undefined;
   signal.throwIfAborted();
 

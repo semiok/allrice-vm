@@ -44,6 +44,7 @@ import type {
   AssistantMessage,
   GenerateOptions,
   HarnessError,
+  UserMessage,
   ToolSchema,
 } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
@@ -196,6 +197,7 @@ export function installAccountEmployeeToolGuard(
     capabilities?: readonly CapabilityPolicy[];
     readMaterialHistory?: ReadMaterialHistory;
     readToolTurn?(sessionId: string): AccountToolTurn;
+    isScheduleChangeNotice?(message: UserMessage): boolean;
     prepareOrdinaryInput?(
       agent: Agent,
       message: Agent['inbox']['nextTurn'][number],
@@ -410,7 +412,7 @@ export function installAccountEmployeeToolGuard(
         agent: Agent;
         turn: number;
         ids: Set<InboxMessageId>;
-        retry?: Agent['inbox']['nextTurn'][number];
+        original?: Agent['inbox']['nextTurn'][number];
       }
     >();
     ctx.on(
@@ -426,7 +428,12 @@ export function installAccountEmployeeToolGuard(
             agent,
             turn,
             ids: new Set([message.id]),
-            ...(isNativeContinuationInput(message) && { retry: message }),
+            ...((isNativeContinuationInput(message) ||
+              (message.source.kind === 'user' &&
+                'rpcId' in message.source &&
+                message.source.principal?.kind === 'allrice-d-entry')) && {
+              original: message,
+            }),
           });
       },
       { global: true },
@@ -457,12 +464,18 @@ export function installAccountEmployeeToolGuard(
           'code' in error.failure &&
           error.failure.code === 'MODEL_SWITCH_COMPACTION_FAILED' &&
           claims.ids.size === 1 &&
-          claims.retry &&
-          isDeepStrictEqual(agent.inbox.nextTurn[0], claims.retry)
+          claims.original &&
+          isDeepStrictEqual(agent.inbox.nextTurn[0], claims.original)
         ) {
-          // RC.4 has returned this unopened claim before emitting the error.
-          // Retire only the exact retry before the native terminal is written.
-          agent.inbox.remove(claims.retry.id);
+          const boundary = agent.session
+            .snapshotEvents()
+            .findLast(
+              ({ type }) => type === 'turn/start' || type === 'step/start',
+            );
+          // Retire a returned first-step input only. A later steer's
+          // receipt is owned by the separate interrupted-input transfer.
+          if (boundary?.type === 'turn/start' && boundary.data.turn === turn)
+            agent.inbox.remove(claims.original.id);
         }
         unopenedClaims.delete(agent.session);
       },
@@ -2434,6 +2447,7 @@ export function installAccountEmployeeToolGuard(
                   input.personalMemoryInput,
                 ),
               ),
+              isScheduleChangeNotice: options.isScheduleChangeNotice,
               acceptsContinuationMaterial:
                 turn === 'continuation' && !special && !outgoing.purpose,
               reader:
@@ -2512,11 +2526,15 @@ export function installAccountEmployeeToolGuard(
               undefined,
               vocationalReturn ? 'Error: ' + unavailable : undefined,
               liveEvents ? session : undefined,
-              turn === 'continuation',
+              {
+                continuation: turn === 'continuation',
+                isScheduleChangeNotice: options.isScheduleChangeNotice,
+              },
             )
           : undefined,
         allowsVocational,
         returnReplies,
+        turn === 'continuation',
       );
     }
     function completeRequest(
@@ -3492,6 +3510,7 @@ export async function installAccountEmployeeTools(
     modules: AccountEmployeeToolModules;
     webSearchEnabled?: boolean;
     readToolTurn?(sessionId: string): AccountToolTurn;
+    isScheduleChangeNotice?(message: UserMessage): boolean;
     prepareOrdinaryInput?(
       agent: Agent,
       message: Agent['inbox']['nextTurn'][number],
@@ -3560,6 +3579,7 @@ export async function installAccountEmployeeTools(
     preparedTeamIntent: input.preparedTeamIntent,
     preparedVocational: input.preparedVocational,
     readToolTurn: input.readToolTurn,
+    isScheduleChangeNotice: input.isScheduleChangeNotice,
     prepareOrdinaryInput: input.prepareOrdinaryInput,
     joinContextSections: input.joinContextSections,
     goalDefinition: input.goalDefinition,

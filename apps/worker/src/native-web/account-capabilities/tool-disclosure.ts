@@ -343,8 +343,12 @@ export function readAccountToolDisclosure(
   },
   teamReturnDenial?: string,
   session?: Session,
-  continuation = false,
+  policy?: {
+    continuation?: boolean;
+    isScheduleChangeNotice?(message: UserMessage): boolean;
+  },
 ): AccountToolDisclosure {
+  const continuation = policy?.continuation === true;
   const deniedCalls =
     teamReturnDenial === undefined
       ? undefined
@@ -356,6 +360,10 @@ export function readAccountToolDisclosure(
   const brandSources = new Map<string, BrandMediaHistoryProof[]>();
   const brandFrames = new Map<string, BrandMediaFrame>();
   const restrictedSequences = new Set<number>();
+  // Retain the provenance of stripped calls and their derivatives until
+  // a verified replacement removes those exact events from model history.
+  const continuationRestricted = new Set<number>();
+  const continuationCalls = new Set<string>();
   const fileHistorySequences = new Set<number>();
   const memorySequences = new Set<number>();
   const calls = new Map<string, boolean>();
@@ -557,6 +565,7 @@ export function readAccountToolDisclosure(
         hasCurrentIndependentData = false;
         step = undefined;
         calls.clear();
+        continuationCalls.clear();
         brandDataCalls.clear();
         independentCalls.clear();
         break;
@@ -617,6 +626,7 @@ export function readAccountToolDisclosure(
       case 'user/message': {
         const { id, source } = event.data;
         const inputKind: string = source.kind;
+        if (policy?.isScheduleChangeNotice?.(event.data)) break;
         if (brandMedia?.protectedInput?.(event.data)) {
           unprovenBrandData = true;
           afterRestrictedCall = true;
@@ -705,6 +715,14 @@ export function readAccountToolDisclosure(
               ))
           )
             hide(id, event.seq);
+          else if (continuation && projection?.projected && sources) {
+            for (const sequence of sources)
+              continuationRestricted.delete(sequence);
+            if (!continuationRestricted.size) {
+              boundaries.add(id);
+              afterRestrictedCall = false;
+            }
+          }
         } else if (inputKind === 'tool-goal') {
           if (afterRestrictedCall || hidden.has(id)) hide(id, event.seq);
         } else {
@@ -829,10 +847,16 @@ export function readAccountToolDisclosure(
                 usesMemory
               : !projected &&
                 (afterRestrictedCall ||
+                  Boolean(continuation && continuationRestricted.size) ||
                   (teamReturnDenial === undefined &&
                     !(continuation && humanContext)));
+        const inheritsRestrictedSource = Boolean(
+          continuation && !projected && continuationRestricted.size,
+        );
+        if (inheritsRestrictedSource) continuationRestricted.add(event.seq);
         if (derived) hide(id, event.seq);
         calls.clear();
+        continuationCalls.clear();
         brandDataCalls.clear();
         independentCalls.clear();
         const withheldBrandFrame = Boolean(
@@ -842,10 +866,13 @@ export function readAccountToolDisclosure(
         for (const block of content) {
           if (block.type !== 'tool-call' || deniedCalls?.get(id)?.has(block.id))
             continue;
+          const restrictedTool = restricts(block.name, block.arguments, id);
+          if (continuation && (restrictedTool || inheritsRestrictedSource)) {
+            continuationCalls.add(block.id);
+            continuationRestricted.add(event.seq);
+          }
           const privateCall: boolean =
-            derived ||
-            withheldBrandFrame ||
-            restricts(block.name, block.arguments, id);
+            derived || withheldBrandFrame || restrictedTool;
           restricted ||= privateCall;
           calls.set(block.id, Boolean(calls.get(block.id) || privateCall));
           repeated.set(block.name, privateCall);
@@ -908,6 +935,13 @@ export function readAccountToolDisclosure(
         });
         if (memory) memorySequences.add(event.seq);
         if (fileHistory) fileHistorySequences.add(event.seq);
+        if (
+          continuationCalls.has(toolCallId) ||
+          (continuation &&
+            source !== undefined &&
+            continuationRestricted.has(source))
+        )
+          continuationRestricted.add(event.seq);
         if (restricted) hide(id, event.seq);
         // Earlier memory and vocational results can remain model input or
         // be restated in later assistant text. Brand proof cannot regrant them.

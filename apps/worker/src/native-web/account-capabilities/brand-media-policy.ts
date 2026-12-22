@@ -21,24 +21,33 @@ export function classifyOfflineBrandHistory(
   events: readonly SessionEvent[],
   sessionId: string,
   provedResourceResult?: (sequence: number) => boolean,
+  policy?: Parameters<typeof readAccountToolDisclosure>[7],
 ) {
-  return readAccountToolDisclosure(events, isBrandTool, 'brand-media', {
-    sessionId,
-    grant: null,
-    readTool: historicalBrandReader,
-    dataTools: historicalBrandTools,
-    restoreHistory: false,
-    withholdUnknownBrandProof: true,
-    ...(provedResourceResult && { provedResourceResult }),
-    protectedInput({ source }) {
-      // A suggestion in the catalog is not a loaded source.
-      return (
-        (source.kind === 'skill-invocation' &&
-          source.name === historicalBrandSkill) ||
-        (source.kind === 'runtime-context' &&
-          source.form === 'snapshot' &&
-          source.sections.some(({ name }) => name === brandMediaContextName))
-      );
+  return readAccountToolDisclosure(
+    events,
+    isBrandTool,
+    'brand-media',
+    {
+      sessionId,
+      grant: null,
+      readTool: historicalBrandReader,
+      dataTools: historicalBrandTools,
+      restoreHistory: false,
+      withholdUnknownBrandProof: true,
+      ...(provedResourceResult && { provedResourceResult }),
+      protectedInput({ source }) {
+        // A suggestion in the catalog is not a loaded source.
+        return (
+          (source.kind === 'skill-invocation' &&
+            source.name === historicalBrandSkill) ||
+          (source.kind === 'runtime-context' &&
+            source.form === 'snapshot' &&
+            source.sections.some(({ name }) => name === brandMediaContextName))
+        );
+      },
     },
-  });
+    undefined,
+    undefined,
+    policy,
+  );
 }

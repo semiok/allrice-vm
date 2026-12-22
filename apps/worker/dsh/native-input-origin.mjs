@@ -319,7 +319,9 @@ export function readPromptOrigins(
       continue;
     }
     if (!nativeOriginInput(source)) {
-      unclassified ||= !isNativeRuntimeContext(source, event);
+      unclassified ||=
+        !isNativeRuntimeContext(source, event) &&
+        !isNativeSkillInstructions(event);
       continue;
     }
     if (isNativeRpcPrompt(source) || source?.kind === 'retry') {
@@ -1349,12 +1351,18 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     if (!agent || agent.status !== 'running') return null;
     const session = original(agent.session);
     const state = turns.get(session);
+    if (!state || !isNativeOrdinaryRoot(session.header)) return null;
+    const continuationMaterial =
+      phase === 'material-dispatch' &&
+      state.firstInput === 'retry' &&
+      !state.automatedInput &&
+      !state.unprovenClaim &&
+      state.directClaims.size > 0;
     if (
-      !isNativeOrdinaryRoot(session.header) ||
-      (state?.firstInput !== 'prompt' &&
-        (phase !== 'material-dispatch' || state?.firstInput !== 'retry')) ||
-      state.brandMediaBlocked ||
-      state.directClaims.size !== 1
+      !continuationMaterial &&
+      (state.firstInput !== 'prompt' ||
+        state.brandMediaBlocked ||
+        state.directClaims.size !== 1)
     )
       return null;
     // rc.2 claims the inbox before prompt assembly. The durable message and

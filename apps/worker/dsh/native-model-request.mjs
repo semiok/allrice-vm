@@ -514,6 +514,7 @@ export function mountNativeModel({
           delegations.drainAntChildren,
           delegations.brandMediaOrigin,
           delegations.toolTurn,
+          isNativeScheduleChangeNotice,
         );
       if (removeAntProof) scope.effect(() => removeAntProof);
       const openScienceProxy =

@@ -240,6 +240,25 @@ it('retains original and steered file sources across a long sequence of empty re
     ).flat(),
     { type: 'turn/start', data: { turn: 68 } },
     { type: 'user/message', data: retry(68), surfaceOp: 'append' },
+    { type: 'user/message', data: text('current-steer'), surfaceOp: 'append' },
+    {
+      type: 'user/message',
+      data: {
+        id: 'current-instructions',
+        source: {
+          kind: 'skill-invocation',
+          name: 'office',
+          form: 'instructions',
+        },
+        content: [
+          {
+            type: 'text',
+            text: '<skill_content name="office">Read the file</skill_content>',
+          },
+        ],
+      },
+      surfaceOp: 'append',
+    },
   ].map((event, seq) => ({ ...event, seq }));
   expect(
     readPromptOrigins(
@@ -4638,4 +4657,23 @@ it('anchors antOrigin to prompts[0] across steered root prompts while keeping br
   });
   // brandMediaOrigin strictly forbids >1 direct claim.
   expect(f.brandMediaOrigin('root', 'dispatch')).toBeNull();
+});
+
+it('uses the original retry for material replay after a steer while denying brand dispatch', () => {
+  const f = fixture();
+  const root = f.agent('root');
+  root.status = 'running';
+  f.append(root, 'turn/start', { turn: 1 });
+  const retry = userPrompt('retry-first');
+  retry.source.kind = 'retry';
+  retry.content = [];
+  f.input(root, retry, 1);
+  f.input(root, userPrompt('direct-steer'), 1);
+  expect(f.brandMediaOrigin('root', 'material-dispatch')).toMatchObject({
+    rootSessionId: 'root',
+    requestId: 'retry-first',
+    messageId: 'message-retry-first',
+  });
+  expect(f.brandMediaOrigin('root', 'dispatch')).toBeNull();
+  expect(f.antOrigin('root')).toBeNull();
 });

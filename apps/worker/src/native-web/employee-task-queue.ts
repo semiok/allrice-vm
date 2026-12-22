@@ -687,7 +687,12 @@ export function createEmployeeTaskDispatcher(input: {
         if (checkpoint && (code === '55P03' || code === '57014')) return null;
         // The write may have committed without its PG reply. No native call
         // follows this error. Retain the original claim for an exact CAS.
-        if (!checkpoint || task.source === 'delegation')
+        if (
+          !checkpoint ||
+          task.source === 'delegation' ||
+          (task.source === 'prompt' &&
+            isNativeContinuationRequest(task.input.request))
+        )
           unoffered.set(task.id, {
             proof: {
               retryable: true,

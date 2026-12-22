@@ -264,6 +264,32 @@ it('recovers the same empty queued retry after a lost reply and fences conflicti
       target,
     )?.terminal,
   ).toBeNull();
+
+  const ordinaryReturned = {
+    ...returned,
+    data: { ...returned.data, inserted: [original] },
+  };
+  const originalCut = {
+    ...wanted,
+    source: 'prompt' as const,
+    terminalDetails: true as const,
+  };
+  expect(
+    nativeInboxFacts(
+      events(insertion, begin, claimed, ordinaryReturned, failed),
+      originalCut,
+    )?.terminal,
+  ).toBeNull();
+  expect(
+    nativeInboxFacts(
+      events(insertion, begin, claimed, ordinaryReturned, retired, failed),
+      originalCut,
+    ),
+  ).toMatchObject({
+    terminal: 'failed',
+    terminalTurn: 1,
+    messageId: original.id,
+  });
   const waiting = events(
     splice,
     {

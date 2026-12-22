@@ -4481,6 +4481,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     '12-step no progress',
     'different',
     'follow-up',
+    'follow-up transport error',
     'cold reattach',
     'orphan steer on takeover',
     'goal owner',
@@ -4493,6 +4494,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       let host = f.initial;
       const { db } = isolated;
       const highWatermark = scenario === '12-step no progress';
+      const transportFailure = scenario === 'follow-up transport error';
+      const followUpSteer = scenario === 'follow-up' || transportFailure;
       if (highWatermark) await openModelGate(test);
       let recipient = f.a;
       async function enqueueRecipient() {
@@ -4676,6 +4679,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             if (providerCalls > stopAt) {
               yield { type: 'finish', reason: { kind: 'stop' } };
               return;
+            }
+            if (transportFailure && providerCalls === stopAt) {
+              thirdTool.resolve();
+              await releaseThird.promise;
+              throw new LlmError(
+                'connection closed before claiming the next input',
+                'TRANSPORT',
+              );
             }
             if (highWatermark) {
               const prepared = (await prepare!(request))!;
@@ -4983,18 +4994,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               cursor: number;
             }
           | undefined;
-        if (
-          scenario === 'follow-up' ||
-          scenario === 'orphan steer on takeover'
-        ) {
+        if (followUpSteer || scenario === 'orphan steer on takeover') {
           let steeringContext = f.context;
-          if (scenario === 'follow-up') {
+          if (followUpSteer) {
             const login = randomUUID();
             await db`insert into allrice_sessions (id,user_id,token_hash,expires_at)
               values (${login},${host.personId},${randomBytes(32).toString('hex')},clock_timestamp()+interval '1 day')`;
             steeringContext = { ...f.context, sessionId: login };
           }
-          if (scenario === 'follow-up')
+          if (followUpSteer)
             for (const followUp of followUps)
               agent.send(followUp, 'next-step', false);
           const requested = await f.prompt(
@@ -5023,7 +5031,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           });
           const cursor = agent.session.seq;
           agent.steer(prompt);
-          if (scenario === 'follow-up') {
+          if (followUpSteer) {
             expect(
               await f.queue.commitSteerQueued(
                 host,
@@ -5055,25 +5063,29 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             ? []
             : scenario === 'different'
               ? [1, 2, 3]
-              : Array.from({ length: stopAt }, () => 1),
+              : Array.from(
+                  { length: stopAt - Number(transportFailure) },
+                  () => 1,
+                ),
         );
         const events = agent.session.snapshotEvents();
         expect(
           events.filter(({ type }) => type === 'tool/result'),
-        ).toHaveLength(stopAt);
+        ).toHaveLength(stopAt - Number(transportFailure));
         expect(events.at(-1)).toMatchObject({
           type: 'turn/end',
           data: {
-            reason: {
-              kind: 'aborted',
-              reason: { reason: stopReason },
-            },
+            reason: transportFailure
+              ? { kind: 'error', error: { code: 'TRANSPORT' } }
+              : { kind: 'aborted', reason: { reason: stopReason } },
           },
         });
         const reminders = agent.inbox.nextStep.filter(
           ({ source }) => source.kind === 'repeat-tool-reminder',
         );
-        expect(reminders).toHaveLength(scenario === 'different' ? 0 : 1);
+        expect(reminders).toHaveLength(
+          scenario === 'different' || transportFailure ? 0 : 1,
+        );
 
         // A different acceptance cursor or prompt scope cannot retire a notice.
         const attempt = task!.attempt!;
@@ -5198,7 +5210,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             from allrice_model_gateway_attempts where person_id=${host.personId}`,
           ).toEqual([{ attempts: 12, tokens: 120 }]);
         }
-        if (scenario === 'follow-up') {
+        if (followUpSteer) {
           expect(await f.state(steeringTaskId!)).toBe('succeeded');
           expect(agent.inbox.nextStep).toEqual(followUps);
           expect(await readQueueAndFence()).toEqual([
@@ -7987,6 +7999,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'human',
     'retry',
     'retry adopted before arm',
+    'retry arm commit reply lost',
     'retry with a lost resume ACK',
     'retry with a locally observed resume ACK',
     'retry refused before offering to the Guest',
@@ -8091,6 +8104,54 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await expect(
         current(replacement, f.a, reclaimed.task, checkpoint, signal, resumed),
       ).rejects.toThrow();
+      if (kind === 'retry arm commit reply lost') {
+        const fault = Object.assign(Error('lost resume arm commit reply'), {
+          code: '08006',
+        });
+        const arm = vi.fn(queue.arm).mockImplementationOnce(async (...args) => {
+          expect(await queue.arm(...args)).not.toBeNull();
+          throw fault;
+        });
+        f.observe.mockResolvedValueOnce({
+          kind: 'checkpoint',
+          executionId: ticket.id,
+          attemptId: reclaimed.task.attempt!.attemptId,
+          receiptId: acceptance.receiptId,
+          acceptance,
+          checkpointId: checkpoint.checkpointId,
+        });
+        const runtime = f.worker(
+          replacement,
+          undefined,
+          vi.fn(),
+          undefined,
+          { ...queue, arm },
+          createAccountRecoveryAuthority(f.hostStore),
+        );
+        await expect(runtime.observeRunning(signal)).rejects.toThrow(
+          'lost resume arm commit reply',
+        );
+        expect(f.resume).not.toHaveBeenCalled();
+        expect(runtime.hasUnoffered()).toBe(true);
+        await expect(runtime.settleUnoffered()).resolves.toBe(true);
+        const [unoffered] = await queue.readActiveAttempts(replacement);
+        expect(unoffered).toMatchObject({
+          state: 'dispatching',
+          attempt: { receiptId: null, messageId: null, cursor: null },
+          noAcceptance: { retryable: true, receiptId: checkpoint.checkpointId },
+          checkpoint,
+        });
+        f.resume.mockImplementationOnce(async (task) => ({
+          kind: 'accepted',
+          executionId: task.id,
+          attemptId: task.attempt!.attemptId,
+          ...acceptance,
+        }));
+        await runtime.observeRunning(signal);
+        expect(f.resume).toHaveBeenCalledOnce();
+        expect(await f.state(ticket.id)).toBe('running');
+        return;
+      }
       const armed = (await queue.arm(
         replacement,
         reclaimed.task,

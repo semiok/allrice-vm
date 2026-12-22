@@ -243,7 +243,7 @@ export function indexNativeInboxAcceptances({
 function failedClaimedTurn(
   events: NativeInboxInspection['events'],
   messageId: string,
-  prompt?: { after: number; managed: boolean; continuation?: UserMessage },
+  prompt?: { after: number; managed: boolean; original?: UserMessage },
 ) {
   const inbox = {
     'next-turn': [] as string[],
@@ -295,7 +295,7 @@ function failedClaimedTurn(
           continue;
         }
         if (
-          prompt.continuation &&
+          prompt.original &&
           event.data.reason.kind === 'error' &&
           event.data.reason.error.code === 'MODEL_SWITCH_COMPACTION_FAILED'
         ) {
@@ -346,7 +346,7 @@ function failedClaimedTurn(
       ...inserted.map(({ id }) => id),
     );
     if (
-      prompt?.continuation &&
+      prompt?.original &&
       turn !== undefined &&
       claimed === turn &&
       !stepped &&
@@ -355,7 +355,7 @@ function failedClaimedTurn(
       removed.length === 0 &&
       outcome === undefined &&
       inserted.length === 1 &&
-      isDeepStrictEqual(inserted[0], prompt.continuation)
+      isDeepStrictEqual(inserted[0], prompt.original)
     )
       returnedBeforeStep = true;
     // rc.2 claims next-turn at its head while an open turn owns the splice.
@@ -575,8 +575,7 @@ export function nativeInboxFacts(
       )
         failedTurn = failedClaimedTurn(inspection.events, messageId, {
           after: insertion.seq,
-          ...(wanted.continuation &&
-            acceptedInput && { continuation: acceptedInput }),
+          original: acceptedInput,
           managed:
             !!source.principal &&
             'managedTurn' in source.principal &&
@@ -776,22 +775,24 @@ function interruptedSteerCuts(
   if (fact.terminal !== 'failed' || !admitted.length) return cuts;
   const { events, inheritedEventCount } = journal;
   if (events.some(({ seq }, index) => seq !== index)) return cuts;
-  const root = events.find(
+  // A verified terminal identifies the same turn even when its root
+  // failed before appending the claimed input as user/message.
+  const startTurn = events.find(
     (event) =>
       event.seq > fact.cursor &&
-      event.type === 'user/message' &&
-      event.data.id === fact.messageId,
+      event.type === 'turn/start' &&
+      event.data.turn === fact.terminalTurn,
   );
-  if (!root) return cuts;
+  if (!startTurn) return cuts;
   const end = events.find(
     (event) =>
-      event.seq > root.seq &&
+      event.seq > startTurn.seq &&
       (event.type === 'turn/start' || event.type === 'turn/end'),
   );
   if (
     end?.type !== 'turn/end' ||
     end.data.turn !== fact.terminalTurn ||
-    end.data.reason.kind !== 'aborted'
+    !['aborted', 'error', 'blocked'].includes(end.data.reason.kind)
   )
     return cuts;
   const seen = new Set<string>();
@@ -847,7 +848,7 @@ function interruptedSteerCuts(
       seen.add(message.id);
       if (
         target !== 'next-step' ||
-        event.seq <= root.seq ||
+        event.seq <= startTurn.seq ||
         event.seq >= end.seq ||
         event.seq < inheritedEventCount
       )

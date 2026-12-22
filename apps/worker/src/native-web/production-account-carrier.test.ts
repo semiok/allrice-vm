@@ -624,10 +624,11 @@ describe('account browser directory', () => {
         resource: { kind: 'session', id },
         actions: ['session/get'],
       });
+      let restored = false;
       const baseline = (id: string) => ({
         type: 'baseline',
         owner: false,
-        grants: [grant(id)],
+        grants: [grant(id), ...(restored ? [grant(late.nativeSessionId)] : [])],
       });
       const remove = (id: string) => ({
         type: 'remove',
@@ -646,6 +647,12 @@ describe('account browser directory', () => {
       const snapshotStarted = deferred<void>();
       const allowSnapshot = deferred<void>();
       let visible = root;
+      const directoryRoots = () =>
+        visible === next
+          ? [root, next, late]
+          : restored
+            ? [visible, late]
+            : [visible];
       let streams = 0;
       type Open = Parameters<typeof createProductionAccountCarrier>[0];
       const native = {
@@ -713,7 +720,7 @@ describe('account browser directory', () => {
       vi.spyOn(database, 'readDEntryAccountDirectory').mockImplementation(
         async () =>
           ({
-            roots: visible === next ? [root, next, late] : [visible],
+            roots: directoryRoots(),
           }) as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>,
       );
       const context = { sessionId: 'sidebar-login' } as RequestContext;
@@ -733,7 +740,8 @@ describe('account browser directory', () => {
       const setDirectory = (revision: number) =>
         carrier.didPublishDirectory?.({
           revision,
-          roots: visible === next ? [root, next, late] : [visible],
+          roots: directoryRoots(),
+          ...(revision === 3 && { nextCursor: 'next-page' }),
         } as DEntryAccountDirectory);
       setDirectory(1);
       const send = vi.fn<Parameters<typeof carrier.mux>[0]['send']>(
@@ -826,6 +834,25 @@ describe('account browser directory', () => {
           remove(next.nativeSessionId),
           remove(late.nativeSessionId),
         ]);
+
+        restored = true;
+        const afterWithdrawal = frames().length;
+        carrier.didPublishDirectory?.(
+          {
+            revision: 3,
+            roots: [late],
+          } as DEntryAccountDirectory,
+          'next-page',
+        );
+        await expect
+          .poll(() => frames().slice(afterWithdrawal))
+          .toContainEqual({
+            type: 'upsert',
+            grant: {
+              ...grant(late.nativeSessionId),
+              actions: ['session/get', 'schedule/list'],
+            },
+          });
       } finally {
         stop.abort();
         deliverBaseline.resolve();

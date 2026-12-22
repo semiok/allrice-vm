@@ -969,6 +969,7 @@ export function createProductionAccountCarrier(
           for (const root of roots)
             publishedRoots.set(root.nativeSessionId, root);
           publishedCursor = nextCursor;
+          if (selection) for (const notify of selectionObservers) notify(false);
           return;
         }
         if (revision <= publishedRevision) return;
@@ -3698,27 +3699,85 @@ export function createProductionAccountCarrier(
                                 snapshotCurrent,
                               );
                               if (!snapshotCurrent()) break;
-                              const grant = jsonRows
+                              const roots = new Map(
+                                current.roots.map((root) => [
+                                  root.nativeSessionId,
+                                  root,
+                                ]),
+                              );
+                              const grants = jsonRows
                                 .parse(baseline.grants)
-                                .find(({ resource }) => {
-                                  const row = jsonObject.parse(resource);
-                                  return (
-                                    row.kind === 'session' &&
-                                    row.id === expected.nativeSessionId
+                                .flatMap((grant) => {
+                                  const resource = jsonObject.parse(
+                                    grant.resource,
                                   );
+                                  const root =
+                                    resource.kind === 'session' &&
+                                    typeof resource.id === 'string'
+                                      ? roots.get(resource.id)
+                                      : undefined;
+                                  return root ? [{ grant, root }] : [];
                                 });
-                              if (
-                                grant &&
-                                (await publish(() =>
-                                  snapshotCurrent()
-                                    ? { type: 'upsert', grant }
-                                    : undefined,
-                                ).catch((error: unknown) => {
+                              const restored = await queueAccess(async () => {
+                                if (!snapshotCurrent()) return false;
+                                const additions = grants.filter(
+                                  ({ root }) =>
+                                    !advertisedAccess.has(root.nativeSessionId),
+                                );
+                                if (!additions.length) return true;
+                                if (!socket.publication) {
+                                  await pin(context, expected, active);
                                   if (!snapshotCurrent()) return false;
-                                  throw error;
-                                }))
-                              )
-                                deliveredCatalog = catalog;
+                                }
+                                const frames = additions.map(({ grant }) => ({
+                                  type: 'item' as const,
+                                  streamId,
+                                  value: { type: 'upsert', grant },
+                                }));
+                                const sources = additions.map(({ root }) =>
+                                  rootSource(root),
+                                );
+                                if (
+                                  frames.length > 64 ||
+                                  (frames.length > 1 && !socket.sendBatch)
+                                ) {
+                                  // A complete native baseline keeps one final
+                                  // authorization beyond the upsert batch limit.
+                                  await send(
+                                    { type: 'item', streamId, value: baseline },
+                                    undefined,
+                                    undefined,
+                                    grants.map(({ root }) => rootSource(root)),
+                                  );
+                                } else if (
+                                  frames.length > 1 &&
+                                  socket.sendBatch
+                                ) {
+                                  await socket.sendBatch(
+                                    frames.map((frame) =>
+                                      JSON.stringify(frame),
+                                    ),
+                                    browserCancel.signal,
+                                    sources,
+                                    streamId,
+                                  );
+                                } else {
+                                  await send(
+                                    frames[0]!,
+                                    undefined,
+                                    undefined,
+                                    sources,
+                                  );
+                                }
+                                if (browserCancel.signal.aborted) return false;
+                                for (const { root } of additions)
+                                  advertisedAccess.add(root.nativeSessionId);
+                                return true;
+                              }).catch((error: unknown) => {
+                                if (!snapshotCurrent()) return false;
+                                throw error;
+                              });
+                              if (restored) deliveredCatalog = catalog;
                               break;
                             }
                             if (currentFocus() && !snapshotCurrent())
