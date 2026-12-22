@@ -961,8 +961,8 @@ export function mountNativeModel({
                 rootSessionId: origin.rootSessionId,
                 sourceTurn: origin.turn,
                 prompts: origin.prompts,
-                ...(origin.continuedPrompt && {
-                  continuedPrompt: origin.continuedPrompt,
+                ...(origin.continuedTurns && {
+                  continuedTurns: origin.continuedTurns,
                 }),
                 ...(origin.scheduled && { scheduled: origin.scheduled }),
                 ...(origin.goal && { goal: origin.goal }),

@@ -59,6 +59,7 @@ import {
   lockDEntryTeamHistoryDeliveryRoot,
   MAX_ADMITTED_STEERS_PER_TURN,
   readAdmittedSteers,
+  readSteeredInto,
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
@@ -614,9 +615,9 @@ export function createProductionAccountModel(
     )
       return denied();
 
-    const original = attempt.continuedPrompt;
-    let continuedPromptMessageId: string | undefined;
-    if (original) {
+    const continuedTurns = attempt.continuedTurns;
+    const continuedPromptMessageIds: string[] = [];
+    if (continuedTurns) {
       const retry = accountTaskContinuationCut(task);
       if (
         !retry ||
@@ -624,30 +625,82 @@ export function createProductionAccountModel(
         retry.scopeId !== prompted.scopeId ||
         parent ||
         rootRelay ||
-        kind !== 'assistant' ||
-        wanted.managed ||
-        attempt.observation?.human
+        kind === 'session-title' ||
+        wanted.managed
       )
         return denied();
       // The historical occurrence is for file input only. The current retry
       // retains its own admission and supplies the current file authority.
-      const [issued] = await readHostEvidence(
+      const priorIds = continuedTurns.flat().map(({ requestId }) => requestId);
+      const issued = await readHostEvidence(
         active,
         (tx) => tx<
-          { request: unknown }[]
-        >`select input->'request' as request from allrice_d_entry_task_queue
+          {
+            id: string;
+            input: Record<string, unknown>;
+            request_id: string;
+            login_session_id: string;
+            native_message_id: string;
+            native_attempt_id: string;
+            native_operation: string;
+            native_cursor: string;
+            state: string;
+          }[]
+        >`select id,input,request_id,login_session_id,native_message_id,
+          native_attempt_id,native_operation,native_cursor,state
+        from allrice_d_entry_task_queue
         where person_id=${root.binding.personId} and organization_id=${root.binding.organizationId}
           and vm_id=${root.binding.vmId} and workspace_id=${root.binding.workspaceId}
           and employee_instance_id=${root.binding.employeeInstanceId} and thread_id=${root.binding.threadId}
-          and native_session_id=${original.sessionId} and request_id=${original.requestId}
-          and source='prompt' and state='failed' and login_session_id is not null
-          and native_message_id=${original.messageId} and native_receipt_id=native_message_id
-          and native_cursor<${task.attempt?.cursor ?? attempt.cursor}
-          and (native_operation='resume' or native_attempt_id=${original.scopeId})`,
+          and native_session_id=${root.binding.nativeSessionId}
+          and request_id=any(${priorIds}::text[])
+          and source='prompt' and state in ('failed','succeeded') and login_session_id is not null
+          and native_receipt_id=native_message_id
+          and native_cursor<${task.attempt?.cursor ?? attempt.cursor}`,
       );
-      if (!issued || isNativeContinuationRequest(issued.request))
-        return denied();
-      continuedPromptMessageId = original.messageId;
+      const rows = new Map(issued.map((row) => [row.request_id, row]));
+      if (rows.size !== priorIds.length) return denied();
+      for (const [i, round] of continuedTurns.entries()) {
+        const [original, ...steers] = round;
+        const root = original && rows.get(original.requestId);
+        const originalRetry = isNativeContinuationRequest(root?.input.request);
+        if (
+          !root ||
+          root.state !== 'failed' ||
+          root.native_message_id !== original.messageId ||
+          originalRetry !== i > 0 ||
+          (root.native_operation === 'dispatch'
+            ? root.native_attempt_id !== original.scopeId
+            : root.native_operation !== 'resume' ||
+              (originalRetry &&
+                root.input.nativeDispatchScopeId !== original.scopeId))
+        )
+          return denied();
+        if (!originalRetry) continuedPromptMessageIds.push(original.messageId);
+        const allowed = readAdmittedSteers(root.input);
+        for (const steer of steers) {
+          const row = rows.get(steer.requestId);
+          const target = row && readSteeredInto(row.input);
+          if (
+            !row ||
+            row.state !== 'succeeded' ||
+            row.native_message_id !== steer.messageId ||
+            row.native_attempt_id !== steer.scopeId ||
+            target?.taskId !== root.id ||
+            target.messageId !== steer.messageId ||
+            target.cursor !== Number(row.native_cursor) ||
+            !allowed.some(
+              (entry) =>
+                entry.taskId === row.id &&
+                entry.requestId === steer.requestId &&
+                entry.scopeId === steer.scopeId &&
+                entry.loginSessionId === row.login_session_id,
+            )
+          )
+            return denied();
+          continuedPromptMessageIds.push(steer.messageId);
+        }
+      }
     }
 
     function verifyAdmittedSteers(
@@ -1979,7 +2032,7 @@ export function createProductionAccountModel(
       root: root.binding,
       rootNativeSessionId: root.binding.nativeSessionId,
       requestId: prompted?.requestId ?? messageId,
-      continuedPromptMessageId,
+      continuedPromptMessageIds,
       guest,
       taskRuntimeRevoked,
       openAiSolHigh,

@@ -2467,7 +2467,10 @@ export function installAccountEmployeeToolGuard(
         liveEvents ? session : undefined,
       );
     const filterDerivedHistory = Boolean(
-      special || turn === 'mixed' || vocationalReturn,
+      special ||
+      turn === 'mixed' ||
+      turn === 'continuation' ||
+      vocationalReturn,
     );
     const protectedHistory =
       strip &&

@@ -115,7 +115,9 @@ export function observeNativePrompts(
     ({ agent, message }) => {
       for (const observer of matches(agent, message)) {
         if (
-          observer.existing.has(message.id) ||
+          (observer.resumeMessageId
+            ? observer.resumeMessageId !== message.id
+            : observer.existing.has(message.id)) ||
           (observer.itemId && observer.itemId !== message.id) ||
           observer.turn !== undefined ||
           (observer.continuation &&
@@ -479,7 +481,12 @@ export function observeNativePrompts(
       value.scopeId.length !== 36 ||
       typeof value.requestId !== 'string' ||
       (value.continuation !== undefined &&
-        (value.continuation !== true || value.parentSessionId !== undefined))
+        (value.continuation !== true || value.parentSessionId !== undefined)) ||
+      (value.resumeMessageId !== undefined &&
+        (value.continuation !== true ||
+          typeof value.resumeMessageId !== 'string' ||
+          !value.resumeMessageId ||
+          value.resumeMessageId.length > 256))
     )
       return notFound();
     const { id, sessionId, parentSessionId, scopeId, requestId } = value;
@@ -562,6 +569,7 @@ export function observeNativePrompts(
           id,
           key,
           continuation: value.continuation === true,
+          resumeMessageId: value.resumeMessageId,
           existing,
           selectModel,
           allowPreStepCompaction: value.allowPreStepCompaction === true,
@@ -671,10 +679,11 @@ export function observeNativePrompts(
         requestId,
         messageId,
         turn,
+        continuation,
       } = occurrence;
       if (parentSessionId !== undefined) return false;
       const group = sources.get(
-        sourceKey(sessionId, parentSessionId, scopeId, requestId),
+        sourceKey(sessionId, parentSessionId, scopeId, requestId, continuation),
       );
       return (
         group?.size === 1 &&

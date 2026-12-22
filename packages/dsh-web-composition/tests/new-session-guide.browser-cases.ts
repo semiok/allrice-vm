@@ -358,16 +358,15 @@ export async function verifyDraftComposerParity(
         );
         sameBox(local.placeholder!.box, stock.placeholder!.box, 'placeholder');
       }
-      expect(Boolean(local.model.effort), `${label} effort presence`).toBe(
-        Boolean(stock.model.effort),
-      );
-      if (local.model.effort && stock.model.effort) {
-        expect(local.model.effort.clipped, label).toBe(false);
-        expect(stock.model.effort.clipped, label).toBe(false);
-        sameBox(local.model.effort.box, stock.model.effort.box, 'effort');
-        expect(stock.model.effort.text, label).toBe('High');
-        expect(local.model.effort.text, label).toBe('High');
-      }
+      expect(local.model.effort, `${label} draft effort`).toMatchObject({
+        clipped: false,
+        text: 'High',
+      });
+      expect(stock.model.effort, `${label} native effort`).toMatchObject({
+        clipped: false,
+        text: 'High',
+      });
+      sameBox(local.model.effort!.box, stock.model.effort!.box, 'effort');
       expect(local.model.name?.text, label).toBe(stock.model.name?.text);
       sameBox(local.model.name!.box, stock.model.name!.box, 'model name');
       expect(local.scroll.scrollable, label).toBe(state === 2);

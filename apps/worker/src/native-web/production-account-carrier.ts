@@ -3450,12 +3450,21 @@ export function createProductionAccountCarrier(
                       const advertisedAccess = new Set<string>();
                       let accessRevision = 0;
                       let accessSent = Promise.resolve();
+                      const queueAccess = (deliver: () => Promise<boolean>) => {
+                        const sent = accessSent.then(() =>
+                          active.aborted ? false : deliver(),
+                        );
+                        accessSent = sent.then(
+                          () => {},
+                          () => {},
+                        );
+                        return sent;
+                      };
                       const sendAccess = (
                         render: () => JsonValue | undefined,
                         sources: DEntryAccountPublicationSource[],
-                      ) => {
-                        const delivered = accessSent.then(async () => {
-                          if (active.aborted) return false;
+                      ) =>
+                        queueAccess(async () => {
                           const value = render();
                           if (value === undefined) return false;
                           await send(
@@ -3465,20 +3474,57 @@ export function createProductionAccountCarrier(
                             sources,
                           );
                           if (browserCancel.signal.aborted) return false;
-                          const { type } = jsonObject.parse(value);
-                          if (type === 'baseline') advertisedAccess.clear();
-                          for (const id of catalogSessions(endpoint, value)) {
-                            if (type === 'remove') advertisedAccess.delete(id);
-                            else advertisedAccess.add(id);
+                          if (jsonObject.parse(value).type === 'baseline')
+                            advertisedAccess.clear();
+                          for (const id of catalogSessions(endpoint, value))
+                            advertisedAccess.add(id);
+                          return true;
+                        });
+                      // A revoke only identifies a grant this socket has
+                      // already received. It carries no data from that root.
+                      const revokeAccess = (
+                        ids: Iterable<string>,
+                        current: () => boolean,
+                      ) =>
+                        queueAccess(async () => {
+                          const targets = [...ids].filter((id) =>
+                            advertisedAccess.has(id),
+                          );
+                          for (
+                            let offset = 0;
+                            offset < targets.length;
+                            offset += 64
+                          ) {
+                            if (!current()) return false;
+                            const batch = targets.slice(offset, offset + 64);
+                            const frames = batch.map((id) => ({
+                              type: 'item' as const,
+                              streamId,
+                              value: {
+                                type: 'remove',
+                                resource: { kind: 'session', id },
+                              },
+                            }));
+                            if (
+                              socket.publication &&
+                              socket.sendBatch &&
+                              frames.length > 1
+                            ) {
+                              await socket.sendBatch(
+                                frames.map((frame) => JSON.stringify(frame)),
+                                browserCancel.signal,
+                                [],
+                                streamId,
+                              );
+                            } else {
+                              for (const frame of frames)
+                                await send(frame, undefined, undefined, []);
+                            }
+                            if (browserCancel.signal.aborted) return false;
+                            for (const id of batch) advertisedAccess.delete(id);
                           }
                           return true;
                         });
-                        accessSent = delivered.then(
-                          () => {},
-                          () => {},
-                        );
-                        return delivered;
-                      };
                       const notify = (
                         catalogChanged: boolean,
                         catalogOnly = false,
@@ -3651,21 +3697,13 @@ export function createProductionAccountCarrier(
                               if (!snapshotCurrent()) break;
                               const ids = catalogSessions(endpoint, baseline);
                               const visible = new Set(ids);
-                              for (const id of [...advertisedAccess]) {
-                                if (visible.has(id)) continue;
-                                await publish(
-                                  () =>
-                                    snapshotCurrent() &&
-                                    advertisedAccess.has(id)
-                                      ? {
-                                          type: 'remove',
-                                          resource: { kind: 'session', id },
-                                        }
-                                      : undefined,
-                                  [],
-                                );
-                                if (!snapshotCurrent()) break;
-                              }
+                              await revokeAccess(
+                                [...advertisedAccess].filter(
+                                  (id) => !visible.has(id),
+                                ),
+                                snapshotCurrent,
+                              );
+                              if (!snapshotCurrent()) break;
                               const grant = jsonRows
                                 .parse(baseline.grants)
                                 .find(({ resource }) => {
@@ -3681,7 +3719,10 @@ export function createProductionAccountCarrier(
                                   snapshotCurrent()
                                     ? { type: 'upsert', grant }
                                     : undefined,
-                                ))
+                                ).catch((error: unknown) => {
+                                  if (!snapshotCurrent()) return false;
+                                  throw error;
+                                }))
                               )
                                 deliveredCatalog = catalog;
                               break;
@@ -3755,8 +3796,24 @@ export function createProductionAccountCarrier(
                             !isRemoteJsonValue(item.value)
                           )
                             throw denied();
-                          if (endpoint === 'remoteAccess/follow')
+                          const accessCatalog =
+                            endpoint === 'remoteAccess/follow' &&
+                            selection &&
+                            !selectionObservers.has(notify)
+                              ? selectionCatalog()
+                              : undefined;
+                          if (endpoint === 'remoteAccess/follow') {
                             accessRevision++;
+                            if (
+                              jsonObject.parse(item.value).type === 'remove'
+                            ) {
+                              const ids = catalogSessions(endpoint, item.value);
+                              if (ids.length) {
+                                await revokeAccess(ids, () => !active.aborted);
+                                continue;
+                              }
+                            }
+                          }
                           const current =
                             authority || socket.publication
                               ? context
@@ -3985,26 +4042,6 @@ export function createProductionAccountCarrier(
                             }
                           }
                           active.throwIfAborted();
-                          if (
-                            value === undefined &&
-                            endpoint === 'remoteAccess/follow' &&
-                            jsonObject.parse(item.value).type === 'remove'
-                          ) {
-                            const [id] = catalogSessions(endpoint, item.value);
-                            // The directory may have withdrawn the source
-                            // before the Guest reports its removal.
-                            if (id)
-                              await sendAccess(
-                                () =>
-                                  advertisedAccess.has(id)
-                                    ? {
-                                        type: 'remove',
-                                        resource: { kind: 'session', id },
-                                      }
-                                    : undefined,
-                                [],
-                              );
-                          }
                           const modelDisclosure =
                             value !== undefined &&
                             'modelDisclosure' in item &&
@@ -4262,8 +4299,17 @@ export function createProductionAccountCarrier(
                               endpoint === '$events' ||
                               endpoint === 'remoteAccess/follow' ||
                               endpoint === 'workspace/follow'
-                            )
+                            ) {
+                              const first = !selectionObservers.has(notify);
                               selectionObservers.add(notify);
+                              if (
+                                first &&
+                                endpoint === 'remoteAccess/follow' &&
+                                selection &&
+                                selectionCatalog() !== accessCatalog
+                              )
+                                notify(false);
+                            }
                             if (
                               (endpoint === 'session/control' || follow) &&
                               !teamPublication &&

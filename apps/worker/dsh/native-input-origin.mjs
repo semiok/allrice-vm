@@ -136,15 +136,16 @@ function collectPrompt(occurrences, occurrence) {
 }
 
 /** A native retry can reopen file input from its own contiguous failure chain. */
-function continuedPrompt(events, cursor, turn, ownFrom, readDirect) {
-  for (let remaining = 64; remaining > 0 && turn > 0; remaining--, turn--) {
+function continuedTurns(events, cursor, turn, ownFrom, readDirect) {
+  const prior = [];
+  for (; turn > 0; turn--) {
     while (cursor >= ownFrom && events[cursor]?.type !== 'turn/end') {
       if (events[cursor]?.type === 'turn/start') return;
       cursor--;
     }
     const end = events[cursor--];
     if (end?.data.turn !== turn || end.data.reason.kind !== 'error') return;
-    let input;
+    const inputs = [];
     let failure;
     for (; cursor >= ownFrom; cursor--) {
       const event = events[cursor];
@@ -165,19 +166,27 @@ function continuedPrompt(events, cursor, turn, ownFrom, readDirect) {
       )
         continue;
       if (
-        input ||
         event.surfaceOp !== 'append' ||
         (!isNativeRpcPrompt(event.data.source) &&
           !isNativeContinuationInput(event.data))
       )
         return;
-      input = event;
+      inputs.push(event);
     }
-    if (cursor < ownFrom || !input || !failure) return;
-    const occurrence = readDirect(input, turn);
-    if (!occurrence) return;
-    if (input.data.source.kind === 'user')
-      return input.data.content.length ? occurrence : undefined;
+    if (cursor < ownFrom || !inputs.length || !failure) return;
+    inputs.reverse();
+    const [first, ...steers] = inputs;
+    if (steers.some(({ data }) => !isNativeRpcPrompt(data.source))) return;
+    const occurrences = inputs.map((event) => readDirect(event, turn));
+    if (occurrences.some((entry) => !entry)) return;
+    if (first.data.source.kind === 'user') {
+      if (!first.data.content.length) return;
+      prior.push(occurrences);
+      return prior.reverse();
+    }
+    // Empty retry messages carry no file input. Keep a group only if that
+    // failed turn also adopted a real steer.
+    if (steers.length) prior.push(occurrences);
     cursor--;
   }
 }
@@ -324,21 +333,22 @@ export function readPromptOrigins(
   if (scheduled.length && (inherited.size || delegated || unclassified))
     return null;
   if (goal && (prompts.size || scheduled.length || unclassified)) return null;
+  const directPrompts = [...prompts.values()];
   const continued =
     purpose === 'assistant' &&
     retry &&
-    prompts.size === 1 &&
+    directPrompts[0] === retry &&
     !inherited.size &&
     !scheduled.length &&
     !unclassified
-      ? continuedPrompt(events, start.seq - 1, turn - 1, ownFrom, readDirect)
+      ? continuedTurns(events, start.seq - 1, turn - 1, ownFrom, readDirect)
       : undefined;
   return {
     turn,
-    prompts: [...prompts.values()],
+    prompts: directPrompts,
     delegated,
     inherited: [...inherited.values()],
-    ...(continued && { continuedPrompt: continued }),
+    ...(continued && { continuedTurns: continued }),
     ...(inherited.size && onlyTeamRelays && { teamRelay: true }),
     ...(subagentEpochs.size === 1 &&
       !subagentEpochs.has(undefined) && {
@@ -417,8 +427,29 @@ export async function observePromptOrigins(
       const waiting = direct
         ? null
         : delegations.pendingTeamPrompts(live, turn);
-      if (direct) origin = { ...origin, prompts: [direct] };
-      else if (waiting?.length)
+      if (direct) {
+        const { continuation, ...prompt } = direct;
+        origin = { ...origin, prompts: [prompt] };
+        if (continuation) {
+          const start = observed.events.findLast(
+            (event) =>
+              event.seq < cursor &&
+              event.type === 'turn/start' &&
+              event.data.turn === turn,
+          );
+          const prior =
+            start &&
+            continuedTurns(
+              observed.events,
+              start.seq - 1,
+              turn - 1,
+              observed.inheritedEventCount,
+              (event, sourceTurn) =>
+                nativePromptOccurrence(live, event.data, sourceTurn),
+            );
+          if (prior) origin.continuedTurns = prior;
+        }
+      } else if (waiting?.length)
         origin = {
           ...origin,
           prompts: waiting,
@@ -1095,7 +1126,13 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         return;
       const direct = nativePromptOccurrence(session, message, turn);
       // An undefined slot has seen no claim. Any competing input closes it.
-      state.preStepPrompt = state.preStepPrompt === undefined ? direct : null;
+      state.preStepPrompt =
+        state.preStepPrompt === undefined && direct
+          ? {
+              ...direct,
+              ...(isNativeContinuationInput(message) && { continuation: true }),
+            }
+          : null;
       const schedule = readScheduledMessage(message);
       if (state.preStepOpen) {
         if (message.source?.kind === 'schedule') {

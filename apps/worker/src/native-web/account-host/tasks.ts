@@ -606,12 +606,24 @@ export function createAccountHostTaskRuntime(
         unconfirmed?: true;
       }
     >();
+    const resumeReceipts = new Map<
+      string,
+      {
+        kind: 'accepted';
+        executionId: string;
+        attemptId: string;
+        receiptId: string;
+        messageId: string;
+        cursor: number;
+      }
+    >();
     const revokedPromptAttempts = new Set<string>();
     owner.revoked.addEventListener(
       'abort',
       () => {
         for (const { done } of promptTerminals.values()) done.resolve();
         revokedPromptAttempts.clear();
+        resumeReceipts.clear();
       },
       { once: true },
     );
@@ -1037,9 +1049,25 @@ export function createAccountHostTaskRuntime(
       const retained =
         task.attempt && promptTerminals.get(task.attempt.attemptId);
       const read = async (active: AbortSignal) => {
+        const attempt = task.attempt;
+        const resumed = attempt && resumeReceipts.get(attempt.attemptId);
+        if (attempt && resumed) {
+          if (task.state === 'running')
+            resumeReceipts.delete(resumed.attemptId);
+          else if (
+            (task.state === 'dispatching' || task.state === 'uncertain') &&
+            !accountSkipRequested(task) &&
+            resumed.executionId === task.id &&
+            resumed.messageId === attempt.messageId &&
+            resumed.cursor === attempt.cursor
+          )
+            return resumed;
+        }
         const observed = await observeNativeTask(task, active, joinedOffer);
-        if (observed.kind === 'failed' || observed.kind === 'succeeded')
+        if (observed.kind === 'failed' || observed.kind === 'succeeded') {
+          if (resumed) resumeReceipts.delete(resumed.attemptId);
           retained?.done.resolve();
+        }
         return observed;
       };
       if (task.state === 'recovering')
@@ -2299,6 +2327,7 @@ export function createAccountHostTaskRuntime(
           (accountTaskContinuation(task).continuation && !continuation)
         )
           throw unavailable();
+        const { messageId: resumeMessageId, cursor } = source;
         const { binding } = await taskOrigin(entry, task, false, tx, signal);
         const resume = async (active: AbortSignal, onOffer: () => void) => {
           const moved = await call(
@@ -2379,6 +2408,18 @@ export function createAccountHostTaskRuntime(
         void terminal.done.promise.then(() =>
           promptTerminals.delete(attemptId),
         );
+        const acceptResume = () => {
+          const receipt = {
+            kind: 'accepted' as const,
+            executionId: task.id,
+            attemptId,
+            receiptId: resumeMessageId,
+            messageId: resumeMessageId,
+            cursor: cursor,
+          };
+          resumeReceipts.set(attemptId, receipt);
+          return receipt;
+        };
         let offered = false;
         try {
           return await withAccountPromptScope(
@@ -2403,7 +2444,13 @@ export function createAccountHostTaskRuntime(
             },
             context,
             task.requestId,
-            { continuation: true, memory: false },
+            {
+              continuation: true,
+              resumeMessageId,
+              memory: false,
+              allowPreStepCompaction: true,
+              prepareTurn: false,
+            },
             signal,
             async (_scope, observer, _accept, beginOffer, retain) => {
               void observer.settled.then(
@@ -2411,12 +2458,40 @@ export function createAccountHostTaskRuntime(
                 () => {},
               );
               try {
-                return await resume(beginOffer(signal), () => {
+                await resume(beginOffer(signal), () => {
                   offered = true;
                   markOffered();
                 });
+                return acceptResume();
               } catch (error) {
-                if (offered) retain();
+                if (!offered) throw error;
+                retain();
+                // A positive receipt for the original request alone cannot
+                // prove this wake ran. Require this observer's new insertion.
+                const checking = AbortSignal.any([
+                  owner.revoked,
+                  AbortSignal.timeout(nativePromptPreparationMs),
+                ]);
+                const inserted = await observer
+                  .readInsertedMessageId(checking)
+                  .catch(() => undefined);
+                if (inserted === source.messageId) {
+                  const fact = await readCurrentInbox(
+                    task.nativeSessionId,
+                    {
+                      source: 'prompt',
+                      requestId: task.requestId,
+                      messageId: inserted,
+                      ...continuation,
+                    },
+                    checking,
+                  ).catch(() => null);
+                  if (
+                    fact?.cursor === source.cursor &&
+                    fact.messageId === inserted
+                  )
+                    return acceptResume();
+                }
                 throw error;
               }
             },

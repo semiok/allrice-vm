@@ -1267,6 +1267,12 @@ it.each(['schedule', 'human'] as const)(
         call,
         result,
       ]);
+      turn = 'continuation';
+      expect((await prepare(request))?.request.messages).toEqual([
+        publicReply,
+        call,
+        result,
+      ]);
       turn = 'other';
       expect(
         (

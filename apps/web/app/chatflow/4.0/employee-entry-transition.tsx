@@ -24,7 +24,10 @@ import {
   createAuthAuthoritySourceId,
   subscribeAuthEpoch,
 } from '../../../lib/d-entry/auth-authority-broadcast';
-import { waitForPrewarmPoll } from '../../../lib/d-entry/entry-client';
+import {
+  allowAccountDocumentHandoff,
+  waitForPrewarmPoll,
+} from '../../../lib/d-entry/entry-client';
 import type { AccountEntryView } from '../../../lib/d-entry/account-workbench-http';
 import {
   accountLongPollObservedThresholdMs,
@@ -496,6 +499,8 @@ export function EmployeeAccountOpening({
         ),
       });
       signal.throwIfAborted();
+      if (!allowAccountDocumentHandoff(href, sessionId, retries > 0))
+        throw Error('Account document unavailable');
       window.location.replace(href);
     }
     void open().catch(() => {
@@ -510,6 +515,7 @@ export function EmployeeAccountOpening({
     href,
     selection,
     organizationId,
+    retries,
     sessionId,
     warm,
     stop,

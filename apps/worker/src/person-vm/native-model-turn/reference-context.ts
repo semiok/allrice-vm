@@ -68,8 +68,8 @@ export function createTurnReferenceContext(dependencies: {
     // set. Links inside a reference are part of the source text.
     if (entry.account?.brandMediaAi) return undefined;
     const allowed = new Set(entry.prompts.map(({ messageId }) => messageId));
-    if (entry.account?.continuedPromptMessageId)
-      allowed.add(entry.account.continuedPromptMessageId);
+    for (const id of entry.account?.continuedPromptMessageIds ?? [])
+      allowed.add(id);
     const prepared = await prepareFileMentions(
       call,
       messages,

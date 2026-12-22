@@ -1,4 +1,7 @@
-import { renderAccountWorkbenchDocument } from '../../../../lib/d-entry/account-workbench-http';
+import {
+  stripLegacyWorkbenchSelectors,
+  renderAccountWorkbenchDocument,
+} from '../../../../lib/d-entry/account-workbench-http';
 import { accountDocumentRoutingHeader } from '@allrice/contracts';
 import { hasDEntryAccountHttpPublication } from '@allrice/database';
 
@@ -14,10 +17,12 @@ export function GET(request: Request) {
       });
     return renderAccountWorkbenchDocument(request);
   }
+  const url = new URL(request.url);
+  const query = stripLegacyWorkbenchSelectors(url.searchParams);
   return new Response(null, {
     status: 307,
     headers: {
-      location: '/' + new URL(request.url).search,
+      location: query === url.searchParams ? '/' + url.search : '/?' + query,
       'cache-control': 'private, no-store',
     },
   });

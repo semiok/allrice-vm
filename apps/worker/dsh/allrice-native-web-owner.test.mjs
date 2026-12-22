@@ -194,6 +194,64 @@ it('keeps the admitted prompt of a long turn and excludes queued and future inpu
   });
 });
 
+it('retains original and steered file sources across a long sequence of empty retries', () => {
+  const failed = (turn, input, ...steers) => [
+    { type: 'turn/start', data: { turn } },
+    ...[input, ...steers].map((data) => ({
+      type: 'user/message',
+      data,
+      surfaceOp: 'append',
+    })),
+    { type: 'assistant/attempt', data: { turn } },
+    { type: 'turn/end', data: { turn, reason: { kind: 'error' } } },
+  ];
+  const text = (requestId) => ({
+    ...userPrompt(requestId),
+    content: [{ type: 'text', text: 'authorized file mention' }],
+  });
+  const retry = (turn) => ({
+    ...userPrompt('retry-' + turn),
+    source: { ...userPrompt('retry-' + turn).source, kind: 'retry' },
+    content: [],
+  });
+  const events = [
+    ...failed(1, text('original'), text('first-steer')),
+    ...failed(2, retry(2), text('retry-steer')),
+    ...Array.from({ length: 65 }, (_, index) =>
+      failed(index + 3, retry(index + 3)),
+    ).flat(),
+    { type: 'turn/start', data: { turn: 68 } },
+    { type: 'user/message', data: retry(68), surfaceOp: 'append' },
+  ].map((event, seq) => ({ ...event, seq }));
+  expect(
+    readPromptOrigins(
+      events,
+      events.length - 1,
+      68,
+      'assistant',
+      undefined,
+      0,
+      readDirect(promptRoot),
+    )?.continuedTurns?.map((group) => group.map(({ requestId }) => requestId)),
+  ).toEqual([
+    ['original', 'first-steer'],
+    ['retry-2', 'retry-steer'],
+  ]);
+  const lastEnd = events.findLastIndex(({ type }) => type === 'turn/end');
+  events[lastEnd].data.reason.kind = 'completed';
+  expect(
+    readPromptOrigins(
+      events,
+      events.length - 1,
+      68,
+      'assistant',
+      undefined,
+      0,
+      readDirect(promptRoot),
+    )?.continuedTurns,
+  ).toBeUndefined();
+});
+
 it('counts only the durable delivery when RC.4 also admits a Schedule change notice', () => {
   const source = { kind: 'schedule' };
   const notice = {
@@ -1149,6 +1207,46 @@ it.each([true, false])(
     }
   },
 );
+
+it('observes only a newly reinserted retry and grants early compaction to its exact claim', async () => {
+  const f = promptFixture();
+  const issue = { ...f.issue(), continuation: true };
+  const retry = f.message(issue);
+  retry.source.kind = 'retry';
+  retry.content = [];
+  f.agent.inbox.nextTurn.push(retry);
+  const reader = f.open({
+    ...issue,
+    resumeMessageId: retry.id,
+    allowPreStepCompaction: true,
+  });
+  const claim = {
+    ...nativePromptOccurrence(f.agent.session, retry, 1),
+    continuation: true,
+  };
+  try {
+    expect(await f.next(reader)).toBe('ready');
+    expect(await f.outcome(issue)).toEqual({ messageId: null });
+    f.emit('claimed', retry, 1);
+    expect(f.observe.canCompactBeforeStep(claim)).toBe(false);
+    const unrelated = { ...retry, id: randomUUID() };
+    f.agent.inbox.nextTurn.push(unrelated);
+    f.emit('inserted', unrelated, 1);
+    expect(await f.outcome(issue)).toEqual({ messageId: null });
+    f.emit('inserted', retry, 1);
+    expect(await f.outcome(issue)).toEqual({ messageId: retry.id });
+    f.emit('claimed', retry, 1);
+    expect(f.observe.canCompactBeforeStep(claim)).toBe(true);
+    expect(
+      f.observe.canCompactBeforeStep({ ...claim, continuation: false }),
+    ).toBe(false);
+    expect(await f.next(reader)).toContain('inserted ');
+    expect(await f.next(reader)).toContain('claimed ');
+  } finally {
+    f.lifetime.abort();
+    await reader.cancel();
+  }
+});
 
 it('attests vocational declarations only for the exact current direct human claim', () => {
   const f = promptFixture(true);

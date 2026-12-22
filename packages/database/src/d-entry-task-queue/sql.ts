@@ -238,13 +238,24 @@ export async function writeTransitionRow(
     if (postponedPosition === null)
       throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
   }
+  const continuation =
+    previous.source === 'prompt' &&
+    isNativeContinuationRequest(previous.input.request);
+  const resumed =
+    options.arm === 'resume' && continuation
+      ? options.checkpoint?.source
+      : undefined;
+  const originalScope = resumed?.operation === 'dispatch' && resumed.attemptId;
   const [row] = await tx<Row[]>`
     update allrice_d_entry_task_queue set
       ${
         options.arm
           ? tx`native_attempt_id=claim_id,native_instance_id=claim_instance_id,
             native_epoch=claim_epoch,native_generation=claim_generation,
-            native_operation=${options.arm},native_receipt_id=null,native_message_id=null,native_cursor=null,`
+            native_operation=${options.arm},
+            native_receipt_id=${resumed?.receiptId ?? null},
+            native_message_id=${resumed?.messageId ?? null},
+            native_cursor=${resumed?.cursor ?? null},`
           : options.resetAttempt
             ? tx`native_attempt_id=null,native_instance_id=null,native_epoch=null,native_generation=null,native_operation=null,native_receipt_id=null,native_message_id=null,native_cursor=null,`
             : options.receiptId !== undefined
@@ -254,14 +265,6 @@ export async function writeTransitionRow(
       ${
         options.acceptance
           ? tx`native_message_id=${options.acceptance.messageId},native_cursor=${options.acceptance.cursor},`
-          : tx``
-      }
-      ${
-        options.arm === 'dispatch' &&
-        (previous.source === 'delegation' ||
-          (previous.source === 'prompt' &&
-            isNativeContinuationRequest(previous.input.request)))
-          ? tx`input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(claim_id::text)),`
           : tx``
       }
       ${
@@ -291,14 +294,19 @@ export async function writeTransitionRow(
             : tx``
       }
       ${
-        options.input
-          ? tx`input=${tx.json(options.input)},`
-          : options.markDispatchReplayed
-            ? tx`input=jsonb_set(input, array[${dispatchReplayedKey}]::text[], 'true'::jsonb),`
-            : options.terminalTurn !== undefined
-              ? tx`input=jsonb_set(input, array[${terminalTurnKey}]::text[],
+        originalScope
+          ? tx`input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(${originalScope}::text)),`
+          : options.arm === 'dispatch' &&
+              (previous.source === 'delegation' || continuation)
+            ? tx`input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(claim_id::text)),`
+            : options.input
+              ? tx`input=${tx.json(options.input)},`
+              : options.markDispatchReplayed
+                ? tx`input=jsonb_set(input, array[${dispatchReplayedKey}]::text[], 'true'::jsonb),`
+                : options.terminalTurn !== undefined
+                  ? tx`input=jsonb_set(input, array[${terminalTurnKey}]::text[],
                   coalesce(to_jsonb(${options.terminalTurn}::bigint), 'null'::jsonb)),`
-              : tx``
+                  : tx``
       }
       ${postponedPosition !== null ? tx`dispatch_position=${postponedPosition},eligible_at=clock_timestamp()+interval '1 second',` : tx``}
       state=${to}, updated_at=clock_timestamp()

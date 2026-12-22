@@ -6181,8 +6181,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 active,
               );
               expect(admitted.attempt.observation?.human ?? null).toBeNull();
-              expect(admitted.continuedPromptMessageId).toBeTypeOf('string');
-              admittedContinuations.push(admitted.continuedPromptMessageId!);
+              expect(admitted.continuedPromptMessageIds).toEqual([
+                expect.any(String),
+              ]);
+              admittedContinuations.push(...admitted.continuedPromptMessageIds);
             }
             const reference = randomBytes(32).toString('base64url');
             references.set(reference, {
@@ -7981,13 +7983,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await f.state(original.id)).toBe('uncertain');
   }, 30_000);
 
-  it.each(['human', 'retry'] as const)(
+  it.each([
+    'human',
+    'retry',
+    'retry adopted before arm',
+    'retry with a lost resume ACK',
+    'retry with a retained checkpoint and a lost resume ACK',
+  ] as const)(
     'authorizes recovery only from the joined original %s and its current durable arm',
     async (kind) => {
       const f = await setup();
       const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
       const requestId = randomUUID();
-      const retry = kind === 'retry';
+      const retry = kind !== 'human';
       const ticket = retry
         ? await queue.enqueuePrompt(
             f.context,
@@ -8014,7 +8022,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const messageId = randomUUID();
       const acceptance = { receiptId: messageId, messageId, cursor: 9 };
       await queue.accepted(f.initial, first, acceptance);
-      const replacement = await f.takeover(true);
+      let replacement = await f.takeover(true);
       const [prior] = await f.hostStore.readRecoveryCandidates(replacement);
       expect(prior?.executionId).toBe(ticket.id);
       await expect(
@@ -8046,12 +8054,30 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         state: 'resume-native',
         cursor: acceptance.cursor,
       });
-      const reclaimed = await queue.recoverNext(replacement);
+      let reclaimed = await queue.recoverNext(replacement);
       if (reclaimed?.kind !== 'reconcile')
         throw Error('lost native recovery arm');
       expect(
         await readAccountRecoveryDecision(replacement, reclaimed.task),
       ).toBe(true);
+      if (kind === 'retry adopted before arm') {
+        replacement = await f.takeover(true);
+        const [adoptedFence] =
+          await f.hostStore.readRecoveryCandidates(replacement);
+        await expect(
+          readAccountRecoveryPrompt(f.a, adoptedFence!, signal),
+        ).resolves.toEqual(expected);
+        await f.hostStore.recordRecovery(replacement, adoptedFence!, {
+          state: 'resume-native',
+          cursor: acceptance.cursor,
+        });
+        reclaimed = await queue.recoverNext(replacement);
+        if (reclaimed?.kind !== 'reconcile')
+          throw Error('lost unarmed adoption');
+        expect(
+          await readAccountRecoveryDecision(replacement, reclaimed.task),
+        ).toBe(true);
+      }
       const checkpoint = {
         checkpointId: 'a'.repeat(64),
         source: reclaimed.task.attempt!,
@@ -8078,9 +8104,47 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         current(replacement, f.a, armed, checkpoint, signal, resumed),
       ).resolves.toBe(messageId);
       if (retry) {
-        expect(await queue.accepted(replacement, armed, acceptance)).toBe(true);
+        expect(armed.attempt).toMatchObject(acceptance);
+        const lostAck = kind.includes('lost resume ACK');
+        if (!lostAck)
+          expect(await queue.accepted(replacement, armed, acceptance)).toBe(
+            true,
+          );
+        if (kind.includes('retained checkpoint')) {
+          // Simulate an armed row written by the previous release.
+          await db`update allrice_d_entry_task_queue
+            set native_receipt_id=null, native_message_id=null, native_cursor=null,
+              input=input-'nativeDispatchScopeId'
+            where id=${ticket.id}`;
+        }
         const successor = await f.takeover(true);
-        const [again] = await f.hostStore.readRecoveryCandidates(successor);
+        let [again] = await f.hostStore.readRecoveryCandidates(successor);
+        if (lostAck) {
+          expect(again).toMatchObject({ stage: 'dispatching', messageId });
+          const job = await f.hostStore.read(successor.personId);
+          const receipt = {
+            ...acceptance,
+            attemptId: armed.attempt!.attemptId,
+            resumedScopeId: first.attempt!.attemptId,
+          };
+          await expect(
+            f.hostStore.recoverPromptAcceptance(
+              successor,
+              job!.jobId!,
+              again!,
+              { ...receipt, resumedScopeId: randomUUID() },
+              signal,
+            ),
+          ).resolves.toBeNull();
+          again = (await f.hostStore.recoverPromptAcceptance(
+            successor,
+            job!.jobId!,
+            again!,
+            receipt,
+            signal,
+          ))!;
+          expect(again).toMatchObject({ stage: 'accepted', messageId });
+        }
         await expect(
           readAccountRecoveryPrompt(f.a, again!, signal),
         ).resolves.toEqual(expected);
@@ -26233,13 +26297,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         scopeId: string;
         turn: number;
       }[];
-      continuedPrompt?: {
+      continuedTurns?: {
         sessionId: string;
         messageId: string;
         requestId: string;
         scopeId: string;
         turn: number;
-      };
+      }[][];
       promptIds: string[];
       scheduled: undefined;
     };
@@ -26893,6 +26957,55 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       // A native continuation brings back the authorized input from the failed
       // turn. The exact retry remains the only occurrence on the current call.
+      const steerRequestId = randomUUID();
+      const steered = await queue.enqueuePrompt(
+        f.context,
+        f.a,
+        {
+          requestId: steerRequestId,
+          input: {
+            request: {
+              sessionId,
+              mode: 'queue',
+              content: message.content,
+            },
+          },
+        },
+        active,
+      );
+      const steer = await queue.beginSteerQueued(
+        host,
+        f.context,
+        steered.id,
+        f.a.threadId,
+      );
+      if (steer.kind !== 'armed') throw Error('Missing admitted steer');
+      const steeredId = MessageId(randomUUID());
+      expect(
+        await queue.commitSteerQueued(
+          host,
+          steered.id,
+          steer.attempt.attemptId,
+          {
+            messageId: steeredId,
+            receiptId: steeredId,
+            cursor: accepted.cursor + 2,
+          },
+        ),
+      ).toBe(true);
+      const steeredMessage = {
+        ...message,
+        id: steeredId,
+        source: {
+          kind: 'user' as const,
+          rpcId: steerRequestId as SessionRequestId,
+          principal: {
+            kind: 'allrice-d-entry' as const,
+            scopeId: steer.attempt.attemptId,
+            identity: employeeA,
+          },
+        },
+      };
       await db`update allrice_runs set state='failed' where id=${armed.id}`;
       expect(
         await queue.terminal(
@@ -26944,7 +27057,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         turn: 2,
         sourceTurn: 2,
         cursor: SessionSeq(retryReceipt.cursor + 5),
-        continuedPrompt: activeAttempt.prompts[0],
+        continuedTurns: [
+          [
+            activeAttempt.prompts[0]!,
+            {
+              sessionId,
+              messageId: steeredId,
+              requestId: steerRequestId,
+              scopeId: steer.attempt.attemptId,
+              turn: 1,
+            },
+          ],
+        ],
         prompts: [
           {
             sessionId,
@@ -26965,14 +27089,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       });
       const preparedRetry = await attached.prepareReferences!(
         retryCall,
-        [message, attemptedRetry],
+        [
+          {
+            ...message,
+            content: [{ type: 'text', text: 'I will add the document' }],
+          },
+          steeredMessage,
+          attemptedRetry,
+        ],
         active,
       );
       expect(preparedRetry?.materialHistory).toEqual([]);
-      expect(JSON.stringify(preparedRetry?.messages[0])).toContain(
+      expect(JSON.stringify(preparedRetry?.messages[1])).toContain(
         'AllRiceOffice192 中文验收',
       );
-      expect(preparedRetry?.messages[1]).toEqual(attemptedRetry);
+      expect(preparedRetry?.messages[2]).toEqual(attemptedRetry);
     } finally {
       await attached.close();
       currentAuthority.close();

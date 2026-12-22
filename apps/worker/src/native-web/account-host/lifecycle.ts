@@ -5,6 +5,7 @@ import { accountModelSyncCapability } from '../account-capabilities/model-wire.j
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   isNativeContinuationRequest,
+  UuidSchema,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
@@ -1046,8 +1047,6 @@ export function createAccountHostLifecycle(
   > = async (host, prior, signal) => {
     if (
       prior.vmId !== host.vmId ||
-      prior.messageId ||
-      prior.cursor !== null ||
       (prior.stage !== 'dispatching' && prior.stage !== 'effect-unknown')
     )
       return null;
@@ -1059,30 +1058,54 @@ export function createAccountHostLifecycle(
     const [offer] = await withDatabaseShortReadProjection(
       signal,
       (sql) => sql<
-        { request_id: string; native_attempt_id: string; request: unknown }[]
-      >`select request_id,native_attempt_id,input->'request' as request from allrice_d_entry_task_queue
+        {
+          request_id: string;
+          native_attempt_id: string;
+          request: unknown;
+          native_operation: 'dispatch' | 'resume';
+          scope_id: string | null;
+        }[]
+      >`select request_id,native_attempt_id,input->'request' as request,native_operation,
+        coalesce(input->>'nativeDispatchScopeId', case
+          when checkpoint->'source'->>'operation'='dispatch'
+          then checkpoint->'source'->>'attemptId' end) as scope_id
+      from allrice_d_entry_task_queue
       where id=${prior.executionId} and person_id=${host.personId} and organization_id=${host.organizationId}
         and vm_id=${host.vmId} and native_session_id=${prior.nativeSessionId} and source='prompt'
         and state in ('dispatching','uncertain') and claim_generation=${prior.generation}
-        and native_generation=${prior.generation} and native_operation='dispatch'
-        and native_attempt_id is not null and native_message_id is null and no_acceptance_retryable is null`,
+        and native_generation=${prior.generation} and native_attempt_id is not null
+        and (
+          (native_operation='dispatch' and native_message_id is null and no_acceptance_retryable is null)
+          or native_operation='resume'
+        )`,
     );
     if (!offer) return null;
+    const continuation = isNativeContinuationRequest(offer.request);
+    const resumed = offer.native_operation === 'resume';
+    const scopeId = resumed
+      ? UuidSchema.safeParse(offer.scope_id).data
+      : offer.native_attempt_id;
+    if (
+      !scopeId ||
+      (resumed
+        ? !continuation || !prior.messageId || prior.cursor === null
+        : prior.messageId !== null || prior.cursor !== null)
+    )
+      return null;
     const fact = await readInbox(
       entry,
       prior.nativeSessionId,
       {
         source: 'prompt',
         requestId: offer.request_id,
-        scopeId: offer.native_attempt_id,
-        ...(isNativeContinuationRequest(offer.request) && {
-          continuation: true,
-        }),
+        scopeId,
+        ...(resumed && prior.messageId && { messageId: prior.messageId }),
+        ...(continuation && { continuation: true }),
       },
       signal,
       owner,
     );
-    if (!fact) return null;
+    if (!fact || (resumed && fact.cursor !== prior.cursor)) return null;
     return input.store.recoverPromptAcceptance(
       host,
       job.jobId,
@@ -1091,6 +1114,7 @@ export function createAccountHostLifecycle(
         attemptId: offer.native_attempt_id,
         messageId: fact.messageId,
         cursor: fact.cursor,
+        ...(resumed && { resumedScopeId: scopeId }),
       },
       signal,
     );

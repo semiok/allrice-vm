@@ -511,6 +511,16 @@ export function parseAccountEntryQuery(query: URLSearchParams) {
     : null;
 }
 
+export function stripLegacyWorkbenchSelectors(query: URLSearchParams) {
+  const selection = new URLSearchParams(query);
+  for (const alias of ['employee', 'session', 'organizationId']) {
+    if (selection.getAll(alias).length > 1) return query;
+    selection.delete(alias);
+  }
+  const parsed = parseAccountEntryQuery(selection)?.selection;
+  return parsed && ('mode' in parsed || parsed.threadId) ? selection : query;
+}
+
 export function accountEntryFailureStatus(error: unknown) {
   if (error instanceof DataAccessError) {
     if (error.code === 'authentication_required') return 'sign-in';

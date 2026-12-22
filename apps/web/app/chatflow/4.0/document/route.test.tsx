@@ -894,6 +894,20 @@ it('redirects a bare account navigation to discovery after authenticating', asyn
   expect(requestAccount).not.toHaveBeenCalled();
 });
 
+it('canonicalizes only complete legacy document bookmarks', async () => {
+  const request = (search: string) =>
+    new Request('https://allrice.test/chatflow/4.0/account?' + search);
+  const compatible = await legacyAccount(
+    request(query + '&session=former&employee=old'),
+  );
+  expect(compatible.status).toBe(307);
+  expect(compatible.headers.get('location')).toBe('/?' + query);
+  const conflict = query + '&mode=draft&session=former';
+  const conflicting = await legacyAccount(request(conflict));
+  expect(conflicting.status).toBe(307);
+  expect(conflicting.headers.get('location')).toBe('/?' + conflict);
+});
+
 it('retains the login redirect for a bare account navigation', async () => {
   authenticated.mockRejectedValueOnce(
     new DataAccessError('authentication_required'),

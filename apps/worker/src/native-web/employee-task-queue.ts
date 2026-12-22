@@ -1,6 +1,7 @@
 import { accountUpgradeAdmission } from '../person-vm/host-lifecycle/account-upgrade-drain.js';
 import {
   DEntryTaskTerminalOutcomeSchema,
+  isNativeContinuationRequest,
   sameDEntryAccountHost,
   type DEntryTaskTerminalOutcome,
 } from '@allrice/contracts';
@@ -1241,7 +1242,9 @@ export function createEmployeeTaskDispatcher(input: {
           (task.state === 'running' ||
             (task.state === 'dispatching' &&
               task.source === 'prompt' &&
-              !task.attempt?.messageId) ||
+              (!task.attempt?.messageId ||
+                (task.attempt.operation === 'resume' &&
+                  isNativeContinuationRequest(task.input.request)))) ||
             task.state === 'recovering' ||
             task.state === 'uncertain' ||
             (task.source === 'delegation' && task.state === 'dispatching')),

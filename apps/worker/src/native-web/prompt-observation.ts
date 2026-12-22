@@ -211,6 +211,7 @@ export function observeNativePrompt(
     scopeId: string;
     requestId: string;
     continuation?: true;
+    resumeMessageId?: string;
     allowPreStepCompaction?: true;
   },
   signal: AbortSignal,

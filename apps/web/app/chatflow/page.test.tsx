@@ -158,6 +158,24 @@ describe('ChatFlow 4.2 default entry routing', () => {
     expect(entry.find).not.toHaveBeenCalled();
   });
 
+  it('preserves the complete selection when a legacy bookmark has retired aliases', async () => {
+    const searchParams = Promise.resolve({
+      ...savedSelection,
+      session: 'old-thread',
+      employee: 'old-employee',
+      organizationId: 'legacy-organization',
+    });
+    const target = '/?' + new URLSearchParams(savedSelection);
+    await expect(ChatFlowPage({ searchParams })).rejects.toHaveProperty(
+      'message',
+      target,
+    );
+    await expect(LegacyWorkbenchPage({ searchParams })).rejects.toHaveProperty(
+      'message',
+      target,
+    );
+  });
+
   it('routes reference downloads and recovers legacy chat bookmarks', async () => {
     const organizationId = '10000000-0000-4000-8000-000000000000';
     const workspaceId = '10000000-0000-4000-8000-000000000001';

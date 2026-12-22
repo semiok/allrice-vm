@@ -102,7 +102,7 @@ export function assertExactModelAttempt(
     current.sourceTurn !== expected.sourceTurn ||
     current.delegated !== expected.delegated ||
     !isDeepStrictEqual(current.prompts, expected.prompts) ||
-    !isDeepStrictEqual(current.continuedPrompt, expected.continuedPrompt) ||
+    !isDeepStrictEqual(current.continuedTurns, expected.continuedTurns) ||
     !isDeepStrictEqual(
       current.observation?.human,
       expected.observation?.human,

@@ -287,8 +287,12 @@ export async function readAccountRecoveryPrompt(
         and q.input ? 'nativeDispatchScopeId'))
       and (
         (q.state='running' and q.native_generation=${prior.generation})
-        or (q.source='delegation' and q.state='recovering' and q.native_generation<>${prior.generation}
-          and (q.input ? 'teamReturnAuthorization' or q.input->>'teamReturnToLead'='true')
+        or (q.state='recovering' and q.native_generation<>${prior.generation}
+          and ((q.source='delegation' and (
+            q.input ? 'teamReturnAuthorization' or q.input->>'teamReturnToLead'='true'
+          )) or (q.source='prompt' and q.input->'request'->>'mode'='queue'
+            and q.input->'request'->'content'='[]'::jsonb
+          ))
           and exists (
             select 1 from allrice_d_entry_account_execution_fences original
             where original.person_id=q.person_id and original.organization_id=q.organization_id
@@ -378,7 +382,11 @@ export async function readAccountRecoveryDecision(
       and original.recovery='resume-native' and original.superseded_by=original.recovery_generation
       and original.message_id=${attempt.messageId} and original.recovery_cursor=${attempt.cursor}
       and (original.superseded_by=${host.generation} or (
-        ${usesDelegationRecoveryCut(task) && attempt.receiptId === attempt.messageId}
+        ${
+          (usesDelegationRecoveryCut(task) ||
+            Boolean(accountTaskContinuationCut(task))) &&
+          attempt.receiptId === attempt.messageId
+        }
         and original.cursor=${attempt.cursor}
         and exists (
           select 1 from allrice_d_entry_account_execution_fences adopted
@@ -401,6 +409,8 @@ export async function assertAccountRecoveryArm(
   operation: 'resume' | 'discard',
 ) {
   const { source } = checkpoint;
+  const continuation =
+    operation === 'resume' && accountTaskContinuationCut(task);
   if (
     task.attempt?.operation !== 'resume' ||
     (source.operation !== 'dispatch' &&
@@ -427,7 +437,13 @@ export async function assertAccountRecoveryArm(
       and q.workspace_id=${binding.workspaceId} and q.thread_id=${binding.threadId}
       and q.employee_instance_id=${binding.employeeInstanceId}
       and q.source=${task.source} and q.request_id=${task.requestId}
-      and q.native_operation='resume' and q.native_message_id is null
+      and q.native_operation='resume'
+      ${
+        continuation
+          ? tx`and q.native_message_id=${source.messageId} and q.native_receipt_id=${source.receiptId}
+              and q.native_cursor=${source.cursor} and q.input->>'nativeDispatchScopeId'=${continuation.scopeId}`
+          : tx`and q.native_message_id is null`
+      }
       and q.checkpoint=${tx.json(checkpoint)}
       and f.superseded_by is null and f.message_id=${source.messageId} and f.cursor=${source.cursor}
       ${
