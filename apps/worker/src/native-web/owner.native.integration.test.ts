@@ -2435,7 +2435,7 @@ it.skipIf(!cli).each(['ordinary', 'continuation'] as const)(
       'ended',
     );
     expect(read).toHaveBeenCalledWith(
-      { kind: 'body', name, revision, offset: 0 },
+      { kind: 'body', name, revision },
       expect.any(AbortSignal),
     );
   },
