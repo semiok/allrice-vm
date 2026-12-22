@@ -1342,6 +1342,28 @@ export async function apply(ctx: Context, config: Configuration) {
       (agent) => assertNativeEmployeeAgent(ctx, agent, args.binding),
       mayRemove,
     );
+
+  async function discardRecovery(
+    args: Discard & { checkpointId: string },
+    signal: AbortSignal,
+    continuation = false,
+  ) {
+    const sourceMatches = continuation
+      ? args.continuation === true &&
+        z.uuid().safeParse(args.scopeId).success &&
+        typeof args.requestId === 'string' &&
+        args.requestId.length > 0 &&
+        args.requestId.length <= 256
+      : args.continuation === undefined &&
+        /^[a-f0-9]{64}$/.test(args.requestId);
+    if (!matchesDiscardRoot(args) || !sourceMatches)
+      throw Error('D_ENTRY_RECOVERY_DISCARD_DENIED');
+    if (!/^[a-f0-9]{64}$/.test(args.checkpointId))
+      throw Error('D_ENTRY_RECOVERY_DISCARD_UNCONFIRMED');
+    const receipt = await discardRecoveryInput(args, signal);
+    if (!receipt) throw Error('D_ENTRY_RECOVERY_DISCARD_UNCONFIRMED');
+    return { messageId: receipt.messageId, cursor: receipt.cursor };
+  }
   const ownerSkipPermit = z.strictObject({
     loginSessionId: z.uuid(),
     deadline: z.number().positive(),
@@ -1688,21 +1710,14 @@ export async function apply(ctx: Context, config: Configuration) {
         unstage?.();
       }
     },
-    'discard-team-return': async (
-      args: Resume & {
-        checkpointId: string;
-        preset: DEntryEmployeePresetSnapshot;
-      },
+    'discard-team-return': (
+      args: Discard & { checkpointId: string },
       signal: AbortSignal,
-    ) => {
-      if (!matchesDiscardRoot(args) || !/^[a-f0-9]{64}$/.test(args.requestId))
-        throw Error('D_ENTRY_TEAM_RETURN_DISCARD_DENIED');
-      if (!/^[a-f0-9]{64}$/.test(args.checkpointId))
-        throw Error('D_ENTRY_TEAM_RETURN_DISCARD_UNCONFIRMED');
-      const receipt = await discardRecoveryInput(args, signal);
-      if (!receipt) throw Error('D_ENTRY_TEAM_RETURN_DISCARD_UNCONFIRMED');
-      return { messageId: receipt.messageId, cursor: receipt.cursor };
-    },
+    ) => discardRecovery(args, signal),
+    'discard-unoffered-continuation': (
+      args: Discard & { checkpointId: string },
+      signal: AbortSignal,
+    ) => discardRecovery(args, signal, true),
     'discard-uncertain-prompt': async (
       args: Discard & { permit?: unknown },
       signal: AbortSignal,

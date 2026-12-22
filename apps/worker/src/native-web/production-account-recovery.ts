@@ -29,6 +29,7 @@ import type { PendingAccountRecovery } from './account-pending-recovery.js';
 import {
   accountTaskContinuation,
   accountTaskContinuationCut,
+  accountTaskInboxAcceptance,
 } from './account-task-observer.js';
 import {
   NativePromptReprepare,
@@ -97,13 +98,12 @@ export async function settleRequestedAccountSkip(
   } | null>,
 ) {
   const request = accountSkipRequest(task);
-  const attempt = task.attempt;
+  const receipt = accountTaskInboxAcceptance(task);
   const continuation = accountTaskContinuationCut(task);
   if (
     task.state !== 'uncertain' ||
     !request ||
-    !attempt?.messageId ||
-    attempt.cursor === null ||
+    !receipt ||
     (accountTaskContinuation(task).continuation && !continuation)
   )
     return false;
@@ -117,8 +117,8 @@ export async function settleRequestedAccountSkip(
       {
         requestId: task.requestId,
         nativeSessionId: task.nativeSessionId,
-        messageId: attempt.messageId,
-        cursor: attempt.cursor,
+        messageId: receipt.messageId,
+        cursor: receipt.cursor,
         ...continuation,
       },
       signal,
@@ -409,17 +409,17 @@ export async function assertAccountRecoveryArm(
   operation: 'resume' | 'discard',
 ) {
   const { source } = checkpoint;
-  const continuation =
-    operation === 'resume' && accountTaskContinuationCut(task);
+  const continuation = accountTaskContinuationCut(task);
   if (
     task.attempt?.operation !== 'resume' ||
-    (source.operation !== 'dispatch' &&
-      (operation !== 'resume' || !accountTaskContinuationCut(task))) ||
+    (source.operation !== 'dispatch' && !continuation) ||
     source.generation === host.generation ||
     !source.messageId ||
     source.receiptId !== source.messageId ||
     source.cursor === null ||
-    (operation === 'discard' && !usesDelegationRecoveryCut(task))
+    (operation === 'discard' &&
+      !continuation &&
+      !usesDelegationRecoveryCut(task))
   )
     throw denied();
   const [arm] = await tx`
@@ -437,13 +437,8 @@ export async function assertAccountRecoveryArm(
       and q.workspace_id=${binding.workspaceId} and q.thread_id=${binding.threadId}
       and q.employee_instance_id=${binding.employeeInstanceId}
       and q.source=${task.source} and q.request_id=${task.requestId}
-      and q.native_operation='resume'
-      ${
-        continuation
-          ? tx`and q.native_message_id=${source.messageId} and q.native_receipt_id=${source.receiptId}
-              and q.native_cursor=${source.cursor} and q.input->>'nativeDispatchScopeId'=${continuation.scopeId}`
-          : tx`and q.native_message_id is null`
-      }
+      and q.native_operation='resume' and q.native_message_id is null
+      ${continuation ? tx`and q.input->>'nativeDispatchScopeId'=${continuation.scopeId}` : tx``}
       and q.checkpoint=${tx.json(checkpoint)}
       and f.superseded_by is null and f.message_id=${source.messageId} and f.cursor=${source.cursor}
       ${

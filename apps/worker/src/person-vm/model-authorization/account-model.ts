@@ -664,11 +664,12 @@ export function createProductionAccountModel(
         const [original, ...steers] = round;
         const root = original && rows.get(original.requestId);
         const originalRetry = isNativeContinuationRequest(root?.input.request);
+        const inheritedRetry = i > 0;
         if (
           !root ||
           root.state !== 'failed' ||
           root.native_message_id !== original.messageId ||
-          originalRetry !== i > 0 ||
+          originalRetry !== inheritedRetry ||
           (root.native_operation === 'dispatch'
             ? root.native_attempt_id !== original.scopeId
             : root.native_operation !== 'resume' ||
@@ -689,12 +690,13 @@ export function createProductionAccountModel(
             target?.taskId !== root.id ||
             target.messageId !== steer.messageId ||
             target.cursor !== Number(row.native_cursor) ||
+            // A4 binds the admitted actor to the steer scope on the target
+            // task. The steer row keeps the login that first queued it.
             !allowed.some(
               (entry) =>
                 entry.taskId === row.id &&
                 entry.requestId === steer.requestId &&
-                entry.scopeId === steer.scopeId &&
-                entry.loginSessionId === row.login_session_id,
+                entry.scopeId === steer.scopeId,
             )
           )
             return denied();

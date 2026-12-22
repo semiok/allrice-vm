@@ -201,24 +201,42 @@ export function matchesCurrentUncertainDispatch(
   );
 }
 
+/** The current attempt receives an ACK of its own. Only a narrowly scoped
+ * continuation can use its original checkpoint to reconcile the Inbox. */
+export function continuationResumeSource(row: Row) {
+  const source = row.checkpoint?.source;
+  return row.source === 'prompt' &&
+    row.native_operation === 'resume' &&
+    isNativeContinuationRequest(row.input.request) &&
+    source?.messageId &&
+    source.cursor !== null &&
+    source.receiptId === source.messageId
+    ? source
+    : undefined;
+}
+
+export function promptInboxAcceptance(row: Row) {
+  if (row.native_message_id && row.native_cursor !== null)
+    return {
+      messageId: row.native_message_id,
+      cursor: Number(row.native_cursor),
+    };
+  const source = continuationResumeSource(row);
+  return source && { messageId: source.messageId!, cursor: source.cursor! };
+}
+
 export function matchesUncertainContinuationResume(
   row: Row,
   host: DEntryTaskHost,
   acceptance: DEntryTaskNativeAcceptance | null,
 ) {
-  const source = row.checkpoint?.source;
+  const source = continuationResumeSource(row);
   return (
     acceptance !== null &&
-    row.source === 'prompt' &&
-    isNativeContinuationRequest(row.input.request) &&
-    row.native_operation === 'resume' &&
     row.native_generation === host.generation &&
     row.native_instance_id === host.instanceId &&
     Number(row.native_epoch) === host.leaseEpoch &&
     row.no_acceptance_retryable === null &&
-    acceptance.messageId === row.native_message_id &&
-    acceptance.receiptId === row.native_receipt_id &&
-    acceptance.cursor === Number(row.native_cursor) &&
     source?.messageId === acceptance.messageId &&
     source.receiptId === acceptance.receiptId &&
     source.cursor === acceptance.cursor

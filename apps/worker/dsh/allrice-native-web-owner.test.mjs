@@ -215,7 +215,25 @@ it('retains original and steered file sources across a long sequence of empty re
     content: [],
   });
   const events = [
-    ...failed(1, text('original'), text('first-steer')),
+    ...failed(
+      1,
+      text('original'),
+      {
+        id: 'slash-instructions',
+        source: {
+          kind: 'skill-invocation',
+          name: 'office',
+          form: 'instructions',
+        },
+        content: [
+          {
+            type: 'text',
+            text: '<skill_content name="office">Read a document</skill_content>',
+          },
+        ],
+      },
+      text('first-steer'),
+    ),
     ...failed(2, retry(2), text('retry-steer')),
     ...Array.from({ length: 65 }, (_, index) =>
       failed(index + 3, retry(index + 3)),

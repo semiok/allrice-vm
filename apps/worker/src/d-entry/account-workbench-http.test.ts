@@ -2620,6 +2620,29 @@ it('publishes batched mux frames through one publishAccount transaction and reje
     frames: ['{"type":"item","streamId":"s2","value":"still-open"}'],
   });
 
+  const removals = Array.from({ length: 70 }, (_, index) =>
+    JSON.stringify({
+      type: 'item',
+      streamId: 'access',
+      value: {
+        type: 'remove',
+        resource: { kind: 'session', id: 'root-' + index },
+      },
+    }),
+  );
+  publishSpy.mockClear();
+  await capturedSocket!.sendBatch!(removals, undefined, [], 'access');
+  await vi.waitFor(() => expect(received).toHaveLength(initialCount + 3));
+  expect(publishSpy).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(received.at(-1)!)).toMatchObject({
+    streamId: 'access',
+    frameBatches: [removals.slice(0, 64), removals.slice(64)],
+  });
+  await expect(
+    capturedSocket!.sendBatch!(removals, undefined, [source], 'access'),
+  ).rejects.toThrow();
+  expect(publishSpy).toHaveBeenCalledTimes(1);
+
   const lockTimeout = Object.assign(Error('fixture row lock budget'), {
     code: '55P03',
   });

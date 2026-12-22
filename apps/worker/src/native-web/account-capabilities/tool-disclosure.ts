@@ -343,6 +343,7 @@ export function readAccountToolDisclosure(
   },
   teamReturnDenial?: string,
   session?: Session,
+  continuation = false,
 ): AccountToolDisclosure {
   const deniedCalls =
     teamReturnDenial === undefined
@@ -406,6 +407,7 @@ export function readAccountToolDisclosure(
   let hasCurrentIndependentData = false;
   let currentTurn: number | undefined;
   let firstInput = true;
+  let humanContext = false;
   const hide = (id: string, sequence: number) => {
     hidden.add(id);
     restrictedSequences.add(sequence);
@@ -544,6 +546,7 @@ export function readAccountToolDisclosure(
       case 'turn/start':
         currentTurn = event.data.turn;
         firstInput = true;
+        humanContext = false;
         afterRestrictedCall = false;
         afterMemoryFrame = false;
         afterFileHistory = false;
@@ -653,15 +656,18 @@ export function readAccountToolDisclosure(
           restrictedSequences.add(event.seq);
         }
         if (inputKind === 'schedule' || inputKind === 'goal') {
+          humanContext = false;
           if (inputKind === 'schedule') scheduledInput = true;
           if (firstInput) boundaries.add(id);
           firstInput = false;
-        } else if (inputKind === 'user') {
+        } else if (inputKind === 'user' || inputKind === 'retry') {
+          if (firstInput) humanContext = true;
           firstInput = false;
         } else if (
           inputKind === 'agent-message' ||
           inputKind === 'subagent-settled'
         ) {
+          humanContext = false;
           firstInput = false;
         } else if (source.kind === 'compact-checkpoint') {
           // rc.2 cites the compaction, the summary and the replaced nodes.
@@ -822,7 +828,9 @@ export function readAccountToolDisclosure(
                     turnSources.size > 0)) ||
                 usesMemory
               : !projected &&
-                (teamReturnDenial === undefined || afterRestrictedCall);
+                (afterRestrictedCall ||
+                  (teamReturnDenial === undefined &&
+                    !(continuation && humanContext)));
         if (derived) hide(id, event.seq);
         calls.clear();
         brandDataCalls.clear();

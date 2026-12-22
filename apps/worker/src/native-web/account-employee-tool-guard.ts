@@ -36,6 +36,8 @@ import type {
   ModelSourceHistoryProof,
 } from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
+import { LlmError } from '@deepseek-ai/dsh-llm';
+import { isNativeContinuationInput } from './account-capabilities/session-binding-wire.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
@@ -405,7 +407,12 @@ export function installAccountEmployeeToolGuard(
     type InboxMessageId = Agent['inbox']['nextTurn'][number]['id'];
     const unopenedClaims = new WeakMap<
       Agent['session'],
-      { agent: Agent; turn: number; ids: Set<InboxMessageId> }
+      {
+        agent: Agent;
+        turn: number;
+        ids: Set<InboxMessageId>;
+        retry?: Agent['inbox']['nextTurn'][number];
+      }
     >();
     ctx.on(
       'agent/inbox/claimed',
@@ -420,6 +427,7 @@ export function installAccountEmployeeToolGuard(
             agent,
             turn,
             ids: new Set([message.id]),
+            ...(isNativeContinuationInput(message) && { retry: message }),
           });
       },
       { global: true },
@@ -436,14 +444,23 @@ export function installAccountEmployeeToolGuard(
       'agent/error',
       ({ agent, turn, error }) => {
         const claims = unopenedClaims.get(agent.session);
+        if (claims?.agent !== agent || claims.turn !== turn) return;
         if (
-          claims?.agent !== agent ||
-          claims?.turn !== turn ||
-          (!(error instanceof AccountToolLeaseUnconfirmedError) &&
-            !(error instanceof AccountTurnAdmissionError))
-        )
-          return;
-        for (const id of claims.ids) agent.inbox.remove(id);
+          error instanceof AccountToolLeaseUnconfirmedError ||
+          error instanceof AccountTurnAdmissionError
+        ) {
+          for (const id of claims.ids) agent.inbox.remove(id);
+        } else if (
+          error instanceof LlmError &&
+          error.failure.code === 'MODEL_SWITCH_COMPACTION_FAILED' &&
+          claims.ids.size === 1 &&
+          claims.retry &&
+          isDeepStrictEqual(agent.inbox.nextTurn[0], claims.retry)
+        ) {
+          // RC.4 has returned this unopened claim before emitting the error.
+          // Retire only the exact retry before the native terminal is written.
+          agent.inbox.remove(claims.retry.id);
+        }
         unopenedClaims.delete(agent.session);
       },
       { global: true },
@@ -2492,6 +2509,7 @@ export function installAccountEmployeeToolGuard(
               undefined,
               vocationalReturn ? 'Error: ' + unavailable : undefined,
               liveEvents ? session : undefined,
+              turn === 'continuation',
             )
           : undefined,
         allowsVocational,

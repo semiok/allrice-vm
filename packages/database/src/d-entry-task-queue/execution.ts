@@ -289,10 +289,7 @@ export function createExecutionMethods(
         options.closeUnconfirmedDispatch,
       );
       const acknowledged =
-        options.acceptance &&
-        (previous.native_message_id === null ||
-          (previous.state !== 'running' &&
-            previous.native_operation === 'resume'));
+        options.acceptance && previous.native_message_id === null;
       const becameUncertain =
         to === 'uncertain' && previous.state !== 'uncertain';
       // Watch the first prompt intake even if both ACK and uncertainty
@@ -506,15 +503,7 @@ export function createExecutionMethods(
             and organization_id=${host.organizationId} and vm_id=${host.vmId}
             and claim_generation=${host.generation} and claim_id=${ticket.claimId}
             and source<>'goal' and state in ('dispatching','recovering','uncertain') and native_attempt_id=${attempt}
-            and no_acceptance_retryable is null
-            and (native_message_id is null or (
-              source='prompt' and native_operation='resume'
-              and input->'request'->>'mode'='queue' and input->'request'->'content'='[]'::jsonb
-              and checkpoint->>'checkpointId'=${proof.receiptId}
-              and checkpoint->'source'->>'messageId'=native_message_id
-              and checkpoint->'source'->>'cursor'=native_cursor::text
-              and native_receipt_id=native_message_id
-            ))
+            and native_message_id is null and no_acceptance_retryable is null
           returning id`;
             if (result)
               await stageDEntryTaskWake(tx, {

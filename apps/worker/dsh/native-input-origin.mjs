@@ -135,6 +135,22 @@ function collectPrompt(occurrences, occurrence) {
   occurrences.set(JSON.stringify(occurrence), occurrence);
 }
 
+// DSH injects slash-selected instructions separately from the admitted
+// Inbox input. The skill-history policy checks their revision for replay.
+function isNativeSkillInstructions(event) {
+  const { source, content } = event.data;
+  return (
+    event.surfaceOp === 'append' &&
+    source?.kind === 'skill-invocation' &&
+    source.form === 'instructions' &&
+    typeof source.name === 'string' &&
+    source.name.length > 0 &&
+    content?.length === 1 &&
+    content[0].type === 'text' &&
+    typeof content[0].text === 'string'
+  );
+}
+
 /** A native retry can reopen file input from its own contiguous failure chain. */
 function continuedTurns(events, cursor, turn, ownFrom, readDirect) {
   const prior = [];
@@ -162,7 +178,8 @@ function continuedTurns(events, cursor, turn, ownFrom, readDirect) {
       if (event.type !== 'user/message') continue;
       if (
         isNativeRuntimeContext(event.data.source, event) ||
-        isNativeScheduleChangeNotice(event.data)
+        isNativeScheduleChangeNotice(event.data) ||
+        isNativeSkillInstructions(event)
       )
         continue;
       if (
@@ -1369,8 +1386,8 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     if (
       state?.firstInput === 'retry' &&
       !state.automatedInput &&
-      !state.brandMediaBlocked &&
-      state.directClaims.size === 1
+      !state.unprovenClaim &&
+      state.directClaims.size > 0
     )
       return 'continuation';
     return (

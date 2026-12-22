@@ -79,6 +79,7 @@ import {
 import {
   accountTaskContinuation,
   accountTaskContinuationCut,
+  accountTaskInboxAcceptance,
   createAccountTaskObserver,
   readAccountDispatchReceipt,
 } from '../account-task-observer.js';
@@ -1052,14 +1053,15 @@ export function createAccountHostTaskRuntime(
         const attempt = task.attempt;
         const resumed = attempt && resumeReceipts.get(attempt.attemptId);
         if (attempt && resumed) {
+          const original = accountTaskInboxAcceptance(task);
           if (task.state === 'running')
             resumeReceipts.delete(resumed.attemptId);
           else if (
             (task.state === 'dispatching' || task.state === 'uncertain') &&
             !accountSkipRequested(task) &&
             resumed.executionId === task.id &&
-            resumed.messageId === attempt.messageId &&
-            resumed.cursor === attempt.cursor
+            resumed.messageId === original?.messageId &&
+            resumed.cursor === original.cursor
           )
             return resumed;
         }
@@ -2250,15 +2252,18 @@ export function createAccountHostTaskRuntime(
         }
       },
       observe: observeTask,
-      async discardRevokedDelegation(task, checkpoint, signal) {
-        const issuer = DEntryDelegationOriginSchema.parse(
-          task.input.delegation,
-        );
+      async discardRevokedRecovery(task, checkpoint, signal) {
+        const continuation = accountTaskContinuationCut(task);
+        if (task.input.teamReturnToLead === true) {
+          const issuer = DEntryDelegationOriginSchema.parse(
+            task.input.delegation,
+          );
+          if (task.requestId !== dEntryTeamReturnRequestId(issuer.runId))
+            throw denied();
+        }
         const { messageId, cursor } = checkpoint.source;
         if (
-          !usesDelegationRecoveryCut(task) ||
-          (task.input.teamReturnToLead === true &&
-            task.requestId !== dEntryTeamReturnRequestId(issuer.runId)) ||
+          (!continuation && !usesDelegationRecoveryCut(task)) ||
           task.checkpoint?.checkpointId !== checkpoint.checkpointId ||
           task.attempt?.operation !== 'resume' ||
           !messageId ||
@@ -2286,8 +2291,11 @@ export function createAccountHostTaskRuntime(
             await call(
               entry,
               // Retained Guests use this command for the same exact Inbox cut.
-              'discard-team-return',
+              continuation
+                ? 'discard-unoffered-continuation'
+                : 'discard-team-return',
               {
+                ...continuation,
                 binding,
                 preset,
                 checkpointId: checkpoint.checkpointId,

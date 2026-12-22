@@ -614,6 +614,12 @@ describe('account browser directory', () => {
         threadId: randomUUID(),
         nativeSessionId: 'final-focused-session',
       };
+
+      const late = {
+        ...root,
+        threadId: randomUUID(),
+        nativeSessionId: 'late-inflight-session',
+      };
       const grant = (id: string) => ({
         resource: { kind: 'session', id },
         actions: ['session/get'],
@@ -631,6 +637,10 @@ describe('account browser directory', () => {
       const finish = deferred<void>();
       const waitingForInput = deferred<void>();
       const emit = deferred<void>();
+      const emitLate = deferred<void>();
+      const lateStarted = deferred<void>();
+      const deliverLate = deferred<void>();
+      const finalSnapshot = deferred<void>();
       const baselineStarted = deferred<void>();
       const deliverBaseline = deferred<void>();
       const snapshotStarted = deferred<void>();
@@ -658,9 +668,18 @@ describe('account browser directory', () => {
                       scopeId,
                       value: { type: 'upsert', grant: grant(foreignId) },
                     };
+                    await emitLate.promise;
+                    yield {
+                      scopeId,
+                      value: {
+                        type: 'upsert',
+                        grant: grant(late.nativeSessionId),
+                      },
+                    };
                     await finish.promise;
                     return;
                   }
+                  if (visible === final) finalSnapshot.resolve();
                   if (read === 2) {
                     snapshotStarted.resolve();
                     await allowSnapshot.promise;
@@ -693,9 +712,9 @@ describe('account browser directory', () => {
       });
       vi.spyOn(database, 'readDEntryAccountDirectory').mockImplementation(
         async () =>
-          ({ roots: visible === next ? [root, next] : [visible] }) as Awaited<
-            ReturnType<typeof database.readDEntryAccountDirectory>
-          >,
+          ({
+            roots: visible === next ? [root, next, late] : [visible],
+          }) as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>,
       );
       const context = { sessionId: 'sidebar-login' } as RequestContext;
       const carrier = await createProductionAccountCarrier(async () => native)({
@@ -714,7 +733,7 @@ describe('account browser directory', () => {
       const setDirectory = (revision: number) =>
         carrier.didPublishDirectory?.({
           revision,
-          roots: visible === next ? [root, next] : [visible],
+          roots: visible === next ? [root, next, late] : [visible],
         } as DEntryAccountDirectory);
       setDirectory(1);
       const send = vi.fn<Parameters<typeof carrier.mux>[0]['send']>(
@@ -723,6 +742,10 @@ describe('account browser directory', () => {
           if (frame.streamId === 'access' && frame.value?.type === 'baseline') {
             baselineStarted.resolve();
             if (timing === 'during') await deliverBaseline.promise;
+          }
+          if (frame.value?.grant?.resource?.id === late.nativeSessionId) {
+            lateStarted.resolve();
+            await deliverLate.promise;
           }
         },
       );
@@ -784,9 +807,13 @@ describe('account browser directory', () => {
           },
         });
         expect(streams).toBe(3);
+        emitLate.resolve();
+        await lateStarted.promise;
         visible = final;
         setDirectory(3);
         carrier.setSelection?.(final, 3);
+        await finalSnapshot.promise;
+        deliverLate.resolve();
         await expect.poll(frames).toContainEqual({
           type: 'upsert',
           grant: {
@@ -797,10 +824,13 @@ describe('account browser directory', () => {
         expect(frames().filter((frame) => frame.type === 'remove')).toEqual([
           remove(root.nativeSessionId),
           remove(next.nativeSessionId),
+          remove(late.nativeSessionId),
         ]);
       } finally {
         stop.abort();
         deliverBaseline.resolve();
+        deliverLate.resolve();
+        emitLate.resolve();
         emit.resolve();
         allowSnapshot.resolve();
         finish.resolve();

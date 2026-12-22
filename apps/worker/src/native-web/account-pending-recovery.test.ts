@@ -218,6 +218,52 @@ it('recovers the same empty queued retry after a lost reply and fences conflicti
   expect(nativeDispatchInboxOutcome(events(splice, duplicate), target)).toEqual(
     { kind: 'unknown' },
   );
+  const begin = {
+    type: 'turn/start' as const,
+    seq: SessionSeq(1),
+    time: 1,
+    data: { turn: 1 },
+  };
+  const claimed = { ...removed, seq: SessionSeq(2) };
+  const returned = { ...splice, seq: SessionSeq(3) };
+  const retired = { ...cancellation, seq: SessionSeq(4) };
+  const failed = {
+    type: 'turn/end' as const,
+    seq: SessionSeq(5),
+    time: 5,
+    data: {
+      turn: 1,
+      reason: {
+        kind: 'error' as const,
+        error: {
+          code: 'MODEL_SWITCH_COMPACTION_FAILED',
+          message: 'summary unavailable',
+        },
+      },
+    },
+  };
+  expect(
+    nativeInboxFacts(events(splice, begin, claimed, returned, failed), target)
+      ?.terminal,
+  ).toBeNull();
+  expect(
+    nativeInboxFacts(
+      events(splice, begin, claimed, returned, retired, failed),
+      {
+        ...target,
+        terminalDetails: true,
+      },
+    ),
+  ).toMatchObject({ terminal: 'failed', terminalTurn: 1, cursor: 0 });
+  expect(
+    nativeInboxFacts(
+      events(splice, begin, claimed, returned, retired, failed, {
+        ...returned,
+        seq: SessionSeq(6),
+      }),
+      target,
+    )?.terminal,
+  ).toBeNull();
   const waiting = events(
     splice,
     {

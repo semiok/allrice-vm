@@ -847,7 +847,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       prepareOutsideDispatchFence?: true,
       taskQueue = queue,
       productionRecovery?: ReturnType<typeof createAccountRecoveryAuthority>,
-      discardRevokedDelegation?: DEntryTaskNativeInbox['discardRevokedDelegation'],
+      discardRevokedRecovery?: DEntryTaskNativeInbox['discardRevokedRecovery'],
     ) =>
       createEmployeeTaskDispatcher({
         host: lease,
@@ -862,7 +862,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           send,
           observe,
           resume,
-          discardRevokedDelegation,
+          discardRevokedRecovery,
           prepareOutsideDispatchFence,
         },
         onUncertainDispatch,
@@ -1766,7 +1766,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
     const authority = createAccountRecoveryAuthority(f.hostStore);
     const discardNative: NonNullable<
-      DEntryTaskNativeInbox['discardRevokedDelegation']
+      DEntryTaskNativeInbox['discardRevokedRecovery']
     > = async (task, attempt) => {
       await f.hostStore.withWriter(later, ({ tx }) =>
         assertAccountRecoveryArm(tx, later, f.b, task, attempt, 'discard'),
@@ -1929,7 +1929,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       };
     });
     const discard = vi.fn<
-      NonNullable<DEntryTaskNativeInbox['discardRevokedDelegation']>
+      NonNullable<DEntryTaskNativeInbox['discardRevokedRecovery']>
     >(async (task, attempt) => {
       if (discard.mock.calls.length === 1) {
         if (removal === 'lost-ack') await discardNative(task, attempt, active);
@@ -7989,6 +7989,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'retry adopted before arm',
     'retry with a lost resume ACK',
     'retry with a locally observed resume ACK',
+    'retry refused before offering to the Guest',
+    'retry preparation failed before offering to the Guest',
     'retry with a retained checkpoint and a lost resume ACK',
   ] as const)(
     'authorizes recovery only from the joined original %s and its current durable arm',
@@ -8101,11 +8103,100 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ).rejects.toThrow();
       expect(resumed).not.toHaveBeenCalled();
       await db`update allrice_runs set state='succeeded' where id=${delegated}`;
+      if (kind.includes('before offering')) {
+        const retryable = kind.includes('preparation failed');
+        const proof = { retryable, receiptId: checkpoint.checkpointId };
+        if (!retryable) await revokeSession(f.login.token);
+        await expect(
+          current(replacement, f.a, armed, checkpoint, signal, async () => {
+            if (retryable) throw Error('preparation interrupted');
+            return resumed();
+          }),
+        ).rejects.toThrow();
+        expect(resumed).not.toHaveBeenCalled();
+        await expect(
+          queue.noteNoAcceptance(replacement, armed, proof),
+        ).resolves.toBe(true);
+        if (retryable) {
+          const recovery = (await queue.reconcileUncertain(
+            replacement,
+            armed.id,
+            armed,
+          ))!;
+          expect(recovery).toMatchObject({
+            state: 'recovering',
+            noAcceptance: proof,
+          });
+          const next = (await queue.arm(
+            replacement,
+            recovery,
+            'resume',
+            checkpoint,
+            checkpoint.checkpointId,
+          ))!;
+          expect(next.attempt?.messageId).toBeNull();
+          await expect(
+            current(replacement, f.a, next, checkpoint, signal, resumed),
+          ).resolves.toBe(messageId);
+          return;
+        }
+        // Retirement is authorized on the current Host by the exact
+        // checkpoint and definite no-offer, even after the old login expired.
+        await f.hostStore.withWriter(replacement, ({ tx }) =>
+          assertAccountRecoveryArm(
+            tx,
+            replacement,
+            f.a,
+            armed,
+            checkpoint,
+            'discard',
+          ),
+        );
+        const replacementLogin = await createSession(f.initial.personId);
+        const currentOwner = (await authenticateSession(
+          replacementLogin.token,
+          {
+            organizationId: f.a.organizationId,
+            workspaceId: f.a.workspaceId,
+          },
+        ))!;
+        await expect(
+          queue.uncertain(replacement, armed, checkpoint.checkpointId),
+        ).resolves.toBe(true);
+        await expect(
+          queue.skipUncertain(currentOwner, armed.id, f.a.threadId),
+        ).resolves.toBe('requested');
+        const [skipping] = await queue.readActiveAttempts(replacement);
+        const commit = (proof: {
+          messageId: string;
+          cursor: number;
+          checkpointId: string;
+        }) =>
+          f.hostStore.withWriter(replacement, (writer) =>
+            queue.settleUncertainSkip(
+              writer,
+              replacement,
+              skipping!,
+              proof,
+              currentOwner.sessionId!,
+            ),
+          );
+        await expect(
+          commit({ ...acceptance, checkpointId: checkpoint.checkpointId }),
+        ).resolves.toBe(true);
+        expect(await f.state(armed.id)).toBe('failed');
+        return;
+      }
       await expect(
         current(replacement, f.a, armed, checkpoint, signal, resumed),
       ).resolves.toBe(messageId);
       if (retry) {
-        expect(armed.attempt).toMatchObject(acceptance);
+        expect(armed.attempt).toMatchObject({
+          receiptId: null,
+          messageId: null,
+          cursor: null,
+        });
+        expect(armed.checkpoint?.source).toMatchObject(acceptance);
         const lostAck = kind.includes('lost resume ACK');
         if (kind.includes('locally observed')) {
           expect(await queue.uncertain(replacement, armed)).toBe(true);
@@ -11046,7 +11137,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       revision: preferenceRevision,
     }));
     const discard: NonNullable<
-      DEntryTaskNativeInbox['discardRevokedDelegation']
+      DEntryTaskNativeInbox['discardRevokedRecovery']
     > = async (task, checkpoint) => {
       expect(checkpoint.checkpointId).toBe(checkpointId);
       expect(checkpoint.source.messageId).toBe(received.messageId);
@@ -26968,6 +27059,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       // A native continuation brings back the authorized input from the failed
       // turn. The exact retry remains the only occurrence on the current call.
       const steerRequestId = randomUUID();
+      const steerLogin = await createSession(host.personId);
+      const steeringContext = (await authenticateSession(steerLogin.token, {
+        organizationId: f.a.organizationId,
+        workspaceId: f.a.workspaceId,
+      }))!;
+      expect(steeringContext.sessionId).not.toBe(f.context.sessionId);
       const steered = await queue.enqueuePrompt(
         f.context,
         f.a,
@@ -26985,7 +27082,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       );
       const steer = await queue.beginSteerQueued(
         host,
-        f.context,
+        steeringContext,
         steered.id,
         f.a.threadId,
       );

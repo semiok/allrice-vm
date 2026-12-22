@@ -479,6 +479,38 @@ export const accountFrameSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('revoked') }),
 ]);
 
+const accountAccessRevocationFrame = z.strictObject({
+  type: z.literal('item'),
+  streamId: z.string().min(1).max(256),
+  value: z.strictObject({
+    type: z.literal('remove'),
+    resource: z.strictObject({
+      kind: z.literal('session'),
+      id: z.string().min(1).max(256),
+    }),
+  }),
+});
+
+/** Only source-free access revocations can share one publication across batches. */
+export function isAccountAccessRevocationBatch(
+  frames: readonly string[],
+  streamId: string | undefined,
+) {
+  return (
+    Boolean(streamId) &&
+    frames.every((frame) => {
+      try {
+        const parsed = accountAccessRevocationFrame.safeParse(
+          JSON.parse(frame),
+        );
+        return parsed.success && parsed.data.streamId === streamId;
+      } catch {
+        return false;
+      }
+    })
+  );
+}
+
 export type DEntryAccountBootstrap = z.infer<typeof accountBootstrapSchema>;
 export const accountPreparationRequest = z.strictObject({
   selection: accountStartupSelectionSchema,

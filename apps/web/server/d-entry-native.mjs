@@ -17,6 +17,7 @@ import {
   accountDirectorySchema,
   accountFramePrefix,
   accountFrameSchema,
+  isAccountAccessRevocationBatch,
   accountMuxSeatStream,
   accountMuxStreamLimit,
   accountPortalDeadlineHeader,
@@ -1228,35 +1229,57 @@ export function createDEntryNativeGateway({
                   await finishStream(terminal, proof, send, false);
                   continue;
                 }
+                const batches = delivered.frameBatches;
+                const batched = batches !== undefined;
+                const rawFrames = batched
+                  ? Array.isArray(batches) &&
+                    batches.length > 1 &&
+                    batches.every(
+                      (batch) =>
+                        Array.isArray(batch) &&
+                        batch.length > 0 &&
+                        batch.length <= 64,
+                    )
+                    ? batches.flat()
+                    : undefined
+                  : delivered.frames;
                 const streamId =
                   delivered.streamId === undefined
                     ? undefined
                     : typeof delivered.streamId === 'string' &&
                         delivered.streamId.length > 0 &&
                         delivered.streamId.length <= 256 &&
-                        Array.isArray(delivered.frames)
+                        Array.isArray(rawFrames)
                       ? delivered.streamId
                       : null;
                 const batchFrames =
                   delivered.frame === undefined &&
-                  Array.isArray(delivered.frames) &&
-                  delivered.frames.length > 0 &&
-                  delivered.frames.length <= 64 &&
-                  delivered.frames.every(
+                  Array.isArray(rawFrames) &&
+                  rawFrames.length > 0 &&
+                  (batched || rawFrames.length <= 64) &&
+                  rawFrames.every(
                     (item) =>
                       typeof item === 'string' &&
                       !item.startsWith(accountFramePrefix),
                   )
-                    ? delivered.frames
+                    ? rawFrames
                     : undefined;
                 const singleFrame =
                   typeof delivered.frame === 'string' &&
-                  delivered.frames === undefined
+                  delivered.frames === undefined &&
+                  !batched
                     ? delivered.frame
                     : undefined;
                 if (
                   streamId === null ||
-                  (singleFrame === undefined && !batchFrames)
+                  (singleFrame === undefined && !batchFrames) ||
+                  (batched &&
+                    (delivered.frames !== undefined ||
+                      delivered.pin !== undefined ||
+                      proof.sources.length ||
+                      proof.modelDisclosure ||
+                      !batchFrames ||
+                      !isAccountAccessRevocationBatch(batchFrames, streamId)))
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
                 frameLog.phase = 'publication';

@@ -1273,6 +1273,108 @@ it.each(['schedule', 'human'] as const)(
         call,
         result,
       ]);
+      session.append('turn/end', {
+        turn: 3,
+        reason: {
+          kind: 'error',
+          error: { code: 'TRANSPORT', message: 'model interrupted' },
+        },
+      });
+      session.append('turn/start', { turn: 4 });
+      session.append(
+        'user/message',
+        createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'Continue the existing report' }],
+        }),
+        append,
+      );
+      const ordinaryCall = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [
+          {
+            type: 'tool-call',
+            name: 'ordinary_report',
+            id: ToolCallId('ordinary-call'),
+            arguments: '{}',
+          },
+        ],
+      });
+      const ordinaryResult = createToolResultMessage({
+        callId: ToolCallId('ordinary-call'),
+        isError: false,
+        content: [{ type: 'text', text: 'ordinary report body' }],
+      });
+      session.append('step/start', { turn: 4, step: 1 });
+      session.append(
+        'assistant/message',
+        { message: ordinaryCall, turn: 4, step: 1, stream: [] },
+        append,
+      );
+      session.append(
+        'tool/result',
+        { message: ordinaryResult, turn: 4, step: 1 },
+        append,
+      );
+      session.append('step/end', { turn: 4, step: 1 });
+      const restrictedCall = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [
+          {
+            type: 'tool-call',
+            name: 'mcp__allrice__memory_read',
+            id: ToolCallId('private-call'),
+            arguments: '{}',
+          },
+        ],
+      });
+      const restrictedResult = createToolResultMessage({
+        callId: ToolCallId('private-call'),
+        isError: false,
+        content: [{ type: 'text', text: 'private content' }],
+      });
+      session.append('step/start', { turn: 4, step: 2 });
+      session.append(
+        'assistant/message',
+        { message: restrictedCall, turn: 4, step: 2, stream: [] },
+        append,
+      );
+      session.append(
+        'tool/result',
+        { message: restrictedResult, turn: 4, step: 2 },
+        append,
+      );
+      session.append('step/end', { turn: 4, step: 2 });
+      const steer = createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'Add this instruction' }],
+      });
+      session.append('user/message', steer, append);
+      const derived = createAssistantMessage({
+        source: { provider: 'openai', model: 'fixture' },
+        content: [{ type: 'text', text: 'Rephrased private content' }],
+      });
+      session.append('step/start', { turn: 4, step: 3 });
+      session.append(
+        'assistant/message',
+        { message: derived, turn: 4, step: 3, stream: [] },
+        append,
+      );
+      expect(
+        (
+          await prepare({
+            ...request,
+            messages: [
+              ordinaryCall,
+              ordinaryResult,
+              restrictedCall,
+              restrictedResult,
+              steer,
+              derived,
+            ],
+          })
+        )?.request.messages,
+      ).toEqual([ordinaryCall, ordinaryResult, steer]);
       turn = 'other';
       expect(
         (

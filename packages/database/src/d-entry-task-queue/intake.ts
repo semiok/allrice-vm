@@ -47,6 +47,7 @@ import {
 import { hasUnsettledDEntryRootEffects } from '../d-entry-business-authority.ts';
 import type { DEntryTeamReturn } from '../d-entry-team-returns.ts';
 import { deny } from './errors.ts';
+import { promptInboxAcceptance } from './receipts.ts';
 import {
   allocateQuotaPosition,
   lockJoinedUncertainFence,
@@ -323,6 +324,11 @@ async function lockVisibleTask(
   return task;
 }
 
+function promptInboxReceipt(snapshot: DEntryTaskClaim) {
+  if (snapshot.attempt?.messageId) return snapshot.attempt;
+  return snapshot.checkpoint?.source;
+}
+
 /** A3 holds VM and Host. Admission adds identity and the visible Session,
  * then both paths lock A4 quota → task → fence. Guest I/O runs after commit. */
 async function lockUncertainSkip(
@@ -359,6 +365,8 @@ async function lockUncertainSkip(
       );
     }
   }
+  const receipt = task && promptInboxAcceptance(task);
+  const observed = promptInboxReceipt(snapshot);
   if (
     !task ||
     task.state !== 'uncertain' ||
@@ -373,10 +381,9 @@ async function lockUncertainSkip(
     task.thread_id !== snapshot.threadId ||
     task.native_session_id !== snapshot.nativeSessionId ||
     task.native_attempt_id !== snapshot.attempt.attemptId ||
-    !task.native_message_id ||
-    task.native_message_id !== snapshot.attempt.messageId ||
-    task.native_cursor === null ||
-    Number(task.native_cursor) !== snapshot.attempt.cursor
+    !receipt ||
+    receipt.messageId !== observed?.messageId ||
+    receipt.cursor !== observed?.cursor
   )
     return null;
   const request = readOwnerSkipRequest(task);
@@ -1757,8 +1764,7 @@ export function createIntakeMethods(
         if (
           task.source !== 'prompt' ||
           !task.native_attempt_id ||
-          !task.native_message_id ||
-          task.native_cursor === null ||
+          !promptInboxAcceptance(task) ||
           !(await lockJoinedUncertainFence(tx, task))
         )
           return 'not_ready' as const;
@@ -1824,10 +1830,11 @@ export function createIntakeMethods(
         ? ownerSkipScope(host, snapshot, currentLoginSessionId)
         : undefined;
       const candidate = await lockUncertainSkip(tx, host, snapshot, scope);
+      const receipt = candidate && promptInboxAcceptance(candidate.task);
       if (
         !candidate ||
-        candidate.task.native_message_id !== proof.messageId ||
-        Number(candidate.task.native_cursor) !== proof.cursor ||
+        receipt?.messageId !== proof.messageId ||
+        receipt.cursor !== proof.cursor ||
         !/^[a-f0-9]{64}$/.test(proof.checkpointId)
       )
         return false;
@@ -1839,6 +1846,12 @@ export function createIntakeMethods(
         queueTransitions.skipUncertain.to,
         {
           clearCheckpoint: true,
+          receiptId: proof.messageId,
+          acceptance: {
+            receiptId: proof.messageId,
+            messageId: proof.messageId,
+            cursor: proof.cursor,
+          },
           input: {
             ...task.input,
             [ownerSkipKey]: {

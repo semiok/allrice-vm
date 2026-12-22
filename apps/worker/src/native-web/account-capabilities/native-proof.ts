@@ -243,7 +243,7 @@ export function indexNativeInboxAcceptances({
 function failedClaimedTurn(
   events: NativeInboxInspection['events'],
   messageId: string,
-  prompt?: { after: number; managed: boolean },
+  prompt?: { after: number; managed: boolean; continuation?: UserMessage },
 ) {
   const inbox = {
     'next-turn': [] as string[],
@@ -254,6 +254,7 @@ function failedClaimedTurn(
   let claims = 0;
   let stepped = false;
   let compactedBeforeStep = false;
+  let returnedBeforeStep = false;
   for (const event of events) {
     if (prompt && event.type === 'session/end-seed') {
       // Restoring the owner closes any old turn and keeps the pending inbox.
@@ -267,6 +268,7 @@ function failedClaimedTurn(
       claims = 0;
       stepped = false;
       compactedBeforeStep = false;
+      returnedBeforeStep = false;
     }
     if (event.type === 'step/start' && event.data.turn === turn) stepped = true;
     if (
@@ -291,6 +293,25 @@ function failedClaimedTurn(
             return turn;
           turn = undefined;
           continue;
+        }
+        if (
+          prompt.continuation &&
+          event.data.reason.kind === 'error' &&
+          event.data.reason.error.code === 'MODEL_SWITCH_COMPACTION_FAILED'
+        ) {
+          const retired =
+            claims === 1 &&
+            !stepped &&
+            returnedBeforeStep &&
+            !inbox['next-turn'].includes(messageId) &&
+            !inbox['next-step'].includes(messageId) &&
+            !events.some(
+              (later) =>
+                later.seq > event.seq &&
+                later.type === 'agent/inbox/spliced' &&
+                later.data.inserted.some(({ id }) => id === messageId),
+            );
+          return retired ? turn : undefined;
         }
         const managedBeforeStep = prompt.managed && !stepped;
         const discardedClaim =
@@ -324,6 +345,19 @@ function failedClaimedTurn(
       removedCount,
       ...inserted.map(({ id }) => id),
     );
+    if (
+      prompt?.continuation &&
+      turn !== undefined &&
+      claimed === turn &&
+      !stepped &&
+      target === 'next-turn' &&
+      start === 0 &&
+      removed.length === 0 &&
+      outcome === undefined &&
+      inserted.length === 1 &&
+      isDeepStrictEqual(inserted[0], prompt.continuation)
+    )
+      returnedBeforeStep = true;
     // rc.2 claims next-turn at its head while an open turn owns the splice.
     // Queue cancellations instead carry a durable canceled outcome.
     if (
@@ -532,7 +566,8 @@ export function nativeInboxFacts(
       wanted.source === 'prompt' &&
       insertion?.type === 'agent/inbox/spliced'
     ) {
-      const source = insertion.data.inserted.find(matchesInput)?.source;
+      const acceptedInput = insertion.data.inserted.find(matchesInput);
+      const source = acceptedInput?.source;
       if (
         (source?.kind === 'user' || source?.kind === 'retry') &&
         'rpcId' in source &&
@@ -540,6 +575,8 @@ export function nativeInboxFacts(
       )
         failedTurn = failedClaimedTurn(inspection.events, messageId, {
           after: insertion.seq,
+          ...(wanted.continuation &&
+            acceptedInput && { continuation: acceptedInput }),
           managed:
             !!source.principal &&
             'managedTurn' in source.principal &&

@@ -1389,7 +1389,34 @@ it('publishes batched account mux frames under one proof transaction and leaks z
   expect(received).toEqual(['batch-1', 'batch-2', 'batch-3']);
   expect(f.publishAccount).toHaveBeenCalledTimes(1);
 
-  // Revocation on the next batch delivers zero frames and closes cleanly.
+  const removals = Array.from({ length: 70 }, (_, index) =>
+    JSON.stringify({
+      type: 'item',
+      streamId: 'access',
+      value: {
+        type: 'remove',
+        resource: { kind: 'session', id: 'root-' + index },
+      },
+    }),
+  );
+  const allRevoked = new Promise((resolve) => {
+    browser.on('message', () => {
+      if (received.length === 73) resolve();
+    });
+  });
+  peer.send(
+    JSON.stringify({
+      peer: request.headers[accountPublicationPeerHeader],
+      proof: makeProof(),
+      streamId: 'access',
+      frameBatches: [removals.slice(0, 64), removals.slice(64)],
+    }),
+  );
+  await allRevoked;
+  expect(received.slice(3)).toEqual(removals);
+  expect(f.publishAccount).toHaveBeenCalledTimes(2);
+
+  // A later denied publication cannot release any of its queued frames.
   f.publishAccount.mockRejectedValueOnce(
     new DataAccessError('authorization_denied'),
   );
@@ -1402,7 +1429,7 @@ it('publishes batched account mux frames under one proof transaction and leaks z
     }),
   );
   expect((await closed)[0]).toBe(4403);
-  expect(received).toEqual(['batch-1', 'batch-2', 'batch-3']);
+  expect(received).toEqual(['batch-1', 'batch-2', 'batch-3', ...removals]);
 });
 
 it('isolates legacy single frames and batched mux frames without closing the shared socket and rejects control-prefixed frames', async () => {

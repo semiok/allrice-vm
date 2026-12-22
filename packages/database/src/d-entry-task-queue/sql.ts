@@ -3,7 +3,11 @@ import { isNativeContinuationRequest } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import type { DEntryTaskQueueState, RequestContext } from '@allrice/contracts';
 import { deny } from './errors.ts';
-import { matchesScheduleRootReceipt, nativeAttempt } from './receipts.ts';
+import {
+  continuationResumeSource,
+  matchesScheduleRootReceipt,
+  nativeAttempt,
+} from './receipts.ts';
 import type {
   DEntryQueuedNativeAttempt,
   DEntryTaskCheckpoint,
@@ -158,6 +162,11 @@ export function authorizedQueueThread(
  * written only by a replacement Host after joining its predecessor. An
  * uncertain attempt on the live generation alone does not prove that. */
 export async function lockJoinedUncertainFence(tx: TransactionSql, task: Row) {
+  const original = continuationResumeSource(task);
+  const unoffered =
+    original &&
+    task.no_acceptance_retryable === false &&
+    task.no_acceptance_receipt === task.checkpoint?.checkpointId;
   const [fence] = await tx<{ generation: string }[]>`
     select f.generation from allrice_d_entry_account_execution_fences f
     where f.person_id=${task.person_id} and f.organization_id=${task.organization_id}
@@ -165,13 +174,18 @@ export async function lockJoinedUncertainFence(tx: TransactionSql, task: Row) {
       and f.native_session_id=${task.native_session_id}
       and f.generation=${task.claim_generation} and f.stage='effect-unknown'
       and f.superseded_by is null
-      and ${task.native_generation}::uuid <> f.generation and exists (
+      and ((${task.native_generation}::uuid <> f.generation and exists (
           select 1 from allrice_d_entry_account_execution_fences prior
           where prior.person_id=f.person_id and prior.organization_id=f.organization_id
             and prior.vm_id=f.vm_id and prior.native_session_id=f.native_session_id
             and prior.execution_id=f.execution_id and prior.superseded_by=f.generation
             and prior.recovery in ('needs-reconciliation','resume-native')
-      )
+      )) ${
+        unoffered
+          ? tx`or (${task.native_generation}::uuid=f.generation
+            and f.message_id=${original.messageId} and f.cursor=${original.cursor})`
+          : tx``
+      })
     for update of f`;
   return fence;
 }
@@ -252,10 +266,7 @@ export async function writeTransitionRow(
         options.arm
           ? tx`native_attempt_id=claim_id,native_instance_id=claim_instance_id,
             native_epoch=claim_epoch,native_generation=claim_generation,
-            native_operation=${options.arm},
-            native_receipt_id=${resumed?.receiptId ?? null},
-            native_message_id=${resumed?.messageId ?? null},
-            native_cursor=${resumed?.cursor ?? null},`
+            native_operation=${options.arm},native_receipt_id=null,native_message_id=null,native_cursor=null,`
           : options.resetAttempt
             ? tx`native_attempt_id=null,native_instance_id=null,native_epoch=null,native_generation=null,native_operation=null,native_receipt_id=null,native_message_id=null,native_cursor=null,`
             : options.receiptId !== undefined

@@ -3483,46 +3483,39 @@ export function createProductionAccountCarrier(
                       // A revoke only identifies a grant this socket has
                       // already received. It carries no data from that root.
                       const revokeAccess = (
-                        ids: Iterable<string>,
+                        targets: () => Iterable<string>,
                         current: () => boolean,
                       ) =>
                         queueAccess(async () => {
-                          const targets = [...ids].filter((id) =>
+                          if (!current()) return false;
+                          const ids = [...targets()].filter((id) =>
                             advertisedAccess.has(id),
                           );
-                          for (
-                            let offset = 0;
-                            offset < targets.length;
-                            offset += 64
+                          const frames = ids.map((id) => ({
+                            type: 'item' as const,
+                            streamId,
+                            value: {
+                              type: 'remove',
+                              resource: { kind: 'session', id },
+                            },
+                          }));
+                          if (
+                            socket.publication &&
+                            socket.sendBatch &&
+                            frames.length > 1
                           ) {
-                            if (!current()) return false;
-                            const batch = targets.slice(offset, offset + 64);
-                            const frames = batch.map((id) => ({
-                              type: 'item' as const,
+                            await socket.sendBatch(
+                              frames.map((frame) => JSON.stringify(frame)),
+                              browserCancel.signal,
+                              [],
                               streamId,
-                              value: {
-                                type: 'remove',
-                                resource: { kind: 'session', id },
-                              },
-                            }));
-                            if (
-                              socket.publication &&
-                              socket.sendBatch &&
-                              frames.length > 1
-                            ) {
-                              await socket.sendBatch(
-                                frames.map((frame) => JSON.stringify(frame)),
-                                browserCancel.signal,
-                                [],
-                                streamId,
-                              );
-                            } else {
-                              for (const frame of frames)
-                                await send(frame, undefined, undefined, []);
-                            }
-                            if (browserCancel.signal.aborted) return false;
-                            for (const id of batch) advertisedAccess.delete(id);
+                            );
+                          } else {
+                            for (const frame of frames)
+                              await send(frame, undefined, undefined, []);
                           }
+                          if (browserCancel.signal.aborted) return false;
+                          for (const id of ids) advertisedAccess.delete(id);
                           return true;
                         });
                       const notify = (
@@ -3698,9 +3691,10 @@ export function createProductionAccountCarrier(
                               const ids = catalogSessions(endpoint, baseline);
                               const visible = new Set(ids);
                               await revokeAccess(
-                                [...advertisedAccess].filter(
-                                  (id) => !visible.has(id),
-                                ),
+                                () =>
+                                  [...advertisedAccess].filter(
+                                    (id) => !visible.has(id),
+                                  ),
                                 snapshotCurrent,
                               );
                               if (!snapshotCurrent()) break;
@@ -3809,7 +3803,10 @@ export function createProductionAccountCarrier(
                             ) {
                               const ids = catalogSessions(endpoint, item.value);
                               if (ids.length) {
-                                await revokeAccess(ids, () => !active.aborted);
+                                await revokeAccess(
+                                  () => ids,
+                                  () => !active.aborted,
+                                );
                                 continue;
                               }
                             }

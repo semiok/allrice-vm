@@ -45,6 +45,23 @@ export function accountTaskContinuationCut(
   if (scopeId) return { continuation: true as const, scopeId };
 }
 
+export function accountTaskInboxAcceptance(task: DEntryTaskClaim) {
+  const attempt = task.attempt;
+  if (!attempt) return;
+  const receipt = attempt.messageId
+    ? attempt
+    : attempt.operation === 'resume' && accountTaskContinuationCut(task)
+      ? task.checkpoint?.source
+      : undefined;
+  if (!receipt?.messageId || receipt.cursor === null || !receipt.receiptId)
+    return;
+  return {
+    messageId: receipt.messageId,
+    cursor: receipt.cursor,
+    receiptId: receipt.receiptId,
+  };
+}
+
 type ReadInbox = (
   root: string,
   wanted: NativeInboxLookup,
@@ -138,12 +155,8 @@ export function createAccountTaskObserver(input: {
         }
       );
     }
-    if (
-      task.source === 'goal' ||
-      !attempt?.messageId ||
-      attempt.cursor === null ||
-      !attempt.receiptId
-    )
+    const receipt = accountTaskInboxAcceptance(task);
+    if (task.source === 'goal' || !attempt || !receipt)
       return { kind: 'unknown' };
     if (
       task.source === 'delegation' &&
@@ -183,13 +196,13 @@ export function createAccountTaskObserver(input: {
         : [];
     const settlement = currentClaim
       ? {
-          cursor: attempt.cursor,
+          cursor: receipt.cursor,
           ...(steers.length && { steers }),
           ...(dispatchScopeId && { dispatchScopeId }),
         }
       : undefined;
     const wanted: NativeInboxLookup = {
-      messageId: attempt.messageId,
+      messageId: receipt.messageId,
       source: task.source,
       terminalDetails: true,
       ...continuation,
@@ -210,8 +223,8 @@ export function createAccountTaskObserver(input: {
       );
     if (
       !fact ||
-      fact.cursor !== attempt.cursor ||
-      fact.messageId !== attempt.messageId
+      fact.cursor !== receipt.cursor ||
+      fact.messageId !== receipt.messageId
     )
       return { kind: 'unknown' };
     if (
@@ -227,9 +240,9 @@ export function createAccountTaskObserver(input: {
     const accepted = {
       executionId: task.id,
       attemptId: attempt.attemptId,
-      receiptId: attempt.receiptId,
+      receiptId: receipt.receiptId,
       acceptance: {
-        receiptId: attempt.receiptId,
+        receiptId: receipt.receiptId,
         messageId: fact.messageId,
         cursor: fact.cursor,
       },
