@@ -47,6 +47,7 @@ import {
   recordDEntryA2ModelSync,
   settleDEntryA2ModelSync,
   readDEntryEmployeeSessionOrigin,
+  readCurrentPersonVmWakeEmployee,
   readDEntryLoginDispatchDeadline,
   pinDEntryReturnFileProofValidity,
   withRetryableTransaction,
@@ -77,6 +78,7 @@ import {
 } from '../account-capabilities/model-wire.js';
 import {
   accountTaskContinuation,
+  accountTaskContinuationCut,
   createAccountTaskObserver,
   readAccountDispatchReceipt,
 } from '../account-task-observer.js';
@@ -735,10 +737,7 @@ export function createAccountHostTaskRuntime(
           acceptance,
           signal,
           teamReturn,
-          accountTaskContinuation(task).continuation &&
-            task.attempt?.operation === 'dispatch'
-            ? { continuation: true, scopeId: task.attempt.attemptId }
-            : undefined,
+          accountTaskContinuationCut(task),
         );
       },
       readTeam: (root, signal) => antActivity(entry, owner, signal, root),
@@ -1294,7 +1293,7 @@ export function createAccountHostTaskRuntime(
             source === 'prompt' &&
             !task.input.brandMediaAi &&
             !report &&
-            (ordinaryText || continuation.continuation);
+            ordinaryText;
           const carrier = prepareTurn ? owner.managedStreamCarrier : undefined;
           const needsPicker = accountModelSelectionEnabled(
             entry.adapter,
@@ -1765,6 +1764,7 @@ export function createAccountHostTaskRuntime(
               // currently authorized tools before the final Queue write gate.
               const prepareAttachedTools =
                 !prepareTurn &&
+                !continuation.continuation &&
                 source === 'prompt' &&
                 !task.input.brandMediaAi &&
                 !report;
@@ -2287,63 +2287,145 @@ export function createAccountHostTaskRuntime(
       },
       authorizeResumeAtSend: true,
       async resume(task, checkpointId, signal, markOffered, tx, authorizeSend) {
-        const source = task.checkpoint?.source;
+        const checkpoint = task.checkpoint;
+        const attempt = task.attempt;
+        const source = checkpoint?.source;
+        const continuation = accountTaskContinuationCut(task);
         if (
-          !task.attempt ||
-          task.attempt.operation !== 'resume' ||
-          task.checkpoint?.checkpointId !== checkpointId ||
+          attempt?.operation !== 'resume' ||
+          checkpoint?.checkpointId !== checkpointId ||
           !source?.messageId ||
-          source.cursor === null
+          source.cursor === null ||
+          (accountTaskContinuation(task).continuation && !continuation)
         )
           throw unavailable();
         const { binding } = await taskOrigin(entry, task, false, tx, signal);
-        const moved = z
-          .strictObject({
-            messageId: nativeId,
-            cursor: z.number().int().nonnegative(),
-          })
-          .parse(
-            await call(
-              entry,
-              'resume',
-              {
-                binding,
-                checkpointId,
-                nativeSessionId: binding.nativeSessionId,
-                requestId: task.requestId,
-                messageId: source.messageId,
-                cursor: source.cursor,
-                ...accountTaskContinuation(task),
-                ...(accountTaskContinuation(task).continuation &&
-                  source.operation === 'dispatch' && {
-                    scopeId: source.attemptId,
-                  }),
-                ...(task.source === 'delegation' && { delegated: true }),
-                ...(task.input.teamReturnToLead === true && {
-                  teamReturn: accountTeamReturnHistoryProof(task),
-                }),
-              },
-              signal,
-              owner,
-              tx
-                ? (active) => assertRecoveryHostCurrent(active, tx)
-                : undefined,
-              markOffered,
-              authorizeSend,
-            ),
+        const resume = async (active: AbortSignal, onOffer: () => void) => {
+          const moved = await call(
+            entry,
+            'resume',
+            {
+              binding,
+              checkpointId,
+              nativeSessionId: binding.nativeSessionId,
+              requestId: task.requestId,
+              messageId: source.messageId,
+              cursor: source.cursor,
+              ...continuation,
+              ...(task.source === 'delegation' && { delegated: true }),
+              ...(task.input.teamReturnToLead === true && {
+                teamReturn: accountTeamReturnHistoryProof(task),
+              }),
+            },
+            active,
+            owner,
+            tx
+              ? (checking) => assertRecoveryHostCurrent(checking, tx)
+              : undefined,
+            onOffer,
+            authorizeSend,
           );
-        if (
-          moved.messageId !== source.messageId ||
-          moved.cursor !== source.cursor
-        )
-          throw unavailable();
-        return {
-          kind: 'accepted',
-          executionId: task.id,
-          attemptId: task.attempt.attemptId,
-          receiptId: moved.messageId,
-          ...moved,
+          const proof = z
+            .strictObject({
+              messageId: nativeId,
+              cursor: z.number().int().nonnegative(),
+            })
+            .parse(moved);
+          if (
+            proof.messageId !== source.messageId ||
+            proof.cursor !== source.cursor
+          )
+            throw unavailable();
+          return {
+            kind: 'accepted' as const,
+            executionId: task.id,
+            attemptId: attempt.attemptId,
+            receiptId: proof.messageId,
+            ...proof,
+          };
         };
+        if (!continuation) return resume(signal, markOffered);
+        if (!task.loginSessionId || !authorizeSend) throw denied();
+        const context: RequestContext = {
+          requestId: task.id,
+          sessionId: task.loginSessionId,
+          actor: { type: 'user', id: binding.personId },
+          organizationId: binding.organizationId,
+          workspaceId: binding.workspaceId,
+          memberships: [],
+          authenticatedAt: new Date().toISOString(),
+        };
+        const employee = await withDatabaseShortRead(
+          signal,
+          async (database, active) => {
+            await assertRecoveryHostCurrent(active, database);
+            if (!(await readContentPrincipal(context, database))?.writable)
+              throw denied();
+            const current = await readCurrentPersonVmWakeEmployee(
+              database,
+              entry.host,
+              binding.employeeInstanceId,
+              false,
+              active,
+            );
+            if (current?.workspaceId !== binding.workspaceId) throw denied();
+            return current;
+          },
+          getDatabase(),
+        );
+        const terminal = { done: deferredPromptFact<void>() };
+        const attemptId = attempt.attemptId;
+        promptTerminals.set(attemptId, terminal);
+        void terminal.done.promise.then(() =>
+          promptTerminals.delete(attemptId),
+        );
+        let offered = false;
+        try {
+          return await withAccountPromptScope(
+            owner,
+            {
+              scopeId: continuation.scopeId,
+              access: 'execute',
+              identity: {
+                organizationId: binding.organizationId,
+                workspaceId: binding.workspaceId,
+                personId: binding.personId,
+                employeeInstanceId: binding.employeeInstanceId,
+                threadId: binding.threadId,
+                employeeRevision: employee.employeeRevision,
+                employeeVersionId: employee.employeeVersionId,
+              },
+              root: {
+                nativeSessionId: binding.nativeSessionId,
+                rootOriginDigest: dEntryBusinessRootDigest(binding),
+                rootBindingRef: binding.preset.agentPreset,
+              },
+            },
+            context,
+            task.requestId,
+            { continuation: true, memory: false },
+            signal,
+            async (_scope, observer, _accept, beginOffer, retain) => {
+              void observer.settled.then(
+                () => terminal.done.resolve(),
+                () => {},
+              );
+              try {
+                return await resume(beginOffer(signal), () => {
+                  offered = true;
+                  markOffered();
+                });
+              } catch (error) {
+                if (offered) retain();
+                throw error;
+              }
+            },
+            signal,
+            terminal.done.promise,
+          );
+        } finally {
+          if (!offered) terminal.done.resolve();
+        }
       },
     };
     const goalQueue = createDEntryTaskQueue(undefined, input.store, {

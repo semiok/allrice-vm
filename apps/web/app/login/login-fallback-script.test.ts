@@ -227,7 +227,8 @@ describe('buildLoginFallbackScript', () => {
         const pageUrl = next
           ? `${origin}/login?next=${encodeURIComponent(next)}`
           : `${origin}/login`;
-        const expected = loginDestination(next, '/', origin, employee);
+        const homePath = employee ? '/' : '/runtime-console';
+        const expected = loginDestination(next, homePath, origin, employee);
         const result = await runFallbackSubmit({
           options: {
             entry: {
@@ -242,13 +243,38 @@ describe('buildLoginFallbackScript', () => {
           fetchImpl: async () => ({
             ok: true,
             status: 200,
-            json: async () => ({ homePath: '/' }),
+            json: async () => ({ homePath }),
           }),
         });
         expect(result.assigned, `employee=${employee} next=${next}`).toEqual([
           expected,
         ]);
       }
+    }
+
+    const deepLink = '/?workspaceId=W&employeeInstanceId=E&threadId=T';
+    for (const [homePath, destination] of [
+      ['/', deepLink],
+      ['/runtime-console', '/runtime-console'],
+    ]) {
+      const result = await runFallbackSubmit({
+        options: {
+          entry: {
+            employee: false,
+            employeeHost: 'localhost',
+            adminHost: 'localhost',
+          },
+        },
+        pageUrl: 'http://localhost/login?next=' + encodeURIComponent(deepLink),
+        username: 'alice',
+        password: 'synthetic-password',
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ homePath }),
+        }),
+      });
+      expect(result.assigned).toEqual([destination]);
     }
 
     // Defense-in-depth: tampered server homePath cannot redirect off-origin.

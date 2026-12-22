@@ -3449,6 +3449,36 @@ export function createProductionAccountCarrier(
                         ReturnType<typeof selectionCatalog> | undefined;
                       const advertisedAccess = new Set<string>();
                       let accessRevision = 0;
+                      let accessSent = Promise.resolve();
+                      const sendAccess = (
+                        render: () => JsonValue | undefined,
+                        sources: DEntryAccountPublicationSource[],
+                      ) => {
+                        const delivered = accessSent.then(async () => {
+                          if (active.aborted) return false;
+                          const value = render();
+                          if (value === undefined) return false;
+                          await send(
+                            { type: 'item', streamId, value },
+                            undefined,
+                            undefined,
+                            sources,
+                          );
+                          if (browserCancel.signal.aborted) return false;
+                          const { type } = jsonObject.parse(value);
+                          if (type === 'baseline') advertisedAccess.clear();
+                          for (const id of catalogSessions(endpoint, value)) {
+                            if (type === 'remove') advertisedAccess.delete(id);
+                            else advertisedAccess.add(id);
+                          }
+                          return true;
+                        });
+                        accessSent = delivered.then(
+                          () => {},
+                          () => {},
+                        );
+                        return delivered;
+                      };
                       const notify = (
                         catalogChanged: boolean,
                         catalogOnly = false,
@@ -3482,18 +3512,23 @@ export function createProductionAccountCarrier(
                             render: () => JsonValue | undefined,
                             sources = [rootSource(expected)],
                           ) => {
-                            if (!currentFocus()) return;
+                            if (!currentFocus()) return false;
                             // Recheck the selected root after the native read.
                             await pin(context, expected, active);
-                            if (!currentFocus()) return;
+                            if (!currentFocus()) return false;
                             if (endpoint === '$events') {
                               await sendEvent(
                                 () => (currentFocus() ? render() : undefined),
                                 sources,
                               );
+                            } else if (endpoint === 'remoteAccess/follow') {
+                              return sendAccess(
+                                () => (currentFocus() ? render() : undefined),
+                                sources,
+                              );
                             } else {
                               const value = render();
-                              if (value === undefined) return;
+                              if (value === undefined) return false;
                               await send(
                                 { type: 'item', streamId, value },
                                 undefined,
@@ -3501,6 +3536,7 @@ export function createProductionAccountCarrier(
                                 sources,
                               );
                             }
+                            return !browserCancel.signal.aborted;
                           };
                           if (endpoint === '$events') {
                             if (
@@ -3591,6 +3627,10 @@ export function createProductionAccountCarrier(
                             // Re-open the native snapshot for the newly
                             // authorized root while the directory catches up.
                             const observedRevision = accessRevision;
+                            const snapshotCurrent = () =>
+                              currentFocus() &&
+                              observedRevision === accessRevision &&
+                              selectionCatalog() === catalog;
                             const view = scope.streamPage(
                               { kind: 'page', scopeId, endpoint, args: {} },
                               active,
@@ -3608,18 +3648,15 @@ export function createProductionAccountCarrier(
                                 baseline.type !== 'baseline'
                               )
                                 throw denied();
-                              if (
-                                !currentFocus() ||
-                                observedRevision !== accessRevision
-                              )
-                                break;
+                              if (!snapshotCurrent()) break;
                               const ids = catalogSessions(endpoint, baseline);
                               const visible = new Set(ids);
-                              for (const id of advertisedAccess) {
+                              for (const id of [...advertisedAccess]) {
                                 if (visible.has(id)) continue;
                                 await publish(
                                   () =>
-                                    observedRevision === accessRevision
+                                    snapshotCurrent() &&
+                                    advertisedAccess.has(id)
                                       ? {
                                           type: 'remove',
                                           resource: { kind: 'session', id },
@@ -3627,8 +3664,7 @@ export function createProductionAccountCarrier(
                                       : undefined,
                                   [],
                                 );
-                                if (observedRevision !== accessRevision) break;
-                                advertisedAccess.delete(id);
+                                if (!snapshotCurrent()) break;
                               }
                               const grant = jsonRows
                                 .parse(baseline.grants)
@@ -3639,18 +3675,19 @@ export function createProductionAccountCarrier(
                                     row.id === expected.nativeSessionId
                                   );
                                 });
-                              if (grant)
-                                await publish(() => {
-                                  if (observedRevision !== accessRevision)
-                                    return;
-                                  advertisedAccess.add(
-                                    expected.nativeSessionId,
-                                  );
-                                  deliveredCatalog = catalog;
-                                  return { type: 'upsert', grant };
-                                });
+                              if (
+                                grant &&
+                                (await publish(() =>
+                                  snapshotCurrent()
+                                    ? { type: 'upsert', grant }
+                                    : undefined,
+                                ))
+                              )
+                                deliveredCatalog = catalog;
                               break;
                             }
+                            if (currentFocus() && !snapshotCurrent())
+                              notify(false);
                           } else if (refresh) {
                             const view = scope.streamPage(
                               {
@@ -3948,6 +3985,26 @@ export function createProductionAccountCarrier(
                             }
                           }
                           active.throwIfAborted();
+                          if (
+                            value === undefined &&
+                            endpoint === 'remoteAccess/follow' &&
+                            jsonObject.parse(item.value).type === 'remove'
+                          ) {
+                            const [id] = catalogSessions(endpoint, item.value);
+                            // The directory may have withdrawn the source
+                            // before the Guest reports its removal.
+                            if (id)
+                              await sendAccess(
+                                () =>
+                                  advertisedAccess.has(id)
+                                    ? {
+                                        type: 'remove',
+                                        resource: { kind: 'session', id },
+                                      }
+                                    : undefined,
+                                [],
+                              );
+                          }
                           const modelDisclosure =
                             value !== undefined &&
                             'modelDisclosure' in item &&
@@ -4128,21 +4185,9 @@ export function createProductionAccountCarrier(
                                       );
                                     });
                                 }
+                              } else if (endpoint === 'remoteAccess/follow') {
+                                await sendAccess(() => value, sources);
                               } else {
-                                if (endpoint === 'remoteAccess/follow') {
-                                  const frame = jsonObject.parse(value);
-                                  const grants = catalogSessions(
-                                    endpoint,
-                                    value,
-                                  );
-                                  if (frame.type === 'baseline')
-                                    advertisedAccess.clear();
-                                  for (const id of grants) {
-                                    if (frame.type === 'remove')
-                                      advertisedAccess.delete(id);
-                                    else advertisedAccess.add(id);
-                                  }
-                                }
                                 await send(
                                   {
                                     type: 'item',

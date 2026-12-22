@@ -1007,6 +1007,7 @@ export async function openNativeWebOwner(input: {
       recipient?: unknown;
       sourceTurn?: unknown;
       prompts?: unknown;
+      continuedPrompt?: unknown;
       scheduled?: unknown;
       goal?: unknown;
       rootSessionId?: unknown;
@@ -1033,6 +1034,9 @@ export async function openNativeWebOwner(input: {
     )
       return null;
     const prompts = nativePrompts.safeParse(value?.prompts);
+    const continued = NativePromptOccurrenceSchema.optional().safeParse(
+      value?.continuedPrompt,
+    );
     const scheduled = scheduledMessages.optional().safeParse(value?.scheduled);
     const goal = goalModelInput.optional().safeParse(value?.goal);
     const inherited = z
@@ -1047,6 +1051,7 @@ export async function openNativeWebOwner(input: {
           (Object.hasOwn(value, 'teamChild') ? 1 : 0) +
           (Object.hasOwn(value, 'subagentGrantEpoch') ? 1 : 0) +
           (Object.hasOwn(value, 'goal') ? 1 : 0) +
+          (Object.hasOwn(value, 'continuedPrompt') ? 1 : 0) +
           (Object.hasOwn(value, 'firstWriteFence') ? 1 : 0) ||
       (Object.hasOwn(value, 'firstWriteFence') &&
         (!canFenceWrite || value.firstWriteFence !== true)) ||
@@ -1060,6 +1065,7 @@ export async function openNativeWebOwner(input: {
       typeof value.delegated !== 'boolean' ||
       (address.kind === 'subagent' && !value.delegated) ||
       !prompts.success ||
+      !continued.success ||
       !scheduled.success ||
       !goal.success ||
       (goal.data &&
@@ -1119,6 +1125,24 @@ export async function openNativeWebOwner(input: {
     )
       throw new PersonVmError('PROVIDER_FAILED');
     const witness = observation.success ? observation.data : null;
+    const continuedPrompt = continued.data;
+    if (
+      continuedPrompt &&
+      (attempt.kind !== 'assistant' ||
+        attempt.turn === null ||
+        address.kind !== 'session' ||
+        value.delegated ||
+        prompts.data.length !== 1 ||
+        scheduled.data ||
+        goal.data ||
+        witness?.human ||
+        continuedPrompt.sessionId !== address.sessionId ||
+        continuedPrompt.parentSessionId !== undefined ||
+        continuedPrompt.turn >= attempt.turn ||
+        continuedPrompt.messageId === prompts.data[0]!.messageId ||
+        continuedPrompt.requestId === prompts.data[0]!.requestId)
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
     return {
       managedId: id.data,
       fenced: value.firstWriteFence === true,
@@ -1146,6 +1170,7 @@ export async function openNativeWebOwner(input: {
         observation: witness,
         promptIds: prompts.data.map(({ requestId }) => requestId),
         prompts: prompts.data,
+        ...(continuedPrompt && { continuedPrompt }),
         scheduled: scheduled.data,
       },
     };

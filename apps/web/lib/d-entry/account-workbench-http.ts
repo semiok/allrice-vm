@@ -466,6 +466,28 @@ export function parseAccountEntryQuery(query: URLSearchParams) {
     (openError === 'missing' && proof === null)
   )
     return null;
+  if (selectors.has('prepare')) {
+    if (selectors.get('prepare') !== '1') return null;
+    selectors.delete('prepare');
+    if (
+      !accountStartupSelectionSchema.safeParse(Object.fromEntries(selectors))
+        .success
+    )
+      return null;
+  }
+  if (selectors.has('mode')) {
+    const draft = accountDraftStartupSchema.safeParse(
+      Object.fromEntries(selectors),
+    );
+    if (!draft.success || openError === 'missing') return null;
+    return {
+      selectors,
+      openError,
+      proof,
+      workspaceId: draft.data.workspaceId,
+      selection: accountStartupTarget(draft.data),
+    };
+  }
   if (!selectors.size)
     return openError === 'missing' ? null : { selectors, openError, proof };
   if (selectors.size === 1 && selectors.has('workspaceId')) {
@@ -1602,8 +1624,9 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       await delay(retryDelay, undefined, { signal }).catch(() => {
         input.signal.throwIfAborted();
         if (observationFailure) throw observationFailure;
+        readyBudget.throwIfAborted();
       });
-      if (readyBudget.aborted) return waiting();
+      readyBudget.throwIfAborted();
     }
     const bootstrapMs = Math.max(
       0,

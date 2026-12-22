@@ -157,11 +157,15 @@ it('classifies root documents before Next and requires publication at the final 
       httpGet(
         f.origin + path,
         {
-          headers: {
-            accept: 'text/html',
-            cookie: 'allrice_session=original_browser_session_token',
-            ...headers,
-          },
+          headers: Object.fromEntries(
+            Object.entries({
+              accept: 'text/html',
+              'sec-fetch-mode': 'navigate',
+              'sec-fetch-dest': 'document',
+              cookie: 'allrice_session=original_browser_session_token',
+              ...headers,
+            }).filter(([, value]) => value !== undefined),
+          ),
         },
         async (response) => {
           const bytes = [];
@@ -180,6 +184,11 @@ it('classifies root documents before Next and requires publication at the final 
     [select, { rsc: '1' }],
     [select, { 'next-router-prefetch': '1' }],
     [select, { 'sec-fetch-dest': 'iframe' }],
+    [select, { 'sec-fetch-mode': undefined, 'sec-fetch-dest': undefined }],
+    [select, { 'sec-fetch-mode': 'same-origin' }],
+    [select, { accept: 'text/html;q=0.000, application/json;q=1' }],
+    [select, { 'sec-purpose': 'other', purpose: 'prefetch' }],
+    [select + '&mode=draft', {}],
     [
       select,
       { accept: 'application/json', [accountDocumentRoutingHeader]: '1' },

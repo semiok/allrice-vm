@@ -271,7 +271,6 @@ export function EmployeeAccountEntry({
     const signal = AbortSignal.any([login, controller.signal]);
     const query = new URLSearchParams(window.location.search);
     query.delete('prepare', '1');
-    query.delete('mode', 'draft');
     const search = query.toString();
     async function resolve() {
       const response = await fetch(

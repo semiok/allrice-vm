@@ -101,6 +101,9 @@ export async function verifyDraftComposerParity(
       const effort = local
         ? model.querySelector('[data-draft-model-effort]')
         : model.querySelector(':scope > span:nth-of-type(2)');
+      const modelName = local
+        ? (effort?.previousElementSibling ?? model.querySelector('[title]'))
+        : model.querySelector('[data-model-id]');
       const placeholder = local
         ? card.querySelector('[data-draft-composer-placeholder]')
         : input.nextElementSibling;
@@ -165,6 +168,9 @@ export async function verifyDraftComposerParity(
             : null,
         model: {
           box: shape(model),
+          name: modelName
+            ? { box: shape(modelName), text: modelName.textContent }
+            : null,
           style: css(model, [
             'font-size',
             'line-height',
@@ -179,6 +185,7 @@ export async function verifyDraftComposerParity(
               ? {
                   box: shape(effort),
                   clipped: effort.scrollWidth > effort.clientWidth,
+                  text: effort.textContent,
                 }
               : null,
         },
@@ -240,9 +247,11 @@ export async function verifyDraftComposerParity(
         await draft.locator('[data-draft-model-effort]').waitFor({
           state: 'attached',
         });
-        // A visible textarea can still sit behind the native mobile drawer
-        // while it closes. Use a real pointer action before entering text.
-        await editor.click();
+        await expect
+          .poll(() =>
+            editor.evaluate((node) => document.activeElement === node),
+          )
+          .toBe(true);
         for (const [index, { text }] of states.entries()) {
           await editor.fill(text);
           await expect.poll(() => editor.inputValue()).toBe(text);
@@ -261,6 +270,26 @@ export async function verifyDraftComposerParity(
             });
         }
         await editor.fill('');
+        if (width === 390 && theme === 'light') {
+          const guide = localSessionDraft(page);
+          await guide.locator('[data-guide-page]').first().click();
+          const back = guide.getByRole('button', {
+            name: '返回新会话',
+            exact: true,
+          });
+          const menu = page.getByRole('button', {
+            name: '展开侧边栏',
+            exact: true,
+          });
+          const [backBox, menuBox] = await Promise.all([
+            back.boundingBox(),
+            menu.boundingBox(),
+          ]);
+          expect(backBox!.x).toBeGreaterThanOrEqual(
+            menuBox!.x + menuBox!.width,
+          );
+          await back.click();
+        }
         await options.openNative();
       }
     }
@@ -329,7 +358,11 @@ export async function verifyDraftComposerParity(
         expect(local.model.effort.clipped, label).toBe(false);
         expect(stock.model.effort.clipped, label).toBe(false);
         sameBox(local.model.effort.box, stock.model.effort.box, 'effort');
+        expect(stock.model.effort.text, label).toBe('High');
+        expect(local.model.effort.text, label).toBe('High');
       }
+      expect(local.model.name?.text, label).toBe(stock.model.name?.text);
+      sameBox(local.model.name!.box, stock.model.name!.box, 'model name');
       expect(local.scroll.scrollable, label).toBe(state === 2);
       expect(stock.scroll.scrollable, label).toBe(state === 2);
     }

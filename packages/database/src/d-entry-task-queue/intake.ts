@@ -583,6 +583,7 @@ export function createIntakeMethods(
             and native_session_id=${binding.nativeSessionId} and login_session_id=${login}
             and ((state='cancelled' and native_prompt_not_accepted and input='{}'::jsonb)
               or input - ${terminalTurnKey} - ${dispatchReplayedKey} - 'teamReturnDismissed'
+              - 'nativeDispatchScopeId'
               - ${dEntryTaskModelSelectionKey} - ${dEntryAdmittedTeamIntentKey} - ${dEntryBuiltInDelegationKey} - ${dEntryDraftModelKey}
               - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey}
               = ${tx.json(input.input)}::jsonb)) is true as same_request

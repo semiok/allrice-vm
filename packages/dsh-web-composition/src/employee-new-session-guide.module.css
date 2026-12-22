@@ -30,6 +30,16 @@
   padding-inline-start: var(--ar-space-1);
 }
 
+@media (width < 768px) {
+  :global(
+      body:has([data-allrice-session-draft]:not([data-allrice-draft-overlay]))
+    )
+    .header
+    .guideBack[data-slot='workbench-button'] {
+    margin-inline-start: calc(44px + var(--guide-detail-inset));
+  }
+}
+
 .scroll {
   display: flex;
   flex-direction: column;
@@ -1309,6 +1319,7 @@
 }
 
 .draftFrame .draftTrailing [data-slot='workbench-select-trigger'] {
+  --ar-workbench-height: 28px;
   box-sizing: border-box;
   max-inline-size: 360px;
   block-size: 28px;

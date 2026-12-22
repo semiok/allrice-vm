@@ -36,7 +36,11 @@ export function readAccountRecoveryCut(
   inspection: Inspection,
   wanted: PendingAccountRecovery,
 ) {
-  if (inspection.inheritedEventCount !== 0) return null;
+  if (
+    inspection.inheritedEventCount !== 0 ||
+    (wanted.continuation && !wanted.scopeId)
+  )
+    return null;
   const pending = {
     'next-turn': [] as UserMessage[],
     'next-step': [] as UserMessage[],
@@ -61,9 +65,25 @@ export function readAccountRecoveryCut(
     }
     for (const message of inserted) {
       if (message.id !== wanted.messageId) continue;
+      if (original) {
+        // A recovery wake removes and reinserts the same immutable retry.
+        // A later Host may recover this cut only while it is still unclaimed.
+        if (
+          !wanted.continuation ||
+          !discarded ||
+          target !== 'next-turn' ||
+          start !== 0 ||
+          queue.length !== 0 ||
+          inserted.length !== 1 ||
+          !isDeepStrictEqual(message, original)
+        )
+          return null;
+        discarded = false;
+        original = message;
+        continue;
+      }
       const { source } = message;
       if (
-        original ||
         event.seq !== wanted.cursor ||
         target !== 'next-turn' ||
         (wanted.continuation

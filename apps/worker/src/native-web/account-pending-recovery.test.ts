@@ -183,6 +183,28 @@ it('recovers the same empty queued retry after a lost reply and fences conflicti
   expect(readPendingAccountRecovery(events(splice), target)?.message).toEqual(
     retry,
   );
+  const cancellation = {
+    ...removed,
+    data: { ...removed.data, outcome: 'canceled' as const },
+  };
+  const moved = {
+    ...splice,
+    seq: SessionSeq(2),
+  };
+  const originalProof = readPendingAccountRecovery(events(splice), target);
+  expect(readAccountRecoveryCut(events(splice, cancellation), target)).toEqual({
+    kind: 'discarded',
+    ...originalProof,
+  });
+  expect(
+    readPendingAccountRecovery(events(splice, cancellation, moved), target),
+  ).toEqual(originalProof);
+  expect(
+    readPendingAccountRecovery(events(splice, cancellation, moved), {
+      ...target,
+      scopeId: undefined,
+    }),
+  ).toBeNull();
   expect(readPendingAccountRecovery(events(splice), wanted)).toBeNull();
   const other = createUserMessage({
     content: retry.content,

@@ -135,6 +135,53 @@ function collectPrompt(occurrences, occurrence) {
   occurrences.set(JSON.stringify(occurrence), occurrence);
 }
 
+/** A native retry can reopen file input from its own contiguous failure chain. */
+function continuedPrompt(events, cursor, turn, ownFrom, readDirect) {
+  for (let remaining = 64; remaining > 0 && turn > 0; remaining--, turn--) {
+    while (cursor >= ownFrom && events[cursor]?.type !== 'turn/end') {
+      if (events[cursor]?.type === 'turn/start') return;
+      cursor--;
+    }
+    const end = events[cursor--];
+    if (end?.data.turn !== turn || end.data.reason.kind !== 'error') return;
+    let input;
+    let failure;
+    for (; cursor >= ownFrom; cursor--) {
+      const event = events[cursor];
+      if (event.type === 'turn/start') {
+        if (event.data.turn !== turn) return;
+        break;
+      }
+      if (event.type === 'turn/end') return;
+      if (failure === undefined) {
+        if (event.type === 'assistant/attempt') failure = true;
+        if (event.type === 'step/start' || event.type === 'assistant/message')
+          failure = false;
+      }
+      if (event.type !== 'user/message') continue;
+      if (
+        isNativeRuntimeContext(event.data.source, event) ||
+        isNativeScheduleChangeNotice(event.data)
+      )
+        continue;
+      if (
+        input ||
+        event.surfaceOp !== 'append' ||
+        (!isNativeRpcPrompt(event.data.source) &&
+          !isNativeContinuationInput(event.data))
+      )
+        return;
+      input = event;
+    }
+    if (cursor < ownFrom || !input || !failure) return;
+    const occurrence = readDirect(input, turn);
+    if (!occurrence) return;
+    if (input.data.source.kind === 'user')
+      return input.data.content.length ? occurrence : undefined;
+    cursor--;
+  }
+}
+
 // The controller's follow window is for display. Read adopted input from the
 // live journal at the exact cursor of the authenticated attempt.
 export function readPromptOrigins(
@@ -202,6 +249,7 @@ export function readPromptOrigins(
   let delegated = false;
   let unclassified = false;
   let onlyTeamRelays = true;
+  let retry;
   const subagentEpochs = new Set();
   const relayMessageIds = [];
   for (let seq = start.seq + 1; seq <= cursor; seq++) {
@@ -251,6 +299,7 @@ export function readPromptOrigins(
     if (isNativeRpcPrompt(source) || source?.kind === 'retry') {
       const occurrence = readDirect(event, turn);
       if (!occurrence) return null;
+      if (isNativeContinuationInput(event.data)) retry = occurrence;
       collectPrompt(prompts, occurrence);
       continue;
     }
@@ -275,11 +324,21 @@ export function readPromptOrigins(
   if (scheduled.length && (inherited.size || delegated || unclassified))
     return null;
   if (goal && (prompts.size || scheduled.length || unclassified)) return null;
+  const continued =
+    purpose === 'assistant' &&
+    retry &&
+    prompts.size === 1 &&
+    !inherited.size &&
+    !scheduled.length &&
+    !unclassified
+      ? continuedPrompt(events, start.seq - 1, turn - 1, ownFrom, readDirect)
+      : undefined;
   return {
     turn,
     prompts: [...prompts.values()],
     delegated,
     inherited: [...inherited.values()],
+    ...(continued && { continuedPrompt: continued }),
     ...(inherited.size && onlyTeamRelays && { teamRelay: true }),
     ...(subagentEpochs.size === 1 &&
       !subagentEpochs.has(undefined) && {
@@ -1195,7 +1254,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     };
   }
 
-  function antOrigin(id) {
+  function directOrigin(id, allowContinuation = false) {
     const agent = liveAgent(id);
     if (!agent || agent.status !== 'running') return null;
     const session = original(agent.session);
@@ -1205,6 +1264,8 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     const cursor = origin ? origin.root.seq - 1 : -1;
     if (
       !state ||
+      (state.firstInput !== 'prompt' &&
+        (!allowContinuation || state.firstInput !== 'retry')) ||
       !origin ||
       origin.prompts.length < 1 ||
       origin.prompts.length > 16 ||
@@ -1226,6 +1287,9 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       cursor,
     };
   }
+  function antOrigin(id) {
+    return directOrigin(id);
+  }
   function brandMediaOrigin(id, phase) {
     const agent = liveAgent(id);
     if (!agent || agent.status !== 'running') return null;
@@ -1233,14 +1297,17 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     const state = turns.get(session);
     if (
       !isNativeOrdinaryRoot(session.header) ||
-      state?.firstInput !== 'prompt' ||
+      (state?.firstInput !== 'prompt' &&
+        (phase !== 'material-dispatch' || state?.firstInput !== 'retry')) ||
       state.brandMediaBlocked ||
       state.directClaims.size !== 1
     )
       return null;
     // rc.2 claims the inbox before prompt assembly. The durable message and
     // cursor become available only after assembly, before model dispatch.
-    return phase === 'assembly' ? state.stop.signal : antOrigin(id);
+    return phase === 'assembly'
+      ? state.stop.signal
+      : directOrigin(id, phase === 'material-dispatch');
   }
   function personalMemoryInput(id) {
     const agent = liveAgent(id);
@@ -1262,6 +1329,13 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     const state = agent && turns.get(original(agent.session));
     if (state?.automatedInput === 'schedule' && state.directClaims.size)
       return 'mixed';
+    if (
+      state?.firstInput === 'retry' &&
+      !state.automatedInput &&
+      !state.brandMediaBlocked &&
+      state.directClaims.size === 1
+    )
+      return 'continuation';
     return (
       state?.automatedInput ??
       (state?.firstInput === 'prompt' ? 'human' : 'other')

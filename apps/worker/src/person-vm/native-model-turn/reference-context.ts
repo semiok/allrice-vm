@@ -67,10 +67,13 @@ export function createTurnReferenceContext(dependencies: {
     // This admitted page action already carries its exact fixed excerpt
     // set. Links inside a reference are part of the source text.
     if (entry.account?.brandMediaAi) return undefined;
+    const allowed = new Set(entry.prompts.map(({ messageId }) => messageId));
+    if (entry.account?.continuedPromptMessageId)
+      allowed.add(entry.account.continuedPromptMessageId);
     const prepared = await prepareFileMentions(
       call,
       messages,
-      new Set(entry.prompts.map(({ messageId }) => messageId)),
+      allowed,
       active,
       entry.business,
       entry.business ? entry.scheduled : undefined,

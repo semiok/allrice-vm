@@ -601,6 +601,184 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
 describe('account browser directory', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it('reconciles remote access when a hidden removal interrupts a new focus snapshot', async () => {
+    const next = {
+      ...root,
+      threadId: randomUUID(),
+      nativeSessionId: 'newly-focused-session',
+    };
+    const final = {
+      ...root,
+      threadId: randomUUID(),
+      nativeSessionId: 'final-focused-session',
+    };
+    const grant = (id: string) => ({
+      resource: { kind: 'session', id },
+      actions: ['session/get'],
+    });
+    const baseline = (id: string) => ({
+      type: 'baseline',
+      owner: false,
+      grants: [grant(id)],
+    });
+    const remove = (id: string) => ({
+      type: 'remove',
+      resource: grant(id).resource,
+    });
+    const stop = new AbortController();
+    const finish = deferred<void>();
+    const emit = deferred<void>();
+    const snapshotStarted = deferred<void>();
+    const allowSnapshot = deferred<void>();
+    let visible = root;
+    let streams = 0;
+    type Open = Parameters<typeof createProductionAccountCarrier>[0];
+    const native = {
+      host: root,
+      revoked: stop.signal,
+      assertCurrent: vi.fn(),
+      owner: {
+        acquirePrincipal: ({ scopeId }: { scopeId: string }) => ({
+          async run() {
+            return {
+              revoked: stop.signal,
+              async *streamPage() {
+                const read = ++streams;
+                if (read === 1) {
+                  yield { scopeId, value: baseline(root.nativeSessionId) };
+                  await emit.promise;
+                  yield { scopeId, value: remove(root.nativeSessionId) };
+                  yield {
+                    scopeId,
+                    value: { type: 'upsert', grant: grant(foreignId) },
+                  };
+                  await finish.promise;
+                  return;
+                }
+                if (read === 2) {
+                  snapshotStarted.resolve();
+                  await allowSnapshot.promise;
+                }
+                yield { scopeId, value: baseline(visible.nativeSessionId) };
+              },
+            };
+          },
+          async close() {},
+        }),
+      },
+    } as unknown as Awaited<ReturnType<Open>>;
+    vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
+      directory: 'sealed-fixture',
+    } as Awaited<ReturnType<typeof profile.readWorkerEmployeeWebSeal>>);
+    vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+      injections: [],
+    } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+    vi.spyOn(
+      database,
+      'requireDEntryAccountSessionChangeRoot',
+    ).mockImplementation(async (_context, _target, _host, check) => {
+      await check?.({} as BusinessTransaction);
+      return {
+        identity: { employeeVersionId: 'version', employeeRevision: 1 },
+        rootNativeSessionId: visible.nativeSessionId,
+      } as Awaited<
+        ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
+      >;
+    });
+    vi.spyOn(database, 'readDEntryAccountDirectory').mockImplementation(
+      async () => ({ roots: [visible] }) as DEntryAccountDirectory,
+    );
+    const context = { sessionId: 'sidebar-login' } as RequestContext;
+    const carrier = await createProductionAccountCarrier(async () => native)({
+      initial: root,
+      host: {
+        ...root,
+        instanceId: 'fixture-instance',
+        generation: 'fixture-generation',
+        leaseEpoch: 1,
+      },
+      jobId: 'fixture-job',
+      workspaceId: root.workspaceId,
+      context,
+      signal: stop.signal,
+    });
+    const setDirectory = (revision: number) =>
+      carrier.didPublishDirectory?.({
+        revision,
+        roots: [visible],
+      } as DEntryAccountDirectory);
+    setDirectory(1);
+    const send = vi.fn<Parameters<typeof carrier.mux>[0]['send']>(
+      async () => {},
+    );
+    const frames = () =>
+      send.mock.calls
+        .map(([raw]) => JSON.parse(raw))
+        .filter((frame) => frame.streamId === 'access')
+        .map((frame) => frame.value);
+    const mux = carrier
+      .mux({
+        signal: stop.signal,
+        current: async () => context,
+        publication: true,
+        publish: vi.fn(),
+        send,
+        incoming: (async function* () {
+          yield {
+            type: 'open',
+            streamId: 'access',
+            endpoint: 'remoteAccess/follow',
+            payload: { args: {} },
+          } as const;
+          await finish.promise;
+        })(),
+      })
+      .catch((error: unknown) => {
+        if (!stop.signal.aborted) throw error;
+      });
+    try {
+      await expect
+        .poll(frames)
+        .toEqual([expect.objectContaining({ type: 'baseline' })]);
+      visible = next;
+      setDirectory(2);
+      carrier.setSelection?.(next, 2);
+      await snapshotStarted.promise;
+      emit.resolve();
+      await expect.poll(frames).toContainEqual(remove(root.nativeSessionId));
+      allowSnapshot.resolve();
+      await expect.poll(frames).toContainEqual({
+        type: 'upsert',
+        grant: {
+          ...grant(next.nativeSessionId),
+          actions: ['session/get', 'schedule/list'],
+        },
+      });
+      expect(streams).toBe(3);
+      visible = final;
+      setDirectory(3);
+      carrier.setSelection?.(final, 3);
+      await expect.poll(frames).toContainEqual({
+        type: 'upsert',
+        grant: {
+          ...grant(final.nativeSessionId),
+          actions: ['session/get', 'schedule/list'],
+        },
+      });
+      expect(frames().filter((frame) => frame.type === 'remove')).toEqual([
+        remove(root.nativeSessionId),
+        remove(next.nativeSessionId),
+      ]);
+    } finally {
+      stop.abort();
+      emit.resolve();
+      allowSnapshot.resolve();
+      finish.resolve();
+      await mux;
+      await carrier.close();
+    }
+  });
+
   it('keeps an admitted focus in native workspace updates while its directory receipt trails', async () => {
     const focused = {
       ...root,

@@ -23,20 +23,7 @@ export default async function EmployeeNativeEntryPage({
         : [value])
       query.append(key, item);
   }
-  const selectors = new URLSearchParams(query);
-  if (
-    selectors.getAll('prepare').length === 1 &&
-    selectors.get('prepare') === '1'
-  )
-    selectors.delete('prepare');
-  // Document navigations with draft mode are handled before Next. This
-  // fallback also handles non-document requests for the same employee.
-  if (
-    selectors.getAll('mode').length === 1 &&
-    selectors.get('mode') === 'draft'
-  )
-    selectors.delete('mode');
-  const parsed = parseAccountEntryQuery(selectors);
+  const parsed = parseAccountEntryQuery(query);
   const nextQuery = parsed ? parsed.selectors.toString() : query.toString();
   const next = path + (nextQuery ? '?' + nextQuery : '');
   const signIn = () => redirect('/login?' + new URLSearchParams({ next }));

@@ -1,5 +1,6 @@
 import { redirect } from 'next/navigation';
 import { UuidSchema, encodeReferenceShortId } from '@allrice/contracts';
+import { parseAccountEntryQuery } from '../../lib/d-entry/account-workbench-http';
 
 export const dynamic = 'force-dynamic';
 
@@ -36,5 +37,12 @@ export default async function ChatFlowPage({
         : [value])
       destination.append(key, item);
   }
-  redirect(destination.size ? '/?' + destination : '/');
+  if (parseAccountEntryQuery(destination))
+    redirect(destination.size ? '/?' + destination : '/');
+  // Bookmarks from the legacy chat only selected the workspace on this entry.
+  redirect(
+    workspaceId && query.organizationId === undefined
+      ? '/?' + new URLSearchParams({ workspaceId })
+      : '/',
+  );
 }

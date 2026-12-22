@@ -178,6 +178,9 @@ export async function setupNativeWebFixture(
     accountHostKey?: DEntryAccountHostKey;
     accountControlSecret?: string;
     accountVocationalControl?: true;
+    openManagedCarrier?: Parameters<
+      typeof openNativeWebOwner
+    >[0]['openManagedCarrier'];
     accountSubagentControl?: true;
     additionalAccountEmployees?: readonly DEntryIdentity[];
     accountGoalEnabled?: boolean;
@@ -941,6 +944,9 @@ export async function setupNativeWebFixture(
                throw Error('Goal definition collection changed the account tool or prompt service');
            }
            ctx.provide('allriceAccountGuestReady', {
+             ...(${Boolean(isolated.openManagedCarrier)} && {
+               acceptManagedCarrier(offer) { return offer; },
+             }),
              admitMemoryTools, prepareSkillHistory, observeSkillLoadContext, recordSkillResource, ...vocational?.tools, ...((vocational || subagents || brandMedia || ${isolated.nativeMemoryEnabled === true}) && {
                async prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent, input) {
                  return (await prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent, input)) ?? { request };
@@ -1400,6 +1406,7 @@ export async function setupNativeWebFixture(
     vm: { assertCurrentBinding: current },
     lifetime: lifetime.signal,
     cleanupTimeoutMs: 5000,
+    openManagedCarrier: isolated?.openManagedCarrier,
     beforePrompt,
   }).catch(async (error: unknown) => {
     if (!isolateProfile) throw error;

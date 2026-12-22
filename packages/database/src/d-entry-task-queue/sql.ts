@@ -1,4 +1,5 @@
 import { dispatchReplayedKey, terminalTurnKey } from './types.ts';
+import { isNativeContinuationRequest } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import type { DEntryTaskQueueState, RequestContext } from '@allrice/contracts';
 import { deny } from './errors.ts';
@@ -256,7 +257,10 @@ export async function writeTransitionRow(
           : tx``
       }
       ${
-        options.arm === 'dispatch' && previous.source === 'delegation'
+        options.arm === 'dispatch' &&
+        (previous.source === 'delegation' ||
+          (previous.source === 'prompt' &&
+            isNativeContinuationRequest(previous.input.request)))
           ? tx`input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(claim_id::text)),`
           : tx``
       }

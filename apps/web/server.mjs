@@ -80,26 +80,31 @@ function brandMediaPanelHttpPath(method, path) {
 
 function isRootAccountDocument(request, url) {
   const headers = request.headers;
-  const destination = headers['sec-fetch-dest'];
-  const mode = headers['sec-fetch-mode'];
+  const acceptsHtml = String(headers.accept ?? '')
+    .split(',')
+    .some((range) => {
+      const [type, ...parameters] = range.toLowerCase().split(';');
+      return (
+        type.trim() === 'text/html' &&
+        !parameters.some((parameter) =>
+          /^q\s*=\s*0(?:\.0*)?$/.test(parameter.trim()),
+        )
+      );
+    });
   return (
     request.method === 'GET' &&
     url.pathname === '/' &&
-    (mode === undefined || mode === 'navigate') &&
-    (destination === 'document' ||
-      (destination === undefined &&
-        /(?:^|,)\s*text\/html\s*(?:;|,|$)/i.test(
-          String(headers.accept ?? ''),
-        ))) &&
+    headers['sec-fetch-mode'] === 'navigate' &&
+    headers['sec-fetch-dest'] === 'document' &&
+    acceptsHtml &&
     headers.rsc === undefined &&
     headers['next-router-prefetch'] === undefined &&
     headers['next-router-segment-prefetch'] === undefined &&
     headers['next-router-state-tree'] === undefined &&
     headers['next-action'] === undefined &&
     headers['x-middleware-prefetch'] === undefined &&
-    !/\bprefetch\b/i.test(
-      String(headers['sec-purpose'] ?? headers.purpose ?? ''),
-    ) &&
+    !/\bprefetch\b/i.test(String(headers['sec-purpose'] ?? '')) &&
+    !/\bprefetch\b/i.test(String(headers.purpose ?? '')) &&
     !url.searchParams.has('_rsc') &&
     !url.searchParams.has('openError') &&
     url.searchParams.get('prepare') !== '1' &&

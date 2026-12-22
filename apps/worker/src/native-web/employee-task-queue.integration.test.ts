@@ -37,7 +37,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { EventEmitter, once } from 'node:events';
-import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import {
   type ClientRequest,
@@ -319,6 +319,7 @@ import {
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionEgressAuthority } from '../person-vm/production-egress-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
+import { createManagedStream } from '../person-vm/native-model-turn/managed-stream.js';
 import * as releasedProfile from '../d-entry/released-profile.js';
 import {
   createProductionAccountCarrier,
@@ -6052,15 +6053,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     held.mockRestore();
   }, 30_000);
 
-  it.for([1, 4])(
-    'reconciles native schedule creation across lost Inbox replies at concurrency %i',
+  it.for([1, 4, 'continuation'] as const)(
+    'reconciles native prompt intake with schedule concurrency or an active managed carrier (%s)',
     { timeout: 120_000 },
     async (width, test) => {
       const f = await setup({ productionFence: true });
       await openModelGate(test);
       const { initial: host, context } = f;
       const { db } = isolated;
-      await f.queue.configureAccount(host.personId, width);
+      const continuationCase = width === 'continuation';
+      await f.queue.configureAccount(
+        host.personId,
+        continuationCase ? 1 : width,
+      );
       const identity = await requireEmployeePanelsAccess(
         context,
         {
@@ -6074,14 +6079,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const cleanup: (() => Promise<void>)[] = [];
       const roots: string[] = [];
       const schedulePrompt = '请在两小时后提醒我核对报告。';
-      const plans = [
-        'before',
-        'after',
-        'receipt',
-        'slow-reply',
-        'read-retry',
-        'unknown',
-      ].map((fault) => ({
+      const plans = (
+        continuationCase
+          ? ['continuation']
+          : [
+              'before',
+              'after',
+              'receipt',
+              'slow-reply',
+              'read-retry',
+              'unknown',
+            ]
+      ).map((fault) => ({
         fault,
         requestId: randomUUID(),
         title: '耐久提醒 ' + fault,
@@ -6101,6 +6110,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       let receiptReadAttempts = 0;
       const capability = randomBytes(32).toString('base64url');
       const secret = randomBytes(32).toString('hex');
+      const carrierRegistry = createManagedStream(active);
+      let useManagedCarrier = false;
+      let failingStream = continuationCase;
+      let authorizeContinuation:
+        ReturnType<typeof createProductionAccountModel> | undefined;
+      const admittedContinuations: string[] = [];
       const server = createServer((request, response) => {
         void (async () => {
           const chunks = [];
@@ -6156,7 +6171,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             return;
           }
           if (request.url?.startsWith('/v1/reference')) {
-            const { sessionId } = JSON.parse(Buffer.concat(chunks).toString());
+            const selection = JSON.parse(Buffer.concat(chunks).toString());
+            const { sessionId } = selection;
+            if (useManagedCarrier && request.url === '/v1/reference') {
+              const admitted = await authorizeContinuation!(
+                host,
+                selection,
+                'assistant',
+                active,
+              );
+              expect(admitted.attempt.observation?.human ?? null).toBeNull();
+              expect(admitted.continuedPromptMessageId).toBeTypeOf('string');
+              admittedContinuations.push(admitted.continuedPromptMessageId!);
+            }
             const reference = randomBytes(32).toString('base64url');
             references.set(reference, {
               sessionId,
@@ -6167,6 +6194,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             return;
           }
           expect(request.url).toBe('/v1/stream');
+          if (continuationCase)
+            expect(
+              request.headers['x-allrice-managed-model-selection'],
+            ).toBeUndefined();
           const ref = String(request.headers['x-allrice-model-call-reference']);
           const call = references.get(ref);
           if (!call) throw Error('Missing fixture model reference');
@@ -6177,6 +6208,35 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               content?: string | { type: string; text?: string }[];
             }[];
           };
+          if (continuationCase && !call.title) {
+            const reason = failingStream
+              ? {
+                  kind: 'error',
+                  failure: {
+                    code: 'STREAM_CLOSED',
+                    message: 'Fixture interrupted the native model stream',
+                  },
+                }
+              : { kind: 'stop' };
+            response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+            response.end(
+              [
+                ...(failingStream
+                  ? []
+                  : [
+                      {
+                        type: 'text-delta',
+                        index: 0,
+                        text: '已继续生成。',
+                      },
+                    ]),
+                { type: 'finish', reason },
+              ]
+                .map((frame) => JSON.stringify(frame) + '\n')
+                .join(''),
+            );
+            return;
+          }
           if (!call.title) {
             const messages = JSON.stringify(payload.messages);
             expect(messages).toContain(employeeMemoryPersonaGuidance);
@@ -6244,6 +6304,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         capability,
         provider: 'openai-codex',
         model: 'fixture-codex',
+        ...(continuationCase && { managedStream: true as const }),
         // The fixture's account control installer supplies Agent access
         // when an enabled vocational tool is configured.
         vocationalTools: vocationalTools.filter(
@@ -6277,10 +6338,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             identity,
             loginSessionId: context.sessionId,
             startupTimeoutMs: 20_000,
+            ...(continuationCase && {
+              openManagedCarrier: (adapterId, carrier, signal) =>
+                carrierRegistry.openCarrier(
+                  { adapterId, carrier, host, jobId: randomUUID() },
+                  signal,
+                ),
+            }),
           },
           adapter,
         );
-        expect(fixture.owner.legacyModelCarrier).toBe(true);
+        if (continuationCase)
+          expect(fixture.owner.managedStreamCarrier).toMatchObject({
+            version: 2,
+          });
+        else expect(fixture.owner.legacyModelCarrier).toBe(true);
         expect(fixture.owner.rootModelRouting).toBe(
           accountRootModelRoutingProof(adapter, false),
         );
@@ -6324,6 +6396,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
         const owner: NativeWebOwner = {
           ...fixture.owner,
+          get managedStreamCarrier() {
+            return useManagedCarrier
+              ? fixture.owner.managedStreamCarrier
+              : undefined;
+          },
           acquirePrincipal(...args) {
             const activity = fixture.owner.acquirePrincipal(...args);
             return {
@@ -6542,7 +6619,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           owner,
         );
         cleanup.push(() => runtime.close());
-        async function submit({ plan, binding }: (typeof submissions)[number]) {
+        async function submit(
+          { plan, binding }: (typeof submissions)[number],
+          continuation = false,
+          terminal = plan.fault === 'unknown' ? 'uncertain' : 'succeeded',
+        ) {
           const prompt = (checking: AbortSignal) =>
             runtime.prompt(
               context,
@@ -6555,7 +6636,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                     request: {
                       sessionId: binding.nativeSessionId,
                       requestId: plan.requestId,
-                      content: [{ type: 'text', text: schedulePrompt }],
+                      content: continuation
+                        ? []
+                        : [{ type: 'text', text: schedulePrompt }],
                       mode: 'queue',
                     },
                   },
@@ -6595,8 +6678,51 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             .poll(async () => (await readTask())?.state, {
               timeout: 10_000,
             })
-            .toBe(plan.fault === 'unknown' ? 'uncertain' : 'succeeded');
+            .toBe(terminal);
           return await readTask();
+        }
+        if (continuationCase) {
+          const [submission] = submissions;
+          const seed = await submit(submission!, false, 'failed');
+          authorizeContinuation = createProductionAccountModel({
+            runJournalOwners: () => [],
+            async currentModel() {
+              return {
+                key: host,
+                guest: owner,
+                sessions,
+                readAcceptedMessage: async () => null,
+              };
+            },
+          });
+          useManagedCarrier = true;
+          const next = async (terminal: 'failed' | 'succeeded') => {
+            const plan = {
+              ...submission!.plan,
+              requestId: randomUUID(),
+              attempts: [],
+            };
+            plansById.set(plan.requestId, plan);
+            const row = await submit({ ...submission!, plan }, true, terminal);
+            expect(plan.attempts).toEqual([row.native_attempt_id]);
+            return row;
+          };
+          const first = await next('failed');
+          failingStream = false;
+          const second = await next('succeeded');
+          expect(admittedContinuations).toEqual([
+            seed.native_message_id,
+            seed.native_message_id,
+          ]);
+          expect(
+            new Set([
+              seed.native_message_id,
+              first.native_message_id,
+              second.native_message_id,
+            ]).size,
+          ).toBe(3);
+          expect(wireErrors).toEqual([]);
+          return;
         }
         const tasks: Awaited<ReturnType<typeof submit>>[] = [];
         if (width === 1) {
@@ -6728,24 +6854,25 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(readBack(restarted.owner)).resolves.toEqual(original);
       } catch (error) {
         failures.push(error, ...wireErrors);
-      }
-      releaseReply.resolve();
-      earlyReadStarted.resolve();
-      for (const release of cleanup.reverse()) {
-        try {
-          await release();
-        } catch (error) {
-          failures.push(error);
+      } finally {
+        releaseReply.resolve();
+        earlyReadStarted.resolve();
+        for (const release of cleanup.reverse()) {
+          try {
+            await release();
+          } catch (error) {
+            failures.push(error);
+          }
         }
+        for (const root of roots)
+          await rm(root, { recursive: true, force: true });
+        if (failures.length === 1) throw failures[0];
+        if (failures.length)
+          throw new AggregateError(
+            failures,
+            'Native Inbox reconciliation fixture failed',
+          );
       }
-      for (const root of roots)
-        await rm(root, { recursive: true, force: true });
-      if (failures.length === 1) throw failures[0];
-      if (failures.length)
-        throw new AggregateError(
-          failures,
-          'Native Inbox reconciliation fixture failed',
-        );
     },
   );
 
@@ -7850,32 +7977,53 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await f.state(original.id)).toBe('uncertain');
   }, 30_000);
 
-  it('authorizes continuation only from the joined original acceptance and its current durable arm', async () => {
-    const f = await setup();
-    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
-    const requestId = randomUUID();
-    const ticket = await f.prompt(f.a, requestId);
-    const reserved = (await queue.reserve(f.initial))!;
-    const first = (await queue.arm(f.initial, reserved, 'dispatch'))!;
-    const messageId = randomUUID();
-    const acceptance = { receiptId: messageId, messageId, cursor: 9 };
-    await queue.accepted(f.initial, first, acceptance);
-    const replacement = await f.takeover(true);
-    const [prior] = await f.hostStore.readRecoveryCandidates(replacement);
-    expect(prior?.executionId).toBe(ticket.id);
-    await expect(
-      readAccountRecoveryPrompt(f.a, prior!, signal),
-    ).resolves.toEqual({
-      requestId,
-    });
-    await expect(
-      readAccountRecoveryPrompt(f.a, { ...prior!, cursor: 8 }, signal),
-    ).resolves.toBeNull();
-    const { db } = isolated;
-    const delegated = randomUUID();
-    await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+  it.each(['human', 'retry'] as const)(
+    'authorizes recovery only from the joined original %s and its current durable arm',
+    async (kind) => {
+      const f = await setup();
+      const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+      const requestId = randomUUID();
+      const retry = kind === 'retry';
+      const ticket = retry
+        ? await queue.enqueuePrompt(
+            f.context,
+            f.a,
+            {
+              requestId,
+              input: {
+                request: {
+                  sessionId: f.a.nativeSessionId,
+                  mode: 'queue',
+                  content: [],
+                },
+              },
+            },
+            signal,
+          )
+        : await f.prompt(f.a, requestId);
+      const reserved = (await queue.reserve(f.initial))!;
+      const first = (await queue.arm(f.initial, reserved, 'dispatch'))!;
+      const expected = {
+        requestId,
+        ...(retry && { continuation: true, scopeId: first.attempt!.attemptId }),
+      };
+      const messageId = randomUUID();
+      const acceptance = { receiptId: messageId, messageId, cursor: 9 };
+      await queue.accepted(f.initial, first, acceptance);
+      const replacement = await f.takeover(true);
+      const [prior] = await f.hostStore.readRecoveryCandidates(replacement);
+      expect(prior?.executionId).toBe(ticket.id);
+      await expect(
+        readAccountRecoveryPrompt(f.a, prior!, signal),
+      ).resolves.toEqual(expected);
+      await expect(
+        readAccountRecoveryPrompt(f.a, { ...prior!, cursor: 8 }, signal),
+      ).resolves.toBeNull();
+      const { db } = isolated;
+      const delegated = randomUUID();
+      await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
       values (${delegated},${replacement.organizationId},${f.a.workspaceId},${replacement.personId},'running','{}')`;
-    await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+      await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
       values (${delegated},${db.json({
         employee: {
           session: {
@@ -7886,52 +8034,89 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           rootNativeSessionId: f.a.nativeSessionId,
         },
       })})`;
-    await expect(
-      readAccountRecoveryPrompt(f.a, prior!, signal),
-    ).resolves.toBeNull();
-    await db`update allrice_runs set state='succeeded' where id=${delegated}`;
-    await f.hostStore.recordRecovery(replacement, prior!, {
-      state: 'resume-native',
-      cursor: acceptance.cursor,
-    });
-    const reclaimed = await queue.recoverNext(replacement);
-    if (reclaimed?.kind !== 'reconcile')
-      throw Error('lost native recovery arm');
-    expect(await readAccountRecoveryDecision(replacement, reclaimed.task)).toBe(
-      true,
-    );
-    const checkpoint = {
-      checkpointId: 'a'.repeat(64),
-      source: reclaimed.task.attempt!,
-      evidenceId: messageId,
-    };
-    const current = createAccountRecoveryAuthority(f.hostStore).withCurrent;
-    const resumed = vi.fn(async () => messageId);
-    await expect(
-      current(replacement, f.a, reclaimed.task, checkpoint, signal, resumed),
-    ).rejects.toThrow();
-    const armed = (await queue.arm(
-      replacement,
-      reclaimed.task,
-      'resume',
-      checkpoint,
-    ))!;
-    await db`update allrice_runs set state='running' where id=${delegated}`;
-    await expect(
-      current(replacement, f.a, armed, checkpoint, signal, resumed),
-    ).rejects.toThrow();
-    expect(resumed).not.toHaveBeenCalled();
-    await db`update allrice_runs set state='succeeded' where id=${delegated}`;
-    await expect(
-      current(replacement, f.a, armed, checkpoint, signal, resumed),
-    ).resolves.toBe(messageId);
-    await revokeSession(f.login.token);
-    await expect(
-      current(replacement, f.a, armed, checkpoint, signal, resumed),
-    ).rejects.toThrow();
-    expect(resumed).toHaveBeenCalledTimes(1);
-    expect(f.send).not.toHaveBeenCalled();
-  }, 30_000);
+      await expect(
+        readAccountRecoveryPrompt(f.a, prior!, signal),
+      ).resolves.toBeNull();
+      await db`update allrice_runs set state='succeeded' where id=${delegated}`;
+      await f.hostStore.recordRecovery(replacement, prior!, {
+        state: 'resume-native',
+        cursor: acceptance.cursor,
+      });
+      const reclaimed = await queue.recoverNext(replacement);
+      if (reclaimed?.kind !== 'reconcile')
+        throw Error('lost native recovery arm');
+      expect(
+        await readAccountRecoveryDecision(replacement, reclaimed.task),
+      ).toBe(true);
+      const checkpoint = {
+        checkpointId: 'a'.repeat(64),
+        source: reclaimed.task.attempt!,
+        evidenceId: messageId,
+      };
+      const current = createAccountRecoveryAuthority(f.hostStore).withCurrent;
+      const resumed = vi.fn(async () => messageId);
+      await expect(
+        current(replacement, f.a, reclaimed.task, checkpoint, signal, resumed),
+      ).rejects.toThrow();
+      const armed = (await queue.arm(
+        replacement,
+        reclaimed.task,
+        'resume',
+        checkpoint,
+      ))!;
+      await db`update allrice_runs set state='running' where id=${delegated}`;
+      await expect(
+        current(replacement, f.a, armed, checkpoint, signal, resumed),
+      ).rejects.toThrow();
+      expect(resumed).not.toHaveBeenCalled();
+      await db`update allrice_runs set state='succeeded' where id=${delegated}`;
+      await expect(
+        current(replacement, f.a, armed, checkpoint, signal, resumed),
+      ).resolves.toBe(messageId);
+      if (retry) {
+        expect(await queue.accepted(replacement, armed, acceptance)).toBe(true);
+        const successor = await f.takeover(true);
+        const [again] = await f.hostStore.readRecoveryCandidates(successor);
+        await expect(
+          readAccountRecoveryPrompt(f.a, again!, signal),
+        ).resolves.toEqual(expected);
+        await f.hostStore.recordRecovery(successor, again!, {
+          state: 'resume-native',
+          cursor: acceptance.cursor,
+        });
+        const adopted = await queue.recoverNext(successor);
+        if (adopted?.kind !== 'reconcile')
+          throw Error('Missing second recovery');
+        expect(await readAccountRecoveryDecision(successor, adopted.task)).toBe(
+          true,
+        );
+        const nextCut = { ...checkpoint, source: adopted.task.attempt! };
+        expect(nextCut.source.operation).toBe('resume');
+        const next = (await queue.arm(
+          successor,
+          adopted.task,
+          'resume',
+          nextCut,
+        ))!;
+        await expect(
+          current(successor, f.a, next, nextCut, signal, resumed),
+        ).resolves.toBe(messageId);
+        await revokeSession(f.login.token);
+        await expect(
+          current(successor, f.a, next, nextCut, signal, resumed),
+        ).rejects.toThrow();
+        expect(resumed).toHaveBeenCalledTimes(2);
+        return;
+      }
+      await revokeSession(f.login.token);
+      await expect(
+        current(replacement, f.a, armed, checkpoint, signal, resumed),
+      ).rejects.toThrow();
+      expect(resumed).toHaveBeenCalledTimes(1);
+      expect(f.send).not.toHaveBeenCalled();
+    },
+    30_000,
+  );
 
   it('linearizes cancellation against a claim and projects neither input nor native identifiers', async () => {
     const f = await setup();
@@ -26044,6 +26229,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         scopeId: string;
         turn: number;
       }[];
+      continuedPrompt?: {
+        sessionId: string;
+        messageId: string;
+        requestId: string;
+        scopeId: string;
+        turn: number;
+      };
       promptIds: string[];
       scheduled: undefined;
     };
@@ -26467,8 +26659,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ).toBe(true);
       const { organizationId, workspaceId, personId, threadId } = f.a;
       const objectId = randomUUID();
-      const payload = 'Same-workspace ordinary deliverable fixture';
-      const blob = new Blob([payload]);
+      const payload = await readFile(
+        new URL(
+          '../../../../scripts/acceptance/fixtures/office/fixed.docx',
+          import.meta.url,
+        ),
+      );
+      const mediaType =
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      const blob = new Blob([new Uint8Array(payload)]);
       const checksum =
         'sha256:' + createHash('sha256').update(payload).digest('hex');
       const key = makeObjectKey({
@@ -26486,7 +26685,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           ownerId: personId,
           key,
           checksum,
-          mediaType: 'text/plain',
+          mediaType,
           sizeBytes: blob.size,
           retentionUntil: null,
           deletedAt: null,
@@ -26497,14 +26696,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await db`insert into allrice_storage_objects
         (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,immutable,state)
         values (${objectId},${organizationId},${workspaceId},${personId},${key},
-          'exports','text/plain',${blob.size},${checksum},true,'ready')`;
+          'exports',${mediaType},${blob.size},${checksum},true,'ready')`;
       await db`insert into allrice_deliverable_versions
         (organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
         values (${organizationId},${workspaceId},${personId},${objectId},${objectId},
-          1,${threadId},'ordinary.txt','text')`;
+          1,${threadId},'ordinary.docx','docx')`;
       const ordinaryMention = encodeEmployeeFileMention({
         threadId,
-        label: 'ordinary.txt',
+        label: 'ordinary.docx',
         pin: { kind: 'deliverable', objectId, checksum },
       });
       const requestId = randomUUID();
@@ -26550,7 +26749,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             sessionId,
             messageId: message.id,
             requestId,
-            scopeId: randomUUID(),
+            scopeId: armed.attempt!.attemptId,
             turn: 1,
           },
         ],
@@ -26577,7 +26776,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         provider: {
           classify: () => null,
           async *stream(_call, input) {
-            expect(JSON.stringify(input.messages)).toContain(payload);
+            expect(JSON.stringify(input.messages)).toContain(
+              'AllRiceOffice192 中文验收',
+            );
             yield { type: 'text-delta', index: 0, text: answer };
             yield { type: 'finish', reason: { kind: 'stop' } };
           },
@@ -26683,6 +26884,87 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       } finally {
         await gateway.close();
       }
+      // A native continuation brings back the authorized input from the failed
+      // turn. The exact retry remains the only occurrence on the current call.
+      await db`update allrice_runs set state='failed' where id=${armed.id}`;
+      expect(
+        await queue.terminal(
+          host,
+          armed,
+          'failed',
+          accepted.receiptId,
+          accepted,
+        ),
+      ).toBe(true);
+      const retryRequestId = randomUUID();
+      await queue.enqueuePrompt(
+        f.context,
+        f.a,
+        {
+          requestId: retryRequestId,
+          input: { request: { sessionId, mode: 'queue', content: [] } },
+        },
+        active,
+      );
+      const retryArm = (await queue.arm(
+        host,
+        (await queue.reserve(host))!,
+        'dispatch',
+      ))!;
+      const retryReceipt = {
+        ...acceptance(retryArm),
+        cursor: accepted.cursor + 4,
+      };
+      expect(await queue.accepted(host, retryArm, retryReceipt)).toBe(true);
+      const attemptedRetry = {
+        ...createUserMessage({
+          content: [],
+          source: {
+            kind: 'retry',
+            rpcId: retryRequestId as SessionRequestId,
+            principal: {
+              kind: 'allrice-d-entry',
+              scopeId: retryArm.attempt!.attemptId,
+            },
+          },
+        }),
+        id: MessageId(retryReceipt.messageId),
+      };
+      activeAttempt = {
+        ...activeAttempt,
+        id: randomUUID(),
+        turn: 2,
+        sourceTurn: 2,
+        cursor: SessionSeq(retryReceipt.cursor + 5),
+        continuedPrompt: activeAttempt.prompts[0],
+        prompts: [
+          {
+            sessionId,
+            messageId: attemptedRetry.id,
+            requestId: retryRequestId,
+            scopeId: retryArm.attempt!.attemptId,
+            turn: 2,
+          },
+        ],
+        promptIds: [retryRequestId],
+      };
+      const retryCall = await resolveAndRedeem({
+        sessionId,
+        adapterId: guest.modelAdapterId,
+        recipient: activeAttempt.recipient,
+        provider: route.provider,
+        model: route.model,
+      });
+      const preparedRetry = await attached.prepareReferences!(
+        retryCall,
+        [message, attemptedRetry],
+        active,
+      );
+      expect(preparedRetry?.materialHistory).toEqual([]);
+      expect(JSON.stringify(preparedRetry?.messages[0])).toContain(
+        'AllRiceOffice192 中文验收',
+      );
+      expect(preparedRetry?.messages[1]).toEqual(attemptedRetry);
     } finally {
       await attached.close();
       currentAuthority.close();

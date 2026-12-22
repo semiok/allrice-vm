@@ -780,10 +780,6 @@ suite('production settings owner in the installed rc.2 workbench', () => {
         sessionChecks++;
         return route.fulfill({ status: 401 });
       });
-      const entryUrl = host.origin + '/';
-      await page.route(entryUrl, (route) =>
-        route.fulfill({ body: 'synthetic 4.0 entry' }),
-      );
       await page.goto(host.origin);
       await page.waitForFunction(() =>
         Object.hasOwn(window, '__allriceSettingsWorkbench'),
@@ -1159,8 +1155,16 @@ suite('production settings owner in the installed rc.2 workbench', () => {
       await trigger.click();
       await dialog.waitFor();
       await account.click();
+      const entryUrl = host.origin + '/';
+      await page.route(entryUrl, (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body: '<h1>已返回员工入口</h1>',
+        }),
+      );
       await logout.click();
-      await page.waitForURL(entryUrl);
+      await page.getByRole('heading', { name: '已返回员工入口' }).waitFor();
+      expect(page.url()).toBe(entryUrl);
       expect(passwordRequests).toBe(2);
       expect(logoutRequests).toBe(1);
       expect(sessionChecks).toBe(1);

@@ -158,7 +158,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     expect(entry.find).not.toHaveBeenCalled();
   });
 
-  it('routes /r/[id] reference deep-links directly to authenticated download and preserves bookmarks for root validation', async () => {
+  it('routes reference downloads and recovers legacy chat bookmarks', async () => {
     const organizationId = '10000000-0000-4000-8000-000000000000';
     const workspaceId = '10000000-0000-4000-8000-000000000001';
     const referenceSource = '10000000-0000-4000-8000-000000000002';
@@ -180,26 +180,33 @@ describe('ChatFlow 4.2 default entry routing', () => {
         searchParams: Promise.resolve({ workspaceId }),
       }),
     ).rejects.toThrow(`/?workspaceId=${workspaceId}`);
-    // The React root checks these selectors before passing anything to the Worker.
     await expect(
       ChatFlowPage({
         searchParams: Promise.resolve({ organizationId, workspaceId }),
       }),
-    ).rejects.toThrow(
-      new Error('/?' + new URLSearchParams({ organizationId, workspaceId })),
-    );
+    ).rejects.toHaveProperty('message', '/');
     await expect(
       ChatFlowPage({
         searchParams: Promise.resolve({ workspaceId: 'not-a-uuid' }),
       }),
-    ).rejects.toThrow(new Error('/?workspaceId=not-a-uuid'));
+    ).rejects.toHaveProperty('message', '/');
     await expect(
       ChatFlowPage({
         searchParams: Promise.resolve({
           workspaceId: [workspaceId, workspaceId],
         }),
       }),
-    ).rejects.toThrow('/');
+    ).rejects.toHaveProperty('message', '/');
+    await expect(
+      ChatFlowPage({
+        searchParams: Promise.resolve({ employee: '', session: 'old' }),
+      }),
+    ).rejects.toHaveProperty('message', '/');
+    await expect(
+      ChatFlowPage({
+        searchParams: Promise.resolve({ workspaceId, session: 'old' }),
+      }),
+    ).rejects.toHaveProperty('message', '/?workspaceId=' + workspaceId);
   });
   it('offers the first employee form only with an authorized creation workspace', async () => {
     entry.context.mockResolvedValue({

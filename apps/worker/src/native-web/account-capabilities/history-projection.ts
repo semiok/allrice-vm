@@ -564,6 +564,7 @@ export async function projectOfflineAccountHistory(input: {
   request: GenerateOptions;
   events?: readonly SessionEvent[] | undefined;
   acceptsMemory: boolean;
+  acceptsContinuationMaterial?: boolean;
   join: typeof joinContextSections;
   reader?: ReadMaterialHistory | undefined;
   signal: AbortSignal;
@@ -595,8 +596,9 @@ export async function projectOfflineAccountHistory(input: {
   const { classifyOfflineBrandHistory } = hasBrand
     ? await import('./brand-media-policy.js')
     : { classifyOfflineBrandHistory: undefined };
+  const acceptsMaterial = acceptsMemory || input.acceptsContinuationMaterial;
   const provedResourceResult =
-    acceptsMemory && events && sessionId && hasFileSources
+    acceptsMaterial && events && sessionId && hasFileSources
       ? provedResourceResultLookup(events, sessionId)
       : undefined;
   const disclosure =
@@ -616,7 +618,7 @@ export async function projectOfflineAccountHistory(input: {
   const candidates = new Map<string, Source[]>();
   const needed = new Map<string, Source>();
   let availableBytes = 44 * 1024;
-  if (acceptsMemory && sessionId && reader && disclosure) {
+  if (acceptsMaterial && sessionId && reader && disclosure) {
     for (const message of [...request.messages].reverse()) {
       if (message.role !== 'assistant' || disclosure.hidden.has(message.id))
         continue;

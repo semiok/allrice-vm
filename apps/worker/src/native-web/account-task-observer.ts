@@ -30,6 +30,21 @@ export function accountTaskContinuation(
     : {};
 }
 
+export function accountTaskContinuationCut(
+  task: Pick<DEntryTaskClaim, 'source' | 'input' | 'attempt' | 'checkpoint'>,
+) {
+  if (!accountTaskContinuation(task).continuation) return;
+  const dispatch =
+    task.attempt?.operation === 'dispatch'
+      ? task.attempt
+      : task.checkpoint?.source;
+  const scopeId =
+    dispatch?.operation === 'dispatch'
+      ? dispatch.attemptId
+      : UuidSchema.safeParse(task.input.nativeDispatchScopeId).data;
+  if (scopeId) return { continuation: true as const, scopeId };
+}
+
 type ReadInbox = (
   root: string,
   wanted: NativeInboxLookup,
@@ -147,16 +162,15 @@ export function createAccountTaskObserver(input: {
       task.vmId === input.host.vmId &&
       (attempt.generation !== input.host.generation ||
         sameDEntryAccountHost(input.host, { ...task, ...attempt }));
-    const continuation = accountTaskContinuation(task);
+    const continuation = accountTaskContinuationCut(task);
+    if (accountTaskContinuation(task).continuation && !continuation)
+      return { kind: 'unknown' };
     const dispatchScopeId =
       task.source === 'delegation'
         ? UuidSchema.safeParse(task.input.nativeDispatchScopeId).data
         : task.source === 'prompt' && attempt.operation === 'dispatch'
           ? attempt.attemptId
-          : continuation.continuation &&
-              task.checkpoint?.source.operation === 'dispatch'
-            ? task.checkpoint.source.attemptId
-            : undefined;
+          : continuation?.scopeId;
     const steers =
       input.requeueInterruptedSteers && task.source === 'prompt'
         ? readAdmittedSteers(task.input).map(
@@ -179,8 +193,6 @@ export function createAccountTaskObserver(input: {
       source: task.source,
       terminalDetails: true,
       ...continuation,
-      ...(continuation.continuation &&
-        dispatchScopeId && { scopeId: dispatchScopeId }),
       ...(task.source !== 'schedule' && { requestId: task.requestId }),
       ...(task.input.teamReturnToLead === true && { teamReturn: true }),
       ...(settlement && { settlement }),

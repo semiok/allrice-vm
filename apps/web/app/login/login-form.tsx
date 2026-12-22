@@ -68,7 +68,7 @@ export function LoginForm(props: {
             new URLSearchParams(window.location.search).get('next'),
             result.homePath ?? props.bootstrap?.homePath ?? '/',
             window.location.origin,
-            entry.employee,
+            entry.employee || result.homePath === '/',
           ),
         );
       } else {

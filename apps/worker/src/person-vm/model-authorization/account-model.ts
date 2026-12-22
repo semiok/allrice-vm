@@ -33,6 +33,7 @@ import {
   DEntryGoalModelReceiptSchema,
   DEntryTeamReturnAuthorizationSchema,
   DEntryTeamReturnToolAuthoritySchema,
+  isNativeContinuationRequest,
   readDEntryAdmittedTeamIntent,
   readBuiltInDelegationEvidence,
   readModelDeliverableMention,
@@ -103,6 +104,7 @@ import {
 } from '../../native-web/account-team-return-authority.js';
 import { NativePromptReprepare } from '../../native-web/employee-session-authority.js';
 import { readAccountMemberDelegationGrant } from '../../native-web/account-host/tasks.js';
+import { accountTaskContinuationCut } from '../../native-web/account-task-observer.js';
 import { sameManagedRecipient } from '../native-model-turn/managed-stream.js';
 import type {
   AccountModelAdmissionStage,
@@ -611,6 +613,42 @@ export function createProductionAccountModel(
       (parent && subagentEpoch && task.attempt?.cursor !== acceptedCursor)
     )
       return denied();
+
+    const original = attempt.continuedPrompt;
+    let continuedPromptMessageId: string | undefined;
+    if (original) {
+      const retry = accountTaskContinuationCut(task);
+      if (
+        !retry ||
+        !prompted ||
+        retry.scopeId !== prompted.scopeId ||
+        parent ||
+        rootRelay ||
+        kind !== 'assistant' ||
+        wanted.managed ||
+        attempt.observation?.human
+      )
+        return denied();
+      // The historical occurrence is for file input only. The current retry
+      // retains its own admission and supplies the current file authority.
+      const [issued] = await readHostEvidence(
+        active,
+        (tx) => tx<
+          { request: unknown }[]
+        >`select input->'request' as request from allrice_d_entry_task_queue
+        where person_id=${root.binding.personId} and organization_id=${root.binding.organizationId}
+          and vm_id=${root.binding.vmId} and workspace_id=${root.binding.workspaceId}
+          and employee_instance_id=${root.binding.employeeInstanceId} and thread_id=${root.binding.threadId}
+          and native_session_id=${original.sessionId} and request_id=${original.requestId}
+          and source='prompt' and state='failed' and login_session_id is not null
+          and native_message_id=${original.messageId} and native_receipt_id=native_message_id
+          and native_cursor<${task.attempt?.cursor ?? attempt.cursor}
+          and (native_operation='resume' or native_attempt_id=${original.scopeId})`,
+      );
+      if (!issued || isNativeContinuationRequest(issued.request))
+        return denied();
+      continuedPromptMessageId = original.messageId;
+    }
 
     function verifyAdmittedSteers(
       targetTask: NonNullable<typeof task>,
@@ -1941,6 +1979,7 @@ export function createProductionAccountModel(
       root: root.binding,
       rootNativeSessionId: root.binding.nativeSessionId,
       requestId: prompted?.requestId ?? messageId,
+      continuedPromptMessageId,
       guest,
       taskRuntimeRevoked,
       openAiSolHigh,

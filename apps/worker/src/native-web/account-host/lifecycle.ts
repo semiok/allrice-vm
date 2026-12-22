@@ -4,6 +4,7 @@ import { accountModelAdapterForGuest } from '../account-model-selection.js';
 import { accountModelSyncCapability } from '../account-capabilities/model-wire.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  isNativeContinuationRequest,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
@@ -1058,8 +1059,8 @@ export function createAccountHostLifecycle(
     const [offer] = await withDatabaseShortReadProjection(
       signal,
       (sql) => sql<
-        { request_id: string; native_attempt_id: string }[]
-      >`select request_id,native_attempt_id from allrice_d_entry_task_queue
+        { request_id: string; native_attempt_id: string; request: unknown }[]
+      >`select request_id,native_attempt_id,input->'request' as request from allrice_d_entry_task_queue
       where id=${prior.executionId} and person_id=${host.personId} and organization_id=${host.organizationId}
         and vm_id=${host.vmId} and native_session_id=${prior.nativeSessionId} and source='prompt'
         and state in ('dispatching','uncertain') and claim_generation=${prior.generation}
@@ -1074,6 +1075,9 @@ export function createAccountHostLifecycle(
         source: 'prompt',
         requestId: offer.request_id,
         scopeId: offer.native_attempt_id,
+        ...(isNativeContinuationRequest(offer.request) && {
+          continuation: true,
+        }),
       },
       signal,
       owner,

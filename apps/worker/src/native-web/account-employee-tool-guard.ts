@@ -2414,9 +2414,12 @@ export function installAccountEmployeeToolGuard(
                   input.personalMemoryInput,
                 ),
               ),
-              reader: visibility.human
-                ? options.readMaterialHistory
-                : undefined,
+              acceptsContinuationMaterial:
+                turn === 'continuation' && !special && !outgoing.purpose,
+              reader:
+                visibility.human || turn === 'continuation'
+                  ? options.readMaterialHistory
+                  : undefined,
               join,
               signal: input.signal,
             });

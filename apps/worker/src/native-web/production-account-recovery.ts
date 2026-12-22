@@ -1,5 +1,6 @@
 import {
   DEntryDelegationOriginSchema,
+  isNativeContinuationRequest,
   UuidSchema,
   type DEntryAccountExecutionFence,
   type DEntryAccountHostKey,
@@ -25,6 +26,10 @@ import {
   type DEntryTaskHostWriter,
 } from '@allrice/database';
 import type { PendingAccountRecovery } from './account-pending-recovery.js';
+import {
+  accountTaskContinuation,
+  accountTaskContinuationCut,
+} from './account-task-observer.js';
 import {
   NativePromptReprepare,
   type EmployeeInboxTransaction,
@@ -93,11 +98,13 @@ export async function settleRequestedAccountSkip(
 ) {
   const request = accountSkipRequest(task);
   const attempt = task.attempt;
+  const continuation = accountTaskContinuationCut(task);
   if (
     task.state !== 'uncertain' ||
     !request ||
     !attempt?.messageId ||
-    attempt.cursor === null
+    attempt.cursor === null ||
+    (accountTaskContinuation(task).continuation && !continuation)
   )
     return false;
   const { loginSessionId, recorded } = request;
@@ -112,6 +119,7 @@ export async function settleRequestedAccountSkip(
         nativeSessionId: task.nativeSessionId,
         messageId: attempt.messageId,
         cursor: attempt.cursor,
+        ...continuation,
       },
       signal,
       {
@@ -258,18 +266,25 @@ export async function readAccountRecoveryPrompt(
       login_session_id: string;
       team_return: boolean;
       issuer: unknown;
+      request: unknown;
+      scope_id: string | null;
     }[]
   >`
     select q.request_id,q.login_session_id,
       (q.source='delegation' and q.input->>'teamReturnToLead'='true') is true as team_return,
-      q.input->'delegation' as issuer
+      q.input->'delegation' as issuer, q.input->'request' as request,
+      case when q.native_operation='dispatch' then q.native_attempt_id::text
+        else q.input->>'nativeDispatchScopeId' end as scope_id
     from allrice_d_entry_task_queue q
     where q.id=${prior.executionId} and q.person_id=${binding.personId}
       and q.organization_id=${binding.organizationId} and q.vm_id=${binding.vmId}
       and q.workspace_id=${binding.workspaceId} and q.thread_id=${binding.threadId}
       and q.employee_instance_id=${binding.employeeInstanceId}
       and q.native_session_id=${binding.nativeSessionId} and q.source in ('prompt','delegation')
-      and q.claim_generation=${prior.generation} and q.native_operation='dispatch'
+      and q.claim_generation=${prior.generation}
+      and (q.native_operation='dispatch' or (
+        q.native_operation='resume' and q.source='prompt'
+        and q.input ? 'nativeDispatchScopeId'))
       and (
         (q.state='running' and q.native_generation=${prior.generation})
         or (q.source='delegation' and q.state='recovering' and q.native_generation<>${prior.generation}
@@ -320,6 +335,16 @@ export async function readAccountRecoveryPrompt(
     return null;
   }
   signal.throwIfAborted();
+  if (isNativeContinuationRequest(original.request)) {
+    const scopeId = UuidSchema.safeParse(original.scope_id);
+    return scopeId.success
+      ? {
+          requestId: original.request_id,
+          continuation: true as const,
+          scopeId: scopeId.data,
+        }
+      : null;
+  }
   return {
     requestId: original.request_id,
     ...(original.team_return && { teamReturn: true as const }),
@@ -336,7 +361,7 @@ export async function readAccountRecoveryDecision(
     task.generation !== host.generation ||
     task.source === 'schedule' ||
     !attempt ||
-    attempt.operation !== 'dispatch' ||
+    (attempt.operation !== 'dispatch' && !accountTaskContinuationCut(task)) ||
     attempt.generation === host.generation ||
     attempt.cursor === null ||
     !attempt.messageId
@@ -378,7 +403,8 @@ export async function assertAccountRecoveryArm(
   const { source } = checkpoint;
   if (
     task.attempt?.operation !== 'resume' ||
-    source.operation !== 'dispatch' ||
+    (source.operation !== 'dispatch' &&
+      (operation !== 'resume' || !accountTaskContinuationCut(task))) ||
     source.generation === host.generation ||
     !source.messageId ||
     source.receiptId !== source.messageId ||
@@ -435,7 +461,8 @@ export function createAccountRecoveryAuthority(
         !task.attempt ||
         task.attempt.operation !== 'resume' ||
         task.attempt.generation !== host.generation ||
-        source.operation !== 'dispatch' ||
+        (source.operation !== 'dispatch' &&
+          !accountTaskContinuationCut(task)) ||
         source.generation === host.generation ||
         !source.messageId ||
         source.receiptId !== source.messageId ||

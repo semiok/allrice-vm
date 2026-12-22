@@ -9,8 +9,6 @@ import type {
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
 
-const header = 'conversation.session.header.actions';
-
 export interface EmployeeTeamTaskDock {
   getSnapshot(): {
     root: EmployeeAccountActiveRoot | null;
@@ -40,13 +38,6 @@ export function bindEmployeeTeamDisplay(
     signal: AbortSignal,
   ) => Promise<boolean>,
 ): EmployeeTeamTaskDock {
-  // The native Team action describes same-persona children.
-  const stopHeader = ctx.slots.inject(header, () =>
-    ctx.slots.register(
-      { name: header, id: 'agent-team', priority: -100 },
-      () => null,
-    ),
-  );
   const listeners = new Set<() => void>();
   let authority: AbortSignal | undefined;
   let selected: EmployeeAccountActiveRoot | null = null;
@@ -202,7 +193,6 @@ export function bindEmployeeTeamDisplay(
   window.addEventListener('focus', foreground);
   refresh();
   ctx.effect(() => () => {
-    stopHeader();
     stopSelection();
     stopDirectory();
     stopPanel();
