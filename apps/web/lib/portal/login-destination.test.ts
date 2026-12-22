@@ -1,5 +1,18 @@
 import { expect, it } from 'vitest';
 import { loginDestination } from './login-destination';
+
+it('preserves root selectors for employees and rejects network-path redirects', () => {
+  const origin = 'https://allrice.example';
+  expect(
+    loginDestination('/?workspaceId=W&token=secret', '/', origin, true),
+  ).toBe('/?workspaceId=W');
+  expect(
+    loginDestination('//evil.example/?workspaceId=W', '/', origin, true),
+  ).toBe('/');
+  expect(
+    loginDestination('/?workspaceId=W', '/runtime-console', origin, false),
+  ).toBe('/runtime-console');
+});
 it('preserves a tenant employee trial link without accepting external redirects', () => {
   const origin = 'https://allrice-snow.bplabs.xyz';
   expect(

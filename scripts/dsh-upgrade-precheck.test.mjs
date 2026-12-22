@@ -78,6 +78,8 @@ const requiredUpgradeIds = [
   'remote-connection',
   'shared-texture',
   'mcp-manager',
+  'tool-agent-team',
+  'ui-agent-team',
   'tool-plugin-manager',
   'action-cards',
   'client-ui-action-cards',
@@ -361,9 +363,10 @@ it('reports the pinned current installation with four deterministic JSON files',
     expect(composed['web-client'].plugins[id].state).toBe('enabled');
     expect(composed.guest.plugins[id].state).toBe('disabled');
   }
-  for (const id of ['agent-team', 'ui-agent-team']) {
-    expect(composed['web-client'].plugins[id].state).toBe('enabled');
-    expect(composed.guest.plugins[id].state).toBe('enabled');
+  for (const profile of ['web-client', 'guest']) {
+    expect(composed[profile].plugins['agent-team'].state).toBe('enabled');
+    for (const id of ['tool-agent-team', 'ui-agent-team'])
+      expect(composed[profile].plugins[id].state).toBe('disabled');
   }
   expect(composed.guest.plugins['authentication-token']).toMatchObject({
     package: '@deepseek-ai/dsh-host-authentication-token',

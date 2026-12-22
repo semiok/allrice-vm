@@ -447,7 +447,7 @@ export async function primeAccountEntry(
   }
 }
 
-const entryPath = '/chatflow/4.0';
+const entryPath = '/';
 const entryAttemptCookie = 'allrice_entry_attempt';
 const entryLookupRetry = { delaysMs: [60, 120] };
 
@@ -742,7 +742,7 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
         ...identity,
         kind: 'opening',
         selection: startup,
-        href: entryPath + '/account?' + new URLSearchParams(startup),
+        href: entryPath + '?' + new URLSearchParams(startup),
         startupAssets,
         ...(replace && { replace }),
       },
@@ -1506,7 +1506,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       return reply(
         new Response(null, {
           status: 307,
-          headers: { location: '/chatflow/4.0' },
+          headers: { location: entryPath },
         }),
       );
     const query = exactProfileQuery(request.url);
@@ -1520,17 +1520,20 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       input.context.workspaceId !== requestedTarget.workspaceId
     )
       throw new DataAccessError('authorization_denied');
-    const waiting = () =>
-      reply(
+    const waiting = () => {
+      const query = new URLSearchParams(
+        requestedTarget as Record<string, string>,
+      );
+      if (requestedTarget.threadId) query.set('prepare', '1');
+      return reply(
         new Response(null, {
           status: 307,
           headers: {
-            location:
-              '/chatflow/4.0?' +
-              new URLSearchParams(requestedTarget as Record<string, string>),
+            location: entryPath + '?' + query,
           },
         }),
       );
+    };
     if (!parsed.success) return waiting();
     const selection = parsed.data;
 
@@ -1598,13 +1601,9 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       }
       await delay(retryDelay, undefined, { signal }).catch(() => {
         input.signal.throwIfAborted();
-        throw (
-          observationFailure ??
-          new DEntryDependencyUnavailable('native-route', {
-            cause: readyBudget.reason,
-          })
-        );
+        if (observationFailure) throw observationFailure;
       });
+      if (readyBudget.aborted) return waiting();
     }
     const bootstrapMs = Math.max(
       0,
@@ -1752,7 +1751,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
     )
       query.delete('mode');
     if (response.status === 401) {
-      const next = '/chatflow/4.0?' + query.toString();
+      const next = entryPath + '?' + query.toString();
       return reply(
         new Response(null, {
           status: 307,

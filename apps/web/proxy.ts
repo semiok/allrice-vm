@@ -1,6 +1,7 @@
 import { referenceShortLinkPath } from './lib/portal/navigation-query';
 import type { NextRequest } from 'next/server';
 import { NextResponse } from 'next/server';
+import { accountDocumentRoutingHeader } from '@allrice/contracts';
 
 import {
   authenticationRequiredProblem,
@@ -74,7 +75,18 @@ export function isBridgeRuntimeAssetPath(pathname: string) {
 }
 
 export function proxy(request: NextRequest) {
-  return portalGate(request) ?? NextResponse.next();
+  const gate = portalGate(request);
+  if (gate) return gate;
+  if (
+    request.nextUrl.pathname === '/' &&
+    request.headers.get(accountDocumentRoutingHeader) === '1' &&
+    resolvePortal(request.headers.get('host'))?.kind !== 'platform_admin'
+  ) {
+    const target = request.nextUrl.clone();
+    target.pathname = '/chatflow/4.0/account';
+    return NextResponse.rewrite(target);
+  }
+  return NextResponse.next();
 }
 
 export function portalGate(request: NextRequest) {
@@ -90,7 +102,7 @@ export function portalGate(request: NextRequest) {
     isEmployeePortalHost(request.headers.get('host')) &&
     /^\/runtime-console(\/|$)/.test(request.nextUrl.pathname)
   )
-    return NextResponse.redirect(new URL('/chatflow/4.0', request.url));
+    return NextResponse.redirect(new URL('/', request.url));
   if (!portalAuthEnabled() && !unified) return undefined;
 
   const portal = resolvePortal(request.headers.get('host'));
@@ -174,7 +186,8 @@ export function portalGate(request: NextRequest) {
   const login = new URL('/login', request.url);
   if (
     portal.kind !== 'platform_admin' &&
-    (request.nextUrl.pathname === '/chatflow/4.0' ||
+    (request.nextUrl.pathname === '/' ||
+      request.nextUrl.pathname === '/chatflow/4.0' ||
       request.nextUrl.pathname.startsWith('/chatflow/4.0/') ||
       (request.nextUrl.pathname === '/chatflow' &&
         request.nextUrl.searchParams.has('workspaceId')))

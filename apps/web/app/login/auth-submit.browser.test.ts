@@ -64,7 +64,7 @@ suite('auth submission before and after hydration', () => {
         for await (const chunk of request) body += chunk;
         submitted.push({ method: request.method, url: request.url!, body });
         response.writeHead(200, { 'content-type': 'application/json' });
-        response.end(JSON.stringify({ homePath: '/chatflow/4.0' }));
+        response.end(JSON.stringify({ homePath: '/' }));
         return;
       }
       if (path === '/app.js') {
@@ -77,7 +77,7 @@ suite('auth submission before and after hydration', () => {
         response.end(cssFile?.contents ?? '');
         return;
       }
-      if (path === '/chatflow' || path === '/chatflow/4.0') {
+      if (path === '/chatflow' || path === '/') {
         response.writeHead(200, { 'content-type': 'text/html' });
         response.end('<p>Logged in</p>');
         return;
@@ -179,7 +179,7 @@ suite('auth submission before and after hydration', () => {
         await form.locator('input').first().fill('synthetic-user');
         await form.locator('[name="password"]').fill(password);
         await form.locator('[type="submit"]').click();
-        await page.waitForURL(origin + '/chatflow/4.0');
+        await page.waitForURL(origin + '/');
         const request = submitted.at(-1)!;
         expect(request.method).toBe('POST');
         expect(request.url).toBe(endpoint);
@@ -250,7 +250,7 @@ suite('auth submission before and after hydration', () => {
       // Submits JSON to /api/v1/auth/login and rejects external `next` redirect.
       const before = submitted.length;
       await submit.click();
-      await page.waitForURL(origin + '/chatflow/4.0');
+      await page.waitForURL(origin + '/');
       expect(submitted.length).toBe(before + 1);
       const request = submitted.at(-1)!;
       expect(request.method).toBe('POST');
@@ -302,7 +302,7 @@ suite('auth submission before and after hydration', () => {
           }
           await route.fulfill({
             status: 200,
-            json: { homePath: '/chatflow/4.0' },
+            json: { homePath: '/' },
           });
         });
 
@@ -349,7 +349,7 @@ suite('auth submission before and after hydration', () => {
 
         // Retry succeeds and navigates cleanly.
         await submit.click();
-        await page.waitForURL(origin + '/chatflow/4.0');
+        await page.waitForURL(origin + '/');
         expect(apiHits).toBe(2);
       } finally {
         await context.close();
@@ -365,7 +365,7 @@ suite('auth submission before and after hydration', () => {
         route.fulfill({ status: 500, body: 'boom' }),
       );
       await page.goto(
-        `${origin}/login?next=${encodeURIComponent('/chatflow/4.0?employee=selected&password=secret')}`,
+        `${origin}/login?next=${encodeURIComponent('/?employee=selected&password=secret')}`,
       );
       const form = page.locator('form');
       const status = form.locator('[data-lf="status"]');
@@ -381,7 +381,7 @@ suite('auth submission before and after hydration', () => {
       await form.locator('[name="username"]').fill('synthetic-user');
       await form.locator('[name="password"]').fill(password);
       await form.locator('[type="submit"]').click();
-      await page.waitForURL(`${origin}/chatflow/4.0?employee=selected`);
+      await page.waitForURL(`${origin}/?employee=selected`);
       expect(page.url()).not.toContain('secret');
       expect(page.url()).not.toContain(password);
     } finally {
@@ -413,7 +413,7 @@ suite('auth submission before and after hydration', () => {
         apiHits += 1;
         await route.fulfill({
           status: 200,
-          json: { homePath: '/chatflow/4.0' },
+          json: { homePath: '/' },
         });
       });
 
@@ -449,7 +449,7 @@ suite('auth submission before and after hydration', () => {
 
       // Submitting after handoff sends exactly one POST (no duplicate listener).
       await submit.click();
-      await page.waitForURL(origin + '/chatflow/4.0');
+      await page.waitForURL(origin + '/');
       expect(apiHits).toBe(1);
     } finally {
       releaseScript();

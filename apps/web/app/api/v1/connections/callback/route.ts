@@ -23,8 +23,8 @@ export async function GET(request: Request) {
       headers: {
         ...headers,
         Location: workspaceId
-          ? `/chatflow/4.0?${new URLSearchParams({ workspaceId })}`
-          : '/chatflow/4.0',
+          ? `/?${new URLSearchParams({ workspaceId })}`
+          : '/',
       },
     });
   } catch {

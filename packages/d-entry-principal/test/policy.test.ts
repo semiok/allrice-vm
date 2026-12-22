@@ -1,8 +1,40 @@
 import { describe, expect, it } from 'vitest';
 import { API_REMOTE_FORWARDED_EVENTS } from '@deepseek-ai/dsh-api-remotes';
-import { pageEventRoles, projectSessions } from '../src/policy.js';
+import type { InvocationDescriptor } from '@deepseek-ai/dsh-typert-protocol';
+import {
+  pageEventRoles,
+  projectPageSessions,
+  projectSessions,
+} from '../src/policy.js';
 import { DEntryPrincipalIssueSchema } from '../src/types.js';
 import { issue, summary } from './host-fixture.js';
+
+it('advertises Settings on an active empty page and upload only for its session', () => {
+  const methods = [
+    'settings/describe',
+    'fileUploads/upload',
+    'schedule/catalog',
+    'schedule/list',
+  ].map((endpoint) => {
+    const [namespace, method] = endpoint.split('/');
+    return {
+      namespace,
+      method,
+      service: namespace,
+      id: '@deepseek-ai/dsh-api-fixture#' + endpoint,
+    } as InvocationDescriptor;
+  });
+  expect(projectPageSessions([], methods)).toMatchObject([
+    { resource: { kind: 'global' }, role: { actions: ['settings/describe'] } },
+  ]);
+  expect(projectPageSessions([summary('root')], methods)).toMatchObject([
+    {
+      resource: { kind: 'session', id: 'root' },
+      role: { actions: ['fileUploads/upload'] },
+    },
+    { resource: { kind: 'global' }, role: { actions: ['settings/describe'] } },
+  ]);
+});
 
 it('projects native page notification roles for inventory and inspection while keeping managed events and answers sealed', () => {
   const { global, session } = pageEventRoles(API_REMOTE_FORWARDED_EVENTS);

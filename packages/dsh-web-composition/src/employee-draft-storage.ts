@@ -8,8 +8,9 @@ const conversationPrefix = 'dsh.conversation.';
 const widthKey = conversationPrefix + 'contentWidth';
 const managedPrefix = 'allrice:d-entry:conversation:v1:';
 const sidebarPrefix = 'dsh.sidebar-right.v1.';
+const currentSessionKey = 'dsh.sessions.current';
 const tabViewKey = (key: string) =>
-  key === 'dsh.sessions.current' ||
+  key === currentSessionKey ||
   key === 'dsh.workspace.view.v5' ||
   key === widthKey;
 const accountTabKey = (key: string) =>
@@ -309,7 +310,7 @@ export function installEmployeeDraftStorage({
 export function installAccountWorkbenchDraftStorage(
   port: Pick<
     EmployeeAccountWorkbenchPort,
-    'signal' | 'principal' | 'getDirectory' | 'loginSessionId'
+    'signal' | 'principal' | 'getDirectory' | 'loginSessionId' | 'initial'
   >,
 ) {
   if (installed || window !== window.top)
@@ -355,6 +356,18 @@ export function installAccountWorkbenchDraftStorage(
     browserStorage('sessionStorage', managedPrefix) ?? window.sessionStorage;
   const local = browserStorage('localStorage', managedPrefix, mapKey);
   if (local) guardStorageMethods(local, session, mapKey, accountTabKey);
+  if ('threadId' in port.initial) {
+    const directory = port.getDirectory();
+    const root =
+      directory &&
+      findAccountWorkbenchRoot(port.principal, directory, port.initial);
+    // Upstream reads this whole-value snapshot before its first catalog
+    // restore. The guarded key is local to this tab and login.
+    window.localStorage.setItem(
+      currentSessionKey,
+      JSON.stringify(root ? { sessionId: root.target.nativeSessionId } : {}),
+    );
+  }
   port.signal.addEventListener(
     'abort',
     () => {

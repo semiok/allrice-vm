@@ -83,9 +83,7 @@ export async function verifyDraftComposerParity(
         requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
       );
       const input = card.querySelector('[data-composer-input]')!;
-      const scroll = local
-        ? input.parentElement!
-        : card.querySelector('[data-input-scroll]')!;
+      const scroll = card.querySelector('[data-input-scroll]')!;
       const row = card.lastElementChild!;
       const tools = local
         ? row.querySelector('[data-composer-action="attach"]')!.parentElement!
@@ -95,10 +93,22 @@ export async function verifyDraftComposerParity(
       const send = local
         ? card.querySelector('[data-composer-action="send"]')!
         : trailing.lastElementChild!;
+      const model = trailing.querySelector(
+        local
+          ? '[data-slot="workbench-select-trigger"]'
+          : '[aria-haspopup="menu"]',
+      )!;
+      const effort = local
+        ? model.querySelector('[data-draft-model-effort]')
+        : model.querySelector(':scope > span:nth-of-type(2)');
+      const placeholder = local
+        ? card.querySelector('[data-draft-composer-placeholder]')
+        : input.nextElementSibling;
       const bounds = card.getBoundingClientRect();
       const shape = (node: Element) => {
-        const { x, y, width, height } = node.getBoundingClientRect();
-        return { left: x - bounds.x, top: y - bounds.y, width, height };
+        const { left, top, right, bottom, width, height } =
+          node.getBoundingClientRect();
+        return { left, top, right, bottom, width, height };
       };
       const css = (node: Element, keys: string[]) => {
         const style = getComputedStyle(node);
@@ -113,9 +123,7 @@ export async function verifyDraftComposerParity(
       probe.remove();
       return {
         expectedSend,
-        x: bounds.x,
-        width: bounds.width,
-        height: bounds.height,
+        cardBox: shape(card),
         bottom: innerHeight - bounds.bottom,
         viewport: [innerWidth, document.documentElement.scrollWidth],
         card: css(card, [
@@ -148,6 +156,32 @@ export async function verifyDraftComposerParity(
           style: css(row, ['padding', 'flex-wrap', 'gap', 'justify-content']),
         },
         groups: [css(tools, ['column-gap']), css(trailing, ['column-gap'])],
+        placeholder:
+          placeholder && getComputedStyle(placeholder).visibility === 'visible'
+            ? {
+                box: shape(placeholder),
+                style: css(placeholder, ['color', 'font-size', 'line-height']),
+              }
+            : null,
+        model: {
+          box: shape(model),
+          style: css(model, [
+            'font-size',
+            'line-height',
+            'font-weight',
+            'padding',
+            'gap',
+          ]),
+          effort:
+            effort &&
+            getComputedStyle(effort).display !== 'none' &&
+            getComputedStyle(effort.parentElement!).display !== 'none'
+              ? {
+                  box: shape(effort),
+                  clipped: effort.scrollWidth > effort.clientWidth,
+                }
+              : null,
+        },
         attach: {
           box: shape(attach),
           style: css(attach, ['background-color', 'color']),
@@ -234,30 +268,61 @@ export async function verifyDraftComposerParity(
     for (const { width, theme, state, stock, local } of results) {
       const label = `${width} ${theme} state ${state}`;
       expect(local.viewport, label).toEqual([width, width]);
-      expect(local.x, label).toBeCloseTo(stock.x, 0);
-      expect(local.width, label).toBeCloseTo(stock.width, 0);
-      expect(local.height, label).toBeCloseTo(stock.height, 0);
       expect(stock.bottom, label).toBeCloseTo(30, 0);
-      expect(local.bottom, label).toBeCloseTo(
-        width === 390 ? 56 : stock.bottom,
-        0,
-      );
+      const sameBox = (
+        actual: typeof local.cardBox,
+        reference: typeof stock.cardBox,
+        part: string,
+      ) => {
+        for (const dimension of [
+          'left',
+          'top',
+          'right',
+          'bottom',
+          'width',
+          'height',
+        ] as const)
+          expect(
+            Math.abs(actual[dimension] - reference[dimension]),
+            `${label} ${part} ${dimension}`,
+          ).toBeLessThanOrEqual(0.5);
+      };
+      sameBox(local.cardBox, stock.cardBox, 'card');
       for (const key of ['card', 'groups'] as const)
         expect(local[key], label).toEqual(stock[key]);
       expect(stock.send.style[0], `${label} native accent`).toBe(
         stock.expectedSend,
       );
-      for (const key of ['input', 'scroll', 'row', 'attach', 'send'] as const) {
+      for (const key of [
+        'input',
+        'scroll',
+        'row',
+        'attach',
+        'model',
+        'send',
+      ] as const) {
         const expected =
           key === 'send'
             ? [local.expectedSend, stock.send.style[1]]
             : stock[key].style;
         expect(local[key].style, `${label} ${key}`).toEqual(expected);
-        for (const dimension of ['left', 'top', 'width', 'height'] as const)
-          expect(
-            local[key].box[dimension],
-            `${label} ${key} ${dimension}`,
-          ).toBeCloseTo(stock[key].box[dimension], 0);
+        sameBox(local[key].box, stock[key].box, key);
+      }
+      if (state === 0) {
+        expect(local.placeholder, `${label} draft placeholder`).not.toBeNull();
+        expect(stock.placeholder, `${label} native placeholder`).not.toBeNull();
+        expect(local.placeholder!.style, label).toEqual(
+          stock.placeholder!.style,
+        );
+        sameBox(local.placeholder!.box, stock.placeholder!.box, 'placeholder');
+      }
+      expect(Boolean(local.model.effort), `${label} effort presence`).toBe(
+        Boolean(stock.model.effort),
+      );
+      if (local.model.effort && stock.model.effort) {
+        expect(local.model.effort.clipped, label).toBe(false);
+        expect(stock.model.effort.clipped, label).toBe(false);
+        sameBox(local.model.effort.box, stock.model.effort.box, 'effort');
       }
       expect(local.scroll.scrollable, label).toBe(state === 2);
       expect(stock.scroll.scrollable, label).toBe(state === 2);

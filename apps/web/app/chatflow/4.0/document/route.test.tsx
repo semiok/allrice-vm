@@ -1,3 +1,4 @@
+import { renderAccountWorkbenchDocument } from '../../../../lib/d-entry/account-workbench-http';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -7,7 +8,7 @@ import {
   DSH_INSTALLED_DISTRIBUTION,
 } from '@allrice/contracts';
 import { GET, HEAD } from './route';
-import EmployeeNativeEntryPage from '../page';
+import EmployeeNativeEntryPage from '../employee-entry-page';
 import { EmployeeAccountUnavailable } from '../employee-entry-status';
 import { EmployeeAccountEntry } from '../employee-entry-transition';
 import {
@@ -16,7 +17,7 @@ import {
 } from '../employee-entry-illustrations';
 import entryStyles from '../employee-entry-status.module.css';
 import { HEAD as bootstrapHead } from '../../../api/v1/d-entry/profile/bootstrap/route';
-import { GET as account, HEAD as accountHead } from '../account/route';
+import { GET as legacyAccount, HEAD as accountHead } from '../account/route';
 import { GET as presentedHost } from '../api/present.host/route';
 import { controlAccountWorkbench } from '../../../../lib/d-entry/account-workbench-http';
 import {
@@ -99,6 +100,8 @@ it.each([true, false])(
     );
   },
 );
+
+const account = renderAccountWorkbenchDocument;
 
 function request(suffix = query, destination = 'document') {
   return new Request('https://allrice.test/chatflow/4.0/account?' + suffix, {
@@ -256,7 +259,7 @@ it.each([
 ])('rejects unqualified document startup', async (suffix, destination) => {
   const response = await account(request(suffix, destination));
   expect(response.status).toBe(307);
-  expect(response.headers.get('location')).toContain('/chatflow/4.0?');
+  expect(response.headers.get('location')).toContain('/?');
   expect(requestAccount).not.toHaveBeenCalled();
 });
 
@@ -284,7 +287,7 @@ it('preserves an employee draft deep link across a new login', async () => {
   expect(response.status).toBe(307);
   expect(redirect.pathname).toBe('/login');
   expect(redirect.searchParams.get('next')).toBe(
-    '/chatflow/4.0?' +
+    '/?' +
       new URLSearchParams({
         workspaceId: selection.workspaceId,
         employeeInstanceId: selection.employeeInstanceId,
@@ -298,7 +301,7 @@ it('redirects a cold document to the preparation page without asking for assets 
   const response = await account(request());
   expect(response.status).toBe(307);
   expect(response.headers.get('location')).toBe(
-    '/chatflow/4.0?' + new URLSearchParams(selection),
+    '/?' + new URLSearchParams({ ...selection, prepare: '1' }),
   );
   expect(await response.text()).toBe('');
   expect(response.headers.get('cache-control')).toBe('private, no-store');
@@ -341,7 +344,7 @@ it('settles persistent bootstrap 202s as a retryable failure on the same documen
     const response = await account(request());
     expect(response.status).toBe(307);
     expect(response.headers.get('location')).toBe(
-      '/chatflow/4.0?' + query + '&openError=failed',
+      '/?' + query + '&openError=failed',
     );
     expect(requestAccount.mock.calls.map(([, operation]) => operation)).toEqual(
       ['prepare', 'bootstrap', 'bootstrap'],
@@ -803,7 +806,7 @@ it('leaves a forged openError invalid when returning a malformed account navigat
   const response = await account(request(query + '&openError=denied'));
   expect(response.status).toBe(307);
   const location = new URL(response.headers.get('location')!, request().url);
-  expect(location.pathname).toBe('/chatflow/4.0');
+  expect(location.pathname).toBe('/');
   expect(location.searchParams.getAll('openError')).toEqual([
     'denied',
     'failed',
@@ -821,7 +824,7 @@ it('leaves a forged openError invalid when returning a malformed account navigat
   expect(entry.props).toEqual({ status: 'selection-unavailable' });
   const html = renderToStaticMarkup(entry);
   expect(html).toContain('role="alert"');
-  expect(html).toContain('href="/chatflow/4.0"');
+  expect(html).toContain('href="/"');
   expect(html).toContain('打开工作台');
   expect(html).not.toContain(selection.threadId);
   expect(requestAccount).not.toHaveBeenCalled();
@@ -846,7 +849,7 @@ it('redirects a bare account navigation to discovery after authenticating', asyn
   const response = await account(original);
   expect(authenticated).toHaveBeenCalledExactlyOnceWith(original);
   expect(response.status).toBe(307);
-  expect(response.headers.get('location')).toBe('/chatflow/4.0');
+  expect(response.headers.get('location')).toBe('/');
   expect(response.headers.get('cache-control')).toContain('no-store');
   expect(requestAccount).not.toHaveBeenCalled();
 });
@@ -860,7 +863,7 @@ it('retains the login redirect for a bare account navigation', async () => {
   expect(response.status).toBe(307);
   const redirect = new URL(response.headers.get('location')!, original.url);
   expect(redirect.pathname).toBe('/login');
-  expect(redirect.searchParams.get('next')).toBe('/chatflow/4.0?');
+  expect(redirect.searchParams.get('next')).toBe('/?');
   expect(requestAccount).not.toHaveBeenCalled();
 });
 
@@ -922,7 +925,7 @@ it('returns to preparation if the appearance read finds the document retired', a
     );
   const response = await account(request());
   expect(response.status).toBe(307);
-  expect(response.headers.get('location')).toBe('/chatflow/4.0?' + query);
+  expect(response.headers.get('location')).toBe('/?' + query + '&prepare=1');
   expect(await response.text()).toBe('');
 });
 
@@ -959,5 +962,13 @@ it('retains the authenticated headless native metadata response', async () => {
     new DataAccessError('authentication_required'),
   );
   expect((await presentedHost(original)).status).toBe(401);
+  expect(requestAccount).not.toHaveBeenCalled();
+});
+
+it('redirects an external legacy account GET with its query before opening a Host', async () => {
+  const response = await legacyAccount(request());
+  expect(response.status).toBe(307);
+  expect(response.headers.get('location')).toBe('/?' + query);
+  expect(authenticated).not.toHaveBeenCalled();
   expect(requestAccount).not.toHaveBeenCalled();
 });

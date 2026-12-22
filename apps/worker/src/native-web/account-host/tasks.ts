@@ -76,6 +76,7 @@ import {
   type AccountModelSyncOperation,
 } from '../account-capabilities/model-wire.js';
 import {
+  accountTaskContinuation,
   createAccountTaskObserver,
   readAccountDispatchReceipt,
 } from '../account-task-observer.js';
@@ -684,6 +685,7 @@ export function createAccountHostTaskRuntime(
       acceptance: { messageId: string; cursor: number },
       signal: AbortSignal,
       teamReturn = false,
+      continuation?: { scopeId: string; continuation: true },
     ) {
       const proof = z
         .object({ checkpointId: z.hex().length(64) })
@@ -699,6 +701,7 @@ export function createAccountHostTaskRuntime(
               messageId: acceptance.messageId,
               cursor: acceptance.cursor,
               ...(teamReturn && { teamReturn: true }),
+              ...continuation,
             },
             signal,
             owner,
@@ -732,6 +735,10 @@ export function createAccountHostTaskRuntime(
           acceptance,
           signal,
           teamReturn,
+          accountTaskContinuation(task).continuation &&
+            task.attempt?.operation === 'dispatch'
+            ? { continuation: true, scopeId: task.attempt.attemptId }
+            : undefined,
         );
       },
       readTeam: (root, signal) => antActivity(entry, owner, signal, root),
@@ -764,6 +771,7 @@ export function createAccountHostTaskRuntime(
                 source: task.source,
                 requestId: task.requestId,
                 scopeId: attempt.attemptId,
+                ...accountTaskContinuation(task),
               },
               signal,
               owner,
@@ -1276,11 +1284,17 @@ export function createAccountHostTaskRuntime(
               : undefined;
           stage = 'prompt-scope';
           const scopeId = attempt.attemptId;
+          const continuation = accountTaskContinuation(task);
+          if (!prompt.request.content.length && !continuation.continuation)
+            return noAcceptance(false);
+          const ordinaryText =
+            prompt.request.content.length > 0 &&
+            prompt.request.content.every((part) => part.type === 'text');
           const prepareTurn =
             source === 'prompt' &&
             !task.input.brandMediaAi &&
             !report &&
-            prompt.request.content.every((part) => part.type === 'text');
+            (ordinaryText || continuation.continuation);
           const carrier = prepareTurn ? owner.managedStreamCarrier : undefined;
           const needsPicker = accountModelSelectionEnabled(
             entry.adapter,
@@ -1360,8 +1374,13 @@ export function createAccountHostTaskRuntime(
             authority.context,
             task.requestId,
             {
-              memory: input.configuration.nativeMemoryEnabled,
-              vocational: Boolean(entry.adapter?.vocationalTools?.length),
+              ...continuation,
+              memory:
+                !continuation.continuation &&
+                input.configuration.nativeMemoryEnabled,
+              vocational:
+                !continuation.continuation &&
+                Boolean(entry.adapter?.vocationalTools?.length),
               allowPreStepCompaction:
                 source === 'prompt' && task.input.brandMediaAi === undefined,
               prepareTurn: prepareTurn && !carrier,
@@ -1799,6 +1818,7 @@ export function createAccountHostTaskRuntime(
                     sessionId: binding.nativeSessionId,
                     scopeId,
                     requestId: task.requestId,
+                    ...continuation,
                   },
                   caller: preparing,
                   carrier,
@@ -2013,7 +2033,11 @@ export function createAccountHostTaskRuntime(
                     typeof error === 'object' &&
                     'code' in error &&
                     typeof error.code === 'string' &&
-                    isCertainNativePromptRejection(invocation, error.code);
+                    isCertainNativePromptRejection(
+                      invocation,
+                      error.code,
+                      'details' in error ? error.details : undefined,
+                    );
                   if (rejected) throw error;
                   reportInboxFailure(
                     'inbox-offer',
@@ -2289,6 +2313,11 @@ export function createAccountHostTaskRuntime(
                 requestId: task.requestId,
                 messageId: source.messageId,
                 cursor: source.cursor,
+                ...accountTaskContinuation(task),
+                ...(accountTaskContinuation(task).continuation &&
+                  source.operation === 'dispatch' && {
+                    scopeId: source.attemptId,
+                  }),
                 ...(task.source === 'delegation' && { delegated: true }),
                 ...(task.input.teamReturnToLead === true && {
                   teamReturn: accountTeamReturnHistoryProof(task),

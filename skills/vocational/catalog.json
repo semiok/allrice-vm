@@ -22,10 +22,10 @@
       "category": "文档办公",
       "tags": ["Word", "Excel", "PowerPoint", "PDF"],
       "tier": "builtin",
-      "version": "1.7.10",
+      "version": "1.7.11",
       "requiredToolRefs": [],
-      "sourceChecksum": "sha256:78a4a3c639c6d7115aa532cd8a24e383ef3f6fc88ce0144fe31c8d542bd6382c",
-      "contentChecksum": "sha256:bae9260163ac01ddaaa226f1b19c682d110ceeceb88785573cb9b64ed61bb69b",
+      "sourceChecksum": "sha256:c8e0d5587dc1872eb9c877f4b4efb4dd114af9e0a2682ef90935f25ac7911ca7",
+      "contentChecksum": "sha256:94ebf6aea11ade2c5b12f81eac67ec5bff9229beb0a530843335f2cc0d022e1f",
       "resources": [
         {
           "path": "references/LICENSE.dsh",

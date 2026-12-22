@@ -15,10 +15,20 @@ import type {
   NativeInboxLookup,
 } from './account-capabilities/native-proof.js';
 import {
+  isNativeContinuationRequest,
   sameDEntryAccountHost,
   UuidSchema,
   type DEntryTaskTerminalOutcome,
 } from '@allrice/contracts';
+
+export function accountTaskContinuation(
+  task: Pick<DEntryTaskClaim, 'source' | 'input'>,
+) {
+  return task.source === 'prompt' &&
+    isNativeContinuationRequest(task.input.request)
+    ? { continuation: true as const }
+    : {};
+}
 
 type ReadInbox = (
   root: string,
@@ -51,6 +61,7 @@ export async function readAccountDispatchReceipt(
       source,
       requestId: task.requestId,
       scopeId: attempt.attemptId,
+      ...accountTaskContinuation(task),
       ...(messageId !== undefined && { messageId }),
     },
     signal,
@@ -136,12 +147,16 @@ export function createAccountTaskObserver(input: {
       task.vmId === input.host.vmId &&
       (attempt.generation !== input.host.generation ||
         sameDEntryAccountHost(input.host, { ...task, ...attempt }));
+    const continuation = accountTaskContinuation(task);
     const dispatchScopeId =
       task.source === 'delegation'
         ? UuidSchema.safeParse(task.input.nativeDispatchScopeId).data
         : task.source === 'prompt' && attempt.operation === 'dispatch'
           ? attempt.attemptId
-          : undefined;
+          : continuation.continuation &&
+              task.checkpoint?.source.operation === 'dispatch'
+            ? task.checkpoint.source.attemptId
+            : undefined;
     const steers =
       input.requeueInterruptedSteers && task.source === 'prompt'
         ? readAdmittedSteers(task.input).map(
@@ -163,6 +178,9 @@ export function createAccountTaskObserver(input: {
       messageId: attempt.messageId,
       source: task.source,
       terminalDetails: true,
+      ...continuation,
+      ...(continuation.continuation &&
+        dispatchScopeId && { scopeId: dispatchScopeId }),
       ...(task.source !== 'schedule' && { requestId: task.requestId }),
       ...(task.input.teamReturnToLead === true && { teamReturn: true }),
       ...(settlement && { settlement }),

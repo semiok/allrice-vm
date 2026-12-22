@@ -384,7 +384,7 @@ suite('Account document presentation', () => {
           await expectAccountBootLoading(
             page,
             () =>
-              page.goto(origin + '/chatflow/4.0/account?appearance=' + theme, {
+              page.goto(origin + '/?appearance=' + theme, {
                 waitUntil: 'commit',
               }),
             editor,
@@ -4401,13 +4401,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 session === token &&
                 requestPhase === 'appearance-cold-wait'
               ) {
-                if (url.pathname === '/chatflow/4.0/account') {
-                  response
-                    .writeHead(307, { location: '/chatflow/4.0' + url.search })
-                    .end();
+                if (url.pathname === '/' && !url.searchParams.has('prepare')) {
+                  url.searchParams.set('prepare', '1');
+                  response.writeHead(307, { location: '/' + url.search }).end();
                   return;
                 }
-                if (url.pathname === '/chatflow/4.0') {
+                if (url.pathname === '/') {
                   // Set the fixture's cold-storage precondition in the new
                   // document. The previous rc.2 form can still publish its
                   // confirmed appearance until that document is replaced.
@@ -4417,7 +4416,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   );
                 }
               }
-              if (url.pathname === '/chatflow/4.0/account') {
+              if (url.pathname === '/') {
                 const opened = await workerPost(
                   'bootstrap',
                   {
@@ -4948,7 +4947,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               mode: 'draft',
             });
             await page.emulateMedia({ colorScheme: 'light' });
-            await page.goto(origin + '/chatflow/4.0/account?' + query);
+            await page.goto(origin + '/?' + query);
             const draftEditor = localSessionDraft(page).getByRole('textbox');
             await draftEditor.waitFor();
             await expect.poll(() => browserEventFrames.length).toBe(1);
@@ -5042,7 +5041,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
           if (selectedScenario) {
             phase = 'draft-exact-receipt-' + selectedScenario;
-            await page.goto(origin + '/chatflow/4.0/account');
+            await page.goto(origin + '/');
             await waitForFocusedRoot(directory.roots[0]!);
             await runtime.close();
             expect(await taskQueue.cancel(context, queued.id)).toBe(
@@ -5070,7 +5069,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ) {
               const otherEmployee = scenario === 'renew-other-employee';
               if (otherEmployee) {
-                const draftUrl = new URL('/chatflow/4.0/account', origin);
+                const draftUrl = new URL('/', origin);
                 draftUrl.search = new URLSearchParams({
                   workspaceId,
                   employeeInstanceId,
@@ -5551,12 +5550,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 // The entry's normal draft redirect mounts a second document.
                 await page.route(
                   (url) =>
-                    url.pathname === '/chatflow/4.0' &&
+                    url.pathname === '/' &&
+                    !url.searchParams.has('mode') &&
                     !url.searchParams.has('openError'),
                   (route) =>
                     route.fulfill({
                       contentType: 'text/html',
-                      body: `<script>location.replace(${JSON.stringify('/chatflow/4.0/account?' + new URLSearchParams({ ...scope, mode: 'draft' }))})</script>`,
+                      body: `<script>location.replace(${JSON.stringify('/?' + new URLSearchParams({ ...scope, mode: 'draft' }))})</script>`,
                     }),
                 );
                 await page.route(
@@ -5694,7 +5694,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     }
                     return route.fallback();
                   });
-                  await other.goto(origin + '/chatflow/4.0/account');
+                  await other.goto(origin + '/');
                   const openOtherSidebar = other.getByRole('button', {
                     name: '展开侧边栏',
                     exact: true,
@@ -6108,7 +6108,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             'brand-installation',
           );
           try {
-            await page.goto(origin + '/chatflow/4.0/account');
+            await page.goto(origin + '/');
             await editor(roots[0]!)
               .waitFor()
               .catch(async (cause: unknown) => {
@@ -11076,7 +11076,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('status')
             .filter({ hasText: '正在打开工作台' })
             .waitFor();
-          expect(new URL(page.url()).pathname).toBe('/chatflow/4.0');
+          expect(new URL(page.url()).pathname).toBe('/');
           expect(await page.locator('html').getAttribute('data-theme')).toBe(
             'light',
           );

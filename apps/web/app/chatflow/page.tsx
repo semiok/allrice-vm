@@ -27,9 +27,14 @@ export default async function ChatFlowPage({
   ) {
     redirect(`/r/${encodeReferenceShortId(referenceRevision)}?download=1`);
   }
-  redirect(
-    workspaceId && query.organizationId === undefined
-      ? '/chatflow/4.0?' + new URLSearchParams({ workspaceId })
-      : '/chatflow/4.0',
-  );
+  const destination = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    for (const item of Array.isArray(value)
+      ? value
+      : value === undefined
+        ? []
+        : [value])
+      destination.append(key, item);
+  }
+  redirect(destination.size ? '/?' + destination : '/');
 }

@@ -39,11 +39,11 @@ export function startAccountDocument(
     const query = new URLSearchParams(location.search);
     query.delete('mode');
     if (reason === 'sign-in') {
-      const next = '/chatflow/4.0?' + query.toString();
+      const next = '/?' + query.toString();
       location.replace('/login?' + new URLSearchParams({ next }));
     } else {
       query.set('openError', reason);
-      location.replace('/chatflow/4.0?' + query.toString());
+      location.replace('/?' + query.toString());
     }
   }
   workbench.signal.addEventListener(

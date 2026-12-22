@@ -423,7 +423,7 @@ it.each([0, 1])(
       materialHistory: [
         { kind: 'link', url: 'https://allricevm.bplabs.xyz/r/source' },
       ].slice(0, count),
-      liveLoginIds: ['00000000-0000-4000-8000-000000000001'],
+      liveLoginIds: count ? ['00000000-0000-4000-8000-000000000001'] : [],
     };
     const recordMaterialDisclosure = vi.fn();
     const recordPersonalMemory = vi.fn();

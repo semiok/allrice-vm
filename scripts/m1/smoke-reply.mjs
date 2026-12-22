@@ -83,13 +83,10 @@ export function readSmokeReply(transcript, { prompt, marker }) {
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-export function smokeCsvProofSql({
-  threadId,
-  nativeSessionId,
-  turn,
-  prompt,
-  account,
-}) {
+function smokeArtifactProofSql(
+  { threadId, nativeSessionId, turn, prompt, account },
+  office = false,
+) {
   if (
     !uuid.test(threadId ?? '') ||
     !nativeSessionId ||
@@ -98,9 +95,33 @@ export function smokeCsvProofSql({
     !Number.isSafeInteger(turn) ||
     turn < 0
   )
-    throw Error('csv_turn_ids_missing');
+    throw Error(office ? 'office_turn_ids_missing' : 'csv_turn_ids_missing');
 
   const literal = (value) => `'${value.replaceAll("'", "''")}'`;
+  const presented = `(
+    a.request_id ~ '^dsh-delivery:[a-f0-9]{64}:[a-f0-9]{64}$'
+    and exists (select 1 from allrice_run_events e
+      where e.id::text=a.provenance->>'stepId' and e.run_id=r.id
+        and e.organization_id=r.organization_id and e.workspace_id=r.workspace_id
+        and e.event_type='step.started'
+        and e.payload @> jsonb_build_object('source','dsh-native-attempt','kind','assistant',
+          'sessionId',q.native_session_id,'turn',${turn}))
+  )`;
+  const delivery = office
+    ? `(
+    ${presented}
+    or exists (
+      select 1 from allrice_run_events e
+      where e.run_id=r.id and e.organization_id=r.organization_id and e.workspace_id=r.workspace_id
+        and e.event_type='harness.native'
+        and e.payload @> jsonb_build_object('source','dsh-native-tool-operation-v1','kind','claim',
+          'tool','workspace.export.create','taskId',q.id,'turn',${turn},'loginSessionId',q.login_session_id,
+          'session',jsonb_build_object('nativeSessionId',q.native_session_id,'threadId',q.thread_id))
+        and a.request_id in ('d-entry-data:' || (e.payload->>'callKey'),
+          'd-entry-data:' || (e.payload->>'callKey') || ':delegated-sources')
+    )
+  )`
+    : presented;
   return `with prompt_task as (
     select q.*
     from allrice_d_entry_task_queue q
@@ -122,8 +143,6 @@ export function smokeCsvProofSql({
       from allrice_runs r
       join allrice_workbench_artifacts a on a.run_id=r.id and a.organization_id=r.organization_id
         and a.workspace_id=r.workspace_id and a.owner_id=r.owner_id
-      join allrice_run_events e on e.id::text=a.provenance->>'stepId' and e.run_id=r.id
-        and e.organization_id=r.organization_id and e.workspace_id=r.workspace_id
       join allrice_deliverable_versions v on v.id=a.version_id and v.organization_id=a.organization_id
         and v.workspace_id=a.workspace_id and v.owner_id=a.owner_id
       join allrice_storage_objects o on o.id=v.object_id and o.organization_id=v.organization_id
@@ -133,11 +152,9 @@ export function smokeCsvProofSql({
         and r.execution_spec @> jsonb_build_object('generation','4.0','source','dsh-native-prompt',
           'threadId',q.thread_id,'vmId',q.vm_id,'employeeInstanceId',q.employee_instance_id,
           'rootSessionId',q.native_session_id,'nativeRequestId',q.request_id,'loginSessionId',q.login_session_id)
-        and e.event_type='step.started'
-        and e.payload @> jsonb_build_object('source','dsh-native-attempt','kind','assistant',
-          'sessionId',q.native_session_id,'turn',${turn})
-        and a.kind='file' and a.request_id ~ '^dsh-delivery:[a-f0-9]{64}:[a-f0-9]{64}$'
-        and v.session_id=q.thread_id and v.format='png' and o.media_type='image/png'
+        and a.kind='file' and ${delivery}
+        and v.session_id=q.thread_id and v.format=${literal(office ? 'docx' : 'png')}
+        and o.media_type=${literal(office ? docxMediaType : 'image/png')}
         and o.state='ready' and o.deleted_at is null and o.immutable and o.category='exports'
         and (o.retention_until is null or o.retention_until>clock_timestamp())
     ),'[]'::jsonb)) as proof
@@ -146,9 +163,12 @@ export function smokeCsvProofSql({
     and q.native_receipt_id is not null and q.native_message_id is not null`;
 }
 
-export function readSmokeCsvProof(input) {
-  const query = smokeCsvProofSql(input);
-  if (!process.env.SMOKE_DATABASE_URL) throw Error('csv_database_unavailable');
+export const smokeCsvProofSql = (input) => smokeArtifactProofSql(input);
+
+function readSmokeArtifactProof(input, kind) {
+  const query = smokeArtifactProofSql(input, kind === 'office');
+  if (!process.env.SMOKE_DATABASE_URL)
+    throw Error(kind + '_database_unavailable');
   try {
     const output = execFileSync(
       'psql',
@@ -172,9 +192,14 @@ export function readSmokeCsvProof(input) {
     );
     return output.trim() ? JSON.parse(output) : null;
   } catch {
-    throw Error('csv_database_proof_unavailable');
+    throw Error(kind + '_database_proof_unavailable');
   }
 }
+
+export const readSmokeCsvProof = (input) =>
+  readSmokeArtifactProof(input, 'csv');
+export const readSmokeOfficeProof = (input) =>
+  readSmokeArtifactProof(input, 'office');
 
 export function findSmokeCsvDelivery({ observed, proof, threadId }) {
   if (
@@ -362,26 +387,62 @@ export async function downloadSmokeDocx(
   base,
   selection,
   observed,
+  { publicOrigin, proof },
 ) {
   if (!selection || !Number.isSafeInteger(observed.turn))
     throw Error('office_docx_delivery_missing');
+  if (
+    !proof ||
+    proof.threadId !== selection.threadId ||
+    proof.nativeSessionId !== observed.nativeSessionId ||
+    proof.turn !== observed.turn ||
+    !proof.taskId ||
+    !proof.requestId
+  )
+    throw Error('office_docx_turn_unconfirmed');
   const origin = new URL(base).origin;
+  function producedObject(objectId) {
+    return proof.objects.find(
+      (object) => object.id === objectId && object.runId,
+    );
+  }
+  async function findProducedDelivery(objectId) {
+    const produced = producedObject(objectId);
+    if (!produced) return;
+    const file = await findOfficeDelivery(page, origin, selection, objectId);
+    if (
+      file &&
+      (produced.checksum !== file.checksum ||
+        produced.sizeBytes !== file.sizeBytes)
+    )
+      throw Error('office_docx_delivery_unconfirmed');
+    return file && { file, runId: produced.runId };
+  }
   for (const { href, text } of observed.fileLinks) {
     const url = URL.parse(href, origin);
-    if (!url || url.origin !== origin || url.username || url.password) continue;
+    if (
+      !url ||
+      (url.origin !== origin && url.origin !== publicOrigin) ||
+      !['http:', 'https:'].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      url.hash ||
+      url.searchParams.size > 1 ||
+      [...url.searchParams.keys()].some((key) => key !== 'name')
+    )
+      continue;
     const match = /^\/api\/v1\/files\/([^/]+)\/download$/.exec(url.pathname);
     if (!match || !uuid.test(match[1])) continue;
     const hintedName = url.searchParams.get('name') ?? text;
     if (/\.\w{1,8}$/u.test(hintedName) && !/\.docx$/iu.test(hintedName))
       continue;
-    const delivery = await findOfficeDelivery(
-      page,
-      origin,
-      selection,
-      match[1],
-    );
+    const delivery = await findProducedDelivery(match[1]);
     if (!delivery) continue;
-    const response = await page.request.get(url.href, {
+    const local = new URL('/api/v1/files/' + match[1] + '/download', origin);
+    const nameHint = url.searchParams.get('name');
+    if (nameHint !== null)
+      local.search = '?name=' + encodeURIComponent(nameHint);
+    const response = await page.request.get(local.href, {
       maxRedirects: 0,
       timeout: 30_000,
     });
@@ -401,7 +462,12 @@ export async function downloadSmokeDocx(
       return {
         source: 'reply-link',
         fileName,
-        ...(await verifyOfficeDelivery(page, delivery, await response.body())),
+        runId: delivery.runId,
+        ...(await verifyOfficeDelivery(
+          page,
+          delivery.file,
+          await response.body(),
+        )),
       };
     } finally {
       await response.dispose();
@@ -409,6 +475,10 @@ export async function downloadSmokeDocx(
   }
   const fileName = observed.files.find((name) => /\.docx$/iu.test(name));
   if (!fileName) throw Error('office_docx_delivery_missing');
+  const candidates = proof.objects.filter(
+    (object) => object.fileName === fileName && object.runId,
+  );
+  if (candidates.length !== 1) throw Error('office_docx_turn_unconfirmed');
   await transcript
     .locator(`[data-turn-tail="${observed.turn}"]`)
     .getByRole('button', { name: '侧栏预览 ' + fileName, exact: true })
@@ -417,20 +487,22 @@ export async function downloadSmokeDocx(
     page,
     base,
     selection,
-    { fileName },
+    { fileName, id: candidates[0].id },
   );
   if (response.status() !== 200)
     throw Error(`office_docx_download_http_${response.status()}`);
   if (download.suggestedFilename() !== fileName || (await download.failure()))
     throw Error('office_docx_download_failed');
   const objectId = new URL(response.url()).pathname.split('/').at(-2);
-  const delivery = await findOfficeDelivery(page, origin, selection, objectId);
+  const delivery = await findProducedDelivery(objectId);
+  if (!delivery) throw Error('office_docx_delivery_unconfirmed');
   return {
     source: 'presented-file',
     fileName,
+    runId: delivery.runId,
     ...(await verifyOfficeDelivery(
       page,
-      delivery,
+      delivery.file,
       await readFile(await download.path()),
     )),
   };

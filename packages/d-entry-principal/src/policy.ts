@@ -137,9 +137,14 @@ export function projectPageSessions(
   descriptors: readonly InvocationDescriptor[],
 ): readonly RemoteAccessBinding[] {
   const actions = descriptors.flatMap((method) => {
-    if (method.namespace !== 'session' && method.namespace !== 'skills')
-      return [];
     const endpoint = pageEndpoint(method);
+    if (
+      method.namespace !== 'session' &&
+      method.namespace !== 'skills' &&
+      endpoint !== 'fileUploads/upload' &&
+      endpoint !== 'settings/describe'
+    )
+      return [];
     try {
       requirePageNativeMethod(
         { get: () => method },
@@ -156,12 +161,21 @@ export function projectPageSessions(
   const role: RemoteAccessRole<'session'> = {
     name: 'allrice-current-vm-session',
     resource: 'session',
-    actions,
+    actions: actions.filter((action) => action !== 'settings/describe'),
   };
   const bindings: RemoteAccessBinding[] = items.map(({ sessionId }) => ({
     role,
     resource: { kind: 'session', id: sessionId },
   }));
+  if (actions.includes('settings/describe'))
+    bindings.push({
+      resource: { kind: 'global' },
+      role: {
+        name: 'allrice-employee-settings-description',
+        resource: 'global',
+        actions: ['settings/describe'],
+      },
+    });
   if (
     descriptors.some((method) => pageEndpoint(method) === 'subagents/prompt')
   ) {

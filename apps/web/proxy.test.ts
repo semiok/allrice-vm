@@ -601,9 +601,7 @@ it('keeps the admin login on its own host and removes the console from the emplo
         },
       ),
     );
-    expect(tenant.headers.get('location')).toBe(
-      'https://allrice.bplabs.xyz/chatflow/4.0',
-    );
+    expect(tenant.headers.get('location')).toBe('https://allrice.bplabs.xyz/');
     // A deployment's own employee entry removes the console the same way.
     vi.stubEnv('ALLRICE_EMPLOYEE_PORTAL_HOSTS', 'a.bplabs.xyz');
     expect(
@@ -612,7 +610,7 @@ it('keeps the admin login on its own host and removes the console from the emplo
           headers: { host: 'a.bplabs.xyz' },
         }),
       ).headers.get('location'),
-    ).toBe('https://a.bplabs.xyz/chatflow/4.0');
+    ).toBe('https://a.bplabs.xyz/');
   } finally {
     vi.unstubAllEnvs();
   }

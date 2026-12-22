@@ -14,7 +14,10 @@ import type {
 } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { SessionId, SessionStore } from '@deepseek-ai/dsh-session';
-import type { DEntryTaskTerminalOutcome } from '@allrice/contracts';
+import {
+  isNativeContinuationInput,
+  type DEntryTaskTerminalOutcome,
+} from '@allrice/contracts';
 import {
   dEntryMemberCancelRecord,
   DEntryDelegationReturnTextLimit,
@@ -75,6 +78,7 @@ export type NativeInboxLookup = (
   Readonly<{
     teamReturn?: true;
     steered?: true;
+    continuation?: true;
     terminalDetails?: true;
     settlement?: {
       cursor: number;
@@ -98,7 +102,7 @@ export type NativeDelegationInboxLookup = Readonly<
   Readonly<{ teamReturn?: true }>;
 
 function nativeRequestScope(source: UserMessage['source'] | undefined) {
-  return source?.kind === 'user' &&
+  return (source?.kind === 'user' || source?.kind === 'retry') &&
     'rpcId' in source &&
     source.principal?.kind === 'allrice-d-entry' &&
     'scopeId' in source.principal &&
@@ -107,15 +111,23 @@ function nativeRequestScope(source: UserMessage['source'] | undefined) {
     : undefined;
 }
 
+function nativeRequestId(source: UserMessage['source'] | undefined) {
+  return (source?.kind === 'user' || source?.kind === 'retry') &&
+    'rpcId' in source &&
+    typeof source.rpcId === 'string'
+    ? source.rpcId
+    : undefined;
+}
+
 export function matchesNativeRequest(
   source: UserMessage['source'],
-  wanted: Pick<NativeInboxLookup, 'requestId' | 'scopeId'>,
+  wanted: Pick<NativeInboxLookup, 'requestId' | 'scopeId' | 'continuation'>,
 ) {
+  const requestId = nativeRequestId(source);
   return (
-    source?.kind === 'user' &&
-    'rpcId' in source &&
-    typeof source.rpcId === 'string' &&
-    (wanted.requestId === undefined || source.rpcId === wanted.requestId) &&
+    source?.kind === (wanted.continuation ? 'retry' : 'user') &&
+    requestId !== undefined &&
+    (wanted.requestId === undefined || requestId === wanted.requestId) &&
     (wanted.scopeId === undefined ||
       nativeRequestScope(source) === wanted.scopeId)
   );
@@ -127,13 +139,26 @@ type NativeInboxInspection = Pick<
 >;
 
 function matchesInboxSource(
-  source: UserMessage['source'],
-  wanted: Pick<NativeInboxLookup, 'source' | 'requestId' | 'scopeId'>,
+  message: UserMessage,
+  wanted: Pick<
+    NativeInboxLookup,
+    'source' | 'requestId' | 'scopeId' | 'continuation'
+  >,
 ) {
+  const { source } = message;
   // The schedule plugin registers its discriminator when loaded.
   const schedule = String(source?.kind) === 'schedule';
+  if (wanted.continuation)
+    return (
+      wanted.source === 'prompt' &&
+      wanted.requestId !== undefined &&
+      isNativeContinuationInput(message) &&
+      matchesNativeRequest(source, wanted)
+    );
   if (wanted.source === 'schedule') return schedule;
   if (wanted.source === 'recovery' && schedule) return true;
+  if (wanted.source === 'recovery' && isNativeContinuationInput(message))
+    return matchesNativeRequest(source, { ...wanted, continuation: true });
   return matchesNativeRequest(source, wanted);
 }
 
@@ -142,7 +167,12 @@ export function indexNativeInboxAcceptances({
   events,
   inheritedEventCount,
 }: NativeInboxInspection) {
-  type Receipt = { cursor: number; message: UserMessage; steered: boolean };
+  type Receipt = {
+    cursor: number;
+    message: UserMessage;
+    steered: boolean;
+    target?: 'next-turn' | 'next-step';
+  };
   const splices = new Map<string, Receipt[]>();
   const delivered = new Map<string, Receipt[]>();
   const requests = new Map<string, Receipt[]>();
@@ -154,13 +184,8 @@ export function indexNativeInboxAcceptances({
   }
   function record(byId: typeof splices, receipt: Receipt) {
     add(byId, receipt.message.id, receipt);
-    const { source } = receipt.message;
-    if (
-      source?.kind === 'user' &&
-      'rpcId' in source &&
-      typeof source.rpcId === 'string'
-    )
-      add(requests, source.rpcId, receipt);
+    const requestId = nativeRequestId(receipt.message.source);
+    if (requestId !== undefined) add(requests, requestId, receipt);
   }
   events.forEach((event, offset) => {
     if (event.type === 'agent/inbox/spliced') {
@@ -171,6 +196,7 @@ export function indexNativeInboxAcceptances({
             cursor: event.seq,
             message,
             steered: event.data.target === 'next-step',
+            target: event.data.target,
           });
       }
     } else if (offset >= inheritedEventCount && event.type === 'user/message') {
@@ -187,15 +213,18 @@ export function indexNativeInboxAcceptances({
     if (wanted.source === 'prompt' && inherited.has(wanted.messageId)) return;
     const matches = (receipt: Receipt) =>
       (!wanted.steered || receipt.steered) &&
-      matchesInboxSource(receipt.message.source, wanted);
+      (receipt.message.source.kind !== 'retry' ||
+        receipt.target !== 'next-step') &&
+      matchesInboxSource(receipt.message, wanted);
     if (
       wanted.requestId &&
       wanted.source !== 'schedule' &&
       requests
         .get(wanted.requestId)
-        ?.some(
-          (receipt) =>
-            receipt.message.id !== wanted.messageId && matches(receipt),
+        ?.some((receipt) =>
+          wanted.continuation
+            ? receipt.message.id !== wanted.messageId || !matches(receipt)
+            : receipt.message.id !== wanted.messageId && matches(receipt),
         )
     )
       return;
@@ -203,7 +232,12 @@ export function indexNativeInboxAcceptances({
     const consumed = delivered.get(wanted.messageId) ?? [];
     const first =
       inserted.find(matches) ??
-      (wanted.requireSplice ? undefined : consumed.find(matches));
+      (wanted.requireSplice || wanted.continuation
+        ? undefined
+        : consumed.find(
+            (receipt) =>
+              receipt.message.source.kind !== 'retry' && matches(receipt),
+          ));
     if (first) return { ...first, occurrences: [...inserted, ...consumed] };
   };
 }
@@ -348,12 +382,14 @@ export function nativeInboxFacts(
   type Event = (typeof events)[number];
   type Input = Extract<Event, { type: 'user/message' }>['data'];
   let messageId = wanted.messageId;
-  function matchesInput({ id, source }: Input) {
-    if (messageId !== undefined && id !== messageId) return false;
-    return matchesInboxSource(source, wanted);
+  function matchesInput(message: Input) {
+    if (messageId !== undefined && message.id !== messageId) return false;
+    return matchesInboxSource(message, wanted);
   }
   const matchesSpliceTarget = (target: 'next-turn' | 'next-step') =>
-    wanted.steered !== true || target === 'next-step';
+    wanted.continuation
+      ? !wanted.steered && target === 'next-turn'
+      : wanted.steered !== true || target === 'next-step';
   if (messageId === undefined) {
     if (
       (wanted.source !== 'prompt' && wanted.source !== 'delegation') ||
@@ -401,8 +437,26 @@ export function nativeInboxFacts(
   const input = events.find(
     (event) => event.type === 'user/message' && matchesInput(event.data),
   );
-  const accepted = insertion ?? input;
+  const accepted = insertion ?? (wanted.continuation ? undefined : input);
   if (!accepted) return null;
+  if (
+    wanted.continuation &&
+    ((input && input.seq <= accepted.seq) ||
+      inspection.events.some((event, index) => {
+        const conflicting = (message: Input) =>
+          nativeRequestId(message.source) === wanted.requestId &&
+          (index < inspection.inheritedEventCount || !matchesInput(message));
+        if (event.type === 'agent/inbox/spliced')
+          return event.data.inserted.some(
+            (message) =>
+              conflicting(message) ||
+              (nativeRequestId(message.source) === wanted.requestId &&
+                !matchesSpliceTarget(event.data.target)),
+          );
+        return event.type === 'user/message' && conflicting(event.data);
+      }))
+  )
+    return null;
   let terminal: Facts['terminal'] = null;
   let terminalTurn: number | null | undefined;
   const memberAttempt =
@@ -482,7 +536,7 @@ export function nativeInboxFacts(
     ) {
       const source = insertion.data.inserted.find(matchesInput)?.source;
       if (
-        source?.kind === 'user' &&
+        (source?.kind === 'user' || source?.kind === 'retry') &&
         'rpcId' in source &&
         nativeRequestScope(source)
       )
@@ -1146,6 +1200,7 @@ export function nativeDispatchInboxOutcome(
     source: 'prompt' | 'delegation';
     requestId: string;
     scopeId: string;
+    continuation?: true;
   },
 ) {
   if (journal.events.some((event, index) => event.seq !== index))
@@ -1155,12 +1210,12 @@ export function nativeDispatchInboxOutcome(
   if (
     journal.events.some((event) => {
       if (event.type === 'agent/inbox/spliced')
-        return event.data.inserted.some(({ source }) =>
-          matchesNativeRequest(source, { requestId: wanted.requestId }),
+        return event.data.inserted.some(
+          ({ source }) => nativeRequestId(source) === wanted.requestId,
         );
       return (
         event.type === 'user/message' &&
-        matchesNativeRequest(event.data.source, { requestId: wanted.requestId })
+        nativeRequestId(event.data.source) === wanted.requestId
       );
     })
   )

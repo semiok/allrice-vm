@@ -95,7 +95,7 @@ describe('appearance reads', () => {
   });
 
   it('keeps the account preparation palette when the layout could not identify the viewer', async () => {
-    vi.stubGlobal('location', { pathname: '/chatflow/4.0' });
+    vi.stubGlobal('location', { pathname: '/' });
     const readPreferences = vi.fn();
     vi.stubGlobal('fetch', readPreferences);
     document.documentElement.setAttribute('data-appearance-viewer', '');
@@ -113,7 +113,7 @@ describe('appearance reads', () => {
           ? 'light'
           : null,
     });
-    applyCurrentTheme('/chatflow/4.0');
+    applyCurrentTheme('/');
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
     applyCurrentTheme('/chatflow');
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark');

@@ -40,10 +40,12 @@ import { organizationAiDirectoryHttp } from '../../lib/organization-administrati
 import { investmentHttp } from '../../lib/organization-administration/investment-http';
 import { POST as loginPost } from '../api/v1/auth/login/route';
 import HomePage from '../page';
+import LegacyWorkbenchPage from './4.0/page';
+import { accountStartupSelectionSchema } from '@allrice/contracts';
 import ChatFlowPage from './page';
 import ChatFlowEmployeesPage from './employees/page';
 import ChatFlowGovernancePage from './governance/page';
-import EmployeeNativeEntryPage from './4.0/page';
+import EmployeeNativeEntryPage from './4.0/employee-entry-page';
 import { EmployeeAccountEntry } from './4.0/employee-entry-transition';
 import { EmployeeAccountUnavailable } from './4.0/employee-entry-status';
 
@@ -528,9 +530,16 @@ integration(
               return;
             }
 
-            if (url.pathname === '/') {
-              await HomePage();
-            }
+            const searchParams = Promise.resolve(searchParamsRecord(url));
+            const nativeDocument =
+              url.pathname === '/' &&
+              url.searchParams.size === new Set(url.searchParams.keys()).size &&
+              accountStartupSelectionSchema.safeParse(
+                Object.fromEntries(url.searchParams),
+              ).success;
+            if (url.pathname === '/') await HomePage({ searchParams });
+            if (url.pathname === '/chatflow/4.0')
+              await LegacyWorkbenchPage({ searchParams });
             if (url.pathname === '/chatflow') {
               await ChatFlowPage({
                 searchParams: Promise.resolve(searchParamsRecord(url)),
@@ -542,7 +551,7 @@ integration(
             if (url.pathname === '/chatflow/governance') {
               ChatFlowGovernancePage();
             }
-            if (url.pathname === '/chatflow/4.0') {
+            if (url.pathname === '/' && !nativeDocument) {
               const element = await EmployeeNativeEntryPage({
                 searchParams: Promise.resolve(searchParamsRecord(url)),
               });
@@ -566,7 +575,7 @@ integration(
               }
               throw Error('Unexpected entry shell');
             }
-            if (url.pathname === '/chatflow/4.0/account') {
+            if (nativeDocument) {
               const context = await getRequestContext(
                 new Request(url, { headers }),
               );
@@ -587,7 +596,12 @@ integration(
               const identity = await requireDEntryAccountStartupIdentity(
                 context,
                 selection,
-              );
+              ).catch(() => null);
+              if (!identity) {
+                url.searchParams.set('openError', 'denied');
+                res.writeHead(307, { location: '/' + url.search });
+                return res.end();
+              }
               const [document] = await fixture.db<
                 { employee: string; thread: string; workspace: string }[]
               >`select i.profile->>'name' as employee, s.title as thread, w.name as workspace
@@ -760,15 +774,13 @@ integration(
         await adminContext.close();
       }
 
-      // 3) Unauthenticated visitor hitting /chatflow converges to /login?next=/chatflow/4.0.
+      // 3) Unauthenticated visitor hitting /chatflow converges to /login?next=/.
       const anonContext = await browser.newContext();
       try {
         const anonPage = await anonContext.newPage();
         await anonPage.goto(`${origin}/chatflow`);
         expect(new URL(anonPage.url()).pathname).toBe('/login');
-        expect(new URL(anonPage.url()).searchParams.get('next')).toBe(
-          '/chatflow/4.0',
-        );
+        expect(new URL(anonPage.url()).searchParams.get('next')).toBe('/');
       } finally {
         await anonContext.close();
       }
@@ -793,9 +805,9 @@ integration(
         await memberPage.goto(`${origin}/login`);
         await signInAs(username);
 
-        // Automatically traverses /chatflow/4.0 -> EmployeeAccountInitialSetup -> createDEntryFirstEmployee -> /chatflow/4.0/account.
+        // The root entry creates the first employee and opens its admitted draft.
         await memberPage.waitForURL(
-          (u) => u.pathname === '/chatflow/4.0/account',
+          (u) => u.pathname === '/' && u.searchParams.get('mode') === 'draft',
           { timeout: 20_000 },
         );
         const bodyText = await memberPage.locator('body').innerText();
@@ -863,7 +875,8 @@ integration(
         ]) {
           await memberPage.goto(`${origin}${legacyPath}`);
           await memberPage.waitForURL(
-            (url) => url.pathname === '/chatflow/4.0/account',
+            (url) =>
+              url.pathname === '/' && url.searchParams.get('mode') === 'draft',
           );
           expect(
             new URL(memberPage.url()).searchParams.get('employeeInstanceId'),
@@ -878,13 +891,11 @@ integration(
 
         // 6) Expire the foreign login, then submit the current account through
         // the actual login form with the expired workbench as its next link.
-        const entry = '/chatflow/4.0';
+        const entry = '/';
         const ownQuery = new URLSearchParams(ownSelection);
-        const ownHref = entry + '/account?' + ownQuery;
+        const ownHref = entry + '?' + ownQuery;
         const ownDraftHref =
-          entry +
-          '/account?' +
-          new URLSearchParams({ mode: 'draft', ...ownEmployee });
+          entry + '?' + new URLSearchParams({ mode: 'draft', ...ownEmployee });
         await memberPage.goto(origin + entry + '?' + ownQuery);
         await memberPage.waitForURL(origin + ownHref);
 
@@ -903,7 +914,8 @@ integration(
         await memberPage.goto(origin + '/login');
         await signInAs(foreignUsername);
         await memberPage.waitForURL(
-          (url) => url.pathname === entry + '/account',
+          (url) =>
+            url.pathname === entry && url.searchParams.get('mode') === 'draft',
         );
         const foreignDraft = new URL(memberPage.url()).searchParams;
         const foreignWorkspace = foreignDraft.get('workspaceId')!;
@@ -928,7 +940,7 @@ integration(
         await fixture.db`update allrice_chat_sessions set title=${privateNames.thread}
           where id=${foreignThread}`;
         await memberPage.goto(origin + entry + '?' + foreign);
-        await memberPage.waitForURL(origin + entry + '/account?' + foreign);
+        await memberPage.waitForURL(origin + entry + '?' + foreign);
         for (const marker of Object.values(privateNames))
           expect(await memberPage.locator('body').innerText()).toContain(
             marker,
@@ -978,7 +990,7 @@ integration(
         });
         await signInAs(username);
         await memberPage.waitForURL(origin + ownDraftHref);
-        expect(documents).toEqual([entry, entry, entry + '/account']);
+        expect(documents).toEqual([entry, entry, entry, entry]);
         expect(
           await memberPage
             .locator('[data-employee-id]')

@@ -510,13 +510,24 @@ export function projectAccountCatalog(
       const grant = jsonObject.parse(raw);
       if (!allowed(grant.resource)) return undefined;
       if (!Array.isArray(grant.actions)) return grant;
-      // Align the advertised grant with the account's native gateway.
+      const resource = jsonObject.parse(grant.resource);
+      const actions = new Set(
+        grant.actions.filter(
+          (action) =>
+            action !== 'session/fork' &&
+            action !== 'schedule/catalog' &&
+            action !== 'schedule/list' &&
+            !isDEntryHostReadingEndpoint(action),
+        ),
+      );
+      // These slots use the account schedule adapter and its filtered
+      // directory. An active Guest page advertises settings even without roots.
+      if (resource.kind === 'global' && actions.has('settings/describe'))
+        actions.add('schedule/catalog');
+      if (resource.kind === 'session') actions.add('schedule/list');
       return {
         ...grant,
-        actions: grant.actions.filter(
-          (action) =>
-            action !== 'session/fork' && !isDEntryHostReadingEndpoint(action),
-        ),
+        actions: [...actions],
       };
     };
     if (frame.type === 'baseline' && frame.owner === false)

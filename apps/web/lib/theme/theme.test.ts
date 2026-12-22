@@ -178,7 +178,7 @@ describe('theme selection', () => {
     };
     const signedIn = (viewer: string, systemDark = true) =>
       run(
-        '/chatflow/4.0',
+        '/',
         appearanceScript({ choice: 'system', viewer }),
         systemDark,
         choices,

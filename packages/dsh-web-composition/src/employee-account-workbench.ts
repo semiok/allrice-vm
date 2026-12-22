@@ -26,7 +26,7 @@ import {
 } from '@allrice/ui/workbench';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { Context } from '@deepseek-ai/cordis';
-import { IconDatabaseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
+import { IconDataOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client';
 import type { ConversationController } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import {
@@ -151,17 +151,9 @@ function AccountDraftModelPicker({
   loading,
   onSelect,
 }: DraftModelPickerProps) {
-  const label = ({ label, reasoningEffort }: DraftModel) =>
-    reasoningEffort
-      ? [
-          label + ' ',
-          createElement(
-            'span',
-            { key: 'effort', className: draftStyles.draftEffort },
-            reasoningEffort[0]?.toUpperCase() + reasoningEffort.slice(1),
-          ),
-        ]
-      : label;
+  const effort = ({ reasoningEffort }: DraftModel) =>
+    reasoningEffort &&
+    reasoningEffort[0]?.toUpperCase() + reasoningEffort.slice(1);
   const fallback = loading
     ? '正在加载模型…'
     : models.length
@@ -181,13 +173,27 @@ function AccountDraftModelPicker({
       { 'aria-label': '选择模型', title: selected?.label ?? fallback },
       createElement(
         SelectValue,
-        null,
+        { className: draftStyles.draftModelValue },
         createElement(
           'span',
           { className: draftStyles.draftModelText },
-          selected ? label(selected) : fallback,
+          createElement(
+            'span',
+            { className: draftStyles.draftModelName },
+            selected?.label ?? fallback,
+          ),
+          selected && effort(selected)
+            ? createElement(
+                'span',
+                {
+                  className: draftStyles.draftEffort,
+                  'data-draft-model-effort': '',
+                },
+                effort(selected),
+              )
+            : null,
         ),
-        createElement(IconDatabaseOutlineRegular, {
+        createElement(IconDataOutlineRegular, {
           size: 16,
           className: draftStyles.draftModelIcon,
         }),
@@ -200,7 +206,7 @@ function AccountDraftModelPicker({
         createElement(
           SelectItem,
           { key: model.key, value: model.key },
-          label(model),
+          [model.label, effort(model)].filter(Boolean).join(' '),
         ),
       ),
     ),
@@ -669,6 +675,31 @@ export function bindEmployeeAccountWorkbench(
       }
 
       function publish() {
+        if (
+          document.documentElement.hasAttribute(
+            'data-allrice-opening-initial-thread',
+          )
+        ) {
+          const view = getSelected();
+          const root = view?.root;
+          const binding =
+            root &&
+            native.sessions.binding(
+              root.target.nativeSessionId as SessionReference['sessionId'],
+            );
+          const promptAuthority = root && port.firstPrompt?.readAuthority(root);
+          if (
+            root &&
+            binding?.session.getSnapshot().openState === 'open' &&
+            native.uiSession.adapter.current.getSnapshot().key ===
+              root.target.nativeSessionId &&
+            port.isHostSelectionCurrent?.(root.target) !== false &&
+            (!port.firstPrompt || (promptAuthority && !promptAuthority.aborted))
+          )
+            document.documentElement.removeAttribute(
+              'data-allrice-opening-initial-thread',
+            );
+        }
         const workspace = port.getDirectory()?.workspace;
         const sidebar = sidebarStatus.getSnapshot();
         const { nativeSessionIds } = sidebar;
@@ -1904,6 +1935,7 @@ export function bindEmployeeAccountWorkbench(
             measure?.('native-open');
             markAccountRootTiming(root.signal, 'historyOpen');
             port.markSessionOpened?.(root);
+            publish();
           }
           if (current.openState !== 'error' || retried) return;
           // The bounded pre-mount read already owns cold restore retries.
@@ -2267,9 +2299,7 @@ export function bindEmployeeAccountWorkbench(
         } = options;
         const initial = source === 'initial';
         const openingInitial =
-          initial && port.restoringOpenedThread && !create
-            ? rootFor(selection)
-            : undefined;
+          initial && !create ? rootFor(selection) : undefined;
         const awaitingFirstPrompt = () =>
           port
             .getDirectory()

@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
+import type {} from '@deepseek-ai/dsh-api-session-controller';
+import { isNativeContinuationInput } from '@allrice/contracts';
 
 type Inspection = Pick<
   Awaited<ReturnType<typeof inspectNativeSession>>,
@@ -13,6 +15,8 @@ export type PendingAccountRecovery = Readonly<{
   requestId: string;
   cursor: number;
   nativeSessionId: string;
+  continuation?: true;
+  scopeId?: string;
 }>;
 
 /** Recover an unclaimed input only. A removed, replaced, seeded or consumed
@@ -62,10 +66,15 @@ export function readAccountRecoveryCut(
         original ||
         event.seq !== wanted.cursor ||
         target !== 'next-turn' ||
-        source?.kind !== 'user' ||
+        (wanted.continuation
+          ? !isNativeContinuationInput(message)
+          : source?.kind !== 'user') ||
         !('rpcId' in source) ||
         source.rpcId !== wanted.requestId ||
-        source.principal?.kind !== 'allrice-d-entry'
+        source.principal?.kind !== 'allrice-d-entry' ||
+        (wanted.scopeId !== undefined &&
+          (!('scopeId' in source.principal) ||
+            source.principal.scopeId !== wanted.scopeId))
       )
         return null;
       original = message;

@@ -1,4 +1,19 @@
 /* Loaded by the account document before the native composer can paint. */
+[data-allrice-opening-initial-thread]
+  [data-conversation-variant='main']
+  [data-slot='conversation.composer.bar'] {
+  visibility: hidden;
+}
+
+/* Within the native model slot the model label is the first text span and
+   the effort is the second. Let the model name truncate first. */
+.allrice-account-workbench
+  [data-slot='conversation.input.model']
+  button[aria-haspopup='menu']
+  > span:nth-of-type(2) {
+  flex-shrink: 0;
+}
+
 .allrice-account-workbench
   [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
   > [data-slot='conversation.hero.frame']

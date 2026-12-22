@@ -45,7 +45,7 @@ try {
     '/workspace',
   ]) {
     const response = await request(path, 307);
-    if (response.headers.get('location') !== '/chatflow/4.0') {
+    if (response.headers.get('location') !== '/') {
       throw new Error(`${path} did not redirect to 4.2 workbench`);
     }
   }

@@ -74,9 +74,9 @@ const FALLBACK_RUNTIME_SOURCE = [
   'pr=/^\\/(chatflow|runtime-console|workspace|employees|automation)(\\/|$)/,',
   'sr=/^\\/r\\/[A-Za-z0-9_-]{22}$/,',
   'xr=/^(?:password|pass|pwd|token|session_?token|access_?token|refresh_?token|id_?token|authorization|cookie|allrice_session|api_?key|secret)$/i,',
-  'ip=p=>pr.test(p)||sr.test(p),',
+  'ip=p=>p==="/"||pr.test(p)||sr.test(p),',
   'sq=u=>{let p=new P(u.search);for(let k of[...p.keys()])if(xr.test(k))p.delete(k);let n=p.get("next");if(n){try{let t=new U(n,u.origin);if(t.origin!==u.origin||!ip(t.pathname))p.delete("next");else{t.searchParams.delete("next");p.set("next",t.pathname+sq(t))}}catch{p.delete("next")}}let s=p.toString();return s?"?"+s:""},',
-  'go=(n,fb)=>{if(!n)return fb;try{let t=new U(n,l.origin);if(t.origin===l.origin&&!(c.e&&/^\\/runtime-console(\\/|$)/.test(t.pathname))&&ip(t.pathname))return t.pathname+sq(t)}catch{}return fb},',
+  'go=(n,fb)=>{if(n)try{let t=new U(n,l.origin),p=t.pathname;if(t.origin===l.origin&&ip(p)&&(c.e?!/^\\/runtime-console(\\/|$)/.test(p):p!=="/"))return p+sq(t)}catch{}return fb},',
   'fc=(s,k)=>s===403&&k==="AUTHORIZATION_DENIED"?"此账号无法登录这个入口。管理员请从 "+c.ah+" 登录；员工请从 "+c.eh+" 登录。":(s===401&&k==="AUTHENTICATION_REQUIRED")||(s===400&&k==="VALIDATION_FAILED")?"账号或密码不对，请检查后重新输入。":s===429?"尝试次数太多，请稍后再试。":un,',
   'sy=()=>{let b=!!(pn||dn);sb.disabled=b;if(lb)lb.textContent=b?"登录中…":"登录";H(ar,b)},',
   'se=t=>{et=t;if(er){er.textContent=t||" ";er.hidden=!t}},',
@@ -120,7 +120,7 @@ export function buildLoginFallbackScript(
     e: entry.employee,
     eh: entry.employeeHost,
     ah: entry.adminHost,
-    h: options.bootstrap?.homePath ?? '/chatflow/4.0',
+    h: options.bootstrap?.homePath ?? '/',
     t:
       typeof options.timeoutMs === 'number' && options.timeoutMs >= 0
         ? options.timeoutMs

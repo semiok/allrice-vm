@@ -443,6 +443,14 @@
     display: none;
   }
 
+  :global(
+      body:has([data-allrice-session-draft]:not([data-allrice-draft-overlay]))
+    )
+    .panelMenuBar {
+    top: calc(var(--ar-space-4) + env(safe-area-inset-top));
+    bottom: auto;
+  }
+
   .panelMenuBar .menuButton.menuButton {
     margin-inline-end: 0;
   }

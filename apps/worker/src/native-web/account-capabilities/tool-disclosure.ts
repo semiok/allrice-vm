@@ -757,13 +757,6 @@ export function readAccountToolDisclosure(
         if (afterMemoryFrame) memorySequences.add(event.seq);
         if (frame) {
           const sources = new Map<string, BrandMediaHistoryProof>();
-          const derived = new Set(
-            frame.history.flatMap((pin) =>
-              pin.kind === 'quote' && pin.derived
-                ? [derivedFileLocator(pin.encoded)]
-                : [],
-            ),
-          );
           for (const [key, pin] of turnSources) {
             // Only discard raw locators that the Host classified and checked.
             const keyForFile =
@@ -772,8 +765,7 @@ export function readAccountToolDisclosure(
                 : undefined;
             if (
               !currentStep?.materialInputsChecked ||
-              (!isMaterialLocator(pin) &&
-                (!keyForFile || !derived.has(keyForFile)))
+              (!isMaterialLocator(pin) && !keyForFile)
             )
               sources.set(key, pin);
           }

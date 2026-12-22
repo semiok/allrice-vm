@@ -780,7 +780,7 @@ suite('production settings owner in the installed rc.2 workbench', () => {
         sessionChecks++;
         return route.fulfill({ status: 401 });
       });
-      const entryUrl = host.origin + '/chatflow/4.0';
+      const entryUrl = host.origin + '/';
       await page.route(entryUrl, (route) =>
         route.fulfill({ body: 'synthetic 4.0 entry' }),
       );

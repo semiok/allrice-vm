@@ -1941,8 +1941,11 @@ export async function apply(ctx: Context, config: Configuration) {
           source: z.enum(['prompt', 'delegation']),
           requestId: z.string().min(1).max(256),
           scopeId: z.uuid(),
+          continuation: z.literal(true).optional(),
         })
         .parse(input);
+      if (wanted.continuation && wanted.source !== 'prompt')
+        return { kind: 'unknown' };
       const sessionId = id as SessionId;
       const live = ctx.sessions.get(sessionId);
       const journal = await readNativeDelegationJournal(ctx, sessionId, signal);

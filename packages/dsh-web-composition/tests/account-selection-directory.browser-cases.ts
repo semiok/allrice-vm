@@ -2382,13 +2382,19 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             json: { state: index === gates.length - 1 ? 'ready' : 'preparing' },
           });
         });
-        await page.route('**/chatflow/4.0/account?*', async (route) => {
-          navigation = new URL(route.request().url());
-          await route.fulfill({
-            status: 302,
-            headers: { location: host.origin },
-          });
-        });
+        await page.route(
+          (url) =>
+            url.origin === host.origin &&
+            url.pathname === '/' &&
+            (url.searchParams.has('mode') || url.searchParams.has('threadId')),
+          async (route) => {
+            navigation = new URL(route.request().url());
+            await route.fulfill({
+              status: 302,
+              headers: { location: host.origin },
+            });
+          },
+        );
         started = await page.evaluate(() => performance.now());
         await page.evaluate(() => window.__f0Document.reconnect(1012));
         const wait = page.getByRole('heading', {

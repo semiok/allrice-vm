@@ -8,6 +8,11 @@ import {
   readAccountRecoveryCut,
   readPendingAccountRecovery,
 } from './account-pending-recovery.js';
+import {
+  indexNativeInboxAcceptances,
+  nativeDispatchInboxOutcome,
+  nativeInboxFacts,
+} from './account-capabilities/native-proof.js';
 
 const requestId = randomUUID() as SessionRequestId;
 const original = createUserMessage({
@@ -124,4 +129,97 @@ it('settles an exact native queue cancellation even after the RPC reply is lost'
       wanted,
     ),
   ).toBeNull();
+});
+
+it('recovers the same empty queued retry after a lost reply and fences conflicting evidence', () => {
+  const scopeId = randomUUID();
+  const retry = createUserMessage({
+    content: [],
+    source: {
+      kind: 'retry',
+      rpcId: requestId,
+      principal: { kind: 'allrice-d-entry', scopeId },
+    },
+  });
+  const target = {
+    ...wanted,
+    messageId: retry.id,
+    continuation: true as const,
+    scopeId,
+    source: 'prompt' as const,
+  };
+  const splice = {
+    ...insertion,
+    data: { ...insertion.data, inserted: [retry] },
+  };
+  expect(nativeDispatchInboxOutcome(events(splice), target)).toMatchObject({
+    kind: 'accepted',
+    receipt: { messageId: retry.id, cursor: 0, terminal: null },
+  });
+  expect(
+    nativeDispatchInboxOutcome(events(splice), {
+      ...target,
+      continuation: undefined,
+    }),
+  ).toEqual({ kind: 'unknown' });
+  expect(
+    nativeDispatchInboxOutcome(events(splice), {
+      ...target,
+      scopeId: randomUUID(),
+    }),
+  ).toEqual({ kind: 'unknown' });
+  expect(readPendingAccountRecovery(events(splice), target)?.message).toEqual(
+    retry,
+  );
+  expect(readPendingAccountRecovery(events(splice), wanted)).toBeNull();
+  const other = createUserMessage({
+    content: retry.content,
+    source: retry.source,
+  });
+  const duplicate = {
+    ...splice,
+    seq: SessionSeq(1),
+    data: { ...splice.data, inserted: [other] },
+  };
+  expect(nativeDispatchInboxOutcome(events(splice, duplicate), target)).toEqual(
+    { kind: 'unknown' },
+  );
+  const waiting = events(
+    splice,
+    {
+      type: 'turn/start',
+      seq: SessionSeq(1),
+      time: 0,
+      data: { turn: 1, reason: 'user' },
+    },
+    {
+      type: 'user/message',
+      seq: SessionSeq(2),
+      time: 0,
+      data: retry,
+      surfaceOp: 'append',
+    },
+    {
+      type: 'turn/end',
+      seq: SessionSeq(3),
+      time: 0,
+      data: { turn: 1, reason: { kind: 'completed' } },
+    },
+  );
+  expect(
+    nativeInboxFacts(waiting, { ...target, terminalDetails: true }),
+  ).toMatchObject({
+    messageId: retry.id,
+    cursor: 0,
+    terminal: 'succeeded',
+    terminalTurn: 1,
+  });
+  expect(indexNativeInboxAcceptances(waiting)(target)?.cursor).toBe(0);
+  expect(readPendingAccountRecovery(waiting, target)).toBeNull();
+  expect(
+    nativeDispatchInboxOutcome(
+      { ...events(splice), inheritedEventCount: SessionLogOffset(1) },
+      target,
+    ),
+  ).toEqual({ kind: 'unknown' });
 });

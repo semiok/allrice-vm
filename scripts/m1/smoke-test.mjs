@@ -17,6 +17,7 @@ import path from 'node:path';
 import {
   readSmokeReply,
   readSmokeCsvProof,
+  readSmokeOfficeProof,
   findSmokeCsvDelivery,
   downloadSmokeDelivery,
   downloadSmokeDocx,
@@ -26,6 +27,7 @@ import {
 import {
   openSmokeThread,
   smokeConversation,
+  smokeNativeConversation,
   smokeDraftLabel,
   smokeSendLabel,
   smokeThread,
@@ -59,6 +61,9 @@ if (!preflight && !args.url) {
   process.exit(2);
 }
 const base = args.url?.replace(/\/$/, '') ?? null;
+const publicOrigin = args['public-origin']
+  ? new URL(args['public-origin']).origin
+  : undefined;
 const out =
   args.out ??
   path.join(
@@ -198,18 +203,61 @@ const newWork = () => startSmokeWork(page, base);
 const replyAfter = (prompt, marker) =>
   page.locator(smokeConversation).evaluate(readSmokeReply, { prompt, marker });
 
-async function ask(prompt) {
+async function ask(prompt, expectedNativeSessionId) {
   const existing = smokeThread(page);
   const surface = page.locator(
-    existing ? smokeConversation : '[data-allrice-session-draft]',
+    expectedNativeSessionId
+      ? smokeNativeConversation(expectedNativeSessionId)
+      : existing
+        ? smokeConversation
+        : '[data-allrice-session-draft]',
   );
   const editor = existing
     ? surface.locator('[data-composer-input][contenteditable="true"]')
     : surface.getByRole('textbox', { name: smokeDraftLabel, exact: true });
-  await editor.fill(prompt);
-  await surface
-    .getByRole('button', { name: smokeSendLabel, exact: true })
-    .click();
+  const send = surface.getByRole('button', {
+    name: smokeSendLabel,
+    exact: true,
+  });
+  if (expectedNativeSessionId) {
+    if ((await editor.innerText()).trim())
+      throw Error('continue_editor_not_empty');
+    await editor.click();
+    await page.keyboard.insertText(prompt);
+    if ((await editor.innerText()).trim() !== prompt)
+      throw Error('continue_editor_insertion_unconfirmed');
+    await Promise.all([
+      page
+        .waitForRequest(
+          (request) => {
+            if (
+              new URL(request.url()).pathname !==
+                '/api/v1/d-entry/account/rpc' ||
+              request.method() !== 'POST'
+            )
+              return false;
+            const { endpoint, envelope } = request.postDataJSON();
+            if (endpoint !== 'session/prompt' || typeof envelope !== 'string')
+              return false;
+            const native = JSON.parse(envelope).payload?.args?.request;
+            return (
+              native?.sessionId === expectedNativeSessionId &&
+              native.content?.some(
+                (part) => part.type === 'text' && part.text === prompt,
+              )
+            );
+          },
+          { timeout: 30_000 },
+        )
+        .catch((cause) => {
+          throw Error('continue_prompt_wire_unconfirmed', { cause });
+        }),
+      send.click(),
+    ]);
+  } else {
+    await editor.fill(prompt);
+    await send.click();
+  }
 }
 
 async function waitForReply(prompt, timeout) {
@@ -222,8 +270,8 @@ async function waitForReply(prompt, timeout) {
   }
   throw Error('native_turn_did_not_complete');
 }
-async function run(prompt, timeout = 180_000) {
-  await ask(prompt);
+async function run(prompt, timeout = 180_000, expectedNativeSessionId) {
+  await ask(prompt, expectedNativeSessionId);
   return waitForReply(prompt, timeout);
 }
 async function check(name, fn) {
@@ -275,17 +323,24 @@ try {
         detail: 'first continuation seed',
       };
     }
-    await openSmokeThread(page, base, selection);
+    const expectedNativeSessionId = args['expected-native-session-id'];
+    await openSmokeThread(page, base, selection, expectedNativeSessionId);
     const prompt = `冒烟测试 ${tag}：接着上面的对话，用一句话说说你上一条回复讲了什么。`;
-    const { text } = await run(prompt);
+    const { text, nativeSessionId } = await run(
+      prompt,
+      180_000,
+      expectedNativeSessionId,
+    );
     // The accepted follow-up must survive a fresh entry document.
-    await openSmokeThread(page, base, selection);
+    await openSmokeThread(page, base, selection, expectedNativeSessionId);
     const restored = await waitForReply(prompt, 30_000);
     return {
       prompt,
       continued: true,
       pass:
         text.replace(/\s+/g, '').length > 20 &&
+        nativeSessionId === expectedNativeSessionId &&
+        restored.nativeSessionId === expectedNativeSessionId &&
         restored.text === text &&
         smokeThread(page)?.threadId === selection.threadId,
     };
@@ -294,14 +349,35 @@ try {
     await newWork();
     const prompt = `冒烟测试 ${tag}：生成一份 Word 文档，标题《冒烟测试》，正文两句话，并作为交付物提供下载。`;
     const reply = await run(prompt, 420_000);
+    const selection = smokeThread(page);
+    if (!selection) throw Error('office_docx_thread_missing');
+    const deadline = Date.now() + 20_000;
+    let proof;
+    do {
+      proof = readSmokeOfficeProof({
+        ...reply,
+        threadId: selection.threadId,
+        prompt,
+        account: creds.username,
+      });
+      if (proof?.objects.length) break;
+      await page.waitForTimeout(750);
+    } while (Date.now() < deadline);
     const delivery = await downloadSmokeDocx(
       page,
       page.locator(smokeConversation),
       base,
-      smokeThread(page),
+      selection,
       reply,
+      { publicOrigin, proof },
     );
-    return { prompt, pass: true, delivery };
+    return {
+      prompt,
+      pass: true,
+      delivery,
+      taskId: proof.taskId,
+      requestId: proof.requestId,
+    };
   });
   await check('csv', async () => {
     await newWork();

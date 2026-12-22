@@ -73,7 +73,7 @@ const tail = (turn, name) =>
     `<div data-turn-tail="${turn}">${card(name)}</div>`,
   );
 const conversation = (rows) =>
-  `<div data-conversation-content data-conversation-session="${nativeSessionId}">${rows}</div>`;
+  `<div data-conversation-content data-conversation-variant="main" data-conversation-session="${nativeSessionId}">${rows}</div>`;
 
 async function docxFixture(defect) {
   const root = await mkdtemp(join(tmpdir(), 'allrice-docx-fixture-'));
@@ -143,14 +143,8 @@ suite(
       const server = createServer((request, response) => {
         const url = new URL(request.url, 'http://localhost');
         if (request.method !== 'GET') return response.writeHead(405).end();
-        if (url.pathname === '/chatflow/4.0') {
-          queries.push(Object.fromEntries(url.searchParams));
-          return response
-            .writeHead(307, { location: '/chatflow/4.0/account' + url.search })
-            .end();
-        }
-        if (url.pathname !== '/chatflow/4.0/account')
-          return response.writeHead(404).end();
+        if (url.pathname !== '/') return response.writeHead(404).end();
+        queries.push(Object.fromEntries(url.searchParams));
         response
           .writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
           .end(
@@ -171,7 +165,7 @@ suite(
             .getByRole('textbox', { name: '写下第一条消息' })
             .inputValue(),
         ).toBe('');
-        await openSmokeThread(page, origin, selection);
+        await openSmokeThread(page, origin, selection, nativeSessionId);
         expect(smokeThread(page)).toEqual(selection);
         expect(queries).toEqual([{}, selection]);
       } finally {
@@ -310,6 +304,7 @@ suite(
           'sha256:' + createHash('sha256').update(bytes).digest('hex');
         let catalogSession = selection.threadId;
         let catalogChecksum = checksum;
+        const publicOrigin = 'https://workbench-smoke.test';
         const formal = `/api/v1/files/${objectId}/download?name=${encodeURIComponent(fileName)}`;
         const scoped = `/api/v1/d-entry/panels/${selection.employeeInstanceId}/deliverables/${objectId}/download?${new URLSearchParams(selection)}`;
         const catalog = `/api/v1/d-entry/panels/${selection.employeeInstanceId}/deliverables?${new URLSearchParams({ ...selection, objectId })}`;
@@ -372,7 +367,7 @@ suite(
                 (source === 'reply-link'
                   ? assistant(
                       2,
-                      `<a href="https://unrelated.invalid${formal}">outside.docx</a><a href="${formal}">${fileName}</a>`,
+                      `<a href="https://unrelated.invalid${formal}">outside.docx</a><a href="${publicOrigin}${formal}">${fileName}</a>`,
                     )
                   : assistant(2, '文档已生成') + tail(2, fileName)),
             ) +
@@ -402,8 +397,27 @@ suite(
           const observed = await transcript.evaluate(readSmokeReply, {
             prompt,
           });
+          const proof = {
+            threadId: selection.threadId,
+            nativeSessionId,
+            turn: observed.turn,
+            taskId: id(7),
+            requestId: id(8),
+            objects: [
+              {
+                id: objectId,
+                runId: id(9),
+                checksum,
+                sizeBytes: bytes.length,
+                fileName,
+              },
+            ],
+          };
           await expect(
-            downloadSmokeDocx(page, transcript, origin, selection, observed),
+            downloadSmokeDocx(page, transcript, origin, selection, observed, {
+              publicOrigin,
+              proof,
+            }),
           ).resolves.toMatchObject({
             source,
             fileName,
@@ -416,7 +430,10 @@ suite(
           ]);
           catalogSession = id(5);
           await expect(
-            downloadSmokeDocx(page, transcript, origin, selection, observed),
+            downloadSmokeDocx(page, transcript, origin, selection, observed, {
+              publicOrigin,
+              proof,
+            }),
           ).rejects.toThrow(
             source === 'reply-link'
               ? 'office_docx_delivery_missing'
@@ -425,7 +442,10 @@ suite(
           catalogSession = selection.threadId;
           catalogChecksum = 'sha256:' + '0'.repeat(64);
           await expect(
-            downloadSmokeDocx(page, transcript, origin, selection, observed),
+            downloadSmokeDocx(page, transcript, origin, selection, observed, {
+              publicOrigin,
+              proof,
+            }),
           ).rejects.toThrow('office_docx_delivery_unconfirmed');
           await expect(
             verifySmokeDocx(page, Buffer.from('PK fake docx')),

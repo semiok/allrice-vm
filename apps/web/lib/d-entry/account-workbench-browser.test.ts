@@ -276,7 +276,7 @@ function fixture(
     },
   });
   const login = crypto.randomUUID();
-  const address = new URL('https://example.test/chatflow/4.0/account');
+  const address = new URL('https://example.test/');
   if (openedThread)
     address.search = new URLSearchParams(selection(first)).toString();
   vi.stubGlobal('location', address);
@@ -6988,8 +6988,9 @@ it.each(['ready', 'denied', 'other-target'] as const)(
       } else {
         expect(replace).toHaveBeenCalledOnce();
         const url = new URL(replace.mock.calls[0]![0]);
-        expect(url.pathname).toBe(
-          outcome === 'ready' ? '/chatflow/4.0/account' : '/chatflow/4.0',
+        expect(url.pathname).toBe('/');
+        expect(url.searchParams.get('prepare')).toBe(
+          outcome === 'other-target' ? '1' : null,
         );
         expect(url.searchParams.get('threadId')).toBe(
           outcome === 'ready' ? account.first.threadId : account.next.threadId,

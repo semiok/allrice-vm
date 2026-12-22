@@ -203,6 +203,8 @@ export async function inspectDEntryNativeSessions(
           'id',${queueMessage},'cursor',${queueCursor},
           'owner',${queueOwner},
           'source',q.source,'requestId',q.request_id,
+          'continuation',coalesce(q.source='prompt' and q.input#>>'{request,mode}'='queue'
+            and q.input#>'{request,content}'='[]'::jsonb,false),
           'operation',q.native_operation,'attemptId',q.native_attempt_id,
           'legacyDelegation',q.source='delegation' and not (q.input ? 'nativeDispatchScopeId'),
           'fenceMatched',${hasExecutionFences ? tx`fence.matched` : tx`false`},

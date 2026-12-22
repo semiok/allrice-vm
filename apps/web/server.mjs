@@ -2,7 +2,9 @@ import { createCloudProjectPreviewTransport } from './server/cloud-project-previ
 import { portalEntries } from './server/portal-hosts.mjs';
 import {
   accountAttachmentRequestIdHeader,
+  accountDocumentRoutingHeader,
   accountPreviewMaxBytes,
+  accountStartupSelectionSchema,
   cloudArchitectureTranslationProblem,
   configuredCloudCommandRuntimeLimits,
   runtimeFeatureEnabled,
@@ -76,12 +78,50 @@ function brandMediaPanelHttpPath(method, path) {
   );
 }
 
+function isRootAccountDocument(request, url) {
+  const headers = request.headers;
+  const destination = headers['sec-fetch-dest'];
+  const mode = headers['sec-fetch-mode'];
+  return (
+    request.method === 'GET' &&
+    url.pathname === '/' &&
+    (mode === undefined || mode === 'navigate') &&
+    (destination === 'document' ||
+      (destination === undefined &&
+        /(?:^|,)\s*text\/html\s*(?:;|,|$)/i.test(
+          String(headers.accept ?? ''),
+        ))) &&
+    headers.rsc === undefined &&
+    headers['next-router-prefetch'] === undefined &&
+    headers['next-router-segment-prefetch'] === undefined &&
+    headers['next-router-state-tree'] === undefined &&
+    headers['next-action'] === undefined &&
+    headers['x-middleware-prefetch'] === undefined &&
+    !/\bprefetch\b/i.test(
+      String(headers['sec-purpose'] ?? headers.purpose ?? ''),
+    ) &&
+    !url.searchParams.has('_rsc') &&
+    !url.searchParams.has('openError') &&
+    url.searchParams.get('prepare') !== '1' &&
+    url.searchParams.size === new Set(url.searchParams.keys()).size &&
+    accountStartupSelectionSchema.safeParse(
+      Object.fromEntries(url.searchParams),
+    ).success
+  );
+}
+
 function accountHttpPath(request) {
+  delete request.headers[accountDocumentRoutingHeader];
   try {
     const url = new URL(request.url, 'http://localhost');
-    const path = decodeURIComponent(url.pathname)
-      .replace(/\/{2,}/g, '/')
-      .replace(/\/$/, '');
+    const path =
+      decodeURIComponent(url.pathname)
+        .replace(/\/{2,}/g, '/')
+        .replace(/\/$/, '') || '/';
+    if (isRootAccountDocument(request, url)) {
+      request.headers[accountDocumentRoutingHeader] = '1';
+      return path;
+    }
     if (
       path === '/chatflow/4.0/account' ||
       path.startsWith('/api/v1/d-entry/account/') ||
@@ -132,6 +172,7 @@ export function handleDEntryBrowserHttp(
   const citationRecheck = scienceCitationHttpPath(request.method, path);
   const brandMediaPanel = brandMediaPanelHttpPath(request.method, path);
   const openingAccount = [
+    '/',
     '/chatflow/4.0/account',
     '/api/v1/d-entry/account/prepare',
     '/api/v1/d-entry/account/first-entry',

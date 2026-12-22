@@ -250,12 +250,10 @@ export async function expectFailedAccountEntryModule(page: Page) {
         : '<h1>暂时打不开工作台</h1>',
     });
   });
-  await page.goto(origin + '/chatflow/4.0/account?threadId=fixture', {
+  await page.goto(origin + '/?threadId=fixture', {
     waitUntil: 'commit',
   });
-  await page.waitForURL(
-    origin + '/chatflow/4.0?threadId=fixture&openError=failed',
-  );
+  await page.waitForURL(origin + '/?threadId=fixture&openError=failed');
   await page.getByRole('heading', { name: '暂时打不开工作台' }).waitFor();
 }
 
@@ -404,7 +402,7 @@ export async function expectStableLightReload(
     );
     before = await probe();
     expect(before).toEqual(first);
-    expect(new URL(page.url()).pathname).toBe('/chatflow/4.0/account');
+    expect(new URL(page.url()).pathname).toBe('/');
     await expectAccountPluginLoading(page, 'light', artifacts);
     if (artifacts)
       await page.screenshot({

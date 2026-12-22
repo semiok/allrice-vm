@@ -195,7 +195,7 @@ function Conversation({
     return <ConversationStatus>这段会话还没有消息。</ConversationStatus>;
   return (
     <EmployeeDelegationReadOnly.Provider value={true}>
-      {noProgressStop && (
+      {noProgressStop !== undefined && (
         <p className={css.stopNotice} role="status">
           {noProgressStopText}
         </p>

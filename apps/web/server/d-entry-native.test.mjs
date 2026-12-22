@@ -2,10 +2,12 @@
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
 import { randomUUID } from 'node:crypto';
+import { get as httpGet } from 'node:http';
 import { once } from 'node:events';
 import { URLSearchParams } from 'node:url';
 import {
   accountBrowserPresencePing,
+  accountDocumentRoutingHeader,
   accountPortalDeadlineHeader,
 } from '@allrice/contracts';
 import {
@@ -99,6 +101,93 @@ async function fixture(connect, installPublisher = true) {
     },
   };
 }
+
+it('classifies root documents before Next and requires publication at the final write', async () => {
+  const f = await fixture();
+  const { organizationId, workspaceId, personId } = f.worker.identity;
+  const published = 'authorized native bootstrap';
+  const react = 'React entry or Flight response';
+  let bind = false;
+  let withdraw = false;
+  const publish = vi.fn(async (_scope, _token, _signal, write) => {
+    if (withdraw) throw new DEntryAccountBrowserRevoked();
+    write();
+  });
+  f.server.on('request', (request, response) => {
+    void handleDEntryBrowserHttp(
+      request,
+      response,
+      () => {
+        if (request.headers[accountDocumentRoutingHeader] !== '1')
+          return response.end(react);
+        if (bind)
+          bindDEntryAccountHttpPublication({
+            organizationId,
+            workspaceId,
+            personId,
+            loginSessionId: randomUUID(),
+            sources: [],
+          });
+        response.end(published);
+      },
+      publish,
+    );
+  });
+  const select =
+    '/?' +
+    new URLSearchParams({
+      workspaceId,
+      employeeInstanceId: randomUUID(),
+      threadId: randomUUID(),
+    });
+  const get = (path, headers = {}) =>
+    new Promise((resolve, reject) => {
+      httpGet(
+        f.origin + path,
+        {
+          headers: {
+            accept: 'text/html',
+            cookie: 'allrice_session=original_browser_session_token',
+            ...headers,
+          },
+        },
+        async (response) => {
+          const bytes = [];
+          for await (const chunk of response) bytes.push(chunk);
+          resolve(
+            new Response(Buffer.concat(bytes), { status: response.statusCode }),
+          );
+        },
+      ).once('error', reject);
+    });
+  for (const [path, headers] of [
+    ['/', {}],
+    [select + '&prepare=1', {}],
+    [select + '&openError=failed', {}],
+    [select + '&_rsc=flight', {}],
+    [select, { rsc: '1' }],
+    [select, { 'next-router-prefetch': '1' }],
+    [select, { 'sec-fetch-dest': 'iframe' }],
+    [
+      select,
+      { accept: 'application/json', [accountDocumentRoutingHeader]: '1' },
+    ],
+  ]) {
+    const response = await get(path, headers);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(react);
+  }
+  expect(publish).not.toHaveBeenCalled();
+  const missing = await get(select);
+  expect(missing.status).toBe(403);
+  expect(await missing.text()).toBe('');
+  bind = true;
+  expect(await (await get(select)).text()).toBe(published);
+  withdraw = true;
+  const revoked = await get(select);
+  expect(revoked.status).toBe(403);
+  expect(await revoked.text()).toBe('');
+});
 
 it.each([
   ['stale directory source', new DEntryAccountPublicationSourceDenied(), 503],

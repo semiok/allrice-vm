@@ -21,7 +21,7 @@ export function currentAppearance() {
 export function applyCurrentTheme(pathname = location.pathname) {
   const viewer = document.documentElement.getAttribute(viewerAttribute);
   const choice =
-    pathname === '/chatflow/4.0'
+    pathname === '/'
       ? ((viewer ? accountWorkbenchAppearance(viewer) : null) ??
         themeConfig.defaults.tenant)
       : currentAppearance();
@@ -50,7 +50,7 @@ export function subscribeAppearance(listener: () => void) {
  * read keeps the current choice. */
 export async function reloadAppearance() {
   const viewer = document.documentElement.getAttribute(viewerAttribute);
-  if (location.pathname === '/chatflow/4.0') {
+  if (location.pathname === '/') {
     applyCurrentTheme();
     return;
   }

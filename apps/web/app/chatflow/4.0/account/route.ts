@@ -1,9 +1,27 @@
 import { renderAccountWorkbenchDocument } from '../../../../lib/d-entry/account-workbench-http';
+import { accountDocumentRoutingHeader } from '@allrice/contracts';
+import { hasDEntryAccountHttpPublication } from '@allrice/database';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-export const GET = renderAccountWorkbenchDocument;
+export function GET(request: Request) {
+  if (request.headers.get(accountDocumentRoutingHeader) === '1') {
+    if (!hasDEntryAccountHttpPublication())
+      return new Response(null, {
+        status: 403,
+        headers: { 'cache-control': 'private, no-store' },
+      });
+    return renderAccountWorkbenchDocument(request);
+  }
+  return new Response(null, {
+    status: 307,
+    headers: {
+      location: '/' + new URL(request.url).search,
+      'cache-control': 'private, no-store',
+    },
+  });
+}
 
 export function HEAD() {
   return new Response(null, {

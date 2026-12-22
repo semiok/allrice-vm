@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
+import { isNativeContinuationInput } from '@allrice/contracts';
 import { symbols, type Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type {} from '@deepseek-ai/dsh-subagent';
@@ -271,10 +272,11 @@ function isParentRelay(
 
 function sourceScope(message: {
   source: { kind: string };
+  content?: readonly unknown[];
 }): string | undefined {
   const source = message.source;
   if (
-    source.kind !== 'user' ||
+    (source.kind !== 'user' && !isNativeContinuationInput(message)) ||
     !('rpcId' in source) ||
     typeof source.rpcId !== 'string' ||
     !('principal' in source)
@@ -651,8 +653,10 @@ export function installPrincipalSkillProvider(
         if (turns.get(agent)?.turn !== turn) turns.delete(agent);
         const parentId = agent.session.header.parentSession;
         const inputs = messages.filter(
-          ({ source }) =>
-            source.kind === 'user' || isParentRelay(source, parentId),
+          (message) =>
+            message.source.kind === 'user' ||
+            message.source.kind === 'retry' ||
+            isParentRelay(message.source, parentId),
         );
         if (inputs.length) {
           const existing = turns.get(agent)?.scope;
@@ -686,6 +690,10 @@ export function installPrincipalSkillProvider(
             const rootId =
               scope?.issue.access === 'execute'
                 ? scope.issue.root.nativeSessionId
+                : undefined;
+            if (message.source.kind === 'retry')
+              return parentId === undefined && rootId === agent.id
+                ? scope
                 : undefined;
             const rootAgent = rootId && target.agents.get(rootId as SessionId);
             // Explicit actions keep their own principal.

@@ -4,9 +4,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { isNativeRuntimeContext } from './allrice-native-run-journal.mjs';
 import { isNativeOrdinaryRoot, original } from './native-object-identity.mjs';
 import { isNativeScheduleMutation } from './native-tool-proof.mjs';
+import { isNativeContinuationInput } from '@allrice/contracts/native-runtime';
 
 function nativeOriginInput(source) {
-  return ['user', 'agent-message', 'subagent-settled'].includes(source?.kind);
+  return ['user', 'retry', 'agent-message', 'subagent-settled'].includes(
+    source?.kind,
+  );
 }
 
 function isNativeRpcPrompt(source) {
@@ -21,7 +24,11 @@ export function nativePromptOccurrence(session, message, turn) {
       : undefined;
   if (
     (!isNativeOrdinaryRoot(session.header) && !parentSessionId) ||
-    !isNativeRpcPrompt(source) ||
+    (!isNativeRpcPrompt(source) &&
+      !(
+        isNativeOrdinaryRoot(session.header) &&
+        isNativeContinuationInput(message)
+      )) ||
     source.principal?.kind !== 'allrice-d-entry' ||
     typeof source.principal.scopeId !== 'string' ||
     typeof message.id !== 'string' ||
@@ -229,7 +236,7 @@ export function readPromptOrigins(
       unclassified ||= !isNativeRuntimeContext(source, event);
       continue;
     }
-    if (isNativeRpcPrompt(source)) {
+    if (isNativeRpcPrompt(source) || source?.kind === 'retry') {
       const occurrence = readDirect(event, turn);
       if (!occurrence) return null;
       collectPrompt(prompts, occurrence);
@@ -813,7 +820,11 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     const state = turns.get(session);
     if (!state?.firstInput)
       return { kind: agent.status === 'running' ? 'unproven' : 'clear' };
-    if (state.firstInput === 'prompt' || state.firstInput === 'schedule')
+    if (
+      state.firstInput === 'prompt' ||
+      state.firstInput === 'retry' ||
+      state.firstInput === 'schedule'
+    )
       return { kind: 'clear' };
     const origin = collect(
       session,
@@ -1055,7 +1066,12 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
           state.automationInputId = message.id;
         }
       } else if (nativeOriginInput(message.source)) {
-        state.firstInput ??= direct === null ? 'delegated' : 'prompt';
+        state.firstInput ??=
+          direct === null
+            ? 'delegated'
+            : message.source.kind === 'retry'
+              ? 'retry'
+              : 'prompt';
         if (direct) collectPrompt(state.directClaims, direct);
         else {
           state.brandMediaBlocked = true;
@@ -1135,6 +1151,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
             root: root(session),
             prompts: [direct],
             claims:
+              event.data.source.kind !== 'retry' &&
               isNativeOrdinaryRoot(session.header) &&
               observedClaim(session, event.data, state.turn)
                 ? [direct]

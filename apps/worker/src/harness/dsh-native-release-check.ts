@@ -142,6 +142,7 @@ const receiptSchema = z.discriminatedUnion('kind', [
     source: z.enum(['prompt', 'schedule', 'delegation']),
     requestId: receiptId,
     scopeId: z.uuid().nullable(),
+    continuation: z.boolean().optional(),
     operation: z.enum(['dispatch', 'resume']),
     attemptId: z.uuid(),
     legacyDelegation: z.boolean(),
@@ -269,6 +270,10 @@ function checkNativeReceipts(
       throw Error('native_history_receipt');
     const scopeId =
       fact.kind === 'fence' ? undefined : (fact.scopeId ?? checkpointScope);
+    const continuation =
+      fact.kind === 'queue' && fact.source === 'prompt' && fact.continuation
+        ? { continuation: true as const }
+        : {};
     const wanted =
       fact.kind === 'fence'
         ? {}
@@ -277,6 +282,7 @@ function checkNativeReceipts(
       source,
       messageId: fact.id,
       ...wanted,
+      ...continuation,
       ...(fact.kind === 'steer' && { steered: true }),
       ...(fact.kind === 'queue' &&
         fact.operation === 'dispatch' &&
@@ -312,13 +318,15 @@ function checkNativeReceipts(
       const observed = message.source;
       if (observed?.kind !== sourceRecord?.kind)
         throw Error('native_history_principal');
-      if (observed?.kind !== 'user') continue;
+      if (observed?.kind !== 'user' && observed?.kind !== 'retry') continue;
+      const nativeSource =
+        observed.kind === 'retry' ? { continuation: true as const } : {};
       const principal = nativeQueuePrincipal.safeParse(
         'principal' in observed ? observed.principal : undefined,
       );
       if (
         !principal.success ||
-        !matchesNativeRequest(observed, wanted) ||
+        !matchesNativeRequest(observed, { ...wanted, ...nativeSource }) ||
         (fact.kind === 'queue' &&
           fact.source !== 'schedule' &&
           !principal.data.scopeId) ||
@@ -328,7 +336,7 @@ function checkNativeReceipts(
         )
       )
         throw Error('native_history_principal');
-      if (sourceRecord?.kind === 'user' && 'rpcId' in sourceRecord) {
+      if ('rpcId' in sourceRecord) {
         const original = nativeQueuePrincipal.safeParse(
           'principal' in sourceRecord ? sourceRecord.principal : undefined,
         );
@@ -337,6 +345,7 @@ function checkNativeReceipts(
           !matchesNativeRequest(observed, {
             requestId: sourceRecord.rpcId,
             scopeId: original.data.scopeId,
+            ...nativeSource,
           }) ||
           original.data.scopeId !== principal.data.scopeId
         )

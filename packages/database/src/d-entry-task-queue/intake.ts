@@ -9,6 +9,7 @@ import {
   D_ENTRY_DELEGATION_RESERVE_THRESHOLD,
   dEntryTaskModelSelectionKey,
   dEntryDraftModelKey,
+  isNativeContinuationRequest,
   type DEntryDraftModel,
   dEntryBuiltInDelegationKey,
   readBuiltInDelegationEvidence,
@@ -510,8 +511,12 @@ export function createIntakeMethods(
   }> {
     signal.throwIfAborted();
     const input = DEntryTaskEnqueueSchema.parse(submitted);
+    const continuation =
+      source === 'prompt' && isNativeContinuationRequest(input.input.request);
     if (
       reservedInputKeys.some((key) => key in input.input) ||
+      (continuation &&
+        (draft || admittedTeamIntent || input.input.brandMediaAi)) ||
       (source === 'prompt' &&
         ['delegation', 'teamReturnToLead', 'teamReturnAuthorization'].some(
           (key) => key in input.input,
@@ -689,6 +694,7 @@ export function createIntakeMethods(
       if (
         source === 'prompt' &&
         guardFirstPrompt &&
+        !continuation &&
         login &&
         !admittedTeamIntent &&
         !input.input.brandMediaAi

@@ -985,7 +985,10 @@ export function createProductionAccountCarrier(
             (root) =>
               !sameActivityParent(previous.get(root.nativeSessionId), root),
           );
-        if (changed) for (const invalidate of scheduleObservers) invalidate();
+        if (changed) {
+          for (const invalidate of scheduleObservers) invalidate();
+          if (selection) for (const notify of selectionObservers) notify(false);
+        }
       },
 
       close,
@@ -3444,6 +3447,8 @@ export function createProductionAccountCarrier(
                         ReturnType<typeof selectionCatalog> | undefined;
                       let deliveredCatalog:
                         ReturnType<typeof selectionCatalog> | undefined;
+                      const advertisedAccess = new Set<string>();
+                      let accessRevision = 0;
                       const notify = (
                         catalogChanged: boolean,
                         catalogOnly = false,
@@ -3579,6 +3584,73 @@ export function createProductionAccountCarrier(
                                 event: 'llm/adapters-updated',
                                 args: [],
                               }));
+                          } else if (
+                            refresh &&
+                            endpoint === 'remoteAccess/follow'
+                          ) {
+                            // Re-open the native snapshot for the newly
+                            // authorized root while the directory catches up.
+                            const observedRevision = accessRevision;
+                            const view = scope.streamPage(
+                              { kind: 'page', scopeId, endpoint, args: {} },
+                              active,
+                            );
+                            for await (const item of view) {
+                              const baseline = jsonObject.parse(
+                                projectAccountCatalog(
+                                  endpoint,
+                                  item.value,
+                                  current,
+                                ),
+                              );
+                              if (
+                                item.scopeId !== scopeId ||
+                                baseline.type !== 'baseline'
+                              )
+                                throw denied();
+                              if (
+                                !currentFocus() ||
+                                observedRevision !== accessRevision
+                              )
+                                break;
+                              const ids = catalogSessions(endpoint, baseline);
+                              const visible = new Set(ids);
+                              for (const id of advertisedAccess) {
+                                if (visible.has(id)) continue;
+                                await publish(
+                                  () =>
+                                    observedRevision === accessRevision
+                                      ? {
+                                          type: 'remove',
+                                          resource: { kind: 'session', id },
+                                        }
+                                      : undefined,
+                                  [],
+                                );
+                                if (observedRevision !== accessRevision) break;
+                                advertisedAccess.delete(id);
+                              }
+                              const grant = jsonRows
+                                .parse(baseline.grants)
+                                .find(({ resource }) => {
+                                  const row = jsonObject.parse(resource);
+                                  return (
+                                    row.kind === 'session' &&
+                                    row.id === expected.nativeSessionId
+                                  );
+                                });
+                              if (grant)
+                                await publish(() => {
+                                  if (observedRevision !== accessRevision)
+                                    return;
+                                  advertisedAccess.add(
+                                    expected.nativeSessionId,
+                                  );
+                                  deliveredCatalog = catalog;
+                                  return { type: 'upsert', grant };
+                                });
+                              break;
+                            }
                           } else if (refresh) {
                             const view = scope.streamPage(
                               {
@@ -3646,6 +3718,8 @@ export function createProductionAccountCarrier(
                             !isRemoteJsonValue(item.value)
                           )
                             throw denied();
+                          if (endpoint === 'remoteAccess/follow')
+                            accessRevision++;
                           const current =
                             authority || socket.publication
                               ? context
@@ -4055,6 +4129,20 @@ export function createProductionAccountCarrier(
                                     });
                                 }
                               } else {
+                                if (endpoint === 'remoteAccess/follow') {
+                                  const frame = jsonObject.parse(value);
+                                  const grants = catalogSessions(
+                                    endpoint,
+                                    value,
+                                  );
+                                  if (frame.type === 'baseline')
+                                    advertisedAccess.clear();
+                                  for (const id of grants) {
+                                    if (frame.type === 'remove')
+                                      advertisedAccess.delete(id);
+                                    else advertisedAccess.add(id);
+                                  }
+                                }
                                 await send(
                                   {
                                     type: 'item',
@@ -4127,6 +4215,7 @@ export function createProductionAccountCarrier(
                             }
                             if (
                               endpoint === '$events' ||
+                              endpoint === 'remoteAccess/follow' ||
                               endpoint === 'workspace/follow'
                             )
                               selectionObservers.add(notify);

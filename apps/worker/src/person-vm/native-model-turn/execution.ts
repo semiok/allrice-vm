@@ -3423,8 +3423,9 @@ export function createProductionNativeModelExecution(
             if (authorized && current) {
               callsWithPreparedReferences.add(current);
               if (
-                authorized.materialLoginIds?.length &&
-                authorized.materialHistory !== undefined
+                authorized.materialHistory !== undefined &&
+                (authorized.materialHistory.length === 0 ||
+                  authorized.materialLoginIds?.length)
               )
                 current.currentMaterialHistory = authorized.materialHistory;
             }

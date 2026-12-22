@@ -410,7 +410,8 @@ export function installAccountEmployeeToolGuard(
     ctx.on(
       'agent/inbox/claimed',
       ({ agent, turn, message }) => {
-        if (message.source.kind !== 'user') return;
+        if (message.source.kind !== 'user' && message.source.kind !== 'retry')
+          return;
         const current = unopenedClaims.get(agent.session);
         if (current?.agent === agent && current.turn === turn)
           current.ids.add(message.id);

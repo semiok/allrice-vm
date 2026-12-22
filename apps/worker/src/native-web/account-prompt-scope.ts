@@ -126,6 +126,7 @@ export async function withAccountPromptScope<
   requestId: string,
   features: Readonly<{
     memory: boolean;
+    continuation?: true;
     vocational?: boolean;
     allowPreStepCompaction?: boolean;
     prepareTurn?: boolean;
@@ -158,6 +159,7 @@ export async function withAccountPromptScope<
         scopeId: issue.scopeId,
         requestId,
         sessionId: issue.root.nativeSessionId,
+        ...(features.continuation && { continuation: true as const }),
         ...(features.prepareTurn !== undefined && {
           prepareTurn: features.prepareTurn,
         }),

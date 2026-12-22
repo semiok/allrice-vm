@@ -4,7 +4,9 @@ export const referenceShortLinkPath = /^\/r\/[A-Za-z0-9_-]{22}$/;
 
 export function isPortalNavigationPath(pathname: string) {
   return (
-    portalNavigationPath.test(pathname) || referenceShortLinkPath.test(pathname)
+    pathname === '/' ||
+    portalNavigationPath.test(pathname) ||
+    referenceShortLinkPath.test(pathname)
   );
 }
 

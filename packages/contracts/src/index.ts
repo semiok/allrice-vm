@@ -222,6 +222,7 @@ export * from './employee-business-runtime.ts';
 export * from './d-entry.ts';
 export * from './d-entry-employee-session.ts';
 export * from './d-entry-account-workbench.ts';
+export * from './d-entry-continuation.ts';
 export * from './d-entry-task-queue.ts';
 export * from './d-entry-goal.ts';
 export * from './host-history.ts';

@@ -1621,7 +1621,10 @@ describe('account browser directory', () => {
       type: 'baseline',
       owner: false,
       grants: [
-        { ...grant, actions: ['session/follow', 'session/events'] },
+        {
+          ...grant,
+          actions: ['session/follow', 'session/events', 'schedule/list'],
+        },
         { resource: { kind: 'global' }, actions: ['models/catalog'] },
       ],
     });
@@ -1641,7 +1644,7 @@ describe('account browser directory', () => {
       type: 'upsert',
       grant: {
         ...grant,
-        actions: ['session/events'],
+        actions: ['session/events', 'schedule/list'],
       },
     });
     expect(() =>
@@ -1654,6 +1657,37 @@ describe('account browser directory', () => {
         allowed,
       ),
     ).toThrow();
+  });
+
+  it('advertises account automation with no sessions only while the page grant is active', () => {
+    const global = {
+      resource: { kind: 'global' },
+      actions: ['settings/describe'],
+    };
+    const directory = { roots: [] };
+    const baseline = { type: 'baseline', owner: false, grants: [] };
+    expect(
+      projectAccountCatalog('remoteAccess/follow', baseline, directory),
+    ).toEqual(baseline);
+    expect(
+      projectAccountCatalog(
+        'remoteAccess/follow',
+        { ...baseline, grants: [global] },
+        directory,
+      ),
+    ).toEqual({
+      ...baseline,
+      grants: [
+        { ...global, actions: ['settings/describe', 'schedule/catalog'] },
+      ],
+    });
+    expect(
+      projectAccountCatalog(
+        'remoteAccess/follow',
+        { type: 'remove', resource: global.resource },
+        directory,
+      ),
+    ).toEqual({ type: 'remove', resource: global.resource });
   });
 
   it('forwards only the empty native schedule-change invalidation', () => {

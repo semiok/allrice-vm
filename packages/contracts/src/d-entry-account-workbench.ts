@@ -125,6 +125,10 @@ export type AccountStartupSelection = z.infer<
   typeof accountStartupSelectionSchema
 >;
 
+// The Web HTTP server owns this request header. Proxy uses it after Next
+// has normalized the incoming URL and stripped its Flight request metadata.
+export const accountDocumentRoutingHeader = 'x-allrice-account-document-route';
+
 export function accountStartupTarget(
   selection: AccountStartupSelection,
 ): DEntrySelectionInput {

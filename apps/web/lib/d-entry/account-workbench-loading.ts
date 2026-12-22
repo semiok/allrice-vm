@@ -123,7 +123,7 @@ export const accountWorkbenchLoading = {
 };
 
 export function accountWorkbenchEntryScript(source: string) {
-  return `<script type="module" src="${source}" onerror="const query = new URLSearchParams(location.search); query.set('openError', 'failed'); location.replace('/chatflow/4.0?' + query)"></script>`;
+  return `<script type="module" src="${source}" onerror="const query = new URLSearchParams(location.search); query.delete('mode'); query.set('openError', 'failed'); location.replace('/?' + query)"></script>`;
 }
 
 // Static SVG from EntryIllustration, for the raw account response before any
