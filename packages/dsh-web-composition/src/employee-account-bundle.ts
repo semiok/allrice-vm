@@ -1,7 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { DshWindow } from '@deepseek-ai/dsh-client-modules/client';
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
-import type { ComponentType } from 'react';
+import type * as React from 'react';
+import type * as ReactDOM from 'react-dom';
 import { accountThemeContext } from './employee-account-theme';
 import { registerEmployeeSlotView } from './employee-slot-lifetime';
 
@@ -13,15 +14,15 @@ const settingsModule = '@deepseek-ai/dsh-client-ui-settings-general';
 function settingsContext(
   ctx: Context,
   signal: AbortSignal,
-  react: typeof import('react'),
-  flushSync: typeof import('react-dom').flushSync,
+  react: typeof React,
+  flushSync: typeof ReactDOM.flushSync,
 ) {
   const slots = ctx.slots;
   // Forward the native component and its typed options opaquely across the
   // loader boundary. The originating register call defines both shares.
   type Register = (
     options: { name: string },
-    View: ComponentType<object>,
+    View: React.ComponentType<object>,
   ) => () => void;
   const register = slots.register.bind(slots) as Register;
   const scopedRegister: Register = (options, View) =>
@@ -82,9 +83,8 @@ export function appendAccountBundle(
                 : settingsContext(
                     ctx,
                     signal,
-                    require('react') as typeof import('react'),
-                    (require('react-dom') as typeof import('react-dom'))
-                      .flushSync,
+                    require('react') as typeof React,
+                    (require('react-dom') as typeof ReactDOM).flushSync,
                   ),
             );
           },

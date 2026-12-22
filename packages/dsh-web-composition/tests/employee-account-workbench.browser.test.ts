@@ -4572,7 +4572,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   await opened.json(),
                 );
                 const appearance =
-                  requestPhase === 'appearance-cold-resume' ||
                   requestPhase === 'appearance-no-storage' ||
                   requestPhase === 'cold-draft'
                     ? undefined
@@ -5314,6 +5313,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page.keyboard.press('Escape');
             await modal.waitFor({ state: 'detached' });
 
+            await waitForFocusedRoot(first);
             for (const root of [other, first, other, first]) {
               await clickSidebarSession(
                 root === first ? /产品策划.*个工作/ : /数据分析.*个工作/,
@@ -9647,9 +9647,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   if (invalidate === 'silent-revoke') await revokeBrand(false);
                 }
               }
-              // The preceding cancelled launch loaded B and restored A.
-              // Delay the next B request before the Host sees it.
               lastBrandCheckpoint = 'delay-next-brand-selection';
+              // The preceding history round trip can show A's editor before
+              // the Host confirms its restored focus.
+              await waitForFocusedRoot(directory.roots[0]!);
               expect(
                 await page.evaluate(
                   (threadId) =>
@@ -9711,7 +9712,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 } finally {
                   await readsBeforeNotice.close();
                 }
-                const request = await selected;
+                const heldSelection = await waitForAccountFixture(
+                  'the new BrandMedia selection held before Host dispatch',
+                  hotSelection.requested,
+                );
+                const request = heldSelection.request();
+                expect(request).toBe(await selected);
                 expect(
                   await page.evaluate(
                     () => window.__a6Observed?.selections.at(-1)?.threadId,
@@ -12676,6 +12682,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page.unroute(teamRpcUrl, holdSchedules);
           }
           await backToSaved();
+          await editor(created).waitFor();
           const onReviewRequest = (request: PlaywrightRequest) => {
             const path = new URL(request.url()).pathname;
             if (path.includes('/science/') || path.includes('/browser-control'))

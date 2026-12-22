@@ -5,6 +5,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium, type Browser, type BrowserContext } from 'playwright-core';
 import { expect, it, vi } from 'vitest';
+import type { createAccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import type { createAccountBlankIntents } from '../../../apps/web/lib/d-entry/account-workbench-browser';
 import type { AccountWorkbenchDirectory } from '../../../apps/web/lib/d-entry/account-workbench';
 import { openSessionPanel, subagentPanel } from './child-pane.browser-cases';
@@ -23,7 +24,7 @@ type Seed = {
 declare global {
   interface Window {
     __blankCreationIntents: ReturnType<typeof createAccountBlankIntents>;
-    __firstPromptTracker?: typeof import('../../../apps/web/lib/d-entry/account-first-prompt').createAccountFirstPromptTracker;
+    __firstPromptTracker?: typeof createAccountFirstPromptTracker;
     __sessionKeepaliveFixture: {
       ids: string[];
       remove(index: number): void;
