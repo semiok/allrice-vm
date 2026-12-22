@@ -39,6 +39,8 @@ export function startEmployeeAccountWebEntry(
     );
 
   scope.__ALLRICE_ACCOUNT_WORKBENCH__ = workbench;
+  document.documentElement.setAttribute('data-allrice-account-workbench', '');
+  container.classList.add('allrice-account-workbench-content');
   scope.__DSH_TRANSPORT__ = profile.transport;
   const upload = profile.uploadAttachment && {
     fetch: profile.uploadAttachment,
@@ -46,8 +48,13 @@ export function startEmployeeAccountWebEntry(
   if (upload) scope.__DSH_FILE_UPLOAD__ = upload;
   function release() {
     workbench.signal.removeEventListener('abort', revoke);
-    if (scope.__ALLRICE_ACCOUNT_WORKBENCH__ === workbench)
+    if (scope.__ALLRICE_ACCOUNT_WORKBENCH__ === workbench) {
       delete scope.__ALLRICE_ACCOUNT_WORKBENCH__;
+      document.documentElement.removeAttribute(
+        'data-allrice-account-workbench',
+      );
+      container.classList.remove('allrice-account-workbench-content');
+    }
     if (scope.__DSH_TRANSPORT__ === profile.transport)
       delete scope.__DSH_TRANSPORT__;
     if (upload && scope.__DSH_FILE_UPLOAD__ === upload)

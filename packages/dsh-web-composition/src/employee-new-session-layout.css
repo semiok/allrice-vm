@@ -86,6 +86,39 @@
   display: none;
 }
 
+/* Hide the developer section while retaining native task activity. */
+.allrice-account-workbench-content {
+  [data-session-panel-section='environment'],
+  [data-session-panel]:not(
+    :has(
+      [data-session-panel-section]:not(
+        [data-session-panel-section='environment']
+      )
+    )
+  ) {
+    display: none;
+  }
+  [data-conversation-content]:not(
+    :has(
+      [data-session-panel-section]:not(
+        [data-session-panel-section='environment']
+      )
+    )
+  ) {
+    --dsh-chat-end-reserve: 0px;
+  }
+}
+
+/* RC.4 renders the context meter directly inside the native InputBar. */
+.allrice-account-workbench-content
+  [data-conversation-session]
+  button[aria-haspopup='dialog']:is(
+    [aria-label^='上下文已用 '],
+    [aria-label$=' of context used']
+  ) {
+  display: none;
+}
+
 @media (width < 768px) {
   /* Use the hero's existing bottom clearance for the 28px button and its border. */
   .allrice-account-workbench

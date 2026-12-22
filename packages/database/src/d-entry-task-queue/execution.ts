@@ -200,9 +200,13 @@ export function createExecutionMethods(
         to === 'cancelled' &&
         (previous.source !== 'delegation' ||
           previous.input.teamReturnToLead === true ||
-          previous.native_operation !== 'dispatch' ||
+          (previous.native_operation !== 'dispatch' &&
+            previous.native_operation !== 'resume') ||
           previous.native_attempt_id == null ||
-          previous.input.nativeDispatchScopeId !== previous.native_attempt_id ||
+          !UuidSchema.safeParse(previous.input.nativeDispatchScopeId).success ||
+          (previous.native_operation === 'dispatch' &&
+            previous.input.nativeDispatchScopeId !==
+              previous.native_attempt_id) ||
           previous.native_message_id == null ||
           previous.native_cursor == null ||
           previous.native_receipt_id !== previous.native_message_id ||
@@ -686,17 +690,18 @@ export function createExecutionMethods(
       outcome: DEntryTaskTerminalOutcome,
       receiptId: string,
       acceptance?: DEntryTaskNativeAcceptance,
-      terminalTurn?: number,
+      terminalTurn?: number | null,
       onDeferred?: (stage: TerminalDeferred) => void,
     ) {
       if (
-        terminalTurn !== undefined &&
+        terminalTurn != null &&
         (!acceptance || !Number.isSafeInteger(terminalTurn) || terminalTurn < 0)
       )
         throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
       if (
-        outcome === 'cancelled' &&
-        (!acceptance || terminalTurn === undefined)
+        (outcome === 'cancelled' &&
+          (!acceptance || terminalTurn === undefined)) ||
+        (terminalTurn === null && outcome !== 'cancelled')
       )
         throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
       if (!ticket.attempt || !receiptId || receiptId.length > 256)

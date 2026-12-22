@@ -229,6 +229,7 @@ it('keeps the installed sidebar frame free of panel action spacing and danger st
       AbortSignal,
       document: {
         documentElement: {
+          hasAttribute: () => false,
           classList: {
             add: (name: string) => profileClasses.add(name),
             remove: (name: string) => profileClasses.delete(name),

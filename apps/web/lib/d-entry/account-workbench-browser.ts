@@ -1659,25 +1659,30 @@ export function createAccountWorkbenchBrowser(
     );
   }
 
+  function draftAddress({
+    workspaceId,
+    employeeInstanceId,
+  }: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>) {
+    const url = new URL(location.href);
+    url.search = new URLSearchParams({
+      workspaceId,
+      employeeInstanceId,
+      mode: 'draft',
+    }).toString();
+    return url;
+  }
+
   function rememberDraftAddress(root: AccountWorkbenchRoot) {
     if (signal.aborted || hostRoot !== root || pendingAddress?.root !== root)
       return;
-    const { workspaceId, employeeInstanceId } = root.target;
-    const url = new URL(location.href);
+    const url = draftAddress(root.target);
     if (url.pathname !== '/chatflow/4.0/account') return;
-    url.search = new URLSearchParams({
-      mode: 'draft',
-      workspaceId,
-      employeeInstanceId,
-    }).toString();
-    if (url.href !== location.href) {
-      history.pushState(history.state, '', url);
-      pendingAddress = {
-        ...pendingAddress,
-        replace: true,
-        expectedHref: url.href,
-      };
-    }
+    if (url.href !== location.href) history.pushState(history.state, '', url);
+    pendingAddress = {
+      ...pendingAddress,
+      replace: true,
+      expectedHref: url.href,
+    };
   }
 
   function openedThreadKey(target: DEntrySelectionInput) {
@@ -3815,7 +3820,8 @@ export function createAccountWorkbenchBrowser(
     return true;
   }
 
-  let readStopBoundary: ((sessionId: string) => number | undefined) | undefined;
+  let readStopBoundary:
+    ((sessionId: string) => number | null | undefined) | undefined;
   const confirmedTitles = new WeakMap<
     AccountWorkbenchRoot,
     { title: string; priorTitle?: string; revision: number; agreed: boolean }
@@ -4478,6 +4484,23 @@ export function createAccountWorkbenchBrowser(
       }
     },
     onSelectionStarted,
+    onDraftOpened({ workspaceId, employeeInstanceId }, replace) {
+      if (
+        signal.aborted ||
+        !directory.isWorkspace({ workspaceId, employeeInstanceId })
+      )
+        return;
+      // Keep the last confirmed Host root available for background follow and
+      // prevent a late address publication from replacing the local draft.
+      pendingAddress = undefined;
+      initialRestoration = false;
+      const url = draftAddress({ workspaceId, employeeInstanceId });
+      if (url.href === location.href) return;
+      const state = { ...history.state };
+      delete state.allriceOpenedThread;
+      if (replace) history.replaceState(state, '', url);
+      else history.pushState(state, '', url);
+    },
     onSelectionFocused: focusSelection,
     onSelectionRestored(selection, expectedHref) {
       signal.throwIfAborted();

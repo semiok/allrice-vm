@@ -89,6 +89,10 @@ type EmployeeScope = Omit<EmployeePluginScope, 'threadId'> & {
   loginSessionId: string;
 };
 type PluginStatus = 'enabled' | 'absent' | 'failed';
+type TeamDraft = {
+  signal: AbortSignal;
+  insert(text: string): boolean;
+};
 function directoryKey(scope: EmployeeScope, plugin: Plugin) {
   return [
     scope.loginSessionId,
@@ -213,6 +217,9 @@ export function bindEmployeeDetailPlugins(
   >,
   lifetime: AbortSignal,
   brandEnabled: boolean,
+  openTeamDraft?: (
+    target: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
+  ) => TeamDraft | undefined,
 ) {
   const plugins = brandEnabled ? [brand, team] : [team];
   const queryDocument = ctx.get('allriceWorkbenchQueries')?.document;
@@ -500,6 +507,7 @@ export function bindEmployeeDetailPlugins(
       selection.getSnapshot,
     );
     const [teamRoot, setTeamRoot] = useState<EmployeeAccountActiveRoot>();
+    const [teamDraft, setTeamDraft] = useState<TeamDraft>();
     const teamOpener = useRef<HTMLButtonElement>(null);
     const [working, setWorking] = useState(false);
     const [error, setError] = useState('');
@@ -611,11 +619,12 @@ export function bindEmployeeDetailPlugins(
     const failed = plugins.some(({ id }) => directory[id] === 'failed');
     const ownsTeam =
       !!teamRoot && selected === teamRoot && !teamRoot.signal.aborted;
-    const canShowTeam = ownsTeam;
+    const canShowTeam = ownsTeam || (teamDraft && !teamDraft.signal.aborted);
     const closeTeam = useCallback((message = '') => {
       guide.current?.abort();
       guide.current = undefined;
       setTeamRoot(undefined);
+      setTeamDraft(undefined);
       setWorking(false);
       setError(message);
     }, []);
@@ -623,6 +632,13 @@ export function bindEmployeeDetailPlugins(
       if (!teamRoot) return;
       if (!ownsTeam) closeTeam();
     }, [teamRoot, ownsTeam, closeTeam]);
+    useEffect(() => {
+      if (!teamDraft) return;
+      const closed = () => closeTeam();
+      if (teamDraft.signal.aborted) return closed();
+      teamDraft.signal.addEventListener('abort', closed, { once: true });
+      return () => teamDraft.signal.removeEventListener('abort', closed);
+    }, [teamDraft, closeTeam]);
 
     async function open(plugin: Plugin, trigger: HTMLButtonElement) {
       if (
@@ -652,6 +668,15 @@ export function bindEmployeeDetailPlugins(
           ) => Promise<EmployeeAccountActiveRoot | null> | void)
         | undefined;
       try {
+        if (plugin.id === team.id) {
+          const draft = openTeamDraft?.({ workspaceId, employeeInstanceId });
+          if (draft) {
+            guide.current = new AbortController();
+            teamOpener.current = trigger;
+            setTeamDraft(draft);
+            return;
+          }
+        }
         const carrier =
           plugin.id === brand.id
             ? ctx.get('allriceEmployeePluginCarrier')
@@ -806,6 +831,11 @@ export function bindEmployeeDetailPlugins(
     }
 
     async function insertTeamExample() {
+      if (teamDraft && !working && guide.current && !teamDraft.signal.aborted) {
+        if (teamDraft.insert(teamExample)) onOpened();
+        else setError('暂时无法填入示例，请回到对话后重试。');
+        return;
+      }
       if (!teamRoot || working || !guide.current) return;
       const owns = teamRoot;
       const id = owns.root.target.nativeSessionId as InputDock['sessionId'];

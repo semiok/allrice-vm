@@ -1039,10 +1039,15 @@ export async function apply(ctx: Context, config: Configuration) {
   ctx.on(
     'agent/created',
     async ({ agent, signal }) => {
+      const requiresOrdinaryLease = (
+        message: Agent['inbox']['nextTurn'][number],
+      ) =>
+        retainedHumanPrompt(message) &&
+        !delegationFence.pendingInput(agent, message);
       if (
         agent.session.header.parentSession === undefined &&
-        (agent.inbox.nextTurn.some(retainedHumanPrompt) ||
-          agent.inbox.nextStep.some(retainedHumanPrompt))
+        (agent.inbox.nextTurn.some(requiresOrdinaryLease) ||
+          agent.inbox.nextStep.some(requiresOrdinaryLease))
       ) {
         // A retained Team return can legitimately have a blocked lease.
         await prepareAccountTeamTools(
@@ -1054,6 +1059,11 @@ export async function apply(ctx: Context, config: Configuration) {
       }
       return undefined;
     },
+    { global: true },
+  );
+  ctx.on(
+    'agent/error',
+    ({ agent, turn }) => delegationFence.failClaim(agent, turn),
     { global: true },
   );
   if (turnContext)
@@ -1210,6 +1220,8 @@ export async function apply(ctx: Context, config: Configuration) {
     subagents: subagentAuthority,
     readToolLease: (agent, kind) =>
       delegationFence.blocks(agent) ? undefined : toolLeases.read(agent, kind),
+    prepareOrdinaryInput: (agent, message) =>
+      !delegationFence.pendingInput(agent, message),
     waitForToolLease: async (agent, signal) => {
       if (!delegationFence.blocks(agent)) {
         // A completed Team Return can leave its blocked frame in flight.
@@ -1641,32 +1653,40 @@ export async function apply(ctx: Context, config: Configuration) {
       const retained = await pendingResume(args, signal);
       if (retained?.checkpointId !== args.checkpointId)
         throw Error('D_ENTRY_ACCOUNT_NATIVE_RESUME_UNCONFIRMED');
-      // Resolving the original cold Agent restores its actual inbox. rc.2
-      // exposes no wake-only method and refuses steer while it is idle.
-      const result = await ctx.sessionController.resolveAgent(
-        args.nativeSessionId as SessionId,
-      );
-      if ('error' in result) throw result.error;
-      const { agent } = result;
-      const proof = await pendingResume(args, signal);
-      assertNativeEmployeeAgent(ctx, agent, args.binding);
-      if (!proof || proof.checkpointId !== args.checkpointId)
-        throw Error('D_ENTRY_ACCOUNT_NATIVE_RESUME_UNCONFIRMED');
-      if (args.delegated === true)
-        delegationFence.recover(
-          agent.id,
-          proof.message.id,
-          teamReturnProof.optional().parse(args.teamReturn),
+      let unstage =
+        args.delegated === true
+          ? delegationFence.recover(
+              args.nativeSessionId,
+              retained.message.id,
+              teamReturnProof.optional().parse(args.teamReturn),
+            )
+          : undefined;
+      try {
+        // Resolving the original cold Agent restores its actual inbox.
+        const result = await ctx.sessionController.resolveAgent(
+          args.nativeSessionId as SessionId,
         );
-      else if (retainedHumanPrompt(proof.message))
-        await prepareAccountTeamTools(toolLeases, agent, signal);
-      const messageId = await activatePendingAccountRecovery(
-        agent,
-        proof.message,
-        () => ctx.sessions.flush(agent.session),
-        signal,
-      );
-      return { messageId, cursor: args.cursor };
+        if ('error' in result) throw result.error;
+        const { agent } = result;
+        const proof = await pendingResume(args, signal);
+        assertNativeEmployeeAgent(ctx, agent, args.binding);
+        if (!proof || proof.checkpointId !== args.checkpointId)
+          throw Error('D_ENTRY_ACCOUNT_NATIVE_RESUME_UNCONFIRMED');
+        if (args.delegated !== true && retainedHumanPrompt(proof.message))
+          await prepareAccountTeamTools(toolLeases, agent, signal);
+        const messageId = await activatePendingAccountRecovery(
+          agent,
+          proof.message,
+          () => ctx.sessions.flush(agent.session),
+          signal,
+          () => {
+            unstage = undefined;
+          },
+        );
+        return { messageId, cursor: args.cursor };
+      } finally {
+        unstage?.();
+      }
     },
     'discard-team-return': async (
       args: Resume & {

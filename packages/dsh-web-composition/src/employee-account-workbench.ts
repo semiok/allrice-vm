@@ -330,7 +330,7 @@ export interface EmployeeAccountWorkbenchPort {
   /** Retire this document on a successful logout of its exact login session. */
   confirmLogout?(expectedSessionId: string): boolean;
   bindStopBoundary?(
-    read: (nativeSessionId: string) => number | undefined,
+    read: (nativeSessionId: string) => number | null | undefined,
   ): () => void;
   /** Read generation of the currently admitted account document. */
   queryReadAuthority?(): AbortSignal;
@@ -396,6 +396,10 @@ export interface EmployeeAccountWorkbenchPort {
   ): void;
   /** The navigation signal ends on commit or on abandonment. */
   onSelectionStarted?(signal: AbortSignal): void;
+  onDraftOpened?(
+    selection: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
+    replace: boolean,
+  ): void;
   /** Synchronize a plugin selection or cancellation without writing history. */
   onSelectionFocused?(
     selection: DEntrySelectionInput,
@@ -492,7 +496,8 @@ export function bindEmployeeAccountWorkbench(
         return employeeControllerKey(workspaceId, employeeInstanceId);
       };
       const offDraftHandoff = port.bindDraftHandoff?.((pending) => {
-        let owner = draft && isVisibleDraft(draft) ? draft : undefined;
+        // A main panel can cover a draft without changing its owner.
+        let owner = draft;
         if (!owner && pending?.threadId) {
           const retained = retainedDrafts.get(
             employeeControllerKey(
@@ -675,9 +680,11 @@ export function bindEmployeeAccountWorkbench(
             ? undefined
             : request?.creating;
         const creatingThreadId = creating && request?.creatingThreadId;
-        const activeId = creating
-          ? (sessions.find(({ id }) => id === creatingThreadId)?.id ?? '')
-          : expired?.threadId || getSelected()?.root.target.threadId || '';
+        const activeId = draft
+          ? ''
+          : creating
+            ? (sessions.find(({ id }) => id === creatingThreadId)?.id ?? '')
+            : expired?.threadId || getSelected()?.root.target.threadId || '';
         sidebarSnapshot =
           active.aborted ||
           !workspace ||
@@ -858,7 +865,11 @@ export function bindEmployeeAccountWorkbench(
         publish();
       }
 
-      function startDraft(employeeInstanceId: string, prompt?: string) {
+      function startDraft(
+        employeeInstanceId: string,
+        prompt?: string,
+        replace = false,
+      ) {
         const workspace = port.getDirectory()?.workspace;
         const { organizationId, personId } = port.principal;
         if (
@@ -895,12 +906,13 @@ export function bindEmployeeAccountWorkbench(
             !owner.releasePending ||
             getSelected()?.root !== owner.opening
           ) {
+            port.onDraftOpened?.(owner.view.scope, replace);
             native.layout.selectPanel(draftPanel);
             owner.view.focus();
           }
           publish();
           void reconcileDraft(owner);
-          return;
+          return owner;
         }
         suspendDraft();
         request?.controller.abort();
@@ -932,13 +944,14 @@ export function bindEmployeeAccountWorkbench(
           once: true,
           signal: stop.signal,
         });
+        port.onDraftOpened?.(view.scope, replace);
         native.layout.selectPanel(draftPanel);
         publish();
         void loadDraftModels(next);
         const handoff = port.consumeDraftHandoff?.(view.scope, signal);
         if (!handoff) {
           void recoverDraftReceipt(next);
-          return;
+          return next;
         }
         view.patch({ restoring: true });
         void handoff
@@ -969,6 +982,7 @@ export function bindEmployeeAccountWorkbench(
             view.patch({ restoring: false });
             void recoverDraftReceipt(next);
           });
+        return next;
       }
 
       function isVisibleDraft(owner: DraftOwner) {
@@ -977,6 +991,7 @@ export function bindEmployeeAccountWorkbench(
           draft === owner &&
           (panel === draftPanel ||
             (panel === null &&
+              owner.releasePending !== undefined &&
               owner.opening !== undefined &&
               getSelected()?.root === owner.opening))
         );
@@ -1106,7 +1121,9 @@ export function bindEmployeeAccountWorkbench(
           employeeInstanceId,
           'draft-model-catalog',
         );
-        if (fresh) catalog.clearResourceData('models');
+        // Clearing data leaves the in-flight query attached to its old key.
+        // Rotate the key so a refresh cannot join a read that may no longer commit.
+        if (fresh) catalog.evictResource('models');
         view.patch({
           modelsLoading: true,
           ...(changedAccount && { models: [], currentModel: undefined }),
@@ -1118,6 +1135,7 @@ export function bindEmployeeAccountWorkbench(
             staleTime: 1_500,
             async read(active) {
               const value = await lookup(target, active);
+              active.throwIfAborted();
               if (!value) catalog.clearResourceData('models');
               return value ?? { options: [], current: null };
             },
@@ -1432,7 +1450,12 @@ export function bindEmployeeAccountWorkbench(
                   : 'retry-create'
                 : 'create',
           });
-          if (draft === owner) {
+          if (
+            draft === owner &&
+            (native.layout.panelInfo.getSnapshot().activePanelId === null ||
+              native.layout.panelInfo.getSnapshot().activePanelId ===
+                draftPanel)
+          ) {
             owner.revealing = true;
             try {
               native.layout.selectPanel(draftPanel);
@@ -3202,19 +3225,24 @@ export function bindEmployeeAccountWorkbench(
       const offPanel = native.layout.panelInfo.subscribe(() => {
         const panel = native.layout.panelInfo.getSnapshot().activePanelId;
         const owner = draft;
-        if (owner && panel !== draftPanel) {
-          if (panel !== null) suspendDraft();
-          // The sidebar closes the current panel synchronously before it calls
-          // the owner's plus action. Give that same gesture a chance to reuse it.
-          else if (!owner.revealing)
-            queueMicrotask(() => {
-              if (
-                draft === owner &&
-                native.layout.panelInfo.getSnapshot().activePanelId !==
-                  draftPanel
-              )
-                suspendDraft();
-            });
+        if (
+          owner &&
+          panel === null &&
+          !owner.revealing &&
+          !isVisibleDraft(owner)
+        ) {
+          // A panel's return action selects the chat surface. Explicit thread
+          // navigation retires the draft before selecting its native Session.
+          queueMicrotask(() => {
+            if (
+              draft === owner &&
+              !owner.view.signal.aborted &&
+              !owner.revealing &&
+              !isVisibleDraft(owner) &&
+              native.layout.panelInfo.getSnapshot().activePanelId === null
+            )
+              native.layout.selectPanel(draftPanel);
+          });
         }
         if (
           !active.aborted &&
@@ -3308,6 +3336,33 @@ export function bindEmployeeAccountWorkbench(
             pluginNavigation.selectPluginEmployee,
             active,
             Boolean(port.brandMediaReadAuthority),
+            ({ workspaceId, employeeInstanceId }) => {
+              const sidebar = sidebarSnapshot?.tree;
+              if (
+                sidebar?.workspace.workspaceId !== workspaceId ||
+                sidebar.sessions.some(
+                  (thread) => sessionEmployeeKey(thread) === employeeInstanceId,
+                )
+              )
+                return;
+              const owner = startDraft(employeeInstanceId);
+              if (!owner) return;
+              return {
+                signal: owner.view.signal,
+                insert(text) {
+                  if (
+                    draft !== owner ||
+                    owner.view.signal.aborted ||
+                    owner.view.snapshot().busy ||
+                    owner.view.snapshot().restoring ||
+                    owner.receivedCreation
+                  )
+                    return false;
+                  startDraft(employeeInstanceId, text);
+                  return true;
+                },
+              };
+            },
           ),
         }),
       });
@@ -3443,6 +3498,7 @@ export function bindEmployeeAccountWorkbench(
                     (event.type === 'turn/start' || event.type === 'turn/end'),
                 )?.event;
               if (boundary?.type === 'turn/start') return boundary.seq;
+              if (view.root.target.nativeSessionId !== id) return null;
             }),
           );
         taskQueue = bindEmployeeAccountTaskQueue(
@@ -3508,7 +3564,7 @@ export function bindEmployeeAccountWorkbench(
             if (!result.success) return;
             if ('threadId' in result.data)
               select(result.data, false, 'history');
-            else startDraft(result.data.employeeInstanceId);
+            else startDraft(result.data.employeeInstanceId, undefined, true);
           },
           { signal: active },
         );
@@ -3520,7 +3576,7 @@ export function bindEmployeeAccountWorkbench(
       queueMicrotask(() => {
         if (request || draft) return;
         if ('threadId' in port.initial) select(port.initial, false, 'initial');
-        else startDraft(port.initial.employeeInstanceId);
+        else startDraft(port.initial.employeeInstanceId, undefined, true);
       });
       const clear = () => {
         offDirectory();

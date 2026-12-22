@@ -24,6 +24,32 @@ exports.apply = function apply(ctx) {
       Hidden,
     ),
   );
+  if (
+    globalThis.document?.documentElement.hasAttribute(
+      'data-allrice-account-workbench',
+    )
+  ) {
+    const section = 'conversation.session.panel.section';
+    ctx.slots.inject(section, () =>
+      ctx.slots.register(
+        {
+          name: section,
+          id: 'environment',
+          label: 'Environment',
+          priority: -100,
+        },
+        Hidden,
+      ),
+    );
+    const dock = 'conversation.composer.dock';
+    ctx.slots.inject(dock, () => [
+      ctx.slots.register(
+        { name: dock, id: 'activity', priority: -100 },
+        Hidden,
+      ),
+      ctx.slots.register({ name: dock, id: 'usage', priority: -100 }, Hidden),
+    ]);
+  }
   // Existing packages/ui/src/tokens.css text colors. Dark mode follows the
   // native static palette, avoiding an alias referencing its own override.
   ctx.effect(

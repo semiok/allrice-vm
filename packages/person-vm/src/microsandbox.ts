@@ -2111,6 +2111,16 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       (paths.upgrade === 'complete' && state === 'absent')
     )
       await this.assertRetainedState(binding, paths, state, signal);
+    const name = this.name(binding);
+    let inspection: unknown;
+    const inspect = async () =>
+      (inspection = JSON.parse(
+        await this.command(
+          binding,
+          ['inspect', name, '--format', 'json'],
+          signal,
+        ),
+      ));
     // Account employee enrollment lives in the running Host. Verify the
     // VM's unchanged physical ports using its original private receipt.
     const receipt = options?.runningAccount
@@ -2124,6 +2134,33 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
             state === 'absent' && paths.upgrade === 'pending'
               ? 'stopped'
               : state,
+          ...(state === 'stopped' && {
+            stoppedSandbox: {
+              name,
+              inspect,
+              rebind: async (removals, additions) => {
+                await this.command(
+                  binding,
+                  [
+                    'modify',
+                    name,
+                    ...removals.flatMap((hostPort) => [
+                      '--port-rm',
+                      `127.0.0.1:${hostPort}/tcp`,
+                    ]),
+                    ...additions.flatMap(({ hostPort, guestPort }) => [
+                      '-p',
+                      `127.0.0.1:${hostPort}:${guestPort}`,
+                    ]),
+                    '--next-start',
+                    '--format',
+                    'json',
+                  ],
+                  signal,
+                );
+              },
+            },
+          }),
           signal,
         });
     if (
@@ -2136,16 +2173,9 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       return receipt;
     }
     if (state !== 'absent') {
-      const inspection: unknown = JSON.parse(
-        await this.command(
-          binding,
-          ['inspect', this.name(binding), '--format', 'json'],
-          signal,
-        ),
-      );
       assertWebEndpointInspection(
-        inspection,
-        this.name(binding),
+        inspection ?? (await inspect()),
+        name,
         receipt,
         state === 'running',
       );

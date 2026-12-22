@@ -50,24 +50,44 @@ export function createAccountDelegationToolFence() {
     { turn: number; notice: UserMessage; teamReturn?: TeamHistoryReturnProof }
   >();
 
+  function pendingInput(agent: Agent, message: UserMessage) {
+    const dispatch = pending.get(agent.id);
+    return dispatch &&
+      ('messageId' in dispatch
+        ? message.id === dispatch.messageId
+        : matchesNativeRequest(message.source, dispatch))
+      ? dispatch
+      : undefined;
+  }
+
   function take(
     agent: Agent,
     message: UserMessage,
     action: 'claim' | 'discard',
   ) {
-    const dispatch = pending.get(agent.id);
+    const dispatch = pendingInput(agent, message);
     if (!dispatch) return;
     // Native recovery first removes, then reinserts the exact retained message.
-    const matches =
-      'messageId' in dispatch
-        ? action === 'claim' && message.id === dispatch.messageId
-        : matchesNativeRequest(message.source, dispatch);
-    if (!matches) return;
+    if ('messageId' in dispatch && action !== 'claim') return;
     pending.delete(agent.id);
     return dispatch;
   }
 
   return {
+    pendingInput(agent: Agent, message: UserMessage) {
+      return pendingInput(agent, message) !== undefined;
+    },
+    failClaim(agent: Agent, turn: number) {
+      const current = delegatedTurns.get(agent);
+      if (current?.turn !== turn) return;
+      // RC.4 can return a failed claim to the native inbox before agent/error.
+      // Retire this exact input so a later wake cannot execute it again.
+      if (
+        agent.inbox.nextTurn.some(({ id }) => id === current.notice.id) ||
+        agent.inbox.nextStep.some(({ id }) => id === current.notice.id)
+      )
+        agent.inbox.remove(current.notice.id);
+    },
     prepare(
       id: string,
       scopeId: string,
@@ -81,7 +101,11 @@ export function createAccountDelegationToolFence() {
       messageId: string,
       teamReturn?: TeamHistoryReturnProof,
     ) {
-      pending.set(id, { messageId, teamReturn });
+      const recovery = { messageId, teamReturn };
+      pending.set(id, recovery);
+      return () => {
+        if (pending.get(id) === recovery) pending.delete(id);
+      };
     },
     claimed(agent: Agent, message: UserMessage, turn: number) {
       const delegated = take(agent, message, 'claim');

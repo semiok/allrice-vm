@@ -236,6 +236,7 @@ export async function startInstalledProfile(
   options: {
     mobileHistory?: boolean;
     managedDeliveryPaths?: boolean;
+    redactedHistory?: boolean;
     fixtureGlobals?: Record<string, unknown>;
     referenceOnly?: boolean;
     historicalInstallation?: string;
@@ -379,6 +380,7 @@ export async function startInstalledProfile(
       root,
       options.mobileHistory,
       options.managedDeliveryPaths,
+      options.redactedHistory,
     );
     const fixture = join(root, 'fixture-plugin');
     await mkdir(fixture);

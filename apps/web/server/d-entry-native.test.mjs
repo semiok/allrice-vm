@@ -227,6 +227,16 @@ function mixedModelHistory() {
   }));
   return {
     records,
+    unavailable: {
+      type: 'event',
+      event: {
+        type: 'plugin:allrice/history-unavailable',
+        seq: 2,
+        time: 0,
+        ignorable: true,
+        data: {},
+      },
+    },
     disclosure: {
       sourceNativeSessionId: 'fixture-session',
       proofs: [0, 1].map(() => ({
@@ -243,7 +253,7 @@ function mixedModelHistory() {
 
 it('filters the buffered native HTTP history at the last synchronous write', async () => {
   const f = await fixture();
-  const { records, disclosure } = mixedModelHistory();
+  const { records, disclosure, unavailable } = mixedModelHistory();
   const { organizationId, workspaceId, personId } = f.worker.identity;
   const entered = deferred();
   const release = deferred();
@@ -295,13 +305,7 @@ it('filters the buffered native HTTP history at the last synchronous write', asy
   expect(restored).not.toContain('withdrawn Team derivative');
   expect(JSON.parse(restored).result.value).toEqual({
     hasMore: true,
-    records: [
-      records[0],
-      records[1],
-      expect.objectContaining({
-        event: expect.objectContaining({ seq: 2, ignorable: true, data: null }),
-      }),
-    ],
+    records: [records[0], records[1], unavailable],
   });
 });
 
@@ -357,7 +361,7 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
     }),
   );
   await claimed;
-  const { records, disclosure } = mixedModelHistory();
+  const { records, disclosure, unavailable } = mixedModelHistory();
   f.publishAccount.mockImplementationOnce(
     async (scope, _token, active, write) => {
       expect(scope.modelDisclosure).toEqual(disclosure);
@@ -407,17 +411,7 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
     value: {
       type: 'snapshot',
       cursor: 2,
-      records: [
-        records[0],
-        records[1],
-        expect.objectContaining({
-          event: expect.objectContaining({
-            seq: 2,
-            ignorable: true,
-            data: null,
-          }),
-        }),
-      ],
+      records: [records[0], records[1], unavailable],
     },
   });
   const controlDisclosure = {

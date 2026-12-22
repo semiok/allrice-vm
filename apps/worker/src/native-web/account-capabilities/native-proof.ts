@@ -42,7 +42,7 @@ type Facts = Readonly<{
   cursor: number;
   observedCursor: number;
   terminal: DEntryTaskTerminalOutcome | null;
-  terminalTurn?: number;
+  terminalTurn?: number | null;
   coldReminder?: true;
   interruptedSteers?: InterruptedSteerReceipt[];
 }>;
@@ -97,7 +97,7 @@ export type NativeDelegationInboxLookup = Readonly<
 > &
   Readonly<{ teamReturn?: true }>;
 
-function nativeRequestScope(source: UserMessage['source']) {
+function nativeRequestScope(source: UserMessage['source'] | undefined) {
   return source?.kind === 'user' &&
     'rpcId' in source &&
     source.principal?.kind === 'allrice-d-entry' &&
@@ -248,7 +248,19 @@ function failedClaimedTurn(
     if (event.type === 'turn/end' && event.data.turn === turn) {
       if (claimed === turn) {
         const reason = event.data.reason.kind;
-        const managedBeforeStep = prompt?.managed && !stepped;
+        if (!prompt) {
+          // RC.4 can return the claimed message before emitting the terminal.
+          // A returned input still owns its original acceptance and may run.
+          if (
+            reason !== 'interrupted' &&
+            !inbox['next-turn'].includes(messageId) &&
+            !inbox['next-step'].includes(messageId)
+          )
+            return turn;
+          turn = undefined;
+          continue;
+        }
+        const managedBeforeStep = prompt.managed && !stepped;
         const discardedClaim =
           reason === 'aborted' &&
           !inbox['next-turn'].includes(messageId) &&
@@ -259,12 +271,10 @@ function failedClaimedTurn(
               later.type === 'agent/inbox/spliced' &&
               later.data.inserted.some(({ id }) => id === messageId),
           );
-        const failed = !prompt
-          ? reason !== 'completed' && reason !== 'interrupted'
-          : claims === 1 &&
-            (((compactedBeforeStep || managedBeforeStep) && discardedClaim) ||
-              ((compactedBeforeStep || managedBeforeStep) &&
-                (reason === 'error' || reason === 'blocked')));
+        const failed =
+          claims === 1 &&
+          (compactedBeforeStep || managedBeforeStep) &&
+          (discardedClaim || reason === 'error' || reason === 'blocked');
         return failed ? turn : undefined;
       }
       turn = undefined;
@@ -300,6 +310,32 @@ function failedClaimedTurn(
         claimed = turn;
     }
   }
+}
+
+/** Confirm that this cancellation removed a pending occurrence. Recovery can
+ * move that same input in the native inbox before the user stops it. */
+function confirmsPendingMemberStop(
+  events: NativeInboxInspection['events'],
+  marker: number,
+  messageId: string,
+) {
+  const inbox: string[] = [];
+  let cancelled = false;
+  for (const event of events) {
+    if (
+      event.type !== 'agent/inbox/spliced' ||
+      event.data.target !== 'next-turn'
+    )
+      continue;
+    const { start, removedCount = 0, inserted, outcome } = event.data;
+    if (start < 0 || start + removedCount > inbox.length) return false;
+    const ids: string[] = inserted.map(({ id }) => id);
+    const removed = inbox.splice(start, removedCount, ...ids);
+    if (ids.includes(messageId)) cancelled = false;
+    else if (event.seq > marker && removed.includes(messageId))
+      cancelled = outcome === 'canceled';
+  }
+  return cancelled;
 }
 
 export function nativeInboxFacts(
@@ -368,7 +404,46 @@ export function nativeInboxFacts(
   const accepted = insertion ?? input;
   if (!accepted) return null;
   let terminal: Facts['terminal'] = null;
-  let terminalTurn: number | undefined;
+  let terminalTurn: number | null | undefined;
+  const memberAttempt =
+    wanted.source === 'delegation' &&
+    wanted.teamReturn !== true &&
+    wanted.settlement?.cursor === accepted.seq
+      ? wanted.settlement.dispatchScopeId
+      : undefined;
+  const acceptedSource =
+    insertion?.type === 'agent/inbox/spliced'
+      ? insertion.data.inserted.find(matchesInput)?.source
+      : input?.type === 'user/message'
+        ? input.data.source
+        : undefined;
+  const memberCancellation = (
+    turnStart: number | null,
+    after: number,
+    before: number,
+  ) =>
+    memberAttempt !== undefined &&
+    nativeRequestScope(acceptedSource) === memberAttempt &&
+    events.find((event) => {
+      if (event.seq <= after || event.seq >= before) return false;
+      const {
+        type,
+        ignorable,
+        data,
+      }: { type: string; ignorable?: true; data: unknown } = event;
+      return (
+        type === dEntryMemberCancelRecord &&
+        ignorable === true &&
+        data !== null &&
+        typeof data === 'object' &&
+        'attemptId' in data &&
+        data.attemptId === memberAttempt &&
+        'messageId' in data &&
+        data.messageId === messageId &&
+        'turnStart' in data &&
+        data.turnStart === turnStart
+      );
+    });
   if (input?.type === 'user/message') {
     const start = events.findLast(
       (event) =>
@@ -389,46 +464,17 @@ export function nativeInboxFacts(
     ) {
       const reason = ended.data.reason;
       terminal = reason.kind === 'completed' ? 'succeeded' : 'failed';
-      const memberAttempt = wanted.settlement?.dispatchScopeId;
       if (
-        wanted.source === 'delegation' &&
-        wanted.teamReturn !== true &&
-        memberAttempt !== undefined &&
-        wanted.settlement?.cursor === accepted.seq &&
-        nativeRequestScope(input.data.source) === memberAttempt &&
         reason.kind === 'aborted' &&
         reason.reason.kind === 'user' &&
-        events.some((event) => {
-          if (event.seq <= input.seq || event.seq >= ended.seq) return false;
-          const {
-            type,
-            ignorable,
-            data,
-          }: {
-            type: string;
-            ignorable?: true;
-            data: unknown;
-          } = event;
-          if (type !== dEntryMemberCancelRecord || ignorable !== true)
-            return false;
-          return (
-            data !== null &&
-            typeof data === 'object' &&
-            'attemptId' in data &&
-            data.attemptId === memberAttempt &&
-            'messageId' in data &&
-            data.messageId === input.data.id &&
-            'turnStart' in data &&
-            data.turnStart === start.seq
-          );
-        })
+        memberCancellation(start.seq, input.seq, ended.seq)
       )
         terminal = 'cancelled';
       if (wanted.terminalDetails) terminalTurn = ended.data.turn;
     }
   } else if (messageId) {
     let failedTurn: number | undefined;
-    if (wanted.source === 'delegation' && wanted.teamReturn === true)
+    if (wanted.source === 'delegation')
       failedTurn = failedClaimedTurn(events, messageId);
     else if (
       wanted.source === 'prompt' &&
@@ -448,8 +494,30 @@ export function nativeInboxFacts(
             source.principal.managedTurn === 2,
         });
     }
-    if (failedTurn !== undefined) {
+    const pendingStop = memberCancellation(null, accepted.seq, Infinity);
+    if (
+      pendingStop &&
+      confirmsPendingMemberStop(events, pendingStop.seq, messageId)
+    ) {
+      terminal = 'cancelled';
+      if (wanted.terminalDetails) terminalTurn = null;
+    } else if (failedTurn !== undefined) {
       terminal = 'failed';
+      const start = events.find(
+        (event) =>
+          event.type === 'turn/start' && event.data.turn === failedTurn,
+      );
+      const end = events.find(
+        (event) => event.type === 'turn/end' && event.data.turn === failedTurn,
+      );
+      if (
+        start &&
+        end?.type === 'turn/end' &&
+        end.data.reason.kind === 'aborted' &&
+        end.data.reason.reason.kind === 'user' &&
+        memberCancellation(start.seq, start.seq, end.seq)
+      )
+        terminal = 'cancelled';
       if (wanted.terminalDetails) terminalTurn = failedTurn;
     }
   }
@@ -500,7 +568,7 @@ function terminalReminderIds(
     )
   )
     return new Map();
-  return remindersAfterInput(events, input.seq, fact.terminalTurn);
+  return remindersAfterInput(events, input.seq, fact.terminalTurn ?? undefined);
 }
 
 function remindersAfterInput(
@@ -958,7 +1026,7 @@ export async function readAccountNativeInbox(
     !settlement ||
     args.messageId !== facts.messageId ||
     settlement.cursor !== facts.cursor ||
-    facts.terminalTurn === undefined
+    facts.terminalTurn == null
   )
     return facts;
 
@@ -1142,7 +1210,7 @@ export function nativeDelegationReceipt(
   });
   if (wanted.messageId !== undefined && facts?.cursor !== wanted.cursor)
     return null;
-  claimed ||= wanted.teamReturn === true && facts?.terminal === 'failed';
+  claimed ||= facts?.terminal === 'failed';
   const recoveryCut =
     !claimed &&
     nativeSessionId !== undefined &&

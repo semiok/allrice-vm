@@ -20,6 +20,18 @@ export const accountRpcFailures = new WeakMap<Response, unknown>();
 
 export { accountPresentationMutationArgs };
 
+export const accountLocaleMutationArgs = z.strictObject({
+  ns: z.literal('locale'),
+  ops: z.tuple([
+    z.strictObject({
+      op: z.literal('set'),
+      path: z.tuple([z.literal('preference')]),
+      value: z.string().min(1).max(64),
+    }),
+  ]),
+  expectedRevision: z.int().nonnegative().optional(),
+});
+
 export function joinsAccountPresentationWrite(request: {
   endpoint: string;
   envelope: string;
@@ -37,7 +49,8 @@ export function joinsAccountPresentationWrite(request: {
     );
     return (
       message.method === request.endpoint &&
-      accountPresentationMutationArgs.safeParse(args).success
+      (accountPresentationMutationArgs.safeParse(args).success ||
+        accountLocaleMutationArgs.safeParse(args).success)
     );
   } catch {
     // Invalid writes follow ordinary admission and its existing error path.
@@ -63,7 +76,9 @@ const renameResult = rename.result.create();
 export async function writeAccountPresentation(
   context: RequestContext,
   identity: DEntryIdentity,
-  args: z.infer<typeof accountPresentationMutationArgs>,
+  args: z.infer<
+    typeof accountPresentationMutationArgs | typeof accountLocaleMutationArgs
+  >,
   scope: DEntryPrincipalControlScope,
   scopeId: string,
   signal: AbortSignal,
@@ -73,7 +88,7 @@ export async function writeAccountPresentation(
     {
       workspaceId: identity.workspaceId,
       employeeInstanceId: identity.employeeInstanceId,
-      threadId: identity.threadId,
+      threadId: identity.threadId ?? undefined,
     },
     identity,
     signal,

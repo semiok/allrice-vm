@@ -1,0 +1,15 @@
+--- a/packages/client/ui-sidebar-documentpreview/src/client/zoom/types.ts
++++ b/packages/client/ui-sidebar-documentpreview/src/client/zoom/types.ts
+@@ -12,12 +12,6 @@
+ /** Maximum scale retained by a fixed zoom preference. */
+ export const MAX_FIXED_ZOOM = 4
+
+-/** Scale interval used by the incremental controls. */
+-export const ZOOM_STEP = 0.25
+-
+-/** Fixed scale choices shown in the zoom menu. */
+-export const ZOOM_OPTIONS = [0.25, 0.5, 1, 1.5, 2] as const
+-
+ /** Localized copy consumed by the framework-free zoom controls. */
+ export interface ZoomLabels {
+   readonly controls: string

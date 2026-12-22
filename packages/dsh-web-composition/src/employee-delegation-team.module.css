@@ -175,15 +175,15 @@
 
 .memberNameText,
 .memberText small {
+  min-inline-size: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .roster .memberText .currentTag {
-  flex: 0 999 auto;
-  min-inline-size: 0;
-  overflow: hidden;
+  flex: none;
+  white-space: nowrap;
   padding: 0 4px;
   background: color-mix(
     in srgb,
@@ -195,7 +195,6 @@
     var(--dsw-alias-state-business-primary) 35%,
     var(--dsw-alias-label-primary)
   );
-  text-overflow: ellipsis;
 }
 
 .memberText small,

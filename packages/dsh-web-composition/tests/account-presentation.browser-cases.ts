@@ -21,7 +21,12 @@ export function accountReply(
   ]).then(async ([response]) => {
     expect(response.status()).toBe(200);
     const reply: unknown = await response.json();
-    expect(reply).toMatchObject({ result: { ok: true } });
+    const result = reply as {
+      result?: { error?: { code?: string; message?: string } };
+    };
+    expect(reply, JSON.stringify(result.result?.error)).toMatchObject({
+      result: { ok: true },
+    });
     return reply;
   });
 }
@@ -127,7 +132,7 @@ async function expectAccountLoading(page: Page, theme: 'light' | 'dark') {
     })),
   ).toEqual({
     dark: theme === 'dark',
-    background: theme === 'dark' ? 'rgb(21, 21, 23)' : 'rgb(255, 255, 255)',
+    background: theme === 'dark' ? 'rgb(20, 20, 20)' : 'rgb(255, 255, 255)',
     title: theme === 'dark' ? 'rgb(249, 250, 251)' : 'rgb(15, 17, 21)',
     caption: theme === 'dark' ? 'rgb(207, 211, 214)' : 'rgb(94, 99, 104)',
   });

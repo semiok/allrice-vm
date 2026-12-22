@@ -45,6 +45,7 @@ import {
   hasDEntryAccountSourcesA2Freeze,
   readDEntryAccountModelSelection,
   readDEntryDelegationTeam,
+  requireDEntryAccountStartupIdentity,
   publishDEntryAccountHistoryCatalog,
   saveDEntryAccountModelSelection,
   waitForDEntryAccountRead,
@@ -98,6 +99,7 @@ import { readProductionAccountSchedule } from './production-account-schedules.js
 import type { createProductionStageAAccountControl } from './production-account-control.js';
 import {
   accountRpcFailures,
+  accountLocaleMutationArgs,
   accountPresentationMutationArgs,
   accountPresentationNamespace,
   renameAccountSession,
@@ -179,18 +181,8 @@ const commandCatalogRows = z.array(z.record(z.string(), z.json()));
 const commandCatalogArgs = z.strictObject({
   agentId: z.string().min(1).max(256),
 });
-const localeMutationArgs = z.strictObject({
-  ns: z.literal('locale'),
-  ops: z.tuple([
-    z.strictObject({
-      op: z.literal('set'),
-      path: z.tuple([z.literal('preference')]),
-      value: z.string().min(1).max(64),
-    }),
-  ]),
-  expectedRevision: z.int().nonnegative().optional(),
-});
 const presentationCorrection = {
+  locale: 'Set preference to a locale identifier.',
   'ui-theme': 'Use a supported appearance or typography setting.',
   'ui-chat':
     'Use compact, standard, detailed or verbose for transcriptView, completion or next-input for collapseTiming, or compact or detailed for performanceUsage.',
@@ -292,6 +284,37 @@ export function createProductionAccountCarrier(
     function requireSelection() {
       if (!selection) throw denied();
       return selection;
+    }
+
+    async function draftPrincipal(
+      context: RequestContext,
+      signal: AbortSignal,
+    ) {
+      if (!input.draftEmployeeInstanceId) throw denied();
+      const identity = await requireDEntryAccountStartupIdentity(context, {
+        workspaceId: input.workspaceId,
+        employeeInstanceId: input.draftEmployeeInstanceId,
+        mode: 'draft',
+      });
+      signal.throwIfAborted();
+      return { identity };
+    }
+
+    async function metadataPrincipal(
+      context: RequestContext,
+      signal: AbortSignal,
+      root = selection,
+    ) {
+      if (root) return pin(context, root, signal, true);
+      const facts = await draftPrincipal(context, signal);
+      const { employeeInstanceId, employeeRevision, employeeVersionId } =
+        facts.identity;
+      captureDEntryAccountPublicationSource(() => ({
+        employeeInstanceId,
+        employeeRevision,
+        employeeVersionId,
+      }));
+      return facts;
     }
 
     let goalSelection = new AbortController();
@@ -785,16 +808,21 @@ export function createProductionAccountCarrier(
       const renaming = method === 'session/rename';
       const presentation = renaming
         ? undefined
-        : accountPresentationMutationArgs.safeParse(args);
+        : args.ns === 'locale'
+          ? accountLocaleMutationArgs.safeParse(args)
+          : accountPresentationMutationArgs.safeParse(args);
       if (presentation && !presentation.success) {
-        const ns = accountPresentationNamespace.safeParse(args.ns);
-        if (!ns.success) return;
-        await pin(context, requireSelection(), signal, true);
+        const namespace =
+          args.ns === 'locale'
+            ? 'locale'
+            : accountPresentationNamespace.safeParse(args.ns).data;
+        if (!namespace) return;
+        await metadataPrincipal(context, signal);
         return rpcFailure(
           rpcId,
           new RemoteError(
             'gateway/arguments-invalid',
-            presentationCorrection[ns.data],
+            presentationCorrection[namespace],
             { endpoint: 'settings/mutate', field: 'ops' },
           ),
         );
@@ -803,45 +831,52 @@ export function createProductionAccountCarrier(
         ? await invocation(context, method, payload, 'http', signal)
         : undefined;
       const facts =
-        checked?.resource.proof ??
-        (await pin(context, requireSelection(), signal));
-      return use(context, facts, signal, async (scope, scopeId, active) => {
-        try {
-          const reply = presentation
-            ? await writeAccountPresentation(
-                context,
-                facts.identity,
-                presentation.data,
-                scope,
-                scopeId,
-                active,
-              )
-            : {
-                value: await renameAccountSession(
+        checked?.resource.proof ?? (await metadataPrincipal(context, signal));
+      const carrierChecked =
+        !checked && 'rootNativeSessionId' in facts ? true : undefined;
+      return use(
+        context,
+        facts,
+        signal,
+        async (scope, scopeId, active) => {
+          try {
+            const reply = presentation
+              ? await writeAccountPresentation(
                   context,
-                  native.host,
-                  facts,
-                  args,
+                  facts.identity,
+                  presentation.data,
                   scope,
                   scopeId,
                   active,
-                  native.jobId,
-                  native.history,
-                ),
-                attachments: [],
-              };
-          await native.assertCurrent(context, active);
-          active.throwIfAborted();
-          return encodeResult(rpcId, reply.value, reply.attachments);
-        } catch (error) {
-          active.throwIfAborted();
-          return Response.json({
-            type: 'server-response',
-            rpcId,
-            result: { ok: false, error: pageRemoteFailure(error) },
-          });
-        }
-      });
+                )
+              : {
+                  value: await renameAccountSession(
+                    context,
+                    native.host,
+                    checked!.resource.proof,
+                    args,
+                    scope,
+                    scopeId,
+                    active,
+                    native.jobId,
+                    native.history,
+                  ),
+                  attachments: [],
+                };
+            await native.assertCurrent(context, active);
+            active.throwIfAborted();
+            return encodeResult(rpcId, reply.value, reply.attachments);
+          } catch (error) {
+            active.throwIfAborted();
+            return Response.json({
+              type: 'server-response',
+              rpcId,
+              result: { ok: false, error: pageRemoteFailure(error) },
+            });
+          }
+        },
+        carrierChecked,
+      );
     }
 
     return {
@@ -1713,8 +1748,7 @@ export function createProductionAccountCarrier(
             if (
               !readSession.has(method) &&
               !metadata.has(method) &&
-              method !== 'commands/list' &&
-              method !== 'settings/mutate'
+              method !== 'commands/list'
             )
               throw denied();
             if (method === 'models/catalog') noArgs.parse(payload);
@@ -1734,7 +1768,6 @@ export function createProductionAccountCarrier(
             );
             const selectedRoot = selection;
             const selectedFocus = goalSelection.signal;
-            if (method === 'settings/mutate') localeMutationArgs.parse(args);
             const catalogTarget =
               method === 'commands/list'
                 ? commandCatalogArgs.parse(args).agentId
@@ -1748,12 +1781,14 @@ export function createProductionAccountCarrier(
                 ).proof
               : checked
                 ? checked.resource.proof
-                : await pin(
-                    context,
-                    selectedRoot ?? requireSelection(),
-                    signal,
-                    true,
-                  );
+                : method === 'settings/describe' || method === 'session/list'
+                  ? await metadataPrincipal(context, signal, selectedRoot)
+                  : await pin(
+                      context,
+                      selectedRoot ?? requireSelection(),
+                      signal,
+                      true,
+                    );
             using team = checked?.resource.teamSource
               ? createLinkedAbortSignal([signal, checked.resource.teamSource])
               : undefined;
@@ -2106,7 +2141,9 @@ export function createProductionAccountCarrier(
                   });
                 }
               },
-              checked?.resource.teamSource ? undefined : true,
+              checked?.resource.teamSource || !('rootNativeSessionId' in facts)
+                ? undefined
+                : true,
             );
           })(),
         ),
@@ -2987,10 +3024,13 @@ export function createProductionAccountCarrier(
                   )
                     throw denied();
                   const follow = endpoint === 'session/follow';
-                  // DSH opens these shared streams during shell startup.
-                  // Hold them at the account boundary until an exact Session
-                  // is selected. No native stream or PG connection is held.
-                  if (!selection && !follow)
+                  // DSH starts its connection generation from the first
+                  // native $events frame, before a draft can open a Session.
+                  if (
+                    !selection &&
+                    (endpoint === 'session/control' ||
+                      endpoint === 'workspace/follow')
+                  )
                     await once(firstSelection.signal, 'abort', {
                       signal: child,
                     });
@@ -3046,23 +3086,30 @@ export function createProductionAccountCarrier(
                       ? publishedRoots.values().next().value
                       : undefined;
                   const streamRoot =
-                    checked?.resource.root ??
-                    survivingRoot ??
-                    focused ??
-                    requireSelection();
-                  const facts =
+                    checked?.resource.root ?? survivingRoot ?? focused;
+                  const rootFacts =
                     checked?.resource.proof ??
-                    (await pin(context, streamRoot, child, socket.publication));
+                    (streamRoot &&
+                      (await pin(
+                        context,
+                        streamRoot,
+                        child,
+                        socket.publication,
+                      )));
+                  const facts =
+                    rootFacts ?? (await draftPrincipal(context, child));
                   const teamPublication = checked?.resource.teamPublication;
                   const directSubagentIds = checked?.resource.directSubagentIds;
-                  if (socket.publication)
+                  if (socket.publication && streamRoot && rootFacts)
                     source = teamPublication
                       ? teamPublication.sources
                       : [
                           {
                             ...rootSource(streamRoot),
-                            employeeVersionId: facts.identity.employeeVersionId,
-                            employeeRevision: facts.identity.employeeRevision,
+                            employeeVersionId:
+                              rootFacts.identity.employeeVersionId,
+                            employeeRevision:
+                              rootFacts.identity.employeeRevision,
                             ...(directSubagentIds && { directSubagentIds }),
                           },
                         ];
@@ -3075,6 +3122,7 @@ export function createProductionAccountCarrier(
                   const authority =
                     !socket.publication &&
                     checked &&
+                    rootFacts &&
                     (await openAccountStreamAuthority(
                       facts.identity,
                       context.sessionId,
@@ -3111,10 +3159,10 @@ export function createProductionAccountCarrier(
                                 checked.resource.teamIdentity,
                               ))) ||
                           currentResource.proof.rootBindingRef !==
-                            facts.rootBindingRef ||
+                            rootFacts.rootBindingRef ||
                           !sameDEntryIdentity(
                             currentResource.proof.identity,
-                            facts.identity,
+                            rootFacts.identity,
                           )
                         )
                           throw denied();
@@ -3923,12 +3971,14 @@ export function createProductionAccountCarrier(
                                     : sealed.roots.map(rootSource);
                               if (endpoint === '$events') {
                                 const event = jsonObject.parse(value);
-                                const root = requireSelection();
+                                const root = selection;
                                 const selectedEvent =
+                                  root &&
                                   catalogEventSession(event) ===
-                                  root.nativeSessionId;
+                                    root.nativeSessionId;
                                 await sendEvent(() => {
                                   if (
+                                    root &&
                                     selectedEvent &&
                                     event.event === 'api-session/status'
                                   ) {
@@ -3945,6 +3995,7 @@ export function createProductionAccountCarrier(
                                             liveStatus.started),
                                       };
                                   } else if (
+                                    root &&
                                     selectedEvent &&
                                     (event.event === 'api-session/added' ||
                                       event.event === 'api-session/removed')
@@ -3962,41 +4013,46 @@ export function createProductionAccountCarrier(
                                   deliverChildTerminal = notifyChildTerminal;
                                   // List can finish before this stream opens
                                   // on reconnect. Recover the opening cut here.
-                                  void queueRefresh(async () => {
-                                    const catalog = await scope
-                                      .invokePage(
-                                        {
-                                          kind: 'page',
+                                  if (root)
+                                    void queueRefresh(async () => {
+                                      const catalog = await scope
+                                        .invokePage(
+                                          {
+                                            kind: 'page',
+                                            scopeId,
+                                            endpoint: 'session/list',
+                                            args: { _request: {} },
+                                          },
+                                          delivery,
+                                        )
+                                        .catch((error: unknown) => {
+                                          delivery.throwIfAborted();
+                                          const code =
+                                            remoteErrorOf(error)?.code;
+                                          if (
+                                            code &&
+                                            code !== 'gateway/internal'
+                                          )
+                                            throw error;
+                                          console.warn(
+                                            'Subagent publication opening catalog unavailable',
+                                          );
+                                        });
+                                      if (!catalog) return;
+                                      await queueChildActivity(() =>
+                                        publishSubagentActivity(
+                                          socket,
+                                          context,
+                                          'session/list',
+                                          catalog.value,
+                                          scope,
                                           scopeId,
-                                          endpoint: 'session/list',
-                                          args: { _request: {} },
-                                        },
-                                        delivery,
-                                      )
-                                      .catch((error: unknown) => {
-                                        delivery.throwIfAborted();
-                                        const code = remoteErrorOf(error)?.code;
-                                        if (code && code !== 'gateway/internal')
-                                          throw error;
-                                        console.warn(
-                                          'Subagent publication opening catalog unavailable',
-                                        );
-                                      });
-                                    if (!catalog) return;
-                                    await queueChildActivity(() =>
-                                      publishSubagentActivity(
-                                        socket,
-                                        context,
-                                        'session/list',
-                                        catalog.value,
-                                        scope,
-                                        scopeId,
-                                        streamId,
-                                        delivery,
-                                        'restore-catalog',
-                                      ),
-                                    );
-                                  });
+                                          streamId,
+                                          delivery,
+                                          'restore-catalog',
+                                        ),
+                                      );
+                                    });
                                 }
                               } else {
                                 await send(
@@ -4029,10 +4085,11 @@ export function createProductionAccountCarrier(
                               native.adapter?.accountModelSelection
                             ) {
                               const frame = jsonObject.parse(value);
-                              const id = requireSelection().nativeSessionId;
+                              const id = selection?.nativeSessionId;
                               // rc.2 can reuse the last model projection when
                               // consecutive turns use the same fallback route.
                               if (
+                                id &&
                                 frame.event === 'api-session/status' &&
                                 Array.isArray(frame.args) &&
                                 frame.args[0] === id &&

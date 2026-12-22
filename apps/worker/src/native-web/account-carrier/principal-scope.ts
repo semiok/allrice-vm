@@ -1,6 +1,6 @@
 import { withLinkedAbortSignal } from '@allrice/person-vm';
 import { randomUUID } from 'node:crypto';
-import { type RequestContext } from '@allrice/contracts';
+import { type DEntryIdentity, type RequestContext } from '@allrice/contracts';
 import type {
   DEntryPrincipalControlScope,
   DEntryScopeIssue,
@@ -16,7 +16,9 @@ export function createAccountPrincipalScope(
 ) {
   async function use<T>(
     context: RequestContext,
-    facts: Awaited<ReturnType<AccountSessionReads['pin']>>,
+    facts:
+      | Awaited<ReturnType<AccountSessionReads['pin']>>
+      | { identity: DEntryIdentity },
     signal: AbortSignal,
     run: (
       scope: DEntryPrincipalControlScope,
@@ -35,11 +37,13 @@ export function createAccountPrincipalScope(
       scopeId: randomUUID(),
       access: 'page',
       identity: facts.identity,
-      root: {
-        nativeSessionId: facts.rootNativeSessionId,
-        rootOriginDigest: facts.rootOriginDigest,
-        rootBindingRef: facts.rootBindingRef,
-      },
+      ...('rootNativeSessionId' in facts && {
+        root: {
+          nativeSessionId: facts.rootNativeSessionId,
+          rootOriginDigest: facts.rootOriginDigest,
+          rootBindingRef: facts.rootBindingRef,
+        },
+      }),
     };
     signal.throwIfAborted();
     const activity = native.owner.acquirePrincipal(issue, signal, context);

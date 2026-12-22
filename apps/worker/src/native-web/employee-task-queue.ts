@@ -128,7 +128,7 @@ export type DEntryTaskTerminalReceipt = Witness &
   Readonly<{
     kind: DEntryTaskTerminalOutcome;
     acceptance: DEntryTaskNativeAcceptance;
-    terminalTurn?: number;
+    terminalTurn?: number | null;
   }>;
 type DelegationRecoveryReceipt = Witness &
   DEntryTaskNativeAcceptance &
@@ -583,7 +583,7 @@ export function createEmployeeTaskDispatcher(input: {
     outcome: DEntryTaskTerminalOutcome,
     receiptId: string,
     acceptance?: DEntryTaskNativeAcceptance,
-    terminalTurn?: number,
+    terminalTurn?: number | null,
   ) {
     const attemptId = task.attempt?.attemptId;
     const settled = await queue.terminal(

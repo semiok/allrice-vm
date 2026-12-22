@@ -548,7 +548,9 @@
           "source": "packages/client/ui-sidebar-documentpreview/src/client/zoom/types.ts",
           "target": "apps/web/app/chatflow/dsh-upstream/document/zoom/types.ts",
           "upstreamSha256": "aee361914c9687c510d588e658bd09d545b7b043378ed445049298874111820b",
-          "sha256": "aee361914c9687c510d588e658bd09d545b7b043378ed445049298874111820b"
+          "sha256": "840ab1606840eb3eacfa71a4ce5dd56dde0711abb0d90ff3d0a9241673dcaaf1",
+          "patch": "scripts/dsh-ui-patches/native-document-zoom-types.ts.patch",
+          "patchSha256": "e3953053fd6bfc027cf7f45da765518efad1f4205be9cd5bb2c0f664b270fcef"
         },
         {
           "source": "packages/client/ui-sidebar-documentpreview/src/client/TextPreview.module.css",

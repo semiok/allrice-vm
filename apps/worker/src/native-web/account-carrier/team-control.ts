@@ -83,8 +83,13 @@ export function createAccountTurnStop({
       context.workspaceId !== selected.workspaceId
     )
       throw denied();
-    const boundary = z.number().int().nonnegative().safeParse(allriceTurnStart);
-    if (!boundary.success)
+    const boundary = z
+      .number()
+      .int()
+      .nonnegative()
+      .nullable()
+      .safeParse(allriceTurnStart);
+    if (!boundary.success || (boundary.data === null && !teamThreadId))
       throw new RemoteError(
         'session/not-found',
         'The current turn could not be confirmed. Refresh the session status.',
@@ -188,7 +193,7 @@ export function createAccountTurnStop({
                 >`
               select not (q.input ? 'teamReturnAuthorization') as "preProof",
                 q.native_message_id as "messageId",
-                case when q.source='delegation' then q.native_attempt_id end as "memberAttemptId"
+                case when q.source='delegation' then q.input->>'nativeDispatchScopeId' end as "memberAttemptId"
               from allrice_d_entry_task_queue q
               where q.organization_id=${target.organizationId}
                 and q.person_id=${target.personId} and q.workspace_id=${target.workspaceId}
@@ -209,9 +214,10 @@ export function createAccountTurnStop({
                     and ${currentDEntryDelegationEvidence(tx, selected)}
                     and q.native_instance_id=q.claim_instance_id
                     and q.native_epoch=q.claim_epoch
-                    and q.native_operation='dispatch'
+                    and q.native_operation in ('dispatch','resume')
                     and q.native_attempt_id=q.claim_id
-                    and q.input->>'nativeDispatchScopeId'=q.native_attempt_id::text
+                    and pg_input_is_valid(q.input->>'nativeDispatchScopeId','uuid')
+                    and (q.native_operation='resume' or q.input->>'nativeDispatchScopeId'=q.native_attempt_id::text)
                     and q.native_receipt_id=q.native_message_id
                     and exists (
                       select 1 from allrice_d_entry_task_queue lead

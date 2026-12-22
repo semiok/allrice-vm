@@ -216,12 +216,14 @@ export function EntryStatus({
   settled,
   stop,
   retry,
+  logout,
 }: {
   status: Exclude<EmployeeEntryStatus, 'ready'>;
   activeLimit?: number;
   settled: boolean;
   stop?(): void;
   retry?(): void;
+  logout?: { pending: boolean; failed: boolean; run(): Promise<void> };
 }) {
   const presentation = presentations[status];
   const { retryAction } = presentation;
@@ -244,7 +246,7 @@ export function EntryStatus({
       {retryAction && (
         <Button
           className={styles.action}
-          disabled={!settled}
+          disabled={!settled || logout?.pending}
           onClick={retry ?? (() => window.location.assign(entryPath))}
           startIcon={
             retryAction.icon && <EntryActionIcon name={retryAction.icon} />
@@ -253,6 +255,17 @@ export function EntryStatus({
           {retryAction.label}
         </Button>
       )}
+      {logout && (
+        <Button
+          variant="outline"
+          className={styles.action}
+          disabled={logout.pending}
+          onClick={() => void logout.run()}
+        >
+          {logout.pending ? '正在退出…' : '退出登录'}
+        </Button>
+      )}
+      {logout?.failed && <p role="alert">退出登录失败，请重试。</p>}
       {status === 'unknown' && (
         <Button
           variant="outline"

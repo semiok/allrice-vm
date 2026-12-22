@@ -252,7 +252,7 @@ it('carries BrandMedia source proof through the sealed journal and withholds leg
           type: 'plugin:allrice/history-unavailable',
           time: 0,
           ignorable: true,
-          data: null,
+          data: {},
         },
       });
     }

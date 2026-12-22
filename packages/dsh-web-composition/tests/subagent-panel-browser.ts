@@ -24,12 +24,23 @@ const subagentSection = (page: Page) =>
 
 export async function setSessionPanelVisible(page: Page, visible: boolean) {
   const toggle = panelToggle(page);
-  await toggle.waitFor();
-  if ((await toggle.getAttribute('aria-expanded')) !== String(visible))
-    await toggle.click();
-  await page.getByRole('complementary', { name: '会话面板' }).waitFor({
-    state: visible ? 'visible' : 'hidden',
-  });
+  const panel = page.getByRole('complementary', { name: '会话面板' });
+  const settled = panel.and(
+    page.locator('[data-session-panel]:not([data-session-panel-motion])'),
+  );
+  await expect
+    .poll(
+      async () => {
+        if ((await toggle.getAttribute('aria-expanded')) !== String(visible))
+          await toggle.click();
+        return {
+          expanded: await toggle.getAttribute('aria-expanded'),
+          panel: await (visible ? settled : panel).isVisible(),
+        };
+      },
+      { timeout: 5000 },
+    )
+    .toEqual({ expanded: String(visible), panel: visible });
 }
 
 const activityRow = (page: Page, label: string) =>
@@ -400,6 +411,7 @@ export function registerSubagentPanelBrowserTest() {
         const page = await browser.newPage({
           viewport: { width: 1440, height: 1000 },
           deviceScaleFactor: 1,
+          reducedMotion: 'reduce',
         });
         page.setDefaultTimeout(15_000);
         const sockets: WebSocketRoute[] = [];
@@ -518,7 +530,6 @@ export function registerSubagentPanelBrowserTest() {
             text: string,
             control: 'body' | 'sidebar',
           ) => {
-            await setSessionPanelVisible(page, true);
             const row = activityRow(page, label);
             const button =
               control === 'body'
@@ -527,6 +538,7 @@ export function registerSubagentPanelBrowserTest() {
                     name: '在侧边栏打开 ' + label,
                     exact: true,
                   });
+            await setSessionPanelVisible(page, true);
             await button.click();
             await sidebar.getByText(text, { exact: true }).waitFor();
             await sidebar

@@ -7,7 +7,7 @@ export const dEntryMemberCancelRecord = 'plugin:allrice/member-task-cancel';
 export type DEntryMemberCancelRecord = Readonly<{
   attemptId: string;
   messageId: string;
-  turnStart: number;
+  turnStart: number | null;
 }>;
 
 /** The account Guest supplies the Zod instance from its sealed DSH profile. */

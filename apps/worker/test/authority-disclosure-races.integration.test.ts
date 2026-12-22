@@ -20,6 +20,8 @@ import * as PrincipalHost from '@allrice/d-entry-principal/host';
 import {
   accountBrowserPresencePing,
   accountAttachmentRequestIdHeader,
+  accountMuxSeatStream,
+  accountMuxStreamLimit,
   accountPortalDeadlineHeader,
   brandMediaRelease,
   brandMediaConversationSelector,
@@ -2666,15 +2668,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ]);
         const openFollow = () =>
           page!.evaluate(
-            ({ socketUrl, nativeSessionId }) =>
+            ({ socketUrl, nativeSessionId, seatStream }) =>
               new Promise<{
                 frames: unknown[];
                 code: number;
                 directory: unknown;
+                seatLimit: unknown;
               }>((resolve, reject) => {
                 const client = new globalThis.WebSocket(socketUrl);
                 const frames: unknown[] = [];
                 let directory: unknown;
+                let seatLimit: unknown;
                 const limit = globalThis.setTimeout(() => {
                   client.close();
                   reject(Error('native follow did not finish'));
@@ -2707,13 +2711,24 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     return;
                   }
                   const frame = JSON.parse(String(data));
+                  if (frame.type === 'item' && frame.streamId === seatStream) {
+                    if (frame.value?.type === 'mux-seats') {
+                      seatLimit = frame.value.limit;
+                      return;
+                    }
+                    if (
+                      frame.value?.type === 'stream-released' &&
+                      frame.value.streamId === 'ordinary-follow'
+                    )
+                      return;
+                  }
                   frames.push(frame);
                   if (frame.type === 'end' || frame.type === 'error')
                     client.close(1000);
                 };
                 client.onclose = ({ code }) => {
                   globalThis.clearTimeout(limit);
-                  resolve({ frames, code, directory });
+                  resolve({ frames, code, directory, seatLimit });
                 };
               }),
             {
@@ -2722,6 +2737,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 '/api/v1/d-entry/account-mux?' +
                 new URLSearchParams({ ...scope, displaySnapshots: '1' }),
               nativeSessionId,
+              seatStream: accountMuxSeatStream,
             },
           );
         trial = queueTrial('ws-mux', followLogin, false);
@@ -2732,6 +2748,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           hostGeneration: host.generation,
         };
         expect(openedFollow.directory).toEqual(snapshotDirectory);
+        expect(openedFollow.seatLimit).toBe(accountMuxStreamLimit);
         expect(openedFollow.frames).toMatchObject([
           {
             type: 'item',
@@ -2744,7 +2761,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         scope = { ...scope, accountId: randomUUID() };
         owner = { ...document(followContext), mux: carrier.mux };
         const heldNative = (trial = queueTrial('ws-mux', followLogin, true));
-        heldNative.holdAt = 0;
+        // The mux advertises capacity before the native follow snapshot.
+        heldNative.holdAt = 1;
         const withdrawing = openFollow();
         await Promise.race([
           heldNative.atGate!.promise,
@@ -2762,6 +2780,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await expect(withdrawing).resolves.toEqual({
           code: 1000,
           directory: snapshotDirectory,
+          seatLimit: accountMuxStreamLimit,
           frames: [
             {
               type: 'error',
@@ -3260,9 +3279,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             type: 'plugin:allrice/history-unavailable',
             time: 0,
             ignorable: true,
-            data: null,
+            data: {},
           });
-          if (event?.data != null)
+          if (
+            event?.data != null &&
+            (typeof event.data !== 'object' ||
+              Object.keys(event.data).length > 0)
+          )
             protectedBytes += Buffer.byteLength(JSON.stringify(event.data));
         }
         expect(protectedBytes).toBe(0);

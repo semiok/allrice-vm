@@ -44,6 +44,7 @@ suite('installed AllRice native Web composition', () => {
 
   beforeAll(async () => {
     host = await startInstalledProfile(undefined, {
+      redactedHistory: true,
       hostFixture: {
         source: new URL('./fixtures/conversation-host.js', import.meta.url),
         patch: [
@@ -70,6 +71,15 @@ suite('installed AllRice native Web composition', () => {
     });
     page.setDefaultTimeout(15_000);
     page.on('pageerror', (error) => errors.push(error.message));
+    page.on('console', (message) => {
+      if (
+        message.type() === 'error' &&
+        /event feed subscriber|reference sources subscriber|reading 'turn'/.test(
+          message.text(),
+        )
+      )
+        errors.push(message.text());
+    });
     await page.goto(authUrl);
     const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
     await proceed
@@ -218,6 +228,12 @@ suite('installed AllRice native Web composition', () => {
       await page
         .getByText(/命令已执行一次，结果为 P4_ACTION_DONE=true/)
         .waitFor();
+      await page
+        .locator('[data-composer-input][contenteditable="true"]')
+        .waitFor();
+      expect(
+        await page.getByText('private title request', { exact: true }).count(),
+      ).toBe(0);
       expect(errors).toEqual([]);
     } catch (error) {
       // Optional screenshots contain the rendered UI only, never login URL or credentials.

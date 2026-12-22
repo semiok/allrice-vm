@@ -1,6 +1,7 @@
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL, URL } from 'node:url';
+import { projectDEntryModelHistory } from '@allrice/contracts';
 
 export const processSession = 'session-00000000-0000-4000-8000-000000000036';
 export const documentSession = 'session-00000000-0000-4000-8000-000000000038';
@@ -17,6 +18,7 @@ export async function prepareNativeHistory(
   root,
   mobile = false,
   managedDeliveryPaths = false,
+  redactedHistory = false,
 ) {
   const { Context } = await importFromHost(hostRequire, '@deepseek-ai/cordis');
   const persistence = await importFromHost(
@@ -149,6 +151,26 @@ export async function prepareNativeHistory(
       }
       const header = { ...physical };
       delete header.type;
+      if (redactedHistory && name === 'process') {
+        const masked = projectDEntryModelHistory(
+          {
+            type: 'event',
+            event: {
+              type: 'session/title-llm-request',
+              seq: events.at(-1).seq + 1,
+              time: events.at(-1).time,
+              data: { prompt: 'private title request' },
+            },
+          },
+          {
+            sourceNativeSessionId: header.id,
+            proofs: [{ unconfirmed: true }],
+            frame: 0,
+          },
+          [false],
+        );
+        events.push(masked.event);
+      }
       // The public backend owns filename/layout/codec selection and validates rows.
       const writer = await ctx.sessionPersistence.create(header);
       try {

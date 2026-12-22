@@ -19,6 +19,7 @@ import {
   readSmokeCsvProof,
   findSmokeCsvDelivery,
   downloadSmokeDelivery,
+  downloadSmokeDocx,
   validateSmokeCsvPng,
   decodeSmokeCsvPng,
 } from './smoke-reply.mjs';
@@ -293,7 +294,14 @@ try {
     await newWork();
     const prompt = `冒烟测试 ${tag}：生成一份 Word 文档，标题《冒烟测试》，正文两句话，并作为交付物提供下载。`;
     const reply = await run(prompt, 420_000);
-    return { prompt, pass: reply.files.some((name) => name.endsWith('.docx')) };
+    const delivery = await downloadSmokeDocx(
+      page,
+      page.locator(smokeConversation),
+      base,
+      smokeThread(page),
+      reply,
+    );
+    return { prompt, pass: true, delivery };
   });
   await check('csv', async () => {
     await newWork();

@@ -195,6 +195,10 @@ export function installAccountEmployeeToolGuard(
     capabilities?: readonly CapabilityPolicy[];
     readMaterialHistory?: ReadMaterialHistory;
     readToolTurn?(sessionId: string): AccountToolTurn;
+    prepareOrdinaryInput?(
+      agent: Agent,
+      message: Agent['inbox']['nextTurn'][number],
+    ): boolean;
     goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
     delegationDepthOf(agent: Agent): number;
     antCollab?: Pick<
@@ -317,6 +321,7 @@ export function installAccountEmployeeToolGuard(
     type InboxMessage = Agent['inbox']['nextTurn'][number];
     const eligible = (agent: Agent, message: InboxMessage) =>
       message.source.kind === 'user' &&
+      options.prepareOrdinaryInput?.(agent, message) !== false &&
       agent.session.header.parentSession === undefined &&
       options.delegationDepthOf(agent) === 0 &&
       !goalRound(agent) &&
@@ -3459,6 +3464,10 @@ export async function installAccountEmployeeTools(
     modules: AccountEmployeeToolModules;
     webSearchEnabled?: boolean;
     readToolTurn?(sessionId: string): AccountToolTurn;
+    prepareOrdinaryInput?(
+      agent: Agent,
+      message: Agent['inbox']['nextTurn'][number],
+    ): boolean;
     joinContextSections?: typeof joinContextSections;
     vocational?: VocationalRegistration;
     readToolLease?: ReadAccountToolLease;
@@ -3523,6 +3532,7 @@ export async function installAccountEmployeeTools(
     preparedTeamIntent: input.preparedTeamIntent,
     preparedVocational: input.preparedVocational,
     readToolTurn: input.readToolTurn,
+    prepareOrdinaryInput: input.prepareOrdinaryInput,
     joinContextSections: input.joinContextSections,
     goalDefinition: input.goalDefinition,
     vocational: input.vocational,

@@ -74,6 +74,7 @@ import {
   readDEntryAccountDirectory,
   readContentPrincipal,
   requireDEntryNativeIdentity,
+  waitForDEntryAccountRead,
   withDatabaseShortRead,
   withContentPrincipalReadSnapshot,
 } from '@allrice/database';
@@ -309,6 +310,7 @@ async function startNativeMemberTurn(
   });
   const controller = await mountFixtureSessionController(ctx, journal);
   fixture.host.provide('agents', ctx.agents);
+  fixture.host.provide('sessions', ctx.sessions);
   fixture.host.provide('sessionQuery', ctx.sessionQuery);
   Object.assign(fixture.catalog, {
     cancel: controller.cancel.bind(controller),
@@ -384,6 +386,35 @@ async function startNativeMemberTurn(
     cursor,
     boundary,
     release,
+    holdStopFlush(messageId: string) {
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      const flush = ctx.sessions.flush.bind(ctx.sessions);
+      const hook = vi
+        .spyOn(ctx.sessions, 'flush')
+        .mockImplementation(async (session) => {
+          if (
+            session === agent.session &&
+            session.snapshotEvents().some((event) => {
+              const record = pluginRecordOf(event);
+              if (record?.type !== dEntryMemberCancelRecord) return false;
+              return (
+                (record.data as { messageId?: string }).messageId === messageId
+              );
+            })
+          ) {
+            hook.mockRestore();
+            entered.resolve();
+            await release.promise;
+          }
+          return flush(session);
+        });
+      cleanup.push(async () => {
+        hook.mockRestore();
+        release.resolve();
+      });
+      return { entered: entered.promise, release: release.resolve };
+    },
     follow: (request: SessionFollowRequest, active: AbortSignal) =>
       controller.follow(request, active),
     async invoke(
@@ -675,6 +706,25 @@ async function clickTeamCancel(input: {
       { cause },
     );
   });
+  const currentTag = roster.getByText('当前会话', { exact: true });
+  const labelFits = await currentTag.evaluate((tag) => {
+    const nameRow = tag.parentElement!;
+    const name = tag.previousElementSibling!;
+    const rowWidth = nameRow.style.inlineSize;
+    const originalName = name.textContent;
+    try {
+      nameRow.style.inlineSize = '130px';
+      name.textContent = '负责排期和预算以及跨团队沟通的牵头员工';
+      return {
+        uncutTag: tag.clientWidth >= tag.scrollWidth,
+        abbreviatedName: name.clientWidth < name.scrollWidth,
+      };
+    } finally {
+      nameRow.style.inlineSize = rowWidth;
+      name.textContent = originalName;
+    }
+  });
+  expect(labelFits).toEqual({ uncutTag: true, abbreviatedName: true });
   const card = roster.getByRole('article').filter({ hasText: '委派成员' });
   const received = page.waitForResponse(
     (response) =>
@@ -808,7 +858,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await accept(1, acceptedMessage);
       let guestOccurrence = acceptedMessage;
       let guestTurnStart = 0;
-      let browserTurnStart = 0;
+      let browserTurnStart: number | null = 0;
       let liveCancel: ReturnType<typeof startNativeMemberTurn> | undefined;
       const invokePage = vi.fn(
         async (
@@ -1511,7 +1561,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
       });
       const clickCancel = async () => sendThroughWeb(await teamRequest());
-      let browserProof: Awaited<ReturnType<typeof clickTeamCancel>> | undefined;
+      const runningFlush = turn.holdStopFlush(turn.message.id);
+      let browserAttempt: ReturnType<typeof clickTeamCancel> | undefined;
       if (browserProfile) {
         vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', origin);
         const web = createServer((request, response) => {
@@ -1558,7 +1609,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
         const webOrigin = await listen(web);
         cleanup.push(() => closeServer(web));
-        browserProof = await clickTeamCancel({
+        browserAttempt = clickTeamCancel({
           profile: browserProfile,
           bootstrap,
           loginId: login.id,
@@ -1569,7 +1620,19 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           cleanup,
         });
       }
-      const confirmed = browserProof ?? (await clickCancel());
+      const stopRequest = browserAttempt ?? clickCancel();
+      try {
+        await Promise.race([
+          runningFlush.entered,
+          stopRequest.then(() => {
+            throw Error('Running member stop replied before its native flush');
+          }),
+        ]);
+      } finally {
+        runningFlush.release();
+      }
+      const confirmed = await stopRequest;
+      const browserProof = await browserAttempt;
       expect(confirmed.status).toBe(200);
       expect(JSON.parse(confirmed.bytes), confirmed.bytes).toMatchObject({
         result: { ok: true, value: { accepted: true } },
@@ -1639,6 +1702,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(
         await db`select state from allrice_d_entry_task_queue where id=${delegated}`,
       ).toEqual([{ state: 'running' }]);
+      if (browserProof) {
+        const pending = browserProof.card.getByRole('button', {
+          name: '正在取消…',
+          exact: true,
+        });
+        await pending.waitFor();
+        expect(await pending.isDisabled()).toBe(true);
+      }
       await hostStore.withWriter(host, ({ tx }) =>
         finishDEntryA2Write(tx, host, jobId, member.nativeSessionId, writeId),
       );
@@ -1678,7 +1749,91 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .count(),
         ).toBe(0);
       }
+      for (const resumed of [false, true]) {
+        const pendingMemberId = randomUUID();
+        const pendingAttemptId = randomUUID();
+        const pendingRequestId = (resumed ? 'f' : 'c').repeat(64);
+        const position = resumed ? 7 : 6;
+        const pendingMessage = createUserMessage({
+          source: {
+            kind: 'user',
+            rpcId: pendingRequestId as SessionRequestId,
+            principal: { kind: 'allrice-d-entry', scopeId: pendingAttemptId },
+          },
+          content: [{ type: 'text', text: '仍未被原生驱动认领的成员任务' }],
+        });
+        const pendingCursor = turn.agent.session.seq;
+        turn.agent.send(pendingMessage, 'next-turn', false);
+        if (resumed) {
+          expect(turn.agent.inbox.remove(pendingMessage.id)).toBe(true);
+          turn.agent.send(pendingMessage, 'next-turn', false);
+        }
+        expect(turn.agent.status).toBe('idle');
+        await db`insert into allrice_d_entry_task_queue
+          (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+            thread_id,vm_id,native_session_id,source,request_id,login_session_id,input)
+          values (${pendingMemberId},${position},${position},${host.personId},${host.organizationId},${member.workspaceId},
+            ${member.employeeInstanceId},${member.threadId},${host.vmId},${member.nativeSessionId},
+            'delegation',${pendingRequestId},${login.id},${db.json(memberInput)})`;
+        await accept(
+          position,
+          pendingMessage.id,
+          pendingCursor,
+          pendingAttemptId,
+        );
+        if (resumed) {
+          const currentAttempt = randomUUID();
+          await db`update allrice_d_entry_task_queue
+            set native_operation='resume', native_attempt_id=${currentAttempt},
+                claim_id=${currentAttempt}
+            where id=${pendingMemberId}`;
+        }
+        await db`insert into allrice_d_entry_account_execution_fences
+          (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
+          values (${host.personId},${host.organizationId},${pendingMemberId},${host.generation},
+            ${host.vmId},${member.nativeSessionId},'accepted',${pendingMessage.id},${pendingCursor})`;
+        await document.delegationTeam!(context, initial.threadId, active);
+        browserTurnStart = null;
+        const flush = turn.holdStopFlush(pendingMessage.id);
+        const cancel = clickCancel();
+        try {
+          await Promise.race([
+            flush.entered,
+            cancel.then(() => {
+              throw Error('Stop replied before its native flush');
+            }),
+          ]);
+          expect(
+            await db`select state from allrice_d_entry_task_queue where id=${pendingMemberId}`,
+          ).toEqual([{ state: 'running' }]);
+        } finally {
+          flush.release();
+        }
+        const pendingReply = await cancel;
+        expect(pendingReply.status, pendingReply.bytes).toBe(200);
+        expect(JSON.parse(pendingReply.bytes)).toMatchObject({
+          result: { ok: true, value: { accepted: true } },
+        });
+        expect(turn.agent.inbox.nextTurn).toEqual([]);
+        await dispatcher.observeRunning(active, [pendingMemberId]);
+        expect(
+          await db`select q.state, q.input->'nativeTerminalTurn' as turn, f.stage
+            from allrice_d_entry_task_queue q
+            join allrice_d_entry_account_execution_fences f on f.execution_id=q.id
+            and f.generation=${host.generation} where q.id=${pendingMemberId}`,
+        ).toEqual([{ state: 'cancelled', turn: null, stage: 'finished' }]);
+      }
       liveCancel = undefined;
+      const invalidLocale = await post('settings/mutate', {
+        ns: 'locale',
+        ops: [{ op: 'set', path: ['language'], value: 'zh-x-allrice' }],
+      });
+      expect(await invalidLocale.json()).toMatchObject({
+        result: {
+          ok: false,
+          error: { code: 'gateway/arguments-invalid' },
+        },
+      });
       const teamMutation = await post(
         'settings/mutate',
         {
@@ -1755,7 +1910,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect((await afterArchive.text()).includes('"accepted":true')).toBe(
         false,
       );
-      expect(invokePage).toHaveBeenCalledTimes(beforeTeam + 2);
+      expect(invokePage).toHaveBeenCalledTimes(beforeTeam + 4);
       expect(await sendThroughWeb(stopped)).toMatchObject({ bytes: '' });
       const deniedArchive = await sendThroughWeb(archived, () =>
         changeAssignment(true),
@@ -2344,6 +2499,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     const finishReconnect = deferred<void>();
     const parallelRunningPublished = deferred<void>();
     const parallelDetached = deferred<void>();
+    const controlCancelled = deferred<void>();
+    const controlStream = 'after-focused-withdrawal';
+    const controlStreamId = controlStream + '-1';
+    let drainCancelledControl = false;
     try {
       const { context, login, host, jobId, createRoot } =
         await accountResource(db);
@@ -2864,7 +3023,24 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         lifetime: signal,
         async openCarrier(...args) {
           accountCarrier = await openCarrier(...args);
-          return accountCarrier;
+          const carrier = accountCarrier;
+          return {
+            ...carrier,
+            mux: (socket) =>
+              carrier.mux({
+                ...socket,
+                incoming: (async function* () {
+                  for await (const frame of socket.incoming) {
+                    yield frame;
+                    if (
+                      frame.type === 'cancel' &&
+                      frame.streamId === controlStreamId
+                    )
+                      controlCancelled.resolve();
+                  }
+                })(),
+              }),
+          };
         },
         runtime: {
           service: {
@@ -2919,6 +3095,19 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               budget,
               streamTerminal,
             );
+          if (
+            drainCancelledControl &&
+            proof.sources.length === 1 &&
+            proof.sources[0]?.threadId === other.threadId
+          ) {
+            drainCancelledControl = false;
+            await publish();
+            // Hold the publication's return after enqueue and outside the
+            // database transaction until the browser cancels this stream.
+            await waitForDEntryAccountRead(controlCancelled.promise, active);
+            active.throwIfAborted();
+            return;
+          }
           const projectsModel = proof.sources.some(
             ({ modelSelectionRevision }) =>
               modelSelectionRevision !== undefined,
@@ -3663,13 +3852,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           { timeout: 5_000 },
         )
         .toEqual({ withdrawn: true, surviving: true });
-      const afterWithdrawal = observeControl('after-focused-withdrawal');
+      drainCancelledControl = true;
+      const afterWithdrawal = observeControl(controlStream);
       await expect
         .poll(() => afterWithdrawal.deltas)
         .toContainEqual({ ...ordinaryProjection, seq: 2 });
       expect(afterWithdrawal.baselines).toEqual([baseline]);
       expect(afterWithdrawal.failures).toEqual([]);
       await afterWithdrawal.snapshots.dispose();
+      expect(drainCancelledControl).toBe(false);
+      await expect
+        .poll(() => frames)
+        .toContainEqual({
+          type: 'item',
+          streamId: accountMuxSeatStream,
+          value: { type: 'stream-released', streamId: controlStreamId },
+        });
       expect(closeCodes).toEqual([]);
       // Restore only the fixture's previous grants. Lose the socket while
       // both next turns are live, then re-open against their stale checkpoints.
@@ -3737,6 +3935,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       publishWithdrawnChild.resolve();
       releaseWeb.resolve();
       afterFollowFailure.resolve();
+      controlCancelled.resolve();
       try {
         for (const close of cleanup.reverse()) await close();
       } finally {
