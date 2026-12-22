@@ -31,6 +31,8 @@ export type PostgresReaderStartup = {
     signal?: AbortSignal,
   ): Promise<boolean>;
 };
+export const postgresStartupObservationTimeoutMs = 3_000;
+
 type ClientOptions = postgres.Sql['options'];
 type EndpointOptions = Pick<ClientOptions, 'host' | 'port' | 'path'>;
 type ClientHook = 'onclose' | 'onparameter';
@@ -407,15 +409,24 @@ function openShortReadConnection(
     capStartupIdle = dedicated,
     readerStartup,
     recoverBackend = readerStartup?.recover,
+    observeAfterMs,
   }: {
     arrayTypeMap?: Readonly<Record<number, number>>;
     dedicated?: boolean;
     capStartupIdle?: boolean;
     readerStartup?: PostgresReaderStartup;
     recoverBackend?: PostgresReaderStartup['recover'];
+    observeAfterMs?: number;
   } = {},
 ) {
-  const { host, port, path, ssl, target_session_attrs: target } = options;
+  const {
+    host,
+    port,
+    path,
+    ssl,
+    target_session_attrs: target,
+    connect_timeout: connectTimeout,
+  } = options;
   const hostname = host[endpoint]!;
   const serverPort = port[endpoint]!;
   // An ordinary startup can be observed even through a proxy that rewrites
@@ -457,6 +468,22 @@ function openShortReadConnection(
   }
   const readerOptions = {
     ...options,
+    // The pool owns startup and observation deadlines. Keep the driver's
+    // timer from destroying a reached backend before it can be identified.
+    ...(applicationName &&
+      observeAfterMs !== undefined &&
+      connectTimeout > 0 &&
+      connectTimeout * 1_000 >= observeAfterMs && {
+        connect_timeout: Math.max(
+          connectTimeout,
+          Math.ceil(
+            (observeAfterMs +
+              postgresStartupObservationTimeoutMs +
+              serverCloseMarginMs) /
+              1_000,
+          ),
+        ),
+      }),
     // This socket factory owns endpoint rotation. A second host in the
     // driver's configuration would suppress a final socket factory error.
     host: [hostname],
@@ -1268,6 +1295,7 @@ export function createPostgresShortReadPool(
         capStartupIdle: purpose !== undefined,
         readerStartup,
         recoverBackend,
+        observeAfterMs: observeBackend ? startupTimeout : undefined,
       });
       slot.nextHost = (slot.nextHost + 1) % endpoints;
     }

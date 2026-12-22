@@ -16,6 +16,7 @@ import {
 import { isAbsolute, join } from 'node:path';
 import {
   createLinkedAbortSignal,
+  postgresStartupObservationTimeoutMs,
   type PostgresStartupFence,
 } from '@allrice/person-vm';
 import type postgres from 'postgres';
@@ -246,7 +247,7 @@ export function createShortReadStartupRecovery(
       Number(/^\["127\.0\.0\.1",(\d+)\]$/.exec(fence.endpoint)?.[1]) ||
       undefined;
     using link = createLinkedAbortSignal(signal ? [signal] : [], {
-      timeoutMs: 3_000,
+      timeoutMs: postgresStartupObservationTimeoutMs,
     });
     const active = link.signal;
     function localPostmaster(proof: Proof) {
