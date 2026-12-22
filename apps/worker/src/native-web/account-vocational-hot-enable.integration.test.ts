@@ -2366,7 +2366,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               try {
                 if (revoked) {
                   await expect(prepare()).rejects.toMatchObject({
-                    code: 'd_entry_vocational_input_unavailable',
+                    code: 'AUTHORIZATION_DENIED',
                   });
                   return undefined;
                 }

@@ -350,6 +350,131 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     }
   }
 
+  it('lets the credential writer lock both logins before authorizing Steer files', async ({
+    signal: active,
+  }) => {
+    const { db, storageRoot } = isolated;
+    const f = await setup();
+    await openModelGate();
+    const { organizationId, workspaceId, personId, threadId, nativeSessionId } =
+      f.a;
+    const queue = createDEntryTaskQueue(db, f.hostStore);
+    const enqueue = (requestId: string) =>
+      queue.enqueuePrompt(
+        f.context,
+        f.a,
+        {
+          requestId,
+          input: {
+            request: {
+              sessionId: nativeSessionId,
+              requestId,
+              mode: 'queue',
+              content: [{ type: 'text', text: 'Review this input.' }],
+            },
+          },
+        },
+        active,
+      );
+    const root = await enqueue(randomUUID());
+    const claim = (await queue.reserve(f.initial))!;
+    const armed = (await queue.arm(f.initial, claim, 'dispatch'))!;
+    expect(await queue.accepted(f.initial, armed, acceptance(armed))).toBe(
+      true,
+    );
+    const login = await createSession(personId);
+    const issuer = (await authenticateSession(login.token, {
+      organizationId,
+      workspaceId,
+    }))!;
+    const requestId = randomUUID();
+    const queued = await enqueue(requestId);
+    const steer = await queue.beginSteerQueued(
+      f.initial,
+      issuer,
+      queued.id,
+      threadId,
+    );
+    if (steer.kind !== 'armed') throw Error('Missing Steer admission');
+    const scopeId = steer.attempt.attemptId;
+    const messageId = randomUUID();
+    expect(
+      await queue.commitSteerQueued(f.initial, queued.id, scopeId, {
+        messageId,
+        receiptId: messageId,
+        cursor: 12,
+      }),
+    ).toBe(true);
+    await db`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,visibility,execution_spec)
+      values (${root.id},${organizationId},${workspaceId},${personId},'running','private','{"generation":"4.0"}')`;
+
+    const beforeAuthorize = deferred();
+    let enteredAuthorization = false;
+    const writer = db.begin(async (tx) => {
+      await beforeAuthorize.promise;
+      await tx`set local lock_timeout = '500ms'`;
+      await tx`select id from allrice_users where id=${personId} for update`;
+      const locked =
+        await tx`select id from allrice_sessions where user_id=${personId}
+        and id in ${tx([f.context.sessionId!, issuer.sessionId!])}
+        order by id for no key update nowait`;
+      expect(locked).toHaveLength(2);
+      await tx`update allrice_sessions set revoked_at=clock_timestamp() where id=${issuer.sessionId!}`;
+    });
+    void writer.catch(() => {});
+    const data = Buffer.from('item,quantity\nsteered,1\n');
+    const checksum =
+      'sha256:' + createHash('sha256').update(data).digest('hex');
+    try {
+      await expect(
+        publishDEntryVocationalInputs(
+          {
+            ...f.initial,
+            session: f.a,
+            taskId: root.id,
+            taskClaimId: claim.claimId,
+            runId: root.id,
+            humanKind: 'adopted-steering',
+            scopeId,
+            messageId,
+            requestId,
+            files: [
+              { name: 'steered.csv', checksum, data: data.toString('base64') },
+            ],
+            signal: active,
+          },
+          new LocalStorageAdapter(storageRoot),
+          async (tx, checking, work) => {
+            // Give the credential writer the user row before the publisher
+            // asks for it. Its NOWAIT login locks expose a reversed order.
+            enteredAuthorization = true;
+            beforeAuthorize.resolve();
+            await writer;
+            return withDEntryBusinessAuthority(
+              {
+                address: f.a,
+                host: f.initial,
+                source: { kind: 'human', context: f.context },
+              },
+              checking,
+              work,
+              (use) => use(tx),
+            );
+          },
+          db,
+        ),
+      ).rejects.toMatchObject({ code: 'd_entry_vocational_input_unavailable' });
+      expect(enteredAuthorization).toBe(true);
+      expect(
+        await db`select id from allrice_storage_objects where organization_id=${organizationId}
+        and workspace_id=${workspaceId} and checksum=${checksum}`,
+      ).toEqual([]);
+    } finally {
+      beforeAuthorize.resolve();
+      await writer.catch(() => {});
+    }
+  });
+
   it.each([
     ['cloud', 'completed'],
     ['cloud', 'revoked'],

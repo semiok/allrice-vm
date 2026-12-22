@@ -45,7 +45,7 @@ type Authority = Pick<
 type InputProof = {
   rootMessageId: string;
   steer?: { taskId: string; scopeId: string; messageId: string };
-  deadline?: number;
+  logins?: readonly string[];
 };
 
 /** Host preflight borrows from the main pool before it joins this transaction. */
@@ -248,16 +248,10 @@ export async function publishDEntryVocationalInputs(
     const logins = [
       ...new Set([root.login_session_id, admitted.loginSessionId]),
     ];
-    const deadlines = await readDEntryLoginDispatchDeadlines(
-      tx,
-      personId,
-      logins,
-    );
-    if (deadlines.size !== logins.length) throw unavailable();
     return {
       rootMessageId: root.native_message_id,
       steer: { taskId: steerId, scopeId, messageId },
-      deadline: Math.min(...deadlines.values()),
+      logins,
     };
   }
   async function scoped(
@@ -274,7 +268,17 @@ export async function publishDEntryVocationalInputs(
       humanKind === 'adopted-steering' ? await lockInput(tx) : undefined;
     return authorize(tx, signal, async () => {
       const proof = steering ?? (await lockInput(tx));
-      const { deadline } = proof;
+      let deadline: number | undefined;
+      if (proof.logins) {
+        // The business authorizer already holds the user row.
+        const deadlines = await readDEntryLoginDispatchDeadlines(
+          tx,
+          personId,
+          proof.logins,
+        );
+        if (deadlines.size !== proof.logins.length) throw unavailable();
+        deadline = Math.min(...deadlines.values());
+      }
       const [run] =
         await tx`select id from allrice_runs where id=${runId} and organization_id=${organizationId}
         and workspace_id=${workspaceId} and owner_id=${personId} and visibility='private'
