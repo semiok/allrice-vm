@@ -289,7 +289,7 @@ suite('4.x delivery smoke proof on the migrated PostgreSQL schema', () => {
     ));
 
   it('keeps the native presented Office branch file-only', async () => {
-    const { requestId, ...presented } = officeDelivery;
+    const presented = { ...officeDelivery, requestId: undefined };
     await withDelivery(async (tx) => {
       expect((await officeProof(tx)).objects).toEqual([]);
     }, presented);

@@ -100,7 +100,7 @@ it.each([
   'maps a model refusal for %s with grant %s, HTTP %i and explicit reason %s',
   (origin, grant, status, marked, subagentDenial) => {
     const reason = 'D_ENTRY_ACCOUNT_SUBAGENT_MODEL_DENIED';
-    const response = new Response(null, {
+    const response = new globalThis.Response(null, {
       status,
       headers: marked ? { 'x-allrice-model-denial': reason } : {},
     });

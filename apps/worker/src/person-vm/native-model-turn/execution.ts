@@ -2422,8 +2422,8 @@ export function createProductionNativeModelExecution(
                 );
                 return {
                   context,
-                  async dispatch(response, current) {
-                    current.throwIfAborted();
+                  async dispatch(response, denialSignal) {
+                    denialSignal.throwIfAborted();
                     response.writeHead(403, {
                       'cache-control': 'no-store',
                       'x-allrice-model-denial':

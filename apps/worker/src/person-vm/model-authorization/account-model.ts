@@ -2035,7 +2035,13 @@ export function createProductionAccountModel(
       adoption &&
       attempt.observation?.proofState === 'adopted'
         ? (signal: AbortSignal) =>
-            guest.accountMemoryPrompt?.(adoption.occurrence, signal, prompted)
+            isDeepStrictEqual(adoption.occurrence, prompted)
+              ? guest.accountMemoryPrompt?.(prompted, signal)
+              : guest.accountMemoryPrompt?.(
+                  adoption.occurrence,
+                  signal,
+                  prompted,
+                )
         : undefined;
     const memoryPrompt = wanted.managed
       ? undefined
