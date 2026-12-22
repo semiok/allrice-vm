@@ -4942,6 +4942,31 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           if (selectedScenario === 'composer-parity') {
             const root = directory.roots[0]!;
+            const previous = directory.roots[1]!.nativeSessionId;
+            await page.addInitScript(
+              ({ previous, loginSessionId, workspaceId }) => {
+                const saved = JSON.stringify({ sessionId: previous });
+                localStorage.setItem('dsh.sessions.current', saved);
+                sessionStorage.setItem(
+                  `allrice:d-entry:conversation:v1:${loginSessionId}/${workspaceId}/dsh.sessions.current`,
+                  saved,
+                );
+                function scan() {
+                  const oldInput = document.querySelector(
+                    `[data-conversation-variant="main"][data-conversation-session="${previous}"] [data-composer-input]`,
+                  );
+                  if (
+                    oldInput?.getClientRects().length &&
+                    getComputedStyle(oldInput).visibility === 'visible'
+                  ) {
+                    document.documentElement.dataset.previousComposerPaint = '';
+                  }
+                  requestAnimationFrame(scan);
+                }
+                requestAnimationFrame(scan);
+              },
+              { previous, loginSessionId: state.loginSessionId, workspaceId },
+            );
             await page.goto(
               origin +
                 '/?' +
@@ -4952,6 +4977,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }),
             );
             await waitForFocusedRoot(root);
+            await page
+              .locator(
+                `[data-conversation-variant="main"][data-conversation-session="${root.nativeSessionId}"] [data-composer-input]`,
+              )
+              .waitFor();
+            expect(
+              await page.evaluate(() => ({
+                current: JSON.parse(
+                  localStorage.getItem('dsh.sessions.current') ?? '{}',
+                ).sessionId,
+                previousPaint: document.documentElement.hasAttribute(
+                  'data-previous-composer-paint',
+                ),
+              })),
+            ).toEqual({ current: root.nativeSessionId, previousPaint: false });
             await verifyDraftComposerParity(page, {
               nativeAccent: employeeColorPalette.amber.value,
               draftAccent: employeeColorPalette.amber.value,
