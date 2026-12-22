@@ -39,6 +39,7 @@ import {
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
   accountDraftModelCatalogEndpoint,
+  accountDraftModelCatalogResult,
   accountModelSelectionRevisionHeader,
   employeeColorPalette,
   materialsSciencePackRelease,
@@ -11750,16 +11751,53 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             if (await open.isVisible()) await open.click();
           };
-          // Use the single-channel model label for both employees and keep
-          // 产品策划's first draft unopened for the catalog denial below.
-          offerOfficialApi = false;
-          emitNativeStatus!(created.nativeSessionId, false);
-          try {
+          // Compare the same model label across the two accents. Keep the
+          // draft's real authorized routes and leave 产品策划's first draft
+          // cold for the catalog-denial case below.
+          const nativeLabel = (
             await page
-              .getByRole('button', {
-                name: /选择模型，当前 GPT-6\.2 Sol，推理等级 High/,
-              })
-              .waitFor();
+              .locator(
+                '[data-composer-card]:visible [aria-haspopup="menu"] [data-model-id]',
+              )
+              .innerText()
+          ).trim();
+          const matchDraftLabel = async (route: Route) => {
+            const request = route.request().postDataJSON();
+            if (request?.endpoint !== accountDraftModelCatalogEndpoint)
+              return route.fallback();
+            const args = JSON.parse(request.envelope).payload.args;
+            if (args.employeeInstanceId !== pendingB.employeeInstanceId)
+              return route.fallback();
+            const response = await route.fetch();
+            const wire = await response.json();
+            const catalog = accountDraftModelCatalogResult.parse(
+              wire.result.value,
+            );
+            expect(catalog.options).toHaveLength(1);
+            expect(catalog.current).toMatchObject({
+              provider: 'openai-codex',
+              model: 'gpt-6.2-sol',
+              reasoningEffort: 'high',
+            });
+            return route.fulfill({
+              response,
+              json: {
+                ...wire,
+                result: {
+                  ...wire.result,
+                  value: {
+                    options: catalog.options.map((option) => ({
+                      ...option,
+                      label: nativeLabel,
+                    })),
+                    current: { ...catalog.current, label: nativeLabel },
+                  },
+                },
+              },
+            });
+          };
+          await page.route(teamRpcUrl, matchDraftLabel);
+          try {
             await verifyDraftComposerParity(page, {
               nativeAccent: employeeColorPalette.amber.value,
               draftAccent: employeeColorPalette.teal.value,
@@ -11785,8 +11823,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
             });
           } finally {
-            offerOfficialApi = true;
-            emitNativeStatus!(created.nativeSessionId, false);
+            await page.unroute(teamRpcUrl, matchDraftLabel);
           }
           // The local guide and input stay on the same column at a compact width.
           await page.setViewportSize(compactViewport);
