@@ -1393,7 +1393,11 @@ async function openAccountMuxFixture() {
   async function sendUplink(frame) {
     const forwarded = once(peer, 'message');
     browser.send(JSON.stringify(frame));
-    await forwarded;
+    const [message] = await forwarded;
+    expect(JSON.parse(message.toString())).toMatchObject({
+      type: frame.type,
+      streamId: frame.streamId,
+    });
   }
   const openAccess = (streamId = 'access') =>
     sendUplink({
@@ -1835,27 +1839,116 @@ it.each(['single remove', 'ordinary batch'])(
   },
 );
 
-it('discards late access batches after a source loses its grant and Web ends that stream', async () => {
-  const f = await openAccountMuxFixture();
-  await f.openAccessWithBaseline();
-  const restoration = accessRestorations();
-  const received = [];
-  f.browser.on('message', (message) => received.push(message.toString()));
-  f.publishAccount.mockRejectedValueOnce(
-    new DEntryAccountPublicationSourceDenied(),
-  );
-  const cancelled = f.takeUplink();
-  f.send(restoration.envelope, restoration.sources);
-  expect(await cancelled).toEqual({ type: 'cancel', streamId: 'access' });
-  f.send(restoration.envelope, restoration.sources);
-  f.send(accessRevocations().envelope);
-  const sibling = '{"type":"item","streamId":"sibling","value":"alive"}';
-  f.send({ streamId: 'sibling', frames: [sibling] });
-  await vi.waitFor(() =>
-    expect(received).toEqual(['{"type":"end","streamId":"access"}', sibling]),
-  );
-  expect(f.browser.readyState).toBe(WebSocket.OPEN);
-});
+it.each(['ordinary error', 'protected terminal'])(
+  'delivers the real Worker %s before the first access baseline and admits a later open',
+  async (kind) => {
+    const f = await openProductionAccountMuxFixture();
+    const open = () =>
+      f.sendUplink({
+        type: 'open',
+        streamId: 'access',
+        endpoint: 'remoteAccess/follow',
+        payload: { args: {} },
+      });
+    const announce = once(f.browser, 'message');
+    await f.port.send(
+      seatFrame({ type: 'mux-seats', limit: accountMuxStreamLimit }).frame,
+      undefined,
+      undefined,
+      undefined,
+      [],
+    );
+    await announce;
+    await open();
+    const message = once(f.browser, 'message');
+    const error = JSON.stringify({
+      type: 'error',
+      streamId: 'access',
+      error: {
+        code: 'gateway/unavailable',
+        message: 'ENTRY_ACTION_UNAVAILABLE',
+        details: { stage: 'publication-read-unavailable' },
+      },
+    });
+    if (kind === 'protected terminal')
+      await f.port.finishFollow(error, f.port.signal);
+    else await f.port.send(error, undefined, undefined, undefined, []);
+    expect((await message)[0].toString()).toBe(error);
+    const release = once(f.browser, 'message');
+    await f.port.send(
+      seatFrame({ type: 'stream-released', streamId: 'access' }).frame,
+      undefined,
+      undefined,
+      undefined,
+      [],
+    );
+    await release;
+    await open();
+    const received = [];
+    f.browser.on('message', (raw) => received.push(raw.toString()));
+    const baseline = JSON.stringify({
+      type: 'item',
+      streamId: 'access',
+      value: { type: 'baseline', owner: false, grants: [] },
+    });
+    const sibling = '{"type":"item","streamId":"sibling","value":"alive"}';
+    await f.port.send(baseline, undefined, undefined, undefined, []);
+    await f.port.send(sibling, undefined, undefined, undefined, []);
+    await vi.waitFor(() => expect(received).toEqual([baseline, sibling]));
+    expect(f.browser.readyState).toBe(WebSocket.OPEN);
+  },
+);
+
+it.each(['ended', 'reopened'])(
+  'discards late access batches after source denial while the stream is %s',
+  async (state) => {
+    const f = await openAccountMuxFixture();
+    await f.openAccessWithBaseline();
+    const restoration = accessRestorations();
+    const received = [];
+    const entered = deferred();
+    const release = deferred();
+    f.browser.on('message', (message) => received.push(message.toString()));
+    f.publishAccount.mockRejectedValueOnce(
+      new DEntryAccountPublicationSourceDenied(),
+    );
+    if (state === 'reopened')
+      f.publishAccount.mockImplementationOnce(
+        async (_proof, _token, _signal, write) => {
+          entered.resolve();
+          await release.promise;
+          write();
+        },
+      );
+    try {
+      const cancelled = f.takeUplink();
+      f.send(restoration.envelope, restoration.sources);
+      expect(await cancelled).toEqual({ type: 'cancel', streamId: 'access' });
+      f.send(restoration.envelope, restoration.sources);
+      f.send(accessRevocations().envelope);
+      if (state === 'reopened') {
+        await entered.promise;
+        await f.drainWorkerFrames();
+        await f.openAccess();
+        f.send({ frame: f.baseline });
+      }
+      const sibling = '{"type":"item","streamId":"sibling","value":"alive"}';
+      f.send({ streamId: 'sibling', frames: [sibling] });
+      release.resolve();
+      await vi.waitFor(() =>
+        expect(received).toEqual([
+          state === 'reopened'
+            ? f.baseline
+            : '{"type":"end","streamId":"access"}',
+          sibling,
+        ]),
+      );
+      expect(f.browser.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      release.resolve();
+    }
+  },
+);
 
 function seatFrame(value) {
   return {
@@ -1931,40 +2024,64 @@ it.each(['lease busy', 'source withdrawn'])(
   },
 );
 
-it('waits for the old seat release before forwarding a browser reopen with the same id', async () => {
-  const f = await openAccountMuxFixture();
-  const seats = once(f.browser, 'message');
-  f.send(seatFrame({ type: 'mux-seats', limit: accountMuxStreamLimit }));
-  await seats;
-  await f.openAccess();
-  await f.sendUplink({ type: 'cancel', streamId: 'access' });
-  f.browser.send(
-    JSON.stringify({
-      type: 'open',
-      streamId: 'access',
-      endpoint: 'remoteAccess/follow',
-      payload: { args: {} },
-    }),
-  );
-  // Flush the browser uplink before the Worker sends the old baseline.
-  await f.sendUplink({
-    type: 'open',
-    streamId: 'sibling',
-    endpoint: 'workspace/follow',
-    payload: { args: {} },
-  });
-  const received = [];
-  f.browser.on('message', (message) => received.push(message.toString()));
-  f.send({ frame: f.baseline });
-  f.send(accessRevocations().envelope);
-  f.send({ frame: '{"type":"end","streamId":"access"}' });
-  const reopened = f.takeUplink();
-  f.send(seatFrame({ type: 'stream-released', streamId: 'access' }));
-  expect(await reopened).toMatchObject({ type: 'open', streamId: 'access' });
-  f.send({ frame: f.baseline });
-  await vi.waitFor(() => expect(received).toEqual([f.baseline]));
-  expect(f.browser.readyState).toBe(WebSocket.OPEN);
-});
+it.each(['published', 'awaiting publication'])(
+  'waits for the old seat release before a browser reopen with the seat announcement %s',
+  async (announcement) => {
+    const f = await openAccountMuxFixture();
+    const entered = deferred();
+    const release = deferred();
+    const seats = once(f.browser, 'message');
+    if (announcement === 'awaiting publication')
+      f.publishAccount.mockImplementationOnce(
+        async (_proof, _token, _signal, write) => {
+          entered.resolve();
+          await release.promise;
+          write();
+        },
+      );
+    f.send(seatFrame({ type: 'mux-seats', limit: accountMuxStreamLimit }));
+    try {
+      await (announcement === 'awaiting publication' ? entered.promise : seats);
+      await f.openAccess();
+      await f.sendUplink({ type: 'cancel', streamId: 'access' });
+      f.browser.send(
+        JSON.stringify({
+          type: 'open',
+          streamId: 'access',
+          endpoint: 'remoteAccess/follow',
+          payload: { args: {} },
+        }),
+      );
+      // Flush the browser uplink before the Worker sends the old baseline.
+      await f.sendUplink({
+        type: 'open',
+        streamId: 'sibling',
+        endpoint: 'workspace/follow',
+        payload: { args: {} },
+      });
+      const received = [];
+      f.browser.on('message', (message) => {
+        if (JSON.parse(message.toString()).streamId !== accountMuxSeatStream)
+          received.push(message.toString());
+      });
+      f.send({ frame: f.baseline });
+      f.send(accessRevocations().envelope);
+      f.send({ frame: '{"type":"end","streamId":"access"}' });
+      const reopened = f.takeUplink();
+      f.send(seatFrame({ type: 'stream-released', streamId: 'access' }));
+      release.resolve();
+      expect(await reopened).toMatchObject({
+        type: 'open',
+        streamId: 'access',
+      });
+      f.send({ frame: f.baseline });
+      await vi.waitFor(() => expect(received).toEqual([f.baseline]));
+      expect(f.browser.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      release.resolve();
+    }
+  },
+);
 
 it('drops the opening baseline and queued access deltas when their stream is cancelled before the write', async () => {
   const f = await openAccountMuxFixture();

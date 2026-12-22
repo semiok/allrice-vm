@@ -748,6 +748,7 @@ export function createDEntryNativeGateway({
           let queuedBytes = 0;
           const sharedStreams = new Map();
           const cancelledAccessStreams = new Map();
+          let managedSeats = false;
           const closeAccountFrames = () => accountFrames.emit('close');
           const receiveAccountFrame = (message, binary) => {
             if (abort.signal.aborted) return;
@@ -845,6 +846,17 @@ export function createDEntryNativeGateway({
                   }
                 }
                 streamId ??= firstItem?.streamId;
+                // An announcement from the bound Worker can require waiting
+                // for a seat receipt before its browser publication completes.
+                if (
+                  frame.peer === publicationPeer &&
+                  firstItem?.streamId === accountMuxSeatStream &&
+                  firstItem.type === 'item' &&
+                  firstItem.value?.type === 'mux-seats' &&
+                  firstItem.value.limit === accountMuxStreamLimit &&
+                  frame.proof?.sources?.length === 0
+                )
+                  managedSeats = true;
                 const generation = sharedStreams.get(streamId);
                 const cancelled = cancelledAccessStreams.get(streamId);
                 const terminal =
@@ -1106,7 +1118,6 @@ export function createDEntryNativeGateway({
               if (account) ping(peer);
             }
             const deniedStreams = new Set();
-            let managedSeats = false;
             let publishedDirectory;
             const cancelStream = (streamId) => {
               if (worker.readyState === WebSocket.OPEN)
@@ -1255,7 +1266,8 @@ export function createDEntryNativeGateway({
               const { streamId } = frame;
               if (deniedStreams.has(streamId)) return;
               denyStream(streamId);
-              retireAccessStream(streamId, sharedStreams.get(streamId));
+              const retired = sharedStreams.get(streamId);
+              retireAccessStream(streamId, retired);
               sharedStreams.delete(streamId);
               if (cancelWorker) cancelStream(streamId);
               // The terminal receipt contains no source bytes. It still
@@ -1273,6 +1285,11 @@ export function createDEntryNativeGateway({
                     accountCloseCode !== 1000
                   )
                     throw Error('D_ENTRY_PUBLICATION_CLOSED');
+                  if (
+                    retired?.endpoint === 'remoteAccess/follow' &&
+                    sharedStreams.has(streamId)
+                  )
+                    return;
                   sent = send(JSON.stringify(frame));
                   void sent.catch(() => {});
                 },
@@ -1370,6 +1387,7 @@ export function createDEntryNativeGateway({
                 if (
                   access &&
                   !access.opening &&
+                  !access.terminal &&
                   !access.generation.accessOpened
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
@@ -1595,11 +1613,6 @@ export function createDEntryNativeGateway({
                   // A browser can receive this baseline and cancel its stream
                   // before the publication transaction returns.
                   if (access?.opening) access.generation.accessOpened = true;
-                  if (
-                    control?.type === 'mux-seats' &&
-                    control.limit === accountMuxStreamLimit
-                  )
-                    managedSeats = true;
                   void sent.catch(() => {});
                 };
                 try {
