@@ -102,7 +102,7 @@ export async function verifyDraftComposerParity(
         ? model.querySelector('[data-draft-model-effort]')
         : model.querySelector(':scope > span:nth-of-type(2)');
       const modelName = local
-        ? (effort?.previousElementSibling ?? model.querySelector('[title]'))
+        ? model.querySelector('[data-draft-model-name]')
         : model.querySelector('[data-model-id]');
       const placeholder = local
         ? card.querySelector('[data-draft-composer-placeholder]')
@@ -271,6 +271,13 @@ export async function verifyDraftComposerParity(
         }
         await editor.fill('');
         if (width === 390 && theme === 'light') {
+          const model = draft.locator('[data-slot="workbench-select-trigger"]');
+          await model.hover();
+          expect(
+            await model.evaluate(
+              (node) => getComputedStyle(node, '::before').height,
+            ),
+          ).toBe('28px');
           const guide = localSessionDraft(page);
           await guide.locator('[data-guide-page]').first().click();
           const back = guide.getByRole('button', {

@@ -355,33 +355,44 @@ it('settles persistent bootstrap 202s as a retryable failure on the same documen
   }
 });
 
-it('stops persistent bootstrap 202s when the budget expires between requests', async () => {
-  const budget = new AbortController();
-  const timeout = AbortSignal.timeout.bind(AbortSignal);
-  const spy = vi
-    .spyOn(AbortSignal, 'timeout')
-    .mockImplementation((ms) => (ms === 25_000 ? budget.signal : timeout(ms)));
-  let expire: ReturnType<typeof setTimeout> | undefined;
-  requestAccount
-    .mockResolvedValueOnce(Response.json({ state: 'ready' }))
-    .mockImplementationOnce(async () => {
-      expire = setTimeout(() => budget.abort(), 30);
-      return Response.json({ state: 'preparing' }, { status: 202 });
-    });
-  try {
-    const response = await account(request());
-    expect(response.status).toBe(307);
-    expect(response.headers.get('location')).toBe(
-      '/?' + query + '&openError=failed',
-    );
-    expect(requestAccount.mock.calls.map(([, operation]) => operation)).toEqual(
-      ['prepare', 'bootstrap'],
-    );
-  } finally {
-    clearTimeout(expire);
-    spy.mockRestore();
-  }
-});
+it.each(['saved session', 'draft'])(
+  'stops persistent bootstrap 202s for a %s when the budget expires between requests',
+  async (kind) => {
+    const budget = new AbortController();
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    const spy = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockImplementation((ms) =>
+        ms === 25_000 ? budget.signal : timeout(ms),
+      );
+    let expire: ReturnType<typeof setTimeout> | undefined;
+    requestAccount
+      .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+      .mockImplementationOnce(async () => {
+        expire = setTimeout(() => budget.abort(), 30);
+        return Response.json({ state: 'preparing' }, { status: 202 });
+      });
+    try {
+      const selectors = new URLSearchParams(selection);
+      if (kind === 'draft') {
+        selectors.delete('threadId');
+        selectors.set('mode', 'draft');
+      }
+      const response = await account(request(selectors.toString()));
+      expect(response.status).toBe(307);
+      selectors.delete('mode');
+      expect(response.headers.get('location')).toBe(
+        '/?' + selectors + '&openError=failed',
+      );
+      expect(
+        requestAccount.mock.calls.map(([, operation]) => operation),
+      ).toEqual(['prepare', 'bootstrap']);
+    } finally {
+      clearTimeout(expire);
+      spy.mockRestore();
+    }
+  },
+);
 
 it('tries authenticated bootstrap when the short preparation observation times out', async () => {
   requestAccount.mockImplementationOnce(

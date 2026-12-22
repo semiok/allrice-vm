@@ -31,6 +31,12 @@ const publicPaths = new Set([
   '/brand/apple-touch-icon-v1.png',
 ]);
 
+const legacyWorkbenchEntries = new Set([
+  '/chatflow',
+  '/chatflow/4.0',
+  '/chatflow/4.0/account',
+]);
+
 const bridgeDevicePaths = new Set([
   '/api/v1/bridge/folder-triggers',
   '/api/v1/bridge/folder-triggers/events',
@@ -109,6 +115,15 @@ export function portalGate(request: NextRequest) {
   if (!portal && !unified) {
     return new NextResponse('Unknown AllRice portal host', { status: 421 });
   }
+
+  // These GET handlers only redirect. The resulting root document owns login
+  // and publication so a bookmark reaches the canonical URL before sign-in.
+  if (
+    request.method === 'GET' &&
+    (unified || portal?.kind === 'tenant') &&
+    legacyWorkbenchEntries.has(request.nextUrl.pathname)
+  )
+    return undefined;
 
   if (
     publicPaths.has(request.nextUrl.pathname) ||

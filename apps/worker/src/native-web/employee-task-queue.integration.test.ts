@@ -6318,7 +6318,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         },
       };
       const failures: unknown[] = [];
-      try {
+      const exercise = async () => {
         const cli = createRequire(
           new URL(
             '../../../../packages/dsh-web-composition/package.json',
@@ -6729,7 +6729,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           for (const submission of submissions)
             tasks.push(await submit(submission));
         } else {
-          tasks.push(...(await Promise.all(submissions.map(submit))));
+          tasks.push(
+            ...(await Promise.all(
+              submissions.map((submission) => submit(submission)),
+            )),
+          );
         }
         expect(plans.map(({ attempts }) => attempts.length)).toEqual([
           2, 1, 1, 1, 1, 1,
@@ -6852,27 +6856,27 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const restarted = await fixture.restartRetained(adapter);
         expect(restarted.child.pid).not.toBe(oldPid);
         await expect(readBack(restarted.owner)).resolves.toEqual(original);
-      } catch (error) {
+      };
+      await exercise().catch((error: unknown) => {
         failures.push(error, ...wireErrors);
-      } finally {
-        releaseReply.resolve();
-        earlyReadStarted.resolve();
-        for (const release of cleanup.reverse()) {
-          try {
-            await release();
-          } catch (error) {
-            failures.push(error);
-          }
+      });
+      releaseReply.resolve();
+      earlyReadStarted.resolve();
+      for (const release of cleanup.reverse()) {
+        try {
+          await release();
+        } catch (error) {
+          failures.push(error);
         }
-        for (const root of roots)
-          await rm(root, { recursive: true, force: true });
-        if (failures.length === 1) throw failures[0];
-        if (failures.length)
-          throw new AggregateError(
-            failures,
-            'Native Inbox reconciliation fixture failed',
-          );
       }
+      for (const root of roots)
+        await rm(root, { recursive: true, force: true });
+      if (failures.length === 1) throw failures[0];
+      if (failures.length)
+        throw new AggregateError(
+          failures,
+          'Native Inbox reconciliation fixture failed',
+        );
     },
   );
 
@@ -26715,7 +26719,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       );
       const claimed = (await queue.reserve(host))!;
       const armed = (await queue.arm(host, claimed, 'dispatch'))!;
-      const accepted = acceptance(armed);
+      const accepted = {
+        ...acceptance(armed),
+        receiptId: armed.attempt!.attemptId,
+      };
       expect(await queue.accepted(host, armed, accepted)).toBe(true);
       const sessionId = SessionId(f.a.nativeSessionId);
       const ctx = new Context();
@@ -26925,6 +26932,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             principal: {
               kind: 'allrice-d-entry',
               scopeId: retryArm.attempt!.attemptId,
+              identity: employeeA,
             },
           },
         }),

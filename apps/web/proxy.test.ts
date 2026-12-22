@@ -342,14 +342,21 @@ describe('portal authentication response boundary', () => {
   it('uses database sessions on the shared entry without binding everyone to Snow', () => {
     const host = 'allrice.bplabs.xyz';
     expect(resolvePortal(host)).toBeNull();
+    const query = '?workspaceId=00000000-0000-4000-8000-000000000001';
+    for (const path of ['/chatflow', '/chatflow/4.0', '/chatflow/4.0/account'])
+      expect(
+        proxy(
+          new NextRequest(`https://${host}${path}${query}`, {
+            headers: { host },
+          }),
+        ).headers.get('x-middleware-next'),
+      ).toBe('1');
     const unsigned = proxy(
-      new NextRequest(`https://${host}/chatflow?session=existing`, {
-        headers: { host },
-      }),
+      new NextRequest(`https://${host}/${query}`, { headers: { host } }),
     );
     expect(
       new URL(unsigned.headers.get('location')!).searchParams.get('next'),
-    ).toBe('/chatflow?session=existing');
+    ).toBe('/' + query);
     expect(
       proxy(
         new NextRequest(`https://${host}/api/v1/auth/session`, {

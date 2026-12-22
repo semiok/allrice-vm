@@ -507,11 +507,13 @@ describe('ChatFlow 4.2 default entry routing', () => {
     expect(forged.props.selection).toEqual(savedSelection);
   });
 
-  it.each([
+  it.each<Record<string, string | string[]>>([
     { threadId: ['one', 'two'], openError: 'denied' },
     { openError: ['failed', 'denied'] },
     { workspaceId: 'invalid', openError: 'failed' },
     { threadId: '', openError: 'denied' },
+    { mode: 'draft' },
+    { prepare: '1', mode: 'draft' },
   ])('rejects malformed selectors and markers %j', async (overrides) => {
     entry.context.mockResolvedValue(currentLogin);
     const page = await openEntry({ ...savedSelection, ...overrides });

@@ -180,7 +180,11 @@ function AccountDraftModelPicker({
           createElement(
             'span',
             { className: draftStyles.draftModelName },
-            selected?.label ?? fallback,
+            createElement(
+              'span',
+              { 'data-draft-model-name': '' },
+              selected?.label ?? fallback,
+            ),
           ),
           selected && effort(selected)
             ? createElement(

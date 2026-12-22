@@ -686,7 +686,10 @@ describe('account browser directory', () => {
       >;
     });
     vi.spyOn(database, 'readDEntryAccountDirectory').mockImplementation(
-      async () => ({ roots: [visible] }) as DEntryAccountDirectory,
+      async () =>
+        ({ roots: [visible] }) as Awaited<
+          ReturnType<typeof database.readDEntryAccountDirectory>
+        >,
     );
     const context = { sessionId: 'sidebar-login' } as RequestContext;
     const carrier = await createProductionAccountCarrier(async () => native)({

@@ -780,7 +780,15 @@ suite('production settings owner in the installed rc.2 workbench', () => {
         sessionChecks++;
         return route.fulfill({ status: 401 });
       });
-      await page.goto(host.origin);
+      await page.goto(
+        host.origin +
+          '/?' +
+          new URLSearchParams({
+            workspaceId: id(2),
+            employeeInstanceId: id(4),
+            threadId: id(5),
+          }),
+      );
       await page.waitForFunction(() =>
         Object.hasOwn(window, '__allriceSettingsWorkbench'),
       );
@@ -1156,14 +1164,18 @@ suite('production settings owner in the installed rc.2 workbench', () => {
       await dialog.waitFor();
       await account.click();
       const entryUrl = host.origin + '/';
+      expect(page.url()).not.toBe(entryUrl);
       await page.route(entryUrl, (route) =>
-        route.fulfill({
-          contentType: 'text/html',
-          body: '<h1>已返回员工入口</h1>',
-        }),
+        route.fulfill({ body: 'synthetic employee entry' }),
+      );
+      const logoutResponse = page.waitForResponse(
+        (response) => response.url().endsWith('/api/v1/auth/logout'),
+        { timeout: 5000 },
       );
       await logout.click();
-      await page.getByRole('heading', { name: '已返回员工入口' }).waitFor();
+      expect((await logoutResponse).status()).toBe(204);
+      await expect.poll(() => sessionChecks).toBe(1);
+      await page.waitForURL(entryUrl, { waitUntil: 'commit', timeout: 5000 });
       expect(page.url()).toBe(entryUrl);
       expect(passwordRequests).toBe(2);
       expect(logoutRequests).toBe(1);
