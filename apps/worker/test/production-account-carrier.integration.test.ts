@@ -1823,6 +1823,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).toEqual([{ state: 'cancelled', turn: null, stage: 'finished' }]);
       }
       liveCancel = undefined;
+      const invalidLocale = await post('settings/mutate', {
+        ns: 'locale',
+        ops: [{ op: 'set', path: ['language'], value: 'zh-x-allrice' }],
+      });
+      expect(await invalidLocale.json()).toMatchObject({
+        result: {
+          ok: false,
+          error: { code: 'gateway/arguments-invalid' },
+        },
+      });
       const teamMutation = await post(
         'settings/mutate',
         {

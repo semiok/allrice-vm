@@ -183,6 +183,9 @@ function useEntryLogout(
   return {
     pending,
     failed,
+    reset() {
+      setFailed(false);
+    },
     async run() {
       const signal = authority.current?.signal;
       if (!signal || signal.aborted || inFlight.current) return;
@@ -252,6 +255,7 @@ export function EmployeeAccountEntry({
   const logout = useEntryLogout(authority);
 
   function retryFromEntry() {
+    logout.reset();
     // Rediscover under the current login from the bare entry path. The next
     // authorized opening may explicitly retry a failed Host preparation.
     window.history.replaceState(window.history.state, '', accountEntryPath);
@@ -515,18 +519,20 @@ export function EmployeeAccountOpening({
         status={failed ? 'failed' : 'opening'}
         settled={failed}
         logout={failed ? logout : undefined}
-        retry={
-          onRetry ??
-          (() => {
-            window.history.replaceState(
-              window.history.state,
-              '',
-              accountEntryPath,
-            );
-            setFailed(false);
-            setRetries((current) => current + 1);
-          })
-        }
+        retry={() => {
+          logout.reset();
+          if (onRetry) {
+            onRetry();
+            return;
+          }
+          window.history.replaceState(
+            window.history.state,
+            '',
+            accountEntryPath,
+          );
+          setFailed(false);
+          setRetries((current) => current + 1);
+        }}
       />
       <noscript>
         <a href={href}>打开员工工作台</a>
@@ -554,6 +560,7 @@ export function EmployeeAccountInitialSetup({
     'account-preparing' | 'first-employee-creating' | 'first-employee-failed'
   >('account-preparing');
   const { authority, warm, stop } = useAccountEntryLifetime(startupAssets);
+  const logout = useEntryLogout(authority, sessionId);
 
   useEffect(() => {
     const lifetime = authority.current;
@@ -754,7 +761,9 @@ export function EmployeeAccountInitialSetup({
     <EntryStatus
       status={status}
       settled={status === 'first-employee-failed'}
+      logout={status === 'first-employee-failed' ? logout : undefined}
       retry={() => {
+        logout.reset();
         setStatus('account-preparing');
         setRetries((value) => value + 1);
       }}

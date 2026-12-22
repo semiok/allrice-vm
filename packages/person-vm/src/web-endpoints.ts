@@ -382,9 +382,13 @@ async function probe(port: number, signal: AbortSignal) {
 
 async function reserveNewPort(excluded: Set<number>, signal: AbortSignal) {
   // Leave the OS's ephemeral pool available to outbound connections.
-  const first = randomInt(24_000, 49_000);
+  const preferredStart = 24_000;
+  const preferredLimit = 32_768;
+  const firstOffset = randomInt(preferredLimit - preferredStart);
   for (let attempt = 0; attempt < 128; attempt++) {
-    const candidate = 24_000 + ((first - 24_000 + attempt) % 25_000);
+    const candidate =
+      preferredStart +
+      ((firstOffset + attempt) % (preferredLimit - preferredStart));
     if (excluded.has(candidate)) continue;
     const handle = await probe(candidate, signal);
     if (handle) return handle;

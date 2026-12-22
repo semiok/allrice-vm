@@ -1031,16 +1031,19 @@ suite('4.1 single-document workbench entry', () => {
     15_000,
   );
 
-  it(
-    'can revoke the current login after VM preparation fails',
-    { timeout: 15_000 },
-    async () => {
+  it.each(['opening', 'initial-setup'] as const)(
+    'can retry or revoke the current login after VM preparation fails for %s',
+    async (kind) => {
       const page = await browser.newPage();
       page.setDefaultTimeout(5_000);
       const origin = 'http://entry.test';
       const path = '/chatflow/4.0';
       let preparations = 0;
       const logoutSessions: Array<string | undefined> = [];
+      let releaseRetryPreparation!: () => void;
+      const retryPreparation = new Promise<void>((resolve) => {
+        releaseRetryPreparation = resolve;
+      });
       try {
         await page.route(origin + '/**', async (route) => {
           const request = route.request();
@@ -1052,22 +1055,32 @@ suite('4.1 single-document workbench entry', () => {
               });
             case '/api/v1/d-entry/account/entry':
               return route.fulfill({
-                json: {
-                  kind: 'opening',
-                  ...coldContext,
-                  selection: coldSelection,
-                  href: path + '/account?' + new URLSearchParams(coldSelection),
-                },
+                json:
+                  kind === 'opening'
+                    ? {
+                        kind,
+                        ...coldContext,
+                        selection: coldSelection,
+                        href:
+                          path +
+                          '/account?' +
+                          new URLSearchParams(coldSelection),
+                      }
+                    : { kind, ...coldContext, startupAssets: [] },
               });
             case '/api/v1/d-entry/account/prepare':
+            case '/api/v1/d-entry/account/first-entry':
               preparations++;
+              if (preparations === 2) await retryPreparation;
               return route.fulfill({ json: { state: 'failed' } });
             case '/api/v1/auth/logout':
               expect(request.method()).toBe('POST');
               logoutSessions.push(
                 request.headers()['x-allrice-expected-session-id'],
               );
-              return route.fulfill({ status: 204 });
+              return route.fulfill({
+                status: logoutSessions.length === 1 ? 503 : 204,
+              });
             case '/login':
               return route.fulfill({
                 contentType: 'text/html',
@@ -1081,23 +1094,41 @@ suite('4.1 single-document workbench entry', () => {
           }
         });
         await page.goto(origin + path);
-        const failure = page.getByRole('alert');
-        await failure
-          .getByRole('heading', { name: '暂时打不开工作台' })
-          .waitFor();
-        await page
-          .getByRole('button', { name: '退出登录', exact: true })
-          .click();
+        const failure = page.getByRole('heading', {
+          name: kind === 'opening' ? '暂时打不开工作台' : '暂时无法创建员工',
+          exact: true,
+        });
+        const logout = page.getByRole('button', {
+          name: '退出登录',
+          exact: true,
+        });
+        const logoutError = page.getByText('退出登录失败，请重试。', {
+          exact: true,
+        });
+        await failure.waitFor();
+        await logout.click();
+        await logoutError.waitFor();
+        await page.getByRole('button', { name: '重试', exact: true }).click();
+        await failure.waitFor({ state: 'hidden' });
+        releaseRetryPreparation();
+        await failure.waitFor();
+        expect(await logoutError.count()).toBe(0);
+        await logout.click();
         await page.waitForURL(
           (url) =>
             url.pathname === '/login' && url.searchParams.get('next') === path,
         );
-        expect(preparations).toBe(1);
-        expect(logoutSessions).toEqual([coldContext.sessionId]);
+        expect(preparations).toBe(2);
+        expect(logoutSessions).toEqual([
+          coldContext.sessionId,
+          coldContext.sessionId,
+        ]);
       } finally {
+        releaseRetryPreparation();
         await page.close();
       }
     },
+    15_000,
   );
 
   it.each(['prepare', 'create'] as const)(

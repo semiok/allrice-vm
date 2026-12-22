@@ -1237,7 +1237,7 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
     expect(mappings).toHaveLength(20);
     expect(
       startup!.receipt.slots!.every(
-        ({ hostPort }) => hostPort >= 24_000 && hostPort < 49_000,
+        ({ hostPort }) => hostPort >= 24_000 && hostPort < 32_768,
       ),
     ).toBe(true);
     expect(startup!.receipt.endpoints).toHaveLength(assigned.entries.length);
@@ -1336,7 +1336,7 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
         const replacement = repaired.slots![0]!;
         expect(replacement).toMatchObject({ guestPort: blocked!.guestPort });
         expect(replacement.hostPort).toBeGreaterThanOrEqual(24_000);
-        expect(replacement.hostPort).toBeLessThan(49_000);
+        expect(replacement.hostPort).toBeLessThan(32_768);
         expect(replacement.hostPort).not.toBe(blocked!.hostPort);
         expect(repaired.slots![1]).toEqual(free);
         expect(repaired.endpoints[0]).toEqual({

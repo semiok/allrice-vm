@@ -182,6 +182,7 @@ const commandCatalogArgs = z.strictObject({
   agentId: z.string().min(1).max(256),
 });
 const presentationCorrection = {
+  locale: 'Set preference to a locale identifier.',
   'ui-theme': 'Use a supported appearance or typography setting.',
   'ui-chat':
     'Use compact, standard, detailed or verbose for transcriptView, completion or next-input for collapseTiming, or compact or detailed for performanceUsage.',
@@ -811,14 +812,17 @@ export function createProductionAccountCarrier(
           ? accountLocaleMutationArgs.safeParse(args)
           : accountPresentationMutationArgs.safeParse(args);
       if (presentation && !presentation.success) {
-        const ns = accountPresentationNamespace.safeParse(args.ns);
-        if (!ns.success) return;
+        const namespace =
+          args.ns === 'locale'
+            ? 'locale'
+            : accountPresentationNamespace.safeParse(args.ns).data;
+        if (!namespace) return;
         await metadataPrincipal(context, signal);
         return rpcFailure(
           rpcId,
           new RemoteError(
             'gateway/arguments-invalid',
-            presentationCorrection[ns.data],
+            presentationCorrection[namespace],
             { endpoint: 'settings/mutate', field: 'ops' },
           ),
         );
@@ -1744,8 +1748,7 @@ export function createProductionAccountCarrier(
             if (
               !readSession.has(method) &&
               !metadata.has(method) &&
-              method !== 'commands/list' &&
-              method !== 'settings/mutate'
+              method !== 'commands/list'
             )
               throw denied();
             if (method === 'models/catalog') noArgs.parse(payload);
@@ -1765,8 +1768,6 @@ export function createProductionAccountCarrier(
             );
             const selectedRoot = selection;
             const selectedFocus = goalSelection.signal;
-            if (method === 'settings/mutate')
-              accountLocaleMutationArgs.parse(args);
             const catalogTarget =
               method === 'commands/list'
                 ? commandCatalogArgs.parse(args).agentId
@@ -2140,7 +2141,9 @@ export function createProductionAccountCarrier(
                   });
                 }
               },
-              checked?.resource.teamSource ? undefined : true,
+              checked?.resource.teamSource || !('rootNativeSessionId' in facts)
+                ? undefined
+                : true,
             );
           })(),
         ),
