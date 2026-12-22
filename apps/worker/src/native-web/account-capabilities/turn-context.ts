@@ -1,3 +1,4 @@
+import { accountNativePromptRequestId } from '../native-inbox-facts.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import type { DEntryEmployeeSessionBinding as Binding } from '@allrice/contracts';
@@ -183,8 +184,7 @@ function matchesOccurrence(
     (candidate.locator.continuation
       ? isNativeContinuationInput(message)
       : source.kind === 'user') &&
-    'rpcId' in source &&
-    source.rpcId === candidate.locator.requestId &&
+    accountNativePromptRequestId(source) === candidate.locator.requestId &&
     'principal' in source &&
     source.principal?.kind === 'allrice-d-entry' &&
     'scopeId' in source.principal &&

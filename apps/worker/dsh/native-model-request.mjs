@@ -1,3 +1,4 @@
+import { isNativeScheduleChangeNotice } from './native-inbox-facts.mjs';
 import { Buffer } from 'node:buffer';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { URL } from 'node:url';
@@ -16,7 +17,6 @@ import {
 
 import { installDeferredAutomationCompaction } from './native-compaction.mjs';
 import {
-  isNativeScheduleChangeNotice,
   observeDelegatedInputs,
   observePromptOrigins,
   readSkillInputAdmission,
@@ -514,7 +514,6 @@ export function mountNativeModel({
           delegations.drainAntChildren,
           delegations.brandMediaOrigin,
           delegations.toolTurn,
-          isNativeScheduleChangeNotice,
         );
       if (removeAntProof) scope.effect(() => removeAntProof);
       const openScienceProxy =

@@ -1,3 +1,5 @@
+import { accountNativePromptRequestId } from './native-inbox-facts.mjs';
+import { isNativeScheduleChangeNotice } from './native-inbox-facts.mjs';
 import { hasDirectNativeParent } from './allrice-agent-tree.mjs';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -48,11 +50,13 @@ export function nativePromptOccurrence(session, message, turn) {
     turn < 1
   )
     return null;
+  const requestId = accountNativePromptRequestId(source);
+  if (requestId === undefined) return null;
   return {
     sessionId: session.id,
     ...(parentSessionId && { parentSessionId }),
     scopeId: source.principal.scopeId,
-    requestId: source.rpcId,
+    requestId,
     messageId: message.id,
     turn,
   };
@@ -91,43 +95,6 @@ export function readScheduledMessage(message) {
     };
   } catch {
     return null;
-  }
-}
-
-/** RC.4 also stamps management notices with the Schedule source. */
-export function isNativeScheduleChangeNotice(message) {
-  const block = message.content?.[0];
-  if (
-    message.source?.kind !== 'schedule' ||
-    message.content?.length !== 1 ||
-    block?.type !== 'text' ||
-    typeof block.text !== 'string' ||
-    block.text.length > 2048
-  )
-    return false;
-  const lines = block.text.split('\n');
-  const idField = 'schedule_id_json: ';
-  const titleField = 'schedule_title_json: ';
-  if (
-    lines.length !== 6 ||
-    lines[0] !== '[SCHEDULE CHANGE]' ||
-    !/^change: (created|updated|deleted)$/u.test(lines[3]) ||
-    !lines[4].startsWith(idField) ||
-    !lines[5].startsWith(titleField)
-  )
-    return false;
-  try {
-    const id = JSON.parse(lines[4].slice(idField.length));
-    const title = JSON.parse(lines[5].slice(titleField.length));
-    return (
-      typeof id === 'string' &&
-      id.length > 0 &&
-      id.length <= 256 &&
-      typeof title === 'string' &&
-      title.length > 0
-    );
-  } catch {
-    return false;
   }
 }
 

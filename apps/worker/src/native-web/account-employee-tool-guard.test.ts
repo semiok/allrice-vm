@@ -1293,8 +1293,6 @@ it('carries a stripped restricted source across human turns while retaining inde
   try {
     await ctx.plugin(SessionStore);
     provideFixtureSessionQuery(ctx);
-    const classifier = '../../dsh/native-input-origin.mjs';
-    const { isNativeScheduleChangeNotice } = await import(classifier);
     const session = await createFixtureSession(
       ctx,
       SessionId(randomUUID()),
@@ -1305,7 +1303,6 @@ it('carries a stripped restricted source across human turns while retaining inde
       admitted: () => new Map(),
       delegationDepthOf: () => 0,
       readToolTurn: () => 'continuation',
-      isScheduleChangeNotice: isNativeScheduleChangeNotice,
       readCurrent: vi.fn(),
       current: new AsyncLocalStorage(),
       lifetime: new AbortController().signal,
@@ -1412,64 +1409,109 @@ it('carries a stripped restricted source across human turns while retaining inde
     const ordinaryHistory = [...messages];
     expect(await project()).toEqual(ordinaryHistory);
 
-    const beforeRestricted = session.snapshotEvents().length;
     tool(2, 3, 'materials_project_query', 'Restricted source');
+    const originalResult = session
+      .snapshotEvents()
+      .findLast((event) => event.type === 'tool/result')!;
+    const originalCall = session
+      .snapshotEvents()
+      .findLast((event) => event.type === 'assistant/message')!;
+    const replaced = { start: originalResult.seq, end: originalResult.seq };
+    session.append('compaction/prune', {
+      shadowedRange: replaced,
+      shadowedSeqs: [originalResult.seq],
+      shadowedTokenCount: 16,
+    });
+    const pruned = {
+      ...originalResult.data.message,
+      content: [{ type: 'text' as const, text: 'Pruned restricted result' }],
+    };
+    const prunedResult = session.append(
+      'tool/result',
+      { ...originalResult.data, message: pruned },
+      {
+        surfaceOp: {
+          op: 'replace',
+          startSeq: replaced.start,
+          endSeq: replaced.end,
+        },
+        sourceEventSeqs: [originalResult.seq],
+      },
+    );
+    messages[messages.length - 1] = pruned;
     session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
     const followup = begin(3, 'Summarize the report');
     tool(3, 1, 'ordinary_report', 'Repeats the restricted result');
     reply(3, 2, 'Derived summary');
     const independent = reply(3, 3, 'Independent projected summary', true);
     reply(3, 4, 'Another unproved summary');
+    const lastDerived = session
+      .snapshotEvents()
+      .findLast((event) => event.type === 'assistant/message')!;
     expect(await project()).toEqual([
       ...ordinaryHistory,
       followup,
       independent,
     ]);
 
-    const shadowedSeqs = session
-      .snapshotEvents()
-      .slice(beforeRestricted)
-      .flatMap(({ seq, surfaceOp }) => (surfaceOp === 'append' ? [seq] : []));
-    const shadowedRange = {
-      start: shadowedSeqs[0]!,
-      end: shadowedSeqs.at(-1)!,
-    };
-    const compactionId = CompactionId('continuation');
-    const checkpoint = createUserMessage({
-      source: { kind: 'compact-checkpoint', compactionId },
-      content: [{ type: 'text', text: 'Independent compacted summary' }],
-    });
-    const compaction = session.append('compaction/start', {
-      compactionId,
-      turn: 3,
-    });
-    appendPluginRecord(session, accountHistoryRecord, {
-      phase: 'compaction',
-      anchor: compaction.seq,
-      claims: {},
-      disclosurePolicy: accountDisclosurePolicy,
-      protectedKinds: ['human-tools'],
-    });
-    const summary = session.append('compaction/summary', {
-      compactionId,
-      summary: [...checkpoint.content],
-      rawOutput: [...checkpoint.content],
-      llmStreamCall: true,
-      shadowedRange,
-      shadowedSeqs,
-      shadowedTokenCount: 128,
-      provider: 'openai',
-      model: 'fixture',
-    });
-    session.append('user/message', checkpoint, {
-      surfaceOp: {
-        op: 'replace',
-        startSeq: shadowedRange.start,
-        endSeq: shadowedRange.end,
-      },
-      sourceEventSeqs: [compaction.seq, summary.seq, ...shadowedSeqs],
-    });
-    session.append('compaction/end', { compactionId, turn: 3 });
+    function compact(
+      first: typeof originalCall.seq,
+      last: typeof originalCall.seq,
+    ) {
+      const nodes = session.surface.nodes;
+      const shadowedSeqs = nodes.slice(
+        nodes.indexOf(first),
+        nodes.indexOf(last) + 1,
+      );
+      expect(shadowedSeqs[0]).toBe(first);
+      expect(shadowedSeqs.at(-1)).toBe(last);
+      const shadowedRange = { start: first, end: last };
+      const compactionId = CompactionId(randomUUID());
+      const checkpoint = createUserMessage({
+        source: { kind: 'compact-checkpoint', compactionId },
+        content: [{ type: 'text', text: 'Independent compacted summary' }],
+      });
+      const compaction = session.append('compaction/start', {
+        compactionId,
+        turn: 3,
+      });
+      appendPluginRecord(session, accountHistoryRecord, {
+        phase: 'compaction',
+        anchor: compaction.seq,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        protectedKinds: ['human-tools'],
+      });
+      const summary = session.append('compaction/summary', {
+        compactionId,
+        summary: [...checkpoint.content],
+        rawOutput: [...checkpoint.content],
+        llmStreamCall: true,
+        shadowedRange,
+        shadowedSeqs,
+        shadowedTokenCount: 128,
+        provider: 'openai',
+        model: 'fixture',
+      });
+      const replacement = session.append('user/message', checkpoint, {
+        surfaceOp: { op: 'replace', startSeq: first, endSeq: last },
+        sourceEventSeqs: [compaction.seq, summary.seq, ...shadowedSeqs],
+      });
+      session.append('compaction/end', { compactionId, turn: 3 });
+      return replacement;
+    }
+
+    const partial = compact(originalCall.seq, prunedResult.seq);
+    messages.splice(ordinaryHistory.length, 2, partial.data);
+    expect(await project()).toEqual([
+      ...ordinaryHistory,
+      partial.data,
+      followup,
+      independent,
+    ]);
+
+    expect(partial.seq).toBeGreaterThan(lastDerived.seq);
+    const { data: checkpoint } = compact(partial.seq, lastDerived.seq);
     session.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
     messages.splice(ordinaryHistory.length, messages.length, checkpoint);
     const next = begin(4, 'Continue the compacted report');

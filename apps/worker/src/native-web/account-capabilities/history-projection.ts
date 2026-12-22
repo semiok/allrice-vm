@@ -1,3 +1,4 @@
+import { isNativeScheduleChangeNotice } from '../native-inbox-facts.mjs';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { BrandMediaHistoryProof } from '@allrice/contracts';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
@@ -44,7 +45,6 @@ import {
   repeatedAccountTool,
   requiresHumanAccountInput,
   type AccountToolDisclosure,
-  type AccountHistorySourcePolicy,
   type DisclosureKind,
 } from './tool-disclosure.js';
 import { isVocationalTool } from './vocational-policy.js';
@@ -571,7 +571,6 @@ export async function projectOfflineAccountHistory(input: {
   events?: readonly SessionEvent[] | undefined;
   acceptsMemory: boolean;
   acceptsContinuationMaterial?: boolean;
-  isScheduleChangeNotice?: AccountHistorySourcePolicy['isScheduleChangeNotice'];
   join: typeof joinContextSections;
   reader?: ReadMaterialHistory | undefined;
   signal: AbortSignal;
@@ -591,7 +590,7 @@ export async function projectOfflineAccountHistory(input: {
   const hasFileSources = events?.some((event) => {
     if (
       event.type !== 'user/message' ||
-      input.isScheduleChangeNotice?.(event.data)
+      isNativeScheduleChangeNotice(event.data)
     )
       return false;
     const kind: string = event.data.source.kind;
@@ -612,31 +611,17 @@ export async function projectOfflineAccountHistory(input: {
     acceptsMaterial && events && sessionId && hasFileSources
       ? provedResourceResultLookup(events, sessionId)
       : undefined;
-  const policy = { isScheduleChangeNotice: input.isScheduleChangeNotice };
   const disclosure =
     events && sessionId
       ? classifyOfflineBrandHistory
-        ? classifyOfflineBrandHistory(
-            events,
+        ? classifyOfflineBrandHistory(events, sessionId, provedResourceResult)
+        : readAccountToolDisclosure(events, () => false, 'brand-media', {
             sessionId,
-            provedResourceResult,
-            policy,
-          )
-        : readAccountToolDisclosure(
-            events,
-            () => false,
-            'brand-media',
-            {
-              sessionId,
-              grant: null,
-              readTool: historicalBrandReader,
-              dataTools: [],
-              ...(provedResourceResult && { provedResourceResult }),
-            },
-            undefined,
-            undefined,
-            policy,
-          )
+            grant: null,
+            readTool: historicalBrandReader,
+            dataTools: [],
+            ...(provedResourceResult && { provedResourceResult }),
+          })
       : undefined;
   signal.throwIfAborted();
 

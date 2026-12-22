@@ -1,3 +1,4 @@
+import { accountNativePromptRequestId } from '../native-inbox-facts.mjs';
 import { randomUUID } from 'node:crypto';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type * as NativeSchedule from '@deepseek-ai/dsh-schedule';
@@ -297,7 +298,7 @@ export function installAccountScheduleToolAuthority(
           proof = {
             ...input,
             kind: 'human',
-            requestId: source.rpcId,
+            requestId: accountNativePromptRequestId(source) ?? source.rpcId,
             scopeId: source.principal.scopeId,
           };
         } else if (String(source.kind) === 'schedule') {

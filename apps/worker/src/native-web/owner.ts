@@ -2273,7 +2273,17 @@ export async function openNativeWebOwner(input: {
                     },
                     active,
                   );
-                const requestId = call.args.request.requestId;
+                const wireRequestId = call.args.request.requestId;
+                const requeued =
+                  issue.access === 'execute' ? issue.requeuedPrompt : undefined;
+                if (
+                  requeued &&
+                  (call.endpoint !== 'session/prompt' ||
+                    call.args.request.mode !== 'queue' ||
+                    requeued.nativeRequestId !== wireRequestId)
+                )
+                  throw new PersonVmError('AUTHORIZATION_DENIED');
+                const requestId = requeued?.requestId ?? wireRequestId;
                 let observed: NativePromptObservation | undefined;
                 const admission = await input.beforePrompt(
                   {

@@ -34,6 +34,7 @@ import LlmRuntime, {
   CONTEXT_WINDOW_EXCEEDED_CODE,
   IMAGE_OFFLOAD_REQUIRED_CODE,
   LlmAdapter,
+  LlmError,
   ToolCallId,
   createMessage,
   createUserMessage,
@@ -2585,7 +2586,7 @@ it.each([
       await installNativeSessionRuntime(ctx, dir);
       await ctx.plugin(TokenMeter).await();
       await ctx
-        .plugin(accountCompactionEngine(BasicCompaction), {
+        .plugin(accountCompactionEngine(BasicCompaction, LlmError), {
           thresholdRatio: 0.4,
           headroomTokens: 100,
           retainTokens: 60,
@@ -2895,7 +2896,8 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
           plugin,
           `import Basic from ${JSON.stringify(native.href)};
 import { accountCompactionEngine } from ${JSON.stringify(new URL('./native-compaction.mjs', import.meta.url).href)};
-export default accountCompactionEngine(Basic);`,
+import { LlmError } from ${JSON.stringify(pathToFileURL(createRequire(native).resolve('@deepseek-ai/dsh-llm')).href)};
+export default accountCompactionEngine(Basic, LlmError);`,
         );
         await ctx.agentPresets.register({
           id: name,
@@ -2910,7 +2912,7 @@ export default accountCompactionEngine(Basic);`,
         });
       } else
         await ctx
-          .plugin(accountCompactionEngine(BasicCompaction), pressure)
+          .plugin(accountCompactionEngine(BasicCompaction, LlmError), pressure)
           .await();
       ctx.provide('sessionQuery', {
         async observeSession(id) {
@@ -3322,6 +3324,15 @@ export default accountCompactionEngine(Basic);`,
         'compaction',
         'compaction',
       ]);
+
+      expect(
+        agent.session
+          .snapshotEvents()
+          .findLast(({ type }) => type === 'turn/end')?.data.reason,
+      ).toMatchObject({
+        kind: 'error',
+        error: { code: 'MODEL_SWITCH_COMPACTION_FAILED' },
+      });
       const cold = await reopen();
       cold.model.select(selectedAfterFailure);
       cold.send(scheduleMessage('retry-after-reopen'), 'next-turn', true);

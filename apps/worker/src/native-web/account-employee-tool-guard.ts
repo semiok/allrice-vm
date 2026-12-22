@@ -1,3 +1,4 @@
+import { isNativeScheduleChangeNotice } from './native-inbox-facts.mjs';
 import { isLiveDirectSubagent } from './account-capabilities/subagent-policy.js';
 import {
   accountPromptToolStep,
@@ -44,7 +45,6 @@ import type {
   AssistantMessage,
   GenerateOptions,
   HarnessError,
-  UserMessage,
   ToolSchema,
 } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
@@ -197,7 +197,6 @@ export function installAccountEmployeeToolGuard(
     capabilities?: readonly CapabilityPolicy[];
     readMaterialHistory?: ReadMaterialHistory;
     readToolTurn?(sessionId: string): AccountToolTurn;
-    isScheduleChangeNotice?(message: UserMessage): boolean;
     prepareOrdinaryInput?(
       agent: Agent,
       message: Agent['inbox']['nextTurn'][number],
@@ -405,35 +404,22 @@ export function installAccountEmployeeToolGuard(
   // RC.4 returns claims on a pre-step exception. A definite authority refusal
   // must retire just the failed human inputs before a later send can wake them.
   if (options) {
-    type InboxMessageId = Agent['inbox']['nextTurn'][number]['id'];
+    type InboxMessage = Agent['inbox']['nextTurn'][number];
     const unopenedClaims = new WeakMap<
       Agent['session'],
-      {
-        agent: Agent;
-        turn: number;
-        ids: Set<InboxMessageId>;
-        original?: Agent['inbox']['nextTurn'][number];
-      }
+      { agent: Agent; turn: number; messages: InboxMessage[] }
     >();
     ctx.on(
       'agent/inbox/claimed',
       ({ agent, turn, message }) => {
-        if (message.source.kind !== 'user' && message.source.kind !== 'retry')
-          return;
         const current = unopenedClaims.get(agent.session);
         if (current?.agent === agent && current.turn === turn)
-          current.ids.add(message.id);
+          current.messages.push(message);
         else
           unopenedClaims.set(agent.session, {
             agent,
             turn,
-            ids: new Set([message.id]),
-            ...((isNativeContinuationInput(message) ||
-              (message.source.kind === 'user' &&
-                'rpcId' in message.source &&
-                message.source.principal?.kind === 'allrice-d-entry')) && {
-              original: message,
-            }),
+            messages: [message],
           });
       },
       { global: true },
@@ -455,27 +441,54 @@ export function installAccountEmployeeToolGuard(
           error instanceof AccountToolLeaseUnconfirmedError ||
           error instanceof AccountTurnAdmissionError
         ) {
-          for (const id of claims.ids) agent.inbox.remove(id);
+          for (const { id, source } of claims.messages) {
+            if (source.kind === 'user' || source.kind === 'retry')
+              agent.inbox.remove(id);
+          }
         } else if (
           error instanceof Error &&
           'failure' in error &&
           error.failure !== null &&
           typeof error.failure === 'object' &&
           'code' in error.failure &&
-          error.failure.code === 'MODEL_SWITCH_COMPACTION_FAILED' &&
-          claims.ids.size === 1 &&
-          claims.original &&
-          isDeepStrictEqual(agent.inbox.nextTurn[0], claims.original)
+          error.failure.code === 'MODEL_SWITCH_COMPACTION_FAILED'
         ) {
           const boundary = agent.session
             .snapshotEvents()
             .findLast(
               ({ type }) => type === 'turn/start' || type === 'step/start',
             );
-          // Retire a returned first-step input only. A later steer's
-          // receipt is owned by the separate interrupted-input transfer.
-          if (boundary?.type === 'turn/start' && boundary.data.turn === turn)
-            agent.inbox.remove(claims.original.id);
+          const work = claims.messages.filter(
+            (message) => !isNativeScheduleChangeNotice(message),
+          );
+          const original = work.length === 1 ? work[0] : undefined;
+          const source = original?.source;
+          const uploadRequest =
+            source?.kind === 'user' &&
+            'rpcId' in source &&
+            source.principal?.kind === 'allrice-d-entry'
+              ? source.rpcId
+              : undefined;
+          if (
+            original &&
+            (uploadRequest !== undefined ||
+              isNativeContinuationInput(original)) &&
+            boundary?.type === 'turn/start' &&
+            boundary.data.turn === turn &&
+            isDeepStrictEqual(
+              agent.inbox.nextTurn.slice(0, claims.messages.length),
+              claims.messages,
+            ) &&
+            agent.inbox.remove(original.id)
+          ) {
+            if (uploadRequest !== undefined)
+              ctx.get('fileUploads')?.retirePrompt(agent, uploadRequest);
+            // Management notifications were non-waking when native injected
+            // them. Do not turn their returned copies into queued work.
+            for (const message of claims.messages) {
+              if (message !== original) agent.inbox.remove(message.id);
+            }
+          }
         }
         unopenedClaims.delete(agent.session);
       },
@@ -2447,7 +2460,6 @@ export function installAccountEmployeeToolGuard(
                   input.personalMemoryInput,
                 ),
               ),
-              isScheduleChangeNotice: options.isScheduleChangeNotice,
               acceptsContinuationMaterial:
                 turn === 'continuation' && !special && !outgoing.purpose,
               reader:
@@ -2528,7 +2540,6 @@ export function installAccountEmployeeToolGuard(
               liveEvents ? session : undefined,
               {
                 continuation: turn === 'continuation',
-                isScheduleChangeNotice: options.isScheduleChangeNotice,
               },
             )
           : undefined,
@@ -3510,7 +3521,6 @@ export async function installAccountEmployeeTools(
     modules: AccountEmployeeToolModules;
     webSearchEnabled?: boolean;
     readToolTurn?(sessionId: string): AccountToolTurn;
-    isScheduleChangeNotice?(message: UserMessage): boolean;
     prepareOrdinaryInput?(
       agent: Agent,
       message: Agent['inbox']['nextTurn'][number],
@@ -3579,7 +3589,6 @@ export async function installAccountEmployeeTools(
     preparedTeamIntent: input.preparedTeamIntent,
     preparedVocational: input.preparedVocational,
     readToolTurn: input.readToolTurn,
-    isScheduleChangeNotice: input.isScheduleChangeNotice,
     prepareOrdinaryInput: input.prepareOrdinaryInput,
     joinContextSections: input.joinContextSections,
     goalDefinition: input.goalDefinition,

@@ -1416,6 +1416,54 @@ it('publishes batched account mux frames under one proof transaction and leaks z
   expect(received.slice(3)).toEqual(removals);
   expect(f.publishAccount).toHaveBeenCalledTimes(2);
 
+  const openedAccess = once(peer, 'message');
+  browser.send(
+    JSON.stringify({
+      type: 'open',
+      streamId: 'access',
+      endpoint: 'remoteAccess/follow',
+      payload: { args: {} },
+    }),
+  );
+  await openedAccess;
+  const sources = Array.from({ length: 70 }, (_, index) => ({
+    employeeInstanceId: randomUUID(),
+    threadId: randomUUID(),
+    nativeSessionId: 'root-' + index,
+  }));
+  const restorations = sources.map(({ nativeSessionId }) =>
+    JSON.stringify({
+      type: 'item',
+      streamId: 'access',
+      value: {
+        type: 'upsert',
+        grant: {
+          resource: { kind: 'session', id: nativeSessionId },
+          actions: ['schedule/list'],
+        },
+      },
+    }),
+  );
+  const allRestored = new Promise((resolve) => {
+    browser.on('message', () => {
+      if (received.length === 143) resolve();
+    });
+  });
+  peer.send(
+    JSON.stringify({
+      peer: request.headers[accountPublicationPeerHeader],
+      proof: { ...makeProof(), sources },
+      streamId: 'access',
+      accessRestorationBatches: [
+        restorations.slice(0, 64),
+        restorations.slice(64),
+      ],
+    }),
+  );
+  await allRestored;
+  expect(received.slice(73)).toEqual(restorations);
+  expect(f.publishAccount).toHaveBeenCalledTimes(3);
+
   // A later denied publication cannot release any of its queued frames.
   f.publishAccount.mockRejectedValueOnce(
     new DataAccessError('authorization_denied'),
@@ -1429,7 +1477,13 @@ it('publishes batched account mux frames under one proof transaction and leaks z
     }),
   );
   expect((await closed)[0]).toBe(4403);
-  expect(received).toEqual(['batch-1', 'batch-2', 'batch-3', ...removals]);
+  expect(received).toEqual([
+    'batch-1',
+    'batch-2',
+    'batch-3',
+    ...removals,
+    ...restorations,
+  ]);
 });
 
 it('isolates legacy single frames and batched mux frames without closing the shared socket and rejects control-prefixed frames', async () => {

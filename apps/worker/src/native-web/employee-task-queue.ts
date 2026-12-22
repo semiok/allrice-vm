@@ -297,6 +297,8 @@ export async function assertEmployeeInboxClaim(
       and thread_id=${task.threadId} and native_session_id=${task.nativeSessionId}
       and login_session_id is not distinct from ${task.loginSessionId}::uuid
       and source=${task.source} and request_id=${task.requestId}
+      and input->>'requeuedPromptRequestId' is not distinct from
+        ${typeof task.input.requeuedPromptRequestId === 'string' ? task.input.requeuedPromptRequestId : null}::text
       and claim_id=${task.claimId} and claim_generation=${host.generation}
       and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
       and native_attempt_id=${task.attempt.attemptId} and native_operation='dispatch'
@@ -690,8 +692,7 @@ export function createEmployeeTaskDispatcher(input: {
         if (
           !checkpoint ||
           task.source === 'delegation' ||
-          (task.source === 'prompt' &&
-            isNativeContinuationRequest(task.input.request))
+          task.source === 'prompt'
         )
           unoffered.set(task.id, {
             proof: {
@@ -1116,6 +1117,10 @@ export function createEmployeeTaskDispatcher(input: {
           throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
       }
     } catch (error) {
+      // The arm threw before a Guest call. Its proposed attempt owns the
+      // only no-offer CAS. If the arm rolled back, leave the prior recovery
+      // decision intact so the original checkpoint can be tried again.
+      if (unoffered.has(task.id)) throw error;
       try {
         await queue.uncertain(host, task);
       } catch (settlementError) {

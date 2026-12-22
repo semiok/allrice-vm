@@ -834,7 +834,8 @@ export function createExecutionMethods(
           await tx`update allrice_d_entry_task_queue set state='queued', eligible_at='-infinity',
             native_attempt_id=null, native_operation=null, native_instance_id=null, native_epoch=null,
             native_generation=null, native_receipt_id=null, native_message_id=null, native_cursor=null,
-            input=input - ${steerAttemptKey}::text - ${steeredIntoKey}::text - 'teamReturnDismissed',
+            input=(input - ${steerAttemptKey}::text - ${steeredIntoKey}::text - 'teamReturnDismissed')
+              || jsonb_build_object('requeuedPromptRequestId', gen_random_uuid()::text),
             updated_at=clock_timestamp()
           where id in ${tx(restore)}`;
           await stageDEntryTaskWake(tx, {

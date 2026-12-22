@@ -1,3 +1,5 @@
+import { accountNativePromptRequestId } from '../native-inbox-facts.mjs';
+import { isNativeScheduleChangeNotice } from '../native-inbox-facts.mjs';
 import { isLiveDirectSubagent } from './subagent-policy.js';
 import { inspectNativeSession } from '../native-session-observation.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -77,6 +79,7 @@ export type NativeInboxLookup = (
     teamReturn?: true;
     steered?: true;
     continuation?: true;
+    nativeRequestId?: string;
     terminalDetails?: true;
     settlement?: {
       cursor: number;
@@ -109,23 +112,20 @@ function nativeRequestScope(source: UserMessage['source'] | undefined) {
     : undefined;
 }
 
-function nativeRequestId(source: UserMessage['source'] | undefined) {
-  return (source?.kind === 'user' || source?.kind === 'retry') &&
-    'rpcId' in source &&
-    typeof source.rpcId === 'string'
-    ? source.rpcId
-    : undefined;
-}
-
 export function matchesNativeRequest(
   source: UserMessage['source'],
-  wanted: Pick<NativeInboxLookup, 'requestId' | 'scopeId' | 'continuation'>,
+  wanted: Pick<
+    NativeInboxLookup,
+    'requestId' | 'scopeId' | 'continuation' | 'nativeRequestId'
+  >,
 ) {
-  const requestId = nativeRequestId(source);
+  const requestId = accountNativePromptRequestId(source);
   return (
     source?.kind === (wanted.continuation ? 'retry' : 'user') &&
     requestId !== undefined &&
     (wanted.requestId === undefined || requestId === wanted.requestId) &&
+    (wanted.nativeRequestId === undefined ||
+      ('rpcId' in source && source.rpcId === wanted.nativeRequestId)) &&
     (wanted.scopeId === undefined ||
       nativeRequestScope(source) === wanted.scopeId)
   );
@@ -140,7 +140,7 @@ function matchesInboxSource(
   message: UserMessage,
   wanted: Pick<
     NativeInboxLookup,
-    'source' | 'requestId' | 'scopeId' | 'continuation'
+    'source' | 'requestId' | 'scopeId' | 'continuation' | 'nativeRequestId'
   >,
 ) {
   const { source } = message;
@@ -182,7 +182,7 @@ export function indexNativeInboxAcceptances({
   }
   function record(byId: typeof splices, receipt: Receipt) {
     add(byId, receipt.message.id, receipt);
-    const requestId = nativeRequestId(receipt.message.source);
+    const requestId = accountNativePromptRequestId(receipt.message.source);
     if (requestId !== undefined) add(requests, requestId, receipt);
   }
   events.forEach((event, offset) => {
@@ -246,12 +246,13 @@ function failedClaimedTurn(
   prompt?: { after: number; managed: boolean; original?: UserMessage },
 ) {
   const inbox = {
-    'next-turn': [] as string[],
-    'next-step': [] as string[],
+    'next-turn': [] as UserMessage[],
+    'next-step': [] as UserMessage[],
   };
   let turn: number | undefined;
   let claimed: number | undefined;
-  let claims = 0;
+  const claimedBatch: UserMessage[] = [];
+  let workClaims = 0;
   let stepped = false;
   let compactedBeforeStep = false;
   let returnedBeforeStep = false;
@@ -265,7 +266,8 @@ function failedClaimedTurn(
     if (event.type === 'turn/start') {
       turn = event.data.turn;
       claimed = undefined;
-      claims = 0;
+      claimedBatch.length = 0;
+      workClaims = 0;
       stepped = false;
       compactedBeforeStep = false;
       returnedBeforeStep = false;
@@ -275,7 +277,7 @@ function failedClaimedTurn(
       event.type === 'compaction/start' &&
       event.data.turn === turn &&
       claimed === turn &&
-      claims === 1 &&
+      workClaims === 1 &&
       !stepped
     )
       compactedBeforeStep = true;
@@ -287,8 +289,8 @@ function failedClaimedTurn(
           // A returned input still owns its original acceptance and may run.
           if (
             reason !== 'interrupted' &&
-            !inbox['next-turn'].includes(messageId) &&
-            !inbox['next-step'].includes(messageId)
+            !inbox['next-turn'].some(({ id }) => id === messageId) &&
+            !inbox['next-step'].some(({ id }) => id === messageId)
           )
             return turn;
           turn = undefined;
@@ -300,11 +302,11 @@ function failedClaimedTurn(
           event.data.reason.error.code === 'MODEL_SWITCH_COMPACTION_FAILED'
         ) {
           const retired =
-            claims === 1 &&
+            workClaims === 1 &&
             !stepped &&
             returnedBeforeStep &&
-            !inbox['next-turn'].includes(messageId) &&
-            !inbox['next-step'].includes(messageId) &&
+            !inbox['next-turn'].some(({ id }) => id === messageId) &&
+            !inbox['next-step'].some(({ id }) => id === messageId) &&
             !events.some(
               (later) =>
                 later.seq > event.seq &&
@@ -316,8 +318,8 @@ function failedClaimedTurn(
         const managedBeforeStep = prompt.managed && !stepped;
         const discardedClaim =
           reason === 'aborted' &&
-          !inbox['next-turn'].includes(messageId) &&
-          !inbox['next-step'].includes(messageId) &&
+          !inbox['next-turn'].some(({ id }) => id === messageId) &&
+          !inbox['next-step'].some(({ id }) => id === messageId) &&
           !events.some(
             (later) =>
               later.seq > event.seq &&
@@ -325,7 +327,7 @@ function failedClaimedTurn(
               later.data.inserted.some(({ id }) => id === messageId),
           );
         const failed =
-          claims === 1 &&
+          workClaims === 1 &&
           (compactedBeforeStep || managedBeforeStep) &&
           (discardedClaim || reason === 'error' || reason === 'blocked');
         return failed ? turn : undefined;
@@ -340,11 +342,7 @@ function failedClaimedTurn(
     const { target, start, removedCount = 0, inserted, outcome } = event.data;
     const pending = inbox[target];
     if (start < 0 || start + removedCount > pending.length) return;
-    const removed = pending.splice(
-      start,
-      removedCount,
-      ...inserted.map(({ id }) => id),
-    );
+    const removed = pending.splice(start, removedCount, ...inserted);
     if (
       prompt?.original &&
       turn !== undefined &&
@@ -354,8 +352,11 @@ function failedClaimedTurn(
       start === 0 &&
       removed.length === 0 &&
       outcome === undefined &&
-      inserted.length === 1 &&
-      isDeepStrictEqual(inserted[0], prompt.original)
+      workClaims === 1 &&
+      claimedBatch.some((message) =>
+        isDeepStrictEqual(message, prompt.original),
+      ) &&
+      isDeepStrictEqual(inserted, claimedBatch)
     )
       returnedBeforeStep = true;
     // rc.2 claims next-turn at its head while an open turn owns the splice.
@@ -367,10 +368,14 @@ function failedClaimedTurn(
       inserted.length === 0 &&
       outcome === undefined
     ) {
-      claims += removed.length;
+      claimedBatch.push(...removed);
+      const work = removed.filter(
+        (message) => !prompt || !isNativeScheduleChangeNotice(message),
+      );
+      workClaims += work.length;
       if (
-        removed.length === 1 &&
-        removed[0] === messageId &&
+        work.length === 1 &&
+        work[0]?.id === messageId &&
         (!prompt || event.seq > prompt.after)
       )
         claimed = turn;
@@ -476,13 +481,14 @@ export function nativeInboxFacts(
     ((input && input.seq <= accepted.seq) ||
       inspection.events.some((event, index) => {
         const conflicting = (message: Input) =>
-          nativeRequestId(message.source) === wanted.requestId &&
+          accountNativePromptRequestId(message.source) === wanted.requestId &&
           (index < inspection.inheritedEventCount || !matchesInput(message));
         if (event.type === 'agent/inbox/spliced')
           return event.data.inserted.some(
             (message) =>
               conflicting(message) ||
-              (nativeRequestId(message.source) === wanted.requestId &&
+              (accountNativePromptRequestId(message.source) ===
+                wanted.requestId &&
                 !matchesSpliceTarget(event.data.target)),
           );
         return event.type === 'user/message' && conflicting(event.data);
@@ -1235,6 +1241,7 @@ export function nativeDispatchInboxOutcome(
   wanted: {
     source: 'prompt' | 'delegation';
     requestId: string;
+    nativeRequestId?: string;
     scopeId: string;
     continuation?: true;
   },
@@ -1243,16 +1250,16 @@ export function nativeDispatchInboxOutcome(
     return { kind: 'unknown' as const };
   const receipt = nativeInboxFacts(journal, wanted);
   if (receipt) return { kind: 'accepted' as const, receipt };
+  const wireRequestId = wanted.nativeRequestId ?? wanted.requestId;
+  const hasNativeRequest = ({ source }: UserMessage) =>
+    (source.kind === 'user' || source.kind === 'retry') &&
+    'rpcId' in source &&
+    source.rpcId === wireRequestId;
   if (
     journal.events.some((event) => {
       if (event.type === 'agent/inbox/spliced')
-        return event.data.inserted.some(
-          ({ source }) => nativeRequestId(source) === wanted.requestId,
-        );
-      return (
-        event.type === 'user/message' &&
-        nativeRequestId(event.data.source) === wanted.requestId
-      );
+        return event.data.inserted.some(hasNativeRequest);
+      return event.type === 'user/message' && hasNativeRequest(event.data);
     })
   )
     return { kind: 'unknown' as const };

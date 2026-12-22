@@ -20,6 +20,7 @@ import {
   DEntryTeamReturnAuthorizationSchema,
   BrandMediaAiTicketSchema,
   sameDEntryAccountVm,
+  UuidSchema,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionBinding,
   type DEntryTaskSteer,
@@ -783,6 +784,12 @@ export function createAccountHostTaskRuntime(
                 source: task.source,
                 requestId: task.requestId,
                 scopeId: attempt.attemptId,
+                ...(task.source === 'prompt' &&
+                  task.input.requeuedPromptRequestId !== undefined && {
+                    nativeRequestId: UuidSchema.parse(
+                      task.input.requeuedPromptRequestId,
+                    ),
+                  }),
                 ...accountTaskContinuation(task),
               },
               signal,
@@ -1234,10 +1241,18 @@ export function createAccountHostTaskRuntime(
             binding.nativeSessionId,
             source === 'delegation' ? task.id : undefined,
           );
-          const prompt = TYPERT_REMOTE.methods['session/prompt']
+          const nativeRequestId =
+            task.source === 'prompt' &&
+            task.input.requeuedPromptRequestId !== undefined
+              ? UuidSchema.parse(task.input.requeuedPromptRequestId)
+              : undefined;
+          const requeuedPrompt = nativeRequestId
+            ? { requestId: task.requestId, nativeRequestId }
+            : undefined;
+          const promptSchema = TYPERT_REMOTE.methods['session/prompt']
             .input({ strict: true })
-            .create()
-            .parse({ request: task.input.request });
+            .create();
+          const prompt = promptSchema.parse({ request: task.input.request });
           const receipts = [
             ...new Set(
               prompt.request.content
@@ -1385,6 +1400,7 @@ export function createAccountHostTaskRuntime(
               scopeId,
               access: 'execute',
               ...(carrier && { managedTurn: 2 }),
+              ...(requeuedPrompt && { requeuedPrompt }),
               identity: {
                 organizationId: binding.organizationId,
                 workspaceId: binding.workspaceId,
@@ -1613,15 +1629,19 @@ export function createAccountHostTaskRuntime(
               const invocation = {
                 endpoint: 'session/prompt',
                 scopeId,
-                args: report
-                  ? {
-                      ...prompt,
-                      request: {
-                        ...prompt.request,
-                        content: [{ type: 'text' as const, text: report.text }],
-                      },
-                    }
-                  : prompt,
+                args: promptSchema.parse({
+                  ...prompt,
+                  request: {
+                    ...prompt.request,
+                    ...(report && {
+                      content: [{ type: 'text' as const, text: report.text }],
+                    }),
+                    ...(nativeRequestId && {
+                      requestId: nativeRequestId,
+                      mode: 'queue' as const,
+                    }),
+                  },
+                }),
               } as const;
               if (needsPicker && !modelSync && !reuseSyncedModel)
                 throw denied();

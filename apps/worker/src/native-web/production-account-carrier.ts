@@ -3737,22 +3737,7 @@ export function createProductionAccountCarrier(
                                 const sources = additions.map(({ root }) =>
                                   rootSource(root),
                                 );
-                                if (
-                                  frames.length > 64 ||
-                                  (frames.length > 1 && !socket.sendBatch)
-                                ) {
-                                  // A complete native baseline keeps one final
-                                  // authorization beyond the upsert batch limit.
-                                  await send(
-                                    { type: 'item', streamId, value: baseline },
-                                    undefined,
-                                    undefined,
-                                    grants.map(({ root }) => rootSource(root)),
-                                  );
-                                } else if (
-                                  frames.length > 1 &&
-                                  socket.sendBatch
-                                ) {
+                                if (frames.length > 1 && socket.sendBatch) {
                                   await socket.sendBatch(
                                     frames.map((frame) =>
                                       JSON.stringify(frame),
@@ -3762,12 +3747,10 @@ export function createProductionAccountCarrier(
                                     streamId,
                                   );
                                 } else {
-                                  await send(
-                                    frames[0]!,
-                                    undefined,
-                                    undefined,
-                                    sources,
-                                  );
+                                  for (const [index, frame] of frames.entries())
+                                    await send(frame, undefined, undefined, [
+                                      sources[index]!,
+                                    ]);
                                 }
                                 if (browserCancel.signal.aborted) return false;
                                 for (const { root } of additions)

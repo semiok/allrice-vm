@@ -855,6 +855,7 @@ export function createIntakeMethods(
         context.actor.type !== 'user' ||
         context.actor.id !== address.personId ||
         context.organizationId !== address.organizationId ||
+        input.input.requeuedPromptRequestId !== undefined ||
         (input.input.brandMediaAi !== undefined) !==
           Boolean(authorizeBrandMedia)
       )

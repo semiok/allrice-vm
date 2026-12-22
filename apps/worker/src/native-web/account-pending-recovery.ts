@@ -1,3 +1,4 @@
+import { accountNativePromptRequestId } from './native-inbox-facts.mjs';
 import type { inspectNativeSession } from './native-session-observation.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -90,7 +91,7 @@ export function readAccountRecoveryCut(
           ? !isNativeContinuationInput(message)
           : source?.kind !== 'user') ||
         !('rpcId' in source) ||
-        source.rpcId !== wanted.requestId ||
+        accountNativePromptRequestId(source) !== wanted.requestId ||
         source.principal?.kind !== 'allrice-d-entry' ||
         (wanted.scopeId !== undefined &&
           (!('scopeId' in source.principal) ||

@@ -33,6 +33,7 @@ import {
   type AccountStartupSelection,
   accountFirstEntryResult,
   accountFramePrefix,
+  isAccountAccessRestorationBatch,
   isAccountAccessRevocationBatch,
   accountPortalDeadlineHeader,
   accountPromptMaxEnvelopeBytes,
@@ -2945,6 +2946,7 @@ export function createDEntryAccountWorkbenchHandlers(
           >;
         },
         options?: {
+          accessBatch?: 'restoration' | 'revocation';
           activity?: true;
           directory?: true;
           followTerminal?: true;
@@ -3085,11 +3087,14 @@ export function createDEntryAccountWorkbenchHandlers(
           const batchOutput = Array.isArray(output);
           let payload: Record<string, unknown>;
           if (batchOutput && output.length > 64) {
-            if (pin || sources.length || !streamId) throw denied();
+            if (pin || !options?.accessBatch || !streamId) throw denied();
             const frameBatches = [];
             for (let start = 0; start < output.length; start += 64)
               frameBatches.push(output.slice(start, start + 64));
-            payload = { frameBatches, streamId };
+            payload =
+              options.accessBatch === 'restoration'
+                ? { accessRestorationBatches: frameBatches, streamId }
+                : { frameBatches, streamId };
           } else if (batchOutput) {
             if (!output.length || (pin && !options?.activity)) throw denied();
             payload = { frames: output, ...(streamId && { streamId }) };
@@ -3330,17 +3335,29 @@ export function createDEntryAccountWorkbenchHandlers(
           ? createLinkedAbortSignal([active, caller])
           : undefined;
         const delivery = deliveryLink?.signal ?? active;
-        if (
-          !sources ||
-          !frames.length ||
-          (frames.length > 64 &&
-            (sources.length ||
-              !isAccountAccessRevocationBatch(frames, streamId)))
-        )
-          throw denied();
+        if (!sources || !frames.length) throw denied();
         for (const frame of frames)
           if (frame.startsWith(accountFramePrefix)) throw denied();
-        await publishFrame(frames, delivery, sources, streamId);
+        let accessBatch: 'restoration' | 'revocation' | undefined;
+        if (frames.length > 64) {
+          if (sources.length) {
+            if (!isAccountAccessRestorationBatch(frames, streamId, sources))
+              throw denied();
+            accessBatch = 'restoration';
+          } else {
+            if (!isAccountAccessRevocationBatch(frames, streamId))
+              throw denied();
+            accessBatch = 'revocation';
+          }
+        }
+        await publishFrame(
+          frames,
+          delivery,
+          sources,
+          streamId,
+          undefined,
+          accessBatch && { accessBatch },
+        );
       }
       async function sendPinnedDelegation(
         sources: DEntryAccountPublicationSource[],

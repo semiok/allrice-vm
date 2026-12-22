@@ -677,10 +677,6 @@ export async function apply(ctx: Context, config: Configuration) {
   const carrierOffer = managedCarrierOffer(z);
   let managedCarrier: ManagedCarrierOffer | undefined;
   let readToolTurn: ((id: string) => AccountToolTurn) | undefined;
-  type ScheduleChangeNotice = NonNullable<
-    Parameters<typeof installAccountEmployeeTools>[1]['isScheduleChangeNotice']
-  >;
-  let isScheduleChangeNotice: ScheduleChangeNotice | undefined;
   const delegationFence = createAccountDelegationToolFence();
   const isHumanRootTurn = (agent: Agent) =>
     agent.session.header.parentSession === undefined &&
@@ -1211,8 +1207,6 @@ export async function apply(ctx: Context, config: Configuration) {
           );
       },
     }),
-    isScheduleChangeNotice: (message) =>
-      isScheduleChangeNotice?.(message) === true,
     readToolTurn(id) {
       const agent = ctx.agents.get(id as SessionId);
       const turn = readToolTurn?.(id) ?? 'other';
@@ -1962,10 +1956,15 @@ export async function apply(ctx: Context, config: Configuration) {
           source: z.enum(['prompt', 'delegation']),
           requestId: z.string().min(1).max(256),
           scopeId: z.uuid(),
+          nativeRequestId: z.uuid().optional(),
           continuation: z.literal(true).optional(),
         })
         .parse(input);
-      if (wanted.continuation && wanted.source !== 'prompt')
+      if (
+        (wanted.continuation && wanted.source !== 'prompt') ||
+        (wanted.nativeRequestId &&
+          (wanted.source !== 'prompt' || wanted.continuation))
+      )
         return { kind: 'unknown' };
       const sessionId = id as SessionId;
       const live = ctx.sessions.get(sessionId);
@@ -2878,20 +2877,17 @@ export async function apply(ctx: Context, config: Configuration) {
       _drain: unknown,
       brandMediaOrigin: NonNullable<typeof readBrandMediaOrigin>,
       toolTurn: NonNullable<typeof readToolTurn>,
-      scheduleChangeNotice?: ScheduleChangeNotice,
     ) {
       readAntOrigin = read;
       readAntBusy = busy;
       readBrandMediaOrigin = brandMediaOrigin;
       readToolTurn = toolTurn;
-      isScheduleChangeNotice = scheduleChangeNotice;
       return () => {
         if (readAntOrigin === read) {
           readAntOrigin = undefined;
           readAntBusy = undefined;
           readBrandMediaOrigin = undefined;
           readToolTurn = undefined;
-          isScheduleChangeNotice = undefined;
         }
       };
     },

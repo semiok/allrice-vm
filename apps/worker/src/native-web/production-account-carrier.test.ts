@@ -620,6 +620,14 @@ describe('account browser directory', () => {
         threadId: randomUUID(),
         nativeSessionId: 'late-inflight-session',
       };
+      const restoredRoots = [
+        late,
+        ...Array.from({ length: 69 }, (_, index) => ({
+          ...root,
+          threadId: randomUUID(),
+          nativeSessionId: 'restored-session-' + index,
+        })),
+      ];
       const grant = (id: string) => ({
         resource: { kind: 'session', id },
         actions: ['session/get'],
@@ -628,7 +636,12 @@ describe('account browser directory', () => {
       const baseline = (id: string) => ({
         type: 'baseline',
         owner: false,
-        grants: [grant(id), ...(restored ? [grant(late.nativeSessionId)] : [])],
+        grants: [
+          grant(id),
+          ...(restored
+            ? restoredRoots.map(({ nativeSessionId }) => grant(nativeSessionId))
+            : []),
+        ],
       });
       const remove = (id: string) => ({
         type: 'remove',
@@ -651,7 +664,7 @@ describe('account browser directory', () => {
         visible === next
           ? [root, next, late]
           : restored
-            ? [visible, late]
+            ? [visible, ...restoredRoots]
             : [visible];
       let streams = 0;
       type Open = Parameters<typeof createProductionAccountCarrier>[0];
@@ -762,6 +775,12 @@ describe('account browser directory', () => {
           .map(([raw]) => JSON.parse(raw))
           .filter((frame) => frame.streamId === 'access')
           .map((frame) => frame.value);
+      const sendBatch = vi.fn<
+        NonNullable<Parameters<typeof carrier.mux>[0]['sendBatch']>
+      >(async (rawFrames, _signal, sources) => {
+        for (const raw of rawFrames)
+          await send(raw, undefined, undefined, undefined, sources);
+      });
       const mux = carrier
         .mux({
           signal: stop.signal,
@@ -769,6 +788,7 @@ describe('account browser directory', () => {
           publication: true,
           publish: vi.fn(),
           send,
+          sendBatch,
           incoming: (async function* () {
             yield {
               type: 'open',
@@ -840,19 +860,30 @@ describe('account browser directory', () => {
         carrier.didPublishDirectory?.(
           {
             revision: 3,
-            roots: [late],
+            roots: restoredRoots,
           } as DEntryAccountDirectory,
           'next-page',
         );
         await expect
           .poll(() => frames().slice(afterWithdrawal))
-          .toContainEqual({
-            type: 'upsert',
-            grant: {
-              ...grant(late.nativeSessionId),
-              actions: ['session/get', 'schedule/list'],
-            },
-          });
+          .toEqual(
+            restoredRoots.map(({ nativeSessionId }) => ({
+              type: 'upsert',
+              grant: {
+                ...grant(nativeSessionId),
+                actions: ['session/get', 'schedule/list'],
+              },
+            })),
+          );
+        expect(frames().filter(({ type }) => type === 'baseline')).toHaveLength(
+          1,
+        );
+        const [restorations, , sources, streamId] = sendBatch.mock.lastCall!;
+        expect(restorations).toHaveLength(70);
+        expect(sources?.map(({ nativeSessionId }) => nativeSessionId)).toEqual(
+          restoredRoots.map(({ nativeSessionId }) => nativeSessionId),
+        );
+        expect(streamId).toBe('access');
       } finally {
         stop.abort();
         deliverBaseline.resolve();

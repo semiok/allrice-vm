@@ -1,3 +1,4 @@
+import { accountNativePromptRequestId } from './native-inbox-facts.mjs';
 import { hasDirectNativeParent } from './allrice-agent-tree.mjs';
 import { Buffer } from 'node:buffer';
 import { ReadableStream } from 'node:stream/web';
@@ -100,11 +101,13 @@ export function observeNativePrompts(
       if (!hasDirectNativeParent(scope, original(agent), parent))
         return undefined;
     }
+    const requestId = accountNativePromptRequestId(source);
+    if (requestId === undefined) return undefined;
     return sourceKey(
       session.id,
       parentSessionId,
       source.principal.scopeId,
-      source.rpcId,
+      requestId,
       continuation,
     );
   }

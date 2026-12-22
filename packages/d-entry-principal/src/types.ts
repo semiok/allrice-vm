@@ -20,6 +20,14 @@ import type {
   TypertRemoteValue,
 } from '@deepseek-ai/dsh-typert-protocol';
 
+const requeuedPromptSchema = z
+  .strictObject({
+    requestId: z.string().min(1).max(256),
+    nativeRequestId: UuidSchema,
+  })
+  .refine(({ requestId, nativeRequestId }) => requestId !== nativeRequestId);
+type RequeuedPrompt = Readonly<z.infer<typeof requeuedPromptSchema>>;
+
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface PrincipalMap {
     'allrice-d-entry': Readonly<{
@@ -27,6 +35,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
       scopeId: string;
       identity: DEntryIdentity;
       managedTurn?: 2;
+      requeuedPrompt?: RequeuedPrompt;
     }>;
   }
 }
@@ -36,6 +45,7 @@ export type DEntryPrincipalIssue = Readonly<{
   identity: DEntryIdentity;
   access: 'history' | 'execute';
   managedTurn?: 2;
+  requeuedPrompt?: RequeuedPrompt;
   root: Readonly<{
     nativeSessionId: string;
     rootOriginDigest: string;
@@ -257,6 +267,7 @@ const scopeSchema = z
     identity: DEntryIdentitySchema,
     access: z.enum(['history', 'execute']),
     managedTurn: z.literal(2).optional(),
+    requeuedPrompt: requeuedPromptSchema.optional(),
     root: z
       .object({
         nativeSessionId: z.string().min(1),
@@ -268,11 +279,13 @@ const scopeSchema = z
   })
   .strict();
 export const DEntryPrincipalIssueSchema = scopeSchema.refine(
-  (issue) => issue.managedTurn === undefined || issue.access === 'execute',
+  (issue) =>
+    issue.access === 'execute' ||
+    (issue.managedTurn === undefined && issue.requeuedPrompt === undefined),
 );
 export const DEntryScopeIssueSchema = z.union([
   DEntryPrincipalIssueSchema,
-  scopeSchema.omit({ managedTurn: true }).extend({
+  scopeSchema.omit({ managedTurn: true, requeuedPrompt: true }).extend({
     access: z.literal('page'),
     root: scopeSchema.shape.root.optional(),
     terminalOwner: z.literal(true).optional(),

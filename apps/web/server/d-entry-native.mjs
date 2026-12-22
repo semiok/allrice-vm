@@ -17,6 +17,7 @@ import {
   accountDirectorySchema,
   accountFramePrefix,
   accountFrameSchema,
+  isAccountAccessRestorationBatch,
   isAccountAccessRevocationBatch,
   accountMuxSeatStream,
   accountMuxStreamLimit,
@@ -1229,7 +1230,11 @@ export function createDEntryNativeGateway({
                   await finishStream(terminal, proof, send, false);
                   continue;
                 }
-                const batches = delivered.frameBatches;
+                const restoration =
+                  delivered.accessRestorationBatches !== undefined;
+                const batches = restoration
+                  ? delivered.accessRestorationBatches
+                  : delivered.frameBatches;
                 const batched = batches !== undefined;
                 const rawFrames = batched
                   ? Array.isArray(batches) &&
@@ -1276,12 +1281,24 @@ export function createDEntryNativeGateway({
                   (batched &&
                     (delivered.frames !== undefined ||
                       delivered.pin !== undefined ||
-                      proof.sources.length ||
                       proof.modelDisclosure ||
                       proof.delegation ||
                       proof.delegationTeam ||
                       !batchFrames ||
-                      !isAccountAccessRevocationBatch(batchFrames, streamId)))
+                      (restoration
+                        ? delivered.frameBatches !== undefined ||
+                          sharedStreams.get(streamId)?.endpoint !==
+                            'remoteAccess/follow' ||
+                          !isAccountAccessRestorationBatch(
+                            batchFrames,
+                            streamId,
+                            proof.sources,
+                          )
+                        : proof.sources.length ||
+                          !isAccountAccessRevocationBatch(
+                            batchFrames,
+                            streamId,
+                          ))))
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
                 frameLog.phase = 'publication';

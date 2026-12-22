@@ -50,7 +50,7 @@ export function accountTaskInboxAcceptance(task: DEntryTaskClaim) {
   if (!attempt) return;
   const receipt = attempt.messageId
     ? attempt
-    : attempt.operation === 'resume' && accountTaskContinuationCut(task)
+    : attempt.operation === 'resume' && task.source === 'prompt'
       ? task.checkpoint?.source
       : undefined;
   if (!receipt?.messageId || receipt.cursor === null || !receipt.receiptId)
@@ -93,6 +93,10 @@ export async function readAccountDispatchReceipt(
       source,
       requestId: task.requestId,
       scopeId: attempt.attemptId,
+      ...(source === 'prompt' &&
+        task.input.requeuedPromptRequestId !== undefined && {
+          nativeRequestId: UuidSchema.parse(task.input.requeuedPromptRequestId),
+        }),
       ...accountTaskContinuation(task),
       ...(messageId !== undefined && { messageId }),
     },

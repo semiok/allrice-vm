@@ -1,3 +1,4 @@
+import { isNativeScheduleChangeNotice } from '../native-inbox-facts.mjs';
 import {
   accountDisclosurePolicy,
   accountHistoryRecord,
@@ -331,7 +332,6 @@ export function isNativeTurnAdvisory(message: Pick<UserMessage, 'source'>) {
  * remaining reply and notice IDs against the original native journal. */
 export type AccountHistorySourcePolicy = {
   continuation?: boolean;
-  isScheduleChangeNotice?(message: UserMessage): boolean;
 };
 
 export function readAccountToolDisclosure(
@@ -390,7 +390,14 @@ export function readAccountToolDisclosure(
     memoryProjected: boolean;
     brandFrame?: BrandMediaFrame;
   };
-  const safeSummaries = new Map<number, CompactionProjection>();
+  const compactionSummaries = new Map<
+    number,
+    CompactionProjection & {
+      shadowed: readonly number[];
+      start: number;
+      end: number;
+    }
+  >();
   let compacting: CompactionProjection | undefined;
   let step:
     | {
@@ -606,13 +613,14 @@ export function readAccountToolDisclosure(
       case 'compaction/summary':
         if (
           compacting &&
-          (compacting.projected ||
-            compacting.memoryProjected ||
-            compacting.brandFrame) &&
           event.data.compactionId === compacting.compactionId &&
           event.data.llmStreamCall === true
         )
-          safeSummaries.set(event.seq, compacting);
+          compactionSummaries.set(event.seq, {
+            ...compacting,
+            shadowed: event.data.shadowedSeqs,
+            ...event.data.shadowedRange,
+          });
         break;
       case 'compaction/end':
         compacting = undefined;
@@ -628,7 +636,7 @@ export function readAccountToolDisclosure(
       case 'user/message': {
         const { id, source } = event.data;
         const inputKind: string = source.kind;
-        if (policy?.isScheduleChangeNotice?.(event.data)) break;
+        if (isNativeScheduleChangeNotice(event.data)) break;
         if (brandMedia?.protectedInput?.(event.data)) {
           unprovenBrandData = true;
           afterRestrictedCall = true;
@@ -688,7 +696,7 @@ export function readAccountToolDisclosure(
           const summary =
             sources?.[1] === undefined
               ? undefined
-              : safeSummaries.get(sources[1]);
+              : compactionSummaries.get(sources[1]);
           const projection =
             summary?.anchor === sources?.[0] &&
             summary?.compactionId === source.compactionId
@@ -717,19 +725,32 @@ export function readAccountToolDisclosure(
               ))
           )
             hide(id, event.seq);
-          else if (
+          if (
             continuation &&
-            projection?.projected &&
+            projection &&
             sources &&
+            isNativeCompactionRecord(event) &&
             typeof event.surfaceOp === 'object' &&
-            event.surfaceOp.op === 'replace'
+            event.surfaceOp.op === 'replace' &&
+            projection.start === event.surfaceOp.startSeq &&
+            projection.end === event.surfaceOp.endSeq &&
+            projection.shadowed[0] === projection.start &&
+            projection.shadowed.at(-1) === projection.end &&
+            projection.shadowed.length === sources.length - 2 &&
+            projection.shadowed.every(
+              (seq, index) => seq === sources[index + 2],
+            )
           ) {
-            const { startSeq, endSeq } = event.surfaceOp;
-            for (const sequence of sources) {
-              if (sequence >= startSeq && sequence <= endSeq)
-                continuationRestricted.delete(sequence);
+            // The replacement range follows visible surface order. A prior
+            // replacement can put a higher native sequence before a lower one.
+            let replacedRestricted = false;
+            for (const sequence of projection.shadowed) {
+              if (continuationRestricted.delete(sequence))
+                replacedRestricted = true;
             }
-            if (!continuationRestricted.size) {
+            if (replacedRestricted && !projection.projected)
+              continuationRestricted.add(event.seq);
+            if (projection.projected && !continuationRestricted.size) {
               boundaries.add(id);
               afterRestrictedCall = false;
             }
@@ -947,12 +968,23 @@ export function readAccountToolDisclosure(
         if (memory) memorySequences.add(event.seq);
         if (fileHistory) fileHistorySequences.add(event.seq);
         if (
-          continuationCalls.has(toolCallId) ||
-          (continuation &&
-            source !== undefined &&
-            continuationRestricted.has(source))
-        )
+          continuation &&
+          source !== undefined &&
+          continuationRestricted.has(source)
+        ) {
+          const prune = events[event.seq - 1];
+          if (
+            previous &&
+            event.sourceEventSeqs?.length === 1 &&
+            prune?.type === 'compaction/prune' &&
+            prune.data.shadowedSeqs.length === 1 &&
+            prune.data.shadowedSeqs[0] === source
+          )
+            continuationRestricted.delete(source);
           continuationRestricted.add(event.seq);
+        } else if (continuationCalls.has(toolCallId)) {
+          continuationRestricted.add(event.seq);
+        }
         if (restricted) hide(id, event.seq);
         // Earlier memory and vocational results can remain model input or
         // be restated in later assistant text. Brand proof cannot regrant them.

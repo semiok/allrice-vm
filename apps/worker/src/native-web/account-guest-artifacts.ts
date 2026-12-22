@@ -12,6 +12,7 @@ export const nativeOwnerModules = [
   'allrice-native-schedule-snapshot.mjs',
   'native-compaction.mjs',
   'native-input-origin.mjs',
+  'native-inbox-facts.mjs',
   'native-model-request.mjs',
   'native-object-identity.mjs',
   'native-prompt-observer.mjs',
@@ -103,6 +104,7 @@ export async function readStageAAccountGuestFiles(
     'account-terminal-provider.js',
     'account-pending-recovery.js',
     'native-session-observation.js',
+    'native-inbox-facts.mjs',
     'employee-session-native.js',
     'employee-preset.js',
   ];
