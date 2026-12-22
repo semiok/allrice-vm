@@ -44,6 +44,7 @@ import {
   repeatedAccountTool,
   requiresHumanAccountInput,
   type AccountToolDisclosure,
+  type AccountHistorySourcePolicy,
   type DisclosureKind,
 } from './tool-disclosure.js';
 import { isVocationalTool } from './vocational-policy.js';
@@ -570,9 +571,7 @@ export async function projectOfflineAccountHistory(input: {
   events?: readonly SessionEvent[] | undefined;
   acceptsMemory: boolean;
   acceptsContinuationMaterial?: boolean;
-  isScheduleChangeNotice?: NonNullable<
-    Parameters<typeof readAccountToolDisclosure>[7]
-  >['isScheduleChangeNotice'];
+  isScheduleChangeNotice?: AccountHistorySourcePolicy['isScheduleChangeNotice'];
   join: typeof joinContextSections;
   reader?: ReadMaterialHistory | undefined;
   signal: AbortSignal;

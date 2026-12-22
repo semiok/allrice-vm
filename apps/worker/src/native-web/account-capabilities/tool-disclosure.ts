@@ -329,6 +329,11 @@ export function isNativeTurnAdvisory(message: Pick<UserMessage, 'source'>) {
 
 /** The visible request can start at a compacted checkpoint. Attribute the
  * remaining reply and notice IDs against the original native journal. */
+export type AccountHistorySourcePolicy = {
+  continuation?: boolean;
+  isScheduleChangeNotice?(message: UserMessage): boolean;
+};
+
 export function readAccountToolDisclosure(
   events: readonly SessionEvent[],
   restricts: (name: string, args: string, assistantId: string) => boolean,
@@ -343,10 +348,7 @@ export function readAccountToolDisclosure(
   },
   teamReturnDenial?: string,
   session?: Session,
-  policy?: {
-    continuation?: boolean;
-    isScheduleChangeNotice?(message: UserMessage): boolean;
-  },
+  policy?: AccountHistorySourcePolicy,
 ): AccountToolDisclosure {
   const continuation = policy?.continuation === true;
   const deniedCalls =
@@ -715,9 +717,18 @@ export function readAccountToolDisclosure(
               ))
           )
             hide(id, event.seq);
-          else if (continuation && projection?.projected && sources) {
-            for (const sequence of sources)
-              continuationRestricted.delete(sequence);
+          else if (
+            continuation &&
+            projection?.projected &&
+            sources &&
+            typeof event.surfaceOp === 'object' &&
+            event.surfaceOp.op === 'replace'
+          ) {
+            const { startSeq, endSeq } = event.surfaceOp;
+            for (const sequence of sources) {
+              if (sequence >= startSeq && sequence <= endSeq)
+                continuationRestricted.delete(sequence);
+            }
             if (!continuationRestricted.size) {
               boundaries.add(id);
               afterRestrictedCall = false;

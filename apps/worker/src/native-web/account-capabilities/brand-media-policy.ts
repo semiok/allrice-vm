@@ -6,7 +6,10 @@ import {
   historicalBrandTools,
   isBrandSkillCall,
 } from './brand-media-wire.js';
-import { readAccountToolDisclosure } from './tool-disclosure.js';
+import {
+  readAccountToolDisclosure,
+  type AccountHistorySourcePolicy,
+} from './tool-disclosure.js';
 
 function isBrandTool(name: string, args: string) {
   return (
@@ -21,7 +24,7 @@ export function classifyOfflineBrandHistory(
   events: readonly SessionEvent[],
   sessionId: string,
   provedResourceResult?: (sequence: number) => boolean,
-  policy?: Parameters<typeof readAccountToolDisclosure>[7],
+  policy?: AccountHistorySourcePolicy,
 ) {
   return readAccountToolDisclosure(
     events,
