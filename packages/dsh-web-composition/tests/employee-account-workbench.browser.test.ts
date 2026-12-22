@@ -11750,33 +11750,44 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             if (await open.isVisible()) await open.click();
           };
-          await verifyDraftComposerParity(page, {
-            // The native session belongs to 产品策划, and this fixture leaves
-            // its first draft unopened for the catalog denial below.
-            nativeAccent: employeeColorPalette.amber.value,
-            draftAccent: employeeColorPalette.teal.value,
-            async openDraft() {
-              await expandComposerSidebar();
-              await sidebar
-                .getByRole('button', { name: /和 数据分析 开新会话/ })
-                .click();
-              await localSessionDraft(page).getByRole('textbox').waitFor();
-            },
-            async openNative() {
-              // A blank native session may leave the sidebar when hidden.
-              // The draft has its own history entry, so Back must reopen
-              // this exact saved session without prompting it.
-              await page.evaluate(() => history.back());
-              await waitForThreadAddress(created.threadId);
-              await waitForFocusedRoot(created);
-            },
-            async setTheme(mode) {
-              await page.evaluate(
-                (theme) => window.__a6Observed!.setTheme(theme),
-                mode,
-              );
-            },
-          });
+          // Use the single-channel model label for both employees and keep
+          // 产品策划's first draft unopened for the catalog denial below.
+          offerOfficialApi = false;
+          emitNativeStatus!(created.nativeSessionId, false);
+          try {
+            await page
+              .getByRole('button', {
+                name: /选择模型，当前 GPT-6\.2 Sol，推理等级 High/,
+              })
+              .waitFor();
+            await verifyDraftComposerParity(page, {
+              nativeAccent: employeeColorPalette.amber.value,
+              draftAccent: employeeColorPalette.teal.value,
+              async openDraft() {
+                await expandComposerSidebar();
+                await sidebar
+                  .getByRole('button', { name: /和 数据分析 开新会话/ })
+                  .click();
+                await localSessionDraft(page).getByRole('textbox').waitFor();
+              },
+              async openNative() {
+                // Back reopens the exact saved session, including a blank
+                // session that leaves the sidebar while hidden.
+                await page.evaluate(() => history.back());
+                await waitForThreadAddress(created.threadId);
+                await waitForFocusedRoot(created);
+              },
+              async setTheme(mode) {
+                await page.evaluate(
+                  (theme) => window.__a6Observed!.setTheme(theme),
+                  mode,
+                );
+              },
+            });
+          } finally {
+            offerOfficialApi = true;
+            emitNativeStatus!(created.nativeSessionId, false);
+          }
           // The local guide and input stay on the same column at a compact width.
           await page.setViewportSize(compactViewport);
           await page.locator('[data-sidebar-collapsed]').first().waitFor();
