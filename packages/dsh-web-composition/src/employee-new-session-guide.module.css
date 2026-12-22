@@ -1161,13 +1161,18 @@
   min-inline-size: 0;
 }
 
-.draftShell:not(.draftOverlay) > .draftDockSeat {
-  /* Native .scrollBody contains its composer. The draft guide's scroller
-     is a sibling, so the dock needs the same scrollbar reservation. */
+.draftShell:not(.draftOverlay) > :is(.draftDockSeat, .scroll),
+.draftShell:not(.draftOverlay) > .shell > .scroll {
+  /* The guide and dock are siblings. Give both the native scrollBody inset
+     so their content columns align even when one can scroll. */
   margin-right: 2px;
   padding-inline-end: var(--dsh-chat-end-inset, 0px);
   overflow-y: auto;
   scrollbar-gutter: stable;
+
+  @supports selector(::-webkit-scrollbar) {
+    scrollbar-width: auto;
+  }
 }
 
 .draftDock {
