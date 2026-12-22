@@ -4,7 +4,7 @@ import type { TransactionSql } from 'postgres';
 import type { DEntryTaskQueueState, RequestContext } from '@allrice/contracts';
 import { deny } from './errors.ts';
 import {
-  continuationResumeSource,
+  unofferedPromptResume,
   matchesScheduleRootReceipt,
   nativeAttempt,
 } from './receipts.ts';
@@ -161,19 +161,15 @@ export function authorizedQueueThread(
 /** Quota and task are already locked. Skip requires a joined predecessor
  * or this generation's definite proof that it never offered the retry again. */
 export async function lockJoinedUncertainFence(tx: TransactionSql, task: Row) {
-  const original = continuationResumeSource(task);
-  const unoffered =
-    original &&
-    task.no_acceptance_retryable === false &&
-    task.no_acceptance_receipt === task.checkpoint?.checkpointId;
+  const unoffered = unofferedPromptResume(task);
   const [fence] = await tx<{ generation: string }[]>`
     select f.generation from allrice_d_entry_account_execution_fences f
     where f.person_id=${task.person_id} and f.organization_id=${task.organization_id}
       and f.execution_id=${task.id} and f.vm_id=${task.vm_id}
       and f.native_session_id=${task.native_session_id}
-      and f.generation=${task.claim_generation} and f.stage='effect-unknown'
+      and f.generation=${task.claim_generation}
       and f.superseded_by is null
-      and ((${task.native_generation}::uuid <> f.generation and exists (
+      and ((f.stage='effect-unknown' and ${task.native_generation}::uuid <> f.generation and exists (
           select 1 from allrice_d_entry_account_execution_fences prior
           where prior.person_id=f.person_id and prior.organization_id=f.organization_id
             and prior.vm_id=f.vm_id and prior.native_session_id=f.native_session_id
@@ -181,8 +177,9 @@ export async function lockJoinedUncertainFence(tx: TransactionSql, task: Row) {
             and prior.recovery in ('needs-reconciliation','resume-native')
       )) ${
         unoffered
-          ? tx`or (${task.native_generation}::uuid=f.generation
-            and f.message_id=${original.messageId} and f.cursor=${original.cursor})`
+          ? tx`or (f.stage in ('dispatching','effect-unknown')
+            and ${task.native_generation}::uuid=f.generation
+            and f.message_id=${unoffered.messageId} and f.cursor=${unoffered.cursor})`
           : tx``
       })
     for update of f`;

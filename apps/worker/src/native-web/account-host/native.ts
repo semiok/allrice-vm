@@ -288,6 +288,7 @@ export function createAccountHostNative(
       command === 'read-resume' ||
       command === 'resume' ||
       command === 'discard-team-return' ||
+      command === 'discard-unoffered-prompt' ||
       command === 'discard-unoffered-continuation' ||
       command === 'goal-close';
     const dedicated = recovering || PostgresPersonVmStore.usesDedicatedReads();

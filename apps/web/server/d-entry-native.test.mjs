@@ -1320,7 +1320,7 @@ it.for([
   },
 );
 
-it('publishes batched account mux frames under one proof transaction and leaks zero frames on revocation or malformed batch', async () => {
+async function openAccountMuxFixture() {
   const f = await fixture();
   const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(worker, 'listening');
@@ -1355,7 +1355,7 @@ it('publishes batched account mux frames under one proof transaction and leaks z
   const [peer, request] = await joined;
   await opened;
 
-  const makeProof = () => ({
+  const makeProof = (sources = []) => ({
     personId: f.worker.identity.personId,
     organizationId: query.get('organizationId'),
     workspaceId: query.get('workspaceId'),
@@ -1368,9 +1368,89 @@ it('publishes batched account mux frames under one proof transaction and leaks z
       generation: randomUUID(),
       jobId: 'fixture-account-job',
     },
-    sources: [],
+    sources,
   });
 
+  const send = (envelope, sources) =>
+    peer.send(
+      JSON.stringify({
+        peer: request.headers[accountPublicationPeerHeader],
+        proof: makeProof(sources),
+        ...envelope,
+      }),
+    );
+  async function sendUplink(frame) {
+    const forwarded = once(peer, 'message');
+    browser.send(JSON.stringify(frame));
+    await forwarded;
+  }
+  const openAccess = (streamId = 'access') =>
+    sendUplink({
+      type: 'open',
+      streamId,
+      endpoint: 'remoteAccess/follow',
+      payload: { args: {} },
+    });
+  const baseline = JSON.stringify({
+    type: 'item',
+    streamId: 'access',
+    value: { type: 'baseline', owner: false, grants: [] },
+  });
+  async function openAccessWithBaseline() {
+    await openAccess();
+    const opened = once(browser, 'message');
+    send({ frame: baseline });
+    expect((await opened)[0].toString()).toBe(baseline);
+  }
+  async function drainWorkerFrames() {
+    const drained = once(peer, 'pong');
+    peer.ping();
+    await drained;
+  }
+  return {
+    ...f,
+    browser,
+    send,
+    sendUplink,
+    drainWorkerFrames,
+    openAccess,
+    openAccessWithBaseline,
+    baseline,
+  };
+}
+
+function accessRestorations() {
+  const sources = Array.from({ length: 70 }, (_, index) => ({
+    employeeInstanceId: randomUUID(),
+    threadId: randomUUID(),
+    nativeSessionId: 'root-' + index,
+  }));
+  const frames = sources.map(({ nativeSessionId }) =>
+    JSON.stringify({
+      type: 'item',
+      streamId: 'access',
+      value: {
+        type: 'upsert',
+        grant: {
+          resource: { kind: 'session', id: nativeSessionId },
+          actions: ['schedule/list'],
+        },
+      },
+    }),
+  );
+  return {
+    frames,
+    sources,
+    envelope: {
+      streamId: 'access',
+      accessRestorationBatches: [frames.slice(0, 64), frames.slice(64)],
+    },
+  };
+}
+
+it('publishes 70 access deltas after the opening baseline under one proof transaction per batch', async () => {
+  const f = await openAccountMuxFixture();
+  const { browser, send, baseline } = f;
   const received = [];
   const threeReceived = new Promise((resolve) => {
     browser.on('message', (body) => {
@@ -1378,13 +1458,7 @@ it('publishes batched account mux frames under one proof transaction and leaks z
       if (received.length === 3) resolve();
     });
   });
-  peer.send(
-    JSON.stringify({
-      peer: request.headers[accountPublicationPeerHeader],
-      proof: makeProof(),
-      frames: ['batch-1', 'batch-2', 'batch-3'],
-    }),
-  );
+  send({ frames: ['batch-1', 'batch-2', 'batch-3'] });
   await threeReceived;
   expect(received).toEqual(['batch-1', 'batch-2', 'batch-3']);
   expect(f.publishAccount).toHaveBeenCalledTimes(1);
@@ -1404,87 +1478,139 @@ it('publishes batched account mux frames under one proof transaction and leaks z
       if (received.length === 73) resolve();
     });
   });
-  peer.send(
-    JSON.stringify({
-      peer: request.headers[accountPublicationPeerHeader],
-      proof: makeProof(),
-      streamId: 'access',
-      frameBatches: [removals.slice(0, 64), removals.slice(64)],
-    }),
-  );
+  send({
+    streamId: 'access',
+    frameBatches: [removals.slice(0, 64), removals.slice(64)],
+  });
   await allRevoked;
   expect(received.slice(3)).toEqual(removals);
   expect(f.publishAccount).toHaveBeenCalledTimes(2);
 
-  const openedAccess = once(peer, 'message');
-  browser.send(
-    JSON.stringify({
-      type: 'open',
-      streamId: 'access',
-      endpoint: 'remoteAccess/follow',
-      payload: { args: {} },
-    }),
-  );
-  await openedAccess;
-  const sources = Array.from({ length: 70 }, (_, index) => ({
-    employeeInstanceId: randomUUID(),
-    threadId: randomUUID(),
-    nativeSessionId: 'root-' + index,
-  }));
-  const restorations = sources.map(({ nativeSessionId }) =>
-    JSON.stringify({
-      type: 'item',
-      streamId: 'access',
-      value: {
-        type: 'upsert',
-        grant: {
-          resource: { kind: 'session', id: nativeSessionId },
-          actions: ['schedule/list'],
-        },
-      },
-    }),
-  );
+  await f.openAccessWithBaseline();
+  const restorations = accessRestorations();
   const allRestored = new Promise((resolve) => {
     browser.on('message', () => {
-      if (received.length === 143) resolve();
+      if (received.length === 144) resolve();
     });
   });
-  peer.send(
-    JSON.stringify({
-      peer: request.headers[accountPublicationPeerHeader],
-      proof: { ...makeProof(), sources },
-      streamId: 'access',
-      accessRestorationBatches: [
-        restorations.slice(0, 64),
-        restorations.slice(64),
-      ],
-    }),
-  );
+  send(restorations.envelope, restorations.sources);
   await allRestored;
-  expect(received.slice(73)).toEqual(restorations);
-  expect(f.publishAccount).toHaveBeenCalledTimes(3);
+  expect(received.slice(73)).toEqual([baseline, ...restorations.frames]);
+  expect(f.publishAccount).toHaveBeenCalledTimes(4);
 
   // A later denied publication cannot release any of its queued frames.
   f.publishAccount.mockRejectedValueOnce(
     new DataAccessError('authorization_denied'),
   );
   const closed = once(browser, 'close');
-  peer.send(
-    JSON.stringify({
-      peer: request.headers[accountPublicationPeerHeader],
-      proof: makeProof(),
-      frames: ['secret-1', 'secret-2'],
-    }),
-  );
+  send({ frames: ['secret-1', 'secret-2'] });
   expect((await closed)[0]).toBe(4403);
   expect(received).toEqual([
     'batch-1',
     'batch-2',
     'batch-3',
     ...removals,
-    ...restorations,
+    baseline,
+    ...restorations.frames,
   ]);
 });
+
+it('drops access restorations queued or authorized for a cancelled stream without stopping sibling streams', async () => {
+  const f = await openAccountMuxFixture();
+  await f.openAccessWithBaseline();
+  const entered = deferred();
+  const release = deferred();
+  f.publishAccount.mockImplementationOnce(
+    async (_proof, _token, _signal, write) => {
+      entered.resolve();
+      await release.promise;
+      write();
+    },
+  );
+  const restorations = accessRestorations();
+  const received = [];
+  f.browser.on('message', (message) => received.push(message.toString()));
+  try {
+    f.send(restorations.envelope, restorations.sources);
+    await entered.promise;
+    f.send(restorations.envelope, restorations.sources);
+    await f.drainWorkerFrames();
+    await f.sendUplink({ type: 'cancel', streamId: 'access' });
+    // The id is absent from the live map when this batch arrives.
+    f.send(restorations.envelope, restorations.sources);
+    await f.drainWorkerFrames();
+    const alive = '{"type":"item","streamId":"sibling","value":"alive"}';
+    f.send({ streamId: 'sibling', frames: [alive] });
+    await f.openAccess();
+    f.send({ frame: f.baseline });
+    release.resolve();
+    await vi.waitFor(() => expect(received).toEqual([alive, f.baseline]));
+    expect(f.browser.readyState).toBe(WebSocket.OPEN);
+    expect(f.publishAccount).toHaveBeenCalledTimes(4);
+  } finally {
+    release.resolve();
+  }
+});
+
+it('drops a late access restoration when cancellation follows the baseline write but precedes publication completion', async () => {
+  const f = await openAccountMuxFixture();
+  await f.openAccess();
+  const release = deferred();
+  f.publishAccount.mockImplementationOnce(
+    async (_proof, _token, _signal, write) => {
+      write();
+      await release.promise;
+    },
+  );
+  try {
+    const baseline = once(f.browser, 'message');
+    f.send({ frame: f.baseline });
+    expect((await baseline)[0].toString()).toBe(f.baseline);
+    await f.sendUplink({ type: 'cancel', streamId: 'access' });
+    const restoration = accessRestorations();
+    f.send(restoration.envelope, restoration.sources);
+    await f.drainWorkerFrames();
+    const next = once(f.browser, 'message');
+    const sibling = '{"type":"item","streamId":"sibling","value":"alive"}';
+    f.send({ streamId: 'sibling', frames: [sibling] });
+    release.resolve();
+    expect((await next)[0].toString()).toBe(sibling);
+    expect(f.browser.readyState).toBe(WebSocket.OPEN);
+    expect(f.publishAccount).toHaveBeenCalledTimes(2);
+  } finally {
+    release.resolve();
+  }
+});
+
+it.each(['unknown', 'before baseline', 'cancelled before baseline', 'mixed'])(
+  'rejects a %s access restoration before publishing any upsert',
+  async (scenario) => {
+    const f = await openAccountMuxFixture();
+    if (scenario === 'mixed') await f.openAccessWithBaseline();
+    else if (scenario !== 'unknown') await f.openAccess();
+    if (scenario === 'cancelled before baseline')
+      await f.sendUplink({ type: 'cancel', streamId: 'access' });
+    const restoration = accessRestorations();
+    if (scenario === 'mixed')
+      restoration.envelope.accessRestorationBatches[1][5] = JSON.stringify({
+        type: 'item',
+        streamId: 'access',
+        value: {
+          type: 'remove',
+          resource: { kind: 'session', id: 'root-69' },
+        },
+      });
+    const received = [];
+    f.browser.on('message', (body) => received.push(body.toString()));
+    const closed = once(f.browser, 'close');
+    f.send(restoration.envelope, restoration.sources);
+    expect((await closed)[0]).toBe(1011);
+    expect(received).toEqual([]);
+    expect(f.publishAccount).toHaveBeenCalledTimes(
+      scenario === 'mixed' ? 1 : 0,
+    );
+  },
+);
 
 it('isolates legacy single frames and batched mux frames without closing the shared socket and rejects control-prefixed frames', async () => {
   const f = await fixture();

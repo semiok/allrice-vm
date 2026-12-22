@@ -2,7 +2,4 @@ export function accountNativePromptRequestId(
   source: unknown,
 ): string | undefined;
 
-export function isNativeScheduleChangeNotice(message: {
-  source?: unknown;
-  content?: unknown;
-}): boolean;
+export function isNativeScheduleChangeNotice(message: unknown): boolean;

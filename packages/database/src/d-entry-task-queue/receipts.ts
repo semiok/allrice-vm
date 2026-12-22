@@ -201,17 +201,23 @@ export function matchesCurrentUncertainDispatch(
   );
 }
 
-/** The current attempt receives an ACK of its own. Only a narrowly scoped
- * continuation can use its original checkpoint to reconcile the Inbox. */
-export function continuationResumeSource(row: Row) {
+/** A resume clears its current receipt until the Guest acknowledges it.
+ * The checkpoint independently retains the original Inbox receipt. */
+export function promptResumeSource(row: Row) {
   const source = row.checkpoint?.source;
   return row.source === 'prompt' &&
     row.native_operation === 'resume' &&
-    isNativeContinuationRequest(row.input.request) &&
     source?.messageId &&
     source.cursor !== null &&
     source.receiptId === source.messageId
     ? source
+    : undefined;
+}
+
+export function unofferedPromptResume(row: Row) {
+  return row.no_acceptance_retryable === false &&
+    row.no_acceptance_receipt === row.checkpoint?.checkpointId
+    ? promptResumeSource(row)
     : undefined;
 }
 
@@ -221,7 +227,7 @@ export function promptInboxAcceptance(row: Row) {
       messageId: row.native_message_id,
       cursor: Number(row.native_cursor),
     };
-  const source = continuationResumeSource(row);
+  const source = promptResumeSource(row);
   return source && { messageId: source.messageId!, cursor: source.cursor! };
 }
 
@@ -230,7 +236,9 @@ export function matchesUncertainContinuationResume(
   host: DEntryTaskHost,
   acceptance: DEntryTaskNativeAcceptance | null,
 ) {
-  const source = continuationResumeSource(row);
+  const source = isNativeContinuationRequest(row.input.request)
+    ? promptResumeSource(row)
+    : undefined;
   return (
     acceptance !== null &&
     row.native_generation === host.generation &&

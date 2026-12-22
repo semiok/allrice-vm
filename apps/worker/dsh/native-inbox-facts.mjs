@@ -40,6 +40,7 @@ export function accountNativePromptRequestId(source) {
 
 /** RC.4 also stamps management notices with the Schedule source. */
 export function isNativeScheduleChangeNotice(message) {
+  if (!message || typeof message !== 'object') return false;
   const { source, content } = message;
   if (
     !source ||

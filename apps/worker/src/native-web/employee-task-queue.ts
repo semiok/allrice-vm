@@ -233,6 +233,10 @@ export interface DEntryTaskNativeInbox {
     transaction?: EmployeeInboxTransaction,
     authorizeSend?: AuthorizeNativeSend,
   ): Promise<DEntryTaskInboxReceipt>;
+  retireUnsentSteerUploads?(
+    task: DEntryTaskClaim,
+    signal: AbortSignal,
+  ): Promise<void>;
   discardRevokedRecovery?(
     task: DEntryTaskClaim,
     checkpoint: DEntryTaskCheckpoint,
@@ -562,23 +566,42 @@ export function createEmployeeTaskDispatcher(input: {
     });
   }
 
-  function settleUnacceptedDispatch(
+  async function settleUnacceptedDispatch(
     task: DEntryTaskClaim,
     proof: DEntryTaskNoAcceptance,
   ) {
-    if (proof.receiptId && !proof.retryable)
-      return settleTerminal(task, 'failed', proof.receiptId);
     // A local no-offer witness allows the reserved replay to reach the
     // original Inbox once. The queue keeps the replay bit on that ticket.
     const unusedOffer =
       task.source === 'delegation' && proof.receiptId === null;
-    return queue.unsent(
-      host,
-      task,
-      proof.retryable &&
-        (task.input[dispatchReplayedKey] !== true || unusedOffer),
-      proof.receiptId ?? undefined,
-    );
+    const settled =
+      proof.receiptId && !proof.retryable
+        ? await settleTerminal(task, 'failed', proof.receiptId)
+        : await queue.unsent(
+            host,
+            task,
+            proof.retryable &&
+              (task.input[dispatchReplayedKey] !== true || unusedOffer),
+            proof.receiptId ?? undefined,
+          );
+    if (
+      settled &&
+      !proof.retryable &&
+      task.source === 'prompt' &&
+      typeof task.input.requeuedPromptRequestId === 'string'
+    )
+      await nativeInbox
+        .retireUnsentSteerUploads?.(task, lifetime)
+        .catch((error: unknown) =>
+          console.warn(
+            '[person-vm] failed steer upload retirement unconfirmed',
+            {
+              executionId: task.id,
+              ...accountControlDiagnostic(error, lifetime),
+            },
+          ),
+        );
+    return settled;
   }
 
   async function settleTerminal(
@@ -821,12 +844,7 @@ export function createEmployeeTaskDispatcher(input: {
     // Keep a durable dispatching marker if the database is unreachable.
     // Preserve the original error even if recording uncertainty also fails.
     try {
-      if (
-        !invoked &&
-        checkpoint &&
-        armed.source === 'prompt' &&
-        isNativeContinuationRequest(armed.input.request)
-      ) {
+      if (!invoked && checkpoint && armed.source === 'prompt') {
         const retryable = !isDenied(error);
         const proof = { retryable, receiptId: checkpoint.checkpointId };
         unoffered.set(armed.id, { ticket: armed, proof });
@@ -838,7 +856,6 @@ export function createEmployeeTaskDispatcher(input: {
             (await discardRevokedRecovery(armed, checkpoint, signal))
           )
             return true;
-          else await queue.uncertain(host, armed, checkpoint.checkpointId);
         }
         if (!signal.aborted) input.onUncertainDispatch?.(armed, error);
         return true;
@@ -1295,18 +1312,17 @@ export function createEmployeeTaskDispatcher(input: {
         if (check && check.next > performance.now()) return;
         if (
           task.source === 'prompt' &&
-          isNativeContinuationRequest(task.input.request) &&
           task.attempt?.operation === 'resume' &&
           task.checkpoint &&
           task.noAcceptance?.retryable === false &&
           task.noAcceptance.receiptId === task.checkpoint.checkpointId
         ) {
-          if (await discardRevokedRecovery(task, task.checkpoint, active))
-            return;
-          if (task.state === 'dispatching') {
-            await queue.uncertain(host, task, task.checkpoint.checkpointId);
-            return;
-          }
+          if (
+            !(await discardRevokedRecovery(task, task.checkpoint, active)) &&
+            task.input.ownerSkipRequest
+          )
+            await observeInbox(task, active);
+          return;
         }
         const retryResume =
           (task.source === 'prompt' || task.source === 'delegation') &&

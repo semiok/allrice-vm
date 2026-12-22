@@ -1162,6 +1162,17 @@ export async function readAccountNativeInbox(
         .filter((cut) => !cut.transferred)
         .map(({ receipt }) => receipt.messageId),
     ]);
+    function isCandidate(item: unknown) {
+      return (
+        item !== null &&
+        typeof item === 'object' &&
+        'id' in item &&
+        typeof item.id === 'string' &&
+        candidates.has(item.id)
+      );
+    }
+    const isRepairable = (item: unknown) =>
+      isCandidate(item) || isNativeScheduleChangeNotice(item);
     // Attach only to repair the exact pending items proven by the raw cut.
     if (candidates.size) {
       const view = await observeColdInbox(ctx.sessionController, id, signal);
@@ -1170,16 +1181,9 @@ export async function readAccountNativeInbox(
         view?.kind === 'sequenced' &&
         view.asOfSeq === persisted.observedCursor &&
         inbox &&
-        !inbox['next-turn'].length &&
-        inbox['next-step'].length > 0 &&
-        inbox['next-step'].every(
-          (item) =>
-            item &&
-            typeof item === 'object' &&
-            !Array.isArray(item) &&
-            typeof item.id === 'string' &&
-            candidates.has(item.id),
-        ) &&
+        inbox['next-turn'].every(isNativeScheduleChangeNotice) &&
+        inbox['next-step'].some(isCandidate) &&
+        inbox['next-step'].every(isRepairable) &&
         !ctx.sessions.get(id);
       if (attachable && settlement.attach === true) {
         signal.throwIfAborted();
@@ -1196,8 +1200,10 @@ export async function readAccountNativeInbox(
           settlement.dispatchScopeId,
         );
         if (
-          attached.agent.inbox.nextTurn.length ||
-          attached.agent.inbox.nextStep.some(({ id }) => !candidates.has(id))
+          attached.agent.inbox.nextTurn.some(
+            (item) => !isNativeScheduleChangeNotice(item),
+          ) ||
+          attached.agent.inbox.nextStep.some((item) => !isRepairable(item))
         )
           agent = undefined;
       } else if (attachable) coldReminder = true;

@@ -826,7 +826,6 @@ export function createAccountHostTaskRuntime(
           : { kind: 'accepted' as const, ...receipt };
       }
       if (accountSkipRequested(task)) {
-        if (task.state === 'recovering') return { kind: 'unknown' } as const;
         if (
           await settleRequestedAccountSkip(
             input.store,
@@ -2272,6 +2271,22 @@ export function createAccountHostTaskRuntime(
         }
       },
       observe: observeTask,
+      async retireUnsentSteerUploads(task, signal) {
+        const { request } = TYPERT_REMOTE.methods['session/prompt']
+          .input({ strict: true })
+          .create()
+          .parse({ request: task.input.request });
+        if (!request.content.some(({ type }) => type === 'file')) return;
+        const { binding } = await taskOrigin(entry, task, true);
+        await call(
+          entry,
+          'retire-steer-uploads',
+          { binding, requestId: task.requestId },
+          signal,
+          owner,
+          assertAttached,
+        );
+      },
       async discardRevokedRecovery(task, checkpoint, signal) {
         const continuation = accountTaskContinuationCut(task);
         if (task.input.teamReturnToLead === true) {
@@ -2283,7 +2298,8 @@ export function createAccountHostTaskRuntime(
         }
         const { messageId, cursor } = checkpoint.source;
         if (
-          (!continuation && !usesDelegationRecoveryCut(task)) ||
+          (task.source !== 'prompt' && !usesDelegationRecoveryCut(task)) ||
+          (accountTaskContinuation(task).continuation && !continuation) ||
           task.checkpoint?.checkpointId !== checkpoint.checkpointId ||
           task.attempt?.operation !== 'resume' ||
           !messageId ||
@@ -2310,12 +2326,16 @@ export function createAccountHostTaskRuntime(
           .parse(
             await call(
               entry,
-              // Retained Guests use this command for the same exact Inbox cut.
               continuation
                 ? 'discard-unoffered-continuation'
-                : 'discard-team-return',
+                : task.source === 'prompt'
+                  ? 'discard-unoffered-prompt'
+                  : 'discard-team-return',
               {
-                ...continuation,
+                ...(continuation ??
+                  (task.source === 'prompt' && {
+                    scopeId: checkpoint.source.attemptId,
+                  })),
                 binding,
                 preset,
                 checkpointId: checkpoint.checkpointId,

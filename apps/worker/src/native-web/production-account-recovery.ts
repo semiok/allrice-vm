@@ -101,7 +101,14 @@ export async function settleRequestedAccountSkip(
   const receipt = accountTaskInboxAcceptance(task);
   const continuation = accountTaskContinuationCut(task);
   if (
-    task.state !== 'uncertain' ||
+    (task.state !== 'uncertain' &&
+      !(
+        (task.state === 'dispatching' || task.state === 'recovering') &&
+        task.attempt?.operation === 'resume' &&
+        task.checkpoint &&
+        task.noAcceptance?.retryable === false &&
+        task.noAcceptance.receiptId === task.checkpoint.checkpointId
+      )) ||
     !request ||
     !receipt ||
     (accountTaskContinuation(task).continuation && !continuation)
@@ -119,7 +126,10 @@ export async function settleRequestedAccountSkip(
         nativeSessionId: task.nativeSessionId,
         messageId: receipt.messageId,
         cursor: receipt.cursor,
-        ...continuation,
+        ...(continuation ??
+          (task.checkpoint?.source.operation === 'dispatch'
+            ? { scopeId: task.checkpoint.source.attemptId }
+            : {})),
       },
       signal,
       {
@@ -418,7 +428,7 @@ export async function assertAccountRecoveryArm(
     source.receiptId !== source.messageId ||
     source.cursor === null ||
     (operation === 'discard' &&
-      !continuation &&
+      task.source !== 'prompt' &&
       !usesDelegationRecoveryCut(task))
   )
     throw denied();

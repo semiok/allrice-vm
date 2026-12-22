@@ -47,7 +47,7 @@ import {
 import { hasUnsettledDEntryRootEffects } from '../d-entry-business-authority.ts';
 import type { DEntryTeamReturn } from '../d-entry-team-returns.ts';
 import { deny } from './errors.ts';
-import { promptInboxAcceptance } from './receipts.ts';
+import { promptInboxAcceptance, unofferedPromptResume } from './receipts.ts';
 import {
   allocateQuotaPosition,
   lockJoinedUncertainFence,
@@ -338,7 +338,7 @@ async function lockUncertainSkip(
   scope?: RequestContext,
 ) {
   if (
-    snapshot.state !== 'uncertain' ||
+    !['uncertain', 'dispatching', 'recovering'].includes(snapshot.state) ||
     snapshot.source !== 'prompt' ||
     snapshot.generation !== host.generation ||
     snapshot.vmId !== host.vmId ||
@@ -359,7 +359,7 @@ async function lockUncertainSkip(
         tx,
         host,
         snapshot,
-        queueTransitions.skipUncertain.from,
+        [snapshot.state],
         {},
         quotaLimit,
       );
@@ -369,7 +369,8 @@ async function lockUncertainSkip(
   const observed = promptInboxReceipt(snapshot);
   if (
     !task ||
-    task.state !== 'uncertain' ||
+    task.state !== snapshot.state ||
+    (task.state !== 'uncertain' && !unofferedPromptResume(task)) ||
     task.source !== 'prompt' ||
     task.claim_id !== snapshot.claimId ||
     task.claim_generation !== host.generation ||
@@ -590,7 +591,7 @@ export function createIntakeMethods(
             and native_session_id=${binding.nativeSessionId} and login_session_id=${login}
             and ((state='cancelled' and native_prompt_not_accepted and input='{}'::jsonb)
               or input - ${terminalTurnKey} - ${dispatchReplayedKey} - 'teamReturnDismissed'
-              - 'nativeDispatchScopeId'
+              - 'nativeDispatchScopeId' - 'requeuedPromptRequestId'
               - ${dEntryTaskModelSelectionKey} - ${dEntryAdmittedTeamIntentKey} - ${dEntryBuiltInDelegationKey} - ${dEntryDraftModelKey}
               - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey}
               = ${tx.json(input.input)}::jsonb)) is true as same_request
@@ -1755,7 +1756,13 @@ export function createIntakeMethods(
         const scope = { ...context, workspaceId: address.workspace_id };
         const task = await lockVisibleTask(tx, scope, taskId, thread);
         const { from } = queueTransitions.skipUncertain;
-        if (task.state !== from[0])
+        if (
+          task.state !== from[0] &&
+          !(
+            (task.state === 'dispatching' || task.state === 'recovering') &&
+            unofferedPromptResume(task)
+          )
+        )
           return task.state === 'succeeded' ||
             task.state === 'failed' ||
             task.state === 'cancelled'
@@ -1836,7 +1843,9 @@ export function createIntakeMethods(
         !candidate ||
         receipt?.messageId !== proof.messageId ||
         receipt.cursor !== proof.cursor ||
-        !/^[a-f0-9]{64}$/.test(proof.checkpointId)
+        !/^[a-f0-9]{64}$/.test(proof.checkpointId) ||
+        (unofferedPromptResume(candidate.task) &&
+          candidate.task.no_acceptance_receipt !== proof.checkpointId)
       )
         return false;
       const { task, request } = candidate;

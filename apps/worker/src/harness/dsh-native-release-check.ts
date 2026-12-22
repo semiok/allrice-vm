@@ -76,6 +76,7 @@ import {
   parseNativeScheduleControlReference,
   verifyNativeOnceControlHistory,
 } from '../native-schedule-once-loader.js';
+import { accountNativePromptRequestId } from '../native-web/native-inbox-facts.mjs';
 import {
   indexNativeInboxAcceptances,
   isAdmittedSteer,
@@ -141,6 +142,7 @@ const receiptSchema = z.discriminatedUnion('kind', [
     cursor: receiptCursor,
     source: z.enum(['prompt', 'schedule', 'delegation']),
     requestId: receiptId,
+    nativeRequestId: z.uuid().nullish(),
     scopeId: z.uuid().nullable(),
     continuation: z.boolean().optional(),
     operation: z.enum(['dispatch', 'resume']),
@@ -169,8 +171,19 @@ const receiptSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
-function checkNativeReceipts(
-  session: DEntrySession,
+export function checkNativeReceipts(
+  session: Pick<
+    DEntrySession,
+    | 'receipts'
+    | 'organizationId'
+    | 'personId'
+    | 'workspaceId'
+    | 'employeeInstanceId'
+    | 'threadId'
+    | 'vmId'
+    | 'nativeSessionId'
+    | 'parentNativeSessionId'
+  >,
   events: readonly NativeSession.SessionEvent[],
   inheritedEventCount: NativeSession.SessionLogOffset,
 ) {
@@ -278,7 +291,14 @@ function checkNativeReceipts(
     const wanted =
       fact.kind === 'fence'
         ? {}
-        : { requestId: fact.requestId, ...(scopeId && { scopeId }) };
+        : {
+            requestId: fact.requestId,
+            ...(scopeId && { scopeId }),
+            ...(fact.kind === 'queue' &&
+              fact.nativeRequestId && {
+                nativeRequestId: fact.nativeRequestId,
+              }),
+          };
     const acceptance = findAcceptance({
       source,
       messageId: fact.id,
@@ -338,13 +358,16 @@ function checkNativeReceipts(
       )
         throw Error('native_history_principal');
       if ('rpcId' in sourceRecord) {
+        const requestId = accountNativePromptRequestId(sourceRecord);
         const original = nativeQueuePrincipal.safeParse(
           'principal' in sourceRecord ? sourceRecord.principal : undefined,
         );
         if (
+          requestId === undefined ||
           !original.success ||
           !matchesNativeRequest(observed, {
-            requestId: sourceRecord.rpcId,
+            requestId,
+            nativeRequestId: sourceRecord.rpcId,
             scopeId: original.data.scopeId,
             ...nativeSource,
           }) ||
