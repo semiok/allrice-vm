@@ -2114,7 +2114,11 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               grants: [
                 {
                   resource: { kind: 'session', id: f.root.nativeSessionId },
-                  actions: ['session/follow', 'session/events'],
+                  actions: [
+                    'session/follow',
+                    'session/events',
+                    'schedule/list',
+                  ],
                 },
               ],
             },

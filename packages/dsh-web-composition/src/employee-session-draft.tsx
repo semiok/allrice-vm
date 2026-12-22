@@ -415,6 +415,7 @@ export function EmployeeSessionDraftView({
                 />
                 <span
                   className={css.draftPlaceholder}
+                  data-composer-placeholder=""
                   data-draft-composer-placeholder=""
                   aria-hidden
                 >

@@ -150,7 +150,7 @@ export function StatusNotice({
   tone = 'neutral',
   className,
   ...props
-}: ComponentPropsWithRef<'div'> & { tone?: Tone }) {
+}: ComponentPropsWithRef<'div'> & { tone?: Tone | 'warning' }) {
   return (
     <div
       {...props}

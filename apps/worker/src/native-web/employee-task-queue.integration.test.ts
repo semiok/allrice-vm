@@ -1,5 +1,6 @@
 import { employeeMemoryPersonaGuidance } from '@allrice/contracts/native-runtime';
 import { isFixedSessionSchedule } from '../d-entry/schedule-snapshot.js';
+import { isNativeScheduleChangeNotice } from './native-inbox-facts.mjs';
 import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc';
 import { createFixtureSession } from '../../test/native-session.fixture.js';
 import {
@@ -17323,11 +17324,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           native.readScheduleCatalog(verify, active),
         ).resolves.toEqual([]);
         const finalHistory = await transcript();
-        const { isNativeScheduleChangeNotice } = (await import(
-          new URL('../../dsh/native-input-origin.mjs', import.meta.url).href
-        )) as {
-          isNativeScheduleChangeNotice(message: UserMessage): boolean;
-        };
         const insertedScheduleMessages = finalHistory.flatMap((event) =>
           event.type === 'agent/inbox/spliced'
             ? event.data.inserted.filter(

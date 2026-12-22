@@ -41,13 +41,6 @@
   display: flex;
   align-items: center;
   gap: var(--ar-space-2);
-  padding: var(--ar-space-1) var(--ar-space-2) var(--ar-space-1)
-    var(--ar-space-3);
-  color: var(--ar-warning-text);
-  background: var(--ar-warning-soft);
-  border: 1px solid color-mix(in srgb, var(--ar-warning) 30%, transparent);
-  border-radius: var(--dsw-radius-md);
-  font: var(--ar-font-caption);
 }
 
 .stopNotice > svg {

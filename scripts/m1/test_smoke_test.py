@@ -25,7 +25,7 @@ RECEIPT = (B, 'original-submit', 'succeeded', 'native-message')
 
 def origin(thread=A):
     return dict(S, threadId=thread, organizationId=A, vmId=B, personId=C,
-                nativeSessionId='ds-native', nativeWorkspaceId='native-workspace',
+                nativeSessionId=f'ds-native-{thread}', nativeWorkspaceId='native-workspace',
                 cwd='/work/employees/' + C, parentNativeSessionId=None,
                 preset=dict(agentPreset='test', employeeRevision=1, employeeVersionId=B))
 
@@ -161,8 +161,10 @@ esac
         base = os.path.join(self.tmp, 'smoke')
         process = self.run_py(['pick', base, os.path.join(base, 'now'), self.creds],
                               sessions=[row(B), row(C)])
-        selection, path = process.stdout.splitlines()
+        self.assertEqual(process.returncode, 0, process.stderr)
+        selection, native_session_id, path = process.stdout.splitlines()
         self.assertEqual(json.loads(selection), dict(S, threadId=B))
+        self.assertEqual(native_session_id, origin(B)['nativeSessionId'])
         self.assertEqual(path, os.path.join(base, 'before', 'result.json'))
         self.assertIn('gone or archived', process.stderr)
 

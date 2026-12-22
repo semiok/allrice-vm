@@ -1,5 +1,6 @@
 /* Loaded by the account document before the native composer can paint. */
 [data-allrice-opening-initial-thread]
+  .allrice-account-workbench-content
   [data-conversation-variant='main']
   [data-slot='conversation.composer.bar'] {
   visibility: hidden;

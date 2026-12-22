@@ -322,6 +322,7 @@ export function createProductionAccountCarrier(
     const selectionObservers = new Set<
       (catalogChanged: boolean, catalogOnly?: boolean) => void
     >();
+    const accessObservers = new Set<(catalogChanged: boolean) => void>();
     const scheduleObservers = new Set<() => void>();
     let publishedRoots = new Map<string, AccountRoot>();
     let publishedRevision = -1;
@@ -969,7 +970,7 @@ export function createProductionAccountCarrier(
           for (const root of roots)
             publishedRoots.set(root.nativeSessionId, root);
           publishedCursor = nextCursor;
-          if (selection) for (const notify of selectionObservers) notify(false);
+          if (selection) for (const notify of accessObservers) notify(false);
           return;
         }
         if (revision <= publishedRevision) return;
@@ -988,7 +989,7 @@ export function createProductionAccountCarrier(
           );
         if (changed) {
           for (const invalidate of scheduleObservers) invalidate();
-          if (selection) for (const notify of selectionObservers) notify(false);
+          if (selection) for (const notify of accessObservers) notify(false);
         }
       },
 
@@ -4341,13 +4342,15 @@ export function createProductionAccountCarrier(
                             ) {
                               const first = !selectionObservers.has(notify);
                               selectionObservers.add(notify);
-                              if (
-                                first &&
-                                endpoint === 'remoteAccess/follow' &&
-                                selection &&
-                                selectionCatalog() !== accessCatalog
-                              )
-                                notify(false);
+                              if (endpoint === 'remoteAccess/follow') {
+                                accessObservers.add(notify);
+                                if (
+                                  first &&
+                                  selection &&
+                                  selectionCatalog() !== accessCatalog
+                                )
+                                  notify(false);
+                              }
                             }
                             if (
                               (endpoint === 'session/control' || follow) &&
@@ -4379,6 +4382,7 @@ export function createProductionAccountCarrier(
                         if (deliverChildTerminal === notifyChildTerminal)
                           deliverChildTerminal = undefined;
                         selectionObservers.delete(notify);
+                        accessObservers.delete(notify);
                         localModelObservers.delete(notifyModel);
                         const observers = modelObservers.get(modelOwner);
                         observers?.delete(notifyModel);

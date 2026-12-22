@@ -1272,21 +1272,11 @@
   pointer-events: none;
   user-select: none;
   color: var(--dsw-alias-label-caption);
-  font-family: var(--dsw-font-family);
-  font-size: var(--dsh-content-font-size, 14px);
-  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
   visibility: hidden;
 }
 
 .draftFrame [data-composer-input]:placeholder-shown + .draftPlaceholder {
   visibility: visible;
-}
-
-@media (pointer: coarse) {
-  .draftFrame .draftEditor [data-composer-input],
-  .draftPlaceholder {
-    font-size: max(16px, var(--dsh-content-font-size, 14px));
-  }
 }
 
 .draftControls,
@@ -1319,18 +1309,7 @@
 }
 
 .draftFrame .draftTrailing [data-slot='workbench-select-trigger'] {
-  --ar-workbench-height: 28px;
-  box-sizing: border-box;
   max-inline-size: 360px;
-  block-size: 28px;
-  min-block-size: 0;
-  padding: 0 4px 0 8px;
-  gap: 4px;
-  border: 0;
-  border-radius: var(--dsw-radius-sm);
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 400;
 }
 
 .draftTrailing [data-slot='workbench-select-trigger'] > :last-child {
@@ -1376,7 +1355,7 @@
 .draftFrame
   :is([data-composer-action='attach'], [data-composer-action='send']) {
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--ar-radius-pill);
 }
 
 .draftModelIcon,
@@ -1417,5 +1396,11 @@
 @media (width < 768px) {
   .draftShell {
     --dsh-composer-side-clearance: var(--ar-space-3);
+  }
+
+  .draftDock {
+    padding-block-end: calc(
+      30px + max(0px, var(--dsh-content-font-delta-secondary, 0px))
+    );
   }
 }

@@ -69,6 +69,7 @@ export function isNativeScheduleChangeNotice(message) {
   if (
     lines.length !== 6 ||
     marker !== '[SCHEDULE CHANGE]' ||
+    // r1-exempt(external-text): Fixed DSH Schedule management notice text, scoped to the native schedule source and exact notice structure.
     explanation !==
       'A scheduled task involving this session was changed outside this session. This notice is not a delivery of the task and needs no action.' ||
     guidance !==

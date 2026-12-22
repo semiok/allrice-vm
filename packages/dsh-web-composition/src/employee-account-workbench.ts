@@ -170,7 +170,11 @@ function AccountDraftModelPicker({
     },
     createElement(
       SelectTrigger,
-      { 'aria-label': '选择模型', title: selected?.label ?? fallback },
+      {
+        'aria-label': '选择模型',
+        size: 'compact',
+        title: selected?.label ?? fallback,
+      },
       createElement(
         SelectValue,
         { className: draftStyles.draftModelValue },

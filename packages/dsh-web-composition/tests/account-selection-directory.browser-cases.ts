@@ -2094,7 +2094,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             const { width, height } = node.getBoundingClientRect();
             return [width, height, getComputedStyle(node).borderRadius];
           }),
-        ).toEqual([32, 32, '50%']);
+        ).toEqual([32, 32, '999px']);
         expect(
           await page.locator('header[data-window-drag]:visible').count(),
         ).toBe(0);
@@ -2137,14 +2137,15 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const composer = local.locator('form');
         const bottom = () =>
           composer.evaluate((node) => node.getBoundingClientRect().bottom);
-        expect(viewport.height - (await bottom())).toBeCloseTo(56, 0);
-        expect((await mobile.boundingBox())!.y).toBeGreaterThanOrEqual(
-          await bottom(),
+        expect(viewport.height - (await bottom())).toBeCloseTo(30, 0);
+        const menuBox = (await mobile.boundingBox())!;
+        expect(menuBox.y + menuBox.height).toBeLessThanOrEqual(
+          (await composer.boundingBox())!.y,
         );
         await local.evaluate((node) =>
           node.style.setProperty('--dsh-content-font-delta-secondary', '-4px'),
         );
-        expect(viewport.height - (await bottom())).toBeCloseTo(56, 0);
+        expect(viewport.height - (await bottom())).toBeCloseTo(30, 0);
         await mobile.click();
         await sidebar.getByRole('button', { name: '收起侧边栏' }).waitFor();
         expect(

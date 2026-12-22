@@ -5139,7 +5139,7 @@ suite(
           default(input: {
             searchParams: Promise<Record<string, string>>;
           }): Promise<{ props: Record<string, unknown> }>;
-        }>('../../../web/app/chatflow/4.0/page.tsx'),
+        }>('../../../web/app/chatflow/4.0/employee-entry-page.tsx'),
       ]);
 
       const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
@@ -5170,7 +5170,7 @@ suite(
                 workUnitAsyncStorage.run(
                   createRequestStoreForAPI(request, url),
                   async () => {
-                    if (url.pathname === '/chatflow/4.0') {
+                    if (url.pathname === '/') {
                       const { props } = await employeeEntryPage({
                         searchParams: Promise.resolve(
                           Object.fromEntries(url.searchParams),
@@ -5322,7 +5322,7 @@ suite(
           mux1.close();
 
           const shell = await fetch(
-            `${webOrigin}/chatflow/4.0?` + new URLSearchParams(sel1),
+            `${webOrigin}/?` + new URLSearchParams(sel1),
             {
               headers: webHeaders,
             },
@@ -5354,8 +5354,8 @@ suite(
             },
           );
           expect(noThreadEntry.status).toBe(307);
-          expect(noThreadEntry.headers.get('location')).toContain(
-            '/chatflow/4.0?',
+          expect(noThreadEntry.headers.get('location')).toBe(
+            '/?' + new URLSearchParams(employeeSelection),
           );
           await expect(
             findExistingDEntryAccountThread(f.owner, employeeSelection),

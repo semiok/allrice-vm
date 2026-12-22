@@ -7,7 +7,7 @@ import {
   IconWarningTriangleOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { dEntryNewSessionTitle, UuidSchema } from '@allrice/contracts';
-import { Button, ToolFlowStatus } from '@allrice/ui/workbench';
+import { Button, StatusNotice, ToolFlowStatus } from '@allrice/ui/workbench';
 import { employeeChoice } from '../../../apps/web/app/chatflow/employee-instances';
 import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
 import type {
@@ -26,9 +26,13 @@ function NoProgressNotice() {
   const [dismissed, setDismissed] = useState(false);
   if (dismissed) return null;
   return (
-    <div className={css.stopNotice} data-allrice-no-progress-stop="">
+    <StatusNotice
+      tone="warning"
+      className={css.stopNotice}
+      data-allrice-no-progress-stop=""
+    >
       <IconWarningTriangleOutlineRegular size={16} aria-hidden />
-      <span role="status">{noProgressStopText}</span>
+      <span>{noProgressStopText}</span>
       <Button
         type="button"
         size="sm"
@@ -38,7 +42,7 @@ function NoProgressNotice() {
       >
         <IconCloseOutlineRegular size={16} aria-hidden />
       </Button>
-    </div>
+    </StatusNotice>
   );
 }
 

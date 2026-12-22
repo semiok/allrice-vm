@@ -165,12 +165,14 @@ export const SelectValue = BaseSelect.Value;
 export function SelectTrigger({
   className,
   children,
+  size,
   ...props
-}: ComponentPropsWithRef<typeof BaseSelect.Trigger>) {
+}: ComponentPropsWithRef<typeof BaseSelect.Trigger> & { size?: 'compact' }) {
   return (
     <BaseSelect.Trigger
       {...props}
       data-slot="workbench-select-trigger"
+      data-size={size}
       className={classes(styles.selectTrigger, className)}
     >
       <span className={styles.selectLabel}>{children}</span>
