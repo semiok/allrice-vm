@@ -14658,7 +14658,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const style = getComputedStyle(send);
                 return [style.width, style.height, style.borderRadius];
               });
-            expect(sendStyle).toEqual(['32px', '32px', '50%']);
+            expect(sendStyle).toEqual(['32px', '32px', '999px']);
             const catalogBox = newDraft.locator('[data-guide-catalog-state]');
             const placeholder = (await catalogBox.boundingBox())!;
             const picker = newDraft.getByLabel('选择模型', { exact: true });

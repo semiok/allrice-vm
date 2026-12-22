@@ -80,11 +80,11 @@ export function proxy(request: NextRequest) {
   if (
     request.nextUrl.pathname === '/' &&
     request.headers.get(accountDocumentRoutingHeader) === '1' &&
-    resolvePortal(request.headers.get('host'))?.kind !== 'platform_admin'
+    resolvePortal(request.headers.get('host'))?.kind === 'platform_admin'
   ) {
-    const target = request.nextUrl.clone();
-    target.pathname = '/chatflow/4.0/account';
-    return NextResponse.rewrite(target);
+    const headers = new Headers(request.headers);
+    headers.delete(accountDocumentRoutingHeader);
+    return NextResponse.next({ request: { headers } });
   }
   return NextResponse.next();
 }

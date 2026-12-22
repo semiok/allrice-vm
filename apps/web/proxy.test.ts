@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server';
+import { accountDocumentRoutingHeader } from '@allrice/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -8,6 +9,24 @@ import {
 } from './proxy.js';
 import { createPortalSession } from './lib/portal/session';
 import { resolvePortal } from './lib/portal/config';
+
+it('keeps the marked admin root on the React portal entry', () => {
+  vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', '0');
+  try {
+    const host = 'allrice-admin.bplabs.xyz';
+    const response = proxy(
+      new NextRequest('https://' + host + '/', {
+        headers: { host, [accountDocumentRoutingHeader]: '1' },
+      }),
+    );
+    expect(response.headers.get('x-middleware-next')).toBe('1');
+    const forwarded = response.headers.get('x-middleware-override-headers');
+    expect(forwarded?.split(',')).toContain('host');
+    expect(forwarded?.split(',')).not.toContain(accountDocumentRoutingHeader);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 
 describe('installation maintenance machine boundary', () => {
   it('passes only exact methods to installation-key authentication without a browser cookie', () => {

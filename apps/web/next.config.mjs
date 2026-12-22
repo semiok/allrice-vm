@@ -1,4 +1,5 @@
 import { PHASE_PRODUCTION_BUILD } from 'next/constants.js';
+import { accountDocumentRoutingHeader } from '@allrice/contracts';
 
 import { dshClientSourceAliases } from './dsh-client-source-entries.mjs';
 
@@ -48,6 +49,23 @@ const nextConfig = {
   // hostname. Allow both so Next's HMR/dev resources do not get blocked when
   // the app is opened at http://127.0.0.1:3000.
   allowedDevOrigins: ['localhost', '127.0.0.1'],
+  // Apply this after Proxy has checked the portal. A relative config rewrite
+  // stays in the original request and keeps the HTTP publication context.
+  async rewrites() {
+    return {
+      beforeFiles: [
+        {
+          source: '/',
+          has: [
+            { type: 'header', key: accountDocumentRoutingHeader, value: '1' },
+          ],
+          destination: '/chatflow/4.0/account',
+        },
+      ],
+      afterFiles: [],
+      fallback: [],
+    };
+  },
 };
 
 /** @param {string} phase @returns {import('next').NextConfig} */

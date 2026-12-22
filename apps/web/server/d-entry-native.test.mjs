@@ -25,6 +25,7 @@ import {
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AllRiceHttpServer, handleDEntryBrowserHttp } from '../server.mjs';
+import configureNext from '../next.config.mjs';
 import {
   claimDEntryBrowserNavigation,
   createDEntryNativeGateway,
@@ -101,6 +102,17 @@ async function fixture(connect, installPublisher = true) {
     },
   };
 }
+
+it('rewrites admitted root documents to a relative path in the same Next request', async () => {
+  const { beforeFiles } = await configureNext(
+    'phase-production-build',
+  ).rewrites();
+  expect(beforeFiles).toContainEqual({
+    source: '/',
+    has: [{ type: 'header', key: accountDocumentRoutingHeader, value: '1' }],
+    destination: '/chatflow/4.0/account',
+  });
+});
 
 it('classifies root documents before Next and requires publication at the final write', async () => {
   const f = await fixture();
