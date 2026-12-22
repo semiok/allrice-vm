@@ -639,14 +639,13 @@ export function createProductionAccountModel(
             id: string;
             input: Record<string, unknown>;
             request_id: string;
-            login_session_id: string;
             native_message_id: string;
             native_attempt_id: string;
             native_operation: string;
             native_cursor: string;
             state: string;
           }[]
-        >`select id,input,request_id,login_session_id,native_message_id,
+        >`select id,input,request_id,native_message_id,
           native_attempt_id,native_operation,native_cursor,state
         from allrice_d_entry_task_queue
         where person_id=${root.binding.personId} and organization_id=${root.binding.organizationId}

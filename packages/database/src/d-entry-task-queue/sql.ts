@@ -158,9 +158,8 @@ export function authorizedQueueThread(
       ${lockSession ? tx`for share of s,e,a,employee` : tx``})`;
 }
 
-/** The A4 quota and task row are already locked. A recovery decision is
- * written only by a replacement Host after joining its predecessor. An
- * uncertain attempt on the live generation alone does not prove that. */
+/** Quota and task are already locked. Skip requires a joined predecessor
+ * or this generation's definite proof that it never offered the retry again. */
 export async function lockJoinedUncertainFence(tx: TransactionSql, task: Row) {
   const original = continuationResumeSource(task);
   const unoffered =

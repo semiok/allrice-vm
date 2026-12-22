@@ -3085,12 +3085,7 @@ export function createDEntryAccountWorkbenchHandlers(
           const batchOutput = Array.isArray(output);
           let payload: Record<string, unknown>;
           if (batchOutput && output.length > 64) {
-            if (
-              pin ||
-              sources.length ||
-              !isAccountAccessRevocationBatch(output, streamId)
-            )
-              throw denied();
+            if (pin || sources.length || !streamId) throw denied();
             const frameBatches = [];
             for (let start = 0; start < output.length; start += 64)
               frameBatches.push(output.slice(start, start + 64));
@@ -3335,7 +3330,14 @@ export function createDEntryAccountWorkbenchHandlers(
           ? createLinkedAbortSignal([active, caller])
           : undefined;
         const delivery = deliveryLink?.signal ?? active;
-        if (!sources || !frames.length) throw denied();
+        if (
+          !sources ||
+          !frames.length ||
+          (frames.length > 64 &&
+            (sources.length ||
+              !isAccountAccessRevocationBatch(frames, streamId)))
+        )
+          throw denied();
         for (const frame of frames)
           if (frame.startsWith(accountFramePrefix)) throw denied();
         await publishFrame(frames, delivery, sources, streamId);

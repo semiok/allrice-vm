@@ -1278,6 +1278,8 @@ export function createDEntryNativeGateway({
                       delivered.pin !== undefined ||
                       proof.sources.length ||
                       proof.modelDisclosure ||
+                      proof.delegation ||
+                      proof.delegationTeam ||
                       !batchFrames ||
                       !isAccountAccessRevocationBatch(batchFrames, streamId)))
                 )

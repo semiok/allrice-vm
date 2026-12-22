@@ -36,7 +36,6 @@ import type {
   ModelSourceHistoryProof,
 } from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
-import { LlmError } from '@deepseek-ai/dsh-llm';
 import { isNativeContinuationInput } from './account-capabilities/session-binding-wire.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
@@ -451,7 +450,11 @@ export function installAccountEmployeeToolGuard(
         ) {
           for (const id of claims.ids) agent.inbox.remove(id);
         } else if (
-          error instanceof LlmError &&
+          error instanceof Error &&
+          'failure' in error &&
+          error.failure !== null &&
+          typeof error.failure === 'object' &&
+          'code' in error.failure &&
           error.failure.code === 'MODEL_SWITCH_COMPACTION_FAILED' &&
           claims.ids.size === 1 &&
           claims.retry &&
