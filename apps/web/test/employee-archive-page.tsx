@@ -91,6 +91,7 @@ function NativeSidebarFixture() {
     },
   };
   const ctx = {
+    slots: { entries: () => [], subscribe },
     layout: {
       panelInfo: { subscribe, getSnapshot: () => panel },
       toggleSidebar: () => setCollapsed(!collapsed),
