@@ -1692,13 +1692,13 @@ it.each(['delegated', 'checked ordinary deliverable'] as const)(
         if (checked) {
           const anchor = session.append('step/start', { turn, step }).seq;
           const disclosure = {
-            phase: 'assistant' as const,
+            phase: 'assistant',
             anchor,
             claims: {},
             disclosurePolicy: accountDisclosurePolicy,
             modelMemoryDigest: checkedEmptyMemoryDigest,
             currentMaterialHistory: { sessionId: session.id, history: [] },
-          };
+          } as const;
           appendPluginRecord(session, accountHistoryRecord, disclosure);
         }
         session.append(
