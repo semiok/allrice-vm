@@ -99,6 +99,10 @@ export function createAccountStreamPublication({
   ) {
     let visible = sealed;
     if (!visible) {
+      // The Host handshake is account-scoped. The mux checks current
+      // authority before sending it.
+      if (endpoint === '$events' && jsonObject.parse(item).type === 'ready')
+        return projectAccountCatalog(endpoint, item, { roots: [] });
       const { selection, publishedRoots } = catalogState();
       let candidates: string[];
       if (endpoint === 'workspace/follow') {

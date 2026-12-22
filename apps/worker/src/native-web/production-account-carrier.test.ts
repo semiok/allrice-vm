@@ -8,6 +8,7 @@ import * as database from '@allrice/database';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import * as profile from '../d-entry/released-profile.js';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
+import { createAccountStreamPublication } from './account-carrier/stream-publication.js';
 import { accountResponseGuard } from './account-response-guard.js';
 import { accountPreviewPath } from './account-workspace-preview.js';
 import {
@@ -1477,6 +1478,69 @@ describe('account browser directory', () => {
     expect(projectAccountCatalog('session/control', update, allowed)).toEqual(
       update,
     );
+  });
+
+  it('projects Remote Event readiness independently of the session directory', async () => {
+    const context = { sessionId: 'sidebar-login' } as RequestContext;
+    const signal = new AbortController().signal;
+    const directory = vi.fn(async () => {
+      throw new DOMException(
+        'Temporary account directory timeout',
+        'TimeoutError',
+      );
+    });
+    const { projectNativeStreamItem } = createAccountStreamPublication({
+      native: {
+        adapter: undefined,
+        host: {
+          ...root,
+          instanceId: 'vm-instance',
+          leaseEpoch: 1,
+          generation: 'host-generation',
+        },
+      },
+      workspaceId: root.workspaceId,
+      directory,
+      catalogState: () => ({
+        selection: root,
+        publishedRoots: new Map(),
+        publishedRevision: -1,
+        selectionDirectoryRevision: 0,
+      }),
+    });
+    const ready = {
+      type: 'ready',
+      clientId: 'remote-client',
+      host: { home: '/work' },
+    };
+    await expect(
+      projectNativeStreamItem(context, '$events', ready, signal),
+    ).resolves.toEqual(ready);
+    await expect(
+      projectNativeStreamItem(
+        context,
+        '$events',
+        { ...ready, extra: true },
+        signal,
+      ),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    expect(directory).not.toHaveBeenCalled();
+
+    await expect(
+      projectNativeStreamItem(
+        context,
+        '$events',
+        {
+          type: 'emit',
+          event: 'api-session/status',
+          args: [root.nativeSessionId, true],
+        },
+        signal,
+      ),
+    ).rejects.toThrow('Temporary account directory timeout');
+    expect(directory).toHaveBeenCalledExactlyOnceWith(context, signal, [
+      root.nativeSessionId,
+    ]);
   });
 
   it('rejects incomplete or extra facts in a Remote Event ready frame', () => {

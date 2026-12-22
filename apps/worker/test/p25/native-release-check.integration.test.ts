@@ -11,6 +11,7 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -69,7 +70,10 @@ import {
   pinDEntryEmployeeSession,
   readDEntryEmployeeSessionOrigin,
 } from '../../../../packages/database/src/d-entry-employee-session.ts';
-import { readDEntryNativeRetentionManifest } from '../../../../packages/database/src/d-entry-native-root.ts';
+import {
+  inspectDEntryLegacyRoots,
+  readDEntryNativeRetentionManifest,
+} from '../../../../packages/database/src/d-entry-native-root.ts';
 import { nativeRootDigest } from '../../../../packages/database/src/conversation/current-execution-binding.ts';
 import { prepareServiceBuildManifest } from '../../../../packages/database/src/service-build-identity.ts';
 import * as NativeArtifact from '../../src/harness/dsh-native-artifact.js';
@@ -79,6 +83,7 @@ import { installProductionDEntrySource } from '../../src/person-vm/production-de
 import type { ProductionHostConfiguration } from '../../src/person-vm/production-config.js';
 import { productionInputsFixture } from '../../src/person-vm/production-inputs.fixture.js';
 import {
+  captureNativeRetention,
   checkNativeReleaseCandidate,
   dEntrySourceImageIdentity,
   digestDEntryNativeStorage,
@@ -435,6 +440,7 @@ async function withCandidateBuild(
     check(
       phase?: 'pre-stop' | 'stopped',
     ): ReturnType<typeof checkNativeReleaseCandidate>;
+    capture(output: string): ReturnType<typeof captureNativeRetention>;
     seal(
       overrides?: Record<string, number>,
       updateNative?: (
@@ -482,11 +488,26 @@ async function withCandidateBuild(
       'apps/web/server.mjs': '',
       'apps/web/package.json': '{"name":"@allrice/web"}',
       'apps/worker/dist/index.js': '',
-      'apps/worker/package.json': '{"name":"@allrice/worker"}',
-      'apps/worker/dsh/distribution.json': '{}',
+      'apps/worker/package.json': JSON.stringify({
+        name: '@allrice/worker',
+        dependencies: { '@allrice/contracts': 'workspace:*' },
+      }),
+      'apps/worker/dsh/distribution.json': JSON.stringify({
+        installedGeneration: primary.generation,
+        generations: [
+          {
+            generation: primary.generation,
+            version: DSH_INSTALLED_DISTRIBUTION.version,
+          },
+        ],
+      }),
       'apps/worker/dsh/compatibility.json': '{}',
       'apps/worker/dsh/patch-ledger.json': '{}',
       'apps/worker/dsh/upstream.json': '{}',
+      'packages/contracts/package.json':
+        '{"name":"@allrice/contracts","main":"./dist/native-journal-contract.js"}',
+      'packages/contracts/dist/native-journal-contract.js':
+        'export const NATIVE_JOURNAL_CONTRACT = { current: 2, readsFrom: 1 };',
       'package.json': '{"name":"fixture"}',
       'pnpm-lock.yaml': '',
       'pnpm-workspace.yaml': '',
@@ -496,10 +517,20 @@ async function withCandidateBuild(
       await mkdir(dirname(path), { recursive: true });
       await writeFile(path, text);
     }
+    const links = join(root, 'apps/worker/node_modules/@allrice');
+    await mkdir(links, { recursive: true });
+    await symlink(join(root, 'packages/contracts'), join(links, 'contracts'));
     process.argv = [argv[0]!, join(root, wrapper)];
     await run({
       check: (phase) =>
         checkNativeReleaseCandidate(primary, { sql, release, phase }),
+      capture: (output) =>
+        captureNativeRetention({
+          source: release,
+          generation: primary.generation,
+          output,
+          sql,
+        }),
       async seal(overrides, updateNative) {
         if (overrides || updateNative) {
           const { configuration } = inputs.loaded;
@@ -884,6 +915,161 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
       await fixture.db`update allrice_chat_sessions set archived_at=now() where id=${chat}`;
       expect((await check()).contexts.incompatibleChats).toBe(0);
     });
+
+    itWithLatestSchema(
+      'omits a retired legacy root from stopped capture only with scoped purge evidence',
+      async () => {
+        const legacy = await createRuntimeFixtureDatabase({
+          ownSchemaOnly: true,
+        });
+        const { db } = legacy;
+        try {
+          const f = await createRunAuthorityFixture(db, {
+            configure: false,
+            executionGeneration: '4.0',
+          });
+          await db.begin((tx) =>
+            ensureGeneralEmployeeInstance(tx, f.assignment),
+          );
+
+          async function pinLegacyRoot(vmId: string) {
+            const threadId = randomUUID();
+            await db`insert into allrice_chat_sessions
+              (id,organization_id,workspace_id,owner_id,employee_assignment_id,employee_version_id,title,execution_generation)
+              values (${threadId},${f.org},${f.workspace},${f.user},${f.assignment},${f.version},'Retired legacy root','4.0')`;
+            const claim = {
+              schemaVersion: 1,
+              identity: {
+                organizationId: f.org,
+                workspaceId: f.workspace,
+                personId: f.user,
+                employeeInstanceId: f.assignment,
+                employeeRevision: 1,
+                employeeVersionId: f.version,
+                threadId,
+              },
+              host: {
+                binding: {
+                  organizationId: f.org,
+                  personId: f.user,
+                  vmId,
+                  instanceId: randomUUID(),
+                  leaseEpoch: 1,
+                },
+                bindingRef: randomUUID(),
+                rosterDigest: digest('retired legacy roster'),
+              },
+              releaseRevision: randomUUID(),
+              operationId: randomUUID(),
+            };
+            await db.begin(async (tx) => {
+              await tx`update allrice_chat_sessions set d_entry_native_root_claim=${tx.json(claim)}
+                where id=${threadId}`;
+              await tx`update allrice_chat_sessions
+                set d_entry_native_root=${tx.json({ ...claim, nativeSessionId: randomUUID() })},
+                  archived_at=now() where id=${threadId}`;
+            });
+            return threadId;
+          }
+          const inspect = () => db.begin(inspectDEntryLegacyRoots);
+          const recordPlatformPurge = (
+            vmId: string,
+            personId: string,
+            organizationId = f.org,
+          ) => db`
+            insert into allrice_audit_events
+              (organization_id,action,resource_type,resource_id,decision,reason,metadata)
+            values (${organizationId},'person_vm.platform.purge-disk.succeeded','person_vm',${vmId},
+              'recorded','disk retired',${db.json({ personId })})`;
+          const deleteVm = randomUUID();
+          const deletedThread = await pinLegacyRoot(deleteVm);
+          const output = await mkdtemp(join(runtimeRoot, 'legacy-capture-'));
+
+          await withCandidateBuild(db, async ({ check, capture, seal }) => {
+            await seal({ employeeMaxRunning: 5 });
+            await expect(inspect()).resolves.toMatchObject([
+              {
+                threadId: deletedThread,
+                purged: false,
+                checks: {
+                  threadScope: true,
+                  rootClaim: true,
+                  retainedVm: false,
+                },
+              },
+            ]);
+            await expect(check('stopped')).rejects.toThrow(
+              'business_reference_mismatch',
+            );
+            await expect(capture(output)).rejects.toThrow(
+              'DSH_NATIVE_RESIGN_VM_ROSTER_CHANGED',
+            );
+
+            await recordPlatformPurge(deleteVm, randomUUID());
+            await db`insert into person_vm_audit (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+              values (${deleteVm},${f.user},${f.org},${randomUUID()},'delete-disk','failed',1)`;
+            await expect(inspect()).resolves.toMatchObject([{ purged: false }]);
+
+            const otherOrg = randomUUID();
+            await db`insert into allrice_organizations (id,slug,name)
+              values (${otherOrg},${'org-' + otherOrg},'Other organization')`;
+            await recordPlatformPurge(deleteVm, f.user, otherOrg);
+            await db`insert into person_vm_audit (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+              values (${deleteVm},${f.user},${otherOrg},${randomUUID()},'delete-disk','succeeded',1)`;
+            await expect(inspect()).resolves.toMatchObject([{ purged: false }]);
+
+            await db`insert into person_vm_audit (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+              values (${deleteVm},${f.user},${f.org},${randomUUID()},'delete-disk','succeeded',1)`;
+            await db`insert into person_virtual_machines (vm_id,person_id,organization_id,phase,disk_tier)
+              values (${deleteVm},${f.user},${f.org},'stopped','warm')`;
+            await expect(inspect()).resolves.toMatchObject([
+              {
+                threadId: deletedThread,
+                purged: false,
+                checks: { retainedVm: true },
+              },
+            ]);
+            await db`delete from person_virtual_machines where vm_id=${deleteVm}`;
+
+            const platformVm = randomUUID();
+            const platformThread = await pinLegacyRoot(platformVm);
+            const threads = [deletedThread, platformThread].sort();
+            await recordPlatformPurge(platformVm, f.user);
+            const rows = await inspect();
+            expect(
+              rows.map(({ threadId, purged }) => ({ threadId, purged })),
+            ).toEqual(threads.map((threadId) => ({ threadId, purged: true })));
+            const { dEntry } = await check('stopped');
+            expect(dEntry.sessions).toHaveLength(2);
+            expect(dEntry.sessions.map((row) => row.status)).toEqual([
+              'purged_vm',
+              'purged_vm',
+            ]);
+            const receipt = await capture(output);
+            expect(JSON.parse(await readFile(receipt.path, 'utf8'))).toEqual({
+              schemaVersion: 1,
+              vms: [],
+            });
+
+            const malformed = await pinLegacyRoot('not-a-uuid');
+            const row = (await inspect()).find(
+              ({ threadId }) => threadId === malformed,
+            );
+            expect(row).toMatchObject({
+              purged: false,
+              checks: {
+                threadScope: false,
+                rootClaim: true,
+                retainedVm: false,
+              },
+            });
+          });
+        } finally {
+          await legacy.close();
+        }
+      },
+      60_000,
+    );
 
     itWithLatestSchema(
       'binds an unpinned legacy editor through the production source under the Worker birth gate',

@@ -79,6 +79,7 @@ export {
   createPostgresShortReadPool,
   postgresShortReadErrorCode,
   postgresShortReadEndpointKeys,
+  postgresStartupObservationTimeoutMs,
   type PostgresReaderStartup,
   type PostgresShortReadOptions,
   type PostgresStartupFence,

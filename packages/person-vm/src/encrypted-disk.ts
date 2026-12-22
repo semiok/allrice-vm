@@ -1,5 +1,6 @@
 import { constants } from 'node:fs';
 import {
+  access,
   chmod,
   lstat,
   mkdir,
@@ -35,6 +36,7 @@ import {
   systemPathNormalizer,
 } from './disk-pool-ledger.ts';
 import { hostEnvironment, runCommand, type CommandRunner } from './process.ts';
+import { ACCOUNT_WORK_DISK_NAME } from './readonly-artifact.ts';
 
 export type PersonDisk = Readonly<{ vmId: string; tier: 'warm' | 'cold' }>;
 type EraseOptions = Readonly<{
@@ -141,6 +143,7 @@ export interface PersonVmDiskPort {
     disk: PersonDisk,
     signal: AbortSignal,
     onDetached?: (mount: string) => Promise<void>,
+    options?: Readonly<{ skipWorkDiskRecovery?: boolean }>,
   ): Promise<void>;
   move(
     disk: PersonDisk,
@@ -199,6 +202,59 @@ async function privateFileIds(
   }
   signal.throwIfAborted();
   return ids;
+}
+
+async function readWorkDiskSuperblock(path: string) {
+  const file = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  ).catch((error: unknown) => {
+    if (!missing(error)) throw error;
+    return null;
+  });
+  if (!file) return null;
+  try {
+    const info = await file.stat({ bigint: true });
+    if (!info.isFile() || Number(info.uid) !== process.getuid?.())
+      throw new Error('Invalid work disk file');
+    if (info.size < 2048n) return null;
+    const superblock = Buffer.alloc(128);
+    const { bytesRead } = await file.read(
+      superblock,
+      0,
+      superblock.length,
+      1024,
+    );
+    if (bytesRead !== superblock.length)
+      throw new Error('Short read of work disk superblock');
+    if (superblock.readUInt16LE(0x38) !== 0xef53) return null;
+    return {
+      device: info.dev,
+      inode: info.ino,
+      clean: superblock.readUInt16LE(0x3a) === 0x0001,
+      needsRecovery: (superblock.readUInt32LE(0x60) & 0x0004) !== 0,
+    };
+  } finally {
+    await file.close();
+  }
+}
+
+async function findE2fsck() {
+  for (const path of [
+    '/opt/homebrew/opt/e2fsprogs/sbin/e2fsck',
+    '/usr/local/opt/e2fsprogs/sbin/e2fsck',
+    '/sbin/e2fsck',
+    '/usr/sbin/e2fsck',
+  ]) {
+    if (
+      await access(path, constants.X_OK).then(
+        () => true,
+        () => false,
+      )
+    )
+      return path;
+  }
+  throw new Error('e2fsck unavailable');
 }
 
 /** Dedicated host directory only. Never use a DSH plugin storageDir or guest path. */
@@ -1122,13 +1178,49 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
       await this.verifyOffline({ vmId: disk.vmId, tier }, signal);
     return this.mount(disk);
   }
+  private async replayWorkDiskJournal(mount: string, signal: AbortSignal) {
+    const path = join(mount, ACCOUNT_WORK_DISK_NAME);
+    try {
+      const before = await readWorkDiskSuperblock(path);
+      if (!before) return;
+      if (!before.needsRecovery) {
+        if (!before.clean)
+          throw new Error('Unclean work disk without journal recovery');
+        return;
+      }
+      // The caller has joined the guest and still owns the lifecycle lease.
+      await this.run({
+        executable: await findE2fsck(),
+        args: ['-p', path],
+        env: hostEnvironment(this.options.root),
+        signal,
+        additionalSuccessExitCodes: [1],
+      });
+      const after = await readWorkDiskSuperblock(path);
+      signal.throwIfAborted();
+      if (
+        !after?.clean ||
+        after.needsRecovery ||
+        after.device !== before.device ||
+        after.inode !== before.inode
+      )
+        throw new Error('Work disk recovery could not be verified');
+    } catch (cause) {
+      throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
+    }
+  }
   async detach(
     disk: PersonDisk,
     signal: AbortSignal,
     onDetached?: (mount: string) => Promise<void>,
+    options?: Readonly<{ skipWorkDiskRecovery?: boolean }>,
   ) {
-    if (await this.isAttached(disk, signal))
-      await this.command(['detach', this.mount(disk)], signal);
+    if (await this.isAttached(disk, signal)) {
+      const mount = this.mount(disk);
+      if (!options?.skipWorkDiskRecovery)
+        await this.replayWorkDiskJournal(mount, signal);
+      await this.command(['detach', mount], signal);
+    }
     if (await this.isAttached(disk, signal))
       throw new PersonVmError('CLEANUP_INCOMPLETE');
     if (onDetached)

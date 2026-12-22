@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { LocalStorageAdapter } from '../../storage/src/index.ts';
 import postgres from 'postgres';
 import type { RequestContext } from '@allrice/contracts';
+import { closeInjectedDatabaseShortReads } from './core/client.ts';
 import { assertRuntimeFixtureDatabase } from './runtime-fixture-database.ts';
 const stores = new WeakMap<ReturnType<typeof postgres>, LocalStorageAdapter>();
 export function runtimeFixtureStorage(db: ReturnType<typeof postgres>) {
@@ -124,7 +125,15 @@ export async function createRuntimeFixtureDatabase(
   let storageRoot: string | undefined;
   let storageAttempted = false;
   let databaseClosing: Promise<void> | undefined;
-  const closeDatabase = () => (databaseClosing ??= db?.end({ timeout: 5 }));
+  const closeDatabase = () =>
+    db &&
+    (databaseClosing ??= Promise.allSettled([
+      closeInjectedDatabaseShortReads(db),
+      db.end({ timeout: 5 }),
+    ]).then((results) => {
+      for (const result of results)
+        if (result.status === 'rejected') throw result.reason;
+    }));
   const cancelDatabase = () => {
     void closeDatabase()?.catch(() => {});
   };

@@ -2742,6 +2742,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           assertOpen();
           const port = (listener.address() as AddressInfo).port;
           const origin = 'http://localhost:' + port;
+          const idlePath = '/__account-fixture-idle';
           await (workerListening = listen(workerListener));
           assertOpen();
           const workerAddress =
@@ -3875,6 +3876,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
           let benchmarkDocument: DEntryAccountDocument | undefined;
           let fixtureMuxSignal: AbortSignal | undefined;
+          let fixtureMuxClosed: Promise<void> | undefined;
           let recordBenchmarkReceipt:
             ((receipt: BrandMediaWorkspaceBootstrapResult) => void) | undefined;
           const accountDocument: DEntryAccountDocument = {
@@ -4154,6 +4156,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 { headers: { cookie: cookies, origin: host.origin } },
               );
               wire = native;
+              const closed = Promise.withResolvers<void>();
+              fixtureMuxClosed = closed.promise;
               const stop = () => native.terminate();
               signal.addEventListener('abort', stop, { once: true });
               try {
@@ -4210,8 +4214,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 try {
                   await controlled;
                 } finally {
-                  await stopReceipts();
-                  await unsubscribe();
+                  try {
+                    await stopReceipts();
+                    await unsubscribe();
+                  } finally {
+                    closed.resolve();
+                  }
                 }
               }
             },
@@ -4353,6 +4361,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
             const serve = async () => {
               const url = new URL(request.url!, origin);
+              if (url.pathname === idlePath)
+                return send('<!doctype html>', 'text/html; charset=utf-8');
               const session =
                 request.headers.cookie
                   ?.split(';')
@@ -13914,10 +13924,44 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           phase = 'draft-model-revision';
           // The bulk prompt cohort leaves native follows in this document.
           // Isolate the intentional stale-revision response on a fresh mux.
+          const previousMux = fixtureMuxSignal;
+          const previousMuxClosed = fixtureMuxClosed;
+          if (!previousMux || !previousMuxClosed)
+            throw Error('Missing the account mux for the warm cohort');
+          await page.goto(origin + idlePath, commit);
+          await waitForAccountFixture(
+            'the previous account mux and requests to close',
+            Promise.all([
+              previousMuxClosed,
+              Promise.allSettled([...webRequests]),
+            ]),
+            10_000,
+          );
+          expect(previousMux.aborted).toBe(true);
+          // An interrupted read can still hold its PostgreSQL slot after the
+          // mux joins. Wait for a read on the same pool before the cold boot.
+          await vi.waitFor(
+            () =>
+              database.withDatabaseShortRead(
+                lifetime.signal,
+                (tx) => tx`select 1`,
+                db,
+              ),
+            { timeout: 15_000 },
+          );
           const replayAddress = new URL(createdUrl);
           replayAddress.searchParams.set('threadId', foreground.threadId);
-          await page.goto(replayAddress.href);
+          const replayResponse = await page.goto(replayAddress.href, commit);
+          expect(replayResponse?.status()).toBe(200);
+          // Start the focus deadline once the new document has a native connection.
+          await page.waitForFunction(
+            () => window.__a6Observed?.generation() != null,
+            undefined,
+            { timeout: 10_000 },
+          );
           await waitForFocusedRoot(foreground);
+          expect(fixtureMuxSignal).not.toBe(previousMux);
+          expect(fixtureMuxSignal?.aborted).toBe(false);
           await expandComposerSidebar();
           await page
             .getByRole('button', { name: /和 产品策划 开新会话/ })

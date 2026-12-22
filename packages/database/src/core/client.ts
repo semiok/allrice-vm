@@ -13,7 +13,11 @@ import {
   type PostgresShortReadOptions,
   type PostgresStartupFence,
 } from '@allrice/person-vm';
-import { createAccountPgReaderCustody } from './account-pg-reader-custody.ts';
+import {
+  createAccountPgReaderCustody,
+  createShortReadStartupRecovery,
+  type WithRetirementProbe,
+} from './account-pg-reader-custody.ts';
 import { openPostgresNotifications } from './notification-client.ts';
 
 type Database = ReturnType<PersonVmSqlFactory>;
@@ -185,7 +189,7 @@ let shortReads:
 let diagnostics: ReturnType<typeof postgres> | undefined;
 let closingDatabase: Promise<void> | undefined;
 const closeHooks = new Set<() => Promise<void>>();
-const injectedReaders = new WeakMap<Database, ShortRead>();
+const injectedReaders = new WeakMap<Database, ReaderPool>();
 let unfinishedGeneralStartups: readonly PostgresStartupFence[] = [];
 const proofArrayTypes = [
   [pgTypes.builtins.INT4, 1007],
@@ -236,6 +240,71 @@ function serializeProofArray(
   return `{${cells.join(',')}}`;
 }
 
+function withColdRetirementProbe(
+  options: Parameters<typeof createDedicatedPostgresClient>[0],
+): WithRetirementProbe {
+  return async (signal, verify) => {
+    signal.throwIfAborted();
+    // This observer must work even with all of the reader slots fenced.
+    const sql = createDedicatedPostgresClient(options, {
+      max: 1,
+      lockTimeoutMs: 500,
+      statementTimeoutMs: 1_500,
+    });
+    const close = () => sql.end({ timeout: 0 });
+    const abort = addAbortListener(signal, () => void close().catch(() => {}));
+    try {
+      return await verify(async (active, query) => {
+        active.throwIfAborted();
+        return query(sql);
+      });
+    } finally {
+      abort[Symbol.dispose]();
+      await close();
+    }
+  };
+}
+
+function shortReadStartupRecovery(options: Database['options']) {
+  const endpoints = postgresShortReadEndpointKeys(options);
+  // Recovery SQL uses its own wire codecs and ignores caller transforms.
+  const parsers = Object.fromEntries(
+    ([16, 23, 114, 701, 1007] as const).map((oid) => [
+      oid,
+      pgTypes.getTypeParser(oid as Parameters<typeof pgTypes.getTypeParser>[0]),
+    ]),
+  );
+  return createShortReadStartupRecovery(options, (endpoint) => {
+    const index = endpoints.indexOf(endpoint);
+    if (index === -1) return;
+    const observerOptions = {
+      ...options,
+      host: [options.host[index]!],
+      port: [options.port[index]!],
+      fetch_types: false,
+      target_session_attrs: undefined,
+      parsers,
+      serializers: {},
+      transform: {
+        column: { from: undefined, to: undefined },
+        row: { from: undefined, to: undefined },
+        value: { from: undefined, to: undefined },
+        undefined: undefined,
+      },
+      onclose: undefined,
+      onparameter: undefined,
+      onnotify: undefined,
+      connection: {
+        ...options.connection,
+        application_name: 'allrice-short-read-observer',
+        idle_session_timeout: 1_500,
+        search_path: 'pg_catalog',
+      },
+    };
+    return withColdRetirementProbe(observerOptions);
+  });
+}
+
 function createShortReadPool(
   source: Database,
   {
@@ -245,7 +314,6 @@ function createShortReadPool(
     max = retain ? 4 : Math.min(4, source.options.max),
     owner,
     readerStartup,
-    recoverBackend,
   }: {
     retain?: boolean;
     startupFences?: readonly PostgresStartupFence[];
@@ -253,7 +321,6 @@ function createShortReadPool(
     max?: number;
     owner?: string;
     readerStartup?: PostgresReaderStartup;
-    recoverBackend?: PostgresReaderStartup['recover'];
   } = {},
 ) {
   const options = source.options;
@@ -293,7 +360,7 @@ function createShortReadPool(
       startupFences,
       purpose,
       readerStartup,
-      recoverBackend,
+      ...(!purpose && shortReadStartupRecovery(options)),
     },
   );
 }
@@ -381,30 +448,7 @@ function getProcessDatabase() {
                 .sort()
                 .join(','),
             },
-            async (signal, verify) => {
-              signal.throwIfAborted();
-              // A cold, single observer works even when every short-read
-              // slot is fenced. Keep its backend alive across both samples.
-              const sql = createDedicatedDatabase(database, {
-                max: 1,
-                lockTimeoutMs: 500,
-                statementTimeoutMs: 1_500,
-              });
-              const close = () => sql.end({ timeout: 0 });
-              const abort = addAbortListener(
-                signal,
-                () => void close().catch(() => {}),
-              );
-              try {
-                return await verify(async (active, query) => {
-                  active.throwIfAborted();
-                  return query(sql);
-                });
-              } finally {
-                abort[Symbol.dispose]();
-                await close();
-              }
-            },
+            withColdRetirementProbe(database.options),
           )
         : undefined;
     const pools: ReaderPools = {
@@ -412,7 +456,6 @@ function getProcessDatabase() {
         startupFences: unfinishedGeneralStartups.filter((fence) =>
           endpoints.has(fence.endpoint),
         ),
-        recoverBackend: custody?.recover,
       }),
     };
     for (const purpose of ['admission-binding', 'account-dedicated'] as const) {
@@ -556,12 +599,15 @@ export async function withDatabaseShortRead<T>(
   if (!reader) {
     // A foreign pool cannot cancel exactly its queued BEGIN or close exactly
     // the stalled socket. Own the read-only connections and join their close.
-    const pool = createShortReadPool(source, { retain: false });
-    reader = (active, use, request) =>
-      pool.read(active, use, undefined, request);
+    reader = createShortReadPool(source, { retain: false });
     injectedReaders.set(source, reader);
   }
-  return reader(signal, read, options);
+  return reader.read(signal, read, undefined, options);
+}
+
+/** Owners of injected SQL clients may join their short readers on disposal. */
+export function closeInjectedDatabaseShortReads(source: Database) {
+  return injectedReaders.get(source)?.close();
 }
 
 /** One side-effect-free SELECT with the same deadline and capacity as a read transaction. */

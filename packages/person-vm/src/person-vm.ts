@@ -259,6 +259,7 @@ type RetainedStartupMount = Readonly<{
   disk: PersonDisk;
   image: PersonVmDiskIdentity;
 }>;
+type DiskDetachOptions = NonNullable<Parameters<PersonVmDiskPort['detach']>[3]>;
 type FirstPrewarmDisk = Readonly<{
   vmId: string;
   image: PersonVmDiskIdentity;
@@ -561,6 +562,7 @@ export class PersonVmService
     options: {
       allowClosed?: boolean;
       joinOfflinePreparation?: boolean;
+      deferRetainedStartupMountJoin?: boolean;
       localEntryRecovery?: PersonVmBinding;
       beforeLease?(identity: {
         personId: string;
@@ -617,8 +619,12 @@ export class PersonVmService
           if (lease.row)
             this.checkOrganization(lease.row, identity.organizationId);
           const operation = (ownedSignal: AbortSignal) =>
-            this.inLeaseFrame(context, identity.personId, lease, () =>
-              work(lease, identity, ownedSignal),
+            this.inLeaseFrame(
+              context,
+              identity.personId,
+              lease,
+              () => work(lease, identity, ownedSignal),
+              options.deferRetainedStartupMountJoin,
             );
           return this.admissionHost
             ? await this.admissionHost.trackOwner(
@@ -638,6 +644,7 @@ export class PersonVmService
     personId: string,
     lease: VmLease,
     work: () => Promise<T>,
+    deferRetainedStartupMountJoin = false,
   ) {
     const frame = {
       active: true,
@@ -647,7 +654,9 @@ export class PersonVmService
     };
     return this.currentLease.run(frame, async () => {
       try {
-        const pending = this.retainedStartupMounts.get(personId);
+        const pending = deferRetainedStartupMountJoin
+          ? undefined
+          : this.retainedStartupMounts.get(personId);
         if (pending)
           await this.joinRetainedStartupMount(
             pending,
@@ -2703,6 +2712,7 @@ export class PersonVmService
       unstartedCapacity?: boolean;
       carryWake?: { planId: string; recorded: boolean };
       onDetached?: (mount: string, signal: AbortSignal) => Promise<void>;
+      detachOptions?: DiskDetachOptions;
     },
   ) {
     const { idle, onDetached } = completion ?? {};
@@ -2883,6 +2893,7 @@ export class PersonVmService
             { vmId: row.vmId, tier: row.diskTier },
             detaching,
             onDetached ? (mount) => onDetached(mount, detaching) : undefined,
+            completion?.detachOptions,
           );
           if (predecessorCleanup && lease.ownerToken)
             await lease.audit(row, {
@@ -2969,7 +2980,10 @@ export class PersonVmService
     owned: RetainedStartupMount,
     lease: VmLease,
     signal: AbortSignal,
-    keepUntilLeaseReleased = false,
+    options?: {
+      keepUntilLeaseReleased?: boolean;
+      detachOptions?: DiskDetachOptions;
+    },
   ) {
     const { binding, disk } = owned;
     if (this.retainedStartupMounts.get(binding.personId) !== owned) return;
@@ -3005,9 +3019,10 @@ export class PersonVmService
     }
     await (lease.assertPhysicalOwner?.() ?? lease.guard());
     active.throwIfAborted();
-    if (original?.state === 'attached') await disks.detach(disk, active);
+    if (original?.state === 'attached')
+      await disks.detach(disk, active, undefined, options?.detachOptions);
     if (
-      !keepUntilLeaseReleased &&
+      !options?.keepUntilLeaseReleased &&
       this.retainedStartupMounts.get(binding.personId) === owned
     )
       this.retainedStartupMounts.delete(binding.personId);
@@ -3028,7 +3043,10 @@ export class PersonVmService
             ttlMs: this.options.leaseTtlMs,
             localEntryRecovery: binding,
           },
-          (lease) => this.joinRetainedStartupMount(owned, lease, signal, true),
+          (lease) =>
+            this.joinRetainedStartupMount(owned, lease, signal, {
+              keepUntilLeaseReleased: true,
+            }),
         );
         if (this.retainedStartupMounts.get(binding.personId) === owned)
           this.retainedStartupMounts.delete(binding.personId);
@@ -4142,8 +4160,12 @@ export class PersonVmService
     input: { deleteDisk?: boolean },
     signal: AbortSignal,
   ) {
-    if (input.deleteDisk !== undefined && typeof input.deleteDisk !== 'boolean')
+    const { deleteDisk } = input;
+    if (deleteDisk !== undefined && typeof deleteDisk !== 'boolean')
       throw new PersonVmError('DISK_DELETE_NOT_AUTHORIZED');
+    const detachOptions = deleteDisk
+      ? { skipWorkDiskRecovery: true }
+      : undefined;
     return this.leased(
       context,
       'delete',
@@ -4152,7 +4174,7 @@ export class PersonVmService
         await lease.assertAdmissionOpen(true);
         const row = lease.row;
         if (!row) throw new PersonVmError('NOT_FOUND');
-        if (input.deleteDisk) {
+        if (deleteDisk) {
           try {
             const allowed = await this.identity(context, 'delete-disk', signal);
             this.checkOrganization(row, allowed.organizationId);
@@ -4167,21 +4189,29 @@ export class PersonVmService
               cause: error,
             });
           }
+          const startupMount = this.retainedStartupMounts.get(row.personId);
+          if (startupMount)
+            await this.joinRetainedStartupMount(
+              startupMount,
+              lease,
+              AbortSignal.timeout(this.options.cleanupTimeoutMs),
+              { detachOptions },
+            );
         }
         if (row.phase === 'running')
           await this.takeoverSafe(row, signal, lease);
         if (row.holds.length > 0 || row.phase === 'starting')
           throw new PersonVmError('VM_ACTIVE');
         if (row.diskRetained) await this.reconcileDisk(row, signal, lease);
-        const action = input.deleteDisk ? 'delete-disk' : 'delete';
+        const action = deleteDisk ? 'delete-disk' : 'delete';
         await lease.audit(row, {
           requestId: context.requestId,
           action,
           result: 'started',
         });
         try {
-          await this.retireForDeletion(row, lease, signal);
-          if (input.deleteDisk && row.diskRetained) {
+          await this.retireForDeletion(row, lease, signal, detachOptions);
+          if (deleteDisk && row.diskRetained) {
             await lease.guard();
             await this.options.disk.delete(
               { vmId: row.vmId, tier: row.diskTier },
@@ -4210,16 +4240,20 @@ export class PersonVmService
           throw safeError(error);
         }
       },
+      // The erase authority must be checked before releasing a startup mount
+      // with journal recovery skipped.
+      { deferRetainedStartupMountJoin: deleteDisk },
     );
   }
   private async retireForDeletion(
     row: VmRecord,
     lease: VmLease,
     signal: AbortSignal,
+    detachOptions?: DiskDetachOptions,
   ) {
     if (row.instanceId && row.diskRetained) {
       if (row.phase !== 'running') await this.takeoverSafe(row, signal, lease);
-      await this.cleanup(row, lease, 'delete');
+      await this.cleanup(row, lease, 'delete', true, { detachOptions });
     }
   }
   /** Separate server-only authority. Never make a platform operator the
@@ -4386,6 +4420,9 @@ export class PersonVmService
           throw new PersonVmError('LEASE_LOST');
         }
         const purge = input.action === 'purge-disk';
+        const detachOptions = purge
+          ? { skipWorkDiskRecovery: true }
+          : undefined;
         try {
           if (purge && !row.diskRetained)
             throw new PersonVmError('DISK_DELETE_NOT_AUTHORIZED');
@@ -4422,6 +4459,7 @@ export class PersonVmService
                 active,
                 AbortSignal.timeout(this.options.cleanupTimeoutMs),
               ]),
+              { detachOptions },
             );
           if (
             row.egressReceipt &&
@@ -4447,10 +4485,14 @@ export class PersonVmService
             await this.takeoverSafe(row, active, lease);
             await this.cleanup(row, lease, 'delete', true, {
               onDetached: release,
+              detachOptions,
             });
           } else if (disk.state === 'ready' && !erasing) {
-            await this.options.disk.detach(disk.disk, active, (mount) =>
-              release(mount, active),
+            await this.options.disk.detach(
+              disk.disk,
+              active,
+              (mount) => release(mount, active),
+              detachOptions,
             );
           }
           if (purge) {

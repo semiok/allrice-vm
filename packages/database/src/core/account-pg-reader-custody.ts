@@ -14,7 +14,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import type { PostgresStartupFence } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  postgresStartupObservationTimeoutMs,
+  type PostgresStartupFence,
+} from '@allrice/person-vm';
 import type postgres from 'postgres';
 import {
   childrenExited,
@@ -58,13 +62,14 @@ type Proof = {
   same_principal: boolean;
   retired: boolean;
   unregistered: number[];
+  tagged: Backend | null;
 };
 
 type CheckRetirement = <Rows extends postgres.Row[]>(
   signal: AbortSignal,
   query: (sql: postgres.ISql) => postgres.PendingQuery<Rows>,
 ) => PromiseLike<readonly Rows[number][]>;
-type WithRetirementProbe = <T>(
+export type WithRetirementProbe = <T>(
   signal: AbortSignal,
   check: (query: CheckRetirement) => Promise<T>,
 ) => Promise<T>;
@@ -133,6 +138,199 @@ function isBackend(value: unknown): value is Backend {
     typeof value.started === 'string' &&
     /^\d+\.\d+$/.test(value.started)
   );
+}
+
+type RetirementTarget = {
+  children?: readonly number[];
+  clientPort?: number;
+  backends?: readonly Backend[];
+  applications?: readonly [string, string];
+  applicationName?: string;
+};
+
+async function readRetirementProof(
+  query: CheckRetirement,
+  active: AbortSignal,
+  { database, user, port }: { database: string; user: string; port?: number },
+  {
+    children = [],
+    clientPort,
+    backends = [],
+    applications,
+    applicationName,
+  }: RetirementTarget,
+) {
+  const [proof] = await query<Proof[]>(
+    active,
+    (sql) => sql`
+      select ${postgresServer(sql)} as server,
+        pg_catalog.pg_backend_pid() as pid,
+        (extract(epoch from pg_catalog.pg_postmaster_start_time())*1000)::float8 as postmaster_started_ms,
+        ${loginPrincipal(sql)} as principal,
+        current_database()=${database} and session_user=${user} as same_principal,
+        (host(inet_server_addr())='127.0.0.1' and inet_server_port()=${port ?? 0}) is true as direct,
+        not exists (
+          select from pg_catalog.pg_stat_activity a
+          where a.application_name in (
+            ${applications?.[0] ?? null}, ${applications?.[1] ?? null}, ${applicationName ?? null}
+          )
+            or (a.client_addr='127.0.0.1' and a.client_port=${clientPort ?? null})
+            or exists (select from pg_catalog.jsonb_to_recordset(${JSON.stringify(backends)}::text::jsonb)
+              as prior(pid int, started text)
+              where a.pid=prior.pid
+                and (a.backend_start is null or ${backendStart(sql)}=prior.started))
+        ) as retired,
+        array(select child::int from pg_catalog.jsonb_array_elements_text(${JSON.stringify(children)}::text::jsonb) as child
+          where not exists (
+            select from pg_catalog.pg_stat_activity a
+            where a.pid=child::int and (
+              (a.backend_type not in ('client backend','walsender') and a.datname is null)
+              or (a.datname is not null and a.usename is not null and
+                (a.datname<>current_database() or a.usename<>session_user or a.application_name<>''))
+            )
+          )
+        ) as unregistered,
+        (select pg_catalog.json_build_object('pid', pid, 'started', ${backendStart(sql)})
+          from pg_catalog.pg_stat_activity
+          where application_name=${applicationName ?? null} and pid<>pg_backend_pid()
+            and datname=current_database() and usename=session_user
+            and backend_type='client backend') as tagged
+    `,
+  );
+  if (!proof?.server || !proof.same_principal)
+    throw custodyError(predecessorUnconfirmed);
+  return proof;
+}
+
+async function proveLocalRetirement(
+  proof: Proof,
+  port: number | undefined,
+  active: AbortSignal,
+  finish: (children: readonly number[]) => Promise<Proof>,
+) {
+  if (!port || !proof.direct) throw custodyError(predecessorUnconfirmed);
+  const local = await sampleLocalPostmaster(port, proof.pid, active);
+  if (!local) throw custodyError(predecessorUnconfirmed);
+  const final = await finish(local.children);
+  if (
+    !final.direct ||
+    final.server !== proof.server ||
+    final.principal !== proof.principal
+  )
+    throw custodyError(predecessorUnconfirmed);
+  if (!final.retired) throw custodyError(predecessorActive);
+  if (!(await childrenExited(local.parent, final.unregistered, active)))
+    throw custodyError(predecessorUnconfirmed);
+}
+
+// A process close/reopen carries the same fence. Keep its observed identity
+// for as long as that fence exists, with no roster entry or on-disk receipt.
+const observedStartups = new WeakMap<
+  PostgresStartupFence,
+  Backend & Pick<Proof, 'server' | 'principal' | 'direct'>
+>();
+
+export function createShortReadStartupRecovery(
+  binding: { database: string; user: string },
+  withEndpointProbe: (endpoint: string) => WithRetirementProbe | undefined,
+) {
+  // At most one independent observer is live for this reader pool.
+  let inspecting = Promise.resolve();
+  async function inspect(
+    fence: PostgresStartupFence,
+    signal: AbortSignal | undefined,
+    observeOnly: boolean,
+  ) {
+    const probe = withEndpointProbe(fence.endpoint);
+    if (!probe || signal?.aborted) return false;
+    const port =
+      Number(/^\["127\.0\.0\.1",(\d+)\]$/.exec(fence.endpoint)?.[1]) ||
+      undefined;
+    using link = createLinkedAbortSignal(signal ? [signal] : [], {
+      timeoutMs: postgresStartupObservationTimeoutMs,
+    });
+    const active = link.signal;
+    function localPostmaster(proof: Proof) {
+      if (fence.clientPort && port && proof.direct)
+        return sampleLocalPostmaster(port, proof.pid, active).catch(
+          () => undefined,
+        );
+    }
+    const recovery = inspecting
+      .then(async () => {
+        active.throwIfAborted();
+        return probe(active, async (query) => {
+          const prior = observedStartups.get(fence);
+          if (observeOnly && prior) return true;
+          const target = prior
+            ? { backends: [prior], applicationName: fence.applicationName }
+            : {
+                clientPort: fence.clientPort,
+                applicationName: fence.applicationName,
+              };
+          const read = (children?: readonly number[]) =>
+            readRetirementProof(
+              query,
+              active,
+              { ...binding, port },
+              {
+                ...target,
+                children,
+              },
+            );
+          const proof = await read();
+          if (prior)
+            return (
+              prior.principal === proof.principal &&
+              proof.retired &&
+              (prior.server === proof.server ||
+                (prior.direct &&
+                  isRestartedPostmaster(prior.server, proof) &&
+                  !!(await localPostmaster(proof))))
+            );
+          if (isBackend(proof.tagged)) {
+            const witness = {
+              ...proof.tagged,
+              server: proof.server,
+              principal: proof.principal,
+              direct: false,
+            };
+            observedStartups.set(fence, witness);
+            // Verify the local listener on both sides of a restart. A
+            // forwarded localhost connection can also report a loopback address.
+            witness.direct = !!(await localPostmaster(proof));
+            return observeOnly;
+          }
+          // Absence from pg_stat_activity alone does not prove that an
+          // out-of-process listener has finished forwarding startup.
+          if (
+            observeOnly ||
+            !fence.clientPort ||
+            !proof.direct ||
+            !proof.retired ||
+            proof.postmaster_started_ms >= fence.dialedAt
+          )
+            return false;
+          await proveLocalRetirement(proof, port, active, read);
+          return true;
+        });
+      })
+      .catch(() => false);
+    inspecting = recovery.then(() => {});
+    return await recovery;
+  }
+  return {
+    observeBackend(fence: PostgresStartupFence, signal: AbortSignal) {
+      return inspect(fence, signal, true);
+    },
+    recoverBackend(
+      fence: PostgresStartupFence,
+      _confirmed?: string,
+      signal?: AbortSignal,
+    ) {
+      return inspect(fence, signal, false);
+    },
+  };
 }
 
 async function lockOwner(path: string, signal: AbortSignal) {
@@ -260,54 +458,23 @@ export function createAccountPgReaderCustody(
     return { source, previous: previous as Receipt };
   }
 
-  async function readProof(
+  function readProof(
     query: CheckRetirement,
     active: AbortSignal,
     {
-      children = [],
-      clientPort,
-      backends = [],
       named = true,
-    }: {
-      children?: readonly number[];
-      clientPort?: number;
-      backends?: readonly Backend[];
-      named?: boolean;
-    } = {},
+      ...target
+    }: Omit<RetirementTarget, 'applications'> & { named?: boolean } = {},
   ) {
-    const [proof] = await query<Proof[]>(
+    return readRetirementProof(
+      query,
       active,
-      (sql) => sql`
-      select ${postgresServer(sql)} as server,
-        pg_catalog.pg_backend_pid() as pid,
-        (extract(epoch from pg_catalog.pg_postmaster_start_time())*1000)::float8 as postmaster_started_ms,
-        ${loginPrincipal(sql)} as principal,
-        current_database()=${binding.database} and session_user=${binding.user} as same_principal,
-        (host(inet_server_addr())='127.0.0.1' and inet_server_port()=${port ?? 0}) is true as direct,
-        not exists (
-          select from pg_catalog.pg_stat_activity a
-          where (${named} and a.application_name in (${admission}, ${dedicated}))
-            or (a.client_addr='127.0.0.1' and a.client_port=${clientPort ?? null})
-            or exists (select from pg_catalog.jsonb_to_recordset(${JSON.stringify(backends)}::text::jsonb)
-              as prior(pid int, started text)
-              where a.pid=prior.pid
-                and (a.backend_start is null or ${backendStart(sql)}=prior.started))
-        ) as retired,
-        array(select child from unnest(${[...children]}::int[]) as child
-          where not exists (
-            select from pg_catalog.pg_stat_activity a
-            where a.pid=child and (
-              (a.backend_type not in ('client backend','walsender') and a.datname is null)
-              or (a.datname is not null and a.usename is not null and
-                (a.datname<>current_database() or a.usename<>session_user or a.application_name<>''))
-            )
-          )
-        ) as unregistered
-    `,
+      { ...binding, port },
+      {
+        ...target,
+        applications: named ? [admission, dedicated] : undefined,
+      },
     );
-    if (!proof?.server || !proof.same_principal)
-      throw custodyError(predecessorUnconfirmed);
-    return proof;
   }
 
   async function proveLegacyPrincipal(
@@ -339,28 +506,15 @@ export function createAccountPgReaderCustody(
       throw custodyError(predecessorUnconfirmed);
   }
 
-  async function proveLocalRetirement(
+  function proveLocalStartupRetirement(
     proof: Proof,
     query: CheckRetirement,
     active: AbortSignal,
     target: Parameters<typeof readProof>[2] = {},
   ) {
-    if (!port || !proof.direct) throw custodyError(predecessorUnconfirmed);
-    const local = await sampleLocalPostmaster(port, proof.pid, active);
-    if (!local) throw custodyError(predecessorUnconfirmed);
-    const final = await readProof(query, active, {
-      ...target,
-      children: local.children,
-    });
-    if (
-      !final.direct ||
-      final.server !== proof.server ||
-      final.principal !== proof.principal
-    )
-      throw custodyError(predecessorUnconfirmed);
-    if (!final.retired) throw custodyError(predecessorActive);
-    if (!(await childrenExited(local.parent, final.unregistered, active)))
-      throw custodyError(predecessorUnconfirmed);
+    return proveLocalRetirement(proof, port, active, (children) =>
+      readProof(query, active, { ...target, children }),
+    );
   }
 
   async function assertLegacyExited(signal: AbortSignal) {
@@ -426,7 +580,7 @@ export function createAccountPgReaderCustody(
       if (!restarted && previous && (unresolved || previous.version === 1)) {
         if (!servers.length && previous.opening)
           throw custodyError(predecessorUnconfirmed);
-        await proveLocalRetirement(observed, probe, active, target);
+        await proveLocalStartupRetirement(observed, probe, active, target);
         if (previous.version === 1) await proveLegacyPrincipal(probe, active);
       }
       return observed;
@@ -593,18 +747,24 @@ export function createAccountPgReaderCustody(
       const { server, principal, pid, started, retired } = row;
       return JSON.stringify({ server, principal, pid, started, retired });
     },
-    async recover(fence: PostgresStartupFence, confirmed?: string) {
+    async recover(
+      fence: PostgresStartupFence,
+      confirmed?: string,
+      signal?: AbortSignal,
+    ) {
       if (
         inspecting ||
         stopped.signal.aborted ||
+        signal?.aborted ||
         (!confirmed &&
           (!fence.clientPort || !port || process.platform !== 'darwin'))
       )
         return false;
-      const active = AbortSignal.any([
-        stopped.signal,
-        AbortSignal.timeout(3_000),
-      ]);
+      using link = createLinkedAbortSignal(
+        signal ? [stopped.signal, signal] : [stopped.signal],
+        { timeoutMs: 3_000 },
+      );
+      const active = link.signal;
       inspecting = true;
       try {
         if (!receipt) await ready(active);
@@ -635,7 +795,7 @@ export function createAccountPgReaderCustody(
           // Verify the original configured listener existed before this dial.
           // Only an exact direct port + accept/child census prove exit.
           if (proof.postmaster_started_ms >= fence.dialedAt) return false;
-          await proveLocalRetirement(proof, query, active, target);
+          await proveLocalStartupRetirement(proof, query, active, target);
           return true;
         });
       } catch {
