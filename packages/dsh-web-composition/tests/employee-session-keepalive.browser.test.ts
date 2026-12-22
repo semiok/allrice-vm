@@ -3,13 +3,15 @@ import { fileURLToPath } from 'node:url';
 import { build } from './esbuild-browser-fixture';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { chromium } from 'playwright-core';
+import { chromium, type Browser, type BrowserContext } from 'playwright-core';
 import { expect, it, vi } from 'vitest';
+import type { createAccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import type { createAccountBlankIntents } from '../../../apps/web/lib/d-entry/account-workbench-browser';
 import type { AccountWorkbenchDirectory } from '../../../apps/web/lib/d-entry/account-workbench';
 import { openSessionPanel, subagentPanel } from './child-pane.browser-cases';
 import { startInstalledProfile } from './installed-profile';
 import { deliveryName } from './native-history.mjs';
+import { waitForAccountFixture } from './fixtures/account-fixture-wait';
 
 type Seed = {
   sessionId: string;
@@ -22,12 +24,14 @@ type Seed = {
 declare global {
   interface Window {
     __blankCreationIntents: ReturnType<typeof createAccountBlankIntents>;
+    __firstPromptTracker?: typeof createAccountFirstPromptTracker;
     __sessionKeepaliveFixture: {
       ids: string[];
       remove(index: number): void;
       revoke(index: number): void;
       regrant(index: number): void;
       resetReadAuthority(): void;
+      stopBoundary(sessionId: string): number | null | undefined;
       setSeats(seats: number): void;
       setLongTitle(index: number, title: string): void;
       logout(): void;
@@ -51,6 +55,630 @@ declare global {
     };
   }
 }
+
+function installFixture({
+  seeds,
+  ids,
+  threadIds,
+}: {
+  seeds: Seed[];
+  ids: readonly [string, string, string, string, string, string];
+  threadIds: string[];
+}) {
+  const [
+    organizationId,
+    personId,
+    vmId,
+    workspaceId,
+    employeeInstanceId,
+    loginSessionId,
+  ] = ids;
+
+  const principal = { organizationId, personId, vmId };
+  const version = crypto.randomUUID();
+  const owner = new AbortController();
+  let readStopBoundary:
+    ((sessionId: string) => number | null | undefined) | undefined;
+  let authority = new AbortController();
+  const grants = seeds.map(() => new AbortController());
+  const listeners = new Set<() => void>();
+  const budgets = new Set<() => void>();
+  let seats = 6;
+  const roots = seeds.map((seed, i) => ({
+    target: {
+      ...principal,
+      workspaceId,
+      employeeInstanceId,
+      threadId: threadIds[i]!,
+      nativeSessionId: seed.sessionId,
+      nativeWorkspaceId: seed.workspaceId,
+    },
+    signal: grants[i]!.signal,
+  }));
+  const firstPrompt = window.__firstPromptTracker?.(
+    loginSessionId,
+    owner.signal,
+  );
+  if (firstPrompt) {
+    const fetchNative = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const url = new URL(
+        input instanceof Request ? input.url : String(input),
+        location.href,
+      );
+      const send = () => fetchNative(input, init);
+      // This installed Host has no AllRice transport. Put its native prompt
+      // request through the same tracker dispatch used by the account carrier.
+      if (
+        url.pathname !== '/api/session/prompt' ||
+        typeof init?.body !== 'string'
+      )
+        return send();
+      const { rpcId, payload } = JSON.parse(init.body);
+      const { sessionId, requestId } = payload.args.request;
+      const root = roots.find(
+        ({ target }) => target.nativeSessionId === sessionId,
+      );
+      return root ? firstPrompt.dispatch(root, requestId, rpcId, send) : send();
+    };
+  }
+  let hostSelection = roots[0]!;
+  const first = hostSelection.target;
+  let directory: AccountWorkbenchDirectory = {
+    roots,
+    workspace: {
+      workspaceId,
+      organizationId,
+      viewerId: personId,
+      employees: [
+        {
+          id: employeeInstanceId,
+          employeeId: employeeInstanceId,
+          isDefault: true,
+          currentVersion: {
+            id: version,
+            manifest: { name: '验收员工' },
+          },
+          versions: [],
+        },
+      ],
+      sessions: roots.map(({ target }, i) => ({
+        id: target.threadId,
+        title: seeds[i]!.title,
+        ownerId: personId,
+        visibility: 'private',
+        employeeAssignmentId: employeeInstanceId,
+        employeeVersionId: version,
+        archivedAt: null,
+        updatedAt: new Date().toISOString(),
+      })),
+      employeeProfiles: [],
+      sessionModels: [],
+      canAdminister: false,
+    },
+  };
+  window.__ALLRICE_ACCOUNT_WORKBENCH__ = {
+    principal,
+    loginSessionId,
+    signal: owner.signal,
+    firstPrompt,
+    bindStopBoundary(read) {
+      readStopBoundary = read;
+      return () => {
+        if (readStopBoundary === read) readStopBoundary = undefined;
+      };
+    },
+    queryReadAuthority: () => authority.signal,
+    sessionMuxBudget: {
+      seats: () => seats,
+      subscribe(listener) {
+        budgets.add(listener);
+        return () => budgets.delete(listener);
+      },
+    },
+    sessionDisplayAuthority: () => ({
+      login: loginSessionId,
+      hostGeneration: 'fixture-host',
+      signal: owner.signal,
+    }),
+    initial: {
+      workspaceId,
+      employeeInstanceId,
+      threadId: first.threadId,
+    },
+    sidebar: { openEmployeeSettings() {} },
+    async readTeamAccess(root, signal) {
+      signal.throwIfAborted();
+      if (root.nativeSessionId !== seeds[15]?.sessionId)
+        throw new DOMException('No fixture team grant', 'NotAllowedError');
+      return { epoch: version };
+    },
+    async readDelegationTeam(root, signal) {
+      signal.throwIfAborted();
+      return {
+        lead: { ...root, employeeName: '验收员工' },
+        leadRunning: false,
+        tasks: [],
+      };
+    },
+    getDirectory: () => directory,
+    subscribeDirectory(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    isHostSelectionCurrent(target) {
+      return hostSelection.target === target && !hostSelection.signal.aborted;
+    },
+    async openThread(selection, options) {
+      options.signal.throwIfAborted();
+      const chosen = directory.roots.find(
+        ({ target }) => target.threadId === selection.threadId,
+      );
+      if (!chosen || chosen.signal.aborted) throw Error('Unknown fixture root');
+      hostSelection = chosen;
+      return chosen.target.threadId;
+    },
+  };
+  window.__sessionKeepaliveFixture = {
+    ids: seeds.map(({ sessionId }) => sessionId),
+    remove(index) {
+      const { threadId } = roots[index]!.target;
+      directory = {
+        roots: directory.roots.filter(
+          ({ target }) => target.threadId !== threadId,
+        ),
+        workspace: {
+          ...directory.workspace,
+          sessions: directory.workspace.sessions.filter(
+            ({ id }) => id !== threadId,
+          ),
+        },
+      };
+      for (const listener of listeners) listener();
+    },
+    revoke: (index) => grants[index]!.abort(),
+    regrant(index) {
+      grants[index] = new AbortController();
+      roots[index] = {
+        ...roots[index]!,
+        signal: grants[index]!.signal,
+      };
+      directory = {
+        ...directory,
+        roots: directory.roots.map((root) =>
+          root.target === roots[index]!.target ? roots[index]! : root,
+        ),
+      };
+      for (const listener of listeners) listener();
+    },
+    setLongTitle(index, title) {
+      directory = {
+        ...directory,
+        workspace: {
+          ...directory.workspace,
+          sessions: directory.workspace.sessions.map((row) =>
+            row.id === roots[index]!.target.threadId
+              ? {
+                  ...row,
+                  title,
+                  nativeTask: { state: 'failed', terminalTurn: 1 },
+                }
+              : row,
+          ),
+        },
+      };
+      listeners.forEach((listener) => listener());
+    },
+    setSeats(value) {
+      seats = value;
+      budgets.forEach((listener) => listener());
+    },
+    resetReadAuthority() {
+      authority.abort();
+      authority = new AbortController();
+    },
+    stopBoundary: (sessionId) => readStopBoundary?.(sessionId),
+    logout: () => owner.abort('sign-in'),
+  };
+}
+
+async function verifyFirstPromptLifecycle(
+  browser: Browser,
+  origin: string,
+  storageState: Awaited<ReturnType<BrowserContext['storageState']>>,
+  seeds: Seed[],
+  install: (seed: Seed, threadId: string) => string,
+  allowRetry: () => Promise<void>,
+) {
+  const queueUrl = (url: URL) =>
+    url.pathname === '/api/v1/me/native-task-queue';
+  for (const [index, scenario] of [
+    'queue-first',
+    'native-first',
+    'later-stop',
+    'retry',
+    'failure-without-terminal',
+    'stop-without-terminal',
+  ].entries()) {
+    const seed = seeds[index]!;
+    const threadId = randomUUID();
+    const page = await browser.newPage({ storageState });
+    page.setDefaultTimeout(8_000);
+    const errors: string[] = [];
+    const promptReplies: number[] = [];
+    let requestId: string | undefined;
+    try {
+      await page.addInitScript({ content: install(seed, threadId) });
+      let text = '等待原生停止的流式首问';
+      let failed = false;
+      let holdTerminal = false;
+      let manualReadReady = false;
+      let receiptReads = 0;
+      let cancels = 0;
+      const terminal = Promise.withResolvers<{
+        turn: number;
+        reason: unknown;
+      }>();
+      const release = Promise.withResolvers<void>();
+      page.on('pageerror', (error) => errors.push(error.message));
+      page.on('response', (response) => {
+        if (new URL(response.url()).pathname === '/api/session/prompt')
+          promptReplies.push(response.status());
+      });
+      await page.route(queueUrl, (route) => {
+        const exact = new URL(route.request().url()).searchParams.get(
+          'requestId',
+        );
+        const receipt = requestId && {
+          requestId,
+          state: failed || (exact && manualReadReady) ? 'failed' : 'recovering',
+          nativeAccepted: true,
+        };
+        if (exact) {
+          receiptReads++;
+          expect(exact).toBe(requestId);
+          return route.fulfill({ json: { receipt: receipt || null } });
+        }
+        return route.fulfill({
+          json: {
+            activeLimit: 16,
+            tasks: [],
+            nextCursor: null,
+            firstPrompt: receipt && { ...receipt, text },
+          },
+        });
+      });
+      await page.route('**/api/session/cancel', async (route) => {
+        const { sessionId } = route.request().postDataJSON().payload
+          .args.request;
+        expect(sessionId).toBe(seed.sessionId);
+        expect(
+          await page.evaluate(
+            (id) => window.__sessionKeepaliveFixture.stopBoundary(id),
+            sessionId,
+          ),
+        ).toEqual(expect.any(Number));
+        cancels++;
+        await route.continue();
+      });
+      await page.routeWebSocket(/\/api\/remote\.mux/, (socket) => {
+        const upstream = socket.connectToServer();
+        let follow: string | undefined;
+        socket.onMessage((data) => {
+          const frame = JSON.parse(data.toString());
+          if (
+            frame.type === 'open' &&
+            frame.endpoint === 'session/follow' &&
+            frame.payload.args.request.address.sessionId === seed.sessionId
+          )
+            follow = frame.streamId;
+          upstream.send(data);
+        });
+        upstream.onMessage((data) => {
+          const frame = JSON.parse(data.toString());
+          const event = frame.value?.event;
+          if (frame.streamId === follow) {
+            if (
+              event?.type === 'user/message' &&
+              event.data.source.kind === 'user'
+            )
+              requestId ??= event.data.source.rpcId;
+            if (
+              event?.type === 'turn/end' &&
+              (event.data.reason.kind === 'aborted' ||
+                scenario === 'failure-without-terminal')
+            ) {
+              terminal.resolve(event.data);
+              if (scenario === 'failure-without-terminal') holdTerminal = true;
+            }
+            if (holdTerminal) {
+              void release.promise.then(() => socket.send(data));
+              return;
+            }
+          }
+          socket.send(data);
+        });
+      });
+      const initialQueue = page.waitForResponse((response) =>
+        queueUrl(new URL(response.url())),
+      );
+      await page.goto(origin);
+      await initialQueue;
+      const editor = page.locator(
+        '[data-composer-input][contenteditable="true"]',
+      );
+      const flow = page.locator('[data-chat-flow]');
+      const alert = page.getByText('首条消息处理失败。', { exact: true });
+      const checking = page.getByRole('button', {
+        name: '核对状态',
+        exact: true,
+      });
+      const retry = page.getByRole('button', { name: '继续生成', exact: true });
+      const stopped = flow.getByText('已停止', { exact: true }).first();
+      const send = async (prompt: string) => {
+        await editor.fill(prompt);
+        await page
+          .getByRole('button', { name: '发送消息', exact: true })
+          .click();
+      };
+      const afterPaint = () =>
+        page.evaluate(
+          () =>
+            new Promise<void>((resolve) =>
+              requestAnimationFrame(() =>
+                requestAnimationFrame(() => resolve()),
+              ),
+            ),
+        );
+      const deliverFailure = async () => {
+        expect(requestId).toEqual(expect.any(String));
+        const receipt = page.waitForResponse(
+          async (response) =>
+            queueUrl(new URL(response.url())) &&
+            !new URL(response.url()).searchParams.has('requestId') &&
+            (await response.json()).firstPrompt?.state === 'failed',
+        );
+        failed = true;
+        await page.evaluate(() =>
+          document.dispatchEvent(new Event('visibilitychange')),
+        );
+        await receipt;
+        await afterPaint();
+      };
+      if (scenario === 'failure-without-terminal') {
+        text = '首条处理失败且原生终态延迟';
+        await send(text);
+        expect(
+          await waitForAccountFixture(
+            'undelivered native failure',
+            terminal.promise,
+            8_000,
+          ),
+        ).toMatchObject({ turn: 1, reason: { kind: 'error' } });
+        await deliverFailure();
+        await alert.waitFor();
+        expect(cancels).toBe(0);
+        expect(
+          await page.evaluate(() => {
+            const port = window.__ALLRICE_ACCOUNT_WORKBENCH__!;
+            return port.firstPrompt?.read(port.getDirectory()!.roots[0]!)
+              ?.confirmedFailure;
+          }),
+        ).toBe(true);
+      } else if (scenario === 'retry') {
+        const prompts: unknown[] = [];
+        page.on('request', (request) => {
+          if (new URL(request.url()).pathname === '/api/session/prompt')
+            prompts.push(request.postDataJSON()?.payload.args.request.content);
+        });
+        text = '重试原生可恢复首问';
+        await send(text);
+        await retry.waitFor();
+        await deliverFailure();
+        expect(await alert.count()).toBe(0);
+        await allowRetry();
+        await retry.click();
+        await flow.getByText(/A6-[ab]-complete/).waitFor();
+        await retry.waitFor({ state: 'hidden' });
+        expect(prompts).toHaveLength(2);
+        expect(prompts[1]).toEqual([]);
+      } else {
+        if (scenario === 'later-stop') {
+          text = '已接收但后续处理失败的首问';
+          await send(text);
+          await flow.getByText(/A6-[ab]-complete/).waitFor();
+          await deliverFailure();
+          await alert.waitFor();
+        }
+        await send('等待原生停止的流式首问');
+        await flow.getByText('首问已开始流式输出', { exact: true }).waitFor();
+        if (scenario === 'native-first') {
+          await page.evaluate(() =>
+            document.dispatchEvent(new Event('visibilitychange')),
+          );
+          await checking.waitFor();
+        }
+        holdTerminal =
+          scenario === 'queue-first' || scenario === 'stop-without-terminal';
+        await page
+          .getByRole('button', { name: '停止生成', exact: true })
+          .click();
+        expect(
+          await waitForAccountFixture('native abort', terminal.promise, 8_000),
+        ).toEqual({
+          turn: scenario === 'later-stop' ? 2 : 1,
+          reason: { kind: 'aborted', reason: { kind: 'user' } },
+        });
+        if (holdTerminal) {
+          await deliverFailure();
+          expect(await stopped.count()).toBe(0);
+          expect(await alert.count()).toBe(0);
+          if (scenario === 'stop-without-terminal') await alert.waitFor();
+          holdTerminal = false;
+          release.resolve();
+        }
+        await stopped.waitFor();
+        if (scenario === 'native-first') {
+          await checking.waitFor({ state: 'hidden' });
+          await expect
+            .poll(() => receiptReads, { timeout: 8_000 })
+            .toBeGreaterThanOrEqual(4);
+          await afterPaint();
+          const readback = page.waitForResponse(
+            async (response) =>
+              new URL(response.url()).searchParams.get('requestId') ===
+                requestId &&
+              (await response.json()).receipt?.state === 'failed',
+          );
+          manualReadReady = true;
+          await send('停下后核清首问回执，再发下一条');
+          await readback;
+          await flow
+            .getByText('停下后核清首问回执，再发下一条', { exact: true })
+            .waitFor();
+          await expect.poll(() => promptReplies).toEqual([200, 200]);
+          await deliverFailure();
+        }
+        if (scenario === 'later-stop') {
+          expect(await alert.count()).toBe(1);
+        } else {
+          expect(await alert.count()).toBe(0);
+          expect(await checking.count()).toBe(0);
+          expect(await retry.count()).toBe(0);
+          const restoredReceipt = page.waitForResponse((response) =>
+            queueUrl(new URL(response.url())),
+          );
+          await page.reload();
+          await stopped.waitFor();
+          expect(await (await restoredReceipt).json()).toMatchObject({
+            firstPrompt: { requestId, state: 'failed', nativeAccepted: true },
+          });
+          await afterPaint();
+          expect(await alert.count()).toBe(0);
+          expect(await checking.count()).toBe(0);
+          expect(await retry.count()).toBe(0);
+        }
+      }
+      expect(errors).toEqual([]);
+    } catch (cause) {
+      throw Error(
+        JSON.stringify({
+          scenario,
+          promptReplies,
+          requestId,
+          errors,
+          ui: (await page.locator('body').ariaSnapshot()).slice(0, 4500),
+        }),
+        { cause },
+      );
+    } finally {
+      await page.close();
+    }
+  }
+}
+
+it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
+  'reconciles first-prompt Stop and retry with exact native turn history',
+  { timeout: 90_000 },
+  async () => {
+    const host = await startInstalledProfile(
+      new URL('./fixtures/session-keepalive-client.js', import.meta.url),
+      {
+        stockLayout: true,
+        hostFixture: {
+          source: new URL(
+            './fixtures/account-workbench-host.js',
+            import.meta.url,
+          ),
+          patch: [
+            {
+              id: 'composition-test-fixture',
+              config: { firstPromptLifecycle: true, thirdEmployee: true },
+            },
+            {
+              id: 'agent-default-model',
+              config: {
+                provider: 'account-workbench-fixture',
+                model: 'workbench-model',
+              },
+            },
+          ],
+        },
+      },
+    );
+    try {
+      const fixture = join(host.root, 'fixture-plugin');
+      await Promise.all(
+        ['release-a', 'release-b'].map((file) =>
+          writeFile(join(fixture, file), ''),
+        ),
+      );
+      const { roots } = await vi.waitFor(
+        async () =>
+          JSON.parse(
+            await readFile(join(fixture, 'account-workbench.json'), 'utf8'),
+          ) as {
+            roots: Array<{
+              nativeWorkspaceId: string;
+              nativeSessionId: string;
+              referenceNativeSessionId: string;
+            }>;
+          },
+      );
+      const seeds = roots.flatMap((root) =>
+        [root.nativeSessionId, root.referenceNativeSessionId].map(
+          (sessionId) => ({
+            sessionId,
+            workspaceId: root.nativeWorkspaceId,
+            title: '首轮消息生命周期',
+            text: '',
+          }),
+        ),
+      );
+      const browser = await chromium.launch({
+        executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+      });
+      try {
+        const login = await browser.newPage();
+        await login.goto(host.authUrl);
+        const proceed = login.getByRole('button', {
+          name: /^(Continue|继续)$/,
+        });
+        if (await proceed.isVisible()) await proceed.click();
+        const storageState = await login.context().storageState();
+        await login.close();
+        const tracker = await build({
+          stdin: {
+            contents: `import { createAccountFirstPromptTracker } from "./apps/web/lib/d-entry/account-first-prompt.ts";
+              window.__firstPromptTracker = createAccountFirstPromptTracker;`,
+            resolveDir: process.cwd(),
+          },
+          bundle: true,
+          write: false,
+        });
+        await verifyFirstPromptLifecycle(
+          browser,
+          host.origin,
+          storageState,
+          seeds,
+          (seed, threadId) =>
+            `${tracker.outputFiles[0]!.text}\n(${installFixture.toString()})(${JSON.stringify(
+              {
+                seeds: [seed],
+                ids: Array.from({ length: 6 }, () => randomUUID()),
+                threadIds: [threadId],
+              },
+            )});`,
+          () => writeFile(join(fixture, 'release-first-prompt-retry'), ''),
+        );
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      await host.close();
+    }
+  },
+);
 
 it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
   'mounts native cold and warm history, yields mux seats, and withdraws native leases',
@@ -124,200 +752,6 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await page.goto(host.authUrl);
         const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
         if (await proceed.isVisible()) await proceed.click();
-        function installFixture({
-          seeds,
-          ids,
-          threadIds,
-        }: {
-          seeds: Seed[];
-          ids: readonly [string, string, string, string, string, string];
-          threadIds: string[];
-        }) {
-          const [
-            organizationId,
-            personId,
-            vmId,
-            workspaceId,
-            employeeInstanceId,
-            loginSessionId,
-          ] = ids;
-
-          const principal = { organizationId, personId, vmId };
-          const version = crypto.randomUUID();
-          const owner = new AbortController();
-          let authority = new AbortController();
-          const grants = seeds.map(() => new AbortController());
-          const listeners = new Set<() => void>();
-          const budgets = new Set<() => void>();
-          let seats = 6;
-          const roots = seeds.map((seed, i) => ({
-            target: {
-              ...principal,
-              workspaceId,
-              employeeInstanceId,
-              threadId: threadIds[i]!,
-              nativeSessionId: seed.sessionId,
-              nativeWorkspaceId: seed.workspaceId,
-            },
-            signal: grants[i]!.signal,
-          }));
-          let hostSelection = roots[0]!;
-          const first = hostSelection.target;
-          let directory: AccountWorkbenchDirectory = {
-            roots,
-            workspace: {
-              workspaceId,
-              organizationId,
-              viewerId: personId,
-              employees: [
-                {
-                  id: employeeInstanceId,
-                  employeeId: employeeInstanceId,
-                  isDefault: true,
-                  currentVersion: {
-                    id: version,
-                    manifest: { name: '验收员工' },
-                  },
-                  versions: [],
-                },
-              ],
-              sessions: roots.map(({ target }, i) => ({
-                id: target.threadId,
-                title: seeds[i]!.title,
-                ownerId: personId,
-                visibility: 'private',
-                employeeAssignmentId: employeeInstanceId,
-                employeeVersionId: version,
-                archivedAt: null,
-                updatedAt: new Date().toISOString(),
-              })),
-              employeeProfiles: [],
-              sessionModels: [],
-              canAdminister: false,
-            },
-          };
-          window.__ALLRICE_ACCOUNT_WORKBENCH__ = {
-            principal,
-            loginSessionId,
-            signal: owner.signal,
-            queryReadAuthority: () => authority.signal,
-            sessionMuxBudget: {
-              seats: () => seats,
-              subscribe(listener) {
-                budgets.add(listener);
-                return () => budgets.delete(listener);
-              },
-            },
-            sessionDisplayAuthority: () => ({
-              login: loginSessionId,
-              hostGeneration: 'fixture-host',
-              signal: owner.signal,
-            }),
-            initial: {
-              workspaceId,
-              employeeInstanceId,
-              threadId: first.threadId,
-            },
-            sidebar: { openEmployeeSettings() {} },
-            async readTeamAccess(root, signal) {
-              signal.throwIfAborted();
-              if (root.nativeSessionId !== seeds[15]!.sessionId)
-                throw new DOMException(
-                  'No fixture team grant',
-                  'NotAllowedError',
-                );
-              return { epoch: version };
-            },
-            async readDelegationTeam(root, signal) {
-              signal.throwIfAborted();
-              return {
-                lead: { ...root, employeeName: '验收员工' },
-                leadRunning: false,
-                tasks: [],
-              };
-            },
-            getDirectory: () => directory,
-            subscribeDirectory(listener) {
-              listeners.add(listener);
-              return () => listeners.delete(listener);
-            },
-            isHostSelectionCurrent(target) {
-              return (
-                hostSelection.target === target && !hostSelection.signal.aborted
-              );
-            },
-            async openThread(selection, options) {
-              options.signal.throwIfAborted();
-              const chosen = directory.roots.find(
-                ({ target }) => target.threadId === selection.threadId,
-              );
-              if (!chosen || chosen.signal.aborted)
-                throw Error('Unknown fixture root');
-              hostSelection = chosen;
-              return chosen.target.threadId;
-            },
-          };
-          window.__sessionKeepaliveFixture = {
-            ids: seeds.map(({ sessionId }) => sessionId),
-            remove(index) {
-              const { threadId } = roots[index]!.target;
-              directory = {
-                roots: directory.roots.filter(
-                  ({ target }) => target.threadId !== threadId,
-                ),
-                workspace: {
-                  ...directory.workspace,
-                  sessions: directory.workspace.sessions.filter(
-                    ({ id }) => id !== threadId,
-                  ),
-                },
-              };
-              for (const listener of listeners) listener();
-            },
-            revoke: (index) => grants[index]!.abort(),
-            regrant(index) {
-              grants[index] = new AbortController();
-              roots[index] = {
-                ...roots[index]!,
-                signal: grants[index]!.signal,
-              };
-              directory = {
-                ...directory,
-                roots: directory.roots.map((root) =>
-                  root.target === roots[index]!.target ? roots[index]! : root,
-                ),
-              };
-              for (const listener of listeners) listener();
-            },
-            setLongTitle(index, title) {
-              directory = {
-                ...directory,
-                workspace: {
-                  ...directory.workspace,
-                  sessions: directory.workspace.sessions.map((row) =>
-                    row.id === roots[index]!.target.threadId
-                      ? {
-                          ...row,
-                          title,
-                          nativeTask: { state: 'failed', terminalTurn: 1 },
-                        }
-                      : row,
-                  ),
-                },
-              };
-              listeners.forEach((listener) => listener());
-            },
-            setSeats(value) {
-              seats = value;
-              budgets.forEach((listener) => listener());
-            },
-            resetReadAuthority() {
-              authority.abort();
-              authority = new AbortController();
-            },
-            logout: () => owner.abort('sign-in'),
-          };
-        }
         // The installed profile fixture skips the production account-entry
         // bootstrap. Apply its real storage adapter before either tab loads DSH.
         const storageAdapter = fileURLToPath(

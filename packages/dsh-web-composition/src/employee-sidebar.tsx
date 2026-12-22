@@ -1,5 +1,6 @@
 import { StatusNotice } from '../../../apps/web/app/chatflow/workbench-panel-alert';
 import {
+  createElement,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -23,6 +24,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client';
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
 import type { SettingsLauncherOwnerProps } from '@deepseek-ai/dsh-client-ui-settings/client';
 import type { SidebarNativeSessionId } from './employee-sidebar-status';
+import { registerEmployeeSlotView } from './employee-slot-lifetime';
 import {
   useEmployeeSidebarManagement,
   type EmployeeSidebarManagement,
@@ -411,37 +413,28 @@ export function apply(ctx: Context) {
         },
       ),
     );
-    scope.slots.inject('sidebar', () => {
-      const lifetime = new AbortController();
-      const current = () => !lifetime.signal.aborted;
-      const subscribe = (changed: () => void) => {
-        lifetime.signal.addEventListener('abort', changed, { once: true });
-        return () => lifetime.signal.removeEventListener('abort', changed);
-      };
-      function RegisteredSidebar(
-        props: SidebarOwnerProps & PropsRenderSlots<SidebarSlots>,
-      ) {
-        const mounted = useSyncExternalStore(subscribe, current);
-        return mounted ? <EmployeeSidebar {...props} ctx={scope} /> : null;
-      }
-      const remove = scope.slots.register(
-        {
-          name: 'sidebar',
-          priority: -100,
-          children: {
-            'sidebar.settings': { kind: 'single', scope: 'root' },
-            'sidebar.session.row.leading': { kind: 'list', scope: 'root' },
-          },
-        },
-        RegisteredSidebar,
-      );
-      return () => {
-        // The native SettingsRoot and its modal must leave React before the
-        // renderer revokes the parent registration and its renderSlot closures.
-        flushSync(() => lifetime.abort());
-        remove();
-      };
-    });
+    scope.slots.inject('sidebar', () =>
+      registerEmployeeSlotView<
+        SidebarOwnerProps & PropsRenderSlots<SidebarSlots>
+      >(
+        scope,
+        (View) =>
+          scope.slots.register(
+            {
+              name: 'sidebar',
+              priority: -100,
+              children: {
+                'sidebar.settings': { kind: 'single', scope: 'root' },
+                'sidebar.session.row.leading': { kind: 'list', scope: 'root' },
+              },
+            },
+            View,
+          ),
+        (props) => <EmployeeSidebar {...props} ctx={scope} />,
+        { createElement, useSyncExternalStore },
+        flushSync,
+      ),
+    );
   });
 }
 

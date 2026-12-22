@@ -937,7 +937,7 @@ it.each([
 );
 
 it.each(['dark', 'system', '<script>bad-preference</script>'])(
-  'uses only the preferred native first-paint palette (%s)',
+  'paints the Host preference or the system fallback (%s)',
   async (preference) => {
     requestAccount
       .mockResolvedValueOnce(Response.json({ state: 'ready' }))
@@ -953,12 +953,14 @@ it.each(['dark', 'system', '<script>bad-preference</script>'])(
       expect(html).toContain('<body data-ds-dark-theme>');
     } else if (preference === 'system') {
       expect(html).toContain('data-ds-theme-source="system"');
-      expect(html).toContain(
-        "matchMedia('(prefers-color-scheme: dark)').matches",
+      expect(html).toMatch(
+        /matchMedia\((['"])\(prefers-color-scheme: dark\)\1\)\.matches/,
       );
     } else {
-      expect(html).not.toMatch(/<html\b[^>]*\bdata-ds-theme-source="/);
-      expect(html).not.toContain('<meta name="color-scheme"');
+      expect(html).toContain(
+        '<html lang="zh-CN" data-ds-theme-source="system">',
+      );
+      expect(html).toContain('<meta name="color-scheme" content="light dark">');
       expect(html).not.toContain('bad-preference');
     }
   },

@@ -247,4 +247,92 @@ describe('theme selection', () => {
       );
     },
   );
+
+  it.each([
+    {
+      choice: undefined,
+      cached: null,
+      osDark: true,
+      source: 'system',
+      dark: true,
+    },
+    {
+      choice: undefined,
+      cached: 'invalid',
+      osDark: false,
+      source: 'system',
+      dark: false,
+    },
+    {
+      choice: undefined,
+      cached: null,
+      osDark: true,
+      source: 'system',
+      dark: true,
+      blocked: true,
+    },
+    {
+      choice: 'light',
+      cached: 'dark',
+      osDark: true,
+      source: 'light',
+      dark: false,
+    },
+    {
+      choice: 'dark',
+      cached: 'light',
+      osDark: false,
+      source: 'dark',
+      dark: true,
+    },
+    {
+      choice: 'system',
+      cached: 'light',
+      osDark: true,
+      source: 'system',
+      dark: true,
+    },
+  ] as const)(
+    'projects $source before app mount (Host=$choice, cache=$cached, OS dark=$osDark, blocked=$blocked)',
+    ({ choice, cached, osDark, source, dark, ...options }) => {
+      const theme = accountWorkbenchAppearanceMarkup(choice, 'viewer-b');
+      expect(theme.root).toBe(` data-ds-theme-source="${choice ?? 'system'}"`);
+      expect(theme.head).toContain(
+        `content="${choice === 'light' || choice === 'dark' ? choice : 'light dark'}"`,
+      );
+      const root = { dataset: {}, style: {} };
+      const toggleAttribute = vi.fn();
+      const setItem = vi.fn();
+      runInNewContext(theme.beforeApp.slice(8, -9), {
+        document: { documentElement: root, body: { toggleAttribute } },
+        get localStorage() {
+          if ('blocked' in options) throw Error('Storage unavailable');
+          return {
+            setItem,
+            getItem: (key: string) => {
+              expect(key).toBe('allrice:account-workbench-appearance:viewer-b');
+              return cached;
+            },
+          };
+        },
+        matchMedia: () => ({ matches: osDark }),
+      });
+      expect(root).toEqual({
+        dataset: { dsThemeSource: source },
+        style: { colorScheme: dark ? 'dark' : 'light' },
+      });
+      expect(toggleAttribute).toHaveBeenCalledExactlyOnceWith(
+        'data-ds-dark-theme',
+        dark,
+      );
+      if (choice) {
+        expect(setItem).toHaveBeenCalledExactlyOnceWith(
+          'allrice:account-workbench-appearance:viewer-b',
+          choice,
+        );
+      } else {
+        expect(setItem).not.toHaveBeenCalled();
+      }
+    },
+  );
 });

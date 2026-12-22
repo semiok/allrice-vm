@@ -52,8 +52,22 @@ window.__ModuleLoader__.load({
           if (activeId && activeId !== selections.at(-1)?.threadId)
             selections.push({ threadId: activeId, at: performance.now() });
         });
+        const settingsTeardown = [];
+        const offSettings = ctx.on('slots/changed', (name) => {
+          if (name === 'sidebar.settings' && !ctx.slots.entries(name).length)
+            settingsTeardown.push(
+              document.querySelectorAll('[data-shortcut-modal="settings"]')
+                .length,
+            );
+        });
         window.__a6Observed = {
           selections,
+          toggleSidebar: () => ctx.layout.toggleSidebar(),
+          settingsSlots: () => ({
+            shells: ctx.slots.entries('sidebar.settings').length,
+            launchers: ctx.slots.entries('settings.launcher').length,
+            teardown: [...settingsTeardown],
+          }),
           inspect: () => ({
             workspaces: ctx.workspaces.list.getSnapshot().items,
             sessions: ctx.sessions.list
@@ -237,6 +251,7 @@ window.__ModuleLoader__.load({
           },
         };
         return () => {
+          offSettings();
           off();
           stopPanelWitness?.();
           stopRetainWitness?.();
