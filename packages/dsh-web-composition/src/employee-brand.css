@@ -67,36 +67,3 @@ html:has(> head > style[data-allrice-employee-sidebar])
   button[data-context-menu-trigger] {
   display: none;
 }
-
-/* Keep native activity sections, and remove the empty developer-only section. */
-:root[data-allrice-account-workbench] {
-  [data-session-panel-section='environment'],
-  [data-session-panel]:not(
-    :has(
-      [data-session-panel-section]:not(
-        [data-session-panel-section='environment']
-      )
-    )
-  ) {
-    display: none;
-  }
-  [data-conversation-content]:not(
-    :has(
-      [data-session-panel-section]:not(
-        [data-session-panel-section='environment']
-      )
-    )
-  ) {
-    --dsh-chat-end-reserve: 0px;
-  }
-}
-
-/* RC.4 renders the context meter directly inside the native InputBar. */
-:root[data-allrice-account-workbench]
-  [data-conversation-session]
-  button[aria-haspopup='dialog']:is(
-    [aria-label^='上下文已用 '],
-    [aria-label$=' of context used']
-  ) {
-  display: none;
-}

@@ -40,6 +40,7 @@ export function startEmployeeAccountWebEntry(
 
   scope.__ALLRICE_ACCOUNT_WORKBENCH__ = workbench;
   document.documentElement.setAttribute('data-allrice-account-workbench', '');
+  container.classList.add('allrice-account-workbench-content');
   scope.__DSH_TRANSPORT__ = profile.transport;
   const upload = profile.uploadAttachment && {
     fetch: profile.uploadAttachment,
@@ -52,6 +53,7 @@ export function startEmployeeAccountWebEntry(
       document.documentElement.removeAttribute(
         'data-allrice-account-workbench',
       );
+      container.classList.remove('allrice-account-workbench-content');
     }
     if (scope.__DSH_TRANSPORT__ === profile.transport)
       delete scope.__DSH_TRANSPORT__;
