@@ -312,6 +312,7 @@ declare global {
         threadId: string,
         nativeId: string,
       ): {
+        openState?: string;
         schedule?: { status: string; settled: boolean };
         authorizedCatalog: boolean;
       };
@@ -5587,47 +5588,63 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               (id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
               values (${randomUUID()},${organizationId},${workspaceId},${viewerId},
                 ${delivery.objectId},${randomUUID()},1,${root.threadId},${deliveryName},'markdown')`;
+            const rpcUrl = origin + '/api/v1/d-entry/account/rpc';
+            const historicalCatalogs = new Set([
+              'commands/list',
+              'skills/list',
+            ]);
+            const historicalReads: PlaywrightRequest[] = [];
+            const recordHistoricalRead = (request: PlaywrightRequest) => {
+              if (
+                request.url() === rpcUrl &&
+                request.method() === 'POST' &&
+                historicalCatalogs.has(request.postDataJSON().endpoint)
+              )
+                historicalReads.push(request);
+            };
+            page.on('request', recordHistoricalRead);
             await page.goto(
               origin +
                 '/?' +
                 new URLSearchParams({ ...selection, threadId: root.threadId }),
             );
             await waitForFocusedRoot(root);
-            const rpcUrl = origin + '/api/v1/d-entry/account/rpc';
-            // A mounted composer can satisfy either catalog from cache. Seed
-            // the warm setup through authorized RPCs before tracing the draft.
-            const historicalCatalogs = [
-              ['commands/list', { agentId: root.nativeSessionId }],
-              ['skills/list', { request: { sessionId: root.nativeSessionId } }],
-            ] as const;
-            const accountId = await page.evaluate(
-              () => window.__ALLRICE_ACCOUNT_WORKBENCH__!.accountId,
+            const historicalAddress = {
+              threadId: root.threadId,
+              nativeSessionId: root.nativeSessionId,
+            };
+            await page.waitForFunction(
+              ({ threadId, nativeSessionId }) =>
+                window.__a6Observed?.inspectSidebar(threadId, nativeSessionId)
+                  .openState === 'open',
+              historicalAddress,
             );
-            for (const [endpoint, args] of historicalCatalogs) {
-              const rpcId = randomUUID();
-              const reply = await page.request.post(rpcUrl, {
-                headers: { origin },
-                data: {
-                  accountId,
-                  workspaceId,
-                  endpoint,
-                  envelope: JSON.stringify({
-                    type: 'client-request',
-                    rpcId,
-                    method: endpoint,
-                    payload: { args },
-                  }),
-                },
-              });
-              expect(reply.status(), endpoint).toBe(200);
+            // Trigger the original composer so both browser-side catalog
+            // caches settle, including a retry of any failed initial warmup.
+            const historicalEditor = composer(root).and(
+              page.locator('[contenteditable="true"]'),
+            );
+            const historicalMenu = page
+              .locator('[data-trigger-menu]')
+              .getByRole('listbox');
+            await historicalEditor.fill('/');
+            await historicalMenu
+              .getByRole('option', { name: /模型|model/i })
+              .first()
+              .waitFor();
+            await historicalMenu
+              .getByRole('option', { name: /office/ })
+              .waitFor();
+            for (const method of historicalCatalogs)
               expect(
-                recordReply.parse(await reply.json()),
-                endpoint,
-              ).toMatchObject({
-                rpcId,
-                result: { ok: true },
-              });
-            }
+                calls.some(
+                  (call) => call.method === method && call.wireOk === true,
+                ),
+                method,
+              ).toBe(true);
+            await historicalEditor.press('Escape');
+            await historicalEditor.fill('');
+            await historicalMenu.waitFor({ state: 'hidden' });
             const nativeBefore = await guestSessions();
             const savedThreads = () => db`select id from allrice_chat_sessions
               where owner_id=${viewerId} and workspace_id=${workspaceId} order by id`;
@@ -5642,13 +5659,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               if (request.url() === rpcUrl && request.method() === 'POST')
                 preSendRpc.push(request.postDataJSON().endpoint);
             };
-            page.on('request', recordDraftRpc);
-            // A request started before the draft can finish after it opens.
-            const guestBefore = sendNativeRpc.mock.calls.length;
             const local = localSessionDraft(page);
             const plus = page.getByRole('button', {
               name: /和 产品策划 开新会话/,
             });
+            await plus.focus();
+            await waitForAccountFixture(
+              'historical composer requests to finish',
+              (async () => {
+                // Finish the browser reads as well as the serving handlers.
+                // A request may leave Chromium before reaching the gateway.
+                for (const request of historicalReads)
+                  await (await request.response())?.finished();
+                await Promise.allSettled([...webRequests]);
+              })(),
+            );
+            page.off('request', recordHistoricalRead);
+            page.on('request', recordDraftRpc);
+            const guestBefore = sendNativeRpc.mock.calls.length;
             await plus.click();
             const editor = local.getByRole('textbox');
             const menu = page.locator('[data-draft-trigger-menu]');

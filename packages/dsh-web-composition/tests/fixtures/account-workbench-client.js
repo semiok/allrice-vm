@@ -95,6 +95,7 @@ window.__ModuleLoader__.load({
               ?.hooks?.catalog?.getSnapshot();
             return {
               listed: ids.includes(nativeId),
+              openState: binding?.session.getSnapshot().openState,
               native: item && {
                 blank: item.blank,
                 running: item.running,
