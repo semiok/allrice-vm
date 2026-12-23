@@ -108,13 +108,11 @@ import { LocalStorageAdapter } from '@allrice/storage';
 import { Document, Packer, Paragraph } from 'docx';
 import { unzipSync } from 'fflate';
 import { chromium } from 'playwright-core';
+import type { TransactionSql } from 'postgres';
 import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
-import {
-  type BusinessTransaction,
-  withDedicatedCallerTransaction,
-} from '../../../../packages/database/src/business-runtime/caller-transaction.ts';
+import { withDedicatedCallerTransaction } from '../../../../packages/database/src/business-runtime/caller-transaction.ts';
 import { transactionRetryCounts } from '../../../../packages/database/src/core/transaction-retries.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import {
@@ -2355,7 +2353,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             browser?: BrowserDriverFactory;
           } = {},
         ) => {
-          const transactionWork = (transaction: BusinessTransaction) =>
+          const transactionWork = (transaction: TransactionSql) =>
             prepareDEntryVocationalBackend(
               {
                 ...attempt,

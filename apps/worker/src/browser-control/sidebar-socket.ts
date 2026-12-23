@@ -141,8 +141,12 @@ export function createSidebarBrowserWorkerSocket() {
       socket.once('close', close);
       sockets.add(close);
       const deadline = setTimeout(close, 8000).unref();
-      const accept = Promise.withResolvers<void>();
-      void track(accept.promise);
+      let accepted!: () => void;
+      void track(
+        new Promise<void>((resolve) => {
+          accepted = resolve;
+        }),
+      );
       try {
         if (
           !sidebarBrowserEnabled() ||
@@ -309,7 +313,7 @@ export function createSidebarBrowserWorkerSocket() {
         close();
       } finally {
         clearTimeout(deadline);
-        accept.resolve();
+        accepted();
       }
     },
     close() {

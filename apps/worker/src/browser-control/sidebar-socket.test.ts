@@ -14,9 +14,12 @@ vi.mock('@allrice/database', async (importOriginal) => ({
 
 it('closes admission and joins an unfinished sidebar handshake', async () => {
   vi.stubEnv('ALLRICE_SIDEBAR_BROWSER_ENABLED', '1');
-  const auth = Promise.withResolvers<null>();
+  let finishAuthentication!: (context: null) => void;
+  const authentication = new Promise<null>((resolve) => {
+    finishAuthentication = resolve;
+  });
   const authenticate = vi.mocked(authenticateSession);
-  authenticate.mockReturnValueOnce(auth.promise);
+  authenticate.mockReturnValueOnce(authentication);
   const query = new URLSearchParams({
     organizationId: randomUUID(),
     workspaceId: randomUUID(),
@@ -50,13 +53,13 @@ it('closes admission and joins an unfinished sidebar handshake', async () => {
     expect(late.destroyed).toBe(true);
     expect(authenticate).toHaveBeenCalledOnce();
 
-    auth.resolve(null);
+    finishAuthentication(null);
     await handshake;
     await receipt;
     expect(drained).toHaveBeenCalledOnce();
     expect(gateway.close()).toBe(closing);
   } finally {
-    auth.resolve(null);
+    finishAuthentication(null);
     await gateway.close();
     vi.unstubAllEnvs();
   }
