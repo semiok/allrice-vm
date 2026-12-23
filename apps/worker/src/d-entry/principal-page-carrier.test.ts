@@ -16,7 +16,7 @@ import {
   type Socket,
 } from 'node:net';
 import { Readable } from 'node:stream';
-import { expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { z } from 'zod';
 import {
@@ -3699,20 +3699,39 @@ it(
   },
 );
 
-const releaseBuildTimeoutMs = 20_000;
-it(
-  'publishes the released graph and bytes, and waits for all queued HTTP writers to settle',
-  // Allow the release builder its own budget before exercising the writers.
-  { timeout: releaseBuildTimeoutMs + 30_000 },
-  async () => {
+describe('released profile HTTP publication', () => {
+  let releaseRoot: string | undefined;
+
+  beforeAll(async () => {
     const root = await mkdtemp(join(tmpdir(), 'allrice-profile-release-'));
-    closes.push(() => rm(root, { recursive: true, force: true }));
-    const directory = join(root, 'release');
+    releaseRoot = root;
     await promisify(execFile)(
       process.execPath,
-      ['packages/dsh-web-composition/build-web-entry.mjs', directory],
-      { timeout: releaseBuildTimeoutMs },
+      [
+        'packages/dsh-web-composition/build-web-entry.mjs',
+        join(root, 'release'),
+      ],
+      { timeout: 20_000 },
     );
+  }, 25_000);
+
+  afterAll(async () => {
+    if (releaseRoot) await rm(releaseRoot, { recursive: true, force: true });
+  });
+
+  it(
+    'publishes the released graph and bytes, and waits for all queued HTTP writers to settle',
+    { timeout: 30_000 },
+    verifyQueuedHttpWriters,
+  );
+
+  async function verifyQueuedHttpWriters() {
+    const root = releaseRoot;
+    if (!root) throw Error('Missing released profile build');
+    // The fixture stack joins the HTTP writers before deleting the release.
+    closes.push(() => rm(root, { recursive: true, force: true }));
+    releaseRoot = undefined;
+    const directory = join(root, 'release');
     const raw = JSON.parse(
       await readFile(join(directory, 'artifact.json'), 'utf8'),
     );
@@ -4469,5 +4488,5 @@ it(
       }
       return { responses, remaining, disconnect, endFromWorker };
     }
-  },
-);
+  }
+});
