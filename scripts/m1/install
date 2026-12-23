@@ -1,49 +1,8 @@
 #!/bin/bash
-# Install the M1 operations tools from this repository (rules: AGENTS.md at the repository
-# root). Run from a clean checkout at the commit you want; only the release manager does:
-#
-#   scripts/m1/install
-#
-# The tools go into their own directory ~/allrice40-dev/tools/<commit>/, are checked there,
-# and only then does ~/allrice40-dev/bin (a symlink) switch to them in one rename, while
-# holding the deploy lock so no deploy is running. Every tool resolves its own directory
-# when it starts, so a run that started before the switch keeps using its own version.
+# Release manager only. Validate a clean commit, then switch the tools under the deploy lock.
 set -euo pipefail
 src=$(cd "$(dirname "$0")" && pwd -P)
 . "$src/lib.sh"
 root=$(git -C "$src" rev-parse --show-toplevel)
-[ -z "$(git -C "$root" status --porcelain -- scripts/m1)" ] || { echo "install: scripts/m1 has uncommitted changes; commit first" >&2; exit 2; }
-sha=$(git -C "$root" rev-parse HEAD)
-base="$HOME/allrice40-dev"; tools="$base/tools"; dest="$tools/$sha"; link="$base/bin"
-SCRIPTS="deploy-dev deploy-lock qa-instance smoke-test with-env backup-daily cloud-autostart schedule-recover m5-test"
-PYTOOLS="monitor wake-when m1-dog person-vm-drain"
-FILES="lib.sh service_target.py m5-run m5_result.py qa-lease.py qa-bootstrap.mjs smoke-test.mjs smoke-reply.mjs smoke-entry.mjs rice-standard.json schedule-recover.sql schedule-recover-processes.py wake-when.threads wake_runtime.py deploy-result.py"
-
-mkdir -p "$tools"
-if [ ! -d "$dest" ]; then
-  rm -rf -- "$dest.tmp"; mkdir "$dest.tmp"
-  for f in $SCRIPTS $PYTOOLS; do install -m 755 "$src/$f" "$dest.tmp/$f"; done
-  for f in $FILES; do install -m 644 "$src/$f" "$dest.tmp/$f"; done
-  printf '%s %s\n' "$sha" "$(date '+%Y-%m-%dT%H:%M:%S%z')" > "$dest.tmp/TOOLS_VERSION"
-  for f in $SCRIPTS lib.sh m5-run; do /bin/bash -n "$dest.tmp/$f"; done
-  for f in qa-bootstrap.mjs smoke-test.mjs smoke-reply.mjs smoke-entry.mjs; do "$HOME/.local/opt/node-24.22.3/bin/node" --check "$dest.tmp/$f"; done
-  for f in $PYTOOLS; do "$M1_PY" "$dest.tmp/$f" --help >/dev/null; done # loads every import
-  # CI runs these on a newer Python; launchd runs the monitor with this one (3.9).
-  "$M1_PY" -m unittest discover -s "$src" -p 'test_*.py' >/dev/null 2>&1 || { echo "install: the M1 tool unit tests (scripts/m1/test_*.py) fail under $M1_PY" >&2; exit 2; }
-  mv "$dest.tmp" "$dest"
-fi
-
-mkdir -p "$base/.local"
-exec 9>>"$base/.local/deploy.lock"
-flock_fd 9 30 || { echo "install: a deploy is running ($("$dest/deploy-lock" status)); try later" >&2; exit 3; }
-# Keep thread rotation independent of tool upgrades; never overwrite the live list.
-if [ ! -e "$base/wake-when.threads" ]; then
-  install -m 600 "$dest/wake-when.threads" "$base/wake-when.threads"
-fi
-if [ -d "$link" ] && [ ! -L "$link" ]; then
-  # First install: the hand-copied tools become a dated directory, kept for reference.
-  mv "$link" "$tools/legacy-$(date +%Y%m%d-%H%M%S)"
-fi
-rm -f "$link.new"; ln -s "$dest" "$link.new"
-"$M1_PY" -c 'import os,sys; os.replace(sys.argv[1], sys.argv[2])' "$link.new" "$link"
-echo "installed M1 tools ${sha:0:8}: $link -> $dest"
+export PATH="$HOME/.local/opt/node-24.22.3/bin:$PATH"
+exec "$M1_PY" -IB "$src/install-checks.py" "$root"

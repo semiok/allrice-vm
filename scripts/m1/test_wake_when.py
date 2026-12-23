@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -827,43 +828,24 @@ print(line)
         self.assertFalse((self.home / 'allrice40-dev-releases').exists())
         self.assert_released(item)
 
+    @unittest.skipUnless(shutil.which('node'), 'node is not installed')
     def test_installer_seeds_whitelist_once_and_preserves_thread_rotation_on_upgrade(self):
-        repo = self.home / 'repo'
-        source = repo / 'scripts/m1'
-        source.mkdir(parents=True)
-        for name in ['install', 'lib.sh']:
-            (source / name).write_text((TOOL.parent / name).read_text())
+        from test_install import InstallerFixture
 
-        def git(*args):
-            return subprocess.run(['git', '-C', str(repo), *args], env=self.env,
-                                  check=True, capture_output=True, text=True).stdout.strip()
-
-        git('init', '-q')
-        git('config', 'user.name', 'Tool test')
-        git('config', 'user.email', 'tool-test@example.invalid')
-        git('add', '.')
-        git('-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'installer fixture')
+        fixture = InstallerFixture(self.home)
         live = self.base / 'wake-when.threads'
         live.unlink()
-
-        def install_prepared_version():
-            # A fully prepared version skips installer syntax/unit checks, so this
-            # exercises the real activation path without recursively running tests.
-            version = self.base / 'tools' / git('rev-parse', 'HEAD')
-            version.mkdir(parents=True)
-            (version / 'wake-when.threads').write_text(THREADS.read_text())
-            result = subprocess.run(['/bin/bash', str(source / 'install')], env=self.env,
-                                    capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual((self.base / 'bin').resolve(), version)
-
-        install_prepared_version()
+        first = fixture.run()
+        self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(live.read_text(), THREADS.read_text())
         self.assertEqual(live.stat().st_mode & 0o777, 0o600)
         rotated = live.read_text().replace(THREAD, '00000000-0000-4000-8000-000000000007')
         live.write_text(rotated)
-        git('-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-qm', 'next version')
-        install_prepared_version()
+        next_sha = fixture.commit()
+        upgraded = fixture.run()
+        self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
+        self.assertIn('install: python tests reused', upgraded.stdout)
+        self.assertEqual((self.base / 'bin').resolve().name, next_sha)
         self.assertEqual(live.read_text(), rotated)
 
 
