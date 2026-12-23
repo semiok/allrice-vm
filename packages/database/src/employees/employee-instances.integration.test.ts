@@ -2734,7 +2734,12 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     },
   );
 
-  it.each(['industry pack', 'login', 'receipt login'] as const)(
+  it.each([
+    'industry pack',
+    'login',
+    'receipt login',
+    'confirmation login',
+  ] as const)(
     'employee market rechecks %s after the delivery transaction already read the cutover',
     async (removed) => {
       const f = await employeeMarketFixture();
@@ -2744,6 +2749,27 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
         await expect(f.hire('market', receiptId)).resolves.toMatchObject({
           status: 'hired',
         });
+      const confirmationId =
+        removed === 'confirmation login' ? randomUUID() : undefined;
+      if (confirmationId) {
+        await f.create('Existing staff');
+        const source = readSealedOfficialSkillSources(
+          vocationalManagedTools,
+        ).skills.find(({ name }) => name === 'wechat-research')!;
+        await manageOfficialVocationalSkill(
+          f.context,
+          {
+            source: 'official',
+            installationId: source.id,
+            workspaceId: f.workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: 0,
+            operation: 'uninstall',
+          },
+          async () => {},
+          vocationalManagedTools,
+        );
+      }
       const reachedDelivery = gate();
       const resume = gate();
       const begin = f.db.begin.bind(f.db);
@@ -2762,7 +2788,9 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
         );
       const pending = receiptId
         ? readEmployeeMarketReceipt(f.context, f.workspaceId, receiptId)
-        : f.catalog();
+        : confirmationId
+          ? f.hire('market', confirmationId)
+          : f.catalog();
       void pending.catch(reachedDelivery.reject);
       try {
         await reachedDelivery.promise;
@@ -2822,6 +2850,45 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       release.resolve();
       await locking;
     }
+  });
+
+  it('employee market archive checks the source as well as the profile revision', async () => {
+    const f = await employeeMarketFixture();
+    const employee = await f.create('Archive target');
+    const { profile } = await getEmployeeDetails(f.context, employee.id);
+    const request = {
+      operation: 'archive',
+      workspaceId: f.workspaceId,
+      expectedRevision: profile.revision,
+      requestId: randomUUID(),
+    };
+    await expect(
+      changeEmployeeInstanceLifecycle(f.context, employee.id, request, {
+        requireArchiveSource: true,
+      }),
+    ).rejects.toMatchObject({ code: 'instance_conflict' });
+    await expect(
+      changeEmployeeInstanceLifecycle(f.context, employee.id, {
+        ...request,
+        expectedSource: { ...profile.source, employeeVersionId: randomUUID() },
+      }),
+    ).rejects.toMatchObject({ code: 'instance_conflict' });
+    expect((await f.order()).employeeInstanceIds).toEqual([employee.id]);
+    await expect(
+      changeEmployeeInstanceLifecycle(
+        f.context,
+        employee.id,
+        {
+          ...request,
+          expectedSource: profile.source,
+        },
+        { requireArchiveSource: true },
+      ),
+    ).resolves.toMatchObject({
+      source: profile.source,
+      archivedAt: expect.any(String),
+      revision: profile.revision + 1,
+    });
   });
 
   it('employee market confirms an uninstalled skill and enables it only for its recruit', async () => {

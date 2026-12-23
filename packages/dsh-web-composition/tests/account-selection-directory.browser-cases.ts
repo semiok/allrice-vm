@@ -2582,6 +2582,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             },
           });
         });
+        await sidebar
+          .getByRole('treeitem', { name: name.b, exact: true })
+          .hover();
         await plus.click();
         await entered.promise;
         const group = sidebar.getByRole('region', {
@@ -2603,6 +2606,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
           third.root.threadId,
         );
+        await sidebar
+          .getByRole('treeitem', { name: name.b, exact: true })
+          .hover();
         await plus.click();
         await page.waitForFunction(
           (thread) => window.__f0.selection().thread === thread,

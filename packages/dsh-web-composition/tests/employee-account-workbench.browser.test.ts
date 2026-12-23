@@ -10550,6 +10550,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('button', { name: '返回聊天', exact: true })
             .click();
           phase = 'directory-continuation';
+          await clickSidebarSession(/^产品策划$/, threadId);
+          await waitForThreadAddress(threadId);
+          await editor(roots[0]!).waitFor();
+          await vi.waitFor(() => expect(fixtureHostThread).toBe(threadId));
           const fillDirectory = (
             source: { threadId: string; nativeSessionId: string },
             count: number,
@@ -10612,6 +10616,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await page.evaluate(() => history.back());
                 await waitForThreadAddress(threadId);
                 await editor(roots[0]!).waitFor();
+                await vi.waitFor(() =>
+                  expect(fixtureHostThread).toBe(threadId),
+                );
                 if (alreadyVisible === pageSize) await archiveFixtureThreads();
                 fill.push(
                   ...(await fillDirectory(pendingB, alreadyVisible, 2)),
@@ -10677,9 +10684,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               void response.catch(() => {});
               await more.click();
               expect((await response).status()).toBe(200);
+              const beforeTeamRead = calls.length;
               await sessionRow(pendingB.threadId).click();
               await waitForThreadAddress(pendingB.threadId);
               await editor(roots[1]!).waitFor();
+              await vi.waitFor(
+                () =>
+                  expect(calls.slice(beforeTeamRead)).toContainEqual(
+                    expect.objectContaining({
+                      method: 'allrice-delegation/access',
+                      status: 200,
+                      wireOk: true,
+                      details: expect.objectContaining({
+                        sessionId: pendingB.nativeSessionId,
+                      }),
+                    }),
+                  ),
+                { timeout: 7_000 },
+              );
               expect(fixtureHostThread).toBe(pendingB.threadId);
             }
           } finally {

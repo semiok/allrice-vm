@@ -239,7 +239,11 @@ export const EmployeeInstanceLifecycleInputSchema = z.discriminatedUnion(
   'operation',
   [
     z
-      .object({ ...instanceLifecycleFields, operation: z.literal('archive') })
+      .object({
+        ...instanceLifecycleFields,
+        operation: z.literal('archive'),
+        expectedSource: EmployeeVersionSourceSchema.optional(),
+      })
       .strict(),
     z
       .object({

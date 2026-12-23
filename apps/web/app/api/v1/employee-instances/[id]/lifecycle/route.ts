@@ -28,6 +28,7 @@ export async function POST(
         context,
         (await params).id,
         await request.json(),
+        { requireArchiveSource: true },
       ),
     });
   } catch (error) {

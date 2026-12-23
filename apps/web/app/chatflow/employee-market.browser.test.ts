@@ -36,6 +36,14 @@ import {
 import { GET as details } from '../api/v1/employee-instances/[id]/content/route.ts';
 import { POST as lifecycle } from '../api/v1/employee-instances/[id]/lifecycle/route.ts';
 
+function testGate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((ready) => {
+    resolve = ready;
+  });
+  return { promise, resolve };
+}
+
 const auth = vi.hoisted(() => ({ context: null as RequestContext | null }));
 vi.mock('../../lib/identity/session', () => ({
   getRequestContext: async () => auth.context,
@@ -414,8 +422,8 @@ suite('employee market with Chromium and the real recruitment API', () => {
     const page = await browser.newPage({
       viewport: { width: 1440, height: 900 },
     });
-    const releaseRead = Promise.withResolvers<void>();
-    const readRequested = Promise.withResolvers<void>();
+    const releaseRead = testGate();
+    const readRequested = testGate();
     const name = '工作台助手';
     let target: string | undefined;
     let writable = true;

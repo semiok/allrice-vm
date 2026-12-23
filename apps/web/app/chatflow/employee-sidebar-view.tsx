@@ -550,8 +550,12 @@ export function EmployeeSidebarView({
                 }}
                 onKeyDown={(event) => {
                   if (
-                    (event.key === 'ArrowRight' && !group.expanded) ||
-                    (event.key === 'ArrowLeft' && group.expanded)
+                    !event.altKey &&
+                    !event.ctrlKey &&
+                    !event.metaKey &&
+                    !event.shiftKey &&
+                    ((event.key === 'ArrowRight' && !group.expanded) ||
+                      (event.key === 'ArrowLeft' && group.expanded))
                   ) {
                     event.preventDefault();
                     setGroupExpanded(event.key === 'ArrowRight');

@@ -526,7 +526,18 @@ export async function hireFromEmployeeMarket(
         });
       },
     );
-  if (result.reply.status === 'hired') {
+  if (result.reply.status === 'confirm_skills') {
+    const authority = await verifyMarketDelivery(
+      getDatabase(),
+      scope,
+      team.requiresMaterialsScience,
+    );
+    if (
+      !authority.writable ||
+      (team.requiresMaterialsScience && !authority.materials_science_enabled)
+    )
+      throw new DataAccessError('authorization_denied');
+  } else {
     try {
       await employeeAccessTransaction(getDatabase(), async (tx) => {
         await tx`set local lock_timeout='500ms'`;

@@ -560,6 +560,7 @@ export function useEmployeeArchive({
           expectedRevision: current?.revision ?? target.revision,
           operation,
           ...(current ? { sourceRevision: current.revision } : {}),
+          ...(operation === 'archive' ? { expectedSource: target.source } : {}),
         });
         requests.current.set(key, input);
       }
@@ -617,7 +618,11 @@ export function useEmployeeArchive({
       );
       if (
         receipt.revision !== input.expectedRevision + 1 ||
-        Boolean(receipt.archivedAt) !== (operation === 'archive')
+        Boolean(receipt.archivedAt) !== (operation === 'archive') ||
+        (input.operation === 'archive' &&
+          input.expectedSource &&
+          JSON.stringify(receipt.source) !==
+            JSON.stringify(input.expectedSource))
       )
         throw new Error('归档列表读取失败，请重试。');
       if (signal.aborted || !isCurrentScope()) return false;
@@ -647,7 +652,11 @@ export function useEmployeeArchive({
       if (current) remember(current);
       if (
         current &&
-        Boolean(current.archivedAt) === (operation === 'archive')
+        Boolean(current.archivedAt) === (operation === 'archive') &&
+        (input?.operation !== 'archive' ||
+          !input.expectedSource ||
+          JSON.stringify(current.source) ===
+            JSON.stringify(input.expectedSource))
       ) {
         confirmed = true;
         requests.current.delete(key);
@@ -695,7 +704,9 @@ export function useEmployeeArchive({
           ? {
               error:
                 operation === 'archive'
-                  ? '归档失败，员工尚未归档。请重试。'
+                  ? current?.archivedAt
+                    ? '员工当前已归档，请重新读取详情。'
+                    : '归档失败，员工尚未归档。请重试。'
                   : '恢复失败，员工仍处于归档状态。请重试。',
             }
           : readDenial || restoreBlocked || !attempted

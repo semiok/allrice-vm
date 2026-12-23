@@ -1688,6 +1688,7 @@ export async function changeEmployeeInstanceLifecycle(
   contextInput: RequestContext,
   idInput: string,
   raw: unknown,
+  { requireArchiveSource = false }: { requireArchiveSource?: boolean } = {},
 ) {
   const value = EmployeeInstanceLifecycleInputSchema.parse(raw),
     id = UuidSchema.parse(idInput),
@@ -1710,7 +1711,12 @@ export async function changeEmployeeInstanceLifecycle(
           true,
         )
       ).released;
-    await assignment(context, before.assignmentId, tx, true);
+    const currentAssignment = await assignment(
+      context,
+      before.assignmentId,
+      tx,
+      true,
+    );
     const [row] = await tx<
       InstanceRow[]
     >`select * from allrice_employee_instances where id=${id} for update`;
@@ -1725,7 +1731,19 @@ export async function changeEmployeeInstanceLifecycle(
       if (!prior.matches) throw new EmployeeInstanceError('instance_conflict');
       return EmployeeInstanceSchema.parse(prior.response);
     }
-    if (!row || row.revision !== value.expectedRevision)
+    const expectedSource =
+      value.operation === 'archive' ? value.expectedSource : undefined;
+    if (
+      !row ||
+      row.revision !== value.expectedRevision ||
+      (value.operation === 'archive' &&
+        requireArchiveSource &&
+        !expectedSource) ||
+      (expectedSource &&
+        (currentAssignment.employee_version_id !==
+          expectedSource.employeeVersionId ||
+          !isDeepStrictEqual(before.source, expectedSource)))
+    )
       throw new EmployeeInstanceError('instance_conflict');
     if (restoresNativeEmployee)
       await assertNativeWebEmployeeCapacity(context, tx);
@@ -1778,6 +1796,8 @@ export async function changeEmployeeInstanceLifecycle(
         context,
       );
     const result = await getEmployeeInstanceForHistory(context, id, tx);
+    if (expectedSource && !isDeepStrictEqual(result.source, expectedSource))
+      throw new EmployeeInstanceError('instance_conflict');
     await tx`update allrice_employee_instance_revisions set response=${tx.json(result)} where instance_id=${id} and revision=${revision}`;
     if (value.operation === 'archive' || restoresNativeEmployee)
       await updateEmployeeSidebarMembership(
