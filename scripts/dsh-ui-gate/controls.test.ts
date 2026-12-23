@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { scanControls } from './controls.mjs';
 import { createVisualTracker, scanCss } from './css.mjs';
@@ -43,6 +44,39 @@ describe('DSH UI gate', () => {
     expect(issues.map(({ rule }) => rule)).toEqual(
       Array(7).fill('raw-control'),
     );
+  });
+
+  it('accepts the light disabled label token from the pinned DSH palette only', () => {
+    const palette = readFileSync(
+      new URL(
+        '../../apps/web/app/dsh-upstream/design-platform.css',
+        import.meta.url,
+      ),
+      'utf8',
+    );
+    const inspect = (source: string) => {
+      const issues: string[] = [];
+      const tracker = createVisualTracker(nativeVisualTokens());
+      scanCss(
+        source,
+        (_rule, _identity, _line, detail: string) => {
+          issues.push(detail);
+        },
+        tracker,
+      );
+      scanCss(
+        '.label { color: var(--dsw-static-neutral-bluish-200); }',
+        undefined,
+        tracker,
+      );
+      tracker.finish();
+      return issues;
+    };
+
+    expect(inspect(palette)).toEqual([]);
+    expect(
+      inspect(palette.replace('rgb(225, 229, 238)', 'rgb(224, 229, 238)')),
+    ).toContain('--dsw-static-neutral-bluish-200: rgb(224, 229, 238)');
   });
 
   it('recognizes native and shared components and permits hidden inputs', () => {

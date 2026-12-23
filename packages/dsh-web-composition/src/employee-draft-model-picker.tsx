@@ -7,6 +7,7 @@ import {
   Input,
   Menu,
 } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button } from '@allrice/ui/workbench';
 import css from './employee-new-session-guide.module.css';
 
 export type DraftModel = {
@@ -158,7 +159,9 @@ export function AccountDraftModelPicker({
 
   function option(model: DraftModel, label: string, checked: boolean) {
     return (
-      <button
+      <Button
+        variant="ghost"
+        size="menu-item"
         key={JSON.stringify([
           model.provider,
           model.model,
@@ -172,7 +175,7 @@ export function AccountDraftModelPicker({
       >
         <span>{label}</span>
         {checked && <IconCheckOutlineRegular size={14} aria-hidden />}
-      </button>
+      </Button>
     );
   }
 
@@ -189,8 +192,10 @@ export function AccountDraftModelPicker({
       open={active}
       onClose={() => setPane(undefined)}
       anchor={
-        <button
+        <Button
           ref={button}
+          variant="ghost"
+          size="menu-trigger"
           type="button"
           className={css.draftModelTrigger}
           aria-label="选择模型"
@@ -224,13 +229,15 @@ export function AccountDraftModelPicker({
             size={12}
             className={css.draftModelChevron}
           />
-        </button>
+        </Button>
       }
     >
       <div ref={rows} onKeyDown={navigate} data-draft-model-pane={pane}>
         {pane === 'root' && (
           <>
-            <button
+            <Button
+              variant="ghost"
+              size="menu-item"
               className={css.draftModelRow}
               type="button"
               role="menuitem"
@@ -239,9 +246,11 @@ export function AccountDraftModelPicker({
             >
               模型<span>{label}</span>
               <IconChevronRightOutlineRegular size={14} aria-hidden />
-            </button>
+            </Button>
             {efforts.length > 0 && (
-              <button
+              <Button
+                variant="ghost"
+                size="menu-item"
                 className={css.draftModelRow}
                 type="button"
                 role="menuitem"
@@ -250,7 +259,7 @@ export function AccountDraftModelPicker({
               >
                 推理等级<span>{effort}</span>
                 <IconChevronRightOutlineRegular size={14} aria-hidden />
-              </button>
+              </Button>
             )}
           </>
         )}

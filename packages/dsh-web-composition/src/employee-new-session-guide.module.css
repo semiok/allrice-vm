@@ -1345,31 +1345,12 @@
 }
 
 .draftModelTrigger {
-  display: flex;
-  align-items: center;
-  gap: 4px;
   min-inline-size: 0;
   max-inline-size: 360px;
-  block-size: 28px;
-  padding: 0 4px 0 8px;
-  border: 0;
-  border-radius: var(--dsw-radius-sm);
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  font: inherit;
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 400;
-  cursor: pointer;
 }
 
 .draftModelTrigger:hover:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-hover);
-}
-
-.draftModelTrigger:disabled {
-  color: var(--dsw-alias-label-dimmed);
-  cursor: default;
 }
 
 .draftModelTrigger:focus-visible {
@@ -1391,19 +1372,8 @@
 }
 
 .draftModelRow {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   width: 100%;
-  min-height: 32px;
-  padding: 4px 8px;
-  border: 0;
-  border-radius: var(--dsw-radius-sm);
-  background: transparent;
-  color: inherit;
-  font: inherit;
   text-align: start;
-  cursor: pointer;
 }
 
 .draftModelRow span {

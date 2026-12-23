@@ -1297,25 +1297,33 @@ export function bindEmployeeAccountWorkbench(
           const { root } = rootView;
           submittedRoot = root;
           owner.receivedCreation = true;
+          const authority = port.firstPrompt?.readAuthority(root);
+          const submitting = AbortSignal.any([
+            owner.authority,
+            root.signal,
+            attempt.signal,
+            ...(authority ? [authority] : []),
+          ]);
+          const signal = AbortSignal.any([
+            preparing,
+            rootView.signal,
+            submitting,
+          ]);
+          signal.throwIfAborted();
           const wireText = displayText
             ? serializeDraftReferences(input, root.target.threadId)
             : '';
           if (selectedSkills.length) {
-            const catalog = await draftSkillRemote
-              ?.list(
-                {
-                  sessionId: root.target
-                    .nativeSessionId as SessionReference['sessionId'],
-                },
-                preparing,
-              )
-              .catch(() => {
-                preparing.throwIfAborted();
-                return undefined;
-              });
-            preparing.throwIfAborted();
+            const catalog = await draftSkillRemote?.list(
+              {
+                sessionId: root.target
+                  .nativeSessionId as SessionReference['sessionId'],
+              },
+              signal,
+            );
+            signal.throwIfAborted();
+            if (!catalog?.ok) throw Error('Draft skill catalog unavailable');
             if (
-              !catalog?.ok ||
               !selectedSkills.every(({ name }) =>
                 catalog.value.skills.some((entry) => entry.name === name),
               )
@@ -1333,18 +1341,6 @@ export function bindEmployeeAccountWorkbench(
             !owner.releasePending
           )
             throw Error('Draft binding unavailable');
-          const authority = port.firstPrompt?.readAuthority(root);
-          const submitting = AbortSignal.any([
-            owner.authority,
-            root.signal,
-            attempt.signal,
-            ...(authority ? [authority] : []),
-          ]);
-          const signal = AbortSignal.any([
-            preparing,
-            rootView.signal,
-            submitting,
-          ]);
           const readySignal = AbortSignal.any([
             signal,
             AbortSignal.timeout(8_000),
@@ -1512,6 +1508,7 @@ export function bindEmployeeAccountWorkbench(
             view.patch({
               busy: Boolean(submittedId),
               checkingReceipt: Boolean(submittedId),
+              validationError: undefined,
               failure: submittedId ? undefined : 'prepare',
             });
             void recoverDraftReceipt(owner);

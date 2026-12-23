@@ -3365,6 +3365,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             DEntryPageNativeCall[]
           >();
           let hideDraftSkillCatalog = false;
+          let rejectDraftSkillCatalog = false;
           const sendNativeRpc = vi.fn(
             async (
               call: DEntryPageNativeCall,
@@ -3372,6 +3373,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ): Promise<DEntryPageNativeResult> => {
               nativeRpcProbe.getStore()?.push(call);
               signal.throwIfAborted();
+              if (rejectDraftSkillCatalog && call.endpoint === 'skills/list')
+                throw Error('Fixture skill catalog transport unavailable');
               const value = await guestRpc(call.endpoint, call.args);
               const target = pendingNativeTitle?.sessionId;
               if (call.endpoint === 'session/list' && target) {
@@ -5509,14 +5512,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(await savedThreads()).toEqual(before.threads);
             expect(explicitCreates).toEqual([]);
 
+            const append = async (text: string) => {
+              await expect
+                .poll(() =>
+                  editor.evaluate(
+                    (field: HTMLTextAreaElement) =>
+                      document.activeElement === field &&
+                      field.selectionStart === field.value.length &&
+                      field.selectionEnd === field.value.length,
+                  ),
+                )
+                .toBe(true);
+              await editor.pressSequentially(text);
+            };
             await editor.fill('/office');
             await choose(/^\/office(?:\s|$)/);
-            await editor.pressSequentially('请核对 @');
+            await append('请核对 @');
             await choose('企业资料');
             await choose(material.fileName);
-            await editor.pressSequentially('和 @');
+            await append('和 @');
             await choose(deliveryName);
-            await editor.pressSequentially('后通知 @');
+            await append('后通知 @');
             await choose('数据分析');
             expect(await editor.inputValue()).toContain(
               '/office 请核对 @首发企业资料.txt 和 @本人交付文件.md 后通知 @数据分析',
@@ -5568,9 +5584,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 calls.filter(({ method }) => method === 'session/prompt')
                   .length;
               const beforeRejection = promptCount();
-              hideDraftSkillCatalog = true;
+              const unavailableSkill =
+                local.getByText('所选技能已不可用，请重新选择。');
+              const retry = local.getByRole('button', {
+                name: '重试',
+                exact: true,
+              });
+              rejectDraftSkillCatalog = true;
               try {
                 await send.click();
+                await local
+                  .getByText('暂时无法发送首条消息。可以重试。')
+                  .waitFor();
+                expect(await unavailableSkill.count()).toBe(0);
+                expect(explicitCreates).toHaveLength(1);
+                expect(promptCount()).toBe(beforeRejection);
+              } finally {
+                rejectDraftSkillCatalog = false;
+              }
+              hideDraftSkillCatalog = true;
+              try {
+                await retry.click();
                 await local
                   .getByText('所选技能已不可用，请重新选择。')
                   .waitFor();
@@ -5863,16 +5897,37 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               )!;
               const title = '交接前的目录 ' + ++directory.revision;
               updated.title = title;
-              await publishFixtureDirectory!(browserDirectory());
-              await page.waitForFunction(
-                ({ threadId, title }) =>
-                  window.__ALLRICE_ACCOUNT_WORKBENCH__
-                    ?.getDirectory()
-                    ?.workspace.sessions.some(
-                      (row) => row.id === threadId && row.title === title,
-                    ),
+              const refresh = await page.evaluateHandle(
+                ({ threadId, title }) => {
+                  const port = window.__ALLRICE_ACCOUNT_WORKBENCH__!;
+                  const seen = Promise.withResolvers<void>();
+                  const unsubscribe = port.subscribeDirectory(() => {
+                    if (
+                      port
+                        .getDirectory()
+                        ?.workspace.sessions.some(
+                          (row) => row.id === threadId && row.title === title,
+                        )
+                    )
+                      seen.resolve();
+                  });
+                  return { seen: seen.promise, unsubscribe };
+                },
                 { threadId: root.threadId, title },
               );
+              try {
+                await publishFixtureDirectory!(browserDirectory());
+                await waitForAccountFixture(
+                  'the directory refresh before draft selection',
+                  refresh.evaluate(({ seen }) => seen),
+                  5_000,
+                );
+              } finally {
+                await refresh
+                  .evaluate(({ unsubscribe }) => unsubscribe())
+                  .catch(() => {});
+                await refresh.dispose();
+              }
             };
             if (overlayScrollbar) {
               // Use the browser's own overlay bar on the two matched scrollports.
@@ -5973,6 +6028,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
                 await expect.poll(() => model.isEnabled()).toBe(true);
                 if (fontSize === 14 && width === 1440) {
+                  expect(
+                    await model.evaluate((button) => {
+                      const { blockSize, padding, fontSize, lineHeight } =
+                        getComputedStyle(button);
+                      return { blockSize, padding, fontSize, lineHeight };
+                    }),
+                  ).toEqual({
+                    blockSize: '28px',
+                    padding: '0px 4px 0px 8px',
+                    fontSize: '13px',
+                    lineHeight: '20px',
+                  });
                   await model.click();
                   const menu = page.locator('[data-draft-model-pane="root"]');
                   await menu
@@ -5986,11 +6053,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       efforts.getByRole('menuitemradio').allInnerTexts(),
                     )
                     .toEqual(['High']);
+                  const option = efforts.getByRole('menuitemradio');
+                  expect(await option.getAttribute('aria-checked')).toBe(
+                    'true',
+                  );
                   expect(
-                    await efforts
-                      .getByRole('menuitemradio')
-                      .getAttribute('aria-checked'),
-                  ).toBe('true');
+                    await option.evaluate((button) => {
+                      const { minHeight, padding } = getComputedStyle(button);
+                      return { minHeight, padding };
+                    }),
+                  ).toEqual({ minHeight: '32px', padding: '4px 8px' });
                   await page.keyboard.press('Escape');
                   await expect
                     .poll(() =>
@@ -6094,6 +6166,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     name,
                     overlayScrollbar ? 'overlay' : 'classic',
                   );
+                  // Settle the current prompt's directory publication before
+                  // preparing another draft and staging its directory refresh.
+                  await page.waitForFunction(
+                    (threadId) =>
+                      window.__ALLRICE_ACCOUNT_WORKBENCH__
+                        ?.getDirectory()
+                        ?.workspace.sessions.some(
+                          (row) =>
+                            row.id === threadId && !row.awaitingFirstPrompt,
+                        ),
+                    admitted.threadId,
+                  );
                   const scrollport = content.locator(
                     '[data-conversation-scroll]',
                   );
@@ -6144,6 +6228,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       JSON.stringify({
                         url: page.url(),
                         failures: failedResponses.slice(-5),
+                        exchanges: exchanges.slice(-5),
                         draft: await local.allTextContents(),
                         focus: await page.evaluate(() =>
                           window.__a6Observed?.inspect(),

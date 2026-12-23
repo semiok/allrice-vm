@@ -27,6 +27,7 @@ const canonicalDefinitions = new Map([
     '15716c3ca991a30e1d64481cda76fe3f7744725cd8e4a4add61116e7337078a1',
     new Set([
       '--dsw-static-neutral-1000',
+      '--dsw-static-neutral-bluish-200',
       '--dsw-static-red-100',
       '--dsw-alias-bg-mask-1',
     ]),
