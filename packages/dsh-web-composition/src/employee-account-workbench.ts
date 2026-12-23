@@ -86,7 +86,10 @@ import {
   PendingNewSession,
   UnavailableSavedSession,
 } from './employee-account-navigation-panels';
-import { bindEmployeeAutomations } from './employee-automations';
+import {
+  bindEmployeeAutomationNavigation,
+  bindEmployeeAutomations,
+} from './employee-automations';
 import {
   getSchedulePresentation,
   getScheduleSnapshot,
@@ -239,6 +242,7 @@ export interface EmployeeAccountWorkbenchPort {
   bindScheduleAccess?(
     access: Pick<WorkbenchQueryDocument, 'isDenied' | 'subscribeAccess'>,
   ): () => void;
+  bindNativeScheduleGrant?(authority: AbortSignal): void;
   readDraftReceipt?(
     selection: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
     signal: AbortSignal,
@@ -613,6 +617,38 @@ export function bindEmployeeAccountWorkbench(
         watchFileChanges,
         dispose: closeQueries,
       } = createAccountWorkbenchQueries(port, active, getSelected);
+      function cancelStartupRestore() {
+        if (request?.startupRestore) request.controller.abort();
+      }
+      const automations = port.bindScheduleAccess
+        ? bindEmployeeAutomationNavigation(native, active, {
+            current() {
+              const workspace = port.getDirectory()?.workspace;
+              if (
+                workspace?.organizationId === port.principal.organizationId &&
+                workspace.viewerId === port.principal.personId &&
+                !queryDocument.isDenied({ workspaceId: workspace.workspaceId })
+              )
+                return {
+                  workspaceId: workspace.workspaceId,
+                  accountId: port.accountId,
+                };
+            },
+            subscribe(listener) {
+              const offDirectory = port.subscribeDirectory(listener);
+              const offAccess = queryDocument.subscribeAccess(listener);
+              return () => {
+                offDirectory();
+                offAccess();
+              };
+            },
+            cancelStartupRestore,
+            bindGrant(authority) {
+              port.bindNativeScheduleGrant?.(authority);
+              queueMicrotask(syncScheduleSource);
+            },
+          })
+        : undefined;
       const subscribe = (listener: () => void) => {
         listeners.add(listener);
         return () => listeners.delete(listener);
@@ -684,6 +720,7 @@ export function bindEmployeeAccountWorkbench(
                     pendingThreadId: creatingThreadId,
                   }),
                   onSelectSession(threadId, keepMobileSidebarOpen) {
+                    automations?.cancel();
                     if (threadId === creatingThreadId)
                       return Promise.resolve(false);
                     const thread = sessions.find(
@@ -698,6 +735,7 @@ export function bindEmployeeAccountWorkbench(
                       )?.then(Boolean);
                   },
                   onEmployeeNavigate(employeeInstanceId) {
+                    automations?.cancel();
                     const candidates = sessions.filter(
                       (thread) =>
                         sessionEmployeeKey(thread) === employeeInstanceId &&
@@ -710,6 +748,7 @@ export function bindEmployeeAccountWorkbench(
                     if (thread) choose(employeeInstanceId, thread.id, false);
                   },
                   onNewSession(employeeInstanceId) {
+                    automations?.cancel();
                     startDraft(employeeInstanceId);
                   },
                 },
@@ -3158,9 +3197,7 @@ export function bindEmployeeAccountWorkbench(
         port,
         active,
         getSelected,
-        cancelStartupRestore() {
-          if (request?.startupRestore) request.controller.abort();
-        },
+        cancelStartupRestore,
         suspendDraft,
         retirePendingPanel() {
           if (
@@ -3223,6 +3260,7 @@ export function bindEmployeeAccountWorkbench(
           queueMicrotask(() => {
             if (
               !active.aborted &&
+              automations?.isAuthorized() !== false &&
               retrySchedule === retry &&
               !getScheduleSnapshot()?.catalog
             )
@@ -3251,9 +3289,14 @@ export function bindEmployeeAccountWorkbench(
       }
       const offScheduleDirectory = subscribeScheduleDirectory(updateSchedule);
       function syncScheduleSource() {
-        const entry = native.slots
-          .entriesOfSlot('main')
-          .find(({ options }) => options.key === 'schedules');
+        if (active.aborted) return;
+        // The native slot can register before the carrier receives its grant.
+        const entry =
+          automations?.isAuthorized() === false
+            ? undefined
+            : native.slots
+                .entriesOfSlot('main')
+                .find(({ options }) => options.key === 'schedules');
         const props = entry?.inject?.() as
           | {
               readonly hooks: { readonly catalog: ScheduleSource };
@@ -3405,6 +3448,8 @@ export function bindEmployeeAccountWorkbench(
         inspectEmployee: features.inspectEmployee,
         getSnapshot: () => sidebarSnapshot,
         subscribe,
+        openAutomations: automations?.open,
+        cancelAutomationsNavigation: automations?.cancel,
         ...(port.loginSessionId && {
           vocationalSkillsPanel,
           prefetchVocationalSkills: () => prefetchVocationalSkillsRef?.(),

@@ -5428,6 +5428,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     'read denied',
     'employee access',
     'workspace access',
+    'native schedule grant withdrawal',
   ] as const)(
     'invalidates a warm schedule pair before delivering a superseded reply on %s',
     async (event) => {
@@ -5485,6 +5486,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         f.workbench.signal,
       );
       const unbind = f.workbench.bindScheduleAccess!(access);
+      const nativeGrant = new AbortController();
+      if (event === 'native schedule grant withdrawal')
+        f.workbench.bindNativeScheduleGrant!(nativeGrant.signal);
       const stop = registerScheduleManager();
       try {
         await read('warm');
@@ -5517,6 +5521,8 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
             });
           } else if (event === 'read denied') {
             expect((await read('denied', { page: 2 })).status).toBe(403);
+          } else if (event === 'native schedule grant withdrawal') {
+            nativeGrant.abort();
           } else if (
             event === 'employee access' ||
             event === 'workspace access'
@@ -5587,6 +5593,161 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       }
     },
   );
+
+  it('fences queued reads, delivery history and a successful edit readback at native schedule grant withdrawal', async () => {
+    const f = fixture();
+    f.socket();
+    const directory = {
+      employees: [
+        {
+          id: f.first.employeeInstanceId,
+          workspaceId: f.first.workspaceId,
+          name: '策划',
+          available: true,
+        },
+      ],
+      tasks: [
+        {
+          id: 'fixture-task',
+          sessionId: f.first.nativeSessionId,
+          employeeId: f.first.employeeInstanceId,
+        },
+      ],
+    };
+    const records = [
+      {
+        id: 'fixture-task',
+        target: { kind: 'session', sessionId: f.first.nativeSessionId },
+        status: 'active',
+      },
+    ];
+    let replyToEdit!: (reply: Response) => void;
+    let replyToFresh!: (reply: Response) => void;
+    let replyToHistory!: (reply: Response) => void;
+    let historySignal: AbortSignal | null | undefined;
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', async (_path: string, init: RequestInit) => {
+      const { envelope } = JSON.parse(String(init.body));
+      const { rpcId } = JSON.parse(envelope);
+      requests.push(rpcId);
+      if (rpcId === 'edit') {
+        return new Promise<Response>((resolve) => (replyToEdit = resolve));
+      }
+      if (rpcId === 'fresh') {
+        return new Promise<Response>((resolve) => (replyToFresh = resolve));
+      }
+      if (rpcId === 'history') {
+        historySignal = init.signal;
+        return new Promise<Response>((resolve) => (replyToHistory = resolve));
+      }
+      return serverOk(rpcId, records, { scheduleDirectory: directory });
+    });
+    const read = (id: string, args = {}) =>
+      f.transport.fetch('api/schedule/catalog', {
+        method: 'POST',
+        body: rpcEnvelope('schedule/catalog', id, args),
+      });
+    const readHistory = (id: string) =>
+      f.transport.fetch('api/schedule/history', {
+        method: 'POST',
+        body: rpcEnvelope('schedule/history', id, {
+          request: { id: 'fixture-task', limit: 10 },
+        }),
+      });
+    const bindGrant = () => {
+      const grant = new AbortController();
+      f.workbench.bindNativeScheduleGrant!(grant.signal);
+      return grant;
+    };
+    const stopManager = registerScheduleManager();
+    try {
+      const initial = bindGrant();
+      await read('warm');
+      expect(getScheduleSnapshot()?.catalog?.records).toEqual(records);
+      const queued = expect(read('queued', { page: 1 })).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      initial.abort();
+      await queued;
+      expect(requests).toEqual(['warm']);
+      expect(getScheduleSnapshot()).toBeNull();
+
+      const editing = bindGrant();
+      await read('before-edit');
+      expect(getScheduleSnapshot()?.catalog?.records).toEqual(records);
+      const history = readHistory('history');
+      // Delay the transport independently of its signal so the caller also
+      // has to reject a response that arrives under a later grant.
+      const oldHistory = history.catch((error: unknown) => error);
+      const write = f.transport.fetch('api/schedule/edit', {
+        method: 'POST',
+        body: rpcEnvelope('schedule/edit', 'edit', {
+          request: {
+            id: 'fixture-task',
+            action: 'delete',
+            expectedUpdatedAt: '2090-01-01T00:00:00.000Z',
+          },
+        }),
+      });
+      await vi.waitFor(() => {
+        expect(replyToHistory).toBeTypeOf('function');
+        expect(replyToEdit).toBeTypeOf('function');
+      });
+      editing.abort();
+      replyToEdit(serverOk('edit', { id: 'fixture-task', deleted: true }));
+      expect((await (await write).json()).result).toEqual({
+        ok: true,
+        value: { id: 'fixture-task', deleted: true },
+      });
+      expect((await read('readback')).status).toBe(403);
+      expect((await readHistory('revoked')).status).toBe(403);
+      expect(requests).toEqual(['warm', 'before-edit', 'history', 'edit']);
+      expect(getScheduleSnapshot()).toBeNull();
+
+      bindGrant();
+      const fresh = read('fresh');
+      await vi.waitFor(() => expect(replyToFresh).toBeTypeOf('function'));
+      expect(getScheduleSnapshot()).toBeNull();
+      replyToFresh(
+        serverOk('fresh', [], {
+          scheduleDirectory: { ...directory, tasks: [] },
+        }),
+      );
+      expect((await fresh).ok).toBe(true);
+      expect(getScheduleSnapshot()?.catalog).toEqual({
+        manager: true,
+        records: [],
+      });
+      replyToHistory(
+        serverOk('history', {
+          id: 'fixture-task',
+          records: [
+            {
+              messageId: 'old-delivery',
+              targetSessionId: f.first.nativeSessionId,
+              scheduledAt: '2090-01-01T00:00:00.000Z',
+              deliveredAt: '2090-01-01T00:00:00.000Z',
+              prompt: '旧授权下保存的任务指令',
+            },
+          ],
+          earlierRecordsUnavailable: false,
+          earlierRecordsPruned: false,
+          retention: { days: 30, records: 100 },
+        }),
+      );
+      expect(await oldHistory).toMatchObject({ name: 'AbortError' });
+      expect(historySignal?.aborted).toBe(true);
+      expect(requests).toEqual([
+        'warm',
+        'before-edit',
+        'history',
+        'edit',
+        'fresh',
+      ]);
+    } finally {
+      stopManager();
+    }
+  });
 
   it('auto-disconnects composer MutationObserver after 60s timeout, guards onExecEnd re-entrancy, and classifies locally aborted secondary dedupe callers as local-error (P2-2 & P2-3)', async () => {
     vi.useFakeTimers();

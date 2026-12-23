@@ -907,7 +907,6 @@ export function bindEmployeeDetailPlugins(
           ))}
         </CapabilityGrid>
         <div className={css.feedback}>
-          {loading && <StatusNotice>正在读取应用插件…</StatusNotice>}
           {failed && (
             <>
               <StatusNotice tone="danger">
