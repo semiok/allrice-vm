@@ -30,6 +30,7 @@ import type * as Client from './core/client.ts';
 import { assertRuntimeFixtureDatabase } from './runtime-fixture-database.ts';
 import { tryBrowserAccountLock } from './browser-capacity.ts';
 import {
+  completeManagedBrowserTask,
   createManagedBrowserTask,
   startManagedBrowserTask,
 } from './execution/p1-runtime.ts';
@@ -227,10 +228,10 @@ suite(
           );
         const start = (taskId: string) =>
           startManagedBrowserTask({ context: f.execution, taskId, lease });
-        return { f, put, start };
+        return { f, put, start, lease };
       };
       try {
-        const { f, put, start } = await create();
+        const { f, put, start, lease } = await create();
         const first = await put();
         const second = await put();
         const third = await put();
@@ -257,6 +258,16 @@ suite(
         await expect(start(first.id)).resolves.toMatchObject({
           task: { status: 'running' },
         });
+        await expect(start(second.id)).rejects.toThrow();
+        await expect(
+          completeManagedBrowserTask({
+            context: f.execution,
+            lease,
+            taskId: first.id,
+            status: 'failed',
+            errorCode: 'BROWSER_STOP_UNCONFIRMED',
+          }),
+        ).resolves.toMatchObject({ status: 'running', completedAt: null });
         await expect(start(second.id)).rejects.toThrow();
         // The fixture can release the physical slot. The production proof
         // path itself remains covered in the browser lifecycle tests.

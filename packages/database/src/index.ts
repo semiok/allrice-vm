@@ -186,7 +186,7 @@ export {
   requestDEntryBrowserClose,
   reserveDEntryBrowserRun,
   finishDEntryBrowserRun,
-  recordRecoveredDEntryBrowserStop,
+  recordRecoveredDEntryBrowserStops,
   requestDEntrySidebarControl,
   acknowledgeDEntrySidebarControl,
 } from './d-entry-browser-run.ts';

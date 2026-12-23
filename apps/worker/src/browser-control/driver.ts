@@ -1,7 +1,10 @@
 import { constants } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { chromium, type Browser, type BrowserContext } from 'playwright-core';
-import { browserOriginAllowed } from '@allrice/contracts';
+import {
+  browserOriginAllowed,
+  sidebarBrowserEnabled,
+} from '@allrice/contracts';
 import {
   createControlledBrowserRenderer,
   type BrowserDriver,
@@ -72,7 +75,11 @@ export async function startBrowserControlDriver(
   );
   const chromiumSandbox = managedBrowserChromiumSandboxEnabled();
   await options.assertCurrent();
-  if (nodeBrowsers >= nodeBrowserLimit()) throw Error('BROWSER_NODE_CAPACITY');
+  if (
+    (options.live || sidebarBrowserEnabled()) &&
+    nodeBrowsers >= nodeBrowserLimit()
+  )
+    throw Error('BROWSER_NODE_CAPACITY');
   nodeBrowsers++;
   let proxy:
     Awaited<ReturnType<typeof startManagedBrowserPinnedProxy>> | undefined;

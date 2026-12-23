@@ -198,7 +198,9 @@ export function openDEntryBrowserWorkspace(
           profileId,
           onStarting,
           onClosed,
-          onIdle: () => controller.abort.abort(Error('BROWSER_IDLE_TIMEOUT')),
+          onIdle: live
+            ? () => controller.abort.abort(Error('BROWSER_IDLE_TIMEOUT'))
+            : undefined,
           live: live ? true : undefined,
           loginCookies:
             live && capacity.profile.allowHumanCredentials

@@ -14,11 +14,13 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import { sidebarBrowserEnabled, UuidSchema } from '@allrice/contracts';
 import {
-  recordRecoveredDEntryBrowserStop,
+  recordRecoveredDEntryBrowserStops,
   type createDEntryBrowserRun,
 } from '@allrice/database';
 
 const run = promisify(execFile);
+const stopProofBatchSize = 64;
+let lastStopProof: string | undefined;
 const proofSchema = z.strictObject({
   workspaceId: UuidSchema,
   workerId: UuidSchema,
@@ -137,7 +139,16 @@ export async function recoverSidebarBrowserStops() {
       return [];
     throw error;
   });
-  for (const file of files) {
+  files.sort();
+  const next = files.findIndex(
+    (file) => !lastStopProof || file > lastStopProof,
+  );
+  const start = next < 0 ? 0 : next;
+  const selected = files.slice(start, start + stopProofBatchSize);
+  lastStopProof = selected.at(-1);
+  const paths = new Map<string, string>();
+  const proofs: Parameters<typeof recordRecoveredDEntryBrowserStops>[0] = [];
+  for (const file of selected) {
     const id = UuidSchema.safeParse(
       file.endsWith('.json') ? file.slice(0, -5) : '',
     );
@@ -151,16 +162,21 @@ export async function recoverSidebarBrowserStops() {
     } catch {
       continue;
     }
-    if (proof.workspaceId !== id.data) continue;
+    const { group, namespace, ownerPid, stopped, ...binding } = proof;
+    if (binding.workspaceId !== id.data) continue;
     if (
-      !proof.stopped &&
-      (proof.group === null ||
-        proof.namespace !== (await browserNamespace()) ||
-        browserProcessPresent(proof.ownerPid) ||
-        browserProcessPresent(-proof.group))
+      !stopped &&
+      (group === null ||
+        namespace !== (await browserNamespace()) ||
+        browserProcessPresent(ownerPid) ||
+        browserProcessPresent(-group))
     )
       continue;
-    if (await recordRecoveredDEntryBrowserStop(proof))
-      await unlink(path).catch(() => {});
+    proofs.push(binding);
+    paths.set(binding.workspaceId, path);
   }
+  const accepted = await recordRecoveredDEntryBrowserStops(proofs);
+  await Promise.all(
+    accepted.map((id) => unlink(paths.get(id)!).catch(() => {})),
+  );
 }

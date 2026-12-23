@@ -1166,6 +1166,16 @@ export async function completeManagedBrowserTask(input: {
       evidence,
       artifacts,
     });
+    // An unconfirmed Chromium stop keeps the existing account slot charged,
+    // even when the parent Run has been canceled. The workspace records the
+    // uncertain outcome while the running task continues to reserve capacity.
+    if (
+      sidebarBrowserEnabled() &&
+      current.status === 'running' &&
+      input.status === 'failed' &&
+      errorCode === 'BROWSER_STOP_UNCONFIRMED'
+    )
+      return mapBrowserTask({ ...current, evidence_artifacts: artifacts });
     const finalErrorCode =
       finalStatus === 'canceled' ? 'BROWSER_TASK_CANCELED' : errorCode;
     if (current.status !== 'running' && current.status !== 'queued') {

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   makeObjectKey,
+  sidebarBrowserEnabled,
   RuntimeOperationSnapshotSchema,
   isTerminalRuntimeOperationStatus,
   BrowserCommandSchema,
@@ -540,11 +541,19 @@ export function startBrowserWorkspaceController(
   }
   const closed = (async () => {
     let physicallyClosed = false;
+    let launchStarted = false;
+    let launchClosed = false;
     let terminalReason = 'BROWSER_CONTROL_CLOSED';
     try {
       driver = await (options.driver ?? startBrowserControlDriver)({
         profileId: initial.profile_id,
         profile: initial.profile,
+        onStarting: () => {
+          launchStarted = true;
+        },
+        onClosed: () => {
+          launchClosed = true;
+        },
         assertCurrent: async () => {
           await assertCurrent();
         },
@@ -624,7 +633,9 @@ export function startBrowserWorkspaceController(
             throw Error('BROWSER_STOP_UNCONFIRMED');
           }),
         ]);
-        physicallyClosed = !!driver;
+        physicallyClosed =
+          !!driver ||
+          (sidebarBrowserEnabled() && (!launchStarted || launchClosed));
       } catch {
         /* Do not acknowledge stop unless physical close succeeded. */
       }

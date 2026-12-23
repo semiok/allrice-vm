@@ -56,7 +56,10 @@ import {
   hasBrowserAccountSlot,
   tryBrowserAccountLock,
 } from './browser-capacity.ts';
-import { stageDEntryTaskWake } from './d-entry-task-queue/wakeups.ts';
+import {
+  dEntryTaskWakeChannel,
+  stageDEntryTaskWake,
+} from './d-entry-task-queue/wakeups.ts';
 import { saveSidebarBrowserLogin } from './sidebar-browser-login.ts';
 import { prepareTenantCloudGrants } from './employees/development-cloud-grants.ts';
 import { ensureRuntimeOperationRoot } from './runtime-ledger/root-service.ts';
@@ -1528,53 +1531,79 @@ export function finishDEntryBrowserRun(
   });
 }
 
-/** A same-node physical stop proof only releases the original expired lease.
- * The native tool result remains unknown when no original receipt survived. */
-export function recordRecoveredDEntryBrowserStop(
-  proof: {
-    workspaceId: string;
-    workerId: string;
-    operationId: string;
-    organizationId: string;
-    tenantWorkspaceId: string;
-    rootRunId: string;
-    leaseDigest: string;
-  },
+type RecoveredBrowserStop = {
+  workspaceId: string;
+  workerId: string;
+  operationId: string;
+  organizationId: string;
+  tenantWorkspaceId: string;
+  rootRunId: string;
+  leaseDigest: string;
+};
+
+/** Same-node stop proofs release only their original expired leases. The
+ * native result remains unknown when its original receipt did not survive. */
+export async function recordRecoveredDEntryBrowserStops(
+  proofs: RecoveredBrowserStop[],
   db: Database = getDatabase(),
 ) {
-  return db.begin(async (tx) => {
+  if (!proofs.length) return [];
+  const accepted = await db.begin(async (tx) => {
     await tx`set local lock_timeout='250ms'`;
-    const [root] = await tx`select root_run_id from allrice_runtime_roots
-      where root_run_id=${proof.rootRunId} and organization_id=${proof.organizationId}
-        and workspace_id=${proof.tenantWorkspaceId} for update`;
-    if (!root) return false;
-    const [attempt] = await tx<{ live: boolean }[]>`select
-      coalesce(o.lease_expires_at>clock_timestamp() and o.snapshot->>'status' in ('dispatched','running','cancel_requested'),false) live
-      from allrice_runtime_operations o where o.id=${proof.operationId} and o.root_run_id=${proof.rootRunId}
-        and o.organization_id=${proof.organizationId} and o.workspace_id=${proof.tenantWorkspaceId}
-        and o.lease_token_hash=${proof.leaseDigest} for update`;
-    if (!attempt || attempt.live) return false;
-    const [workspace] = await tx<
-      { stopped_at: Date | null; task_id: string; owner_id: string }[]
-    >`
-      select w.stopped_at,w.task_id,w.owner_id from allrice_browser_workspaces w
-      join allrice_browser_operation_inputs i on i.browser_workspace_id=w.id and i.operation_id=${proof.operationId}
-      where w.id=${proof.workspaceId} and w.worker_id=${proof.workerId} and w.organization_id=${proof.organizationId}
-        and w.workspace_id=${proof.tenantWorkspaceId} and w.run_id=${proof.rootRunId}
-        and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
-        and w.execution_context->>'operationId'=${proof.operationId}
-        and encode(sha256(convert_to(i.lease_token,'UTF8')),'hex')=${proof.leaseDigest}
-      for update of w`;
-    if (!workspace) return false;
-    if (workspace.stopped_at) return true;
-    await tx`update allrice_browser_workspaces set state='closed',desired_control='closed',
-      observation=null,control_fence=control_fence+1,stopped_at=clock_timestamp() where id=${proof.workspaceId}`;
-    await tx`update allrice_managed_browser_tasks set status='canceled',completed_at=clock_timestamp()
-      where id=${workspace.task_id} and status in ('queued','running')`;
-    await stageDEntryTaskWake(tx, {
-      personId: workspace.owner_id,
-      kind: 'settled',
-    });
-    return true;
+    // Materialize the ordered roots and operations before locking the next
+    // relation. A busy root can wait for the next sweep without losing proof.
+    return tx<{ id: string }[]>`
+      with proof as materialized (
+        select * from jsonb_to_recordset(${tx.json(proofs)}) as p(
+          "workspaceId" uuid, "workerId" uuid, "operationId" uuid,
+          "organizationId" uuid, "tenantWorkspaceId" uuid,
+          "rootRunId" uuid, "leaseDigest" text
+        )
+      ), roots as materialized (
+        select r.root_run_id from allrice_runtime_roots r
+        where exists (select 1 from proof p where r.root_run_id=p."rootRunId"
+          and r.organization_id=p."organizationId" and r.workspace_id=p."tenantWorkspaceId")
+        order by r.root_run_id for update of r skip locked
+      ), attempts as materialized (
+        select o.id from allrice_runtime_operations o
+        where o.root_run_id=any(array(select root_run_id from roots))
+          and exists (select 1 from proof p where o.id=p."operationId"
+            and o.root_run_id=p."rootRunId" and o.organization_id=p."organizationId"
+            and o.workspace_id=p."tenantWorkspaceId" and o.lease_token_hash=p."leaseDigest")
+          and not coalesce(o.lease_expires_at>clock_timestamp()
+            and o.snapshot->>'status' in ('dispatched','running','cancel_requested'),false)
+        order by o.id for update of o skip locked
+      ), owned as materialized (
+        select w.id,w.stopped_at from proof p
+        join allrice_browser_workspaces w on w.id=p."workspaceId" and w.worker_id=p."workerId"
+          and w.organization_id=p."organizationId" and w.workspace_id=p."tenantWorkspaceId"
+          and w.run_id=p."rootRunId"
+        join allrice_browser_operation_inputs i on i.browser_workspace_id=w.id and i.operation_id=p."operationId"
+        where i.operation_id=any(array(select id from attempts))
+          and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
+          and w.execution_context->>'operationId'=p."operationId"::text
+          and encode(sha256(convert_to(i.lease_token,'UTF8')),'hex')=p."leaseDigest"
+        order by w.id for update of w skip locked
+      ), retired as (
+        update allrice_browser_workspaces w set state='closed',desired_control='closed',
+          observation=null,control_fence=control_fence+1,stopped_at=clock_timestamp()
+        where w.id=any(array(select id from owned where stopped_at is null))
+        returning w.task_id,w.owner_id
+      ), tasks as materialized (
+        select t.id from allrice_managed_browser_tasks t
+        where t.id=any(array(select task_id from retired)) and t.status in ('queued','running')
+        order by t.id for update of t nowait
+      ), settled as (
+        update allrice_managed_browser_tasks t set status='canceled',completed_at=clock_timestamp()
+        where t.id=any(array(select id from tasks))
+        returning t.id
+      ), wake as materialized (
+        select pg_notify(${dEntryTaskWakeChannel},jsonb_build_object('personId',owner_id,'kind','settled')::text)
+        from (select distinct owner_id from retired) affected
+      )
+      select owned.id from owned
+      cross join (select count(*) from wake) notified
+      order by owned.id`;
   });
+  return accepted.map(({ id }) => id);
 }

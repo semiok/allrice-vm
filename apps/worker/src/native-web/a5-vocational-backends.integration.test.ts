@@ -79,6 +79,7 @@ import {
   recordDEntryBusinessRunOrigin,
   readArtifactBrowserVerification,
   readDEntrySidebarBrowser,
+  recordRecoveredDEntryBrowserStops,
   reserveDEntryBrowserRun,
   readDEntryRunInputFile,
   readDEntryVocationalDocumentFile,
@@ -3057,8 +3058,61 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 return stopped?.stopped_at;
               })
               .toBeInstanceOf(Date);
+
+            // The browsers have exited. Model a lost stop write for both
+            // attempts, then keep one root locked during the recovery sweep.
+            const proofs = await db<
+              Parameters<typeof recordRecoveredDEntryBrowserStops>[0]
+            >`select w.id as "workspaceId",w.worker_id as "workerId",o.id as "operationId",
+                w.organization_id as "organizationId",w.workspace_id as "tenantWorkspaceId",
+                o.root_run_id as "rootRunId",o.lease_token_hash as "leaseDigest"
+              from allrice_browser_workspaces w
+              join allrice_runtime_operations o on o.id=(w.execution_context->>'operationId')::uuid
+              where w.run_id in (${runId},${secondRunId}) order by w.id`;
+            expect(proofs).toHaveLength(2);
+            const [held, free] = proofs;
+            const original = await db<{ id: string; control_fence: number }[]>`
+              select id,control_fence from allrice_browser_workspaces
+              where id in (${held!.workspaceId},${free!.workspaceId}) order by id`;
+            await db.begin(async (tx) => {
+              await tx`update allrice_browser_workspaces set state='unknown',stopped_at=null
+                where id in (${held!.workspaceId},${free!.workspaceId})`;
+              await tx`update allrice_managed_browser_tasks t set status='running',completed_at=null
+                from allrice_browser_workspaces w where t.id=w.task_id
+                  and w.id in (${held!.workspaceId},${free!.workspaceId})`;
+            });
+            const locked = deferred();
+            const unlock = deferred();
+            const hold = db.begin(async (tx) => {
+              await tx`select root_run_id from allrice_runtime_roots where root_run_id=${held!.rootRunId} for update`;
+              locked.resolve();
+              await unlock.promise;
+            });
+            try {
+              await locked.promise;
+              await expect(
+                recordRecoveredDEntryBrowserStops(proofs, db),
+              ).resolves.toEqual([free!.workspaceId]);
+            } finally {
+              unlock.resolve();
+              await hold;
+            }
+            await expect(
+              recordRecoveredDEntryBrowserStops(proofs, db),
+            ).resolves.toEqual(proofs.map(({ workspaceId }) => workspaceId));
+            expect(
+              await db`select w.id,w.control_fence,t.status from allrice_browser_workspaces w
+              join allrice_managed_browser_tasks t on t.id=w.task_id
+              where w.id in (${held!.workspaceId},${free!.workspaceId}) order by w.id`,
+            ).toEqual(
+              original.map(({ id, control_fence }) => ({
+                id,
+                control_fence: control_fence + 1,
+                status: 'canceled',
+              })),
+            );
           } finally {
-            gateway.close();
+            await gateway.close();
             if (server.listening)
               await new Promise<void>((resolve, reject) =>
                 server.close((error) => (error ? reject(error) : resolve())),

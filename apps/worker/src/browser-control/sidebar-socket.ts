@@ -98,16 +98,27 @@ export function sidebarFrameSender(
 
 export function createSidebarBrowserWorkerSocket() {
   const sockets = new Set<() => void>();
+  const pending = new Set<Promise<void>>();
   const wss = new WebSocketServer({
     noServer: true,
     perMessageDeflate: false,
     maxPayload: sidebarBrowserPayloadBytes,
   });
-  let closing = false;
+  let closing: Promise<void> | undefined;
+  function track(operation: Promise<void>) {
+    pending.add(operation);
+    const remove = () => pending.delete(operation);
+    void operation.then(remove, remove);
+    return operation;
+  }
   return {
     matches: (req: IncomingMessage) =>
       req.url?.split('?')[0] === sidebarBrowserWorkerPath,
     async upgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
+      if (closing) {
+        socket.destroy();
+        return;
+      }
       const controller = new AbortController();
       const signal = controller.signal;
       let peer: WebSocket | undefined;
@@ -130,9 +141,10 @@ export function createSidebarBrowserWorkerSocket() {
       socket.once('close', close);
       sockets.add(close);
       const deadline = setTimeout(close, 8000).unref();
+      const accept = Promise.withResolvers<void>();
+      void track(accept.promise);
       try {
         if (
-          closing ||
           !sidebarBrowserEnabled() ||
           req.method !== 'GET' ||
           req.headers.upgrade?.toLowerCase() !== 'websocket' ||
@@ -146,17 +158,20 @@ export function createSidebarBrowserWorkerSocket() {
           organizationId: target.organizationId,
           workspaceId: target.workspaceId,
         });
+        signal.throwIfAborted();
         if (!context) throw Error();
         const identity = await requireDEntryNativeIdentity(context, {
           workspaceId: target.workspaceId,
           threadId: target.threadId,
           employeeInstanceId: target.employeeInstanceId,
         });
+        signal.throwIfAborted();
         const authorized = await readDEntrySidebarBrowser(
           identity,
           context.sessionId,
           target,
         );
+        signal.throwIfAborted();
         if (!authorized) throw Error();
         const owner = currentSidebarBrowserOwner(
           identity,
@@ -180,13 +195,17 @@ export function createSidebarBrowserWorkerSocket() {
             checkVm() {
               const check = ++generation;
               suspended = true;
-              void owner.check().then(() => {
-                if (generation === check && !signal.aborted) suspended = false;
-              }, close);
+              void track(
+                owner.check().then(() => {
+                  if (generation === check && !signal.aborted)
+                    suspended = false;
+                }, close),
+              );
             },
           },
         );
         unwatch = watched.close;
+        if (signal.aborted) unwatch();
         await watched.throughCommit(signal);
         if (!owner.canView(target.fence)) throw Error();
         signal.throwIfAborted();
@@ -222,7 +241,7 @@ export function createSidebarBrowserWorkerSocket() {
             return;
           }
           busy = true;
-          void (async () => {
+          const handling = (async () => {
             const message = sidebarBrowserMessage.parse(
               JSON.parse(data.toString()),
             );
@@ -284,17 +303,24 @@ export function createSidebarBrowserWorkerSocket() {
             .finally(() => {
               busy = false;
             });
+          void track(handling);
         });
       } catch {
         close();
       } finally {
         clearTimeout(deadline);
+        accept.resolve();
       }
     },
     close() {
-      closing = true;
+      if (closing) return closing;
       for (const stop of sockets) stop();
-      wss.close();
+      return (closing = Promise.allSettled([...pending]).then(
+        () =>
+          new Promise<void>((resolve, reject) =>
+            wss.close((error) => (error ? reject(error) : resolve())),
+          ),
+      ));
     },
   };
 }
