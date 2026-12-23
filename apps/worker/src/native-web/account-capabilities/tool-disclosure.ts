@@ -94,11 +94,14 @@ function readDeniedHistory(
 ): DeniedHistory {
   // Live snapshots are fresh arrays. The Session instance separates
   // generations that reuse the same id and cursor.
-  const key = session
-    ? ((Reflect.get(session, cordisOriginal) as Session | undefined) ?? session)
-    : events;
+  const key = !Object.isFrozen(events)
+    ? undefined
+    : session
+      ? ((Reflect.get(session, cordisOriginal) as Session | undefined) ??
+        session)
+      : events;
   const seq = session?.seq ?? events.length;
-  const cached = denialSnapshots.get(key);
+  const cached = key && denialSnapshots.get(key);
   if (cached?.seq === seq && cached.legacyDenial === legacyDenial)
     return cached.history;
   const history: DeniedHistory = {
@@ -232,7 +235,7 @@ function readDeniedHistory(
         break;
     }
   }
-  denialSnapshots.set(key, { seq, legacyDenial, history });
+  if (key) denialSnapshots.set(key, { seq, legacyDenial, history });
   return history;
 }
 
@@ -350,6 +353,7 @@ export function readAccountToolDisclosure(
   session?: Session,
   policy?: AccountHistorySourcePolicy,
 ): AccountToolDisclosure {
+  const userInput = readHistoryUserInputs(events);
   const continuation = policy?.continuation === true;
   const deniedCalls =
     teamReturnDenial === undefined
@@ -635,8 +639,12 @@ export function readAccountToolDisclosure(
         break;
       case 'user/message': {
         const { id, source } = event.data;
-        const inputKind: string = source.kind;
-        if (isNativeScheduleChangeNotice(event.data)) break;
+        const {
+          kind: inputKind,
+          scheduleChange,
+          files,
+        } = userInput(event.data);
+        if (scheduleChange) break;
         if (brandMedia?.protectedInput?.(event.data)) {
           unprovenBrandData = true;
           afterRestrictedCall = true;
@@ -649,11 +657,7 @@ export function readAccountToolDisclosure(
           (!hasUnprovenFileInput || kind === 'goal') &&
           (inputKind === 'user' || inputKind === 'schedule')
         ) {
-          const inputs = fileInputs(
-            event.data.content,
-            inputKind === 'schedule',
-            kind === 'brand-media',
-          );
+          const inputs = files(kind === 'brand-media');
           if (inputs) {
             if (!hasUnprovenFileInput) {
               for (const pin of inputs)
@@ -1221,6 +1225,59 @@ export function fileInputs(
     }
   }
   return sources;
+}
+
+const historyUserInputs = new WeakMap<
+  readonly SessionEvent[],
+  WeakMap<UserMessage, ReturnType<typeof classifyHistoryUserInput>>
+>();
+
+function classifyHistoryUserInput(message: UserMessage, immutable = false) {
+  const kind: string = message.source.kind;
+  const scheduled = kind === 'schedule';
+  let mixed: boolean | undefined;
+  let parsed: readonly BrandMediaHistoryProof[] | null | undefined;
+  return {
+    kind,
+    scheduleChange: isNativeScheduleChangeNotice(message),
+    files(allowMixedAttachments: boolean) {
+      if (
+        !scheduled &&
+        !allowMixedAttachments &&
+        (mixed ??= message.content.some((block) => block.type !== 'text'))
+      )
+        return;
+      if (parsed === undefined) {
+        const files = fileInputs(message.content, scheduled, true);
+        if (files && immutable) {
+          for (const pin of files) Object.freeze(pin);
+          Object.freeze(files);
+        }
+        parsed = files ?? null;
+      }
+      return parsed ?? undefined;
+    },
+  };
+}
+
+export function readHistoryUserInputs(events: readonly SessionEvent[]) {
+  // Native snapshots are deeply immutable. The inspection API also supplies
+  // mutable copies, which must classify the current input on each call.
+  if (!Object.isFrozen(events)) return classifyHistoryUserInput;
+  let inputs = historyUserInputs.get(events);
+  if (!inputs) {
+    inputs = new WeakMap();
+    historyUserInputs.set(events, inputs);
+  }
+  const snapshotInputs = inputs;
+  return (message: UserMessage) => {
+    let input = snapshotInputs.get(message);
+    if (!input) {
+      input = classifyHistoryUserInput(message, true);
+      snapshotInputs.set(message, input);
+    }
+    return input;
+  };
 }
 
 export function readBrandMediaHistoryProof(

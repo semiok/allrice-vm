@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import {
   encodeEmployeeFileMention,
   encodeReferenceShortId,
+  type DEntryModelDisclosureProof,
 } from '@allrice/contracts';
+import { Context } from '@deepseek-ai/cordis';
 import { CompactionId } from '@deepseek-ai/dsh-compaction';
 import {
   createAssistantMessage,
@@ -12,18 +14,34 @@ import {
   type GenerateOptions,
   type ImageBlock,
 } from '@deepseek-ai/dsh-llm';
-import { SessionId } from '@deepseek-ai/dsh-session';
+import { SessionId, type SessionSeq } from '@deepseek-ai/dsh-session';
+import SessionProjections from '@deepseek-ai/dsh-session-projection';
+import SessionStore, {
+  appendPluginRecord,
+  pluginRecordOf,
+} from '@deepseek-ai/dsh-session-store';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
-import { expect, it, vi } from 'vitest';
-import { projectOfflineAccountHistory } from './history-projection.js';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import { z } from 'zod';
+import {
+  createDetachedFixtureSession,
+  createFixtureSession,
+} from '../../../test/native-session.fixture.js';
+import { historicalBrandReader } from './brand-media-wire.js';
+import {
+  hasRecordedBrandHistory,
+  projectOfflineAccountHistory,
+} from './history-projection.js';
 import { emptyMemoryDigest } from './memory-frames.js';
+import { installModelDisclosureHistory } from './model-disclosure.js';
 import { accountDisclosurePolicy, accountHistoryRecord } from './turn-facts.js';
 import {
   brandMediaCompactionPolicy,
   brandMediaHistoryLimit,
   projectedBrandRequests,
   readAccountToolDisclosure,
+  readHistoryUserInputs,
 } from './tool-disclosure.js';
 
 it.each([
@@ -593,4 +611,251 @@ it('preserves successive personal memory checkpoints when a later turn cites mat
   append('user/message', material);
   const continued = [...retained, material];
   expect((await project(continued)).request.messages).toEqual(continued);
+});
+
+it('shares immutable input parsing while keeping the Goal attachment rule and mutable inspections distinct', async () => {
+  const session = await createDetachedFixtureSession(SessionId(randomUUID()));
+  const url =
+    'https://example.invalid/r/' + encodeReferenceShortId(randomUUID());
+  session.append(
+    'user/message',
+    createUserMessage({
+      source: { kind: 'user' },
+      content: [
+        { type: 'text', text: url },
+        {
+          type: 'image',
+          attachment: {
+            attachmentId:
+              'mixed-fixture' as ImageBlock['attachment']['attachmentId'],
+            mediaType: 'image/png',
+            bytes: 1,
+            width: 1,
+            height: 1,
+          },
+        },
+      ],
+    }),
+    { surfaceOp: 'append' },
+  );
+  const frozen = session.snapshotEvents();
+  const input = frozen[0];
+  if (input?.type !== 'user/message') throw Error('Missing native input');
+  expect(Object.isFrozen(frozen)).toBe(true);
+  const first = readHistoryUserInputs(frozen)(input.data);
+  expect(first.files(false)).toBeUndefined();
+  const pins = first.files(true);
+  expect(pins).toEqual([{ kind: 'link', url }]);
+  expect(readHistoryUserInputs(frozen)(input.data).files(true)).toBe(pins);
+  expect(first.files(false)).toBeUndefined();
+
+  const copied = structuredClone(frozen) as SessionEvent[];
+  const changed = copied[0];
+  if (changed?.type !== 'user/message') throw Error('Missing copied input');
+  expect(readHistoryUserInputs(copied)(changed.data).files(true)).toEqual(pins);
+  const block = changed.data.content[0];
+  if (block?.type !== 'text') throw Error('Missing copied text');
+  block.text = 'Ordinary input';
+  expect(readHistoryUserInputs(copied)(changed.data).files(true)).toEqual([]);
+  expect(hasRecordedBrandHistory(copied)).toBe(false);
+  copied[0] = session.append('tool/call', {
+    turn: 1,
+    step: 1,
+    name: historicalBrandReader,
+    callId: ToolCallId('brand-reader'),
+    arguments: '{}',
+  });
+  expect(hasRecordedBrandHistory(copied)).toBe(true);
+  expect(hasRecordedBrandHistory(frozen)).toBe(false);
+});
+
+async function disclosureJournal() {
+  const ctx = new Context();
+  onTestFinished(() => ctx.fiber.dispose());
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(SessionProjections).await();
+  const session = await createFixtureSession(ctx, SessionId(randomUUID()));
+  const history = installModelDisclosureHistory(ctx, z, {
+    appendPluginRecord,
+    pluginRecordOf,
+  });
+  const read = (frame: unknown) =>
+    history.read(session.id, frame, new AbortController().signal);
+  return { session, read };
+}
+
+it('keeps the ordered browser proof bytes on overlapping multi-turn sources', async () => {
+  const { session, read } = await disclosureJournal();
+  const epoch = randomUUID();
+  const subject = randomUUID();
+  const anotherSubject = randomUUID();
+  const report = { runId: randomUUID(), memberIds: [subject] };
+  const otherReport = { runId: randomUUID(), memberIds: [anotherSubject] };
+  const firstFile = randomUUID();
+  const secondFile = randomUUID();
+  const a = { kind: 'link' as const, url: 'https://example.invalid/r/a' };
+  const b = { kind: 'link' as const, url: 'https://example.invalid/r/b' };
+  const brand = {
+    rootNativeSessionId: session.id,
+    grant: 'sha256:' + 'a'.repeat(64),
+  };
+  const one = { kind: 'quote' as const, encoded: 'one' };
+  const two = { kind: 'quote' as const, encoded: 'two' };
+  let turn = 0;
+  function stepResult(
+    proof?: DEntryModelDisclosureProof,
+    sourceEventSeqs?: SessionSeq[],
+  ) {
+    turn++;
+    session.append('turn/start', { turn });
+    const start = session.append('step/start', { turn, step: 1 });
+    if (proof)
+      appendPluginRecord(session, 'plugin:allrice/model-disclosure', {
+        kind: 'assistant',
+        anchor: start.seq,
+        proof,
+      });
+    const callId = ToolCallId('lookup-' + turn);
+    session.append(
+      'assistant/message',
+      {
+        turn,
+        step: 1,
+        stream: [],
+        message: createAssistantMessage({
+          source: { model: 'local', provider: 'fixture' },
+          content: [
+            { type: 'tool-call', name: 'lookup', id: callId, arguments: '{}' },
+          ],
+        }),
+      },
+      { surfaceOp: 'append' },
+    );
+    session.append('tool/call', {
+      turn,
+      step: 1,
+      callId,
+      name: 'lookup',
+      arguments: '{}',
+    });
+    const result = session.append(
+      'tool/result',
+      {
+        turn,
+        step: 1,
+        message: createToolResultMessage({
+          callId,
+          content: [{ type: 'text', text: 'Retained result' }],
+          isError: false,
+        }),
+      },
+      { surfaceOp: 'append', sourceEventSeqs },
+    );
+    session.append('step/end', { turn, step: 1 });
+    session.append('turn/end', { turn, reason: { kind: 'completed' } });
+    return result;
+  }
+  const first = stepResult({
+    teamGrantEpoch: epoch,
+    teamHistorySubjects: [subject, subject],
+    teamHistoryReturns: [report],
+    returnFileProofIds: [firstFile],
+    materialHistory: [a, a],
+    brandMedia: { ...brand, sources: [one] },
+  });
+  const second = stepResult(
+    {
+      teamGrantEpoch: epoch,
+      teamHistorySubjects: [anotherSubject, subject],
+      teamHistoryReturns: [otherReport, report],
+      returnFileProofIds: [secondFile, firstFile],
+      materialHistory: [b, a],
+      brandMedia: { ...brand, sources: [two, one] },
+    },
+    [first.seq],
+  );
+  const overlap = stepResult(undefined, [second.seq, first.seq]);
+  const conflict = stepResult({ teamGrantEpoch: randomUUID() }, [overlap.seq]);
+  const tooMany = stepResult(
+    {
+      materialHistory: Array.from({ length: 256 }, (_, i) => ({
+        kind: 'link',
+        url: 'https://example.invalid/over-limit/' + i,
+      })),
+    },
+    [overlap.seq],
+  );
+  const inheritedConflict = stepResult(undefined, [second.seq, conflict.seq]);
+  const shown = [first, second, overlap, conflict, tooMany, inheritedConflict];
+  const frame = {
+    type: 'snapshot',
+    cursor: session.seq - 1,
+    records: shown.map((event) => ({ event })),
+  };
+  const expected = {
+    sourceNativeSessionId: session.id,
+    proofs: [
+      {
+        teamGrantEpoch: epoch,
+        teamHistorySubjects: [subject],
+        teamHistoryReturns: [report],
+        returnFileProofIds: [firstFile],
+        materialHistory: [a],
+        brandMedia: { ...brand, sources: [one] },
+      },
+      {
+        teamGrantEpoch: epoch,
+        teamHistorySubjects: [subject, anotherSubject],
+        teamHistoryReturns: [report, otherReport],
+        returnFileProofIds: [firstFile, secondFile],
+        materialHistory: [a, b],
+        brandMedia: { ...brand, sources: [one, two] },
+      },
+      { unconfirmed: true },
+    ],
+    records: shown.map(({ seq }, i) => [seq, [0, 1, 1, 2, 2, 2][i]]),
+  };
+  expect(JSON.stringify(await read(frame))).toBe(JSON.stringify(expected));
+  expect(JSON.stringify(await read(frame))).toBe(JSON.stringify(expected));
+});
+
+it('reconstructs an old native page before its later relay proof even after reading the full index', async () => {
+  const { session, read } = await disclosureJournal();
+  const message = createUserMessage({
+    source: {
+      kind: 'agent-message',
+      form: 'relay',
+      senderSessionId: SessionId('sending-session'),
+    },
+    content: [{ type: 'text', text: 'A retained relay' }],
+  });
+  const splice = session.append('agent/inbox/spliced', {
+    target: 'next-turn',
+    start: 0,
+    removedCount: 0,
+    inserted: [message],
+  });
+  const page = {
+    cursor: splice.seq,
+    hasMore: false,
+    records: session.snapshotEvents().map((event) => ({ event })),
+  };
+  const original = await read(page);
+  expect(original?.proofs).toEqual([{ unconfirmed: true }]);
+  const file = randomUUID();
+  appendPluginRecord(session, accountHistoryRecord, {
+    phase: 'relay',
+    anchor: splice.seq,
+    messageId: message.id,
+    claims: { subagentEpoch: randomUUID() },
+    modelDisclosure: { returnFileProofIds: [file] },
+  });
+  const latest = await read({
+    ...page,
+    cursor: session.seq - 1,
+    records: session.snapshotEvents().map((event) => ({ event })),
+  });
+  expect(latest?.proofs[0]?.returnFileProofIds).toEqual([file]);
+  expect(JSON.stringify(await read(page))).toBe(JSON.stringify(original));
+  expect(JSON.stringify(await read(page))).toBe(JSON.stringify(original));
 });
