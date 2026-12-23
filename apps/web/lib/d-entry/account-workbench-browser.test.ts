@@ -5737,7 +5737,13 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       );
       expect(await oldHistory).toMatchObject({ name: 'AbortError' });
       expect(historySignal?.aborted).toBe(true);
-      expect(requests).toEqual(['warm', 'before-edit', 'history', 'edit', 'fresh']);
+      expect(requests).toEqual([
+        'warm',
+        'before-edit',
+        'history',
+        'edit',
+        'fresh',
+      ]);
     } finally {
       stopManager();
     }

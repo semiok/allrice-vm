@@ -5268,10 +5268,7 @@ export function createAccountWorkbenchBrowser(
             'rpc',
             team ? { ...fields, teamThreadId: team.threadId } : fields,
             team
-              ? AbortSignal.any([
-                  team.signal,
-                  ...(caller ? [caller] : []),
-                ])
+              ? AbortSignal.any([team.signal, ...(caller ? [caller] : [])])
               : caller,
           );
         if (
@@ -5322,7 +5319,7 @@ export function createAccountWorkbenchBrowser(
             : dispatch(
                 grant && init.signal
                   ? AbortSignal.any([grant, init.signal])
-                  : grant ?? init.signal,
+                  : (grant ?? init.signal),
               );
           return trackRpc(
             operation
