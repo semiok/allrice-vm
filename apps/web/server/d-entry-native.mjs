@@ -1,13 +1,7 @@
 /* global AbortController, clearInterval, fetch, setInterval */
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
-import {
-  createHash,
-  createHmac,
-  hkdfSync,
-  randomBytes,
-  randomUUID,
-} from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { addAbortListener, EventEmitter, on, once } from 'node:events';
 import { URL, URLSearchParams } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -450,15 +444,8 @@ export function createDEntryNativeGateway({
     (probe === fetch || connect === connectWorkerSocket
       ? publishDEntryAccountOutput
       : undefined);
-  // Both services can use the deployment's portal secret when it is
-  // already shared. Derive a separate key for the Web publication protocol.
-  const portalSecret = process.env.ALLRICE_PORTAL_SESSION_SECRET;
-  const webPublicationKey =
-    portalSecret && portalSecret.trim().length >= 32
-      ? Buffer.from(
-          hkdfSync('sha256', portalSecret, '', webPublicationHeader, 32),
-        )
-      : undefined;
+  const webPublicationSecret =
+    process.env.ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET?.trim();
   const wss = new WebSocketServer({ noServer: true });
   const work = createPendingWork(),
     owners = new Map();
@@ -687,9 +674,10 @@ export function createDEntryNativeGateway({
           // publication gate. The browser's upgrade headers never supply this.
           const webPublicationSignature =
             publicationPeer &&
-            webPublicationKey &&
+            webPublicationSecret &&
+            webPublicationSecret.length >= 32 &&
             ['127.0.0.1', '[::1]'].includes(target.hostname)
-              ? createHmac('sha256', webPublicationKey)
+              ? createHmac('sha256', webPublicationSecret)
                   .update(
                     JSON.stringify([
                       webPublicationHeader,

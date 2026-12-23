@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto';
 import { appendFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { isAbsolute } from 'node:path';
-import { replaceObservation } from './trace-probe.mjs';
+import {
+  configureFixtureWebPublication,
+  replaceObservation,
+} from './trace-probe.mjs';
 
 const symbol = Symbol.for('allrice.bench-42.web-publication');
 const use = "globalThis[Symbol.for('allrice.bench-42.web-publication')]";
@@ -53,6 +56,7 @@ export function webPublicationSource(source) {
 const journal = process.env.ALLRICE_BENCH_PUBLICATION_LOG;
 if (journal) {
   if (!isAbsolute(journal)) throw Error('BENCH_WEB_TRACE_PATH');
+  configureFixtureWebPublication(process.env);
   let writes = Promise.resolve();
   let failed = false;
   globalThis[symbol] = (phase, claim) => {

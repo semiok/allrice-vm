@@ -1,7 +1,7 @@
 /* global Response */
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
-import { createHmac, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, get as httpGet } from 'node:http';
 import { EventEmitter, once } from 'node:events';
 import { URLSearchParams } from 'node:url';
@@ -430,7 +430,7 @@ it('filters the buffered native HTTP history at the last synchronous write', asy
 
 it('filters a claimed follow snapshot using the final browser WebSocket verdict', async () => {
   const secret = randomBytes(32).toString('hex');
-  vi.stubEnv('ALLRICE_PORTAL_SESSION_SECRET', secret);
+  vi.stubEnv('ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET', secret);
   const serviceHeader = 'x-allrice-account-web-publication-v1';
   const f = await fixture();
   const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
@@ -469,10 +469,7 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
   const publicationPeer = request.headers[accountPublicationPeerHeader];
   expect(publicationPeer).toBeDefined();
   expect(request.headers[serviceHeader]).toBe(
-    createHmac(
-      'sha256',
-      Buffer.from(hkdfSync('sha256', secret, '', serviceHeader, 32)),
-    )
+    createHmac('sha256', secret)
       .update(
         JSON.stringify([
           serviceHeader,

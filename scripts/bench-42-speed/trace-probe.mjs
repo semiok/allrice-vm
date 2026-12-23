@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { subscribe } from 'node:diagnostics_channel';
 import { appendFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
@@ -2614,9 +2614,33 @@ const referencePaths = new Set([
   '/v1/reference/session-title',
 ]);
 
+export function configureFixtureWebPublication(env) {
+  const runId = /^qa-bench-maintenance-([a-f0-9]{32})@example\.invalid$/u.exec(
+    env.ALLRICE_PLATFORM_ADMIN_EMAILS ?? '',
+  )?.[1];
+  const seed = env.ALLRICE_PORTAL_SESSION_SECRET;
+  if (
+    env.ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET !== undefined ||
+    !runId ||
+    !/^\/(?:private\/)?tmp\/ar42\.[a-zA-Z0-9]+\/allrice-wire\.json$/u.test(
+      env.ALLRICE_BENCH_WIRE ?? '',
+    ) ||
+    !seed ||
+    !/^[a-f0-9]{64}$/u.test(seed)
+  )
+    return;
+
+  // The M1 fixture already creates a random portal key for this run and
+  // starts both services with it. Derive a separate key for this protocol.
+  env.ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET = createHmac('sha256', seed)
+    .update('allrice-bench-42-speed/web-publication/v1:' + runId)
+    .digest('hex');
+}
+
 export function installWorkerTrace({ checkout, runId, root, probe }) {
   if (!/^[a-f0-9]{32}$/u.test(runId) || !['heavy', 'light'].includes(probe))
     throw Error('BENCH_TRACE_CONFIGURATION');
+  configureFixtureWebPublication(process.env);
   const writer = createTraceWriter({ root, runId, wire: true });
   const clock = new AsyncLocalStorage();
   const logical = logicalReadScopes(clock);

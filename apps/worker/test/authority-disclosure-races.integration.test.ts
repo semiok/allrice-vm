@@ -687,7 +687,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     vi.stubEnv('DATABASE_URL', databaseUrl);
     vi.stubEnv('ALLRICE_STORAGE_ROOT', fixture.storageRoot);
     vi.stubEnv(
-      'ALLRICE_PORTAL_SESSION_SECRET',
+      'ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET',
       randomBytes(32).toString('hex'),
     );
     const databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);

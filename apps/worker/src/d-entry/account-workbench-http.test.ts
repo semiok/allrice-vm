@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHmac, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -2992,7 +2992,7 @@ it.each(['session/events', 'session/attachment'] as const)(
 
 it('binds follow pins to their streams and isolates source denial, failed claims and expired holds', async () => {
   const secret = randomBytes(32).toString('hex');
-  vi.stubEnv('ALLRICE_PORTAL_SESSION_SECRET', secret);
+  vi.stubEnv('ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET', secret);
   onTestFinished(() => {
     vi.unstubAllEnvs();
   });
@@ -3099,10 +3099,7 @@ it('binds follow pins to their streams and isolates source denial, failed claims
   const port = (server.address() as AddressInfo).port;
   const path = '/internal/d-entry/account/mux?' + new URLSearchParams(f.scope);
   const header = 'x-allrice-account-web-publication-v1';
-  const signature = createHmac(
-    'sha256',
-    Buffer.from(hkdfSync('sha256', secret, '', header, 32)),
-  )
+  const signature = createHmac('sha256', secret)
     .update(JSON.stringify([header, path, peer, f.bearer.slice(7), null, null]))
     .digest('hex');
   const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, {

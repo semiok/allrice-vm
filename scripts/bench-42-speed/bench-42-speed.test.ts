@@ -72,6 +72,7 @@ import type { WireEvent } from './trace-report.ts';
 import {
   a4WriterSource,
   accountModelRetrySource,
+  configureFixtureWebPublication,
   firstWriteFailures,
   firstWriteSource,
   guestFollowFrameSource,
@@ -487,6 +488,35 @@ it('nails each planned step to one native occurrence, recipient, and first write
   expect(
     verify(guest, events, [...writes, { ...first.write, trace: 'orphan' }]),
   ).toMatchObject({ orphaned: true, ok: false });
+});
+
+it('provisions a shared publication key only for the isolated benchmark services', () => {
+  const runId = randomUUID().replaceAll('-', '');
+  const fixture: NodeJS.ProcessEnv = {
+    ALLRICE_BENCH_WIRE: '/private/tmp/ar42.Fixture/allrice-wire.json',
+    ALLRICE_PLATFORM_ADMIN_EMAILS:
+      'qa-bench-maintenance-' + runId + '@example.invalid',
+    ALLRICE_PORTAL_SESSION_SECRET: '14'.repeat(32),
+  };
+  const worker = { ...fixture };
+  const web = { ...fixture };
+  configureFixtureWebPublication(worker);
+  configureFixtureWebPublication(web);
+  const key = worker.ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET;
+  expect(key).toMatch(/^[a-f0-9]{64}$/u);
+  expect(key).toBe(web.ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET);
+  expect(key).not.toBe(fixture.ALLRICE_PORTAL_SESSION_SECRET);
+  const outsideFixture: NodeJS.ProcessEnv[] = [
+    { ...fixture, ALLRICE_BENCH_WIRE: undefined },
+    { ...fixture, ALLRICE_PLATFORM_ADMIN_EMAILS: 'operator@example.invalid' },
+  ];
+  for (const env of outsideFixture) {
+    configureFixtureWebPublication(env);
+    expect(env.ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET).toBeUndefined();
+  }
+  const optedOut = { ...fixture, ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET: '' };
+  configureFixtureWebPublication(optedOut);
+  expect(optedOut.ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET).toBe('');
 });
 
 it('uses the exact browser stream to time terminals received in a follow snapshot', () => {

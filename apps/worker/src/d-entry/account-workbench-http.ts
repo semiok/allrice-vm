@@ -3,7 +3,6 @@ import { AsyncResource } from 'node:async_hooks';
 import {
   createHash,
   createHmac,
-  hkdfSync,
   randomUUID,
   timingSafeEqual,
 } from 'node:crypto';
@@ -186,13 +185,14 @@ const webPublicationHeader = 'x-allrice-account-web-publication-v1';
 
 function verifyWebPublicationPeer(
   request: IncomingMessage,
-  key: Buffer | undefined,
+  secret: string | undefined,
   peer: string | undefined,
   token: string,
 ) {
   const signature = request.headers[webPublicationHeader];
   if (
-    !key ||
+    !secret ||
+    secret.length < 32 ||
     !peer ||
     typeof signature !== 'string' ||
     !/^[0-9a-f]{64}$/u.test(signature) ||
@@ -202,7 +202,7 @@ function verifyWebPublicationPeer(
   )
     return false;
 
-  const expected = createHmac('sha256', key)
+  const expected = createHmac('sha256', secret)
     .update(
       JSON.stringify([
         webPublicationHeader,
@@ -763,13 +763,8 @@ export function createDEntryAccountWorkbenchHandlers(
     dependencies.publishAccount ?? publishDEntryAccountOutput;
   const explainBrowserDenial =
     dependencies.explainBrowserDenial ?? explainDEntryAccountBrowserDenial;
-  const portalSecret = process.env.ALLRICE_PORTAL_SESSION_SECRET;
-  const webPublicationKey =
-    portalSecret && portalSecret.trim().length >= 32
-      ? Buffer.from(
-          hkdfSync('sha256', portalSecret, '', webPublicationHeader, 32),
-        )
-      : undefined;
+  const webPublicationSecret =
+    process.env.ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET?.trim();
   const closing = new AbortController();
   const service = AbortSignal.any([closing.signal, lifetime]);
   const pending = new Set<Promise<unknown>>();
@@ -2691,7 +2686,7 @@ export function createDEntryAccountWorkbenchHandlers(
       const token = dEntryBearer(request);
       const trustedWebPublication = verifyWebPublicationPeer(
         request,
-        webPublicationKey,
+        webPublicationSecret,
         publicationPeer,
         token,
       );
