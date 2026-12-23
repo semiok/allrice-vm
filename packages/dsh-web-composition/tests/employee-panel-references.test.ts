@@ -414,6 +414,34 @@ it('uses the captured native span and reselects the immutable authorized revisio
   ).rejects.toThrow('引用已失效');
 });
 
+it('serializes independent native chips with identical spaced filenames', async () => {
+  const f = fixture();
+  const fileName = '带空格的附件.txt  ';
+  const one = { ...f.request.reference, fileName };
+  const two = { ...one, revisionId: uid(34) };
+  expect(f.reference.insert({ ...f.request, reference: one })).toBe(true);
+  expect(f.reference.insert({ ...f.request, reference: two })).toBe(true);
+  const [[a], [b]] = f.insertReference.mock.calls as unknown as [
+    [{ ref: string }],
+    [{ ref: string }],
+  ];
+  expect(a.ref).not.toBe(b.ref);
+  f.fetch
+    .mockResolvedValueOnce(Response.json({ ...f.result, selection: one }))
+    .mockResolvedValueOnce(Response.json({ ...f.result, selection: two }));
+  const pins = await Promise.all(
+    [a, b].map(({ ref }) => f.codec.serialize(ref, f.lifetime.signal)),
+  );
+  expect(
+    pins.map((text) => JSON.parse(text.trim().slice('引用资料 '.length))),
+  ).toEqual(
+    [one, two].map(({ revisionId }) =>
+      expect.objectContaining({ revisionId, fileName }),
+    ),
+  );
+  f.cleanup.forEach((close) => close());
+});
+
 it('projects an exact prepared deliverable without retaining unrelated response fields', async () => {
   const f = fixture();
   expect(

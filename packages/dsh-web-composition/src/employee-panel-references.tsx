@@ -45,6 +45,26 @@ import type {
 } from './employee-panels-port';
 
 const source = 'allrice-panel-reference';
+export function restoredEmployeeFileReference(
+  sessionId: string,
+  target: MentionTarget,
+  documentId: string,
+) {
+  return {
+    source,
+    ref: JSON.stringify({
+      version: 2,
+      target,
+      sessionId,
+      documentId,
+      ownerEpoch: 1,
+    }),
+    appearance: 'file' as const,
+    label: target.fileName,
+    clipboardText: '@' + target.fileName,
+  };
+}
+
 const deliverableSource = 'allrice-deliverable-reference-search';
 const selectionPin = pin.extend({
   manifestDigest: ReferenceSelectionSchema.shape.digest.optional(),

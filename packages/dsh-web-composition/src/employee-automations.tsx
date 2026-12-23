@@ -716,7 +716,7 @@ export function bindEmployeeAutomationNavigation(
   scope: {
     current(): { workspaceId: string; accountId?: string } | undefined;
     subscribe(listener: () => void): () => void;
-    cancelStartupRestore(): void;
+    cancelPendingSessionOpening(): void;
     bindGrant(authority: AbortSignal): void;
   },
 ) {
@@ -753,7 +753,7 @@ export function bindEmployeeAutomationNavigation(
       const target = scope.current();
       if (lifetime.aborted || !isAuthorized() || !target) return;
       cancelPending?.();
-      scope.cancelStartupRestore();
+      scope.cancelPendingSessionOpening();
       if (hasSchedules()) {
         ctx.layout.selectPanel(panel);
         return;

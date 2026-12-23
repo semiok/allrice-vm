@@ -1,6 +1,9 @@
 import { createHmac } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { encodeReferenceShortId } from '@allrice/contracts';
+import {
+  DEntrySelectionInputSchema,
+  encodeReferenceShortId,
+} from '@allrice/contracts';
 import { DataAccessError, IdentityError } from '@allrice/database';
 import type * as Database from '@allrice/database';
 import type * as NativeWorker from '../../lib/d-entry/native-worker';
@@ -23,6 +26,7 @@ const entry = vi.hoisted(() => ({
   host: 'localhost',
   context: vi.fn(),
   find: vi.fn(),
+  findThread: vi.fn(),
   released: vi.fn(),
   createWorkspace: vi.fn(),
   prepareAssignments: vi.fn(),
@@ -38,6 +42,16 @@ vi.mock('@allrice/database', async (importOriginal) => ({
   prepareDEntryEntryAssignments: entry.prepareAssignments,
   isDEntryFirstEmployee: entry.first,
   requireDEntryAccountStartupIdentity: entry.assertSelection,
+  findExistingDEntryAccountThread: (
+    context: Parameters<typeof Database.findExistingDEntryAccountThread>[0],
+    selection: Parameters<typeof Database.findExistingDEntryAccountThread>[1],
+    ...rest: [signal?: AbortSignal, options?: object]
+  ) =>
+    entry.findThread(
+      context,
+      DEntrySelectionInputSchema.parse(selection),
+      ...rest,
+    ),
   hasDEntryAccountHttpPublication: () => true,
 }));
 vi.mock('next/headers', () => ({
@@ -338,7 +352,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     });
     expect(entry.startup).toHaveBeenCalledExactlyOnceWith(undefined, 'account');
   });
-  it('opens the authorized employee draft directly when a selector has no thread', async () => {
+  it('opens an explicit new session for the authorized employee even with existing history', async () => {
     const selection = {
       workspaceId: '11111111-1111-4111-8111-111111111111',
       employeeInstanceId: '22222222-2222-4222-8222-222222222222',
@@ -352,13 +366,15 @@ describe('ChatFlow 4.2 default entry routing', () => {
     };
     entry.context.mockResolvedValue(context);
     entry.startup.mockResolvedValue(['/sealed-account-entry']);
-    const page = await openEntry(selection);
     const draft = { mode: 'draft', ...selection };
+    entry.findThread.mockResolvedValue(savedSelection.threadId);
+    const page = await openEntry(draft);
     expect(entry.assertSelection).toHaveBeenCalledExactlyOnceWith(
       context,
       draft,
     );
     expect(page.type).toBe(EmployeeAccountOpening);
+    expect(entry.findThread).not.toHaveBeenCalled();
     expect(page.props).toEqual({
       selection: draft,
       href: '/?' + new URLSearchParams(draft),
@@ -367,6 +383,25 @@ describe('ChatFlow 4.2 default entry routing', () => {
       startupAssets: ['/sealed-account-entry'],
     });
   });
+  it.each([false, true])(
+    'opens existing history without preparing a new session (employee selector: %s)',
+    async (explicit) => {
+      entry.context.mockResolvedValue(currentLogin);
+      const { workspaceId, employeeInstanceId, threadId } = savedSelection;
+      const employee = { workspaceId, employeeInstanceId };
+      entry.find.mockResolvedValue(employee);
+      entry.findThread.mockResolvedValue(threadId);
+      const page = await openEntry(explicit ? employee : undefined);
+      expect(page.props).toMatchObject({ selection: savedSelection });
+      expect(entry.findThread).toHaveBeenCalledExactlyOnceWith(
+        currentLogin,
+        employee,
+        expect.any(AbortSignal),
+        { includeUnavailable: true },
+      );
+      expect(entry.prime).not.toHaveBeenCalled();
+    },
+  );
   it('renders the denied trial entry when the original login has lost its tenant', async () => {
     entry.host = 'allricevm.bplabs.xyz';
     entry.context.mockRejectedValue(
@@ -414,6 +449,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     async (code, openError) => {
       entry.context.mockResolvedValue(currentLogin);
       entry.assertSelection.mockRejectedValue(new DataAccessError(code));
+      entry.findThread.mockRejectedValue(new DataAccessError(code));
       entry.find.mockResolvedValue(null);
       entry.createWorkspace.mockResolvedValue('current-workspace');
       await expect(openEntry({ ...savedSelection, openError })).rejects.toThrow(
@@ -428,18 +464,27 @@ describe('ChatFlow 4.2 default entry routing', () => {
     },
   );
 
-  it('keeps the directly authorized employee when a saved thread no longer exists', async () => {
+  it('falls back to a published conversation for the same employee when the saved thread is missing', async () => {
     entry.context.mockResolvedValue(currentLogin);
     entry.assertSelection.mockRejectedValueOnce(
       new DataAccessError('not_found'),
     );
+    const alternative = '44444444-4444-4444-8444-444444444444';
+    entry.findThread.mockResolvedValue(alternative);
     const page = await openEntry(savedSelection);
     const { workspaceId, employeeInstanceId } = savedSelection;
     expect(page.props).toMatchObject({
-      selection: { mode: 'draft', workspaceId, employeeInstanceId },
+      selection: { threadId: alternative, workspaceId, employeeInstanceId },
       replace: true,
     });
+    expect(entry.findThread).toHaveBeenCalledExactlyOnceWith(
+      currentLogin,
+      { workspaceId, employeeInstanceId },
+      expect.any(AbortSignal),
+      { excludeThreadId: savedSelection.threadId },
+    );
     expect(entry.find).not.toHaveBeenCalled();
+    expect(entry.prime).not.toHaveBeenCalled();
   });
 
   it('settles a stale target as denied when the current login has no default', async () => {
@@ -496,10 +541,9 @@ describe('ChatFlow 4.2 default entry routing', () => {
     },
   );
 
-  it('opens a fresh draft for the same employee after proven native loss', async () => {
+  it('settles the missing history entry without creating a native conversation', async () => {
     entry.context.mockResolvedValue(currentLogin);
-    const { workspaceId, employeeInstanceId } = savedSelection;
-    const draft = { mode: 'draft', workspaceId, employeeInstanceId };
+    entry.findThread.mockResolvedValue(null);
     const openProof = entryProof(
       'missing:' + new URLSearchParams(savedSelection),
     );
@@ -508,14 +552,9 @@ describe('ChatFlow 4.2 default entry routing', () => {
       openError: 'missing',
       openProof,
     });
-    expect(page.type).toBe(EmployeeAccountOpening);
-    expect(page.props).toMatchObject({ selection: draft, replace: true });
+    expect(page.props).toEqual({ status: 'denied' });
     expect(entry.find).not.toHaveBeenCalled();
-    expect(entry.prime).toHaveBeenCalledExactlyOnceWith(
-      expect.anything(),
-      'prepare',
-      { selection: draft },
-    );
+    expect(entry.prime).not.toHaveBeenCalled();
     const forged = await openEntry({
       ...savedSelection,
       openError: 'missing',

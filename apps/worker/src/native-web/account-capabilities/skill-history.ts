@@ -4,6 +4,7 @@ import type { Session } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
+import { accountDraftSkillRevisionPrefix } from '@allrice/contracts';
 import { accountEmployeeToolUnavailable } from './native-proof.js';
 import { readAccountHistoryRecord } from './team-history.js';
 import {
@@ -130,6 +131,13 @@ const readManagedName = (message: Pick<Message, 'content'>) => {
   return managedInstructions.exec(block.text)?.[1];
 };
 
+export function accountDraftSkillRevision(revision: string) {
+  return (
+    accountDraftSkillRevisionPrefix +
+    createHash('sha256').update(revision).digest('hex')
+  );
+}
+
 /** For the admitted first prompt, disclose a selected skill only if the
  * native pre-step actually injected that exact version into this turn. */
 export function hasDraftSkillInvocations(
@@ -160,9 +168,13 @@ export function hasDraftSkillInvocations(
     )
       injected.set(name, source.allriceSkillRevision);
   }
-  return expected.every(
-    ({ name, revision }) => injected.get(name) === revision,
-  );
+  return expected.every(({ name, revision }) => {
+    const actual = injected.get(name);
+    return (
+      actual !== undefined &&
+      (revision === actual || revision === accountDraftSkillRevision(actual))
+    );
+  });
 }
 
 const noSources: readonly string[] = [];

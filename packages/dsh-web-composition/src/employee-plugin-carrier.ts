@@ -27,6 +27,7 @@ import {
   type EmployeePluginWriteTarget,
 } from './employee-plugin-carrier-authority';
 import {
+  nativeAppFrameMainColumn,
   trackEmployeePluginSelection,
   type PluginNativeSessionId,
 } from './employee-plugin-carrier-selection';
@@ -529,15 +530,10 @@ export function bindEmployeePluginCarrier(
               }
             : undefined);
         const dialog = closeDialog ? undefined : sourceDialog;
-        // Stock AppFrame keeps the main column immediately before its
-        // right-bar grid item, even while changing the selected main panel.
-        const center = doc
-          ?.querySelector('[data-shell-overlay]')
-          ?.parentElement?.querySelector(
-            ':scope > [data-rightbar-col]',
-          )?.previousElementSibling;
-        const main =
-          !dialog && (center && center instanceof HTMLElement ? center : shelf);
+        const center = nativeAppFrameMainColumn(
+          doc?.querySelector('[data-shell-overlay]'),
+        );
+        const main = !dialog && (center ?? shelf);
         let returnFocus = trigger;
         let focusAfterBack: Element | null;
         const use: BrandMediaOpening = {

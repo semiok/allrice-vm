@@ -11,6 +11,7 @@ import {
   dEntryProjectionChanges,
   accountTeamAccessEndpoint,
   accountDraftModelCatalogEndpoint,
+  accountDraftSkillRevisionsKey,
   accountMuxSeatStream,
   accountMuxStreamLimit,
   DEntryPageRpcRequestSchema,
@@ -120,6 +121,7 @@ import {
   isAccountPreviewEndpoint,
 } from './account-workspace-preview.js';
 import { accountResponseGuard } from './account-response-guard.js';
+import { accountDraftSkillRevision } from './account-capabilities/skill-history.js';
 import { accountDirectoryRequest } from './account-workspace-sidebar.js';
 
 import {
@@ -1967,11 +1969,6 @@ export function createProductionAccountCarrier(
                   if (!sidebar && !catalogTarget && !checked)
                     await native.assertCurrent(context, active);
                   active.throwIfAborted();
-                  const reply = encodeResult(
-                    rpcId,
-                    value === undefined ? undefined : z.json().parse(value),
-                    result.attachments,
-                  );
                   if (method === 'skills/list') {
                     const observation = result.skillObservation;
                     if (!observation || !checked || checked.resource.teamSource)
@@ -1979,6 +1976,52 @@ export function createProductionAccountCarrier(
                     const guard = scope.pinSkillPublication?.(observation);
                     if (!guard) throw denied();
                     await guard.verify(active);
+                    const catalog = z
+                      .looseObject({
+                        skills: z.array(
+                          z.looseObject({
+                            name: z.string(),
+                            description: z.string(),
+                            whenToUse: z.string().optional(),
+                            modelInvocable: z.boolean(),
+                            path: z.string().optional(),
+                          }),
+                        ),
+                      })
+                      .safeParse(value);
+                    const offered = new Map(
+                      catalog.data?.skills.map((skill) => [skill.name, skill]),
+                    );
+                    const versions = guard.catalog?.flatMap((skill) => {
+                      const choice = offered.get(skill.name);
+                      return skill.userInvocable &&
+                        choice &&
+                        !choice.path &&
+                        choice.description === skill.description &&
+                        choice.whenToUse === skill.whenToUse &&
+                        choice.modelInvocable === skill.modelInvocable
+                        ? [
+                            {
+                              name: skill.name,
+                              revision: accountDraftSkillRevision(
+                                skill.revision,
+                              ),
+                            },
+                          ]
+                        : [];
+                    });
+                    const reply = encodeResult(
+                      rpcId,
+                      z.json().parse(
+                        catalog.success && versions
+                          ? {
+                              ...catalog.data,
+                              [accountDraftSkillRevisionsKey]: versions,
+                            }
+                          : value,
+                      ),
+                      result.attachments,
+                    );
                     if (hasDEntryAccountPublicationCapture()) {
                       captureDEntryAccountPublicationSource(() => ({
                         ...rootSource(checked.resource.root),
@@ -1992,6 +2035,11 @@ export function createProductionAccountCarrier(
                     }
                     return reply;
                   }
+                  const reply = encodeResult(
+                    rpcId,
+                    value === undefined ? undefined : z.json().parse(value),
+                    result.attachments,
+                  );
                   if (checked)
                     return confirmTeamRead(
                       native.host,

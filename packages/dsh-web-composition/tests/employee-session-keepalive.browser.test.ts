@@ -1924,29 +1924,15 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await page
             .getByRole('button', { name: /验收员工.*开新会话/ })
             .click();
-          const local = page.locator('[data-allrice-session-draft]');
-          const input = local.getByRole('textbox');
-          await input.waitFor().catch(async (cause: unknown) => {
-            throw Error(
-              JSON.stringify({
-                browserErrors,
-                ui: (await page.locator('body').ariaSnapshot()).slice(0, 4500),
-              }),
-              { cause },
-            );
-          });
-          expect(await fromHistory.evaluate((gate) => gate.status())).toEqual({
-            reads: 0,
-            creations: 0,
-          });
-          await input.fill('保活切换中的草稿首问');
-          await local.getByRole('button', { name: '发送消息' }).click();
           await expect
             .poll(() => fromHistory.evaluate((gate) => gate.status()))
             .toEqual({ reads: 0, creations: 1 });
-          expect(await local.getAttribute('data-allrice-session-draft')).toBe(
-            '',
-          );
+          await page
+            .locator('[data-employee-entry-status="account-preparing"]')
+            .waitFor();
+          expect(
+            await page.locator('[data-allrice-session-draft]').count(),
+          ).toBe(0);
           expect(
             await page
               .locator(

@@ -62,6 +62,54 @@ window.__ModuleLoader__.load({
         });
         window.__a6Observed = {
           selections,
+          async draftEvidence() {
+            const { draft, occurrences, attachmentIds } =
+              visibleInput().state.getSnapshot();
+            return {
+              draft,
+              references: occurrences.map(({ label }) => label),
+              files: await Promise.all(
+                ctx.conversation
+                  .resolveDraftAttachments(attachmentIds)
+                  .map(async ({ file }) => [file.name, await file.text()]),
+              ),
+            };
+          },
+          observeDraftSubmission(nativeId) {
+            const binding = ctx.sessions.binding(nativeId);
+            if (!binding) throw Error('Visible native session is missing');
+            const input = ctx.conversation.input.for(binding.ctx);
+            const updates = [];
+            const record = () => {
+              const session = binding.session.getSnapshot();
+              const { phase, attachmentIds } = input.state.getSnapshot();
+              updates.push({
+                phase,
+                attachments: attachmentIds.length,
+                running: session.running,
+                promptError: session.promptError && {
+                  code: session.promptError.error.code,
+                  message: session.promptError.error.message,
+                },
+                pending: session.pendingSubmissions.length,
+                notice: input.notices?.getSnapshot()?.text,
+              });
+            };
+            const offInput = input.state.subscribe(record);
+            const offSession = binding.session.subscribe(record);
+            const offNotices = input.notices?.subscribe(record);
+            record();
+            return {
+              read: () => updates.slice(-16),
+              stop() {
+                offInput();
+                offSession();
+                offNotices?.();
+              },
+            };
+          },
+          createNativeBlank: (workspaceId) =>
+            ctx.sessions.create({ workspaceId }),
           toggleSidebar: () => ctx.layout.toggleSidebar(),
           settingsSlots: () => ({
             shells: ctx.slots.entries('sidebar.settings').length,
@@ -323,6 +371,7 @@ window.__ModuleLoader__.load({
             });
           },
         };
+        window.dispatchEvent(new window.Event('allrice-account-fixture-ready'));
         return () => {
           offSettings();
           off();

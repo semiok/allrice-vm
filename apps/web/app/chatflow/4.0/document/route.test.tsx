@@ -70,9 +70,13 @@ const stamp = '1'.repeat(64);
 const accountId = '00000000-0000-4000-8000-000000000007';
 const vmId = '00000000-0000-4000-8000-000000000008';
 
-it.each([true, false])(
-  'forwards an exact draft replay only with its scoped marker (%s)',
-  async (matching) => {
+it.each([
+  [true, false],
+  [false, false],
+  [true, true],
+])(
+  'forwards a legacy replay only with its scoped marker (matching=%s exactRead=%s)',
+  async (matching, exactRead) => {
     const cookie = `allrice-draft-replay-${selection.threadId}=${matching ? accountId : vmId}.${selection.workspaceId}.${selection.employeeInstanceId}`;
     const navigation = { connectionId: vmId, sequence: 3 };
     const replay = new Request(
@@ -84,20 +88,26 @@ it.each([true, false])(
           'content-type': 'application/json',
           cookie,
         },
-        body: JSON.stringify({ accountId, navigation, selection }),
+        body: JSON.stringify({
+          accountId,
+          navigation,
+          selection,
+          ...(exactRead && { draft: true }),
+        }),
       },
     );
     requestAccount.mockResolvedValueOnce(new Response(null, { status: 503 }));
     await controlAccountWorkbench(replay, 'select');
     expect(requestAccount).toHaveBeenCalledTimes(1);
     const forwarded = requestAccount.mock.calls[0]?.[2];
+    const legacyReplay = matching && !exactRead;
     expect(forwarded).toMatchObject({ accountId, navigation });
     expect(forwarded.operationId).toBe(
-      matching ? selection.threadId : undefined,
+      legacyReplay ? selection.threadId : undefined,
     );
-    expect(forwarded.draft).toBe(matching ? true : undefined);
+    expect(forwarded.draft).toBe(legacyReplay || exactRead ? true : undefined);
     expect(forwarded.selection.threadId).toBe(
-      matching ? undefined : selection.threadId,
+      legacyReplay ? undefined : selection.threadId,
     );
   },
 );
@@ -690,7 +700,7 @@ it('requires the current login scope and sealed assets before publishing the top
   expect(html).not.toMatch(/<body\b[^>]*\sdata-ds-dark-theme(?:[\s=>])/);
   expect(html).not.toContain('only for the native settings UI');
   expect(html).toContain(
-    '<div id="app" style="height:100%"></div><div id="allrice-workbench-loading" class="allrice-entry-status" data-allrice-account-wait-surface>',
+    '<div id="app" style="height:100%"></div><div id="allrice-workbench-loading" class="allrice-entry-status" data-allrice-account-wait-surface data-entry-loading-scene="workbench-load">',
   );
   expect(html).toContain('<h1>正在加载工作台</h1><p>准备好后会自动打开</p>');
   expect(html).toContain('<h1>正在重新连接</h1><p>连接恢复后会自动继续</p>');
@@ -804,6 +814,8 @@ it('publishes a draft document without reading or pinning a native Session', asy
     ],
   ]);
   const html = await response.text();
+  expect(html).toContain('data-entry-loading-scene="workspace-start"');
+  expect(html).toContain('正在启动工作空间');
   const state = html.match(
     /id="allrice-account-bootstrap">([^<]+)<\/script>/,
   )?.[1];

@@ -47,6 +47,7 @@ import {
   EmployeeInstanceError,
   IdentityError,
   requireDEntryAccountStartupIdentity,
+  findExistingDEntryAccountThread,
   isDEntryFirstEmployee,
   prepareDEntryEntryAssignments,
 } from '@allrice/database';
@@ -725,11 +726,12 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
       workspaceId: selection.workspaceId,
       employeeInstanceId: selection.employeeInstanceId,
     };
+    const employeeTarget = accountStartupTarget(draft);
     let startup: AccountStartupSelection = draft;
     let replace: true | undefined;
     if (requested?.threadId) {
       const exact = {
-        ...accountStartupTarget(draft),
+        ...employeeTarget,
         threadId: requested.threadId,
       };
       try {
@@ -745,29 +747,45 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
         startup = exact;
       } catch (error) {
         if (accountEntryFailureStatus(error) !== 'denied') throw error;
-        // Authorize the employee independently. A thread can be missing,
-        // archived or outside this employee's scope without granting access
-        // to its metadata. A foreign employee triggers clean rediscovery.
-        await retryPgConcurrency(
-          () => requireDEntryAccountStartupIdentity(context, draft),
+        // A missing saved address can fall back to authorized history. Only
+        // an explicit new entry or confirmed zero-history discovery creates.
+        const threadId = await retryPgConcurrency(
+          () =>
+            findExistingDEntryAccountThread(context, employeeTarget, signal, {
+              excludeThreadId: exact.threadId,
+            }),
           entryLookupRetry,
         );
+        if (!threadId) return entryFailure('denied');
+        startup = { ...employeeTarget, threadId };
         replace = true;
       }
-    } else if (requested)
+    } else if (selectors.has('mode')) {
       await retryPgConcurrency(
         () => requireDEntryAccountStartupIdentity(context, draft),
         entryLookupRetry,
       );
+    } else {
+      const threadId = await retryPgConcurrency(
+        () =>
+          findExistingDEntryAccountThread(context, employeeTarget, signal, {
+            includeUnavailable: true,
+          }),
+        entryLookupRetry,
+      );
+      if (threadId) startup = { ...employeeTarget, threadId };
+    }
     if (reported && !replace) return entryFailure(reported);
 
     signal.throwIfAborted();
     const [startupAssets] = await Promise.all([
       readStartupProfileAssetUrls(undefined, 'account'),
-      primeAccountEntry(
-        { ...context, workspaceId: startup.workspaceId },
-        { selection: startup },
-      ),
+      'mode' in startup
+        ? primeAccountEntry(
+            { ...context, workspaceId: startup.workspaceId },
+            { selection: startup },
+          )
+        : undefined,
     ]);
     return await view(
       {
@@ -794,7 +812,8 @@ export function accountDraftSelection<
   T extends z.infer<typeof accountSelectSchema>,
 >(fields: T, cookie: string | null | undefined): T {
   const { workspaceId, employeeInstanceId, threadId } = fields.selection;
-  if (!fields.navigation || fields.operationId || !threadId) return fields;
+  if (!fields.navigation || fields.operationId || fields.draft || !threadId)
+    return fields;
   const marker = draftReplayCookie(
     fields.accountId,
     workspaceId,
@@ -1557,6 +1576,10 @@ export async function renderAccountWorkbenchDocument(request: Request) {
         requestedTarget as Record<string, string>,
       );
       if (requestedTarget.threadId) query.set('prepare', '1');
+      else if (parsed.success && 'mode' in parsed.data) {
+        query.set('mode', 'draft');
+        query.set('prepare', '1');
+      }
       return reply(
         new Response(null, {
           status: 307,
@@ -1737,7 +1760,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       },
       bootstrap.directory,
     );
-    const html = `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}<title>员工工作区</title>${modules}${styles}${theme.canvas}${accountWorkbenchLoading.styles}</head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div>${accountWorkbenchLoading.overlay}<script type="application/json" id="allrice-account-bootstrap">${state}</script>${entry}</body></html>`;
+    const html = `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}<title>员工工作区</title>${modules}${styles}${theme.canvas}${accountWorkbenchLoading.styles}</head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div>${accountWorkbenchLoading.overlayFor('mode' in selection)}<script type="application/json" id="allrice-account-bootstrap">${state}</script>${entry}</body></html>`;
     const totalSsrMs = Math.max(
       0,
       Math.round(performance.now() - ssrStartedAt),

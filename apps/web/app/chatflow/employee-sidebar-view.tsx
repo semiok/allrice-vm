@@ -1,6 +1,5 @@
 'use client';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { dEntryNewSessionTitle } from '@allrice/contracts';
 import {
   nativeSubagentActivityUnknown,
   type NativeSubagentRead,
@@ -30,7 +29,6 @@ import {
 } from './employee-navigation';
 import css from './employee-sidebar.module.css';
 import workspaceCss from './dsh-upstream/archive/WorkspaceBrowser.module.css';
-import rowCss from './dsh-upstream/workspace/Rows.module.css';
 import {
   employeeChoice,
   employeeChoiceProfile,
@@ -63,8 +61,6 @@ export function EmployeeSidebarView({
   activeId,
   showSelection = true,
   pendingEmployeeAssignmentId,
-  pendingThreadId,
-  draftEmployeeInstanceId,
   onNewSession,
   nativeReads = {},
   onVisibleSessionsChange,
@@ -87,8 +83,6 @@ export function EmployeeSidebarView({
   activeId: string | null;
   showSelection?: boolean;
   pendingEmployeeAssignmentId?: string | null;
-  pendingThreadId?: string;
-  draftEmployeeInstanceId?: string;
   onNewSession?: (assignmentId: string) => void;
   nativeReads?: Record<string, NativeSubagentRead>;
   onVisibleSessionsChange?: (ids: string[]) => void;
@@ -348,10 +342,6 @@ export function EmployeeSidebarView({
         }
         const preview = employeeSessionPreview(group.sessions, activeId);
         const rows = all[group.key] ? group.sessions : preview.rows;
-        const showPending =
-          pendingThreadId &&
-          !activeId &&
-          pendingEmployeeAssignmentId === group.key;
         const pagination = archive?.employeePages?.[group.key];
         const needsPreview =
           !!archive &&
@@ -452,24 +442,6 @@ export function EmployeeSidebarView({
                 aria-label={`${group.label}的会话`}
                 className={`${workspaceCss.flatList} ${css.sessions}`}
               >
-                {showPending && (
-                  <div>
-                    <div
-                      className={`${rowCss.sessionRow} ${showSelection ? rowCss.selected : ''}`}
-                      role="treeitem"
-                      aria-selected={showSelection}
-                      aria-busy="true"
-                    >
-                      <span className={rowCss.slot} aria-hidden="true" />
-                      <span className={rowCss.title}>
-                        {dEntryNewSessionTitle}
-                      </span>
-                      <span className={rowCss.time}>
-                        {employeeTranslate('time.now')}
-                      </span>
-                    </div>
-                  </div>
-                )}
                 {rows.map((node) => (
                   <div
                     key={node.id}
@@ -535,8 +507,8 @@ export function EmployeeSidebarView({
                   </div>
                 ))}
                 {group.sessionCount === 0 &&
-                  draftEmployeeInstanceId !== group.key &&
-                  (activeId || pendingEmployeeAssignmentId !== group.key) && (
+                  !group.sessions.some((session) => session.id === activeId) &&
+                  pendingEmployeeAssignmentId !== group.key && (
                     <span className={css.empty}>点卡片上的加号开始</span>
                   )}
                 {needsPreview && !pagination?.error && (

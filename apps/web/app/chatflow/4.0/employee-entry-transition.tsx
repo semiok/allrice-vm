@@ -26,6 +26,7 @@ import {
 } from '../../../lib/d-entry/auth-authority-broadcast';
 import {
   allowAccountDocumentHandoff,
+  rememberAccountDraftHistory,
   waitForPrewarmPoll,
 } from '../../../lib/d-entry/entry-client';
 import type { AccountEntryView } from '../../../lib/d-entry/account-workbench-http';
@@ -34,6 +35,7 @@ import {
   accountPrepareRequestTimeoutMs,
   readAccountReply,
   waitForAccountPreparation,
+  workspaceStartDisplayDelayMs,
   type AccountPreparationPollSample,
 } from '../../../lib/d-entry/account-workbench-timing';
 import { EntryStatus } from './employee-entry-status';
@@ -250,6 +252,14 @@ export function EmployeeAccountEntry({
     'failed' | 'denied' | 'selection-unavailable' | undefined
   >(initiallyFailed ? 'failed' : undefined);
   const [attempt, setAttempt] = useState(0);
+  const [showPreparing, setShowPreparing] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(
+      () => setShowPreparing(true),
+      workspaceStartDisplayDelayMs,
+    );
+    return () => clearTimeout(timer);
+  }, [attempt]);
   const clear = useCallback(() => {
     setView(undefined);
     setFailure(undefined);
@@ -263,6 +273,7 @@ export function EmployeeAccountEntry({
     // authorized opening may explicitly retry a failed Host preparation.
     window.history.replaceState(window.history.state, '', accountEntryPath);
     clear();
+    setShowPreparing(false);
     setAttempt((current) => current + 1);
   }
 
@@ -290,10 +301,22 @@ export function EmployeeAccountEntry({
         },
       );
       signal.throwIfAborted();
-      if ([401, 403, 404].includes(response.status)) {
+      if (response.status === 401) {
         await clearAccountDraftHandoff();
-        signal.throwIfAborted();
+      } else if (response.status === 403 || response.status === 404) {
+        const workspaceId = UuidSchema.safeParse(query.get('workspaceId'));
+        const employeeId = UuidSchema.safeParse(
+          query.get('employeeInstanceId'),
+        );
+        const threadId = UuidSchema.safeParse(query.get('threadId'));
+        if (workspaceId.success)
+          await clearAccountDraftHandoff({
+            workspaceId: workspaceId.data,
+            employeeInstanceId: employeeId.data,
+            threadId: threadId.data,
+          });
       }
+      signal.throwIfAborted();
       if (response.status === 401) {
         query.delete('openError');
         query.delete('openProof');
@@ -356,6 +379,7 @@ export function EmployeeAccountEntry({
             sessionId={view.sessionId}
             startupAssets={view.startupAssets}
             entryAttempt={attempt}
+            showPreparing={showPreparing}
             onRetry={retryFromEntry}
           />
         ) : view?.kind === 'initial-setup' ? (
@@ -366,9 +390,9 @@ export function EmployeeAccountEntry({
             startupAssets={view.startupAssets}
             entryAttempt={attempt}
           />
-        ) : (
+        ) : showPreparing ? (
           <EntryStatus status="account-preparing" settled={false} />
-        )}
+        ) : null}
       </EmployeeEntryTransition>
     </main>
   );
@@ -381,6 +405,7 @@ export function EmployeeAccountOpening({
   sessionId,
   startupAssets,
   entryAttempt = 0,
+  showPreparing,
   onRetry,
 }: {
   href: string;
@@ -389,9 +414,20 @@ export function EmployeeAccountOpening({
   sessionId: string;
   startupAssets?: readonly string[];
   entryAttempt?: number;
+  showPreparing?: boolean;
   onRetry?(): void;
 }) {
   const [failed, setFailed] = useState(false);
+  const [showStarting, setShowStarting] = useState(false);
+  const newSession = 'mode' in selection;
+  useEffect(() => {
+    if (!newSession || failed || showPreparing !== undefined) return;
+    const timer = setTimeout(
+      () => setShowStarting(true),
+      workspaceStartDisplayDelayMs,
+    );
+    return () => clearTimeout(timer);
+  }, [newSession, failed, showPreparing]);
   const [retries, setRetries] = useState(0);
   const attempt = entryAttempt + retries;
   const { authority, warm, stop } = useAccountEntryLifetime(startupAssets);
@@ -447,7 +483,9 @@ export function EmployeeAccountOpening({
           );
         controller.abort();
         stop();
-        await clearAccountDraftHandoff();
+        await clearAccountDraftHandoff(
+          response.status === 401 ? undefined : selection,
+        );
         login.throwIfAborted();
         window.location.replace(
           response.status === 401
@@ -501,6 +539,13 @@ export function EmployeeAccountOpening({
       signal.throwIfAborted();
       if (!allowAccountDocumentHandoff(href, sessionId, retries > 0))
         throw Error('Account document unavailable');
+      const traversal = performance.getEntriesByType?.('navigation')?.[0] as
+        PerformanceNavigationTiming | undefined;
+      if (
+        traversal?.type === 'back_forward' ||
+        history.state?.allriceOpenedDraft
+      )
+        rememberAccountDraftHistory(href, sessionId);
       window.location.replace(href);
     }
     void open().catch(() => {
@@ -522,25 +567,30 @@ export function EmployeeAccountOpening({
   ]);
   return (
     <>
-      <EntryStatus
-        status={failed ? 'failed' : 'opening'}
-        settled={failed}
-        logout={failed ? logout : undefined}
-        retry={() => {
-          logout.reset();
-          if (onRetry) {
-            onRetry();
-            return;
+      {(failed || !newSession || (showPreparing ?? showStarting)) && (
+        <EntryStatus
+          status={
+            failed ? 'failed' : newSession ? 'account-preparing' : 'opening'
           }
-          window.history.replaceState(
-            window.history.state,
-            '',
-            accountEntryPath,
-          );
-          setFailed(false);
-          setRetries((current) => current + 1);
-        }}
-      />
+          settled={failed}
+          logout={failed ? logout : undefined}
+          retry={() => {
+            logout.reset();
+            if (onRetry) {
+              onRetry();
+              return;
+            }
+            window.history.replaceState(
+              window.history.state,
+              '',
+              accountEntryPath,
+            );
+            setFailed(false);
+            setShowStarting(false);
+            setRetries((current) => current + 1);
+          }}
+        />
+      )}
       <noscript>
         <a href={href}>打开员工工作台</a>
       </noscript>
@@ -623,7 +673,9 @@ export function EmployeeAccountInitialSetup({
       if ([401, 403, 404].includes(response.status)) {
         controller.abort();
         stop();
-        await clearAccountDraftHandoff();
+        await clearAccountDraftHandoff(
+          response.status === 401 ? undefined : { workspaceId },
+        );
         login.throwIfAborted();
         window.location.replace(
           response.status === 401

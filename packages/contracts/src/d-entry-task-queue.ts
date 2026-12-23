@@ -48,6 +48,9 @@ export const DEntryDraftSkillsSchema = z
     (skills) => new Set(skills.map(({ name }) => name)).size === skills.length,
   );
 export type DEntryDraftSkill = z.infer<typeof DEntryDraftSkillSchema>;
+export const accountDraftSkillRevisionsKey = 'allriceDraftSkillRevisions';
+export const accountDraftSkillRevisionPrefix = 'catalog-v1:';
+export const accountDraftSkillRevisionsSchema = z.array(DEntryDraftSkillSchema);
 export const DraftSkillCandidateSchema = DEntryDraftSkillSchema.extend({
   description: z.string(),
   modelInvocable: z.boolean(),

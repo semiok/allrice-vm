@@ -30,6 +30,8 @@ import {
 import {
   openSmokeThread,
   smokeConversation,
+  smokeEditor,
+  smokeAttachmentInput,
   smokeThread,
   startSmokeWork,
 } from './smoke-entry.mjs';
@@ -138,21 +140,43 @@ suite(
       await browser?.close();
     });
 
-    it('opens a local draft and reopens a thread with its exact employee and workspace', async () => {
+    it('starts a native conversation and reopens a thread with its exact employee and workspace', async () => {
       const queries = [];
+      let hasHistory = false;
+      const nativeEditor =
+        '<div role="textbox" data-composer-input contenteditable="true"></div><input type="file" hidden>';
       const server = createServer((request, response) => {
         const url = new URL(request.url, 'http://localhost');
         if (request.method !== 'GET') return response.writeHead(405).end();
         if (url.pathname !== '/') return response.writeHead(404).end();
         queries.push(Object.fromEntries(url.searchParams));
+        const history = hasHistory && url.searchParams.size === 0;
+        const employeePicker = `
+          <div id="chat-sidebar">
+            <section aria-label="其他员工">
+              <span data-row-key="workspace:${id(4)}"></span>
+              <button onclick="throw Error('Other employee selected')">和 其他员工 开新会话</button>
+            </section>
+            <section aria-label="目标员工">
+              <span data-row-key="workspace:${selection.employeeInstanceId}"></span>
+              <button id="plus">和 目标员工 开新会话</button>
+            </section>
+          </div>
+          <script>
+            history.replaceState(null, '', '/?${new URLSearchParams(selection)}');
+            document.querySelector('#plus').onclick = () => {
+              const composer = document.querySelector('[data-conversation-content]');
+              history.pushState(null, '', '/?${new URLSearchParams({ workspaceId: selection.workspaceId, employeeInstanceId: selection.employeeInstanceId, mode: 'draft' })}');
+              composer.dataset.conversationSession = 'dsh-smoke-new-session';
+              composer.innerHTML = ${JSON.stringify(nativeEditor)};
+              composer.querySelector('[data-composer-input]').focus();
+            };
+          </script>`;
         response
           .writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
           .end(
-            url.searchParams.has('threadId')
-              ? conversation(
-                  '<div role="textbox" data-composer-input contenteditable="true"></div>',
-                )
-              : '<textarea aria-label="写下第一条消息"></textarea><button aria-label="发送消息"></button>',
+            conversation(history ? '<p>历史会话</p>' : nativeEditor) +
+              (history ? employeePicker : ''),
           );
       }).listen(0, '127.0.0.1');
       await once(server, 'listening');
@@ -160,14 +184,28 @@ suite(
       try {
         await startSmokeWork(page, origin);
         expect(smokeThread(page)).toBeNull();
+        const native = page.locator(smokeConversation);
+        expect(await native.locator(smokeEditor).innerText()).toBe('');
+        await native.locator(smokeAttachmentInput).setInputFiles({
+          name: 'smoke.csv',
+          mimeType: 'text/csv',
+          buffer: Buffer.from('name,value\nsample,1'),
+        });
         expect(
-          await page
-            .getByRole('textbox', { name: '写下第一条消息' })
-            .inputValue(),
-        ).toBe('');
+          await native
+            .locator(smokeAttachmentInput)
+            .evaluate((input) => input.files?.[0]?.name),
+        ).toBe('smoke.csv');
         await openSmokeThread(page, origin, selection, nativeSessionId);
         expect(smokeThread(page)).toEqual(selection);
         expect(queries).toEqual([{}, selection]);
+        hasHistory = true;
+        await startSmokeWork(page, origin);
+        expect(await native.getAttribute('data-conversation-session')).toBe(
+          'dsh-smoke-new-session',
+        );
+        expect(smokeThread(page)).toBeNull();
+        expect(queries).toEqual([{}, selection, {}]);
       } finally {
         server.closeAllConnections();
         await new Promise((resolve) => server.close(resolve));

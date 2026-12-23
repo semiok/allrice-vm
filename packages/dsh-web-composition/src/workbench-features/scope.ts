@@ -19,7 +19,7 @@ type EmployeeLocator = Pick<
   'workspaceId' | 'employeeInstanceId'
 >;
 export type WorkbenchView =
-  'conversation' | 'draft' | 'automation' | 'employee-detail' | 'plugin';
+  'conversation' | 'automation' | 'employee-detail' | 'plugin';
 
 type FeatureView = Readonly<{
   kind: WorkbenchView;
@@ -94,14 +94,12 @@ export function createWorkbenchFeatureHost({
   signal,
   selection,
   queryDocument,
-  draft,
 }: {
   native: Context;
   port: FeatureHostPort;
   signal: AbortSignal;
   selection: EmployeeAccountSelection;
   queryDocument: WorkbenchQueryDocument;
-  draft(): EmployeeLocator | undefined;
 }) {
   const listeners = new Set<() => void>();
   let readAuthorities = new Set<AbortSignal>();
@@ -172,13 +170,11 @@ export function createWorkbenchFeatureHost({
 
   function panelKind(): Exclude<WorkbenchView, 'employee-detail'> {
     const panel = native.layout.panelInfo.getSnapshot().activePanelId;
-    return panel === 'allrice-new-session-draft'
-      ? 'draft'
-      : panel === 'schedules'
-        ? 'automation'
-        : panel === null
-          ? 'conversation'
-          : 'plugin';
+    return panel === 'schedules'
+      ? 'automation'
+      : panel === null
+        ? 'conversation'
+        : 'plugin';
   }
 
   function viewKind(): WorkbenchView {
@@ -222,11 +218,9 @@ export function createWorkbenchFeatureHost({
     const employee =
       kind === 'employee-detail'
         ? inspection
-        : kind === 'draft'
-          ? draft()
-          : kind === 'automation'
-            ? undefined
-            : root;
+        : kind === 'automation'
+          ? undefined
+          : root;
     if (employee && employee.workspaceId !== view.workspaceId) return;
     const record = employee && employees.get(employee.employeeInstanceId);
     if (employee && !record) return;

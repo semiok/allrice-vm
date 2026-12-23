@@ -8,13 +8,7 @@ export const queryFeature: WorkbenchFeature<{
   watchFileChanges(signal: AbortSignal): void;
 }> = {
   id: 'workbench-queries',
-  activeViews: [
-    'conversation',
-    'draft',
-    'automation',
-    'employee-detail',
-    'plugin',
-  ],
+  activeViews: ['conversation', 'automation', 'employee-detail', 'plugin'],
   mount({ signal, ports }) {
     ports.watchFileChanges(signal);
     return () => {};

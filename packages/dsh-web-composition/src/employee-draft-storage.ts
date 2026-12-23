@@ -1,8 +1,18 @@
-import { ChatSessionSchema } from '@allrice/contracts';
+import {
+  ChatSessionSchema,
+  DEntryDraftModelSchema,
+  type DEntryDraftModel,
+} from '@allrice/contracts';
 import type { PageNativeThreadRegistration } from '../../../apps/web/lib/d-entry/page-messages';
+import {
+  draftMigrationSchema,
+  type EmployeeDraftHandoff,
+} from '../../../apps/web/lib/d-entry/account-draft-handoff';
 import type { readEmployeeDocument } from '../../../apps/web/lib/d-entry/profile-browser';
 import { findAccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
+import { employeeChoice } from '../../../apps/web/app/chatflow/employee-instances';
 import type { EmployeeAccountWorkbenchPort } from './employee-account-workbench';
+import type { DraftInput } from '@deepseek-ai/dsh-client-ui-conversation/client';
 
 const conversationPrefix = 'dsh.conversation.';
 const widthKey = conversationPrefix + 'contentWidth';
@@ -19,6 +29,259 @@ let installed = false;
 
 const conversationKey = (key: string) =>
   key.startsWith(conversationPrefix) && key !== widthKey;
+
+function storedNativeDraft(value: unknown): DraftInput | undefined {
+  if (typeof value === 'string') return value;
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    !('text' in value) ||
+    typeof value.text !== 'string'
+  )
+    return;
+  if (
+    'references' in value &&
+    (!Array.isArray(value.references) ||
+      value.references.some(
+        (ref) =>
+          !ref ||
+          typeof ref.source !== 'string' ||
+          typeof ref.ref !== 'string' ||
+          !Number.isInteger(ref.offset) ||
+          !Number.isInteger(ref.length),
+      ))
+  )
+    return;
+  return value as DraftInput;
+}
+
+export function readScopedNativeDraft(
+  sessionId: string,
+): DraftInput | undefined {
+  try {
+    return storedNativeDraft(
+      JSON.parse(localStorage.getItem(conversationPrefix + sessionId) ?? '{}')
+        .draft,
+    );
+  } catch {
+    // A restricted document can still restore its in-memory editor snapshot.
+  }
+}
+
+export function readNativeDraftValue(sessionId: string, text: string) {
+  const draft = readScopedNativeDraft(sessionId);
+  if (typeof draft === 'string' ? draft === text : draft?.text === text)
+    return JSON.stringify(draft);
+}
+
+export function hasNewerNativeDraft(sessionId: string, draft: DraftInput) {
+  return hasConflictingDraft(readScopedNativeDraft(sessionId), draft);
+}
+
+export function hasConflictingDraft(
+  stored: DraftInput | undefined,
+  draft: DraftInput,
+) {
+  if (!stored || (typeof stored !== 'string' && !stored.text)) return false;
+  const contents = (value: DraftInput) =>
+    typeof value === 'string'
+      ? [value, []]
+      : [
+          value.text,
+          (value.references ?? []).map((ref) => [
+            ref.source,
+            ref.ref,
+            ref.offset,
+            ref.length,
+            !!ref.invalid,
+          ]),
+        ];
+  return JSON.stringify(contents(stored)) !== JSON.stringify(contents(draft));
+}
+
+export function stageNativeDraftValue(sessionId: string, draft: DraftInput) {
+  const key = conversationPrefix + sessionId;
+  try {
+    const previous = localStorage.getItem(key);
+    const staged = JSON.stringify({ ...JSON.parse(previous ?? '{}'), draft });
+    localStorage.setItem(key, staged);
+    return () => {
+      try {
+        if (localStorage.getItem(key) !== staged) return;
+        if (previous === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, previous);
+      } catch {
+        // The document may have lost access to the scoped store.
+      }
+    };
+  } catch {
+    // The browser can restrict persisted native drafts independently.
+  }
+}
+
+type StoredDraftScope = {
+  organizationId: string;
+  personId: string;
+  workspaceId: string;
+  employeeInstanceId: string;
+  threadId: string;
+  employeeVersionId?: string;
+};
+
+function accountDraftKey(
+  loginSessionId: string | undefined,
+  scope: StoredDraftScope,
+  slot: string,
+) {
+  if (!loginSessionId || !scope.employeeVersionId) return;
+  return (
+    managedPrefix +
+    [
+      loginSessionId,
+      scope.organizationId,
+      scope.personId,
+      scope.workspaceId,
+      scope.employeeInstanceId,
+      scope.threadId,
+      scope.employeeVersionId,
+      slot,
+    ].join('/')
+  );
+}
+
+export function readDraftCheckpoint(
+  login: string | undefined,
+  scope: StoredDraftScope,
+): DraftInput | undefined {
+  const key = accountDraftKey(login, scope, 'editor-checkpoint');
+  if (!key) return;
+  try {
+    return storedNativeDraft(JSON.parse(sessionStorage.getItem(key) ?? 'null'));
+  } catch {
+    // Draft storage can be blocked.
+  }
+}
+
+export function writeDraftCheckpoint(
+  login: string | undefined,
+  scope: StoredDraftScope,
+  draft?: string,
+) {
+  const key = accountDraftKey(login, scope, 'editor-checkpoint');
+  if (!key) return;
+  try {
+    if (draft) sessionStorage.setItem(key, draft);
+    else sessionStorage.removeItem(key);
+  } catch {
+    // The scoped native storage may still be available.
+  }
+}
+
+export function readDraftModelSelection(
+  login: string | undefined,
+  scope: StoredDraftScope,
+) {
+  const key = accountDraftKey(login, scope, 'model-selection');
+  if (!key) return;
+  try {
+    return DEntryDraftModelSchema.safeParse(
+      JSON.parse(sessionStorage.getItem(key) ?? 'null'),
+    ).data;
+  } catch {
+    // Draft storage can be blocked.
+  }
+}
+
+export function writeDraftModelSelection(
+  login: string | undefined,
+  scope: StoredDraftScope,
+  model: DEntryDraftModel,
+) {
+  const key = accountDraftKey(login, scope, 'model-selection');
+  if (!key) return;
+  try {
+    sessionStorage.setItem(key, JSON.stringify(model));
+  } catch {
+    // The model selection is also held by the current browser document.
+  }
+}
+
+export function readDraftMigration(
+  login: string | undefined,
+  scope: StoredDraftScope,
+) {
+  const key = accountDraftKey(login, scope, 'migration');
+  if (!key) return;
+  try {
+    const value = draftMigrationSchema.safeParse(
+      JSON.parse(sessionStorage.getItem(key) ?? 'null'),
+    );
+    if (value.success) return value.data;
+  } catch {
+    // Draft storage can be blocked.
+  }
+}
+
+export function writeDraftMigration(
+  login: string | undefined,
+  scope: StoredDraftScope,
+  migration?: EmployeeDraftHandoff['legacySelection'],
+) {
+  const key = accountDraftKey(login, scope, 'migration');
+  if (!key) return;
+  try {
+    if (
+      migration?.model ||
+      migration?.skills?.length ||
+      migration?.invalidReferences?.length
+    )
+      sessionStorage.setItem(key, JSON.stringify(migration));
+    else sessionStorage.removeItem(key);
+  } catch {
+    // Draft storage can be blocked.
+  }
+}
+
+export function accountDraftSubmission(
+  loginSessionId: string | undefined,
+  scope: StoredDraftScope,
+) {
+  const key = accountDraftKey(loginSessionId, scope, 'submission');
+  return {
+    read() {
+      if (!key) return;
+      try {
+        const value = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+        if (
+          typeof value?.requestId === 'string' &&
+          typeof value.editor === 'string'
+        )
+          return {
+            requestId: value.requestId as string,
+            editor: value.editor as string,
+            ...(value.preserveEditor === true && {
+              preserveEditor: true as const,
+            }),
+          };
+      } catch {
+        /* Draft storage can be blocked. */
+      }
+    },
+    write(submission?: {
+      requestId: string;
+      editor: string;
+      preserveEditor?: true;
+    }) {
+      if (!key) return;
+      try {
+        if (submission) sessionStorage.setItem(key, JSON.stringify(submission));
+        else sessionStorage.removeItem(key);
+      } catch {
+        /* Draft storage can be blocked. */
+      }
+    },
+  };
+}
 
 function volatileStorage(
   mapKey: (key: string) => string | undefined = (key) => key,
@@ -310,13 +573,22 @@ export function installEmployeeDraftStorage({
 export function installAccountWorkbenchDraftStorage(
   port: Pick<
     EmployeeAccountWorkbenchPort,
-    'signal' | 'principal' | 'getDirectory' | 'loginSessionId' | 'initial'
+    | 'signal'
+    | 'principal'
+    | 'getDirectory'
+    | 'subscribeDirectory'
+    | 'loginSessionId'
+    | 'withdrawnDraftScope'
+    | 'initial'
   >,
 ) {
   if (installed || window !== window.top)
     throw Error('Account draft storage is unavailable');
   const loginPrefix =
     managedPrefix + (port.loginSessionId ?? crypto.randomUUID()) + '/';
+  const session =
+    browserStorage('sessionStorage', managedPrefix) ?? window.sessionStorage;
+  const migrated = new Set<string>();
   const mapKey = (key: string) => {
     if (!accountTabKey(key)) return key;
     if (port.signal.aborted) return;
@@ -343,39 +615,114 @@ export function installAccountWorkbenchDraftStorage(
       employeeInstanceId,
       threadId,
     } = root.target;
-    return (
+    const currentVersion = employeeChoice(
+      directory.workspace,
+      employeeInstanceId,
+    )?.currentVersion.id;
+    if (!currentVersion) return;
+    const prefix =
       loginPrefix +
       [organizationId, personId, workspaceId, employeeInstanceId, threadId]
         .map((id) => id.toLowerCase())
         .join('/') +
+      '/';
+    const scoped =
+      prefix +
+      currentVersion +
       '/' +
-      key
-    );
+      (conversationKey(key) ? conversationPrefix + threadId : key);
+    if (!migrated.has(scoped)) {
+      migrated.add(scoped);
+      const row = directory.workspace.sessions.find(
+        ({ id }) => id === threadId,
+      );
+      if (
+        row?.employeeVersionId === currentVersion &&
+        !row.awaitingFirstPrompt
+      ) {
+        try {
+          const previous = session.getItem(prefix + key);
+          if (previous !== null && session.getItem(scoped) === null)
+            session.setItem(scoped, previous);
+          session.removeItem(prefix + key);
+        } catch {
+          // The browser may restrict persistent storage for this document.
+        }
+      }
+    }
+    return scoped;
   };
-  const session =
-    browserStorage('sessionStorage', managedPrefix) ?? window.sessionStorage;
   const local = browserStorage('localStorage', managedPrefix, mapKey);
   if (local) guardStorageMethods(local, session, mapKey, accountTabKey);
-  if ('threadId' in port.initial) {
-    const directory = port.getDirectory();
-    const root =
-      directory &&
-      findAccountWorkbenchRoot(port.principal, directory, port.initial);
-    // Upstream reads this whole-value snapshot before its first catalog
-    // restore. The guarded key is local to this tab and login.
-    window.localStorage.setItem(
-      currentSessionKey,
-      JSON.stringify(root ? { sessionId: root.target.nativeSessionId } : {}),
+  const employeeVersions = () =>
+    new Map(
+      port
+        .getDirectory()
+        ?.workspace.employees.map((employee) => [
+          (employee.instanceId ?? employee.id).toLowerCase(),
+          employee.currentVersion.id,
+        ]),
     );
-  }
+  let versions = employeeVersions();
+  const offDirectory = port.subscribeDirectory(() => {
+    // Document retirement clears the directory before notifying its listeners.
+    // Only a live directory can withdraw an employee's stored drafts.
+    if (port.signal.aborted || !port.getDirectory()) return;
+    const next = employeeVersions();
+    const retired = new Set(
+      [...versions].flatMap(([id, version]) =>
+        next.get(id) === version ? [] : [id],
+      ),
+    );
+    versions = next;
+    if (!retired.size) return;
+    for (let index = session.length - 1; index >= 0; index--) {
+      const key = session.key(index);
+      if (
+        key?.startsWith(loginPrefix) &&
+        retired.has(key.slice(loginPrefix.length).split('/')[3] ?? '')
+      )
+        session.removeItem(key);
+    }
+  });
+  port.signal.addEventListener('abort', offDirectory, { once: true });
+  const initial =
+    'threadId' in port.initial
+      ? findAccountWorkbenchRoot(
+          port.principal,
+          port.getDirectory(),
+          port.initial,
+        )
+      : undefined;
+  // Only an authorized initial root may be auto-restored by the native catalog.
+  // A new-session entry will open its own root after claiming the intent.
+  window.localStorage.setItem(
+    currentSessionKey,
+    JSON.stringify(
+      initial ? { sessionId: initial.target.nativeSessionId } : {},
+    ),
+  );
   port.signal.addEventListener(
     'abort',
     () => {
       if (port.signal.reason !== 'sign-in' && port.signal.reason !== 'denied')
         return;
+      const scope = port.withdrawnDraftScope;
       for (let index = session.length - 1; index >= 0; index--) {
         const key = session.key(index);
-        if (key?.startsWith(loginPrefix)) session.removeItem(key);
+        if (!key?.startsWith(loginPrefix)) continue;
+        if (scope) {
+          const [, , workspace, employee, thread] = key
+            .slice(loginPrefix.length)
+            .split('/');
+          if (
+            workspace !== scope.workspaceId.toLowerCase() ||
+            employee !== scope.employeeInstanceId.toLowerCase() ||
+            (scope.threadId && thread !== scope.threadId.toLowerCase())
+          )
+            continue;
+        }
+        session.removeItem(key);
       }
     },
     { once: true },

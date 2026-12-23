@@ -824,7 +824,8 @@ integration(
           });
         }
 
-        // Opening the default employee commits no chat session.
+        // This fixture stops at the document entry, before the native client
+        // claims its hidden root. The account workbench suite drives that claim.
         const [employeeRow] = await fixture.db<
           {
             id: string;
@@ -876,12 +877,13 @@ integration(
           await memberPage.goto(`${origin}${legacyPath}`);
           await memberPage.waitForURL(
             (url) =>
-              url.pathname === '/' && url.searchParams.get('mode') === 'draft',
+              url.pathname === '/' &&
+              url.searchParams.get('threadId') === ownSelection.threadId,
           );
           expect(
             new URL(memberPage.url()).searchParams.get('employeeInstanceId'),
           ).toBe(employeeRow!.id);
-          expect(new URL(memberPage.url()).searchParams.has('threadId')).toBe(
+          expect(new URL(memberPage.url()).searchParams.has('mode')).toBe(
             false,
           );
           const text = await memberPage.locator('body').innerText();
@@ -894,8 +896,6 @@ integration(
         const entry = '/';
         const ownQuery = new URLSearchParams(ownSelection);
         const ownHref = entry + '?' + ownQuery;
-        const ownDraftHref =
-          entry + '?' + new URLSearchParams({ mode: 'draft', ...ownEmployee });
         await memberPage.goto(origin + entry + '?' + ownQuery);
         await memberPage.waitForURL(origin + ownHref);
 
@@ -989,7 +989,7 @@ integration(
             documents.push(new URL(response.url()).pathname);
         });
         await signInAs(username);
-        await memberPage.waitForURL(origin + ownDraftHref);
+        await memberPage.waitForURL(origin + ownHref);
         expect(documents).toEqual([entry, entry, entry, entry]);
         expect(
           await memberPage
@@ -1033,7 +1033,7 @@ integration(
         await memberPage.goto(
           `${origin}/chatflow?workspaceId=${foreignWorkspace}`,
         );
-        await memberPage.waitForURL(origin + ownDraftHref);
+        await memberPage.waitForURL(origin + ownHref);
 
         await memberPage.goto(
           origin + foreignHref + '&openError=denied&openError=failed',
@@ -1054,7 +1054,7 @@ integration(
         for (const name of Object.values(privateNames))
           expect(unavailableHtml).not.toContain(name);
         await openWorkbench.click();
-        await memberPage.waitForURL(origin + ownDraftHref);
+        await memberPage.waitForURL(origin + ownHref);
         expect(
           await memberPage
             .locator('[data-employee-id]')

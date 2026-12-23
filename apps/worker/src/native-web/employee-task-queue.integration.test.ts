@@ -293,6 +293,7 @@ import {
 } from './account-employee-tool-guard.js';
 import { accountCapabilityCorrection } from './account-tool-failure-budget.js';
 import {
+  accountDraftSkillRevision,
   projectSkillHistory,
   readSkillHistory,
   returnFileHistoryPrefix,
@@ -3459,48 +3460,51 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
   });
 
-  it('binds the draft skill expectation to the first prompt and its exact replay', async () => {
-    const f = await setup();
-    const skills = [{ name: 'office', revision: 'revision-a' }];
-    const enqueue = (requestId: string, expected = skills) =>
-      f.queue.enqueuePrompt(
-        f.context,
-        f.a,
-        {
-          requestId,
-          input: {
-            request: {
-              sessionId: f.a.nativeSessionId,
-              requestId,
-              content: [{ type: 'text', text: '/office 核对原件。' }],
+  it.each(['revision-a', accountDraftSkillRevision('revision-a')])(
+    'binds the draft skill expectation to the first prompt and its exact replay (%s)',
+    async (revision) => {
+      const f = await setup();
+      const skills = [{ name: 'office', revision }];
+      const enqueue = (requestId: string, expected = skills) =>
+        f.queue.enqueuePrompt(
+          f.context,
+          f.a,
+          {
+            requestId,
+            input: {
+              request: {
+                sessionId: f.a.nativeSessionId,
+                requestId,
+                content: [{ type: 'text', text: '/office 核对原件。' }],
+              },
             },
           },
-        },
-        signal,
-        undefined,
-        { guardFirstPrompt: true, draft: { skills: expected } },
+          signal,
+          undefined,
+          { guardFirstPrompt: true, draft: { skills: expected } },
+        );
+      const first = await enqueue('draft-skill-first');
+      await expect(enqueue('draft-skill-first')).resolves.toEqual(first);
+      await expect(
+        enqueue('draft-skill-first', [
+          { name: 'office', revision: 'revision-b' },
+        ]),
+      ).rejects.toThrow('D_ENTRY_TASK_REQUEST_CONFLICT');
+      const reserved = (await f.queue.reserve(f.initial))!;
+      expect(reserved.id).toBe(first.id);
+      expect(reserved.input.draftSkillsExpectation).toEqual(skills);
+      const armed = (await f.queue.arm(f.initial, reserved, 'dispatch'))!;
+      expect(await f.queue.accepted(f.initial, armed, acceptance(armed))).toBe(
+        true,
       );
-    const first = await enqueue('draft-skill-first');
-    await expect(enqueue('draft-skill-first')).resolves.toEqual(first);
-    await expect(
-      enqueue('draft-skill-first', [
-        { name: 'office', revision: 'revision-b' },
-      ]),
-    ).rejects.toThrow('D_ENTRY_TASK_REQUEST_CONFLICT');
-    const reserved = (await f.queue.reserve(f.initial))!;
-    expect(reserved.id).toBe(first.id);
-    expect(reserved.input.draftSkillsExpectation).toEqual(skills);
-    const armed = (await f.queue.arm(f.initial, reserved, 'dispatch'))!;
-    expect(await f.queue.accepted(f.initial, armed, acceptance(armed))).toBe(
-      true,
-    );
-    await expect(enqueue('draft-skill-after-first')).rejects.toBeInstanceOf(
-      DEntryDraftPromptConflict,
-    );
-    expect(
-      await isolated.db`select request_id from allrice_d_entry_task_queue where thread_id=${f.a.threadId}`,
-    ).toEqual([{ request_id: 'draft-skill-first' }]);
-  });
+      await expect(enqueue('draft-skill-after-first')).rejects.toBeInstanceOf(
+        DEntryDraftPromptConflict,
+      );
+      expect(
+        await isolated.db`select request_id from allrice_d_entry_task_queue where thread_id=${f.a.threadId}`,
+      ).toEqual([{ request_id: 'draft-skill-first' }]);
+    },
+  );
 
   it('definitively rejects a new draft before enqueue on a competing model selection lock', async () => {
     const f = await setup();
@@ -10607,6 +10611,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ).rejects.toMatchObject({ code: 'not_found' });
     }
     await expectUnpublished();
+    const otherEmployee = await readDEntryAccountDirectory(
+      f.context,
+      f.b,
+      f.initial.vmId,
+      signal,
+      { requireActiveAnchor: true },
+    );
+    expect(otherEmployee.workspace.sessions.map(({ id }) => id)).not.toContain(
+      thread.threadId,
+    );
     const readback = (login = f.context, target = thread) =>
       openDEntryAccountThread(
         login,
@@ -10628,6 +10642,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await isolated.db`select id from allrice_chat_sessions where id=${missing.threadId}`,
     ).toEqual([]);
     await expect(open()).resolves.toEqual(thread);
+    expect((await directory(thread.threadId)).roots).toContainEqual(
+      expect.objectContaining({
+        threadId: thread.threadId,
+        nativeSessionId: binding.nativeSessionId,
+      }),
+    );
     const retry = await send();
     const task = (await f.queue.reserve(f.initial))!;
     expect(task.id).toBe(retry.id);
@@ -10643,11 +10663,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await f.queue.accepted(f.initial, armed, acceptance(armed))).toBe(
       true,
     );
-    const publicRow = (await directory()).workspace.sessions.find(
+    const publicRows = (await directory()).workspace.sessions.filter(
       ({ id }) => id === thread.threadId,
     );
-    expect(publicRow?.id).toBe(thread.threadId);
-    expect(publicRow?.awaitingFirstPrompt).toBeUndefined();
+    expect(publicRows).toHaveLength(1);
+    expect(publicRows[0]?.awaitingFirstPrompt).toBeUndefined();
     await expect(
       requireDEntryAccountStartupIdentity(f.context, thread),
     ).resolves.toMatchObject({ threadId: thread.threadId });
@@ -10705,6 +10725,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(
       findExistingDEntryAccountThread(f.context, blank),
     ).resolves.toBe(explicit);
+    await expect(
+      findExistingDEntryAccountThread(f.context, blank, signal, {
+        excludeThreadId: explicit,
+      }),
+    ).resolves.toBeNull();
     const [first, retry] = await Promise.all([
       openDEntryAccountThread(f.context, selection, operationId, signal),
       openDEntryAccountThread(f.context, selection, operationId, signal),

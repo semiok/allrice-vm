@@ -362,7 +362,28 @@ export function createAccountFirstPromptTracker(
           record.finished = true;
         }
       }
-      if (record) applyReceipt(record, receipt);
+      if (record) {
+        if (
+          record.value.requestId === receipt.requestId &&
+          !record.value.text &&
+          receipt.text
+        )
+          record.value = { ...record.value, text: receipt.text };
+        applyReceipt(record, receipt);
+      }
+    },
+    restoreIntent(root: AccountWorkbenchRoot, requestId: string) {
+      if (
+        tracker.draftReceipt(root, requestId) ||
+        !tracker.begin(root, requestId, '')
+      )
+        return;
+      const record = get(root);
+      if (!record) return;
+      record.dispatched = true;
+      record.finished = true;
+      update(record, 'checking');
+      void tracker.reconcile(root, record.signal);
     },
     async dispatch(
       root: AccountWorkbenchRoot,

@@ -117,7 +117,7 @@ export const accountDraftStartupSchema = DEntrySelectionInputSchema.omit({
 }).extend({ mode: z.literal('draft') });
 
 /** Exact restores keep their original wire format. An employee-only startup
- * is admitted only as an explicit local draft. */
+ * carries an admitted new-session intent before the native root is known. */
 export const accountStartupSelectionSchema = z.union([
   accountThreadStartupSchema,
   accountDraftStartupSchema,

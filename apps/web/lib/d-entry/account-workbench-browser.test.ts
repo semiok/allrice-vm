@@ -1,6 +1,7 @@
 import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import {
   accountDraftModelCatalogEndpoint,
+  accountDraftSkillRevisionsKey,
   accountMuxSeatStream,
   brandMediaRelease,
 } from '@allrice/contracts';
@@ -13,7 +14,15 @@ import {
   brandMediaInitialCalendar,
 } from '../../../../packages/dsh-web-composition/src/employee-brand-media-reads';
 import { createEmployeeBrandMediaClient } from '../../../../packages/dsh-web-composition/src/employee-brand-media-client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  assert,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import {
   parseRemoteStreamClientMessage,
   parseRemoteStreamServerMessage,
@@ -23,7 +32,15 @@ import {
   createAccountMuxSeats,
   createAccountWorkbenchBrowser,
 } from './account-workbench-browser';
-import { AccountThreadDataUnavailable } from './account-workbench';
+import {
+  AccountPreviousDraftPending,
+  AccountThreadDataUnavailable,
+} from './account-workbench';
+import {
+  clearAccountDraftHandoff,
+  consumeAccountDraftHandoff,
+  saveAccountDraftHandoffs,
+} from './account-draft-handoff';
 import { createAccountSessionHistoryCache } from './account-session-history-cache';
 import {
   AUTH_AUTHORITY_CHANNEL,
@@ -2385,16 +2402,25 @@ it('keeps a read-only draft catalog from renewing a retired account carrier', as
   });
   const current = f.bootstrap.initial;
   try {
-    await expect(
-      f.workbench.readDraftModelCatalog!(
-        {
-          workspaceId: current.workspaceId,
-          employeeInstanceId: current.employeeInstanceId,
-          employeeVersionId: crypto.randomUUID(),
-        },
-        new AbortController().signal,
-      ),
-    ).rejects.toThrow('Draft model catalog unavailable');
+    const response = await f.transport.fetch(
+      'api/' + accountDraftModelCatalogEndpoint,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'client-request',
+          method: accountDraftModelCatalogEndpoint,
+          rpcId: 'legacy-catalog',
+          payload: {
+            args: {
+              workspaceId: current.workspaceId,
+              employeeInstanceId: current.employeeInstanceId,
+              employeeVersionId: crypto.randomUUID(),
+            },
+          },
+        }),
+      },
+    );
+    expect(response.status).toBe(409);
     expect(rpc).toHaveBeenCalledOnce();
     expect(renew).not.toHaveBeenCalled();
     expect(f.workbench.signal.aborted).toBe(false);
@@ -2434,7 +2460,6 @@ it('renews the authenticated draft without an exact Session or a navigation', as
 it.each([
   'same-route',
   'history-plus',
-  'other-visible-employee',
   'directory-404',
   'missing-thread-404',
   'other-login',
@@ -2442,10 +2467,12 @@ it.each([
   'other-employee',
   '403',
   '404',
+  'thread-403',
   'logout',
 ] as const)(
   'fences a document renewal with one-shot draft custody (%s)',
   async (scenario) => {
+    vi.stubGlobal('navigator', {});
     const values = new Map<string, string>();
     const events = new EventTarget();
     if (scenario === 'directory-404') vi.stubGlobal('window', events);
@@ -2454,67 +2481,45 @@ it.each([
       setItem: (key: string, data: string) => values.set(key, data),
       removeItem: (key: string) => values.delete(key),
     });
-    const f =
-      scenario === 'history-plus'
+    const scopedDenial = scenario === 'thread-403';
+    const f = scopedDenial
+      ? fixture(true, true, false)
+      : scenario === 'history-plus'
         ? fixture(true, true, false)
         : fixture(false, false, false, 'draft');
     const draftScope = {
       workspaceId: f.bootstrap.initial.workspaceId,
-      employeeInstanceId:
-        scenario === 'other-visible-employee'
-          ? crypto.randomUUID()
-          : f.bootstrap.initial.employeeInstanceId,
+      employeeInstanceId: f.bootstrap.initial.employeeInstanceId,
     };
     const login = f.workbench.loginSessionId!;
     const replace = vi.fn();
     Object.assign(location, { replace });
     const readAuthority = f.workbench.queryReadAuthority!();
-    const text = '原始草稿 @企业资料\n第二行 /office ';
-    const saved = {
-      text,
-      references: [
-        {
-          start: text.indexOf('@'),
-          end: text.indexOf('\n'),
-          target: {
-            fileName: '企业资料',
-            pin: {
-              kind: 'deliverable' as const,
-              objectId: crypto.randomUUID(),
-              checksum: 'sha256:' + 'd'.repeat(64),
-            },
-          },
-        },
-      ],
-      skills: [
-        {
-          start: text.indexOf('/office'),
-          end: text.trimEnd().length,
-          name: 'office',
-          revision: 'fixture-revision',
-        },
-      ],
-      files: [
-        new File(['原始附件'], 'reference.csv', {
-          type: 'text/csv',
-          lastModified: 123,
-        }),
-      ],
-      model: {
-        key: 'openai/high',
-        model: 'gpt-6.2-sol',
-        label: 'OpenAI API',
-        provider: 'openai',
-        reasoningEffort: 'high',
-      },
-      operationId: crypto.randomUUID(),
-      requestId: crypto.randomUUID(),
-      receivedCreation: true as const,
-      checkingReceipt: true as const,
+    const files = [
+      new File(['原始附件'], 'reference.csv', {
+        type: 'text/csv',
+        lastModified: 123,
+      }),
+    ];
+    const nativeScope = {
+      ...draftScope,
+      threadId: f.first.threadId,
+      nativeSessionId: f.first.nativeSessionId,
+      employeeVersionId:
+        f.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+      unpublished: scenario !== 'history-plus' && !scopedDenial,
+    };
+    const siblingScope = {
+      ...nativeScope,
+      threadId: f.next.threadId,
+      nativeSessionId: f.next.nativeSessionId,
     };
     const readDraft = vi.fn(() => {
       expect(readAuthority.aborted).toBe(false);
-      return { scope: draftScope, draft: saved };
+      return [
+        { scope: nativeScope, files },
+        ...(scopedDenial ? [{ scope: siblingScope, files }] : []),
+      ];
     });
     f.workbench.bindDraftHandoff!(readDraft);
     let finishRenewal!: (reply: Response) => void;
@@ -2524,26 +2529,8 @@ it.each([
     const next: AccountBootstrap = {
       ...f.bootstrap,
       accountId: crypto.randomUUID(),
-      initial: { ...draftScope, mode: 'draft' },
+      initial: f.bootstrap.initial,
       profile: { ...f.bootstrap.profile, manifestSha256: 'b'.repeat(64) },
-      directory:
-        scenario === 'other-visible-employee'
-          ? {
-              ...f.bootstrap.directory,
-              workspace: {
-                ...f.bootstrap.directory.workspace,
-                employees: [
-                  ...f.bootstrap.directory.workspace.employees,
-                  {
-                    ...f.bootstrap.directory.workspace.employees[0]!,
-                    id: draftScope.employeeInstanceId,
-                    instanceId: draftScope.employeeInstanceId,
-                    isDefault: false,
-                  },
-                ],
-              },
-            }
-          : f.bootstrap.directory,
     };
     const original = fetch;
     const receipt = vi.fn(async (_url: string, init: RequestInit) => {
@@ -2551,7 +2538,9 @@ it.each([
       return Response.json({ receipt: null });
     });
     const renew = vi.fn(async (_url: string, init: RequestInit) => {
-      expect(JSON.parse(String(init.body)).selection).toEqual(next.initial);
+      expect(JSON.parse(String(init.body)).selection).toEqual(
+        f.bootstrap.initial,
+      );
       return pending;
     });
     vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
@@ -2594,28 +2583,51 @@ it.each([
     } else socket.close(1012);
     await vi.waitFor(() => expect(readAuthority.aborted).toBe(true));
     expect(readDraft).toHaveBeenCalledOnce();
-    const marker = 'allrice:account-draft-handoff:v1';
+    const marker = 'allrice:account-draft-handoff:v2';
     await vi.waitFor(() => expect(values.has(marker)).toBe(true));
-    expect(values.get(marker)).not.toContain(saved.text);
+    expect(values.get(marker)).not.toContain('原始附件');
     if (scenario === 'logout') {
       expect(f.workbench.confirmLogout!(login)).toBe(true);
     }
-    const denied = scenario === '403' || scenario === '404';
+    const denied = scopedDenial || scenario === '403' || scenario === '404';
     finishRenewal(
       denied
-        ? new Response(null, { status: Number(scenario) })
+        ? new Response(null, { status: scopedDenial ? 403 : Number(scenario) })
         : Response.json(next),
     );
     if (denied || scenario === 'logout') {
       await vi.waitFor(() => expect(f.workbench.signal.aborted).toBe(true));
-      expect(values.has(marker)).toBe(false);
+      if (scopedDenial) {
+        expect(f.workbench.withdrawnDraftScope).toEqual(f.bootstrap.initial);
+        expect(JSON.parse(values.get(marker)!)).toEqual([
+          expect.objectContaining(siblingScope),
+        ]);
+        const nextDocument = createAccountWorkbenchBrowser(
+          {
+            ...next,
+            initial: { ...f.bootstrap.initial, threadId: f.next.threadId },
+          },
+          login,
+          { root: '', bundles: [] },
+        );
+        try {
+          const signal = new AbortController().signal;
+          const restored = await nextDocument.workbench.consumeDraftHandoff!(
+            siblingScope,
+            signal,
+          );
+          expect(await restored?.files[0]?.text()).toBe('原始附件');
+        } finally {
+          nextDocument.retire();
+        }
+      } else expect(values.has(marker)).toBe(false);
       expect(replace).not.toHaveBeenCalled();
       return;
     }
     await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
     expect(
       Object.fromEntries(new URL(replace.mock.calls[0]![0]).searchParams),
-    ).toEqual(next.initial);
+    ).toMatchObject(f.bootstrap.initial);
     expect(renew).toHaveBeenCalledOnce();
     const scope = {
       ...next.initial,
@@ -2627,19 +2639,39 @@ it.each([
         : {}),
     };
     const reopened = createAccountWorkbenchBrowser(
-      { ...next, initial: scope },
+      {
+        ...next,
+        initial: {
+          workspaceId: scope.workspaceId,
+          employeeInstanceId: scope.employeeInstanceId,
+          threadId: f.first.threadId,
+        },
+        directory: { ...next.directory, roots: [f.first] },
+      },
       scenario === 'other-login' ? crypto.randomUUID() : login,
       { root: '', bundles: [] },
     );
     try {
       const signal = new AbortController().signal;
+      const nativeSelection = {
+        ...scope,
+        ...nativeScope,
+        workspaceId: scope.workspaceId,
+        employeeInstanceId: scope.employeeInstanceId,
+      };
+      const preview = await reopened.workbench.consumeDraftHandoff!(
+        nativeSelection,
+        signal,
+        false,
+      );
+      expect(preview).toBeUndefined();
       const restored = await reopened.workbench.consumeDraftHandoff!(
-        scope,
+        nativeSelection,
         signal,
       );
-      expect(values.has(marker)).toBe(false);
+      expect(values.has(marker)).toBe(scenario === 'other-employee');
       expect(
-        reopened.workbench.consumeDraftHandoff!(scope, signal),
+        reopened.workbench.consumeDraftHandoff!(nativeScope, signal),
       ).toBeUndefined();
       if (
         scenario === 'other-login' ||
@@ -2650,26 +2682,13 @@ it.each([
         expect(receipt).not.toHaveBeenCalled();
         return;
       }
-      expect(restored).toEqual(saved);
-      expect(await restored!.files[0]!.text()).toBe('原始附件');
+      expect(restored).toEqual({ files });
       expect(
-        await reopened.workbench.readDraftReceipt!(
-          scope,
-          signal,
-          restored!.operationId,
-          false,
-          restored!.requestId,
-        ),
-      ).toEqual({
-        threadId: saved.operationId,
-        requestId: saved.requestId,
-        state: 'checking',
-      });
-      expect(receipt).toHaveBeenCalledOnce();
-      const query = new URL(receipt.mock.calls[0]![0], location.origin)
-        .searchParams;
-      expect(query.get('threadId')).toBe(saved.operationId);
-      expect(query.get('requestId')).toBe(saved.requestId);
+        await (restored && 'files' in restored
+          ? restored.files[0]?.text()
+          : undefined),
+      ).toBe('原始附件');
+      expect(receipt).not.toHaveBeenCalled();
       expect(
         f.requests.filter(({ body }) => body.endpoint === 'session/prompt'),
       ).toEqual([]);
@@ -2679,217 +2698,358 @@ it.each([
   },
 );
 
-it.each([
-  ['reload', 'checking'],
-  ['renew', 'checking'],
-  ['reload', 'rejected'],
-  ['reload', 'accepted'],
-  ['reload', 'withdrawn'],
-] as const)(
-  'reads the original first-prompt receipt after %s with result %s',
-  async (resume, expected) => {
-    const f = fixture(true, false, true, 'draft');
-    const login = f.workbench.loginSessionId!;
-    const root = f.workbench.getDirectory()!.roots[0]!;
-    const requestId = crypto.randomUUID();
-    f.workbench.prepareDraftPrompt!(root, requestId);
-    const tracker = f.workbench.firstPrompt!;
-    expect(tracker.begin(root, requestId, '未确认的首问')).toBe(true);
-    const dispatch = vi.fn(async () => new Response(null, { status: 202 }));
-    await tracker.dispatch(root, requestId, 'prompt-rpc', dispatch);
-    const directory = {
-      ...f.bootstrap.directory,
-      revision: 0,
-      roots: [],
-      workspace: { ...f.bootstrap.directory.workspace, sessions: [] },
-    };
-    const next = { ...f.bootstrap, accountId: crypto.randomUUID(), directory };
-    const fetchOriginal = fetch;
-    const receipt = vi.fn<
-      (url: string, init: RequestInit) => Promise<Response>
-    >(async () =>
-      expected === 'withdrawn'
-        ? new Response(null, { status: 403 })
-        : Response.json({
-            receipt: {
-              requestId,
-              state:
-                expected === 'accepted'
-                  ? 'running'
-                  : expected === 'rejected'
-                    ? 'failed'
-                    : 'queued',
-              nativeAccepted: expected === 'accepted',
-              ...(expected === 'rejected' && { nativeNotAccepted: true }),
-            },
-          }),
+it('clears only the document’s own draft handoff in shared IndexedDB', async () => {
+  const f = fixture();
+  const firstTab = new Map<string, string>();
+  const secondTab = new Map<string, string>();
+  const useTab = (tab: Map<string, string>) =>
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, value: string) => tab.set(key, value),
+      removeItem: (key: string) => tab.delete(key),
+    });
+  const pointer = {
+    id: crypto.randomUUID(),
+    ...f.first,
+    loginSessionId: f.workbench.loginSessionId!,
+    employeeVersionId:
+      f.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+    unpublished: true,
+  };
+  try {
+    useTab(firstTab);
+    await saveAccountDraftHandoffs(
+      [{ pointer, payload: { files: [new File(['保留 A'], 'a.txt')] } }],
+      () => true,
     );
-    vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
-      if (url.startsWith('/api/v1/me/native-task-queue?'))
-        return receipt(url, init);
-      if (url.endsWith('/renew')) return Promise.resolve(Response.json(next));
-      if (url.endsWith('/status'))
-        return Promise.resolve(Response.json(directory));
-      return fetchOriginal(url, init);
-    });
-    const unrelated = createAccountWorkbenchBrowser(next, crypto.randomUUID(), {
-      root: '',
-      bundles: [],
-    });
-    const checking = new AbortController().signal;
-    expect(
-      await unrelated.workbench.readDraftReceipt!(next.initial, checking),
-    ).toBeUndefined();
-    expect(receipt).not.toHaveBeenCalled();
-    unrelated.profileTransport.cancel();
-
-    const reopened =
-      resume === 'reload'
-        ? createAccountWorkbenchBrowser(next, login, { root: '', bundles: [] })
-        : undefined;
-    if (reopened) f.cancel();
-    else {
-      f.socket().close(1012);
-      await vi.waitFor(() =>
-        expect(f.workbench.accountId).toBe(next.accountId),
-      );
-    }
-    const workbench = reopened?.workbench ?? f.workbench;
-    try {
-      expect(workbench.getDirectory()?.roots).toEqual([]);
-      expect(await workbench.readDraftReceipt!(next.initial, checking)).toEqual(
+    useTab(secondTab);
+    const second = { ...pointer, id: crypto.randomUUID() };
+    await saveAccountDraftHandoffs(
+      [
         {
-          threadId: root.target.threadId,
-          requestId,
-          state: expected,
+          pointer: second,
+          payload: { files: [new File(['清除 B'], 'b.txt')] },
         },
+      ],
+      () => true,
+    );
+    await clearAccountDraftHandoff();
+    const signal = new AbortController().signal;
+    expect(await consumeAccountDraftHandoff(second.id, signal)).toBeUndefined();
+    useTab(firstTab);
+    const retained = await consumeAccountDraftHandoff(pointer.id, signal);
+    expect(await retained?.files[0]?.text()).toBe('保留 A');
+  } finally {
+    f.cancel();
+  }
+});
+
+it.each([false, true])(
+  'keeps a deferred attachment scoped to a matching unpublished native draft (accepted=%s)',
+  async (accepted) => {
+    const f = fixture();
+    const tab = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, value: string) => tab.set(key, value),
+      removeItem: (key: string) => tab.delete(key),
+    });
+    const bootstrap = {
+      ...f.bootstrap,
+      directory: {
+        ...f.bootstrap.directory,
+        workspace: {
+          ...f.bootstrap.directory.workspace,
+          sessions: f.bootstrap.directory.workspace.sessions.map((row) => ({
+            ...row,
+            ...(row.id === f.first.threadId && {
+              awaitingFirstPrompt: true as const,
+            }),
+          })),
+        },
+      },
+    };
+    const login = f.workbench.loginSessionId!;
+    const assets = { root: '', bundles: [] };
+    const first = createAccountWorkbenchBrowser(bootstrap, login, assets);
+    const next = createAccountWorkbenchBrowser(bootstrap, login, assets);
+    const scope = {
+      ...f.first,
+      employeeVersionId:
+        bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+      unpublished: true,
+    };
+    const original = {
+      ...scope,
+      id: crypto.randomUUID(),
+      loginSessionId: login,
+    };
+    const signal = new AbortController().signal;
+    const editor = { text: '原始正文', references: [] };
+    try {
+      await saveAccountDraftHandoffs(
+        [
+          {
+            pointer: original,
+            payload: { editor, files: [new File(['原始附件'], 'a.txt')] },
+          },
+        ],
+        () => true,
       );
-      expect(receipt).toHaveBeenCalledOnce();
-      const [url, init] = receipt.mock.calls[0]!;
       expect(
-        Object.fromEntries(new URL(url, location.origin).searchParams),
-      ).toEqual({
-        threadId: root.target.threadId,
-        requestId,
+        await first.workbench.consumeDraftHandoff!(
+          scope,
+          signal,
+          true,
+          () => false,
+        ),
+      ).toBeUndefined();
+      await saveAccountDraftHandoffs(
+        [
+          {
+            pointer: { ...original, id: crypto.randomUUID() },
+            payload: { files: [], editor: { text: '新正文', references: [] } },
+          },
+        ],
+        () => true,
+      );
+      expect(
+        await next.workbench.consumeDraftHandoff!(scope, signal),
+      ).toMatchObject({
+        files: [],
+        editor: { text: '新正文' },
       });
-      expect(
-        new Headers(init.headers).get('x-allrice-expected-session-id'),
-      ).toBe(login);
-      if (expected !== 'checking')
+      const recoverOriginal = (payload: { editor?: { text: string } }) =>
+        payload.editor?.text === editor.text;
+      const reclaim = next.workbench.consumeDraftHandoff!;
+      if (accepted) {
+        const root = next.workbench.getDirectory()!.roots[0]!;
+        const prompt = next.workbench.firstPrompt!;
+        const requestId = crypto.randomUUID();
+        expect(prompt.begin(root, requestId, '新正文')).toBe(true);
+        prompt.observed(root, requestId);
+        expect(prompt.wasAccepted(root)).toBe(true);
         expect(
-          await workbench.readDraftReceipt!(next.initial, checking),
+          await reclaim(scope, signal, true, recoverOriginal),
         ).toBeUndefined();
-      expect(dispatch).toHaveBeenCalledOnce();
-      expect(f.requests.some(({ path }) => path.endsWith('/select'))).toBe(
-        false,
-      );
+        expect(
+          await consumeAccountDraftHandoff(original.id, signal),
+        ).toBeUndefined();
+      } else {
+        expect(await reclaim(scope, signal, true, () => false)).toBeUndefined();
+        const restored = await reclaim(scope, signal, true, recoverOriginal);
+        expect(await restored?.files[0]?.text()).toBe('原始附件');
+        expect(
+          await reclaim(scope, signal, true, recoverOriginal),
+        ).toBeUndefined();
+      }
     } finally {
-      (reopened?.profileTransport.cancel ?? f.cancel)();
+      first.profileTransport.cancel();
+      next.profileTransport.cancel();
+      f.cancel();
     }
   },
 );
 
-it('keeps a second browser on the receipt it recovered when the first browser submits again', async () => {
+it('purges a draft handoff as soon as a task delta withdraws its employee', async () => {
+  const f = fixture();
+  const values = new Map<string, string>();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => values.delete(key),
+  });
+  const directory = f.initialProjection;
+  const scope = {
+    ...f.first,
+    employeeVersionId: directory.workspace.employees[0]!.currentVersion.id,
+    unpublished: false,
+  };
+  const pointer = {
+    ...scope,
+    id: crypto.randomUUID(),
+    loginSessionId: f.workbench.loginSessionId!,
+  };
+  try {
+    await saveAccountDraftHandoffs(
+      [
+        {
+          pointer,
+          payload: { files: [new File(['撤权前附件'], 'private.txt')] },
+        },
+      ],
+      () => true,
+    );
+    expect(f.workbench.hasDraftHandoff!(scope)).toBe(true);
+    f.publishMux(f.socket(), f.connectionId, {
+      ...directory,
+      taskStatusFor: [f.first.nativeSessionId],
+      roots: [],
+      workspace: { ...directory.workspace, employees: [], sessions: [] },
+    });
+    await vi.waitFor(() =>
+      expect(f.workbench.getDirectory()?.workspace.employees).toEqual([]),
+    );
+    expect(f.workbench.hasDraftHandoff!(scope)).toBe(false);
+    f.publishMux(f.socket(), f.connectionId, {
+      ...directory,
+      revision: directory.revision + 1,
+    });
+    await vi.waitFor(() =>
+      expect(f.workbench.getDirectory()?.workspace.employees).toEqual(
+        directory.workspace.employees,
+      ),
+    );
+    expect(f.workbench.hasDraftHandoff!(scope)).toBe(false);
+    expect(
+      await consumeAccountDraftHandoff(
+        pointer.id,
+        new AbortController().signal,
+      ),
+    ).toBeUndefined();
+  } finally {
+    f.cancel();
+  }
+});
+
+it.each(['checking', 'rejected', 'accepted', 'withdrawn'] as const)(
+  'reconciles the original first prompt on its rebound native root (%s)',
+  async (expected) => {
+    const first = fixture(true, false, true, 'draft');
+    const login = first.workbench.loginSessionId!;
+    const root = first.workbench.getDirectory()!.roots[0]!;
+    const id = crypto.randomUUID();
+    const tracker = first.workbench.firstPrompt!;
+    expect(tracker.begin(root, id, '未确认的首问')).toBe(true);
+    const dispatch = vi.fn(async () => new Response(null, { status: 202 }));
+    await tracker.dispatch(root, id, 'prompt-rpc', dispatch);
+    const original = fetch;
+    const reply = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(
+      async () =>
+        expected === 'withdrawn'
+          ? new Response(null, { status: 403 })
+          : Response.json({
+              receipt: {
+                requestId: id,
+                state:
+                  expected === 'accepted'
+                    ? 'running'
+                    : expected === 'rejected'
+                      ? 'failed'
+                      : 'queued',
+                nativeAccepted: expected === 'accepted',
+                ...(expected === 'rejected' && { nativeNotAccepted: true }),
+              },
+            }),
+    );
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) =>
+      url.startsWith('/api/v1/me/native-task-queue?')
+        ? reply(url, init)
+        : original(url, init),
+    );
+    const next = { ...first.bootstrap, accountId: crypto.randomUUID() };
+    const unrelated = createAccountWorkbenchBrowser(next, crypto.randomUUID(), {
+      root: '',
+      bundles: [],
+    });
+    const reloaded = createAccountWorkbenchBrowser(next, login, {
+      root: '',
+      bundles: [],
+    });
+    first.cancel();
+    try {
+      const wrong = unrelated.workbench.getDirectory()!.roots[0]!;
+      expect(
+        await unrelated.workbench.blankCreationIntent!(wrong),
+      ).toBeUndefined();
+      expect(reply).not.toHaveBeenCalled();
+
+      const rebound = reloaded.workbench.getDirectory()!.roots[0]!;
+      const resumed = reloaded.workbench.firstPrompt!;
+      expect(await reloaded.workbench.blankCreationIntent!(rebound)).toBe(
+        'sending',
+      );
+      await vi.waitFor(() => {
+        expect(reply).toHaveBeenCalledOnce();
+        if (expected === 'withdrawn')
+          expect(resumed.readAuthority(rebound).aborted).toBe(true);
+        else if (expected === 'accepted')
+          expect(resumed.wasAccepted(rebound)).toBe(true);
+        else if (expected === 'rejected')
+          expect(resumed.draftReceipt(rebound, id)).toBe('rejected');
+        else expect(resumed.read(rebound)?.phase).toBe('checking');
+      });
+      const [url, init] = reply.mock.calls[0]!;
+      expect(
+        Object.fromEntries(new URL(url, location.origin).searchParams),
+      ).toEqual({
+        threadId: root.target.threadId,
+        requestId: id,
+      });
+      expect(
+        new Headers(init.headers).get('x-allrice-expected-session-id'),
+      ).toBe(login);
+      expect(dispatch).toHaveBeenCalledOnce();
+    } finally {
+      unrelated.profileTransport.cancel();
+      reloaded.profileTransport.cancel();
+    }
+  },
+);
+
+it('holds the original receipt identity after another tab retries', async () => {
   const first = fixture(true, false, true, 'draft');
   const login = first.workbench.loginSessionId!;
-  const root = first.workbench.getDirectory()!.roots[0]!;
-  const { threadId } = root.target;
   const second = createAccountWorkbenchBrowser(first.bootstrap, login, {
     root: '',
     bundles: [],
   });
+  const root = first.workbench.getDirectory()!.roots[0]!;
+  const rebound = second.workbench.getDirectory()!.roots[0]!;
+  const originalId = crypto.randomUUID();
+  const retryId = crypto.randomUUID();
   const tracker = first.workbench.firstPrompt!;
-  const original = crypto.randomUUID();
-  const retry = crypto.randomUUID();
-  const submit = async (requestId: string) => {
-    first.workbench.prepareDraftPrompt!(root, requestId);
-    expect(tracker.begin(root, requestId, '保留原始问题')).toBe(true);
-    await tracker.dispatch(
-      root,
-      requestId,
-      'prompt-rpc',
-      async () => new Response(null, { status: 503 }),
-    );
-    tracker.finish(root, requestId);
-  };
-  const fetchOriginal = fetch;
-  let retired = false;
-  let receiptUnavailable = false;
-  const receipt = vi.fn(async (path: string, init: RequestInit) => {
-    const query = new URL(path, location.origin).searchParams;
-    const id = query.get('requestId');
-    expect(query.get('threadId')).toBe(threadId);
-    expect(new Headers(init.headers).get('x-allrice-expected-session-id')).toBe(
-      login,
-    );
-    if (receiptUnavailable) return new Response(null, { status: 503 });
+  const scoped = second.workbench.firstPrompt!;
+  const sent = vi.fn(async () => new Response(null, { status: 503 }));
+  const original = fetch;
+  let cancelled = false;
+  const read = vi.fn(async (url: string, init: RequestInit) => {
+    const query = new URL(url, location.origin).searchParams;
+    expect(query.get('threadId')).toBe(root.target.threadId);
+    expect(query.get('requestId')).toBe(originalId);
     if (init.method === 'POST') {
-      expect(id).toBe(original);
       expect(query.get('action')).toBe('retire-unrecorded');
-      retired = true;
+      cancelled = true;
     }
     return Response.json({
-      receipt:
-        retired && id === original
-          ? {
-              requestId: original,
-              state: 'cancelled',
-              nativeAccepted: false,
-              nativeNotAccepted: true,
-            }
-          : null,
+      receipt: cancelled
+        ? {
+            requestId: originalId,
+            state: 'cancelled',
+            nativeAccepted: false,
+            nativeNotAccepted: true,
+          }
+        : null,
     });
   });
-  vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
-    path.startsWith('/api/v1/me/native-task-queue?')
-      ? receipt(path, init)
-      : fetchOriginal(path, init),
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) =>
+    url.startsWith('/api/v1/me/native-task-queue?')
+      ? read(url, init)
+      : original(url, init),
   );
   try {
-    await submit(original);
-    const signal = second.workbench.signal;
-    const read = second.workbench.readDraftReceipt!;
-    const recovered = await read(first.bootstrap.initial, signal);
-    expect(recovered).toEqual({
-      threadId,
-      requestId: original,
-      state: 'checking',
-    });
-
+    expect(tracker.begin(root, originalId, '保留原始问题')).toBe(true);
+    await tracker.dispatch(root, originalId, 'prompt-rpc', sent);
+    await second.workbench.blankCreationIntent!(rebound);
+    expect(scoped.read(rebound)?.requestId).toBe(originalId);
     await tracker.reconcile(root, first.workbench.signal, true);
-    await submit(retry);
-    expect(tracker.read(root)?.requestId).toBe(retry);
-    receipt.mockClear();
-    receiptUnavailable = true;
-    await expect(
-      read(first.bootstrap.initial, signal, threadId, true, original),
-    ).rejects.toThrow('prompt_retirement_unavailable');
-    expect(receipt).toHaveBeenCalledExactlyOnceWith(
-      '/api/v1/me/native-task-queue?' +
-        new URLSearchParams({ threadId, requestId: original }),
-      expect.objectContaining({ method: 'GET' }),
-    );
-    receiptUnavailable = false;
-    receipt.mockClear();
-    expect(
-      await read(
-        first.bootstrap.initial,
-        signal,
-        recovered!.threadId,
-        true,
-        recovered!.requestId,
-      ),
-    ).toEqual({ threadId, requestId: original, state: 'rejected' });
-    expect(receipt).toHaveBeenCalledExactlyOnceWith(
-      '/api/v1/me/native-task-queue?' +
-        new URLSearchParams({ threadId, requestId: original }),
-      expect.objectContaining({ method: 'GET' }),
-    );
-    expect(await read(first.bootstrap.initial, signal)).toEqual({
-      threadId,
-      requestId: retry,
-      state: 'checking',
-    });
+    expect(tracker.begin(root, retryId, '新的问题')).toBe(true);
+    await tracker.dispatch(root, retryId, 'prompt-rpc', sent);
+    await scoped.reconcile(rebound, second.workbench.signal);
+    expect(scoped.draftReceipt(rebound, originalId)).toBe('rejected');
+    expect(scoped.read(rebound)?.requestId).not.toBe(retryId);
+    expect(tracker.read(root)?.requestId).toBe(retryId);
+    expect(sent).toHaveBeenCalledTimes(2);
   } finally {
     second.profileTransport.cancel();
     first.cancel();
@@ -3582,6 +3742,125 @@ function rpcEnvelope(
     payload: { args },
   });
 }
+
+it('pins a native skill choice until the user explicitly reselects after a catalog change', async () => {
+  const f = fixture();
+  const original = globalThis.fetch;
+  let revision = 'report-v1';
+  let includeEvidence = true;
+  let reportEnabled = true;
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+    if (!path.endsWith('/rpc')) return original(path, init);
+    const body = JSON.parse(String(init.body));
+    if (body.endpoint !== 'skills/list') return original(path, init);
+    const { rpcId } = JSON.parse(body.envelope);
+    return Promise.resolve(
+      Response.json({
+        type: 'server-response',
+        rpcId,
+        result: {
+          ok: true,
+          value: {
+            skills: [
+              { name: 'office' },
+              ...(reportEnabled ? [{ name: 'report' }] : []),
+            ],
+            ...(includeEvidence && {
+              [accountDraftSkillRevisionsKey]: reportEnabled
+                ? [{ name: 'report', revision }]
+                : [],
+            }),
+          },
+        },
+      }),
+    );
+  });
+  const browser = createAccountWorkbenchBrowser(
+    {
+      ...f.bootstrap,
+      directory: {
+        ...f.bootstrap.directory,
+        workspace: {
+          ...f.bootstrap.directory.workspace,
+          sessions: f.bootstrap.directory.workspace.sessions.map((row) => ({
+            ...row,
+            ...(row.id === f.first.threadId && {
+              awaitingFirstPrompt: true as const,
+            }),
+          })),
+        },
+      },
+    },
+    f.workbench.loginSessionId!,
+    { root: '', bundles: [] },
+  );
+  const { workbench, profileTransport } = browser;
+  const [root, other] = workbench.getDirectory()!.roots;
+  const signal = new AbortController().signal;
+  const menu = (sessionId: string) =>
+    profileTransport.transport.fetch('api/skills/list', {
+      method: 'POST',
+      body: rpcEnvelope('skills/list', crypto.randomUUID(), {
+        request: { sessionId },
+      }),
+    });
+  try {
+    const verify = workbench.verifyDraftSkillChoices!;
+    expect(workbench.readDraftSkillChoice!(root!, 'report')).toEqual({});
+    await expect(verify(root!, [{ name: 'report' }], signal)).resolves.toBe(
+      false,
+    );
+    expect(workbench.readDraftSkillChoice!(root!, 'report')).toEqual({
+      revision: 'report-v1',
+    });
+    expect(workbench.readDraftSkillChoice!(root!, 'office')).toEqual({});
+    const reply = await menu(root!.target.nativeSessionId);
+    expect((await reply.json()).result.value).toEqual({
+      skills: [{ name: 'office' }, { name: 'report' }],
+    });
+    const first = workbench.readDraftSkillChoice!(root!, 'report');
+    expect(first).toEqual({ revision: 'report-v1' });
+    expect(workbench.readDraftSkillChoice!(root!, 'office')).toEqual({
+      revision: null,
+    });
+    expect(workbench.readDraftSkillChoice!(other!, 'report')).toBeUndefined();
+    expect(workbench.readDraftSkillChoice!(root!, 'settings')).toBeUndefined();
+
+    reportEnabled = false;
+    await expect(
+      workbench.checkNativeSkill!(root!, 'office', signal),
+    ).resolves.toBe(true);
+    await expect(
+      workbench.checkNativeSkill!(root!, 'report', signal),
+    ).resolves.toBe(false);
+    reportEnabled = true;
+    revision = 'report-v2';
+    expect(workbench.readDraftSkillChoice!(root!, 'report')).toEqual(first);
+    await expect(
+      verify(root!, [{ name: 'report', ...first }], signal),
+    ).resolves.toBe(false);
+    const reselected = workbench.readDraftSkillChoice!(root!, 'report');
+    expect(reselected).toEqual({ revision: 'report-v2' });
+    await expect(
+      verify(root!, [{ name: 'report', ...reselected }], signal),
+    ).resolves.toBe(true);
+
+    includeEvidence = false;
+    await menu(root!.target.nativeSessionId);
+    const unconfirmed = workbench.readDraftSkillChoice!(root!, 'report');
+    expect(unconfirmed).toEqual({ revision: undefined });
+    includeEvidence = true;
+    await expect(
+      verify(root!, [{ name: 'report', ...unconfirmed }], signal),
+    ).resolves.toBe(false);
+    expect(workbench.readDraftSkillChoice!(root!, 'report')).toEqual(
+      reselected,
+    );
+  } finally {
+    profileTransport.cancel();
+    f.cancel();
+  }
+});
 
 describe('startup read-only RPC deduplication and post-nav client timing', () => {
   function serverOk(
@@ -6788,6 +7067,61 @@ it('routes only a bounded team stop while any authorized history hold remains', 
   }
 });
 
+it('restores the current tab’s edited draft ahead of a newer blank released by another tab', async () => {
+  const firstTab = createAccountBlankIntents();
+  const secondTab = createAccountBlankIntents();
+  const scope = crypto.randomUUID();
+  const employeeVersionId = crypto.randomUUID();
+  const firstLease = crypto.randomUUID();
+  const otherLease = crypto.randomUUID();
+  const signal = new AbortController().signal;
+  const first = await firstTab.claim(
+    scope,
+    'history-a',
+    false,
+    signal,
+    () => true,
+    undefined,
+    firstLease,
+    { employeeVersionId },
+  );
+  assert.isDefined(first);
+  assert.notEqual(first, 'checking');
+  await firstTab.occupy(scope, first, firstLease, true, signal);
+  await firstTab.change(scope, first, 'draft', signal);
+  await firstTab.occupy(scope, first, firstLease, false, signal);
+
+  const other = await secondTab.claim(
+    scope,
+    'history-b',
+    false,
+    signal,
+    () => true,
+    undefined,
+    otherLease,
+    { employeeVersionId },
+  );
+  assert.isDefined(other);
+  assert.notEqual(other, 'checking');
+  expect(other).not.toBe(first);
+  await secondTab.occupy(scope, other, otherLease, true, signal);
+  await secondTab.occupy(scope, other, otherLease, false, signal);
+
+  const onPublished = vi.fn();
+  const recalled = await firstTab.claim(
+    scope,
+    'another-employee',
+    false,
+    signal,
+    (_id, _crossAnchor, ownsDraft) => ownsDraft || 'checking',
+    undefined,
+    crypto.randomUUID(),
+    { employeeVersionId, onPublished },
+  );
+  expect(recalled).toBe(first);
+  expect(onPublished).toHaveBeenCalledExactlyOnceWith(first, true);
+});
+
 it('uses one exact creation ID for the same blank intent across documents', async () => {
   const shared = new Map<string, string>();
   vi.stubGlobal('localStorage', {
@@ -6797,7 +7131,7 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
   const a = createAccountBlankIntents();
   const b = createAccountBlankIntents();
   const signal = new AbortController().signal;
-  const first = await Promise.all([
+  const [firstId, matchingId] = await Promise.all([
     a.claim(
       'same-login/workspace/employee/version',
       'prior',
@@ -6813,33 +7147,35 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
       () => true,
     ),
   ]);
-  expect(first[0]).toBe(first[1]);
+  assert.isDefined(firstId);
+  expect(firstId).toBe(matchingId);
   expect(
     await b.claim(
       'same-login/workspace/employee/version',
-      first[0],
+      firstId,
       false,
       signal,
       () => true,
     ),
-  ).toBe(first[0]);
+  ).toBe(firstId);
   const scope = 'same-login/workspace/employee/version';
-  await a.change(scope, first[0], 'draft', signal);
-  expect((await b.readIntent(scope, first[0], signal))?.phase).toBe('draft');
+  await a.change(scope, firstId, 'draft', signal);
+  expect((await b.readIntent(scope, firstId, signal))?.phase).toBe('draft');
   const originalRequest = 'original-request';
-  await a.change(scope, first[0], 'sending', signal, originalRequest);
+  await a.change(scope, firstId, 'sending', signal, originalRequest);
   const refreshedTab = createAccountBlankIntents();
-  const read = (id = first[0]) => refreshedTab.readIntent(scope, id, signal);
+  const read = (id = firstId) => refreshedTab.readIntent(scope, id, signal);
   expect((await read())?.phase).toBe('sending');
   const afterHistory = await Promise.all(
     [a, b].map((tab) =>
-      tab.claim(scope, first[0], false, signal, () => true, first[0]),
+      tab.claim(scope, firstId, false, signal, () => true, firstId),
     ),
   );
-  expect(afterHistory[0]).not.toBe(first[0]);
+  expect(afterHistory[0]).not.toBe(firstId);
   expect(afterHistory[1]).toBe(afterHistory[0]);
   const other = await b.claim(scope, 'other-anchor', false, signal, () => true);
-  expect(other).not.toBe(first[0]);
+  assert.isDefined(other);
+  expect(other).not.toBe(firstId);
   expect((await read())?.requestId).toBe(originalRequest);
   const nextFromSameAnchor = await refreshedTab.claim(
     scope,
@@ -6848,34 +7184,34 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
     signal,
     () => true,
   );
-  expect(nextFromSameAnchor).not.toBe(first[0]);
+  expect(nextFromSameAnchor).not.toBe(firstId);
   expect((await read())?.requestId).toBe(originalRequest);
-  await a.change(scope, first[0], 'retired', signal, 'unrelated-request');
+  await a.change(scope, firstId, 'retired', signal, 'unrelated-request');
   expect((await read())?.phase).toBe('sending');
-  await a.change(scope, first[0], 'retired', signal, originalRequest);
+  await a.change(scope, firstId, 'retired', signal, originalRequest);
   expect(await read()).toBeUndefined();
   expect(
-    await refreshedTab.readIntent(scope, first[0], signal, true),
+    await refreshedTab.readIntent(scope, firstId, signal, true),
   ).toMatchObject({
     phase: 'retired',
     requestId: originalRequest,
   });
-  await a.change(scope, first[0], 'sending', signal, originalRequest);
+  await a.change(scope, firstId, 'sending', signal, originalRequest);
   expect(await read()).toBeUndefined();
   expect(await b.claim(scope, 'prior', false, signal, () => true)).toBe(
     nextFromSameAnchor,
   );
   const retryRequest = 'retry-request';
-  await a.change(scope, first[0], 'sending', signal, retryRequest);
-  await a.change(scope, first[0], 'retired', signal, originalRequest);
+  await a.change(scope, firstId, 'sending', signal, retryRequest);
+  await a.change(scope, firstId, 'retired', signal, originalRequest);
   expect(await read()).toMatchObject({
     phase: 'sending',
     requestId: retryRequest,
   });
   expect(
-    await refreshedTab.claim(scope, first[0], false, signal, () => true),
+    await refreshedTab.claim(scope, firstId, false, signal, () => true),
   ).toBe(afterHistory[0]);
-  await a.change(scope, first[0], 'accepted', signal, retryRequest);
+  await a.change(scope, firstId, 'accepted', signal, retryRequest);
   expect((await read(other))?.phase).toBe('empty');
   expect(await b.claim(scope, 'prior', false, signal, () => true)).toBe(
     nextFromSameAnchor,
@@ -6888,7 +7224,7 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
       signal,
       () => true,
     ),
-  ).not.toBe(first[0]);
+  ).not.toBe(firstId);
 });
 
 it('retires the exact unused creation after open fails and preserves in-flight prompts', async () => {
@@ -6899,10 +7235,12 @@ it('retires the exact unused creation after open fails and preserves in-flight p
   const claim = (anchor: string) =>
     registry.claim(scope, anchor, false, signal, () => true);
   const failed = await claim('history');
+  assert.isDefined(failed);
   const other = await claim('other-history');
   await registry.change(scope, failed, 'retire-empty', signal);
   expect(await otherTab.readIntent(scope, failed, signal)).toBeUndefined();
   const retried = await claim('history');
+  assert.isDefined(retried);
   expect(retried).not.toBe(failed);
   expect(
     await otherTab.claim(scope, 'history', false, signal, () => true),
@@ -6950,6 +7288,7 @@ it('claims a confirmed empty root across anchors only after the other view relea
     undefined,
     held,
   );
+  assert.isDefined(old);
   const claimedWhileHeld = await b.claim(
     scope,
     'different',
@@ -7006,6 +7345,7 @@ it('keeps the lost creation UUID shareable only before its view is published', a
     undefined,
     firstLease,
   );
+  assert.isDefined(id);
   expect(await stale.claim(scope, oldAnchor, false, signal, unpublished)).toBe(
     id,
   );
@@ -7023,6 +7363,86 @@ it('keeps the lost creation UUID shareable only before its view is published', a
   expect(other).not.toBe(id);
 });
 
+it('checks an unrecorded previous-version submission and withdraws only on request', async () => {
+  const values = new Map<string, string>();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => values.delete(key),
+  });
+  const f = fixture();
+  const intents = createAccountBlankIntents(true);
+  const { workspaceId, employeeInstanceId, personId, organizationId } = f.first;
+  const scope = JSON.stringify([
+    f.workbench.loginSessionId,
+    personId,
+    organizationId,
+    workspaceId,
+    employeeInstanceId,
+    'draft-first-prompt',
+  ]);
+  const currentVersion =
+    f.bootstrap.directory.workspace.employees[0]!.currentVersion.id;
+  const signal = new AbortController().signal;
+  const requestId = crypto.randomUUID();
+  const old = await intents.claim(
+    scope,
+    undefined,
+    false,
+    signal,
+    () => true,
+    undefined,
+    undefined,
+    { employeeVersionId: crypto.randomUUID() },
+  );
+  assert.isDefined(old);
+  await intents.change(scope, old, 'draft', signal);
+  await intents.change(scope, old, 'sending', signal, requestId);
+  const calls: string[] = [];
+  const original = fetch;
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+    if (!url.startsWith('/api/v1/me/native-task-queue?'))
+      return original(url, init);
+    const params = new URL(url, 'https://example.test/').searchParams;
+    expect(params.get('threadId')).toBe(old);
+    expect(params.get('requestId')).toBe(requestId);
+    calls.push(init.method!);
+    if (init.method === 'GET')
+      return Promise.resolve(Response.json({ receipt: null }));
+    expect(params.get('action')).toBe('retire-unrecorded');
+    return Promise.resolve(
+      Response.json({
+        receipt: {
+          requestId,
+          state: 'cancelled',
+          nativeAccepted: false,
+          nativeNotAccepted: true,
+        },
+      }),
+    );
+  });
+  try {
+    const pending = await f.workbench
+      .openThread(
+        { workspaceId, employeeInstanceId },
+        { create: true, draft: true, signal },
+      )
+      .catch((error: unknown) => error);
+    expect(pending).toBeInstanceOf(AccountPreviousDraftPending);
+    expect(calls).toEqual(['GET']);
+    expect(
+      await intents.readPriorVersionPrompt(scope, currentVersion, signal),
+    ).toMatchObject({ id: old, requestId });
+    await (pending as AccountPreviousDraftPending).withdraw!(signal);
+    expect(calls).toEqual(['GET', 'POST']);
+    await expect(
+      intents.readPriorVersionPrompt(scope, currentVersion, signal),
+    ).resolves.toBeUndefined();
+  } finally {
+    f.cancel();
+  }
+});
+
 it('requires transactional storage before claiming a blank creation ID', async () => {
   vi.stubGlobal('indexedDB', undefined);
   const setItem = vi.fn();
@@ -7036,6 +7456,30 @@ it('requires transactional storage before claiming a blank creation ID', async (
     registry.change('scope', crypto.randomUUID(), 'sending', signal, 'first'),
   ).rejects.toMatchObject({ name: 'NotSupportedError' });
   expect(setItem).not.toHaveBeenCalled();
+});
+
+it('restores a history address only after its exact conversation was opened', async () => {
+  const intents = createAccountBlankIntents();
+  const signal = new AbortController().signal;
+  const scope = 'history-restore';
+  const lease = crypto.randomUUID();
+  const employeeVersionId = crypto.randomUUID();
+  const claim = (restoreOnly: boolean) =>
+    intents.claim(
+      scope,
+      'prior',
+      false,
+      signal,
+      () => 'unpublished',
+      undefined,
+      lease,
+      { restoreOnly, employeeVersionId },
+    );
+  const threadId = await claim(false);
+  assert.isDefined(threadId);
+  expect(await claim(true)).toBeUndefined();
+  await intents.occupy(scope, threadId, lease, true, signal);
+  await expect(claim(true)).resolves.toBe(threadId);
 });
 
 it('blocks a first prompt encoded after queue authority was withdrawn', async () => {

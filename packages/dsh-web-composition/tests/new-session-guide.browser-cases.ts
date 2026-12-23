@@ -41,15 +41,16 @@ export function composerBottom(page: Page) {
     .evaluate((card) => card.getBoundingClientRect().bottom);
 }
 
-export const localSessionDraft = (page: Page) =>
-  page
-    .getByRole('region', { name: '新建对话', exact: true })
-    .and(page.locator('[data-allrice-session-draft]'));
+export const nativeConversation = (page: Page) =>
+  page.locator(
+    '[data-conversation-content][data-conversation-variant="main"][data-conversation-session]',
+  );
 
 export async function verifyDraftComposerParity(
   page: Page,
   options: {
     openDraft(): Promise<void>;
+    matchDraftModel?(): Promise<void>;
     openNative(): Promise<void>;
     setTheme(mode: 'light' | 'dark'): Promise<void>;
     nativeAccent: string;
@@ -64,7 +65,9 @@ export async function verifyDraftComposerParity(
     ? await createBrowserArtifacts(evidenceParent)
     : undefined;
   const native = page.locator('[data-composer-card]:visible');
-  const draft = localSessionDraft(page).locator('form');
+  const draft = nativeConversation(page).locator(
+    '[data-composer-card]:visible',
+  );
   const switchName = '当前会话的团队任务';
   const states = [
     { text: '' },
@@ -75,37 +78,22 @@ export async function verifyDraftComposerParity(
   ];
 
   const read = (card: Locator, local: boolean) => {
-    const sample = {
-      local,
-      accent: local ? options.draftAccent : options.nativeAccent,
-    };
-    return card.evaluate(async (card, { local, accent }) => {
+    const accent = local ? options.draftAccent : options.nativeAccent;
+    return card.evaluate(async (card, accent) => {
       await new Promise<void>((resolve) =>
         requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
       );
       const input = card.querySelector('[data-composer-input]')!;
       const scroll = card.querySelector('[data-input-scroll]')!;
       const row = card.lastElementChild!;
-      const tools = local
-        ? row.querySelector('[data-composer-action="attach"]')!.parentElement!
-        : row.firstElementChild!;
+      const tools = row.firstElementChild!;
       const trailing = row.lastElementChild!;
       const attach = tools.querySelector('button')!;
-      const send = local
-        ? card.querySelector('[data-composer-action="send"]')!
-        : trailing.lastElementChild!;
-      const model = trailing.querySelector(
-        local ? '[data-draft-model-trigger]' : '[aria-haspopup="menu"]',
-      )!;
-      const effort = local
-        ? model.querySelector('[data-draft-model-effort]')
-        : model.querySelector(':scope > span:nth-of-type(2)');
-      const modelName = local
-        ? model.querySelector('[data-draft-model-name]')
-        : model.querySelector('[data-model-id]');
-      const placeholder = local
-        ? card.querySelector('[data-draft-composer-placeholder]')
-        : input.nextElementSibling;
+      const send = trailing.lastElementChild!;
+      const model = trailing.querySelector('[aria-haspopup="menu"]')!;
+      const effort = model.querySelector(':scope > span:nth-of-type(2)');
+      const modelName = model.querySelector('[data-model-id]');
+      const placeholder = input.nextElementSibling;
       const bounds = card.getBoundingClientRect();
       const shape = (node: Element) => {
         const { left, top, right, bottom, width, height } =
@@ -197,7 +185,7 @@ export async function verifyDraftComposerParity(
           style: css(send, ['background-color', 'transform']),
         },
       };
-    }, sample);
+    }, accent);
   };
 
   const results: {
@@ -237,13 +225,20 @@ export async function verifyDraftComposerParity(
         }
         await clearGuideDraft(native.locator('[data-composer-input]'));
         await options.openDraft();
+        expect(
+          await page
+            .locator(
+              '[data-allrice-session-draft], [data-allrice-draft-overlay]',
+            )
+            .count(),
+        ).toBe(0);
         const toggle = draft.getByRole('switch', { name: switchName });
         expect(await toggle.count()).toBe(0);
         expect(
           await native.getByRole('switch', { name: switchName }).count(),
         ).toBe(0);
         const editor = draft.getByRole('textbox');
-        await draft.locator('[data-draft-model-effort]').waitFor({
+        await draft.locator('[aria-haspopup="menu"] [data-model-id]').waitFor({
           state: 'attached',
         });
         await expect
@@ -251,9 +246,10 @@ export async function verifyDraftComposerParity(
             editor.evaluate((node) => document.activeElement === node),
           )
           .toBe(true);
+        await options.matchDraftModel?.();
         for (const [index, { text }] of states.entries()) {
           await editor.fill(text);
-          await expect.poll(() => editor.inputValue()).toBe(text);
+          await expect.poll(() => editor.innerText()).toBe(text);
           await page.mouse.move(0, 0);
           const local = await read(draft, true);
           results.push({
@@ -278,7 +274,8 @@ export async function verifyDraftComposerParity(
                 path: join(artifacts, `draft-${width}-${theme}-shadow.png`),
               }),
             });
-            const frame = '[data-allrice-session-draft] form';
+            const frame =
+              '[data-conversation-variant="main"] [data-composer-card]';
             let painted = shadow;
             if (theme === 'dark') {
               // DSH's 3% black blur rounds to the surface color in dark mode.
@@ -314,7 +311,7 @@ export async function verifyDraftComposerParity(
         }
         await editor.fill('');
         if (width === 390 && theme === 'light') {
-          const model = draft.locator('[data-draft-model-trigger]');
+          const model = draft.locator('[aria-haspopup="menu"]');
           await model.hover();
           expect(
             await model.evaluate((node) => {
@@ -328,7 +325,7 @@ export async function verifyDraftComposerParity(
             height: '28px',
             background: expect.not.stringMatching(/^rgba\(0, 0, 0, 0\)$/),
           });
-          const guide = localSessionDraft(page);
+          const guide = blankSessionGuide(page);
           await guide.locator('[data-guide-page]').first().click();
           const back = guide.getByRole('button', {
             name: '返回新会话',
@@ -439,23 +436,29 @@ export async function verifyDraftComposerParity(
   }
 }
 
-export async function timeIdleNewSessionClick(page: Page, plus: Locator) {
-  const measurement = await plus.evaluateHandle((button) => {
+export async function timeIdleNewSessionClick(
+  page: Page,
+  plus: Locator,
+  differentFrom?: string,
+) {
+  const measurement = await plus.evaluateHandle((button, previousSessionId) => {
     const measured = Promise.withResolvers<number>();
     button.addEventListener(
       'click',
       () => {
         const clickedAt = performance.now();
         const editor = () =>
-          document.querySelector<HTMLTextAreaElement>(
-            '[data-allrice-session-draft] textarea',
+          document.querySelector<HTMLElement>(
+            '[data-conversation-variant="main"] [data-composer-input][contenteditable="true"]',
           );
         const measure = () => {
           const textbox = editor();
+          if (!textbox || document.activeElement !== textbox) return;
           if (
-            !textbox ||
-            textbox.readOnly ||
-            document.activeElement !== textbox
+            previousSessionId &&
+            textbox
+              .closest('[data-conversation-session]')
+              ?.getAttribute('data-conversation-session') === previousSessionId
           )
             return;
           dispose();
@@ -472,24 +475,28 @@ export async function timeIdleNewSessionClick(page: Page, plus: Locator) {
           const textbox = editor();
           measured.reject(
             Error(
-              `Draft did not receive focus (editor=${!!textbox}, readOnly=${textbox?.readOnly}, focus=${document.activeElement?.tagName}).`,
+              `Draft did not receive focus (editor=${!!textbox}, focus=${document.activeElement?.tagName}).`,
             ),
           );
         }, 1_000);
         document.addEventListener('focusin', measure);
-        observer.observe(document.body, { subtree: true, childList: true });
+        observer.observe(document.body, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+        });
         requestAnimationFrame(measure);
       },
       { once: true, capture: true },
     );
     return { ready: () => measured.promise };
-  });
+  }, differentFrom);
   try {
     await plus.click();
     const elapsed = await measurement.evaluate((value) => value.ready());
     expect(elapsed).toBeLessThan(200);
     expect(
-      await localSessionDraft(page).getByRole('textbox').isEditable(),
+      await nativeConversation(page).getByRole('textbox').isEditable(),
     ).toBe(true);
     return elapsed;
   } finally {
@@ -508,56 +515,32 @@ export async function recordFirstPromptComposer(page: Page) {
     const visible = (element: Element) =>
       !!element.getClientRects().length &&
       getComputedStyle(element).visibility === 'visible';
+    let originalEditor: Element | undefined | null;
     const sample = () => {
-      const forms = [
-        ...document.querySelectorAll('[data-allrice-session-draft] form'),
-      ].filter(visible);
-      const draft =
-        forms.find((form) => form.closest('[data-allrice-draft-overlay]')) ??
-        forms[0];
-      const overlay = draft?.closest('[data-allrice-draft-overlay]');
-      const native = [
+      const card = [
         ...document.querySelectorAll(
           '[data-conversation-variant="main"] [data-composer-card]',
         ),
       ].find(visible);
-      const card = draft ?? native;
+      const editor = card?.querySelector('[data-composer-input]');
+      originalEditor ??= editor;
       const row = card?.lastElementChild;
-      const scrollport =
-        card?.closest<HTMLElement>('[data-conversation-scroll]') ??
-        (draft?.parentElement?.parentElement as HTMLElement | undefined);
+      const scrollport = card?.closest<HTMLElement>(
+        '[data-conversation-scroll]',
+      );
       const style = scrollport && getComputedStyle(scrollport);
       const border = style
         ? parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth)
         : 0;
       return {
-        stage: overlay
-          ? 'overlay'
-          : draft
-            ? draft.getAttribute('aria-busy') === 'true'
-              ? 'busy'
-              : 'draft'
-            : native
-              ? 'native'
-              : 'missing',
+        sameEditor: !!editor && editor === originalEditor,
+        imitationCount: document.querySelectorAll(
+          '[data-allrice-session-draft], [data-allrice-draft-overlay]',
+        ).length,
         card: shape(card),
-        attach: shape(
-          draft
-            ? draft.querySelector('[data-composer-action="attach"]')
-            : row?.firstElementChild?.querySelector('button'),
-        ),
-        model: shape(
-          draft
-            ? draft.querySelector('[data-draft-model-trigger]')
-            : row?.querySelector(
-                '[data-slot="conversation.input.model"] button, button[aria-label^="选择模型，当前"]',
-              ),
-        ),
-        primary: shape(
-          draft
-            ? draft.querySelector('[data-composer-action="send"]')
-            : row?.lastElementChild?.lastElementChild,
-        ),
+        attach: shape(row?.firstElementChild?.querySelector('button')),
+        model: shape(row?.querySelector('[aria-haspopup="menu"]')),
+        primary: shape(row?.lastElementChild?.lastElementChild),
         scrollport: scrollport && {
           clientWidth: scrollport.clientWidth,
           gutter: scrollport.offsetWidth - scrollport.clientWidth - border,
@@ -595,25 +578,23 @@ export async function recordFirstPromptComposer(page: Page) {
           JSON.stringify(frames, null, 2),
         );
       }
-      const stages = frames
-        .filter(({ stage }, index) => stage !== frames[index - 1]?.stage)
-        .map(({ stage }) => stage);
-      expect(stages, name).toEqual(['draft', 'busy', 'overlay', 'native']);
       const first = frames[0]!;
       expect(first.card?.height, name).toBeGreaterThan(0);
       expect(first.attach?.height, name).toBe(32);
       expect(first.model?.height, name).toBe(28);
       expect(first.primary?.height, name).toBe(32);
       for (const frame of frames) {
-        const context =
-          name + ' ' + frame.stage + ' ' + JSON.stringify(frame.scrollport);
-        expect(frame.card, context).toEqual(first.card);
-        expect(frame.attach, context).toEqual(first.attach);
-        expect(frame.primary, context).toEqual(first.primary);
-        expect(frame.model, context).toEqual(first.model);
-        expect(frame.scrollport?.gutter, context).toBe(
-          first.scrollport?.gutter,
-        );
+        expect(frame.sameEditor, name).toBe(true);
+        expect(frame.imitationCount, name).toBe(0);
+        expect(frame.card, name).toMatchObject({
+          left: first.card!.left,
+          width: first.card!.width,
+          bottom: first.card!.bottom,
+        });
+        expect(frame.attach, name).toEqual(first.attach);
+        expect(frame.primary, name).toEqual(first.primary);
+        expect(frame.model, name).toEqual(first.model);
+        expect(frame.scrollport?.gutter, name).toBe(first.scrollport?.gutter);
       }
       if (gutter === 'classic')
         expect(first.scrollport?.gutter).toBeGreaterThan(0);
@@ -622,7 +603,6 @@ export async function recordFirstPromptComposer(page: Page) {
         name,
         size: first.card,
         gutter: first.scrollport?.gutter,
-        stages,
         frames: frames.length,
         maxDelta: 0,
       });

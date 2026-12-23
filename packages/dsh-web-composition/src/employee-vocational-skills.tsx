@@ -465,15 +465,24 @@ export function bindEmployeeVocationalSkills(
           sessionId
             ? async (name, signal, prompt) => {
                 const binding = currentBinding();
-                if (!binding) return 'session-not-ready';
-                const catalog = await ctx.remote.skills
-                  .list({ sessionId }, signal)
-                  .catch(() => undefined);
+                if (!owned || !binding) return 'session-not-ready';
+                const available = workbench.checkNativeSkill
+                  ? await workbench
+                      .checkNativeSkill(owned.root, name, signal)
+                      .catch(() => undefined)
+                  : await ctx.remote.skills.list({ sessionId }, signal).then(
+                      (catalog) =>
+                        catalog.ok
+                          ? catalog.value.skills.some(
+                              (entry) => entry.name === name,
+                            )
+                          : undefined,
+                      () => undefined,
+                    );
                 signal.throwIfAborted();
                 if (currentBinding() !== binding) return 'session-not-ready';
-                if (!catalog?.ok) return 'catalog-failed';
-                if (!catalog.value.skills.some((entry) => entry.name === name))
-                  return 'not-enabled';
+                if (available === undefined) return 'catalog-failed';
+                if (!available) return 'not-enabled';
                 return initializeDraft(prompt);
               }
             : undefined

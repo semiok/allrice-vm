@@ -264,6 +264,7 @@ export function observePrincipalSkills(
           throw new SkillAuthorityError('catalog_changed');
       };
       return {
+        catalog: observed?.result.entries,
         assertCurrent,
         async verify(signal: AbortSignal) {
           const active = deadline(signal);

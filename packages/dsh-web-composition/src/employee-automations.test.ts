@@ -59,7 +59,7 @@ describe('bindEmployeeAutomationNavigation', () => {
     const scope = {
       current: () => ({ workspaceId: 'workspace' }),
       subscribe: () => offScope,
-      cancelStartupRestore: vi.fn(),
+      cancelPendingSessionOpening: vi.fn(),
       bindGrant,
     };
     const navigation = bindEmployeeAutomationNavigation(
@@ -75,6 +75,7 @@ describe('bindEmployeeAutomationNavigation', () => {
     const [authority] = bindGrant.mock.calls[0]!;
     expect(navigation.isAuthorized()).toBe(true);
     navigation.open();
+    expect(scope.cancelPendingSessionOpening).toHaveBeenCalledOnce();
     lifetime.abort();
 
     expect(authority.aborted).toBe(true);

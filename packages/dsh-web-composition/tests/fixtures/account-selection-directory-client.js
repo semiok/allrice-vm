@@ -7,6 +7,7 @@ window.__ModuleLoader__.load({
       'theme',
       'sessions',
       'sidebarRight',
+      'slots',
       'allriceEmployeeAccountSelection',
       'allriceEmployeePluginCarrier',
     ],
@@ -75,6 +76,13 @@ window.__ModuleLoader__.load({
             ctx.sessions.retainInfo(id).getSnapshot().retainedBy,
           createNativeBlank(workspaceId) {
             return ctx.sessions.create({ workspaceId });
+          },
+          refreshSchedules() {
+            const slot = ctx.slots
+              .entriesOfSlot('main')
+              .find(({ options }) => options.key === 'schedules');
+            if (!slot) throw Error('Native schedule slot is unavailable');
+            return slot.inject().onRetry();
           },
           failHistoryOnce(id) {
             const sessions = ctx.sessions;

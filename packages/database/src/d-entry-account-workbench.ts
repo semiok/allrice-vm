@@ -23,10 +23,7 @@ import {
 } from './employees/employee-instances.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { DataAccessError } from './data.ts';
-import {
-  accountDelegationPrepared,
-  accountDelegationPublished,
-} from './d-entry-delegation.ts';
+import { accountDelegationPublished } from './d-entry-delegation.ts';
 import { accountBrandMediaRoot } from './brand-media/account-root.ts';
 import { observeAccountRead } from './d-entry-account-observation.ts';
 import {
@@ -211,6 +208,11 @@ export async function createDEntryFirstEmployee(
   return created;
 }
 
+type ExistingAccountThreadOptions = {
+  includeUnavailable?: boolean;
+  excludeThreadId?: string;
+};
+
 function readExistingAccountThread(
   tx: TransactionSql,
   identity: Pick<
@@ -220,13 +222,14 @@ function readExistingAccountThread(
   operationId?: string,
   brandMedia = false,
   draftLoginId?: string,
+  { includeUnavailable, excludeThreadId }: ExistingAccountThreadOptions = {},
 ) {
   // A fixed operation can be retried only within its original creation scope.
   return tx<{ id: string; draft: boolean; owns_draft: boolean }[]>`
     select s.id, ${operationId ? accountDraftThreadBirth(tx) : tx`false`} as draft,
       ${draftLoginId ? accountDraftThreadBirth(tx, draftLoginId) : tx`false`} as owns_draft
     from allrice_chat_sessions s
-    ${operationId ? tx`` : tx`left join person_virtual_machines v on v.person_id=s.owner_id and v.organization_id=s.organization_id`}
+    ${operationId || includeUnavailable ? tx`` : tx`left join person_virtual_machines v on v.person_id=s.owner_id and v.organization_id=s.organization_id`}
     where s.organization_id=${identity.organizationId}
       and s.workspace_id=${identity.workspaceId} and s.owner_id=${identity.personId}
       and s.employee_instance_id=${identity.employeeInstanceId} and s.execution_generation='4.0'
@@ -235,12 +238,18 @@ function readExistingAccountThread(
       ${
         operationId
           ? tx`and s.id=${operationId}`
-          : tx`and not ${accountDelegationPrepared(tx)}
-            and not ${accountThreadAwaitingFirstPrompt(tx)} and (
-            v.vm_id is null
-            or ${accountThreadRootOnDisk(tx)}
-            or (${explicitAccountThreadBirth(tx)} and not ${accountThreadRootRecorded(tx)})
-          )`
+          : tx`and ${accountDelegationPublished(tx)}
+            and not ${accountThreadAwaitingFirstPrompt(tx)}
+            ${excludeThreadId ? tx`and s.id<>${excludeThreadId}` : tx``}
+            ${
+              includeUnavailable
+                ? tx``
+                : tx`and (
+              v.vm_id is null
+              or ${accountThreadRootOnDisk(tx)}
+              or (${explicitAccountThreadBirth(tx)} and not ${accountThreadRootRecorded(tx)})
+            )`
+            }`
       }
     order by s.pinned_at desc nulls last,s.updated_at desc,s.id desc limit 1`;
 }
@@ -249,6 +258,7 @@ export async function findExistingDEntryAccountThread(
   context: RequestContext,
   selection: DEntrySelectionInput,
   signal?: AbortSignal,
+  options: ExistingAccountThreadOptions = {},
 ) {
   const identify = () => requireDEntryNativeIdentity(context, selection);
   const identity = signal
@@ -261,7 +271,14 @@ export async function findExistingDEntryAccountThread(
       if (signal) await tx`set local lock_timeout = '400ms'`;
       await assertDEntryCutoverAdmission(tx, 'account');
       signal?.throwIfAborted();
-      const [thread] = await readExistingAccountThread(tx, identity);
+      const [thread] = await readExistingAccountThread(
+        tx,
+        identity,
+        undefined,
+        false,
+        undefined,
+        options,
+      );
       signal?.throwIfAborted();
       return thread?.id ?? null;
     });

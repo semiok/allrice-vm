@@ -11,6 +11,7 @@ export async function buildF0BrowserFixture(mountBrandMedia = false) {
       contents: `
         import './packages/dsh-web-composition/src/employee-new-session-layout.css';
         import { createAccountWorkbenchBrowser } from './apps/web/lib/d-entry/account-workbench-browser';
+        import { installAccountWorkbenchDraftStorage } from './packages/dsh-web-composition/src/employee-draft-storage';
         window.installF0 = (bootstrap, prefix, loginSessionId, attested, routeNativeHistory) => {
           const { workbench, profileTransport, retire } = createAccountWorkbenchBrowser(
             bootstrap, loginSessionId, { root: '', bundles: [] }
@@ -22,6 +23,16 @@ export async function buildF0BrowserFixture(mountBrandMedia = false) {
             delete workbench.brandMediaReadAuthority;
           }
           window.__ALLRICE_ACCOUNT_WORKBENCH__ = workbench;
+          installAccountWorkbenchDraftStorage(workbench);
+          // Send catalog reads through the same account publisher as the
+          // application while the fixture's other RPCs use the stock Host.
+          const stockFetch = window.fetch.bind(window);
+          window.fetch = (input, init) => {
+            const url = new URL(input instanceof Request ? input.url : input, location.href);
+            return url.pathname === '/api/schedule/catalog'
+              ? profileTransport.transport.fetch('api/schedule/catalog', init)
+              : stockFetch(input, init);
+          };
           // The installed rc.2 still uses its real native WS. Supply controlled
           // account projection frames to the production browser adapter.
           const NativeSocket = window.WebSocket;

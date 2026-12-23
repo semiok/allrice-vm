@@ -23,6 +23,7 @@ import * as NativeSkillTool from '@deepseek-ai/dsh-tool-skill';
 import { GoalId } from '@deepseek-ai/dsh-goal';
 import { expect, it, vi } from 'vitest';
 import {
+  accountDraftSkillRevision,
   hasDraftSkillInvocations,
   needsLiveSkillProof,
   projectSkillHistory,
@@ -72,6 +73,16 @@ it('requires the actual versioned skill injection after the admitted human promp
   expect(
     hasDraftSkillInvocations([prompt, injected], prompt.id!, expected),
   ).toBe(true);
+  expect(
+    hasDraftSkillInvocations([prompt, injected], prompt.id!, [
+      { name: 'office', revision: accountDraftSkillRevision('revision-a') },
+    ]),
+  ).toBe(true);
+  expect(
+    hasDraftSkillInvocations([prompt, injected], prompt.id!, [
+      { name: 'office', revision: accountDraftSkillRevision('revision-b') },
+    ]),
+  ).toBe(false);
   expect(hasDraftSkillInvocations([prompt], prompt.id!, expected)).toBe(false);
   expect(
     hasDraftSkillInvocations([injected, prompt], prompt.id!, expected),

@@ -91,6 +91,7 @@
     "@deepseek-ai/dsh-client-ui-deliverables": "0.3.0-rc.4",
     "@deepseek-ai/dsh-client-ui-input-trigger": "0.3.0-rc.4",
     "@deepseek-ai/dsh-client-ui-layout": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-client-ui-model-selection": "0.3.0-rc.4",
     "@deepseek-ai/dsh-client-ui-primitives": "0.3.0-rc.4",
     "@deepseek-ai/dsh-client-ui-renderer": "0.3.0-rc.4",
     "@deepseek-ai/dsh-client-ui-schedule": "0.3.0-rc.4",

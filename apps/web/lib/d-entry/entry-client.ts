@@ -62,6 +62,58 @@ export function allowAccountDocumentHandoff(
   }
 }
 
+const draftHistoryKey = 'allrice.account-draft-history';
+
+export function rememberAccountDraftHistory(
+  href: string,
+  loginSessionId: string,
+) {
+  const params = new URL(href, location.href).searchParams;
+  if (params.get('mode') !== 'draft') return;
+  try {
+    const workspaceId = params.get('workspaceId');
+    const employeeId = params.get('employeeInstanceId');
+    const opened = DEntrySelectionInputSchema.safeParse(
+      history.state?.allriceOpenedDraft,
+    );
+    sessionStorage.setItem(
+      draftHistoryKey,
+      JSON.stringify([
+        loginSessionId,
+        workspaceId,
+        employeeId,
+        opened.success &&
+        opened.data.workspaceId === workspaceId &&
+        opened.data.employeeInstanceId === employeeId
+          ? opened.data.threadId
+          : undefined,
+      ]),
+    );
+  } catch {
+    // A restricted browser can still use its normal history entry state.
+  }
+}
+
+export function consumeAccountDraftHistory(
+  selection: DEntrySelectionInput,
+  loginSessionId: string,
+) {
+  try {
+    const saved = sessionStorage.getItem(draftHistoryKey);
+    sessionStorage.removeItem(draftHistoryKey);
+    const marker: unknown = JSON.parse(saved ?? 'null');
+    if (
+      Array.isArray(marker) &&
+      marker[0] === loginSessionId &&
+      marker[1] === selection.workspaceId &&
+      marker[2] === selection.employeeInstanceId
+    )
+      return { threadId: UuidSchema.safeParse(marker[3]).data };
+  } catch {
+    // An unavailable marker cannot authorize an historical draft restore.
+  }
+}
+
 export async function readEmployeeEntryIdentity(
   selection: DEntrySelectionInput,
   signal: AbortSignal,

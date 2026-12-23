@@ -71,6 +71,7 @@ vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
   requireDEntryAccountStartupIdentity: async () => undefined,
   hasDEntryAccountHttpPublication: () => true,
+  findExistingDEntryAccountThread: async () => null,
 }));
 vi.mock('../../../lib/d-entry/entry-threads', async (original) => ({
   ...(await original<object>()),
@@ -186,7 +187,7 @@ suite('4.1 single-document workbench entry', () => {
     async (phase, status) => {
       const page = await browser.newPage();
       const origin = 'http://entry-draft.test';
-      const entryUrl = origin + '/';
+      const entryUrl = origin + '/?' + new URLSearchParams(coldSelection);
       let returned = false;
       try {
         await page.route(origin + '/**', (route) => {
@@ -222,9 +223,20 @@ suite('4.1 single-document workbench entry', () => {
           });
         });
         await page.goto(origin + '/seed');
-        const marker = 'allrice:account-draft-handoff:v1';
+        const marker = 'allrice:account-draft-handoff:v2';
+        const current = crypto.randomUUID();
+        const other = crypto.randomUUID();
         await page.evaluate(
-          async ({ marker, withPointer }) => {
+          async ({
+            marker,
+            current,
+            other,
+            currentThread,
+            otherThread,
+            otherEmployee,
+            selection,
+            login,
+          }) => {
             const db = await new Promise<IDBDatabase>((resolve, reject) => {
               const request = indexedDB.open('allrice-account-new', 1);
               request.onupgradeneeded = () =>
@@ -238,11 +250,11 @@ suite('4.1 single-document workbench entry', () => {
                 const store = tx.objectStore('intents');
                 store.put(
                   { files: [new File(['old bytes'], 'private.txt')] },
-                  marker + ':current',
+                  marker + ':' + current,
                 );
                 store.put(
-                  { files: [new File(['orphan bytes'], 'orphan.txt')] },
-                  marker + ':orphan',
+                  { files: [new File(['other employee bytes'], 'other.txt')] },
+                  marker + ':' + other,
                 );
                 store.put(
                   { requestId: 'receipt' },
@@ -251,13 +263,46 @@ suite('4.1 single-document workbench entry', () => {
                 tx.oncomplete = () => resolve();
                 tx.onabort = () => reject(tx.error);
               });
-              if (withPointer)
-                sessionStorage.setItem(marker, '{"id":"current"}');
+              const scope = {
+                workspaceId: selection.workspaceId,
+                employeeInstanceId: selection.employeeInstanceId,
+                loginSessionId: login.sessionId,
+                organizationId: login.organizationId,
+                personId: login.actor.id,
+                unpublished: true,
+              };
+              sessionStorage.setItem(
+                marker,
+                JSON.stringify([
+                  {
+                    ...scope,
+                    id: current,
+                    threadId: currentThread,
+                    nativeSessionId: 'current',
+                  },
+                  {
+                    ...scope,
+                    id: other,
+                    threadId: otherThread,
+                    nativeSessionId: 'other',
+                    employeeInstanceId: otherEmployee,
+                  },
+                ]),
+              );
             } finally {
               db.close();
             }
           },
-          { marker, withPointer: phase !== 'logout' },
+          {
+            marker,
+            current,
+            other,
+            currentThread: crypto.randomUUID(),
+            otherThread: crypto.randomUUID(),
+            otherEmployee: crypto.randomUUID(),
+            selection: coldSelection,
+            login: coldContext,
+          },
         );
         if (phase === 'logout') {
           const preparing = page.waitForRequest((request) =>
@@ -303,15 +348,22 @@ suite('4.1 single-document workbench entry', () => {
               request.onsuccess = () => resolve(request.result);
               request.onerror = () => reject(request.error);
             });
-            return { pointer: sessionStorage.getItem(key), keys };
+            const pointers = JSON.parse(
+              sessionStorage.getItem(key) ?? '[]',
+            ) as { id: string }[];
+            return { pointers: pointers.map(({ id }) => id), keys };
           } finally {
             db.close();
           }
         }, marker);
-        expect(remaining).toEqual({
-          pointer: null,
-          keys: ['allrice:account-new:unrelated'],
-        });
+        const scoped = status === 403 || status === 404;
+        expect(remaining.pointers).toEqual(scoped ? [other] : []);
+        expect(remaining.keys.toSorted()).toEqual(
+          [
+            ...(scoped ? [marker + ':' + other] : []),
+            'allrice:account-new:unrelated',
+          ].toSorted(),
+        );
       } finally {
         await page.close();
       }
@@ -1372,7 +1424,7 @@ suite('4.1 single-document workbench entry', () => {
         origin = `http://127.0.0.1:${address.port}`;
         await page.goto(origin + '/chatflow/4.0/account');
         expect(bareRedirect).toBe('/');
-        await page.getByRole('heading', { name: '正在加载工作台' }).waitFor();
+        await page.getByRole('heading', { name: '正在启动工作空间' }).waitFor();
         await expect.poll(() => prepareCalls).toBeGreaterThan(0);
         expect(page.url()).toBe(origin + '/');
         ready = true;

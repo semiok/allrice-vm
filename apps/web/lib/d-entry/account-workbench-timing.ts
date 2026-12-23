@@ -16,6 +16,7 @@ export const accountPreparingText = [
   '正在启动工作空间',
   '准备好后会自动继续',
 ] as const;
+export const workspaceStartDisplayDelayMs = 200;
 
 export type AccountPreparationPollSample = {
   pollCount: number;
@@ -871,6 +872,7 @@ export function markAccountRootTiming(
     | 'workspaceMemberSeen'
     | 'retainStart'
     | 'historyOpen'
+    | 'queueReady'
     | 'guide-prefetch',
 ) {
   if (!root.aborted)
