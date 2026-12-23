@@ -935,31 +935,31 @@ export function publicationBreakdown(
             one(workerStages, (row) => row.phase === phase)?.atMonoMs;
           const webAt = (phase: string) =>
             one(webStages, (row) => row.phase === phase)?.atMonoMs;
+          const handoff = one(
+            workerStages,
+            ({ phase }) => phase === 'pg-handoff' || phase === 'relay-handoff',
+          );
+          const workerHandoff = handoff?.atMonoMs;
+          const workerPgHandoff =
+            handoff?.phase === 'pg-handoff' ? workerHandoff : undefined;
           const delivery = {
             ...frame,
             claimKey,
             streamKey,
             workerClaimMs: difference(workerAt('offer'), workerAt('claimed')),
-            workerPgMs: difference(
-              workerAt('pg-start'),
-              workerAt('pg-handoff'),
-            ),
-            workerPgReleaseMs: difference(
-              workerAt('pg-handoff'),
-              workerAt('pg-end'),
-            ),
-            workerSendJoinMs: difference(
-              workerAt('pg-handoff'),
-              workerAt('joined'),
-            ),
+            workerRootFollow: workerAt('root-follow-eligible') !== undefined,
+            workerPublication:
+              handoff?.phase === 'relay-handoff'
+                ? 'web-relay'
+                : handoff && 'worker-pg',
+            workerPgMs: difference(workerAt('pg-start'), workerPgHandoff),
+            workerPgReleaseMs: difference(workerPgHandoff, workerAt('pg-end')),
+            workerSendJoinMs: difference(workerHandoff, workerAt('joined')),
             workerSocketMs: difference(
-              workerAt('pg-handoff'),
+              workerHandoff,
               workerAt('socket-complete'),
             ),
-            workerToWebMs: difference(
-              workerAt('pg-handoff'),
-              webAt('pg-start'),
-            ),
+            workerToWebMs: difference(workerHandoff, webAt('pg-start')),
             webPgMs: difference(webAt('pg-start'), webAt('pg-handoff')),
             webPgReleaseMs: difference(webAt('pg-handoff'), webAt('pg-end')),
             webSocketMs: difference(
@@ -978,7 +978,6 @@ export function publicationBreakdown(
                 ({ browser }) => browser?.nativeTerminalStreamKey === streamKey,
               );
             const append = one(byAppend(sessionCursor), () => true);
-            const workerHandoff = workerAt('pg-handoff');
             const webHandoff = webAt('pg-handoff');
             const webToNativeTerminalMs =
               sample &&

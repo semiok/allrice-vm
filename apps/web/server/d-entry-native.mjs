@@ -1,7 +1,7 @@
 /* global AbortController, clearInterval, fetch, setInterval */
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { addAbortListener, EventEmitter, on, once } from 'node:events';
 import { URL, URLSearchParams } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -65,6 +65,7 @@ const accountRevocation = Buffer.from(
 const isAccountRevocation = (message, binary) =>
   !binary && Buffer.isBuffer(message) && message.equals(accountRevocation);
 const connectWorkerSocket = (url, options) => new WebSocket(url, options);
+const webPublicationHeader = 'x-allrice-account-web-publication-v1';
 class FollowPinExpired extends Error {}
 const followFailureStages = new Set([
   'follow-claim-capacity',
@@ -443,6 +444,8 @@ export function createDEntryNativeGateway({
     (probe === fetch || connect === connectWorkerSocket
       ? publishDEntryAccountOutput
       : undefined);
+  const webPublicationSecret =
+    process.env.ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET?.trim();
   const wss = new WebSocketServer({ noServer: true });
   const work = createPendingWork(),
     owners = new Map();
@@ -667,12 +670,35 @@ export function createDEntryNativeGateway({
                 response.headers.get(accountPublicationKindHeader) ?? undefined,
               )
             : undefined;
+          // Sign only the internal account relay that installs the final PG
+          // publication gate. The browser's upgrade headers never supply this.
+          const webPublicationSignature =
+            publicationPeer &&
+            webPublicationSecret &&
+            webPublicationSecret.length >= 32 &&
+            ['127.0.0.1', '[::1]'].includes(target.hostname)
+              ? createHmac('sha256', webPublicationSecret)
+                  .update(
+                    JSON.stringify([
+                      webPublicationHeader,
+                      target.pathname + target.search,
+                      publicationPeer,
+                      token,
+                      accountKind,
+                      portalDeadline,
+                    ]),
+                  )
+                  .digest('hex')
+              : undefined;
           abort.signal.throwIfAborted();
           worker = connect(target, {
             headers: {
               authorization: `Bearer ${token}`,
               ...(publicationPeer && {
                 [accountPublicationPeerHeader]: publicationPeer,
+              }),
+              ...(webPublicationSignature && {
+                [webPublicationHeader]: webPublicationSignature,
               }),
               ...(accountKind && {
                 [accountPublicationKindHeader]: accountKind,
@@ -1360,6 +1386,7 @@ export function createDEntryNativeGateway({
               const accountProof = { ...proof, sources: [] };
               delete accountProof.delegation;
               delete accountProof.delegationTeam;
+              delete accountProof.modelDisclosure;
               const discardTerminal = () => {
                 if (
                   !retirement ||
@@ -1579,6 +1606,7 @@ export function createDEntryNativeGateway({
                 let deadline = Infinity;
                 let pinnedStreamId;
                 let activity;
+                let webOnlyPublication = false;
                 let modelDisclosure = proof.modelDisclosure;
                 if (delivered.pin !== undefined) {
                   if (modelDisclosure) throw Error('D_ENTRY_PUBLICATION_SCOPE');
@@ -1599,6 +1627,7 @@ export function createDEntryNativeGateway({
                     remainingMs,
                     streamId: boundStream,
                     activity: activityPin,
+                    webOnly,
                   } = delivered.pin;
                   if (
                     !Number.isSafeInteger(observedMs) ||
@@ -1608,6 +1637,14 @@ export function createDEntryNativeGateway({
                     remainingMs <= 0 ||
                     remainingMs > accountPublicationPinMaxMs ||
                     (activityPin !== undefined && activityPin !== true) ||
+                    (webOnly !== undefined &&
+                      (webOnly !== true ||
+                        !webPublicationSignature ||
+                        !boundStream ||
+                        activityPin ||
+                        batchFrames ||
+                        proof.delegation ||
+                        proof.delegationTeam)) ||
                     (claim?.streamId !== undefined &&
                       claim.streamId !== boundStream) ||
                     (batchFrames && (!activityPin || boundStream !== streamId))
@@ -1632,6 +1669,7 @@ export function createDEntryNativeGateway({
                   if ((started === undefined || activityPin) && !pinnedStreamId)
                     throw Error('D_ENTRY_PUBLICATION_PIN');
                   activity = activityPin;
+                  webOnlyPublication = webOnly === true;
                   deadline =
                     started === undefined
                       ? 0
@@ -1761,17 +1799,28 @@ export function createDEntryNativeGateway({
                       expiry,
                     ]);
                     if (modelDisclosure) proof = { ...proof, modelDisclosure };
-                    await publish(proof, token, pinned, enqueue).catch(
-                      (error) => {
-                        if (
-                          sent === undefined &&
-                          expiry.aborted &&
-                          error === expiry.reason
+                    // A relayed root item still needs the pinned publisher's
+                    // unsent PG failure classification at its only PG gate.
+                    const publication = webOnlyPublication
+                      ? publishDEntryAccountSocketOutput(
+                          publish,
+                          proof,
+                          token,
+                          pinned,
+                          enqueue,
+                          undefined,
+                          { pinned: true, isolate: true },
                         )
-                          throw new FollowPinExpired();
-                        throw error;
-                      },
-                    );
+                      : publish(proof, token, pinned, enqueue);
+                    await publication.catch((error) => {
+                      if (
+                        sent === undefined &&
+                        expiry.aborted &&
+                        error === expiry.reason
+                      )
+                        throw new FollowPinExpired();
+                      throw error;
+                    });
                   } else
                     await publishSocket(
                       proof,
@@ -1788,11 +1837,13 @@ export function createDEntryNativeGateway({
                   const observationStale =
                     error instanceof DEntryAccountPublicationStale ||
                     error instanceof DEntryAccountModelPolicyBusy;
+                  const isolatedReadFailure =
+                    (access || webOnlyPublication) &&
+                    error instanceof DEntryAccountPublicationUnavailable;
                   const temporary =
                     error instanceof FollowPinExpired ||
                     error instanceof DEntryAccountHostLeaseBusy ||
-                    (access &&
-                      error instanceof DEntryAccountPublicationUnavailable) ||
+                    isolatedReadFailure ||
                     (observationStale && proof.sources.length > 0);
                   if (
                     sent === undefined &&
@@ -1834,9 +1885,14 @@ export function createDEntryNativeGateway({
                       ? 'stream-observation-stale'
                       : error instanceof FollowPinExpired
                         ? 'follow-pin-expired'
-                        : pinnedStreamId
-                          ? 'follow-host-busy'
-                          : 'stream-host-busy';
+                        : webOnlyPublication &&
+                            error instanceof
+                              DEntryAccountPublicationUnavailable &&
+                            error.reason !== 'host-busy'
+                          ? 'publication-read-unavailable'
+                          : pinnedStreamId
+                            ? 'follow-host-busy'
+                            : 'stream-host-busy';
                   noteDownlinkFailure(error, true, stage, undefined, frameLog);
                   // Child activity rides a shared native event/control stream.
                   // Drop an unqueued stale update without cancelling that stream.

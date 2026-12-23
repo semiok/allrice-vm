@@ -1,7 +1,7 @@
 /* global Response */
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, get as httpGet } from 'node:http';
 import { EventEmitter, once } from 'node:events';
 import { URLSearchParams } from 'node:url';
@@ -429,6 +429,9 @@ it('filters the buffered native HTTP history at the last synchronous write', asy
 });
 
 it('filters a claimed follow snapshot using the final browser WebSocket verdict', async () => {
+  const secret = randomBytes(32).toString('hex');
+  vi.stubEnv('ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET', secret);
+  const serviceHeader = 'x-allrice-account-web-publication-v1';
   const f = await fixture();
   const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(worker, 'listening');
@@ -453,6 +456,7 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
       headers: {
         origin: f.origin,
         cookie: 'allrice_session=original_browser_session_token',
+        [serviceHeader]: 'browser-supplied',
       },
     },
   );
@@ -463,6 +467,21 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
   const id = randomUUID();
   const streamId = 'history';
   const publicationPeer = request.headers[accountPublicationPeerHeader];
+  expect(publicationPeer).toBeDefined();
+  expect(request.headers[serviceHeader]).toBe(
+    createHmac('sha256', secret)
+      .update(
+        JSON.stringify([
+          serviceHeader,
+          request.url,
+          publicationPeer,
+          'original_browser_session_token',
+          null,
+          null,
+        ]),
+      )
+      .digest('hex'),
+  );
   const claimed = new Promise((resolve) => {
     const onPing = (data) => {
       if (String(data) !== accountPublicationClaimPrefix + id) return;
@@ -519,7 +538,13 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
         streamId,
         value: { type: 'snapshot', cursor: 2, records },
       }),
-      pin: { id, streamId, remainingMs: 750, modelDisclosure: disclosure },
+      pin: {
+        id,
+        streamId,
+        remainingMs: 750,
+        modelDisclosure: disclosure,
+        webOnly: true,
+      },
     }),
   );
   const [bytes] = await received;
@@ -1438,6 +1463,79 @@ async function openAccountMuxFixture() {
     baseline,
   };
 }
+
+it('publishes an account-only terminal after a model disclosure source is denied', async () => {
+  const f = await openAccountMuxFixture();
+  const streamId = 'disclosure';
+  await f.sendUplink({
+    type: 'open',
+    streamId,
+    endpoint: 'session/control',
+    payload: { args: {} },
+  });
+  const { sourceNativeSessionId, proofs } = mixedModelHistory().disclosure;
+  const proof = {
+    ...f.makeProof([
+      {
+        employeeInstanceId: f.worker.identity.employeeInstanceId,
+        threadId: randomUUID(),
+        nativeSessionId: sourceNativeSessionId,
+      },
+    ]),
+    modelDisclosure: {
+      sourceNativeSessionId,
+      proofs,
+      projections: [[['todos'], 1]],
+    },
+  };
+  f.publishAccount.mockImplementation(async (proof, _token, signal, write) => {
+    signal.throwIfAborted();
+    if (proof.modelDisclosure) throw new DEntryAccountPublicationSourceDenied();
+    write();
+  });
+
+  const cancelled = f.takeUplink();
+  const terminal = Promise.race([
+    once(f.browser, 'message').then(([data]) => JSON.parse(data.toString())),
+    once(f.browser, 'close').then(([code]) => ({ closeCode: code })),
+  ]);
+  f.send({
+    proof,
+    frame: JSON.stringify({
+      type: 'item',
+      streamId,
+      value: {
+        type: 'projection',
+        sessionId: sourceNativeSessionId,
+        seq: 9,
+        changes: [
+          {
+            key: 'todos',
+            val: [{ content: 'withdrawn Team todo', status: 'pending' }],
+          },
+        ],
+      },
+    }),
+  });
+  expect(await cancelled).toEqual({ type: 'cancel', streamId });
+  expect(await terminal).toEqual({
+    type: 'error',
+    streamId,
+    error: {
+      code: 'gateway/forbidden',
+      message: 'ENTRY_ACTION_UNAVAILABLE',
+      details: {},
+    },
+  });
+  expect(f.publishAccount.mock.calls.map(([proof]) => proof)).toEqual([
+    proof,
+    f.makeProof(),
+  ]);
+  const sibling = { type: 'item', streamId: 'other', value: 'authorized' };
+  const available = once(f.browser, 'message');
+  f.send({ frame: JSON.stringify(sibling) });
+  expect(JSON.parse((await available)[0].toString())).toEqual(sibling);
+});
 
 async function openProductionAccountMuxFixture() {
   const upstream = deferred();

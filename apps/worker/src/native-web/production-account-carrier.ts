@@ -3104,6 +3104,11 @@ export function createProductionAccountCarrier(
                   const facts =
                     rootFacts ?? (await draftPrincipal(context, child));
                   const teamPublication = checked?.resource.teamPublication;
+                  const ordinaryRootFollow =
+                    !teamThreadId &&
+                    checked?.resource.parentNativeSessionId === null &&
+                    checked.resource.nativeSessionId ===
+                      checked.resource.rootNativeSessionId;
                   const directSubagentIds = checked?.resource.directSubagentIds;
                   if (socket.publication && streamRoot && rootFacts)
                     source = teamPublication
@@ -4032,6 +4037,9 @@ export function createProductionAccountCarrier(
                                   browserCancel.signal,
                                   claimPinned,
                                   streamId,
+                                  ordinaryRootFollow
+                                    ? 'root-follow'
+                                    : undefined,
                                 )
                                 .catch((error: unknown) => {
                                   if (!browserCancel.signal.aborted)

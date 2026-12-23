@@ -1,6 +1,11 @@
 import { closeUpgradeTransports } from '../worker-shutdown.js';
 import { AsyncResource } from 'node:async_hooks';
-import { createHash, randomUUID } from 'node:crypto';
+import {
+  createHash,
+  createHmac,
+  randomUUID,
+  timingSafeEqual,
+} from 'node:crypto';
 import { addAbortListener, on } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -176,6 +181,42 @@ export {
 } from './account-workbench-routes/team.js';
 
 const prefix = '/internal/d-entry/account/';
+const webPublicationHeader = 'x-allrice-account-web-publication-v1';
+
+function verifyWebPublicationPeer(
+  request: IncomingMessage,
+  secret: string | undefined,
+  peer: string | undefined,
+  token: string,
+) {
+  const signature = request.headers[webPublicationHeader];
+  if (
+    !secret ||
+    secret.length < 32 ||
+    !peer ||
+    typeof signature !== 'string' ||
+    !/^[0-9a-f]{64}$/u.test(signature) ||
+    !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(
+      request.socket.remoteAddress ?? '',
+    )
+  )
+    return false;
+
+  const expected = createHmac('sha256', secret)
+    .update(
+      JSON.stringify([
+        webPublicationHeader,
+        request.url,
+        peer,
+        token,
+        request.headers[accountPublicationKindHeader],
+        request.headers[accountPortalDeadlineHeader],
+      ]),
+    )
+    .digest();
+  return timingSafeEqual(expected, Buffer.from(signature, 'hex'));
+}
+
 type FrameClaim = (signal: AbortSignal) => Promise<
   | {
       deadline: number;
@@ -561,7 +602,7 @@ export interface DEntryAccountDocument {
       caller: AbortSignal,
       claim: FrameClaim,
       streamId: string,
-      mode?: 'activity',
+      mode?: 'activity' | 'root-follow',
     ): Promise<void>;
     finishFollow?(frame: string, caller: AbortSignal): Promise<void>;
     sendPinnedDelegation?(
@@ -722,6 +763,8 @@ export function createDEntryAccountWorkbenchHandlers(
     dependencies.publishAccount ?? publishDEntryAccountOutput;
   const explainBrowserDenial =
     dependencies.explainBrowserDenial ?? explainDEntryAccountBrowserDenial;
+  const webPublicationSecret =
+    process.env.ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET?.trim();
   const closing = new AbortController();
   const service = AbortSignal.any([closing.signal, lifetime]);
   const pending = new Set<Promise<unknown>>();
@@ -2641,6 +2684,12 @@ export function createDEntryAccountWorkbenchHandlers(
       const portalExpiresAt = publicationPortalDeadline(request);
       assertPortalDeadline(portalExpiresAt);
       const token = dEntryBearer(request);
+      const trustedWebPublication = verifyWebPublicationPeer(
+        request,
+        webPublicationSecret,
+        publicationPeer,
+        token,
+      );
       admission = await enter(
         owner,
         token,
@@ -2949,6 +2998,7 @@ export function createDEntryAccountWorkbenchHandlers(
           activity?: true;
           directory?: true;
           followTerminal?: true;
+          rootFollow?: true;
           modelDisclosure?: DEntryModelDisclosure;
         },
       ) {
@@ -3084,6 +3134,19 @@ export function createDEntryAccountWorkbenchHandlers(
           stage = pin ? 'follow-publication' : 'publication';
           const output = pin?.frame ?? frame;
           const batchOutput = Array.isArray(output);
+          const [root] = proof.sources;
+          const rootFollowPublication = Boolean(
+            options?.rootFollow &&
+            pin &&
+            typeof output === 'string' &&
+            proof.sources.length === 1 &&
+            root?.threadId &&
+            root.nativeSessionId &&
+            root.employeeVersionId &&
+            root.employeeRevision !== undefined &&
+            !root.directSubagentIds,
+          );
+          const relayToWeb = trustedWebPublication && rootFollowPublication;
           let payload: Record<string, unknown>;
           if (batchOutput) {
             if (
@@ -3107,6 +3170,7 @@ export function createDEntryAccountWorkbenchHandlers(
               }),
               streamId,
               ...(options?.activity && { activity: true }),
+              ...(relayToWeb && { webOnly: true }),
             });
           const beforeEnqueue = new AbortController();
           const cancel = () => beforeEnqueue.abort(delivery.reason);
@@ -3162,8 +3226,12 @@ export function createDEntryAccountWorkbenchHandlers(
                 ...(isolate && { isolate: true }),
               },
             );
-          pgStarted = performance.now();
-          if (pin) {
+          if (relayToWeb) {
+            // The authenticated gateway receives the original pin and proof.
+            // Its PostgreSQL fence owns final delivery and model disclosure.
+            enqueue();
+          } else if (pin) {
+            pgStarted = performance.now();
             const remaining = Math.floor(pin.deadline - performance.now());
             if (remaining <= 0)
               throw new FollowPublicationUnavailable('follow-pin-expired');
@@ -3183,7 +3251,8 @@ export function createDEntryAccountWorkbenchHandlers(
                 throw error;
               },
             );
-          } else
+          } else {
+            pgStarted = performance.now();
             await publishAccount(
               proof,
               token,
@@ -3191,6 +3260,7 @@ export function createDEntryAccountWorkbenchHandlers(
               enqueue,
               options?.followTerminal ? true : undefined,
             );
+          }
           await sent;
         } catch (cause) {
           if (pin && sent === undefined) releaseFrameClaim(pin.id);
@@ -3292,7 +3362,7 @@ export function createDEntryAccountWorkbenchHandlers(
         caller: AbortSignal,
         claim: FrameClaim,
         streamId: string,
-        mode?: 'activity',
+        mode?: 'activity' | 'root-follow',
       ) {
         using delivery = createLinkedAbortSignal([active, caller]);
         await publishFrame(
@@ -3301,7 +3371,11 @@ export function createDEntryAccountWorkbenchHandlers(
           sources,
           streamId,
           undefined,
-          mode === 'activity' ? { activity: true } : undefined,
+          mode === 'activity'
+            ? { activity: true }
+            : mode === 'root-follow'
+              ? { rootFollow: true }
+              : undefined,
         );
       }
       async function finishFollow(value: string, caller: AbortSignal) {
