@@ -827,6 +827,7 @@ export function createDEntryNativeGateway({
           let queuedFrames = 0;
           let queuedBytes = 0;
           const sharedStreams = new Map();
+          const deniedStreams = new Map();
           const retiredAccessStreams = new Map();
           let managedSeats = false;
           const closeAccountFrames = () => accountFrames.emit('close');
@@ -935,7 +936,12 @@ export function createDEntryNativeGateway({
                 const stream = sharedStreams.get(streamId);
                 const generation = stream?.accessState ? stream : undefined;
                 const retired = retiredAccessStreams.get(streamId);
-                if (generation || retired || isAccountAccessItem(firstItem))
+                if (
+                  generation ||
+                  retired ||
+                  deniedStreams.get(streamId) ||
+                  isAccountAccessItem(firstItem)
+                )
                   access = {
                     streamId,
                     generation,
@@ -1171,9 +1177,15 @@ export function createDEntryNativeGateway({
               abort.signal.addEventListener('abort', stopPings, { once: true });
               if (account) ping(peer);
             }
-            const deniedStreams = new Set();
             let publishedDirectory;
             let publicationIdentity;
+            function rememberPublicationIdentity(proof) {
+              publicationIdentity ??= {
+                personId: proof.personId,
+                loginSessionId: proof.loginSessionId,
+                owner: proof.owner,
+              };
+            }
             const cancelStream = (streamId) => {
               if (worker.readyState === WebSocket.OPEN)
                 worker.send(
@@ -1182,10 +1194,10 @@ export function createDEntryNativeGateway({
                   () => {},
                 );
             };
-            function denyStream(streamId) {
+            function denyStream(streamId, releasedAccess = false) {
               if (deniedStreams.size >= 256)
-                deniedStreams.delete(deniedStreams.values().next().value);
-              deniedStreams.add(streamId);
+                deniedStreams.delete(deniedStreams.keys().next().value);
+              deniedStreams.set(streamId, releasedAccess);
             }
             function retireAccessStream(streamId, stream) {
               if (!stream?.accessState || stream.reopening) return;
@@ -1313,6 +1325,7 @@ export function createDEntryNativeGateway({
                     )
                       throw Error('D_ENTRY_PUBLICATION_CLOSED');
                     sent = send(accountFramePrefix + JSON.stringify(frame));
+                    rememberPublicationIdentity(expected);
                     void sent.catch(() => {});
                   },
                 );
@@ -1356,6 +1369,7 @@ export function createDEntryNativeGateway({
                     return;
                   }
                   sent = send(JSON.stringify(frame));
+                  rememberPublicationIdentity(accountProof);
                   void sent.catch(() => {});
                 },
                 true,
@@ -1498,7 +1512,8 @@ export function createDEntryNativeGateway({
                   const state = access.waitingForRelease
                     ? access.retired?.state
                     : (access.generation?.accessState ?? access.retired?.state);
-                  if (!state) throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                  if (!state || state.released)
+                    throw Error('D_ENTRY_PUBLICATION_SCOPE');
                   const current = currentAccess();
                   if (accessDelivery.kind === 'opening') {
                     if (current && state.baselineReceived)
@@ -1511,7 +1526,11 @@ export function createDEntryNativeGateway({
                       : state.baselineReceived)
                   )
                     throw Error('D_ENTRY_PUBLICATION_SCOPE');
-                  if (!current) continue;
+                  if (!current) {
+                    if (accessDelivery.terminal && !publicationIdentity)
+                      throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                    continue;
+                  }
                 }
                 if (terminal) {
                   frameLog.streamId = terminal.streamId;
@@ -1662,17 +1681,23 @@ export function createDEntryNativeGateway({
                     throw Error('D_ENTRY_PUBLICATION_CLOSED');
                   if (globalThis.performance.now() >= deadline)
                     throw new FollowPinExpired();
-                  const releasing = control?.type === 'stream-released';
+                  const releasing =
+                    managedSeats && control?.type === 'stream-released';
                   const reopening =
                     releasing && sharedStreams.get(control.streamId);
                   if (releasing) {
                     const retired = retiredAccessStreams.get(control.streamId);
-                    if (retired) retired.awaitingRelease = false;
+                    if (retired) {
+                      retired.state.released = true;
+                      // Keep a bounded ID marker for source-free terminals.
+                      if (!reopening?.reopening)
+                        denyStream(control.streamId, true);
+                    }
+                    retiredAccessStreams.delete(control.streamId);
                   }
                   if (reopening?.reopening) {
                     reopening.reopening = false;
                     deniedStreams.delete(control.streamId);
-                    retiredAccessStreams.delete(control.streamId);
                     // The protected seat acknowledgement proves the previous
                     // Worker stream ended. Keep the browser's logical seat.
                     sent = new Promise((resolve, reject) =>
@@ -1693,11 +1718,7 @@ export function createDEntryNativeGateway({
                     );
                     sent = send(JSON.stringify({ ...item, value }));
                   } else sent = Promise.all(values.map(send));
-                  publicationIdentity ??= {
-                    personId: proof.personId,
-                    loginSessionId: proof.loginSessionId,
-                    owner: proof.owner,
-                  };
+                  rememberPublicationIdentity(proof);
                   // Record the baseline or terminal at handoff. The browser
                   // can cancel or reopen before the transaction returns.
                   if (accessDelivery?.kind === 'opening') {
@@ -1902,10 +1923,15 @@ export function createDEntryNativeGateway({
                     const seat = parseRemoteStreamServerMessage(frame.frame);
                     if (seat.type === 'item') log.seatControl = seat.value;
                   }
-                  const released =
+                  const releasedId =
                     log.seatControl?.type === 'stream-released'
-                      ? streamDeliveries.get(log.seatControl.streamId)
+                      ? log.seatControl.streamId
                       : undefined;
+                  const released = streamDeliveries.get(releasedId);
+                  const accessRelease =
+                    managedSeats &&
+                    (retiredAccessStreams.has(releasedId) ||
+                      Boolean(sharedStreams.get(releasedId)?.accessState));
                   const firstSeatAnnouncement =
                     !seatAnnouncementDelivery &&
                     log.seatControl?.type === 'mux-seats' &&
@@ -1917,7 +1943,10 @@ export function createDEntryNativeGateway({
                   const previous = streamId && streamDeliveries.get(streamId);
                   const delivery = Promise.all([
                     previous,
-                    history && historyDelivery,
+                    // Early access terminals need the identity established
+                    // at the first guarded account write.
+                    (history || (access && !publicationIdentity)) &&
+                      historyDelivery,
                     // The browser selects legacy seat handling if a stream
                     // delivers data before the first seat announcement.
                     live && seatAnnouncementDelivery,
@@ -1954,6 +1983,11 @@ export function createDEntryNativeGateway({
                         if (streamDeliveries.get(streamId) === delivery)
                           streamDeliveries.delete(streamId);
                       }
+                      if (
+                        accessRelease &&
+                        streamDeliveries.get(releasedId) === delivery
+                      )
+                        streamDeliveries.delete(releasedId);
                       if (firstSeatAnnouncement)
                         seatAnnouncementPending = false;
                       offerReadyClaims();
@@ -1963,6 +1997,8 @@ export function createDEntryNativeGateway({
                   if (firstSeatAnnouncement)
                     seatAnnouncementDelivery = delivery;
                   if (streamId) streamDeliveries.set(streamId, delivery);
+                  // Sequence later access frames after the guarded release.
+                  if (accessRelease) streamDeliveries.set(releasedId, delivery);
                 }
               } catch (error) {
                 failure ??= error;

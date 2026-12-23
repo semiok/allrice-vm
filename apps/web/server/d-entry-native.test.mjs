@@ -8,6 +8,7 @@ import { URLSearchParams } from 'node:url';
 import {
   accountBrowserPresencePing,
   accountDocumentRoutingHeader,
+  accountFramePrefix,
   accountMuxSeatStream,
   accountMuxStreamLimit,
   accountPortalDeadlineHeader,
@@ -17,6 +18,7 @@ import {
   accountNavigationReceiptPrefix,
   accountNavigationReleasePrefix,
   accountPublicationClaimPrefix,
+  accountPublicationHeader,
   accountPublicationPeerHeader,
   bindDEntryAccountHttpPublication,
   DataAccessError,
@@ -2026,6 +2028,131 @@ it.each([
   },
 );
 
+it.each([
+  'matching identity',
+  'matching identity after directory refresh',
+  'personId',
+  'loginSessionId',
+  'owner',
+])(
+  'checks a cancelled protected terminal with %s against the first directory',
+  async (identity) => {
+    const f = await openAccountMuxFixture();
+    const proof = f.makeProof();
+    const refreshing = identity === 'matching identity after directory refresh';
+    const matching = identity === 'matching identity' || refreshing;
+    const initial = {
+      revision: 1,
+      workspace: {
+        organizationId: proof.organizationId,
+        workspaceId: proof.workspaceId,
+        viewerId: proof.personId,
+        employees: [],
+        sessions: [],
+      },
+      roots: [],
+    };
+    const refreshed = { ...initial, revision: 2 };
+    const directory = (snapshot) =>
+      accountFramePrefix +
+      JSON.stringify({ type: 'directory', directory: snapshot });
+    if (refreshing) {
+      const status = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        Response.json(refreshed, {
+          headers: {
+            [accountPublicationHeader]: Buffer.from(
+              JSON.stringify(proof),
+            ).toString('base64url'),
+          },
+        }),
+      );
+      cleanups.push(() => status.mockRestore());
+    }
+    const entered = deferred();
+    const release = deferred();
+    f.publishAccount.mockImplementationOnce(
+      async (_proof, _token, signal, write) => {
+        entered.resolve();
+        await release.promise;
+        signal.throwIfAborted();
+        if (refreshing) throw new DEntryAccountPublicationSourceDenied();
+        write();
+      },
+    );
+
+    const alive = '{"type":"item","streamId":"sibling","value":"alive"}';
+    const received = [];
+    const sibling = deferred();
+    f.browser.on('message', (raw) => {
+      const frame = raw.toString();
+      received.push(frame);
+      if (frame === alive) sibling.resolve(frame);
+    });
+    const closed = once(f.browser, 'close').then(([code]) => code);
+    try {
+      f.send(
+        { frame: directory(initial) },
+        refreshing ? [{ employeeInstanceId: randomUUID() }] : undefined,
+      );
+      await entered.promise;
+      await f.openAccess();
+      await f.sendUplink({ type: 'cancel', streamId: 'access' });
+      if (identity === 'owner')
+        proof.owner = { ...proof.owner, generation: randomUUID() };
+      else if (!matching) proof[identity] = randomUUID();
+      f.send({
+        type: 'follow-publication-terminal',
+        frame: unavailableAccessTerminal,
+        proof,
+      });
+      // The baseline joins the terminal on its stream. The sibling then
+      // joins the baseline through the history delivery chain.
+      f.send({ frame: f.baseline });
+      f.send({ streamId: 'sibling', frames: [alive] });
+      await f.drainWorkerFrames();
+      release.resolve();
+
+      expect(await Promise.race([closed, sibling.promise])).toBe(
+        matching ? alive : 1011,
+      );
+      const firstDelivery = directory(refreshing ? refreshed : initial);
+      expect(received).toEqual(
+        matching ? [firstDelivery, alive] : [firstDelivery],
+      );
+      expect(f.publishAccount).toHaveBeenCalledTimes(
+        1 + Number(matching) + Number(refreshing),
+      );
+      if (matching) expect(f.browser.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      release.resolve();
+    }
+  },
+);
+
+it.each([
+  [
+    'protected',
+    { type: 'follow-publication-terminal', frame: unavailableAccessTerminal },
+  ],
+  ['ordinary end', { frame: '{"type":"end","streamId":"access"}' }],
+  ['ordinary error', { frame: unavailableAccessTerminal }],
+])(
+  'rejects a cancelled %s terminal before any verified account write',
+  async (_kind, terminal) => {
+    const f = await openAccountMuxFixture();
+    await f.openAccess();
+    await f.sendUplink({ type: 'cancel', streamId: 'access' });
+    const alive = '{"type":"item","streamId":"sibling","value":"alive"}';
+    const sibling = once(f.browser, 'message').then(([raw]) => raw.toString());
+    const closed = once(f.browser, 'close').then(([code]) => code);
+    f.send(terminal);
+    f.send({ frame: f.baseline });
+    f.send({ streamId: 'sibling', frames: [alive] });
+    expect(await Promise.race([closed, sibling])).toBe(1011);
+    expect(f.publishAccount).not.toHaveBeenCalled();
+  },
+);
+
 it('publishes the first seat announcement before the protected terminal and release on an open carrier', async () => {
   const f = await openProductionAccountMuxFixture();
   const entered = deferred();
@@ -2695,6 +2822,73 @@ it('reuses a released access stream ID for terminal attach', async () => {
   expect((await data)[0].toString()).toBe(terminalFrame);
   expect(f.browser.readyState).toBe(WebSocket.OPEN);
 });
+
+it.each([
+  'grant after handoff',
+  'ordinary terminal after handoff',
+  'protected terminal after handoff',
+  'queued grant',
+  'queued protected terminal',
+])(
+  'rejects access output after a released access seat (%s)',
+  async (scenario) => {
+    const f = await openAccountMuxFixture();
+    const seats = once(f.browser, 'message');
+    f.send(seatFrame({ type: 'mux-seats', limit: accountMuxStreamLimit }));
+    await seats;
+    await f.openAccessWithBaseline();
+    await f.sendUplink({ type: 'cancel', streamId: 'access' });
+
+    const entered = deferred();
+    const release = deferred();
+    const receipt = seatFrame({ type: 'stream-released', streamId: 'access' });
+    const handoff = once(f.browser, 'message');
+    const queued = scenario.startsWith('queued');
+    if (queued)
+      f.publishAccount.mockImplementationOnce(
+        async (_proof, _token, signal, write) => {
+          entered.resolve();
+          await release.promise;
+          signal.throwIfAborted();
+          write();
+        },
+      );
+    const alive = '{"type":"item","streamId":"sibling","value":"alive"}';
+    const received = [];
+    const sibling = deferred();
+    f.browser.on('message', (raw) => {
+      const frame = raw.toString();
+      received.push(frame);
+      if (frame === alive || frame === unavailableAccessTerminal)
+        sibling.resolve(frame);
+    });
+    const closed = once(f.browser, 'close').then(([code]) => code);
+    try {
+      f.send(receipt);
+      if (queued) await entered.promise;
+      else expect((await handoff)[0].toString()).toBe(receipt.frame);
+      if (scenario.includes('terminal')) {
+        f.send({
+          ...(scenario.includes('protected') && {
+            type: 'follow-publication-terminal',
+          }),
+          frame: unavailableAccessTerminal,
+        });
+      } else {
+        f.send(accessRevocations().envelope);
+        f.send({ streamId: 'sibling', frames: [alive] });
+      }
+      await f.drainWorkerFrames();
+      release.resolve();
+
+      expect(await Promise.race([closed, sibling.promise])).toBe(1011);
+      expect(received).toEqual([receipt.frame]);
+      expect(f.publishAccount).toHaveBeenCalledTimes(3);
+    } finally {
+      release.resolve();
+    }
+  },
+);
 
 it.each(['session grant', 'workspace grant', 'retired terminal'])(
   'rejects a %s following an opaque frame in an unbound batch',
