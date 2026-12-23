@@ -3894,6 +3894,7 @@ export function createAccountWorkbenchBrowser(
         return revision === handoffRevision ? draft : undefined;
       });
     },
+    withdrawScheduleCatalog: invalidateScheduleCatalog,
     bindScheduleAccess(access) {
       scheduleAccess = access;
       const readDenied = () =>

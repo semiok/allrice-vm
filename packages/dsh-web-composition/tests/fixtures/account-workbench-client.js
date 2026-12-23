@@ -128,6 +128,15 @@ window.__ModuleLoader__.load({
             };
           },
           generation: () => ctx.connection.generation.getSnapshot()?.id ?? null,
+          catalogsReady: () =>
+            ctx.workspaces.list.getSnapshot().phase === 'ready' &&
+            ctx.sessions.list.getSnapshot().phase === 'ready',
+          detailPluginState(workspaceId, employeeId, ...key) {
+            return ctx
+              .get('allriceWorkbenchQueries')
+              ?.peekEmployeeScope(workspaceId, employeeId, 'employee')
+              ?.getData('employee-detail-plugins', ...key);
+          },
           watchScheduleRebind() {
             const slots = Object.getPrototypeOf(ctx.slots);
             const layout = Object.getPrototypeOf(ctx.layout);

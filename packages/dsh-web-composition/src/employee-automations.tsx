@@ -716,21 +716,23 @@ export function bindEmployeeAutomationNavigation(
   scope: {
     current(): { workspaceId: string; accountId?: string } | undefined;
     subscribe(listener: () => void): () => void;
+    cancelStartupRestore(): void;
+    withdraw(): void;
   },
 ) {
   const panel = 'schedules' as MainPanelId;
   const hasSchedules = () =>
     ctx.slots.entries('main').some(({ options }) => options.key === panel);
   let cancelPending: (() => void) | undefined;
-  // The initial grant can arrive after the sidebar, while a withdrawn grant
-  // must retire an existing click even if the slot is still being disposed.
-  let access: boolean | undefined;
+  // The account navigation is present before the native grant arrives.
+  let authorized = false;
   ctx.inject(['remoteAccess'], (native) =>
     native.remoteAccess.whenAccess('schedule/catalog', () => {
-      access = true;
+      authorized = true;
       return () => {
-        access = false;
+        authorized = false;
         cancelPending?.();
+        if (!lifetime.aborted) scope.withdraw();
       };
     }),
   );
@@ -738,7 +740,8 @@ export function bindEmployeeAutomationNavigation(
   return {
     open() {
       const target = scope.current();
-      if (lifetime.aborted || access === false || !target) return;
+      if (lifetime.aborted || !authorized || !target) return;
+      scope.cancelStartupRestore();
       if (hasSchedules()) {
         ctx.layout.selectPanel(panel);
         return;
@@ -748,7 +751,7 @@ export function bindEmployeeAutomationNavigation(
         const current = scope.current();
         return (
           !signal.aborted &&
-          access !== false &&
+          authorized &&
           current?.workspaceId === target.workspaceId &&
           current.accountId === target.accountId
         );
@@ -779,6 +782,7 @@ export function bindEmployeeAutomationNavigation(
     cancel() {
       cancelPending?.();
     },
+    isAuthorized: () => authorized,
   };
 }
 

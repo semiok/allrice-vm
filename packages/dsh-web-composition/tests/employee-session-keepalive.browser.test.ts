@@ -12,6 +12,7 @@ import { openSessionPanel, subagentPanel } from './child-pane.browser-cases';
 import { startInstalledProfile } from './installed-profile';
 import { deliveryName } from './native-history.mjs';
 import { waitForAccountFixture } from './fixtures/account-fixture-wait';
+import { recordAutomationSidebar } from './automation-sidebar.browser-cases';
 
 type Seed = {
   sessionId: string;
@@ -163,6 +164,7 @@ function installFixture({
     loginSessionId,
     signal: owner.signal,
     firstPrompt,
+    ...(firstPrompt && { bindScheduleAccess: () => () => {} }),
     bindStopBoundary(read) {
       readStopBoundary = read;
       return () => {
@@ -516,6 +518,10 @@ async function verifyFirstPromptLifecycle(
         }
         holdTerminal =
           scenario === 'queue-first' || scenario === 'stop-without-terminal';
+        const sidebarFrames =
+          scenario === 'queue-first'
+            ? await recordAutomationSidebar(page)
+            : undefined;
         await page
           .getByRole('button', { name: '停止生成', exact: true })
           .click();
@@ -534,6 +540,7 @@ async function verifyFirstPromptLifecycle(
           release.resolve();
         }
         await stopped.waitFor();
+        await sidebarFrames?.();
         if (scenario === 'native-first') {
           await checking.waitFor({ state: 'hidden' });
           await expect

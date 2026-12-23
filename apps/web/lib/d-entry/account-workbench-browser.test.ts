@@ -5428,6 +5428,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     'read denied',
     'employee access',
     'workspace access',
+    'native schedule grant withdrawal',
   ] as const)(
     'invalidates a warm schedule pair before delivering a superseded reply on %s',
     async (event) => {
@@ -5517,6 +5518,8 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
             });
           } else if (event === 'read denied') {
             expect((await read('denied', { page: 2 })).status).toBe(403);
+          } else if (event === 'native schedule grant withdrawal') {
+            f.workbench.withdrawScheduleCatalog!();
           } else if (
             event === 'employee access' ||
             event === 'workspace access'

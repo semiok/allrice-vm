@@ -242,6 +242,7 @@ export interface EmployeeAccountWorkbenchPort {
   bindScheduleAccess?(
     access: Pick<WorkbenchQueryDocument, 'isDenied' | 'subscribeAccess'>,
   ): () => void;
+  withdrawScheduleCatalog?(): void;
   readDraftReceipt?(
     selection: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
     signal: AbortSignal,
@@ -616,6 +617,9 @@ export function bindEmployeeAccountWorkbench(
         watchFileChanges,
         dispose: closeQueries,
       } = createAccountWorkbenchQueries(port, active, getSelected);
+      function cancelStartupRestore() {
+        if (request?.startupRestore) request.controller.abort();
+      }
       const automations = port.bindScheduleAccess
         ? bindEmployeeAutomationNavigation(native, active, {
             current() {
@@ -638,6 +642,8 @@ export function bindEmployeeAccountWorkbench(
                 offAccess();
               };
             },
+            cancelStartupRestore,
+            withdraw: () => port.withdrawScheduleCatalog?.(),
           })
         : undefined;
       const subscribe = (listener: () => void) => {
@@ -3188,9 +3194,7 @@ export function bindEmployeeAccountWorkbench(
         port,
         active,
         getSelected,
-        cancelStartupRestore() {
-          if (request?.startupRestore) request.controller.abort();
-        },
+        cancelStartupRestore,
         suspendDraft,
         retirePendingPanel() {
           if (
@@ -3253,6 +3257,7 @@ export function bindEmployeeAccountWorkbench(
           queueMicrotask(() => {
             if (
               !active.aborted &&
+              automations?.isAuthorized() !== false &&
               retrySchedule === retry &&
               !getScheduleSnapshot()?.catalog
             )
