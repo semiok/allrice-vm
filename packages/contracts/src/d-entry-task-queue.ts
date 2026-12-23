@@ -43,6 +43,7 @@ export const DEntryDraftSkillSchema = z.strictObject({
 export const DEntryDraftSkillsSchema = z
   .array(DEntryDraftSkillSchema)
   .nonempty()
+  .max(64)
   .refine(
     (skills) => new Set(skills.map(({ name }) => name)).size === skills.length,
   );

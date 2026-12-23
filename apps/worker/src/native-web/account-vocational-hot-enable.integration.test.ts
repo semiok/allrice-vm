@@ -2188,7 +2188,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         );
         expect(visible).toEqual(
           expect.arrayContaining(
-            cold.map(({ revision: _, ...skill }) => skill),
+            cold.map(({ name, description, modelInvocable }) => ({
+              name,
+              description,
+              modelInvocable,
+            })),
           ),
         );
         if (!catalog.skillObservation || !page.pinSkillPublication)

@@ -101,6 +101,7 @@ export function assertExactModelAttempt(
     current.rootSessionId !== expected.rootSessionId ||
     current.sourceTurn !== expected.sourceTurn ||
     current.delegated !== expected.delegated ||
+    current.priorAssistantSequence !== expected.priorAssistantSequence ||
     !isDeepStrictEqual(current.prompts, expected.prompts) ||
     !isDeepStrictEqual(current.continuedTurns, expected.continuedTurns) ||
     !isDeepStrictEqual(

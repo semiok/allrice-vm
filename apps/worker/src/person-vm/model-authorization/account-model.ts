@@ -806,7 +806,11 @@ export function createProductionAccountModel(
     markStage?.('account_authority');
     const acceptedTask = task;
     const draftSkills =
-      kind === 'assistant' && !parent && task.source === 'prompt'
+      kind === 'assistant' &&
+      !parent &&
+      !rootRelay &&
+      attempt.priorAssistantSequence === undefined &&
+      task.source === 'prompt'
         ? DEntryDraftSkillsSchema.optional().parse(
             task.input[dEntryDraftSkillsKey],
           )

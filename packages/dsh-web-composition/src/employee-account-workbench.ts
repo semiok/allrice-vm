@@ -108,6 +108,7 @@ import {
   AccountDraftModelPicker,
   authorizedDraftModel,
   sameDraftModel,
+  sameDraftRoute,
   type DraftModel,
 } from './employee-draft-model-picker';
 import { watchGuideIndustry } from './employee-new-session-guide-catalog';
@@ -1155,7 +1156,11 @@ export function bindEmployeeAccountWorkbench(
         if (fresh) catalog.evictResource('models');
         view.patch({
           modelsLoading: true,
-          ...(changedAccount && { models: [], currentModel: undefined }),
+          ...(changedAccount && {
+            models: [],
+            modelsVerified: false,
+            currentModel: undefined,
+          }),
         });
         try {
           const result = await catalog.fetch({
@@ -1174,13 +1179,15 @@ export function bindEmployeeAccountWorkbench(
           const saved = view.snapshot().model;
           view.patch({
             models,
+            modelsVerified: true,
             currentModel: result?.current ?? undefined,
             ...(saved && {
               model: authorizedDraftModel(saved, models) ?? saved,
             }),
           });
         } catch {
-          if (current()) view.patch({ models: [], currentModel: undefined });
+          // A sleeping carrier or a temporary read failure gives no new
+          // authorization information. An explicit send rechecks the route.
         } finally {
           if (current()) view.patch({ modelsLoading: false });
         }
@@ -1212,14 +1219,19 @@ export function bindEmployeeAccountWorkbench(
         )
           return;
         const intendedModel =
-          input.model && authorizedDraftModel(input.model, input.models);
+          input.model && input.modelsVerified
+            ? authorizedDraftModel(input.model, input.models)
+            : input.model;
         if (input.model && !intendedModel) return;
         let selectedSkills;
         try {
           validateDraftReferences(input);
           selectedSkills = draftSkills(input);
         } catch (error) {
-          view.patch({ validationError: (error as Error).message });
+          view.patch({
+            validationError: (error as Error).message,
+            ...(input.failure === 'prepare' && { failure: undefined }),
+          });
           return;
         }
         retainedDrafts.set(draftKey(owner), owner);
@@ -1289,13 +1301,19 @@ export function bindEmployeeAccountWorkbench(
             ? serializeDraftReferences(input, root.target.threadId)
             : '';
           if (selectedSkills.length) {
-            const catalog = await draftSkillRemote?.list(
-              {
-                sessionId: root.target
-                  .nativeSessionId as SessionReference['sessionId'],
-              },
-              preparing,
-            );
+            const catalog = await draftSkillRemote
+              ?.list(
+                {
+                  sessionId: root.target
+                    .nativeSessionId as SessionReference['sessionId'],
+                },
+                preparing,
+              )
+              .catch(() => {
+                preparing.throwIfAborted();
+                return undefined;
+              });
+            preparing.throwIfAborted();
             if (
               !catalog?.ok ||
               !selectedSkills.every(({ name }) =>
@@ -1369,7 +1387,12 @@ export function bindEmployeeAccountWorkbench(
                 intendedModel,
                 signal,
               );
-              if (!draftModel || !sameDraftModel(draftModel, intendedModel))
+              if (
+                !draftModel ||
+                !sameDraftRoute(draftModel, intendedModel) ||
+                (intendedModel.reasoningEffort !== undefined &&
+                  !sameDraftModel(draftModel, intendedModel))
+              )
                 throw Error('Draft model unavailable');
               view.patch({
                 currentModel: {
@@ -1501,13 +1524,15 @@ export function bindEmployeeAccountWorkbench(
           view.patch({
             busy: false,
             checkingReceipt: false,
-            failure: owner.receivedCreation
-              ? 'prepare'
-              : owner.threadId
-                ? create || replaying
-                  ? 'check'
-                  : 'retry-create'
-                : 'create',
+            failure: view.snapshot().validationError
+              ? undefined
+              : owner.receivedCreation
+                ? 'prepare'
+                : owner.threadId
+                  ? create || replaying
+                    ? 'check'
+                    : 'retry-create'
+                  : 'create',
           });
           if (
             draft === owner &&

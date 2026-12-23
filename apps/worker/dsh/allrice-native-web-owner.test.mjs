@@ -221,6 +221,40 @@ it('keeps the admitted prompt of a long turn and excludes queued and future inpu
   });
 });
 
+it('proves a prior assistant step only after the admitted prompt in the same native turn', () => {
+  const entries = [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'assistant/message', data: { turn: 1 } },
+    { type: 'compaction/end', data: { turn: 1 } },
+    { type: 'user/message', data: userPrompt('first-draft') },
+    { type: 'assistant/attempt', data: { turn: 1 } },
+    { type: 'assistant/message', data: { turn: 1, interrupted: true } },
+    { type: 'step/start', data: { turn: 1, step: 1 } },
+    { type: 'assistant/message', data: { turn: 1 } },
+    { type: 'compaction/end', data: { turn: 1 } },
+    { type: 'step/start', data: { turn: 1, step: 2 } },
+    { type: 'turn/end', data: { turn: 1 } },
+    { type: 'turn/start', data: { turn: 2 } },
+    { type: 'user/message', data: userPrompt('next-draft') },
+  ].map((event, seq) => ({ ...event, seq }));
+  const read = (cursor, turn = 1) =>
+    readPromptOrigins(
+      entries,
+      cursor,
+      turn,
+      'assistant',
+      undefined,
+      0,
+      readDirect(promptRoot),
+    );
+  expect(read(6)?.prompts[0]?.requestId).toBe('first-draft');
+  expect(read(6)?.priorAssistantSequence).toBeUndefined();
+  expect(read(8)?.priorAssistantSequence).toBe(7);
+  expect(read(9)?.priorAssistantSequence).toBe(7);
+  expect(read(12, 2)?.prompts[0]?.requestId).toBe('next-draft');
+  expect(read(12, 2)?.priorAssistantSequence).toBeUndefined();
+});
+
 it('retains original and steered file sources across a long sequence of empty retries', () => {
   const failed = (turn, input, ...steers) => [
     { type: 'turn/start', data: { turn } },

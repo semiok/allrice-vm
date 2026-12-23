@@ -1,4 +1,10 @@
-import { useEffect, useState, type RefObject, type KeyboardEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type RefObject,
+  type KeyboardEvent,
+} from 'react';
 import { Menu, MenuItemButton } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   supportsEmployeeMaterialMention,
@@ -42,10 +48,18 @@ export function readDraftTrigger(
   editor: HTMLTextAreaElement,
 ): DraftTrigger | undefined {
   const { selectionStart: end, value } = editor;
-  if (end !== editor.selectionEnd) return;
+  if (end !== editor.selectionEnd || /\S/.test(value[end] ?? '')) return;
   const prefix = value.slice(0, end);
-  const material = /(?:^|\s)(@企业资料\/[^\n@]*)$/.exec(prefix);
-  const token = material?.[1] ?? /(?:^|\s)([@/][^\s@/]*)$/.exec(prefix)?.[1];
+  const at = prefix.lastIndexOf('@');
+  const mention = prefix.slice(at + 1);
+  const material =
+    at >= 0 &&
+    (at === 0 || /\s/.test(prefix[at - 1]!)) &&
+    !mention.includes('\n') &&
+    isMaterialMentionPath(mention)
+      ? prefix.slice(at)
+      : undefined;
+  const token = material ?? /(?:^|\s)([@/][^\s@/]*)$/.exec(prefix)?.[1];
   if (!token) return;
   return {
     start: end - token.length,
@@ -53,6 +67,18 @@ export function readDraftTrigger(
     query: token.slice(1),
     trigger: token[0] as '@' | '/',
   };
+}
+
+function sameTrigger(a: DraftTrigger | undefined, b: DraftTrigger | undefined) {
+  return (
+    a === b ||
+    (!!a &&
+      !!b &&
+      a.start === b.start &&
+      a.end === b.end &&
+      a.trigger === b.trigger &&
+      a.query === b.query)
+  );
 }
 
 const localCommands: readonly Candidate[] = [
@@ -65,21 +91,49 @@ export function createDraftCandidateSource(
   lifetime: AbortSignal,
   workspace: () => Workspace | undefined,
 ) {
-  const client = createEmployeePanelsHttpClient(
-    {
-      workspaceId: scope.workspaceId,
-      employeeInstanceId: scope.employeeInstanceId,
-    },
-    {
-      expectedViewerId: scope.personId,
-      expectedLoginSessionId: scope.loginSessionId,
-      lifetimeSignal: lifetime,
-    },
-  );
-  return async (
+  let client: ReturnType<typeof createEmployeePanelsHttpClient> | undefined;
+  const panels = () =>
+    (client ??= createEmployeePanelsHttpClient(
+      {
+        workspaceId: scope.workspaceId,
+        employeeInstanceId: scope.employeeInstanceId,
+      },
+      {
+        expectedViewerId: scope.personId,
+        expectedLoginSessionId: scope.loginSessionId,
+        lifetimeSignal: lifetime,
+      },
+    ));
+  let skills:
+    | {
+        request: ReturnType<typeof readDraftInvocableSkills>;
+        controller: AbortController;
+        expires: number;
+      }
+    | undefined;
+  function readSkills() {
+    if (skills && Date.now() < skills.expires) return skills.request;
+    const controller = new AbortController();
+    const request = readDraftInvocableSkills(
+      scope,
+      AbortSignal.any([controller.signal, lifetime]),
+    );
+    skills = { request, controller, expires: Infinity };
+    void request.then(
+      () => {
+        if (skills?.request === request) skills.expires = Date.now() + 1_500;
+      },
+      () => {
+        if (skills?.request === request) skills = undefined;
+      },
+    );
+    return request;
+  }
+
+  async function read(
     { trigger, query }: DraftTrigger,
     signal: AbortSignal,
-  ): Promise<Candidate[]> => {
+  ): Promise<Candidate[]> {
     const active = AbortSignal.any([signal, lifetime]);
     active.throwIfAborted();
     const workspaceId = scope.workspaceId;
@@ -88,13 +142,11 @@ export function createDraftCandidateSource(
       const local = localCommands.filter(({ label }) =>
         label.slice(1).startsWith(search),
       );
-      const skills = await readDraftInvocableSkills(scope, active).catch(() => {
-        active.throwIfAborted();
-        return [];
-      });
+      const invocable = await readSkills().catch(() => []);
+      active.throwIfAborted();
       return [
         ...local,
-        ...skills
+        ...invocable
           .filter(({ name }) => name.toLowerCase().includes(search))
           .map((skill): Candidate => ({
             kind: 'skill',
@@ -109,11 +161,12 @@ export function createDraftCandidateSource(
         .slice(materialPath.length, materialPath.length + 200)
         .trim();
       await debounceMaterialMention(search, active);
+      const directory = panels();
       type Cursor = NonNullable<
-        Parameters<typeof client.materialCandidates>[0]['query']['cursor']
+        Parameters<typeof directory.materialCandidates>[0]['query']['cursor']
       >;
       return mentionChoices<Candidate, Cursor>(async (cursor) => {
-        const result = await client.materialCandidates(
+        const result = await directory.materialCandidates(
           {
             workspaceId,
             query: { category: 'all', limit: 50, query: search, cursor },
@@ -161,9 +214,10 @@ export function createDraftCandidateSource(
             id: employeeChoiceId(employee),
           });
       }
+    await debounceMaterialMention(search.trim(), active);
     const deliverables = await mentionChoices<Candidate, string>(
       async (cursor) => {
-        const result = await client.listDeliverables(
+        const result = await panels().listDeliverables(
           {
             workspaceId,
             category: 'artifact',
@@ -201,18 +255,30 @@ export function createDraftCandidateSource(
         };
       },
       active,
-    );
+    ).catch(() => {
+      active.throwIfAborted();
+      return [];
+    });
     return [...candidates, ...deliverables];
+  }
+
+  return {
+    read,
+    closeSkills() {
+      skills?.controller.abort();
+      skills = undefined;
+    },
   };
 }
 
 export function useDraftTriggerMenu(
   anchor: RefObject<HTMLDivElement | null>,
-  read: ReturnType<typeof createDraftCandidateSource>,
+  source: ReturnType<typeof createDraftCandidateSource>,
   onChoose: (trigger: DraftTrigger, candidate: Candidate) => void,
   editable: boolean,
 ) {
   const [trigger, setTrigger] = useState<DraftTrigger>();
+  const lastAtCaret = useRef<DraftTrigger>(undefined);
   const [result, setResult] = useState<{
     trigger: DraftTrigger;
     rows: Candidate[];
@@ -221,14 +287,23 @@ export function useDraftTriggerMenu(
   const active = editable ? trigger : undefined;
   const rows = result?.trigger === active ? (result?.rows ?? []) : [];
   const close = () => setTrigger(undefined);
+  function blur() {
+    lastAtCaret.current = undefined;
+    close();
+  }
   function update(editor: HTMLTextAreaElement) {
-    setTrigger(readDraftTrigger(editor));
+    const next = readDraftTrigger(editor);
+    if (sameTrigger(next, lastAtCaret.current)) return;
+    lastAtCaret.current = next;
+    setTrigger(next);
     setIndex(0);
   }
+  const slash = active?.trigger === '/';
+  useEffect(() => (slash ? source.closeSkills : undefined), [slash, source]);
   useEffect(() => {
     if (!active) return;
     const pending = new AbortController();
-    void read(active, pending.signal).then(
+    void source.read(active, pending.signal).then(
       (rows) => {
         if (!pending.signal.aborted) setResult({ trigger: active, rows });
       },
@@ -237,14 +312,32 @@ export function useDraftTriggerMenu(
       },
     );
     return () => pending.abort();
-  }, [active, read]);
+  }, [active, source]);
   function pick(candidate: Candidate) {
-    if (!active) return;
+    const editor = anchor.current?.querySelector('textarea');
+    if (!active || !editor) return;
+    if (!sameTrigger(active, readDraftTrigger(editor))) {
+      update(editor);
+      return;
+    }
     close();
     onChoose(active, candidate);
   }
   function key(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (!active) return false;
+    if (
+      event.key === 'Home' ||
+      event.key === 'End' ||
+      (event.key === 'Tab' && event.shiftKey)
+    ) {
+      // Keep native caret movement and tab order when the editor owns focus.
+      event.stopPropagation();
+      return false;
+    }
+    if (!sameTrigger(active, readDraftTrigger(event.currentTarget))) {
+      update(event.currentTarget);
+      return false;
+    }
     if (event.key === 'Escape') close();
     else if (rows.length && event.key === 'ArrowDown')
       setIndex((index + 1) % rows.length);
@@ -263,6 +356,7 @@ export function useDraftTriggerMenu(
   }
   return {
     close,
+    blur,
     update,
     key,
     menu: (

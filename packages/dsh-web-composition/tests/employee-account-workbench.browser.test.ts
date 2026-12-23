@@ -3364,6 +3364,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const nativeRpcProbe = new AsyncLocalStorage<
             DEntryPageNativeCall[]
           >();
+          let hideDraftSkillCatalog = false;
           const sendNativeRpc = vi.fn(
             async (
               call: DEntryPageNativeCall,
@@ -3387,7 +3388,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               return {
                 kind: 'page',
                 endpoint: call.endpoint,
-                value,
+                value:
+                  hideDraftSkillCatalog && call.endpoint === 'skills/list'
+                    ? { ...value, skills: [] }
+                    : value,
                 attachments: [],
               };
             },
@@ -3967,13 +3971,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ...(draft && { awaitingFirstPrompt: true as const }),
             });
             directory.roots.push(root);
-            directory.revision++;
+            // A draft is still hidden from directory reads until the
+            // selection publishes it. Reserve its revision at publication.
+            if (!draft) directory.revision++;
             return root;
           }
           const localeRevisions: number[] = [];
           const modelProjections: unknown[] = [];
           let publishFixtureDirectory:
             Parameters<DEntryAccountDocument['mux']>[0]['publish'] | undefined;
+          let beforeDraftPublication: (() => Promise<void>) | undefined;
           let unlistedThread: string | undefined;
           const unloadedTitle = '员工会话待载入';
           let fixtureHostThread = directory.roots[0]!.threadId;
@@ -4143,11 +4150,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               const { threadId } = root;
               explicitCreates.push(root);
+              if (request.draft) await beforeDraftPublication?.();
+              const snapshot = browserDirectory(threadId);
               const receipt = {
                 threadId,
-                directory: browserDirectory(threadId),
+                directory: {
+                  ...snapshot,
+                  revision: snapshot.revision + (request.draft ? 1 : 0),
+                },
               };
-              await publish!(receipt, () => focusFixtureRoot(root));
+              await publish!(receipt, () => {
+                directory.revision = Math.max(
+                  directory.revision,
+                  receipt.directory.revision,
+                );
+                focusFixtureRoot(root);
+              });
               return receipt;
             },
             async brandMediaBootstrap(next, request, signal, publish) {
@@ -5215,12 +5233,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             // Settle the already mounted native composer's catalog warm-up
             // before measuring the draft. Reply timestamps can lag the click.
             await expect
-              .poll(() =>
-                ['commands/list', 'skills/list'].every((method) =>
-                  calls.some(
-                    (entry) => entry.method === method && entry.wireOk === true,
+              .poll(
+                () =>
+                  ['commands/list', 'skills/list'].every((method) =>
+                    calls.some(
+                      (entry) =>
+                        entry.method === method && entry.wireOk === true,
+                    ),
                   ),
-                ),
+                { timeout: 7_000 },
               )
               .toBe(true);
             const nativeBefore = await guestSessions();
@@ -5251,9 +5272,31 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const menu = page.locator('[data-draft-trigger-menu]');
             const choose = (name: string | RegExp) =>
               menu.getByRole('menuitem', { name }).click();
-            await editor.fill('/file');
+            const skillReads = Promise.withResolvers<void>();
+            const allowSkills = Promise.withResolvers<void>();
+            const skillUrl = (url: URL) =>
+              url.pathname.endsWith('/vocational-skills') &&
+              url.searchParams.get('projection') === 'invocable';
+            let reads = 0;
+            const holdSkills = async (route: Route) => {
+              reads++;
+              skillReads.resolve();
+              await allowSkills.promise;
+              await route.fallback();
+            };
+            await page.route(skillUrl, holdSkills);
             const fileDialog = page.waitForEvent('filechooser');
-            await choose('/file');
+            try {
+              await editor.fill('/f');
+              await skillReads.promise;
+              await editor.pressSequentially('ile');
+              allowSkills.resolve();
+              await choose('/file');
+              expect(reads).toBe(1);
+            } finally {
+              allowSkills.resolve();
+              await page.unroute(skillUrl, holdSkills);
+            }
             await (
               await fileDialog
             ).setFiles({
@@ -5267,6 +5310,204 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await models
               .getByRole('menuitemradio', { name: /OpenAI API/ })
               .click();
+
+            const draftModelButton = local.getByRole('button', {
+              name: '选择模型',
+              exact: true,
+            });
+            const send = local.getByRole('button', { name: '发送消息' });
+            const rpcUrl = origin + '/api/v1/d-entry/account/rpc';
+            let withdrawModel = false;
+            let emptyCatalog = false;
+            const interceptCatalog = async (route: Route) => {
+              if (
+                route.request().postDataJSON()?.endpoint !==
+                accountDraftModelCatalogEndpoint
+              )
+                return route.fallback();
+              const reply = await route.fetch();
+              const frame = await reply.json();
+              const catalog = accountDraftModelCatalogResult.parse(
+                frame.result.value,
+              );
+              const selected = catalog.options.find(
+                ({ model, provider }) =>
+                  model === 'gpt-6.2-sol' && provider === 'openai',
+              )!;
+              const isSelected = (option: typeof selected) =>
+                option.model === selected.model &&
+                option.provider === selected.provider;
+              return route.fulfill({
+                response: reply,
+                json: {
+                  ...frame,
+                  result: {
+                    ...frame.result,
+                    value: {
+                      options: emptyCatalog
+                        ? []
+                        : [
+                            ...(!withdrawModel
+                              ? [{ ...selected, reasoningEffort: 'low' }]
+                              : []),
+                            ...catalog.options.filter(
+                              (option) => !withdrawModel || !isSelected(option),
+                            ),
+                            ...Array.from({ length: 5 }, (_, index) => ({
+                              ...selected,
+                              label: '测试模型 ' + index,
+                              model: 'fixture-' + index,
+                            })),
+                          ],
+                      current:
+                        emptyCatalog ||
+                        (withdrawModel &&
+                          catalog.current &&
+                          isSelected(catalog.current))
+                          ? null
+                          : catalog.current,
+                    },
+                  },
+                },
+              });
+            };
+            const refreshModelCatalog = async () => {
+              const ready = page.waitForResponse(
+                (reply) =>
+                  reply.url() === rpcUrl &&
+                  reply.request().postDataJSON()?.endpoint ===
+                    accountDraftModelCatalogEndpoint,
+              );
+              emitNativeStatus!(root.nativeSessionId, false);
+              await ready;
+            };
+            await page.route(rpcUrl, interceptCatalog);
+            try {
+              await editor.fill('保留当前模型');
+              await refreshModelCatalog();
+              await draftModelButton.click();
+              const modelList = await openDraftModelChoices();
+              const search = modelList.getByRole('searchbox', {
+                name: '搜索模型',
+              });
+              await search.fill('Sol');
+              for (const key of ['ArrowLeft', 'Home', 'End']) {
+                await search.press(key);
+                expect(
+                  await search.evaluate(
+                    (node) => document.activeElement === node,
+                  ),
+                ).toBe(true);
+              }
+              const selected = modelList.getByRole('menuitemradio', {
+                name: /OpenAI API/,
+                checked: true,
+              });
+              await selected.click();
+              expect(await draftModelButton.innerText()).toMatch(/High$/);
+
+              await draftModelButton.click();
+              await page
+                .locator('[data-draft-model-pane="root"]')
+                .getByRole('menuitem', { name: /^推理等级/ })
+                .click();
+              const efforts = page.locator('[data-draft-model-pane="efforts"]');
+              await efforts
+                .getByRole('menuitemradio', { name: 'High', checked: true })
+                .waitFor();
+              await efforts
+                .getByRole('menuitemradio', { name: 'Low', checked: false })
+                .waitFor();
+              withdrawModel = true;
+              await refreshModelCatalog();
+              await modelList
+                .getByRole('menuitemradio', { name: '测试模型 0' })
+                .waitFor();
+              expect(await efforts.count()).toBe(0);
+              await local.getByText('所选模型已不可用，请重新选择。').waitFor();
+              expect(await send.isDisabled()).toBe(true);
+
+              emptyCatalog = true;
+              await refreshModelCatalog();
+              await modelList
+                .getByRole('status')
+                .getByText('没有匹配的模型')
+                .waitFor();
+              expect(await draftModelButton.getAttribute('aria-expanded')).toBe(
+                'true',
+              );
+              expect(await send.isDisabled()).toBe(true);
+              await draftModelButton.click();
+            } finally {
+              await page.unroute(rpcUrl, interceptCatalog);
+            }
+            await refreshModelCatalog();
+            await local
+              .getByText('所选模型已不可用，请重新选择。')
+              .waitFor({ state: 'hidden' });
+            expect(await send.isEnabled()).toBe(true);
+
+            await editor.fill('前文 /office');
+            const skill = menu.getByRole('menuitem', {
+              name: /^\/office(?:\s|$)/,
+            });
+            await skill.waitFor();
+            await editor.press('End');
+            expect(
+              await editor.evaluate((node) => document.activeElement === node),
+            ).toBe(true);
+            await editor.press('Home');
+            expect(
+              await editor.evaluate((node) => document.activeElement === node),
+            ).toBe(true);
+            // A pointer move to the start of the line also updates the menu.
+            await editor.click({ position: { x: 4, y: 8 } });
+            await menu.waitFor({ state: 'hidden' });
+            expect(await editor.inputValue()).toBe('前文 /office');
+            await editor.evaluate((node: HTMLTextAreaElement) => {
+              const beforeEnd = node.value.length - 1;
+              node.setSelectionRange(beforeEnd, beforeEnd);
+            });
+            await editor.press('ArrowRight');
+            await skill.waitFor();
+            await editor.press('Shift+Tab');
+            await menu.waitFor({ state: 'hidden' });
+            expect(
+              await editor.evaluate((node) => document.activeElement === node),
+            ).toBe(false);
+
+            const deliveryUrl = (url: URL) =>
+              url.pathname.endsWith('/deliverables') &&
+              url.searchParams.get('mention') === '1';
+            const denyDeliverables = (route: Route) =>
+              route.fulfill({ status: 403 });
+            await page.route(deliveryUrl, denyDeliverables);
+            try {
+              await editor.fill('@');
+              await menu.getByRole('menuitem', { name: '企业资料' }).waitFor();
+              await menu.getByRole('menuitem', { name: '数据分析' }).waitFor();
+              expect(
+                await menu
+                  .getByRole('menuitem', { name: deliveryName })
+                  .count(),
+              ).toBe(0);
+              await editor.press('Escape');
+            } finally {
+              await page.unroute(deliveryUrl, denyDeliverables);
+            }
+
+            await editor.fill('@企业资料/');
+            await choose(material.fileName);
+            await editor.evaluate((node: HTMLTextAreaElement) =>
+              node.setSelectionRange(2, 2),
+            );
+            await editor.press('Backspace');
+            await send.click();
+            await local
+              .getByText('草稿中的文件引用已变更，请删除该引用并重新选择。')
+              .waitFor();
+            expect(await savedThreads()).toEqual(before.threads);
+            expect(explicitCreates).toEqual([]);
 
             await editor.fill('/office');
             await choose(/^\/office(?:\s|$)/);
@@ -5323,7 +5564,37 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               loaded.resolve(task);
             });
             try {
-              await local.getByRole('button', { name: '发送消息' }).click();
+              const promptCount = () =>
+                calls.filter(({ method }) => method === 'session/prompt')
+                  .length;
+              const beforeRejection = promptCount();
+              hideDraftSkillCatalog = true;
+              try {
+                await send.click();
+                await local
+                  .getByText('所选技能已不可用，请重新选择。')
+                  .waitFor();
+                expect(
+                  await local
+                    .getByText('暂时无法发送首条消息。可以重试。')
+                    .count(),
+                ).toBe(0);
+                expect(
+                  await local
+                    .getByRole('button', { name: '重试', exact: true })
+                    .count(),
+                ).toBe(0);
+                expect(explicitCreates).toHaveLength(1);
+                expect(promptCount()).toBe(beforeRejection);
+              } finally {
+                hideDraftSkillCatalog = false;
+              }
+              await editor.press('End');
+              await editor.pressSequentially('。');
+              await local
+                .getByText('所选技能已不可用，请重新选择。')
+                .waitFor({ state: 'hidden' });
+              await send.click();
               const task = await waitForAccountFixture(
                 'the structured draft intake',
                 loaded.promise,
@@ -5339,6 +5610,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   { cause },
                 );
               });
+              expect(explicitCreates).toHaveLength(1);
+              expect(task.threadId).toBe(explicitCreates[0]!.threadId);
               expect(task.input.draftSkillsExpectation).toEqual([
                 {
                   name: 'office',
@@ -5582,6 +5855,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }),
             );
             await waitForFocusedRoot(root);
+            beforeDraftPublication = async () => {
+              // Deliver a directory refresh before the select reply, while
+              // the prepared draft is still private to the selection.
+              const updated = directory.workspace.sessions.find(
+                ({ id }) => id === root.threadId,
+              )!;
+              const title = '交接前的目录 ' + ++directory.revision;
+              updated.title = title;
+              await publishFixtureDirectory!(browserDirectory());
+              await page.waitForFunction(
+                ({ threadId, title }) =>
+                  window.__ALLRICE_ACCOUNT_WORKBENCH__
+                    ?.getDirectory()
+                    ?.workspace.sessions.some(
+                      (row) => row.id === threadId && row.title === title,
+                    ),
+                { threadId: root.threadId, title },
+              );
+            };
             if (overlayScrollbar) {
               // Use the browser's own overlay bar on the two matched scrollports.
               // The profile's WebKit scrollbar skin takes layout space.
@@ -5815,6 +6107,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       ),
                     )
                     .toBeLessThanOrEqual(1);
+                  if (width === 1440 || fontSize === 10) {
+                    const fixedModel = content.locator(
+                      '[data-allrice-first-prompt-model]',
+                    );
+                    expect(await fixedModel.count()).toBe(1);
+                    if (width === 1440) {
+                      await page.setViewportSize({ width: width - 1, height });
+                    } else {
+                      await nativeCard
+                        .locator(
+                          '[data-slot="conversation.input.model"] button, button[aria-label^="选择模型，当前"]',
+                        )
+                        .click();
+                      await page.keyboard.press('Escape');
+                    }
+                    await fixedModel.waitFor({ state: 'detached' });
+                    expect(
+                      await content
+                        .locator('[data-allrice-first-prompt-height]')
+                        .count(),
+                    ).toBe(1);
+                  }
                   await editor(admitted).pressSequentially('next');
                   await expect
                     .poll(() =>
@@ -6191,13 +6505,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 employeeInstanceId: employee.instanceId,
               };
               const startup = { ...scope, mode: 'draft' };
+              let renewals = 0;
+              const coldCatalog = Promise.withResolvers<void>();
+              if (!otherEmployee) {
+                await page.route(rpcUrl, async (route) => {
+                  if (
+                    route.request().postDataJSON()?.endpoint !==
+                    accountDraftModelCatalogEndpoint
+                  )
+                    return route.fallback();
+                  await route.fulfill({
+                    status: 409,
+                    headers: { 'x-allrice-account-renew': '1' },
+                  });
+                  coldCatalog.resolve();
+                });
+              }
               const renewing = page.waitForRequest(
                 origin + '/api/v1/d-entry/account/renew',
               );
               await page.route(
                 origin + '/api/v1/d-entry/account/renew',
-                (route) =>
-                  route.fulfill({ status: 202, json: { state: 'preparing' } }),
+                (route) => {
+                  renewals++;
+                  return route.fulfill({
+                    status: 202,
+                    json: { state: 'preparing' },
+                  });
+                },
               );
               await page.route(
                 origin + '/api/v1/d-entry/account/prepare',
@@ -6244,6 +6579,44 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ),
               ).toBeNull();
               expect(explicitCreates).toHaveLength(0);
+              if (!otherEmployee) {
+                await coldCatalog.promise;
+                const picker = local.getByRole('button', {
+                  name: '选择模型',
+                  exact: true,
+                });
+                await picker.click();
+                await page.getByText('暂时无法读取模型目录。').waitFor();
+                expect(
+                  await local
+                    .getByText('所选模型已不可用，请重新选择。')
+                    .count(),
+                ).toBe(0);
+                await page.keyboard.press('Escape');
+                const send = local.getByRole('button', { name: '发送消息' });
+                expect(await send.isEnabled()).toBe(true);
+                expect(renewals).toBe(1);
+                const submitted = page.waitForRequest(
+                  (request) =>
+                    request.url() === rpcUrl &&
+                    request.postDataJSON()?.endpoint === 'session/prompt',
+                );
+                const retained = startDraftPromptRuntime();
+                try {
+                  await send.click();
+                  const wire = (await submitted).postDataJSON();
+                  expect(wire.draftModel).toMatchObject({
+                    provider: 'openai',
+                    model: 'gpt-6.2-sol',
+                    reasoningEffort: 'high',
+                    revision: expect.any(Number),
+                  });
+                  expect(wire.draftModel.revision).toBeGreaterThan(0);
+                  expect(explicitCreates).toHaveLength(1);
+                } finally {
+                  await retained.close();
+                }
+              }
               return;
             }
             const stayOnB = scenario === 'background';

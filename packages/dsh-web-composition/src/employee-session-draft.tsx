@@ -77,6 +77,7 @@ export type DraftComposerGeometry = {
 type DraftInput = DraftDocument & {
   files: readonly File[];
   models: readonly DraftModel[];
+  modelsVerified: boolean;
   currentModel?: DraftModel;
   model?: DraftModel;
   modelsLoading: boolean;
@@ -123,6 +124,7 @@ export class EmployeeSessionDraft {
     text: '',
     files: [],
     models: [],
+    modelsVerified: false,
     modelsLoading: false,
     busy: false,
     focusRequest: 0,
@@ -144,6 +146,7 @@ export class EmployeeSessionDraft {
           skills: undefined,
           files: [],
           models: [],
+          modelsVerified: false,
           model: undefined,
           currentModel: undefined,
         };
@@ -221,18 +224,36 @@ export function FirstPromptComposerGeometry({
     const modelWidth = '--ar-first-prompt-model-width';
     if (geometry.modelWidth)
       card.style.setProperty(modelWidth, geometry.modelWidth + 'px');
+    card.setAttribute('data-allrice-first-prompt-model', '');
     card.toggleAttribute(
       'data-allrice-first-prompt-model-compact',
       geometry.modelCompact,
     );
+    const releaseModel = () => {
+      card.style.removeProperty(modelWidth);
+      card.removeAttribute('data-allrice-first-prompt-model');
+      card.removeAttribute('data-allrice-first-prompt-model-compact');
+    };
+    const onClick = (event: MouseEvent) => {
+      if (
+        event.target instanceof Element &&
+        event.target.closest(
+          "[data-slot='conversation.input.model'] button, button[aria-label^='选择模型，当前']",
+        )
+      )
+        releaseModel();
+    };
+    window.addEventListener('resize', releaseModel, { once: true });
+    card.addEventListener('click', onClick, true);
     card.setAttribute('data-allrice-first-prompt-height', '');
     // Lexical may handle beforeinput without emitting a browser input event.
     card.addEventListener('beforeinput', release, true);
     return () => {
       card.removeEventListener('beforeinput', release, true);
+      card.removeEventListener('click', onClick, true);
+      window.removeEventListener('resize', releaseModel);
       card.style.removeProperty(property);
-      card.style.removeProperty(modelWidth);
-      card.removeAttribute('data-allrice-first-prompt-model-compact');
+      releaseModel();
       card.removeAttribute('data-allrice-first-prompt-height');
     };
   }, [sessionId, geometry, release]);
@@ -328,7 +349,7 @@ export function EmployeeSessionDraftView({
   const selectedModel = input.model ?? input.currentModel;
   const modelWithdrawn =
     !!input.model &&
-    !input.modelsLoading &&
+    input.modelsVerified &&
     !authorizedDraftModel(input.model, input.models);
   const [modelOpenRequest, setModelOpenRequest] = useState(0);
   const readCandidates = useMemo(
@@ -605,6 +626,11 @@ export function EmployeeSessionDraftView({
                     if (composingUntil.current !== Infinity)
                       trigger.update(editor);
                   }}
+                  onSelect={(event) => {
+                    if (editable() && composingUntil.current !== Infinity)
+                      trigger.update(event.currentTarget);
+                  }}
+                  onBlur={trigger.blur}
                   onCompositionStart={() => {
                     composingUntil.current = Infinity;
                     trigger.close();
@@ -688,9 +714,8 @@ export function EmployeeSessionDraftView({
                   selected={selectedModel}
                   models={input.models}
                   loading={input.modelsLoading}
-                  disabled={
-                    input.busy || input.restoring || !input.models.length
-                  }
+                  unavailable={!input.modelsVerified && !input.modelsLoading}
+                  disabled={input.busy || input.restoring === true}
                   openRequest={modelOpenRequest}
                   onSelect={(model) => {
                     if (editable()) draft.patch({ model });

@@ -22,6 +22,7 @@ export type DraftModelPickerProps = {
   selected: DraftModel | undefined;
   disabled: boolean;
   loading: boolean;
+  unavailable: boolean;
   openRequest: number;
   onSelect(model: DraftModel): void;
 };
@@ -60,6 +61,7 @@ export function AccountDraftModelPicker({
   selected,
   disabled,
   loading,
+  unavailable,
   openRequest,
   onSelect,
 }: DraftModelPickerProps) {
@@ -81,12 +83,14 @@ export function AccountDraftModelPicker({
       )
     : [];
   const active = pane !== undefined && !disabled;
+  const canOpen =
+    !disabled && (models.length > 0 || !!(selected && unavailable));
   const searchable = pane === 'models' && groups.size > 4;
   const label =
     selected?.label ??
     (loading ? '正在加载模型…' : models.length ? '选择模型' : '模型不可用');
-  const effort =
-    selected?.reasoningEffort && effortName(selected.reasoningEffort);
+  const effortId = current?.reasoningEffort ?? selected?.reasoningEffort;
+  const effort = effortId && effortName(effortId);
 
   function open() {
     setQuery('');
@@ -102,22 +106,34 @@ export function AccountDraftModelPicker({
   useLayoutEffect(() => {
     if (openRequest === handledRequest.current) return;
     handledRequest.current = openRequest;
-    if (!disabled) open();
-  }, [openRequest, disabled, current]);
+    if (canOpen) open();
+  }, [openRequest, canOpen, current]);
 
   useLayoutEffect(() => {
     if (disabled) setPane(undefined);
-  }, [disabled]);
+    else if (pane && pane !== 'models' && !current) {
+      setQuery('');
+      setPane('models');
+    }
+  }, [disabled, pane, current]);
 
   useLayoutEffect(() => {
     if (!active) return;
     const target = searchable
       ? search.current
-      : rows.current?.querySelector<HTMLButtonElement>('button');
+      : (rows.current?.querySelector<HTMLButtonElement>('button') ??
+        button.current);
     target?.focus({ preventScroll: true });
   }, [active, pane, searchable]);
 
   function navigate(event: KeyboardEvent) {
+    if (
+      event.target === search.current &&
+      (event.key === 'ArrowLeft' || event.key === 'Home' || event.key === 'End')
+    ) {
+      event.stopPropagation();
+      return;
+    }
     if (event.key === 'ArrowLeft' && pane !== 'root' && current) {
       event.preventDefault();
       event.stopPropagation();
@@ -133,6 +149,7 @@ export function AccountDraftModelPicker({
       event.target.click();
     } else if (event.key === 'Enter' && event.target === search.current) {
       event.preventDefault();
+      event.stopPropagation();
       rows.current
         ?.querySelector<HTMLButtonElement>('button[role=menuitemradio]')
         ?.click();
@@ -182,7 +199,7 @@ export function AccountDraftModelPicker({
           aria-busy={loading}
           data-draft-model-trigger=""
           title={label}
-          disabled={disabled}
+          disabled={!active && !canOpen}
           onClick={() => (active ? setPane(undefined) : open())}
           onKeyDown={(event) => {
             if (
@@ -249,14 +266,19 @@ export function AccountDraftModelPicker({
                 onChange={(event) => setQuery(event.currentTarget.value)}
               />
             )}
-            {visible.map((model) =>
-              option(
-                model,
-                model.label,
-                !!current && sameDraftRoute(current, model),
-              ),
+            {visible.map((model) => {
+              const checked = current && sameDraftRoute(current, model);
+              return option(checked ? current : model, model.label, !!checked);
+            })}
+            {visible.length === 0 && (
+              <span role="status">
+                {loading
+                  ? '正在加载模型…'
+                  : unavailable
+                    ? '暂时无法读取模型目录。'
+                    : '没有匹配的模型'}
+              </span>
             )}
-            {visible.length === 0 && <span role="status">没有匹配的模型</span>}
           </>
         )}
         {pane === 'efforts' &&

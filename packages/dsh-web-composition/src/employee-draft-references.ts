@@ -97,22 +97,30 @@ export function replaceDraftRange(
     value +
     document.text.slice(range.end);
   const next = editDraftText(document, text, range);
-  const span = {
-    start: range.start,
-    end: range.start + value.trimEnd().length,
-  };
+  const { start } = range;
   if (selection && 'target' in selection)
     return {
       ...next,
       references: [
         ...(next.references ?? []),
-        { ...span, target: selection.target },
+        {
+          start,
+          end: start + 1 + selection.target.fileName.length,
+          target: selection.target,
+        },
       ],
     };
   if (selection && 'skill' in selection)
     return {
       ...next,
-      skills: [...(next.skills ?? []), { ...span, ...selection.skill }],
+      skills: [
+        ...(next.skills ?? []),
+        {
+          start,
+          end: start + 1 + selection.skill.name.length,
+          ...selection.skill,
+        },
+      ],
     };
   return next;
 }
@@ -140,13 +148,13 @@ export function draftSkills(document: DraftDocument) {
   return [...selected.values()];
 }
 
-export function validateDraftReferences(document: DraftDocument) {
+function encodeDraftReferences(document: DraftDocument, threadId: string) {
   const seen = new Set<string>();
   let position = 0;
   const references = [...(document.references ?? [])].sort(
     (a, b) => a.start - b.start,
   );
-  for (const { start, end, target, invalid } of references) {
+  return references.map(({ start, end, target, invalid }) => {
     if (
       invalid ||
       start < position ||
@@ -157,8 +165,31 @@ export function validateDraftReferences(document: DraftDocument) {
     seen.add(JSON.stringify(EmployeeFileMentionPinSchema.parse(target.pin)));
     if (seen.size > 3) throw Error('一条消息最多引用三个文件。');
     position = end;
-  }
-  return references;
+    const mention = {
+      threadId,
+      label: target.fileName.slice(0, 160).replace(/[\uD800-\uDBFF]$/, ''),
+      pin: target.pin,
+    };
+    let encoded: string;
+    try {
+      if (/[\uD800-\uDFFF]/u.test(target.fileName))
+        throw Error('Invalid file name');
+      encoded = encodeEmployeeFileMention(mention);
+      // The wire format is ASCII, so the length is also the byte count.
+      const decoded =
+        encoded.length <= 2048 && decodeEmployeeFileMention(encoded);
+      if (!decoded || encodeEmployeeFileMention(decoded) !== encoded)
+        throw Error('Invalid file reference');
+    } catch {
+      throw Error('无法编码该文件引用，请重新选择。');
+    }
+    return { start, end, encoded };
+  });
+}
+
+export function validateDraftReferences(document: DraftDocument) {
+  // Preflight has no thread yet. The encoded preview never leaves the draft.
+  encodeDraftReferences(document, '00000000-0000-4000-8000-000000000000');
 }
 
 export function serializeDraftReferences(
@@ -167,24 +198,10 @@ export function serializeDraftReferences(
 ) {
   let position = 0;
   let output = '';
-  for (const { start, end, target } of validateDraftReferences(document)) {
-    const mention = {
-      threadId,
-      label: target.fileName.slice(0, 160).replace(/[\uD800-\uDBFF]$/, ''),
-      pin: target.pin,
-    };
-    let encoded: string;
-    try {
-      encoded = encodeEmployeeFileMention(mention);
-      if (
-        encoded.length > 2048 ||
-        encodeEmployeeFileMention(decodeEmployeeFileMention(encoded)!) !==
-          encoded
-      )
-        throw Error('Invalid file reference');
-    } catch {
-      throw Error('无法编码该文件引用，请重新选择。');
-    }
+  for (const { start, end, encoded } of encodeDraftReferences(
+    document,
+    threadId,
+  )) {
     output += document.text.slice(position, start) + '\n' + encoded + '\n';
     position = end;
   }

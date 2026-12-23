@@ -6,6 +6,7 @@ import {
   editDraftText,
   replaceDraftRange,
   serializeDraftReferences,
+  validateDraftReferences,
 } from '../src/employee-draft-references';
 import type { MentionTarget } from '../src/employee-mention-source';
 
@@ -67,7 +68,7 @@ it('moves distinct same-name references across edits and encodes each pin on its
   );
 });
 
-it('keeps only explicit skill spans and refuses an oversized wire reference', () => {
+it('keeps only explicit skill spans and limits the encoded label', () => {
   const draft = replaceDraftRange(
     { text: '请用 /of' },
     { start: 3, end: 6 },
@@ -91,4 +92,31 @@ it('keeps only explicit skill spans and refuses an oversized wire reference', ()
   );
   const encoded = serializeDraftReferences(large, randomUUID());
   expect(encoded.length).toBeLessThanOrEqual(2050);
+});
+
+it('preflights the wire format before there is a thread and preserves spaces in file names', () => {
+  const select = (target: MentionTarget) =>
+    replaceDraftRange(
+      { text: '@' },
+      { start: 0, end: 1 },
+      '@' + target.fileName + ' ',
+      { target },
+    );
+  const target = file('带空格的附件.txt  ');
+  const document = select(target);
+  expect(document.references?.[0]?.end).toBe(1 + target.fileName.length);
+  expect(() => validateDraftReferences(document)).not.toThrow();
+  const threadId = randomUUID();
+  expect(
+    serializeDraftReferences(document, threadId)
+      .split('\n')
+      .map(decodeEmployeeFileMention)
+      .filter(Boolean),
+  ).toEqual([{ threadId, label: target.fileName, pin: target.pin }]);
+
+  const invalid = select(file('资料\ud800草稿.txt'));
+  expect(() => validateDraftReferences(invalid)).toThrow('无法编码该文件引用');
+  expect(() => serializeDraftReferences(invalid, threadId)).toThrow(
+    '无法编码该文件引用',
+  );
 });
