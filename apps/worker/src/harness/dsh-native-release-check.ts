@@ -184,6 +184,42 @@ const receiptSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
+function indexOwnTerminalWitnesses(
+  events: readonly NativeSession.SessionEvent[],
+) {
+  type Delivery = { cursor: number; progressed: boolean };
+  const delivered = new Map<string, Delivery>();
+  const inserted = new Map<string, number>();
+  const awaitingProgress: Delivery[] = [];
+  let turn: number | undefined;
+  for (const event of events) {
+    if (event.type === 'turn/start') {
+      turn = event.data.turn;
+      awaitingProgress.length = 0;
+    } else if (
+      (event.type === 'step/start' ||
+        event.type === 'step/end' ||
+        event.type === 'assistant/message' ||
+        event.type === 'turn/end') &&
+      event.data.turn === turn
+    ) {
+      for (const delivery of awaitingProgress) delivery.progressed = true;
+      awaitingProgress.length = 0;
+      if (event.type === 'turn/end') turn = undefined;
+    } else if (
+      event.type === 'user/message' &&
+      !isNativeTurnAdvisory(event.data)
+    ) {
+      // Some retained receipts have standalone deliveries without a turn frame.
+      const delivery = { cursor: event.seq, progressed: turn === undefined };
+      delivered.set(event.data.id, delivery);
+      if (turn !== undefined) awaitingProgress.push(delivery);
+    } else if (event.type === 'agent/inbox/spliced')
+      for (const { id } of event.data.inserted) inserted.set(id, event.seq);
+  }
+  return { delivered, inserted };
+}
+
 export function checkNativeReceipts(
   session: Pick<
     DEntrySession,
@@ -288,8 +324,35 @@ export function checkNativeReceipts(
   }
   let findAcceptance:
     ReturnType<typeof indexNativeInboxAcceptances> | undefined;
-  let hasOwnMessage: boolean | undefined;
-  let ownInboxIds: Set<string> | undefined;
+  let terminalWitnesses:
+    ReturnType<typeof indexOwnTerminalWitnesses> | undefined;
+  function requireOwnCursor(cursor: number) {
+    if (own[cursor - inheritedEventCount]?.seq !== cursor)
+      throw Error('native_history_own_message');
+  }
+  function requireOwnWitness(
+    {
+      id,
+      cursor,
+      outcome,
+    }: { id: string; cursor: number; outcome: DEntryTaskTerminalOutcome },
+    allowInbox = outcome !== 'succeeded',
+  ) {
+    requireOwnCursor(cursor);
+    terminalWitnesses ??= indexOwnTerminalWitnesses(own);
+    // The PG cursor can name the earlier inbox acceptance. The journal's
+    // own delivery may follow it without retaining the old splice layout.
+    const delivered = terminalWitnesses.delivered.get(id);
+    if (
+      delivered &&
+      delivered.cursor >= cursor &&
+      (allowInbox || delivered.progressed)
+    )
+      return;
+    if (allowInbox && (terminalWitnesses.inserted.get(id) ?? -1) >= cursor)
+      return;
+    throw Error('native_history_own_message');
+  }
   for (const fact of parsed.data) {
     if (fact.kind === 'goal') continue;
     if (fact.kind !== 'fence' && goals.has(fact.id))
@@ -338,36 +401,35 @@ export function checkNativeReceipts(
       : undefined;
     // An unpaired fence has no queue terminal proof. A committed steer can
     // still be restored while its target is recoverable.
-    if (
-      terminal &&
-      (fact.kind === 'queue' ||
-        (fact.kind === 'fence' &&
-          terminal.kind === 'queue' &&
-          terminal.closedGenerations.has(fact.hostGeneration) &&
-          terminal.id === fact.id &&
-          terminal.cursor <= fact.cursor) ||
-        terminalTarget?.kind === 'queue')
-    ) {
-      hasOwnMessage ??= own.some(
-        (event) =>
-          event.type === 'assistant/message' ||
-          (event.type === 'user/message' && !isNativeTurnAdvisory(event.data)),
-      );
-      if (!hasOwnMessage) {
-        const outcome = terminalTarget?.outcome ?? terminal.outcome;
-        if (outcome === 'succeeded') throw Error('native_history_own_message');
-        // A failed or cancelled task can settle before the inbox input becomes a turn.
-        ownInboxIds ??= new Set(
-          own.flatMap((event) =>
-            event.type === 'agent/inbox/spliced'
-              ? event.data.inserted.map(({ id }) => id)
-              : [],
-          ),
-        );
-        if (!ownInboxIds.has(fact.id))
-          throw Error('native_history_own_message');
+    if (terminal) {
+      if (fact.kind === 'queue') {
+        requireOwnWitness(terminal);
+        continue;
       }
-      continue;
+      if (
+        fact.kind === 'fence' &&
+        terminal.kind === 'queue' &&
+        terminal.closedGenerations.has(fact.hostGeneration) &&
+        terminal.id === fact.id &&
+        terminal.cursor <= fact.cursor
+      ) {
+        requireOwnCursor(fact.cursor);
+        requireOwnWitness(terminal);
+        continue;
+      }
+      if (
+        fact.kind === 'steer' &&
+        terminalTarget?.kind === 'queue' &&
+        terminalTarget.id === fact.targetMessageId
+      ) {
+        requireOwnWitness(terminalTarget);
+        requireOwnWitness(
+          terminal,
+          terminal.outcome !== 'succeeded' ||
+            terminalTarget.outcome !== 'succeeded',
+        );
+        continue;
+      }
     }
 
     const source =

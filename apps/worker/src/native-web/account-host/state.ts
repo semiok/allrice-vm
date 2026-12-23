@@ -63,7 +63,10 @@ export type Entry = {
     pending: Map<string, Promise<void>>;
     discarded: Map<string, number>;
   };
-  delegationResults?: Map<string, { messageId: string; result: string | null }>;
+  delegationResults?: Map<
+    string,
+    { messageId: string; result: string | null; strictNativeRequest?: true }
+  >;
   openingDelegationRoots?: Set<string>;
 };
 

@@ -34,7 +34,11 @@ import { requireDEntryNativeIdentity } from '../../../../packages/database/src/d
 import { Context } from '@deepseek-ai/cordis';
 import { GoalId } from '@deepseek-ai/dsh-goal';
 import * as persistence from '@deepseek-ai/dsh-session-persistence-jsonl';
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import {
+  createAssistantMessage,
+  createUserMessage,
+  type UserMessage,
+} from '@deepseek-ai/dsh-llm';
 import {
   SESSION_FORMAT_VERSION,
   SessionId,
@@ -92,9 +96,11 @@ import * as NativeArtifact from '../../src/harness/dsh-native-artifact.js';
 import { currentDEntryNativeDataPort } from '../../src/d-entry/native-data.js';
 import type { ResolvedDEntryNativeOwner } from '../../src/d-entry/native-owner.js';
 import {
+  nativeDelegationResult,
   nativeInboxFacts,
   teamReturnInstruction,
 } from '../../src/native-web/account-capabilities/native-proof.js';
+import { readAccountDelegationStatuses } from '../../src/native-web/account-host/delegation.js';
 import { installProductionDEntrySource } from '../../src/person-vm/production-dentry-source.js';
 import type { ProductionHostConfiguration } from '../../src/person-vm/production-config.js';
 import { productionInputsFixture } from '../../src/person-vm/production-inputs.fixture.js';
@@ -1500,6 +1506,107 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             { session: root, events, inherited },
             { session: child },
           ]);
+        async function readRetainedJournal(id: string, signal?: AbortSignal) {
+          const ctx = new Context();
+          try {
+            await ctx.plugin(persistence, { root: readerRoot }).await();
+            const journal = ctx.get('sessionPersistence') as SessionPersistence;
+            await using reader = await journal.open(SessionId(id), 'read', {
+              signal,
+            });
+            const { events } = await reader.read(0, undefined, { signal });
+            return { events, inheritedEventCount: reader.inheritedEventCount };
+          } finally {
+            await ctx.fiber.dispose();
+          }
+        }
+        function finishedTurn(
+          input: UserMessage,
+          start: number,
+          turn: number,
+          answer: string,
+        ): SessionEvent[] {
+          const time = Date.now();
+          const step = { turn, step: 1 };
+          const block = { type: 'text', text: answer } as const;
+          return [
+            {
+              type: 'turn/start',
+              seq: SessionSeq(start),
+              time,
+              data: { turn },
+            },
+            {
+              type: 'user/message',
+              seq: SessionSeq(start + 1),
+              time,
+              data: input,
+              surfaceOp: 'append',
+            },
+            {
+              type: 'step/start',
+              seq: SessionSeq(start + 2),
+              time,
+              data: step,
+            },
+            {
+              type: 'assistant/message',
+              seq: SessionSeq(start + 3),
+              time,
+              surfaceOp: 'append',
+              data: {
+                ...step,
+                message: createAssistantMessage({
+                  source: { provider: 'fixture', model: 'fixture' },
+                  content: [block],
+                }),
+                stream: [
+                  {
+                    type: 'chunk',
+                    time,
+                    chunk: { type: 'block-start', index: 0, blockType: 'text' },
+                  },
+                  {
+                    type: 'chunk',
+                    time,
+                    chunk: { type: 'block-end', index: 0, block },
+                  },
+                  {
+                    type: 'chunk',
+                    time,
+                    chunk: { type: 'finish', reason: { kind: 'stop' } },
+                  },
+                ],
+              },
+            },
+            { type: 'step/end', seq: SessionSeq(start + 4), time, data: step },
+            {
+              type: 'turn/end',
+              seq: SessionSeq(start + 5),
+              time,
+              data: { turn, reason: { kind: 'completed' } },
+            },
+          ];
+        }
+        function memberStop(
+          seq: number,
+          attemptId: string,
+          messageId: string,
+          turnStart: number | null,
+        ): SessionEvent {
+          // An ignorable plugin record is exposed by the JSONL reader.
+          return {
+            type: dEntryMemberCancelRecord,
+            ignorable: true,
+            seq: SessionSeq(seq),
+            time: seq,
+            data: {
+              attemptId,
+              messageId,
+              turnStart,
+            } satisfies ContractExports.DEntryMemberCancelRecord,
+          } as unknown as SessionEvent;
+        }
         await writeRetainedJournals([
           {
             type: 'agent/inbox/spliced',
@@ -1935,6 +2042,23 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             newInput(ambiguousDelegationRequest, randomUUID()),
           );
           const ambiguousDelegationCursor = delegationCursor + 7;
+          const afterSplices =
+            ambiguousDelegationCursor + ambiguousDelegations.length;
+          const retainedPrompt = finishedTurn(
+            message,
+            afterSplices,
+            2,
+            'Retained prompt reply',
+          );
+          const retainedTurns = [
+            ...retainedPrompt,
+            ...finishedTurn(
+              delegationInput,
+              afterSplices + retainedPrompt.length,
+              3,
+              'Retained delegation reply',
+            ),
+          ];
           const steering = new Context();
           try {
             await steering.plugin(persistence, { root: readerRoot }).await();
@@ -2084,6 +2208,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
                 },
               })),
             );
+            await writer.append(retainedTurns);
             await writer.flush();
           } finally {
             await steering.fiber.dispose();
@@ -2286,13 +2411,14 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             where execution_id=${ordinary} and generation=${unfinishedHost}`;
 
           const pendingCut = randomUUID();
+          const laterRequest = randomUUID();
           await db`insert into allrice_d_entry_task_queue
             (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
              thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,
              native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation,
              claim_id,claim_instance_id,claim_epoch,claim_generation,checkpoint)
             values (${pendingCut},304,304,${f.user},${f.org},${f.workspace},${employee.id},${thread.id},${vmId},
-              ${root.nativeSessionId},'prompt',${randomUUID()},${context.sessionId},'{}','uncertain',
+              ${root.nativeSessionId},'prompt',${laterRequest},${context.sessionId},'{}','uncertain',
               ${attemptId},'resume',${instanceId},1,${hostGeneration},${attemptId},${instanceId},1,${hostGeneration},
               ${db.json({ source: { operation: 'dispatch', attemptId: deliveredScope, messageId: deliveredOnly.id, cursor: deliveredOnlyCursor } })})`;
           expect(rootReceipts(await readContexts())).toContainEqual(
@@ -2301,7 +2427,106 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
               recoveryPending: true,
             }),
           );
-          await db`delete from allrice_d_entry_task_queue where id=${pendingCut}`;
+          const firstTurn = finishedTurn(deliveredOnly, 0, 1, 'First reply');
+          const later = newInput(laterRequest, attemptId);
+          const cursor = firstTurn.length;
+          const offer = {
+            type: 'agent/inbox/spliced',
+            seq: SessionSeq(cursor),
+            time: cursor,
+            data: { target: 'next-turn', start: 0, inserted: [later] },
+          } satisfies SessionEvent;
+          const unopened = [
+            ...firstTurn,
+            offer,
+            memberStop(cursor + 1, attemptId, later.id, null),
+            {
+              ...offer,
+              seq: SessionSeq(cursor + 2),
+              time: cursor + 2,
+              data: {
+                ...offer.data,
+                inserted: [],
+                removedCount: 1,
+                outcome: 'canceled',
+              },
+            },
+          ] satisfies SessionEvent[];
+          try {
+            await selectAccepted(
+              deliveredOnly,
+              deliveredRequest,
+              deliveredScope,
+              1,
+            );
+            await db.begin(async (tx) => {
+              await tx`update allrice_d_entry_account_execution_fences set stage='finished',message_id=null,cursor=null
+                where execution_id=${execution}`;
+              await tx`update allrice_d_entry_task_queue set state='succeeded',native_operation='dispatch',
+                claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,checkpoint=null,
+                native_message_id=${later.id},native_receipt_id=${later.id},native_cursor=${cursor}
+                where id=${pendingCut}`;
+              await tx`insert into allrice_d_entry_account_execution_fences
+                (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
+                values (${f.user},${f.org},${pendingCut},${hostGeneration},${vmId},${root.nativeSessionId},'finished',${later.id},${cursor})`;
+            });
+            const checkTurns = (
+              events: SessionEvent[],
+              check: () => Promise<void>,
+            ) =>
+              withJournals(
+                [{ session: root, events }, { session: child }],
+                check,
+              );
+            const rejectsMissing = () =>
+              checkTurns(firstTurn, async () => {
+                await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+                  `native_history_own_message ${vmId}/${root.nativeSessionId}`,
+                );
+              });
+            const accepts = (events: SessionEvent[]) =>
+              checkTurns(events, async () => {
+                expect(
+                  (await inspect(nativeRootDigest(child))).dEntry.verified,
+                ).toBe(2);
+              });
+            await rejectsMissing();
+            await accepts([
+              ...firstTurn,
+              offer,
+              ...finishedTurn(later, cursor + 1, 2, 'Second reply'),
+            ]);
+            await db`update allrice_d_entry_task_queue set state='failed' where id=${pendingCut}`;
+            await rejectsMissing();
+            await db`update allrice_d_entry_task_queue set state='cancelled',source='delegation',
+              input=${db.json({ nativeDispatchScopeId: attemptId, nativeTerminalTurn: null })}
+              where id=${pendingCut}`;
+            await rejectsMissing();
+            expect(
+              nativeInboxFacts(
+                { events: unopened, inheritedEventCount: SessionLogOffset(0) },
+                {
+                  source: 'delegation',
+                  messageId: later.id,
+                  requestId: laterRequest,
+                  settlement: { cursor, dispatchScopeId: attemptId },
+                  terminalDetails: true,
+                },
+              ),
+            ).toMatchObject({ terminal: 'cancelled', terminalTurn: null });
+            await accepts(unopened);
+          } finally {
+            await db`delete from allrice_d_entry_account_execution_fences where execution_id=${pendingCut}`;
+            await db`delete from allrice_d_entry_task_queue where id=${pendingCut}`;
+            await db`update allrice_d_entry_account_execution_fences set stage='accepted',message_id=${message.id},cursor=0
+              where execution_id=${execution}`;
+            await selectAccepted(
+              deliveredOnly,
+              deliveredRequest,
+              deliveredScope,
+              deliveredOnlyCursor,
+            );
+          }
 
           async function measureInventoryReads(receiptCount: number) {
             const debug = db.options.debug;
@@ -2421,18 +2646,24 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
                 inserted: [memberMessage],
               },
             } satisfies SessionEvent;
+            const memberAnswer = 'Recovered Team result from the member turn';
+            const memberTurn = finishedTurn(memberMessage, 1, 1, memberAnswer);
+            const laterMemberInput = createUserMessage({
+              content: [{ type: 'text', text: 'A later unrelated question' }],
+              source: { kind: 'user', rpcId: randomUUID() },
+            });
             await writeJournals([
               {
                 session: member,
                 events: [
                   memberInbox,
-                  {
-                    type: 'user/message',
-                    seq: SessionSeq(1),
-                    time: 1,
-                    surfaceOp: 'append',
-                    data: memberMessage,
-                  },
+                  ...memberTurn,
+                  ...finishedTurn(
+                    laterMemberInput,
+                    memberTurn.length + 1,
+                    2,
+                    'Unrelated later reply',
+                  ),
                 ],
               },
             ]);
@@ -2485,6 +2716,81 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
               instanceId,
               leaseEpoch: 1,
             };
+            type DelegationPorts = Parameters<
+              typeof readAccountDelegationStatuses
+            >[4];
+            async function assertColdMemberResult(
+              batch: boolean,
+              acceptanceCommitted = true,
+            ) {
+              // Reopen persistence and start with the empty result cache of a new Host.
+              const cache: NonNullable<DelegationPorts['cache']> = new Map();
+              if (!acceptanceCommitted && !batch)
+                cache.set(memberTask, {
+                  messageId: memberMessage.id,
+                  result: memberAnswer,
+                });
+              const readResult = vi.fn<DelegationPorts['readResult']>(
+                async (receipt, signal) =>
+                  nativeDelegationResult(
+                    await readRetainedJournal(receipt.id, signal),
+                    receipt.messageId,
+                    receipt.requestId,
+                    receipt.forTeamReturn === true,
+                  ),
+              );
+              const status = await readAccountDelegationStatuses(
+                host,
+                context,
+                memberTask,
+                new AbortController().signal,
+                {
+                  cache,
+                  readResult,
+                  ...(batch && {
+                    readResults: async ({ items }, signal) => ({
+                      results: await Promise.all(
+                        items.map(async (item) => ({
+                          ok: true,
+                          result: await readResult(item, signal),
+                        })),
+                      ),
+                    }),
+                  }),
+                },
+              );
+              expect(status.statuses).toEqual([
+                expect.objectContaining({
+                  id: memberTask,
+                  state: 'succeeded',
+                  ...(acceptanceCommitted && { result: memberAnswer }),
+                }),
+              ]);
+              if (!acceptanceCommitted)
+                expect(status.statuses[0]).not.toHaveProperty('result');
+              expect(readResult).toHaveBeenCalledExactlyOnceWith(
+                {
+                  id: member.nativeSessionId,
+                  messageId: memberMessage.id,
+                  requestId: memberRequest,
+                  ...(!acceptanceCommitted && { forTeamReturn: true }),
+                },
+                expect.any(AbortSignal),
+              );
+              expect(cache.get(memberTask)).toEqual({
+                messageId: memberMessage.id,
+                result: acceptanceCommitted ? memberAnswer : null,
+                ...(!acceptanceCommitted && { strictNativeRequest: true }),
+              });
+            }
+            expect(
+              nativeDelegationResult(
+                await readRetainedJournal(member.nativeSessionId),
+                memberMessage.id,
+                memberRequest,
+                true,
+              ),
+            ).toBeNull();
             expect(await readDEntryTeamReturns(db, host)).toEqual([
               expect.objectContaining({
                 runId: ordinary,
@@ -2541,6 +2847,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             expect(
               (await inspect(nativeRootDigest(child))).dEntry.verified,
             ).toBe(3);
+            await assertColdMemberResult(true);
             await db`delete from allrice_d_entry_task_queue where id=${returnTask}`;
             await db`update allrice_d_entry_task_queue set input=input || '{"teamReturnDismissed":true}'
               where id=${ordinary}`;
@@ -2548,20 +2855,68 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             expect(
               (await inspect(nativeRootDigest(child))).dEntry.verified,
             ).toBe(3);
+            await assertColdMemberResult(false);
+            await db`update allrice_d_entry_task_queue set native_receipt_id=null where id=${memberTask}`;
+            await assertColdMemberResult(true, false);
+            await db`update allrice_d_entry_task_queue set native_operation='resume' where id=${memberTask}`;
+            await assertColdMemberResult(true);
+            await db`update allrice_d_entry_account_execution_fences set message_id=${laterMemberInput.id} where execution_id=${memberTask}`;
+            await assertColdMemberResult(false, false);
+            await db`update allrice_d_entry_account_execution_fences set message_id=${memberMessage.id},cursor=1 where execution_id=${memberTask}`;
+            await assertColdMemberResult(true, false);
+            await assertColdMemberResult(false, false);
+            await db`update allrice_d_entry_account_execution_fences set cursor=0 where execution_id=${memberTask}`;
+            await db`update allrice_d_entry_task_queue set native_cursor=1 where id=${memberTask}`;
+            await assertColdMemberResult(true, false);
+            await db`update allrice_d_entry_task_queue set native_operation='dispatch',native_receipt_id=${memberMessage.id},native_cursor=0 where id=${memberTask}`;
 
-            const leadEvents: SessionEvent[] = [
-              {
-                ...memberInbox,
-                data: { ...memberInbox.data, inserted: [message] },
-              },
-              {
-                type: 'user/message',
-                seq: SessionSeq(1),
-                time: 1,
-                data: deliveredOnly,
-                surfaceOp: 'append',
-              },
-            ];
+            const legacyMember = randomUUID();
+            await db`insert into allrice_d_entry_task_queue
+              (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+               thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,native_message_id,native_cursor)
+              select ${legacyMember},307,307,person_id,organization_id,workspace_id,employee_instance_id,
+                thread_id,vm_id,native_session_id,source,${legacyMember},login_session_id,input,state,${laterMemberInput.id},0
+              from allrice_d_entry_task_queue where id=${memberTask}`;
+            try {
+              const cache: NonNullable<DelegationPorts['cache']> = new Map();
+              await expect(
+                readAccountDelegationStatuses(
+                  host,
+                  context,
+                  {
+                    threadId: root.threadId,
+                    statusIds: [memberTask, legacyMember],
+                  },
+                  new AbortController().signal,
+                  {
+                    cache,
+                    readResult: vi.fn(),
+                    async readResults({ items }) {
+                      expect(
+                        items.filter((item) => item.forTeamReturn),
+                      ).toEqual([
+                        expect.objectContaining({
+                          messageId: laterMemberInput.id,
+                        }),
+                      ]);
+                      return {
+                        results: items.map((item) => ({
+                          ok: true,
+                          result: 'x'.repeat(item.forTeamReturn ? 3000 : 2049),
+                        })),
+                      };
+                    },
+                  },
+                ),
+              ).rejects.toThrow('D_ENTRY_DELEGATION_BATCH_MISMATCH');
+              expect(cache.size).toBe(0);
+            } finally {
+              await db`delete from allrice_d_entry_task_queue where id=${legacyMember}`;
+            }
+
+            const { events: leadEvents } = await readRetainedJournal(
+              root.nativeSessionId,
+            );
             const leadJournals = [
               { session: root, events: leadEvents },
               { session: child },
@@ -2587,25 +2942,16 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
               ...claimed,
               data: { ...memberRemoval, outcome: 'canceled' },
             } satisfies SessionEvent;
-            // The JSONL reader exposes ignorable plugin records alongside SessionEvent.
-            const memberStop = (seq: number, turnStart: number | null) =>
-              ({
-                type: dEntryMemberCancelRecord,
-                ignorable: true,
-                seq: SessionSeq(seq),
-                time: seq,
-                data: {
-                  attemptId: teamScope,
-                  messageId: memberMessage.id,
-                  turnStart,
-                } satisfies ContractExports.DEntryMemberCancelRecord,
-              }) as unknown as SessionEvent;
             const preMessageTerminals = [
               {
                 source: 'delegation',
                 state: 'cancelled',
                 nativeTerminalTurn: null,
-                events: [memberInbox, memberStop(1, null), cancelled],
+                events: [
+                  memberInbox,
+                  memberStop(1, teamScope, memberMessage.id, null),
+                  cancelled,
+                ],
               },
               {
                 source: 'delegation',
@@ -2615,7 +2961,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
                   memberInbox,
                   begin,
                   claimed,
-                  memberStop(3, 1),
+                  memberStop(3, teamScope, memberMessage.id, 1),
                   {
                     type: 'turn/end',
                     seq: SessionSeq(4),
@@ -2783,13 +3129,17 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             // Only round one is mirrored in the queue's accepted message.
             function goalHistory(
               scope: typeof round.scope,
-              prefix: SessionEvent[] = [],
+              prefix: readonly SessionEvent[] = [],
               sharedId?: typeof message.id,
             ) {
               const goalId = GoalId(randomUUID());
               const events = [...prefix];
+              const previousTurn =
+                prefix.findLast((event) => event.type === 'turn/start')?.data
+                  .turn ?? 0;
               function appendRound(n: number, id?: typeof message.id) {
                 const start = events.length;
+                const turn = previousTurn + n;
                 const input = createUserMessage({
                   source: { kind: 'goal', goalId, revision: 1, round: n },
                   content: [{ type: 'text', text: `Goal round ${n}` }],
@@ -2800,7 +3150,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
                     type: 'turn/start',
                     seq: SessionSeq(start),
                     time: start,
-                    data: { turn: n },
+                    data: { turn },
                   },
                   {
                     type: 'user/message',
@@ -2813,7 +3163,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
                     type: 'turn/end',
                     seq: SessionSeq(start + 2),
                     time: start + 2,
-                    data: { turn: n, reason: { kind: 'completed' } },
+                    data: { turn, reason: { kind: 'completed' } },
                   },
                 );
                 return {
@@ -2821,7 +3171,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
                   goalId,
                   scope,
                   round: n,
-                  nativeTurn: n,
+                  nativeTurn: turn,
                   nativeTurnStartSequence: start,
                   messageId,
                   cursor: start + 1,
@@ -3436,11 +3786,9 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             await writer.append([
               {
                 type: 'turn/start',
-                seq: SessionSeq(
-                  ambiguousDelegationCursor + ambiguousDelegations.length,
-                ),
+                seq: SessionSeq(afterSplices + retainedTurns.length),
                 time: Date.now(),
-                data: { turn: 2 },
+                data: { turn: 4 },
               },
             ]);
             await writer.flush();

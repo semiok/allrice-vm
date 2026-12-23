@@ -23,7 +23,10 @@ import {
 } from '../account-delegation-wire.js';
 import { readAccountRecoveryCut } from '../account-pending-recovery.js';
 import { isNativeContinuationInput } from './session-binding-wire.js';
-import { isNativeCompactionRecord } from './tool-disclosure.js';
+import {
+  isNativeCompactionRecord,
+  isNativeTurnAdvisory,
+} from './tool-disclosure.js';
 
 export const accountEmployeeToolUnavailable =
   'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
@@ -1403,8 +1406,8 @@ export function nativeDelegationIssuer(
   return null;
 }
 
-/** Only the completed native turn containing this queue message contributes
- * result text. Later turns, inherited history, reasoning and tool output do not. */
+/** The Host supplies a committed succeeded receipt for historical status reads.
+ * Live Team return additionally proves the original native request identity. */
 export function nativeDelegationResult(
   inspection: Parameters<typeof nativeInboxFacts>[0],
   messageId: string,
@@ -1412,24 +1415,41 @@ export function nativeDelegationResult(
   forTeamReturn = false,
 ) {
   if (
+    forTeamReturn &&
     nativeInboxFacts(inspection, { messageId, requestId, source: 'prompt' })
       ?.terminal !== 'succeeded'
   )
     return null;
   const events = inspection.events.slice(inspection.inheritedEventCount);
-  const input = events.findIndex(
-    (event) => event.type === 'user/message' && event.data.id === messageId,
+  const isInput = (event: (typeof events)[number]) =>
+    event.type === 'user/message' &&
+    event.data.id === messageId &&
+    !isNativeTurnAdvisory(event.data);
+  const input = events.findIndex(isInput);
+  if (input < 0 || events.findLastIndex(isInput) !== input) return null;
+  const start = events.findLast(
+    (event, index) =>
+      index < input &&
+      (event.type === 'turn/start' || event.type === 'turn/end'),
   );
-  if (input < 0) return null;
+  if (start?.type !== 'turn/start') return null;
+  const turn = start.data.turn;
   for (
     let index = input + 1, result: string | null = null;
     index < events.length;
     index++
   ) {
     const event = events[index]!;
-    if (event.type === 'turn/end') return result;
+    if (event.type === 'turn/end')
+      return event.data.turn === turn && event.data.reason.kind === 'completed'
+        ? result
+        : null;
     if (event.type === 'turn/start') return null;
-    if (event.type === 'assistant/message' && !event.data.interrupted) {
+    if (
+      event.type === 'assistant/message' &&
+      event.data.turn === turn &&
+      !event.data.interrupted
+    ) {
       const text = event.data.message.content
         .filter((part) => part.type === 'text')
         .map((part) => part.text)

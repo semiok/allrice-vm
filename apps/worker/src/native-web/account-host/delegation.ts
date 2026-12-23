@@ -35,6 +35,7 @@ import {
   getDatabase,
   getEmployeeInstance,
   lockDEntryTeamEmployees,
+  nativePromptAccepted,
   openDEntryAccountThread,
   readContentPrincipal,
   readCurrentPersonVmWakeEmployee,
@@ -397,7 +398,7 @@ export async function readAccountDelegationStatus(
       },
       signal: AbortSignal,
     ): Promise<unknown>;
-    cache?: Map<string, { messageId: string; result: string | null }>;
+    cache?: Entry['delegationResults'];
   },
 ) {
   const { forTeamReturn } = ports;
@@ -415,11 +416,13 @@ export async function readAccountDelegationStatus(
         thread_id: string;
         request_id: string;
         native_message_id: string | null;
+        acceptanceCommitted: boolean;
         input: { delegation: unknown; returnFileProofIds?: unknown };
       }[]
     >`
         select q.id,q.state,q.native_session_id,q.workspace_id,q.employee_instance_id,
-          q.thread_id,q.request_id,q.native_message_id,q.input
+          q.thread_id,q.request_id,q.native_message_id,q.input,
+          ${nativePromptAccepted(tx, { matchAcceptance: true })} as "acceptanceCommitted"
         from allrice_d_entry_task_queue q
         where q.id=${id} and q.source='delegation' and q.vm_id=${host.vmId}
           and q.organization_id=${host.organizationId} and q.person_id=${host.personId}
@@ -487,32 +490,28 @@ export async function readAccountDelegationStatus(
     );
   }
   const row = await read();
+  const cache = forTeamReturn ? undefined : ports.cache;
   let result: string | null = null;
   if (row.state === 'succeeded' && row.native_message_id) {
-    const cached = ports.cache?.get(id);
-    if (cached?.messageId === row.native_message_id) result = cached.result;
+    const request = delegationResultRequest(
+      row,
+      row.native_message_id,
+      forTeamReturn,
+    );
+    const cached = cache?.get(id);
+    if (
+      cached?.messageId === request.messageId &&
+      cached.strictNativeRequest === request.forTeamReturn
+    )
+      result = cached.result;
     else {
-      result = z
-        .string()
-        .max(forTeamReturn ? DEntryDelegationReturnTextLimit : 2048)
-        .nullable()
-        .parse(
-          await ports.readResult(
-            {
-              id: row.native_session_id,
-              messageId: row.native_message_id,
-              requestId: row.request_id,
-              ...(forTeamReturn && { forTeamReturn: true }),
-            },
-            signal,
-          ),
-        );
+      result = delegationResultSchema(request).parse(
+        await ports.readResult(request, signal),
+      );
+      if (!forTeamReturn)
+        result = result?.slice(0, delegationCardResultLimit) ?? null;
       await read();
-      if (ports.cache) {
-        if (ports.cache.size >= 128)
-          ports.cache.delete(ports.cache.keys().next().value!);
-        ports.cache.set(id, { messageId: row.native_message_id, result });
-      }
+      cacheDelegationResult(cache, id, request, result);
     }
   }
   const status = DEntryDelegationStatusSchema.parse({
@@ -542,6 +541,53 @@ export type AccountDelegationBatchItem = {
   requestId: string;
   forTeamReturn?: true;
 };
+
+const delegationCardResultLimit = 2048;
+
+function delegationResultRequest(
+  task: {
+    native_session_id: string;
+    request_id: string;
+    acceptanceCommitted: boolean;
+  },
+  messageId: string,
+  forTeamReturn = false,
+): AccountDelegationBatchItem {
+  return {
+    id: task.native_session_id,
+    messageId,
+    requestId: task.request_id,
+    // Use the existing strict Guest mode for rows with no committed PG receipt.
+    ...((forTeamReturn || !task.acceptanceCommitted) && {
+      forTeamReturn: true,
+    }),
+  };
+}
+
+const delegationResultSchema = (request: AccountDelegationBatchItem) =>
+  z
+    .string()
+    .max(
+      request.forTeamReturn
+        ? DEntryDelegationReturnTextLimit
+        : delegationCardResultLimit,
+    )
+    .nullable();
+
+function cacheDelegationResult(
+  cache: Entry['delegationResults'],
+  taskId: string,
+  request: AccountDelegationBatchItem,
+  result: string | null,
+) {
+  if (!cache) return;
+  if (cache.size >= 128) cache.delete(cache.keys().next().value!);
+  cache.set(taskId, {
+    messageId: request.messageId,
+    result,
+    ...(request.forTeamReturn && { strictNativeRequest: true }),
+  });
+}
 
 const batchDelegationResultsSchema = (maxLength: number) =>
   z.strictObject({
@@ -603,12 +649,14 @@ export async function readAccountDelegationStatuses(
           native_session_id: string;
           request_id: string;
           native_message_id: string | null;
+          acceptanceCommitted: boolean;
           delegation: unknown;
           canHaveArtifacts: boolean;
           returnFileProofIds: string[] | null;
         }[]
       >`select id,state,workspace_id,employee_instance_id,thread_id,native_session_id,
           request_id,native_message_id,input->'delegation' as delegation,
+          ${nativePromptAccepted(tx, { matchAcceptance: true })} as "acceptanceCommitted",
           input ? 'teamReturnAuthorization' as "canHaveArtifacts",
           input->'returnFileProofIds' as "returnFileProofIds"
         from allrice_d_entry_task_queue q
@@ -686,32 +734,28 @@ export async function readAccountDelegationStatuses(
   const fileSources = new Map<string, string[]>();
   let firstRetry: { reason: unknown } | undefined;
   const retryableIds: string[] = [];
-  type Row = (typeof rows)[number];
   type Resolved =
     | { kind: 'ok'; result: string | null }
     | { kind: 'dropped' }
     | { kind: 'retryable'; reason: unknown };
   const resolved = new Map<string, Resolved>();
-  const cold: Row[] = [];
+  const cold: { taskId: string; request: AccountDelegationBatchItem }[] = [];
+  // Only a succeeded PG receipt supplies the exact session/message pair
+  // for the Guest's historical result projection.
   for (const row of rows) {
     const { task } = row;
     const messageId = task.native_message_id;
     if (task.state === 'succeeded' && messageId) {
+      const request = delegationResultRequest(task, messageId);
       const cached = cache?.get(task.id);
-      if (cached?.messageId === messageId)
+      if (
+        cached?.messageId === messageId &&
+        cached.strictNativeRequest === request.forTeamReturn
+      )
         resolved.set(task.id, { kind: 'ok', result: cached.result });
-      else cold.push(row);
+      else cold.push({ taskId: task.id, request });
     } else resolved.set(task.id, { kind: 'ok', result: null });
   }
-  const cacheResult = (
-    taskId: string,
-    messageId: string,
-    result: string | null,
-  ) => {
-    if (!cache) return;
-    if (cache.size >= 128) cache.delete(cache.keys().next().value!);
-    cache.set(taskId, { messageId, result });
-  };
   const isSilentDrop = (error: unknown) =>
     error instanceof ApiSessionNotFound ||
     (error instanceof DataAccessError &&
@@ -720,7 +764,7 @@ export async function readAccountDelegationStatuses(
 
   // Keep Guest reads outside PostgreSQL. The Worker and Web both pin the
   // exact source and recipient again before publishing these bytes.
-  let fallback: Row[] = [];
+  let fallback: typeof cold = [];
   if (cold.length) {
     if (ports.readResults) {
       let batchSupported = true;
@@ -736,37 +780,41 @@ export async function readAccountDelegationStatuses(
           continue;
         }
         try {
-          const raw = await ports.readResults(
-            {
-              items: chunk.map(({ task }) => ({
-                id: task.native_session_id,
-                messageId: task.native_message_id!,
-                requestId: task.request_id,
-              })),
-            },
-            signal,
-          );
+          const items = chunk.map(({ request }) => request);
+          const raw = await ports.readResults({ items }, signal);
           signal.throwIfAborted();
           if (raw === undefined) {
             batchSupported = false;
             fallback.push(...chunk);
             continue;
           }
-          const parsed = batchDelegationResultsSchema(2048).parse(raw);
-          if (parsed.results.length !== chunk.length)
+          const parsed = batchDelegationResultsSchema(
+            DEntryDelegationReturnTextLimit,
+          ).parse(raw);
+          if (
+            parsed.results.length !== chunk.length ||
+            parsed.results.some(
+              (entry, index) =>
+                entry.ok &&
+                !items[index]!.forTeamReturn &&
+                (entry.result?.length ?? 0) > delegationCardResultLimit,
+            )
+          )
             throw Error('D_ENTRY_DELEGATION_BATCH_MISMATCH');
           for (const [index, entry] of parsed.results.entries()) {
-            const { task } = chunk[index]!;
+            const { taskId, request } = chunk[index]!;
             if (entry.ok) {
-              cacheResult(task.id, task.native_message_id!, entry.result);
-              resolved.set(task.id, { kind: 'ok', result: entry.result });
+              const result =
+                entry.result?.slice(0, delegationCardResultLimit) ?? null;
+              cacheDelegationResult(cache, taskId, request, result);
+              resolved.set(taskId, { kind: 'ok', result });
             } else if (
               entry.error === 'D_ENTRY_DELEGATION_DENIED' ||
               entry.error === 'session/not-found'
             ) {
-              resolved.set(task.id, { kind: 'dropped' });
+              resolved.set(taskId, { kind: 'dropped' });
             } else {
-              resolved.set(task.id, {
+              resolved.set(taskId, {
                 kind: 'retryable',
                 reason: Error('D_ENTRY_DELEGATION_RESULT_UNAVAILABLE'),
               });
@@ -775,11 +823,11 @@ export async function readAccountDelegationStatuses(
         } catch (error) {
           signal.throwIfAborted();
           if (isSilentDrop(error)) {
-            for (const { task } of chunk)
-              resolved.set(task.id, { kind: 'dropped' });
+            for (const { taskId } of chunk)
+              resolved.set(taskId, { kind: 'dropped' });
           } else {
-            for (const { task } of chunk)
-              resolved.set(task.id, { kind: 'retryable', reason: error });
+            for (const { taskId } of chunk)
+              resolved.set(taskId, { kind: 'retryable', reason: error });
           }
         }
       }
@@ -788,39 +836,28 @@ export async function readAccountDelegationStatuses(
   for (let offset = 0; offset < fallback.length; offset += 4) {
     const page = fallback.slice(offset, offset + 4);
     const views = await Promise.allSettled(
-      page.map(async ({ task }) => {
+      page.map(async ({ taskId, request }) => {
         signal.throwIfAborted();
-        const messageId = task.native_message_id!;
-        const result = z
-          .string()
-          .max(2048)
-          .nullable()
-          .parse(
-            await ports.readResult(
-              {
-                id: task.native_session_id,
-                messageId,
-                requestId: task.request_id,
-              },
-              signal,
-            ),
-          );
+        const result =
+          delegationResultSchema(request)
+            .parse(await ports.readResult(request, signal))
+            ?.slice(0, delegationCardResultLimit) ?? null;
         signal.throwIfAborted();
-        cacheResult(task.id, messageId, result);
+        cacheDelegationResult(cache, taskId, request, result);
         return result;
       }),
     );
     signal.throwIfAborted();
     for (const [index, view] of views.entries()) {
-      const { task } = page[index]!;
+      const { taskId } = page[index]!;
       if (view.status === 'rejected') {
         resolved.set(
-          task.id,
+          taskId,
           isSilentDrop(view.reason)
             ? { kind: 'dropped' }
             : { kind: 'retryable', reason: view.reason },
         );
-      } else resolved.set(task.id, { kind: 'ok', result: view.value });
+      } else resolved.set(taskId, { kind: 'ok', result: view.value });
     }
   }
   const crossWorkspace = rows.flatMap(({ task, recipient, issuer }) =>

@@ -40,8 +40,10 @@ import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import LlmRuntime, {
   createAssistantMessage,
+  createToolResultMessage,
   createUserMessage,
   ReasoningEffortId,
+  ToolCallId,
   type GenerateOptions,
 } from '@deepseek-ai/dsh-llm';
 import { SessionStore } from '@deepseek-ai/dsh-session-store';
@@ -2633,7 +2635,10 @@ it('projects only completed text from the accepted delegation turn', () => {
       turn: 1,
       step: 1,
       message: createAssistantMessage({
-        content: [{ type: 'text', text: 'I completed the delegated task.' }],
+        content: [
+          { type: 'reasoning', text: 'Private model reasoning' },
+          { type: 'text', text: 'I completed the delegated task.' },
+        ],
         source: { provider: 'fixture', model: 'fixture' },
       }),
       stream: [],
@@ -2663,7 +2668,101 @@ it('projects only completed text from the accepted delegation turn', () => {
     nativeDelegationResult(log(events), prompt.id, original.requestId),
   ).toBe('I completed the delegated task.');
   expect(
-    nativeDelegationResult(log(events), prompt.id, 'other-request'),
+    nativeDelegationResult(log(events), prompt.id, 'other-request', true),
+  ).toBeNull();
+  const evolved = events.map((event) =>
+    event.type === 'user/message'
+      ? {
+          ...event,
+          data: {
+            ...event.data,
+            source: { kind: 'user' as const, rpcId: randomUUID() },
+          },
+        }
+      : event,
+  );
+  expect(
+    nativeDelegationResult(log(evolved), prompt.id, original.requestId),
+  ).toBe('I completed the delegated task.');
+  expect(
+    nativeDelegationResult(log(evolved), prompt.id, original.requestId, true),
+  ).toBeNull();
+  const duplicate = log([
+    ...evolved.slice(0, 6),
+    { ...used, seq: SessionSeq(6) },
+    { ...completed, seq: SessionSeq(7), data: { ...completed.data, turn: 2 } },
+  ]);
+  expect(nativeInboxFacts(duplicate, original)?.terminal).toBe('succeeded');
+  expect(
+    nativeDelegationResult(duplicate, prompt.id, original.requestId, true),
+  ).toBeNull();
+  const toolResult: SessionEvent = {
+    type: 'tool/result',
+    seq: SessionSeq(4),
+    time: 4,
+    surfaceOp: 'append',
+    data: {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({
+        callId: ToolCallId('fixture-call'),
+        content: [{ type: 'text', text: 'Private tool output' }],
+        isError: false,
+      }),
+    },
+  };
+  expect(
+    nativeDelegationResult(
+      log([
+        ...evolved.slice(0, 4),
+        toolResult,
+        { ...completed, seq: SessionSeq(5) },
+      ]),
+      prompt.id,
+      original.requestId,
+    ),
+  ).toBe('I completed the delegated task.');
+  expect(
+    nativeDelegationResult(
+      log(
+        evolved.map((event) =>
+          event.type === 'user/message'
+            ? {
+                ...event,
+                data: {
+                  ...event.data,
+                  source: { kind: 'runtime-context' as const },
+                },
+              }
+            : event,
+        ),
+      ),
+      prompt.id,
+      original.requestId,
+    ),
+  ).toBeNull();
+  const aborted = {
+    ...completed,
+    seq: SessionSeq(4),
+    data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+  } satisfies SessionEvent;
+  expect(
+    nativeDelegationResult(
+      log([...evolved.slice(0, 4), aborted, ...events.slice(5)]),
+      prompt.id,
+      original.requestId,
+    ),
+  ).toBeNull();
+  expect(
+    nativeDelegationResult(
+      log([
+        ...events.slice(0, 6),
+        { ...used, seq: SessionSeq(6) },
+        { ...assistant, seq: SessionSeq(7) },
+      ]),
+      prompt.id,
+      original.requestId,
+    ),
   ).toBeNull();
   expect(
     nativeDelegationResult(
@@ -3010,12 +3109,28 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
     expect(legacy.status).toBe(200);
     expect(await legacy.json()).toEqual({ value: 'Batch delegation reply' });
     expect(reverseCalls.at(-1)?.command).toBe('read-session');
-    rejectProjection = true;
     const item = {
       id: allowedSession,
       messageId: prompt.id,
-      requestId: original.requestId,
+      requestId: 'historical-request',
     };
+    const strict = { ...item, forTeamReturn: true };
+    const history = await callControl('read-delegation-result', item);
+    expect(await history.json()).toEqual({ value: 'Batch delegation reply' });
+    const strictSingle = await callControl('read-delegation-result', strict);
+    expect(await strictSingle.json()).toEqual({ value: null });
+    const modes = await callControl('read-delegation-results', {
+      items: [item, strict],
+    });
+    expect(await modes.json()).toEqual({
+      value: {
+        results: [
+          { ok: true, result: 'Batch delegation reply' },
+          { ok: true, result: null },
+        ],
+      },
+    });
+    rejectProjection = true;
     for (const [command, args] of [
       ['read-delegation-result', item],
       ['read-delegation-results', { items: [item] }],

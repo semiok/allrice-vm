@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { GoalId } from '@deepseek-ai/dsh-goal';
-import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm';
+import {
+  createAssistantMessage,
+  createUserMessage,
+  type UserMessage,
+} from '@deepseek-ai/dsh-llm';
 import {
   SessionLogOffset,
   SessionSeq,
@@ -185,11 +189,18 @@ it.each(['succeeded', 'failed'])(
     ).toThrow('native_history_principal');
     expect(() =>
       checkNativeReceipts(
-        { ...session, receipts: [terminal, fence] },
+        { ...session, receipts: [terminal, { ...fence, cursor: 0 }] },
         events.slice(1).map((event) => ({ ...event, seq: SessionSeq(0) })),
         SessionLogOffset(0),
       ),
     ).not.toThrow();
+    expect(() =>
+      checkNativeReceipts(
+        { ...session, receipts: [terminal, { ...fence, cursor: 2 }] },
+        events,
+        SessionLogOffset(0),
+      ),
+    ).toThrow('native_history_own_message');
     expect(() =>
       checkNativeReceipts(
         { ...session, receipts: [{ ...terminal, fenceMatched: false }, fence] },
@@ -399,9 +410,30 @@ it('checks a completed steer against PG and keeps its native proof while the tar
       { taskId, requestId, scopeId, loginSessionId: randomUUID() },
     ],
   };
-  const check = (receipts: unknown[], events = journal(message)) =>
+  const steerInbox: SessionEvent = {
+    ...inbox,
+    seq: SessionSeq(cursor),
+    data: { target: 'next-step', start: 0, inserted: [steered] },
+  };
+  const adoptedSteer: SessionEvent = {
+    type: 'user/message',
+    seq: SessionSeq(cursor + 1),
+    time: cursor + 1,
+    data: steered,
+    surfaceOp: 'append',
+  };
+  const check = (
+    receipts: unknown[],
+    events = [...journal(message), steerInbox, adoptedSteer],
+  ) =>
     checkNativeReceipts({ ...session, receipts }, events, SessionLogOffset(0));
   expect(() => check([target, steer])).not.toThrow();
+  expect(() =>
+    check([target, steer], [...journal(message), steerInbox]),
+  ).toThrow('native_history_own_message');
+  expect(() =>
+    check([steer, target], [...journal(steered), steerInbox, adoptedSteer]),
+  ).toThrow('native_history_own_message');
   expect(() => check([target, { ...steer, admittedSteers: [] }])).toThrow(
     'native_history_steer_receipt',
   );
@@ -414,20 +446,143 @@ it('checks a completed steer against PG and keeps its native proof while the tar
   expect(() => check([{ ...target, recoveryPending: true }, steer])).toThrow(
     'native_history_steer_receipt',
   );
-  const steerInbox: SessionEvent = {
+  const earlySteerInbox: SessionEvent = {
     ...inbox,
     seq: SessionSeq(1),
     data: { target: 'next-step', start: 0, inserted: [steered] },
   };
+  const earlySteer = {
+    ...steer,
+    cursor: 1,
+    steeredInto: { ...steer.steeredInto, cursor: 1 },
+  };
   const failed = { ...target, queueState: 'failed' };
-  expect(() => check([failed, steer], [inbox, steerInbox])).not.toThrow();
-  expect(() => check([failed, steer], [inbox])).toThrow(
+  expect(() =>
+    check([failed, earlySteer], [inbox, earlySteerInbox]),
+  ).not.toThrow();
+  expect(() => check([failed, earlySteer], [inbox])).toThrow(
     'native_history_own_message',
   );
-  expect(() => check([target, steer], [inbox, steerInbox])).toThrow(
+  expect(() => check([target, earlySteer], [inbox, earlySteerInbox])).toThrow(
     'native_history_own_message',
   );
 });
+
+it.each(['succeeded', 'failed', 'cancelled'])(
+  'requires the second %s receipt to have its own witness after an earlier success',
+  (queueState) => {
+    const { session, queue, inbox, message, altered } = requeuedPrompt();
+    const first = { ...queue, queueState: 'succeeded', recoveryPending: false };
+    const later = createUserMessage({
+      content: altered.content,
+      source: altered.source,
+    });
+    const second = {
+      ...first,
+      taskId: randomUUID(),
+      id: later.id,
+      cursor: 4,
+      queueState,
+    };
+    const firstTurn: SessionEvent[] = [
+      inbox,
+      { type: 'turn/start', seq: SessionSeq(1), time: 1, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: SessionSeq(2),
+        time: 2,
+        data: message,
+        surfaceOp: 'append',
+      },
+      {
+        type: 'turn/end',
+        seq: SessionSeq(3),
+        time: 3,
+        data: { turn: 1, reason: { kind: 'completed' } },
+      },
+    ];
+    const secondInbox: SessionEvent = {
+      ...inbox,
+      seq: SessionSeq(4),
+      data: {
+        ...inbox.data,
+        inserted: [later],
+      },
+    };
+    const check = (events: SessionEvent[]) =>
+      checkNativeReceipts(
+        { ...session, receipts: [first, second] },
+        events,
+        SessionLogOffset(0),
+      );
+    expect(() => check(firstTurn)).toThrow('native_history_own_message');
+    expect(() =>
+      check([...firstTurn, { ...inbox, seq: SessionSeq(4) }]),
+    ).toThrow('native_history_own_message');
+    if (queueState === 'succeeded') {
+      expect(() => check([...firstTurn, secondInbox])).toThrow(
+        'native_history_own_message',
+      );
+      const entered: SessionEvent[] = [
+        ...firstTurn,
+        {
+          type: 'turn/start',
+          seq: SessionSeq(4),
+          time: 4,
+          data: { turn: 2 },
+        },
+        {
+          type: 'user/message',
+          seq: SessionSeq(5),
+          time: 5,
+          data: later,
+          surfaceOp: 'append',
+        },
+      ];
+      expect(() => check(entered)).toThrow('native_history_own_message');
+      const previousTurn = { turn: 1, step: 1 };
+      const frame = { seq: SessionSeq(6), time: 6 };
+      const unrelatedProgress: SessionEvent[] = [
+        { ...frame, type: 'step/start', data: previousTurn },
+        { ...frame, type: 'step/end', data: previousTurn },
+        {
+          ...frame,
+          type: 'assistant/message',
+          surfaceOp: 'append',
+          data: {
+            ...previousTurn,
+            message: createAssistantMessage({
+              content: [{ type: 'text', text: 'Another turn answered' }],
+              source: { provider: 'fixture', model: 'fixture' },
+            }),
+            stream: [],
+          },
+        },
+        {
+          ...frame,
+          type: 'turn/end',
+          data: { turn: 1, reason: { kind: 'completed' } },
+        },
+      ];
+      for (const progress of unrelatedProgress) {
+        expect(() => check([...entered, progress])).toThrow(
+          'native_history_own_message',
+        );
+      }
+      expect(() =>
+        check([
+          ...entered,
+          {
+            type: 'turn/end',
+            seq: SessionSeq(6),
+            time: 6,
+            data: { turn: 2, reason: { kind: 'completed' } },
+          },
+        ]),
+      ).not.toThrow();
+    } else expect(() => check([...firstTurn, secondInbox])).not.toThrow();
+  },
+);
 
 it.each(['succeeded', 'failed', 'cancelled'])(
   'requires own dialogue or a matching pre-turn acceptance for a %s receipt',
@@ -435,7 +590,10 @@ it.each(['succeeded', 'failed', 'cancelled'])(
     const { session, queue, fence, journal, message, inbox } = requeuedPrompt();
     const terminal = {
       ...session,
-      receipts: [{ ...queue, queueState, recoveryPending: false }, fence],
+      receipts: [
+        { ...queue, queueState, recoveryPending: false },
+        { ...fence, cursor: 0 },
+      ],
     };
     const title: SessionEvent = {
       type: 'session/title',
