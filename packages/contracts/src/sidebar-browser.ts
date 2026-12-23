@@ -101,6 +101,8 @@ export const sidebarBrowserMessage = z.discriminatedUnion('kind', [
   }),
 ]);
 
+export const sidebarBrowserViewerReplaced = 4409;
+export const sidebarBrowserHeartbeatMs = 15_000;
 export const sidebarBrowserPayloadBytes = 4096;
 export const sidebarBrowserFrameBytes = 192 * 1024;
 

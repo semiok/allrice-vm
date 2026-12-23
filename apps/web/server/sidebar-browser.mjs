@@ -13,12 +13,14 @@ import {
   parseSidebarBrowserTarget,
   sidebarBrowserEnabled,
   sidebarBrowserFrameBytes,
+  sidebarBrowserHeartbeatMs,
+  sidebarBrowserViewerReplaced,
   sidebarBrowserPayloadBytes,
   sidebarBrowserSocketPath,
   sidebarBrowserWorkerPath,
 } from '@allrice/contracts';
 import {
-  authenticateSession,
+  readAuthenticatedStreamSession,
   readDEntrySidebarBrowser,
   requireDEntryNativeIdentity,
   subscribeDEntryScopedChanges,
@@ -43,6 +45,78 @@ export function sidebarBrowserOrigin(request) {
   }
 }
 
+const egressIntervalMs = 80;
+const maximumReplies = 8;
+
+function inputAcknowledgment(frame) {
+  try {
+    const { kind, seq, failed } = JSON.parse(frame.toString());
+    if (
+      kind === 'ack' &&
+      Number.isInteger(seq) &&
+      seq > 0 &&
+      seq <= 0xffffffff &&
+      (failed === undefined || typeof failed === 'boolean')
+    )
+      return JSON.stringify({ kind, seq, failed });
+  } catch {
+    return;
+  }
+}
+
+// One commit witness per active Web feed and tick, independent of viewer count.
+// Stage only the latest frame before taking the witness. Frames that arrive
+// while the witness is pending must wait for the next batch.
+function createSidebarEgress(work) {
+  const signal = new AbortController();
+  const staged = new Map();
+  let timer, flushing;
+  function schedule() {
+    if (!timer && !flushing && !signal.signal.aborted && staged.size)
+      timer = setTimeout(flush, egressIntervalMs).unref();
+  }
+  function flush() {
+    timer = undefined;
+    flushing = true;
+    const groups = new Map();
+    for (const [stage, observe] of staged) {
+      const frames = groups.get(observe) ?? [];
+      frames.push(stage());
+      groups.set(observe, frames);
+    }
+    staged.clear();
+    void work
+      .run(async () => {
+        await Promise.all(
+          [...groups].map(async ([observe, frames]) => {
+            try {
+              await observe(signal.signal);
+              for (const frame of frames) frame.send();
+            } catch {
+              for (const frame of frames) frame.stop();
+            }
+          }),
+        );
+      })
+      .finally(() => {
+        flushing = false;
+        schedule();
+      });
+  }
+  return {
+    enqueue(stage, observe) {
+      staged.set(stage, observe);
+      schedule();
+    },
+    remove: (stage) => staged.delete(stage),
+    close() {
+      signal.abort();
+      staged.clear();
+      clearTimeout(timer);
+    },
+  };
+}
+
 export function createSidebarBrowserGateway({ port, browserSession }) {
   const wss = new WebSocketServer({
     noServer: true,
@@ -51,6 +125,7 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
   });
   const owners = new Set();
   const work = createPendingWork();
+  const egress = createSidebarEgress(work);
   let closing;
   return {
     matches: (req) => req.url?.split('?')[0] === sidebarBrowserSocketPath,
@@ -69,21 +144,25 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
       }
       const controller = new AbortController();
       const signal = controller.signal;
-      let upstream, client, unwatch, expires, revalidate;
+      let upstream, client, unwatch, expires, heartbeat, stage;
       let denied = false;
-      let suspended = false;
-      let generation = 0;
-      const stop = () => {
+      const release = (replaced) => {
         if (signal.aborted) return;
         controller.abort();
         owners.delete(stop);
+        egress.remove(stage);
         clearTimeout(expires);
-        clearInterval(revalidate);
+        clearInterval(heartbeat);
         unwatch?.();
         upstream?.terminate();
-        if (client) client.terminate();
+        if (replaced && client?.readyState === WebSocket.OPEN) {
+          client.close(sidebarBrowserViewerReplaced);
+          const deadline = setTimeout(() => client.terminate(), 1000).unref();
+          client.once('close', () => clearTimeout(deadline));
+        } else if (client) client.terminate();
         else if (!denied) socket.destroy();
       };
+      const stop = () => release(false);
       const reject = () => {
         if (!client && !socket.destroyed) {
           denied = true;
@@ -103,42 +182,51 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
           const binding = parseSidebarBrowserTarget(queried.searchParams);
           const token = browserSession(request);
           if (!token) throw Error();
-          const verifyPortal = async () => {
-            const response = await fetch(
-              `http://127.0.0.1:${port}${sidebarBrowserSocketPath}${queried.search}`,
-              {
-                method: 'GET',
-                redirect: 'error',
-                signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
-                headers: {
-                  host: request.headers.host,
-                  origin: request.headers.origin,
-                  cookie: request.headers.cookie,
-                  'x-allrice-organization-id': binding.organizationId,
-                  'x-allrice-workspace-id': binding.workspaceId,
-                },
+          const portal = await fetch(
+            `http://127.0.0.1:${port}${sidebarBrowserSocketPath}${queried.search}`,
+            {
+              method: 'HEAD',
+              redirect: 'error',
+              signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+              headers: {
+                host: request.headers.host,
+                origin: request.headers.origin,
+                cookie: request.headers.cookie,
               },
-            );
-            await response.body?.cancel();
-            if (!response.ok) throw Error();
-            const until = Number(
-              response.headers.get('x-allrice-sidebar-portal-deadline'),
-            );
-            if (until > 0) {
-              clearTimeout(expires);
-              expires = setTimeout(
-                stop,
-                Math.max(0, Math.min(until - Date.now(), 2 ** 31 - 1)),
-              ).unref();
-            }
-          };
-          await verifyPortal();
+            },
+          );
+          if (!portal.ok) throw Error();
+          const kind = portal.headers.get('x-allrice-sidebar-account-kind');
+          if (kind && kind !== 'employee' && kind !== 'platform_admin')
+            throw Error();
+          const subject = portal.headers.get(
+            'x-allrice-sidebar-portal-subject',
+          );
+          const portalDeadline = subject
+            ? Number(portal.headers.get('x-allrice-sidebar-portal-deadline'))
+            : Infinity;
           const { id, fence, organizationId, ...selection } = binding;
-          const context = await authenticateSession(token, {
-            organizationId,
-            workspaceId: selection.workspaceId,
-          });
-          if (!context) throw Error();
+          const login = await readAuthenticatedStreamSession(
+            token,
+            {
+              organizationId,
+              workspaceId: selection.workspaceId,
+            },
+            kind ?? undefined,
+          );
+          const context = login?.context;
+          if (
+            !context ||
+            context.organizationId !== organizationId ||
+            context.workspaceId !== selection.workspaceId ||
+            (subject &&
+              (context.actor.type !== 'user' || context.actor.id !== subject))
+          )
+            throw Error();
+          const deadline = Math.min(login.expiresAt.getTime(), portalDeadline);
+          const remaining = deadline - Date.now();
+          if (!Number.isFinite(remaining) || remaining <= 0) throw Error();
+          expires = setTimeout(stop, Math.min(remaining, 2 ** 31 - 1)).unref();
           const identity = await requireDEntryNativeIdentity(
             context,
             selection,
@@ -160,19 +248,10 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             false,
             signal,
             undefined,
-            {
-              ...authorized.watch,
-              checkVm() {
-                const check = ++generation;
-                suspended = true;
-                void verifyPortal().then(() => {
-                  if (generation === check && !signal.aborted)
-                    suspended = false;
-                }, stop);
-              },
-            },
+            authorized.watch,
           );
           unwatch = watched.close;
+          if (signal.aborted) unwatch();
           await watched.throughCommit(signal);
           const base = new URL(
             process.env.ALLRICE_WORKER_INTERNAL_URL?.trim() ||
@@ -199,7 +278,9 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             maxPayload: sidebarBrowserFrameBytes + 4,
             handshakeTimeout: 5000,
           });
-          upstream.once('close', stop);
+          upstream.once('close', (code) =>
+            release(code === sidebarBrowserViewerReplaced),
+          );
           upstream.on('error', () => {
             if (client) stop();
           });
@@ -223,31 +304,76 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             }
             upstream.send(message, { binary: false, compress: false });
           });
+          const replies = [];
+          let latestFrame;
+          const canSend = () => {
+            if (signal.aborted || client.readyState !== WebSocket.OPEN)
+              return false;
+            if (Date.now() < deadline) return true;
+            stop();
+            return false;
+          };
+          stage = () => {
+            const frame = latestFrame;
+            latestFrame = undefined;
+            const text = replies.splice(0);
+            return {
+              stop,
+              send() {
+                if (client.bufferedAmount > 2 * sidebarBrowserFrameBytes)
+                  return stop();
+                for (const reply of text) {
+                  if (!canSend()) return;
+                  client.send(reply, { binary: false, compress: false });
+                }
+                if (frame && client.bufferedAmount === 0 && canSend())
+                  client.send(frame, { binary: true, compress: false });
+              },
+            };
+          };
           upstream.on('message', (frame, binary) => {
             if (signal.aborted || client.readyState !== WebSocket.OPEN) return;
-            if (
-              binary &&
-              (suspended ||
+            if (binary) {
+              if (
                 frame.length < 6 ||
                 frame.readUInt32BE() !== fence ||
-                frame.length > sidebarBrowserFrameBytes + 4 ||
-                client.bufferedAmount !== 0)
-            )
-              return;
-            if (
-              !binary &&
-              (frame.length > sidebarBrowserPayloadBytes ||
-                client.bufferedAmount > 2 * sidebarBrowserFrameBytes)
-            ) {
-              stop();
-              return;
+                frame.length > sidebarBrowserFrameBytes + 4
+              )
+                return;
+              latestFrame = frame;
+            } else {
+              if (frame.length > sidebarBrowserPayloadBytes) return stop();
+              // Input ACKs carry only the caller's sequence and error bit.
+              // Release them without waiting behind protected screen data.
+              const ack = inputAcknowledgment(frame);
+              if (ack) {
+                if (
+                  !canSend() ||
+                  client.bufferedAmount > 2 * sidebarBrowserFrameBytes
+                )
+                  return stop();
+                client.send(ack, { binary: false, compress: false });
+                return;
+              }
+              if (replies.length >= maximumReplies) return stop();
+              replies.push(frame);
             }
-            client.send(frame, { binary, compress: false });
+            egress.enqueue(stage, watched.throughCommit);
           });
-          revalidate = setInterval(
-            () => void verifyPortal().catch(stop),
-            15_000,
-          ).unref();
+          const peers = [client, upstream];
+          const waitingForPong = new Set();
+          for (const peer of peers)
+            peer.on('pong', () => waitingForPong.delete(peer));
+          heartbeat = setInterval(() => {
+            if (waitingForPong.size) return stop();
+            for (const peer of peers) {
+              if (peer.readyState !== WebSocket.OPEN) return stop();
+              waitingForPong.add(peer);
+              peer.ping(undefined, peer === upstream, (error) => {
+                if (error) stop();
+              });
+            }
+          }, sidebarBrowserHeartbeatMs).unref();
         } catch {
           reject();
         } finally {
@@ -257,6 +383,7 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
     },
     close() {
       if (closing) return closing;
+      egress.close();
       for (const stop of owners) stop();
       return (closing = work
         .drain()

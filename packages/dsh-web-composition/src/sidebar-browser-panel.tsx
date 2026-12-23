@@ -122,17 +122,18 @@ export function SidebarBrowserPanel({
   authority: AbortSignal;
   requestOpen(url: string): boolean;
 }) {
-  const { view, denied, pending } = useSyncExternalStore(
+  const { view, availability } = useSyncExternalStore(
     source.subscribe,
     source.snapshot,
     source.snapshot,
   );
+  const [controlPending, setControlPending] = useState(false);
   const [ready, setReady] = useState(false);
   const [painted, setPainted] = useState(false);
   const [address, setAddress] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [handoff, setHandoff] = useState<'sent' | 'reconnecting' | null>(null);
-  const [retry, setRetry] = useState(0);
+  const [replacedId, setReplacedId] = useState<string>();
   const [loginConsent, setLoginConsent] = useState<LoginConsent | null>(null);
   const [zoom, setZoom] = useState(1);
   const [opening, setOpening] = useState(false);
@@ -158,6 +159,8 @@ export function SidebarBrowserPanel({
   const id = view?.id;
   const fence = view?.fence;
   const human = mode === 'human';
+  const replaced = Boolean(id && replacedId === id);
+  const pending = availability === 'pending';
   const loginOrigin = loginSiteOrigin(address);
   const saveLoginOrigin =
     loginConsent &&
@@ -168,14 +171,18 @@ export function SidebarBrowserPanel({
       : null;
 
   useEffect(() => setLoginConsent(null), [id, fence, loginOrigin]);
+  useEffect(() => setZoom(1), [id]);
 
   useEffect(() => {
     const surface = canvas.current;
-    if (!surface || !id || !fence || !canView || authority.aborted) return;
+    if (!surface || !id || !fence || !canView || replaced || authority.aborted)
+      return;
     let connection: ReturnType<typeof connectSidebarBrowser> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
     function disconnect() {
       clearTimeout(timer);
+      timer = undefined;
       connection?.close();
       connection = undefined;
       transport.current = null;
@@ -184,6 +191,8 @@ export function SidebarBrowserPanel({
       if (focus.current) focus.current.value = '';
       setPainted(false);
       setReady(false);
+      setControlPending(false);
+      source.setViewerConnected(false);
       setAddress(null);
       setHandoff((pending) => (pending === 'sent' ? 'reconnecting' : pending));
     }
@@ -192,13 +201,15 @@ export function SidebarBrowserPanel({
         disconnect();
         return;
       }
-      if (connection || authority.aborted) return;
+      if (connection || timer || authority.aborted) return;
       connection = connectSidebarBrowser(
         selection,
         { id: id!, fence: fence! },
         surface!,
         {
           ready: (state) => {
+            failures = 0;
+            source.setViewerConnected(true);
             setReady(true);
             setAddress(state.address);
             if (state.mode === 'human')
@@ -224,11 +235,22 @@ export function SidebarBrowserPanel({
           notice: (value) => {
             setNotice(value);
             setHandoff(null);
+            setControlPending(false);
           },
-          disconnected: () => {
+          disconnected: (superseded) => {
             disconnect();
             source.refresh();
-            timer = setTimeout(() => setRetry((value) => value + 1), 1100);
+            if (superseded) {
+              setReplacedId(id);
+              return;
+            }
+            if (authority.aborted || document.hidden) return;
+            const wait = Math.min(15_000, 1100 * 2 ** failures);
+            failures = Math.min(failures + 1, 4);
+            timer = setTimeout(() => {
+              timer = undefined;
+              visible();
+            }, wait);
           },
         },
       );
@@ -242,7 +264,7 @@ export function SidebarBrowserPanel({
       document.removeEventListener('visibilitychange', visible);
       disconnect();
     };
-  }, [authority, canView, fence, id, retry, selection, source]);
+  }, [authority, canView, fence, id, replaced, selection, source]);
 
   useEffect(() => {
     if (!handoff || !ready || mode !== 'agent') return;
@@ -252,7 +274,7 @@ export function SidebarBrowserPanel({
 
   useEffect(() => {
     const surface = canvas.current;
-    if (!surface || !human) return;
+    if (!surface || !human || controlPending) return;
     const wheel = (event: WheelEvent) => {
       event.preventDefault();
       const rect = surface.getBoundingClientRect();
@@ -267,7 +289,7 @@ export function SidebarBrowserPanel({
     };
     surface.addEventListener('wheel', wheel, { passive: false });
     return () => surface.removeEventListener('wheel', wheel);
-  }, [human]);
+  }, [controlPending, human, replaced]);
 
   useEffect(() => {
     if (!loginDialog || authority.aborted) return;
@@ -291,15 +313,18 @@ export function SidebarBrowserPanel({
   }, [selection, loginDialog, authority]);
 
   function control(action: SidebarBrowserControl['action']) {
-    if (!ready || !fence) return;
-    setNotice('');
+    if (!ready || !fence || controlPending) return;
     const sent = transport.current?.control({
       action,
       fence,
       requestId: crypto.randomUUID(),
       saveLoginOrigin: action === 'return' ? saveLoginOrigin : null,
     });
-    if (action === 'return' && sent) setHandoff('sent');
+    if (sent) {
+      setNotice('');
+      setControlPending(true);
+      if (action === 'return') setHandoff('sent');
+    }
   }
   async function clearLogin() {
     if (authority.aborted || clearing || clearTarget === undefined) return;
@@ -329,7 +354,7 @@ export function SidebarBrowserPanel({
     }
   }
   function sendInput(event: SidebarBrowserInput) {
-    if (human && ready) transport.current?.input(event);
+    if (human && ready && !controlPending) transport.current?.input(event);
   }
   const shownAddress =
     address && address !== 'about:blank' ? address : view?.address;
@@ -344,7 +369,7 @@ export function SidebarBrowserPanel({
           : handoff && mode === 'agent'
             ? '已交还给 AI'
             : '';
-  if (denied) return null;
+  if (availability === 'denied') return null;
   return (
     <section className={css.panel} aria-label="云端浏览器">
       <div className={css.toolbar}>
@@ -360,7 +385,7 @@ export function SidebarBrowserPanel({
           size="sm"
           variant="ghost"
           aria-label="刷新网页"
-          disabled={!human || !ready}
+          disabled={!human || !ready || controlPending}
           onClick={() => sendInput({ type: 'refresh' })}
         >
           <IconRefreshOutlineRegular size={16} />
@@ -379,7 +404,7 @@ export function SidebarBrowserPanel({
               size="sm"
               variant="primary"
               className={css.takeover}
-              disabled={!ready || (human && handoff === 'sent')}
+              disabled={!ready || controlPending}
               onClick={() => control(human ? 'return' : 'takeover')}
             >
               {human ? '交还给 AI' : '接管操作'}
@@ -411,7 +436,7 @@ export function SidebarBrowserPanel({
                   size="sm"
                   variant="ghost"
                   aria-label="缩小"
-                  disabled={zoom <= 0.75}
+                  disabled={!ready || controlPending || zoom <= 0.75}
                   onClick={() => {
                     setZoom(zoom - 0.25);
                     sendInput({ type: 'zoom', scale: zoom - 0.25 });
@@ -424,7 +449,7 @@ export function SidebarBrowserPanel({
                   size="sm"
                   variant="ghost"
                   aria-label="放大"
-                  disabled={zoom >= 1.5}
+                  disabled={!ready || controlPending || zoom >= 1.5}
                   onClick={() => {
                     setZoom(zoom + 0.25);
                     sendInput({ type: 'zoom', scale: zoom + 0.25 });
@@ -438,7 +463,7 @@ export function SidebarBrowserPanel({
               <Button
                 size="sm"
                 variant="ghost"
-                disabled={!ready}
+                disabled={!ready || controlPending}
                 onClick={() => control('close')}
               >
                 关闭浏览器
@@ -463,7 +488,7 @@ export function SidebarBrowserPanel({
               size="sm"
               variant="primary"
               className={css.takeover}
-              disabled={!ready}
+              disabled={!ready || controlPending}
               onClick={() => control('takeover')}
             >
               接管操作
@@ -471,7 +496,19 @@ export function SidebarBrowserPanel({
           )}
         </div>
       )}
-      {canView && (
+      {replaced && canView && (
+        <div className={css.empty}>
+          <span role="status">已在其他窗口打开</span>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setReplacedId(undefined)}
+          >
+            重新接管查看
+          </Button>
+        </div>
+      )}
+      {canView && !replaced && (
         <div className={css.stage} data-human={human || undefined}>
           <canvas
             ref={canvas}
@@ -626,7 +663,12 @@ export function SidebarBrowserPanel({
           <span>结束后自动为你接力</span>
         </div>
       )}
-      {!pending && mode === 'closed' && (
+      {availability === 'unavailable' && (
+        <div className={css.empty} role="status">
+          暂时无法读取浏览状态。
+        </div>
+      )}
+      {availability === 'available' && mode === 'closed' && (
         <div className={css.empty}>
           <IconGlobeOutlineRegular size={25} />
           <strong>{view ? '浏览已结束' : '云端浏览器待机'}</strong>

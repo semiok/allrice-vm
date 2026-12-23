@@ -44,9 +44,9 @@ describe('sidebar browser viewer lifetime', () => {
       connection.input({ type: 'composition', text: 'ni' }),
     ).rejects.toThrow('input ended');
     const finished = vi.fn();
-    const retiring = connection.detach().then(finished);
-    expect(first.stop).toHaveBeenCalledOnce();
     const replacement = owner.attach(1, viewer());
+    await expect.poll(() => first.stop.mock.calls).toEqual([[true]]);
+    const retiring = connection.detach().then(finished);
     expect(driver.startScreencast).toHaveBeenCalledOnce();
     expect(driver.clearInput).not.toHaveBeenCalled();
 

@@ -78,7 +78,9 @@ import {
   requireEmployeePanelsAccess,
   recordDEntryBusinessRunOrigin,
   readArtifactBrowserVerification,
+  readDEntrySidebarBrowserAvailability,
   readDEntrySidebarBrowser,
+  recordManagedCloudEnvironment,
   recordRecoveredDEntryBrowserStops,
   reserveDEntryBrowserRun,
   readDEntryRunInputFile,
@@ -111,6 +113,8 @@ import { chromium } from 'playwright-core';
 import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
+import * as dEntryAuthority from '../../../../packages/database/src/d-entry-authority.ts';
+import { createSidebarBrowserGateway } from '../../../web/server/sidebar-browser.mjs';
 import { withDedicatedCallerTransaction } from '../../../../packages/database/src/business-runtime/caller-transaction.ts';
 import { transactionRetryCounts } from '../../../../packages/database/src/core/transaction-retries.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
@@ -522,8 +526,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
   ] as const)(
     'dispatches a witnessed A5 %s call without a legacy Job (%s)',
     async (kind, outcome) => {
-      const live =
-        outcome === 'sidebar_login' || outcome === 'capacity_admission_retry';
+      const sidebarLogin = outcome === 'sidebar_login';
+      const live = sidebarLogin || outcome === 'capacity_admission_retry';
       const vars = {
         DATABASE_URL: process.env.ALLRICE_TEST_DATABASE_URL,
         ALLRICE_BROWSER_CONTROL_ENABLED: '1',
@@ -626,8 +630,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         } = f.a;
         const source = { kind: 'human' as const, context: f.context };
         const employeeRelease = f.a.preset.employeeVersionId;
-        const targetId = randomUUID();
-        const grantId = randomUUID();
         const workerId = randomUUID();
         const profile = {
           backend: 'cloud-gvisor-v1',
@@ -644,15 +646,19 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           ? 'cloud.browser.act'
           : 'cloud.process.execute';
         const capability = isBrowser ? 'browser.navigate' : 'process.execute';
-        await db`insert into allrice_execution_targets(id,organization_id,workspace_id,target_key,kind,label,state,capabilities)
-        values(${targetId},${organizationId},${workspaceId},'test.a5-cloud','cloud_sandbox','A5 fixture','online',${db.json([capability])})`;
-        if (isBrowser) {
-          await db`insert into allrice_browser_control_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
-            values(${grantId},${organizationId},${workspaceId},${personId},${targetId},1,
-              ${db.json(BrowserProfileSchema.parse({ version: 1, origins: ['https://example.com'], allowHumanCredentials: outcome === 'sidebar_login', ...(kind === 'static' ? { network: 'public_https' } : {}) }))},true)`;
-        } else {
-          await db`insert into allrice_cloud_execution_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
-            values(${grantId},${organizationId},${workspaceId},${personId},${targetId},1,${db.json(profile)},true)`;
+        if (!sidebarLogin) {
+          const targetId = randomUUID();
+          const grantId = randomUUID();
+          await db`insert into allrice_execution_targets(id,organization_id,workspace_id,target_key,kind,label,state,capabilities)
+          values(${targetId},${organizationId},${workspaceId},'test.a5-cloud','cloud_sandbox','A5 fixture','online',${db.json([capability])})`;
+          if (isBrowser) {
+            await db`insert into allrice_browser_control_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
+              values(${grantId},${organizationId},${workspaceId},${personId},${targetId},1,
+                ${db.json(BrowserProfileSchema.parse({ version: 1, origins: ['https://example.com'], ...(kind === 'static' ? { network: 'public_https' } : {}) }))},true)`;
+          } else {
+            await db`insert into allrice_cloud_execution_grants(id,organization_id,workspace_id,owner_id,target_id,version,profile,enabled)
+              values(${grantId},${organizationId},${workspaceId},${personId},${targetId},1,${db.json(profile)},true)`;
+          }
         }
         const [previousControls] = await db<{ version: number }[]>`
         select version from allrice_runtime_policy_controls
@@ -2545,7 +2551,73 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           return;
         }
         if (kind === 'workspace' && outcome === 'sidebar_login') {
-          await db`update allrice_execution_targets set concurrency_limit=2 where id=${targetId}`;
+          const firstIdentity = {
+            organizationId,
+            workspaceId,
+            personId,
+            threadId,
+            employeeInstanceId: f.a.employeeInstanceId,
+            employeeRevision: f.a.preset.employeeRevision,
+            employeeVersionId: f.a.preset.employeeVersionId,
+          };
+          expect(
+            await readDEntrySidebarBrowserAvailability(firstIdentity, db),
+          ).toBe('unavailable');
+          const report = {
+            workerId,
+            compute: { available: false, profile: null, reason: null },
+          };
+          const browserProfile = BrowserProfileSchema.parse({
+            version: 1,
+            origins: ['https://example.com'],
+            allowHumanCredentials: true,
+          });
+          try {
+            await recordManagedCloudEnvironment(
+              {
+                ...report,
+                browser: { available: false, profile: null, reason: null },
+              },
+              db,
+            );
+            expect(
+              await readDEntrySidebarBrowserAvailability(firstIdentity, db),
+            ).toBe('unavailable');
+            const onlineTargets = await db`update allrice_execution_targets
+              set state='online',
+                metadata=metadata || jsonb_build_object('browserProfile',${db.json(browserProfile)}::jsonb)
+              where organization_id=${organizationId} and workspace_id=${workspaceId}
+                and target_key='allrice.cloud.browser'
+              returning id`;
+            expect(onlineTargets).toHaveLength(1);
+            expect(
+              await readDEntrySidebarBrowserAvailability(firstIdentity, db),
+            ).toBe('unavailable');
+            await recordManagedCloudEnvironment(
+              {
+                ...report,
+                browser: {
+                  available: true,
+                  profile: browserProfile,
+                  reason: null,
+                },
+              },
+              db,
+            );
+          } finally {
+            await db`delete from allrice_runtime_metadata
+              where key=${`managed-cloud-environments:${workerId}`}`;
+          }
+          const [grant] = await db<{ target_id: string }[]>`
+            select target_id from allrice_browser_control_grants
+            where organization_id=${organizationId} and workspace_id=${workspaceId}
+              and owner_id=${personId} and enabled and revoked_at is null`;
+          if (!grant)
+            throw Error('Missing browser grant after health publication');
+          const targetId = grant.target_id;
+          expect(
+            await readDEntrySidebarBrowserAvailability(firstIdentity, db),
+          ).toBe('available');
           const browser = await chromium.launch({ chromiumSandbox: true });
           const context = await browser.newContext({
             viewport: { width: 960, height: 540 },
@@ -2766,16 +2838,24 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             void queuedResult.catch(() => {});
             return runId;
           }
+          let beforeInputClear: (() => Promise<void>) | undefined;
           try {
             const start = await prepare(authority, {
               browser: async (options) => {
                 options.onStarting?.();
-                return attachControlledContext(
+                const driver = await attachControlledContext(
                   context,
                   browser,
                   options,
                   async () => {},
                 );
+                return {
+                  ...driver,
+                  async clearInput() {
+                    await beforeInputClear?.();
+                    await driver.clearInput();
+                  },
+                };
               },
             });
             opened = start();
@@ -2881,7 +2961,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 },
               };
             }
+            const earlier = await attach(paused.control_fence, 'login');
+            const displaced = once(earlier.socket, 'close');
             const viewer = await attach(paused.control_fence, 'login');
+            expect((await displaced)[0]).toBe(4409);
             await expect.poll(viewer.frame, { timeout: 5000 }).toBeDefined();
             const frame = viewer.frame()!;
             expect(frame.readUInt32BE()).toBe(paused.control_fence);
@@ -2963,6 +3046,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               employeeRevision: f.b.preset.employeeRevision,
               employeeVersionId: f.b.preset.employeeVersionId,
             };
+            expect(
+              await readDEntrySidebarBrowserAvailability(secondIdentity, db),
+            ).toBe('available');
             await expect
               .poll(
                 async () =>
@@ -3012,8 +3098,64 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             });
             expect(context.pages()[0]).toBe(page);
 
+            function holdWorkspaceShare() {
+              const acquired = deferred();
+              const release = deferred();
+              const holding = db.begin(async (tx) => {
+                await tx`select id from allrice_browser_workspaces where id=${safe.id} for share`;
+                acquired.resolve();
+                await release.promise;
+              });
+              return {
+                acquired: Promise.race([acquired.promise, holding]),
+                async release() {
+                  release.resolve();
+                  await holding;
+                },
+              };
+            }
             const agentViewer = await attach(safe.control_fence, 'agent');
-            agentViewer.control('takeover');
+            const requestRetry =
+              'sidebar-browser-control-request:55P03:retrying';
+            const ackRetry =
+              'sidebar-browser-control-acknowledge:55P03:retrying';
+            const requestRetries = transactionRetryCounts()[requestRetry] ?? 0;
+            const ackRetries = transactionRetryCounts()[ackRetry] ?? 0;
+            const clearingInput = deferred();
+            const clearInput = deferred();
+            beforeInputClear = async () => {
+              clearingInput.resolve();
+              await clearInput.promise;
+            };
+            try {
+              const beforeRequest = holdWorkspaceShare();
+              try {
+                await beforeRequest.acquired;
+                agentViewer.control('takeover');
+                await expect
+                  .poll(() => transactionRetryCounts()[requestRetry])
+                  .toBe(requestRetries + 1);
+                expect((await workspace())?.state).toBe('agent');
+              } finally {
+                await beforeRequest.release();
+              }
+              await clearingInput.promise;
+              const beforeAck = holdWorkspaceShare();
+              try {
+                await beforeAck.acquired;
+                clearInput.resolve();
+                await expect
+                  .poll(() => transactionRetryCounts()[ackRetry])
+                  .toBe(ackRetries + 1);
+                expect((await workspace())?.state).toBe('takeover_pending');
+                expect(browser.isConnected()).toBe(true);
+              } finally {
+                await beforeAck.release();
+              }
+            } finally {
+              beforeInputClear = undefined;
+              clearInput.resolve();
+            }
             await expect
               .poll(async () => ({
                 state: (await workspace())?.state,
@@ -3065,8 +3207,123 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               },
             });
             expect(queuedBrowser?.isConnected()).toBe(true);
-            await stopDEntryBrowserWorkspaces();
-            expect(queuedBrowser?.isConnected()).toBe(false);
+            const [secondWorkspace] = await db<
+              { id: string; control_fence: number }[]
+            >`
+              select id,control_fence from allrice_browser_workspaces where run_id=${secondRunId}`;
+            if (!secondWorkspace)
+              throw Error('Missing queued browser workspace');
+            const portal = createServer((_request, response) =>
+              response.writeHead(204).end(),
+            );
+            portal.listen(0, '127.0.0.1');
+            await once(portal, 'listening');
+            const address = portal.address();
+            if (!address || typeof address === 'string')
+              throw Error('Missing portal fixture port');
+            const web = createSidebarBrowserGateway({
+              port: address.port,
+              browserSession: () => f.login.token,
+            });
+            portal.on('upgrade', (request, socket, head) => {
+              void web.upgrade(request, socket, head);
+            });
+            const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
+            process.env.ALLRICE_WORKER_INTERNAL_URL = `http://127.0.0.1:${socketAddress.port}`;
+            const allowWitness = deferred();
+            let witnessedEgress = false;
+            const subscribe = dEntryAuthority.subscribeDEntryScopedChanges;
+            const observation = vi
+              .spyOn(dEntryAuthority, 'subscribeDEntryScopedChanges')
+              .mockImplementation(async (...args) => {
+                const subscribed = await subscribe(...args);
+                const watch = args[10];
+                if (watch?.browserId !== secondWorkspace.id || watch.checkVm)
+                  return subscribed;
+                let upgraded = false;
+                return {
+                  ...subscribed,
+                  async throughCommit(active) {
+                    if (upgraded) {
+                      witnessedEgress = true;
+                      await allowWitness.promise;
+                    }
+                    await subscribed.throughCommit(active);
+                    upgraded = true;
+                  },
+                };
+              });
+            const query = new URLSearchParams({
+              organizationId,
+              workspaceId,
+              employeeInstanceId: secondIdentity.employeeInstanceId,
+              threadId: secondIdentity.threadId,
+              id: secondWorkspace.id,
+              fence: String(secondWorkspace.control_fence),
+            });
+            const offered = vi.spyOn(WebSocket.prototype, 'send');
+            const wire = new WebSocket(
+              `ws://127.0.0.1:${address.port}/api/v1/d-entry/sidebar-browser?${query}`,
+              { origin: `http://127.0.0.1:${address.port}` },
+            );
+            try {
+              const messages: number[] = [];
+              wire.on('message', (data) => {
+                messages.push(Buffer.isBuffer(data) ? data.length : 1);
+              });
+              await once(wire, 'open');
+              wire.send(JSON.stringify({ kind: 'ready' }));
+              await expect
+                .poll(() => witnessedEgress, { timeout: 8000 })
+                .toBe(true);
+              await expect
+                .poll(
+                  () => {
+                    const packets = offered.mock.calls.map(([data]) => data);
+                    return {
+                      state: packets.some(
+                        (data) =>
+                          typeof data === 'string' &&
+                          data.includes(secondWorkspace.id) &&
+                          data.includes('"kind":"state"'),
+                      ),
+                      jpeg: packets.some(
+                        (data) =>
+                          Buffer.isBuffer(data) &&
+                          data.length > 6 &&
+                          data.readUInt32BE(0) ===
+                            secondWorkspace.control_fence &&
+                          data[4] === 0xff &&
+                          data[5] === 0xd8,
+                      ),
+                    };
+                  },
+                  { timeout: 8000 },
+                )
+                .toEqual({ state: true, jpeg: true });
+              expect(messages).toEqual([]);
+              const disconnected = once(wire, 'close');
+              await db`update allrice_execution_targets set state='offline' where id=${targetId}`;
+              allowWitness.resolve();
+              await disconnected;
+              expect(messages).toEqual([]);
+            } finally {
+              allowWitness.resolve();
+              observation.mockRestore();
+              offered.mockRestore();
+              wire.terminate();
+              if (previousWorkerUrl === undefined)
+                delete process.env.ALLRICE_WORKER_INTERNAL_URL;
+              else process.env.ALLRICE_WORKER_INTERNAL_URL = previousWorkerUrl;
+              await web.close();
+              await new Promise<void>((resolve, reject) =>
+                portal.close((error) => (error ? reject(error) : resolve())),
+              );
+            }
+            await expect.poll(() => queuedBrowser?.isConnected()).toBe(false);
+            expect(
+              await readDEntrySidebarBrowserAvailability(secondIdentity, db),
+            ).toBe('unavailable');
             await expect
               .poll(async () => {
                 const [stopped] =

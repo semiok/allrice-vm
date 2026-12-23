@@ -18,6 +18,10 @@ import {
   resolveManagedBrowserHostnamePublic,
   startManagedBrowserPinnedProxy,
 } from '../managed-browser.js';
+import {
+  browserProcessPresent,
+  sidebarBrowserProcessGroup,
+} from './sidebar-recovery.js';
 export type {
   BrowserDriver,
   BrowserRequestEffect,
@@ -30,13 +34,13 @@ export type BrowserDriverOptions = Omit<RendererOptions, 'authorizeUrl'> & {
   /** The native stream requires the Chromium revision bundled with Playwright. */
   live?: true;
   loginCookies?: Awaited<ReturnType<BrowserContext['cookies']>>;
-  onChromiumProcess?: (pid: number) => Promise<void>;
+  onChromiumProcess?: (group: number) => Promise<void>;
 };
 export type BrowserDriverFactory = (
   options: BrowserDriverOptions,
 ) => Promise<BrowserDriver | LiveBrowserDriver>;
 
-let nodeBrowsers = 0;
+const nodeSlots = new Set<{ uncertainGroup?: number }>();
 const connectedBrowsers = new Map<Browser, boolean>();
 
 export function hasConnectedBrowserDriver(live: boolean) {
@@ -75,12 +79,22 @@ export async function startBrowserControlDriver(
   );
   const chromiumSandbox = managedBrowserChromiumSandboxEnabled();
   await options.assertCurrent();
-  if (
-    (options.live || sidebarBrowserEnabled()) &&
-    nodeBrowsers >= nodeBrowserLimit()
-  )
-    throw Error('BROWSER_NODE_CAPACITY');
-  nodeBrowsers++;
+  const enforceNodeBudget = options.live || sidebarBrowserEnabled();
+  if (enforceNodeBudget) {
+    for (const slot of nodeSlots)
+      if (slot.uncertainGroup && !browserProcessPresent(-slot.uncertainGroup))
+        nodeSlots.delete(slot);
+    if (nodeSlots.size >= nodeBrowserLimit())
+      throw Error('BROWSER_NODE_CAPACITY');
+  }
+  const slot: { uncertainGroup?: number } = {};
+  nodeSlots.add(slot);
+  let group: number | undefined;
+  function retainUntilChromiumExits() {
+    if (!group) return;
+    if (browserProcessPresent(-group)) slot.uncertainGroup = group;
+    else nodeSlots.delete(slot);
+  }
   let proxy:
     Awaited<ReturnType<typeof startManagedBrowserPinnedProxy>> | undefined;
   let starting = false;
@@ -114,13 +128,14 @@ export async function startBrowserControlDriver(
           : []),
       ],
     });
-    if (options.onChromiumProcess) {
+    if (enforceNodeBudget || options.onChromiumProcess) {
       const admin = await browser.newBrowserCDPSession();
       try {
         const { processInfo } = await admin.send('SystemInfo.getProcessInfo');
         const main = processInfo.find(({ type }) => type === 'browser');
         if (!main) throw Error('BROWSER_PROCESS_PROOF_UNAVAILABLE');
-        await options.onChromiumProcess(main.id);
+        group = await sidebarBrowserProcessGroup(main.id);
+        await options.onChromiumProcess?.(group);
       } finally {
         await admin.detach();
       }
@@ -147,10 +162,18 @@ export async function startBrowserControlDriver(
     const close = () => {
       clearTimeout(timer);
       connectedBrowsers.delete(connected);
-      return (closing ??= renderer.close().then(() => {
-        nodeBrowsers--;
-        options.onClosed?.();
-      }));
+      return (closing ??= renderer.close().then(
+        () => {
+          nodeSlots.delete(slot);
+          options.onClosed?.();
+        },
+        (error: unknown) => {
+          // Another teardown step can fail after Chromium physically exited.
+          // Release only the node slot here; the lease proof owns PG recovery.
+          retainUntilChromiumExits();
+          throw error;
+        },
+      ));
     };
     const scheduleIdle = () => {
       if (!options.onIdle || closing || active) return;
@@ -202,9 +225,10 @@ export async function startBrowserControlDriver(
       (!starting || browser || beforeSpawn) &&
       closed.every(({ status }) => status === 'fulfilled')
     ) {
-      nodeBrowsers--;
+      nodeSlots.delete(slot);
       if (starting) options.onClosed?.();
-    }
+    } else if (!starting || beforeSpawn) nodeSlots.delete(slot);
+    else retainUntilChromiumExits();
     throw Error('BROWSER_START_FAILED');
   }
 }

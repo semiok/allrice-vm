@@ -3,14 +3,14 @@ import type { IncomingMessage } from 'node:http';
 import { PassThrough } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
 import { sidebarBrowserWorkerPath } from '@allrice/contracts';
-import { authenticateSession } from '@allrice/database';
+import { readAuthenticatedStreamSession } from '@allrice/database';
 import type * as Database from '@allrice/database';
 import { expect, it, vi } from 'vitest';
 import { createSidebarBrowserWorkerSocket } from './sidebar-socket.js';
 
 vi.mock('@allrice/database', async (importOriginal) => ({
   ...(await importOriginal<typeof Database>()),
-  authenticateSession: vi.fn(),
+  readAuthenticatedStreamSession: vi.fn(),
 }));
 
 it('closes admission and joins an unfinished sidebar handshake', async () => {
@@ -19,7 +19,7 @@ it('closes admission and joins an unfinished sidebar handshake', async () => {
   const authentication = new Promise<null>((resolve) => {
     finishAuthentication = resolve;
   });
-  const authenticate = vi.mocked(authenticateSession);
+  const authenticate = vi.mocked(readAuthenticatedStreamSession);
   authenticate.mockReturnValueOnce(authentication);
   const query = new URLSearchParams({
     organizationId: randomUUID(),

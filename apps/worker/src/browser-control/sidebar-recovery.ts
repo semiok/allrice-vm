@@ -74,6 +74,17 @@ export function browserProcessPresent(pid: number) {
   }
 }
 
+export async function sidebarBrowserProcessGroup(pid: number) {
+  const { stdout } = await run('/bin/ps', ['-o', 'pgid=', '-p', String(pid)], {
+    timeout: 1000,
+  });
+  const group = Number(stdout.trim());
+  // Only the detached Chromium group can prove its own physical exit.
+  if (!Number.isSafeInteger(group) || group !== pid || group <= 1)
+    throw Error('BROWSER_PROCESS_PROOF_UNAVAILABLE');
+  return group;
+}
+
 export async function createSidebarBrowserProof(
   op: Awaited<ReturnType<typeof createDEntryBrowserRun>>,
   leaseToken: string,
@@ -106,19 +117,7 @@ export async function createSidebarBrowserProof(
     await rename(temporary, path);
   }
   return {
-    async bind(pid: number) {
-      const { stdout } = await run(
-        '/bin/ps',
-        ['-o', 'pgid=', '-p', String(pid)],
-        { timeout: 1000 },
-      );
-      const group = Number(stdout.trim());
-      // Playwright launches Chromium as a detached process. Do not turn an
-      // unrelated group into a stop proof if a different launcher is used.
-      if (!Number.isSafeInteger(group) || group !== pid || group <= 1)
-        throw Error('BROWSER_PROCESS_PROOF_UNAVAILABLE');
-      await update({ group });
-    },
+    bind: (group: number) => update({ group }),
     stop: () => update({ stopped: true }),
     release: () => unlink(path),
   };
@@ -126,7 +125,9 @@ export async function createSidebarBrowserProof(
 
 /** A lost DB receipt can be recovered from a proven exited process group on
  * the same node. A PID namespace change or absent launch proof stays charged. */
-export async function recoverSidebarBrowserStops() {
+export async function recoverSidebarBrowserStops(
+  isOwned: (id: string) => boolean,
+) {
   if (!sidebarBrowserEnabled()) return;
   const root = proofDirectory();
   const files = await readdir(root).catch((error: unknown) => {
@@ -162,18 +163,25 @@ export async function recoverSidebarBrowserStops() {
     } catch {
       continue;
     }
-    const { group, namespace, ownerPid, stopped, ...binding } = proof;
-    if (binding.workspaceId !== id.data) continue;
+    const { group, namespace, stopped, workspaceId } = proof;
+    if (workspaceId !== id.data || isOwned(workspaceId)) continue;
     if (
       !stopped &&
       (group === null ||
         namespace !== (await browserNamespace()) ||
-        browserProcessPresent(ownerPid) ||
         browserProcessPresent(-group))
     )
       continue;
-    proofs.push(binding);
-    paths.set(binding.workspaceId, path);
+    proofs.push({
+      workspaceId,
+      workerId: proof.workerId,
+      operationId: proof.operationId,
+      organizationId: proof.organizationId,
+      tenantWorkspaceId: proof.tenantWorkspaceId,
+      rootRunId: proof.rootRunId,
+      leaseDigest: proof.leaseDigest,
+    });
+    paths.set(workspaceId, path);
   }
   const accepted = await recordRecoveredDEntryBrowserStops(proofs);
   await Promise.all(

@@ -45,6 +45,7 @@ export async function enqueueBrandMediaFixture(input: {
   nativeWorkspaceId: string;
   queue: DEntryTaskQueue;
   signal: AbortSignal;
+  admissionSignal?: AbortSignal;
 }) {
   const { context, ticket, host, store, nativeWorkspaceId, queue, signal } =
     input;
@@ -109,7 +110,7 @@ export async function enqueueBrandMediaFixture(input: {
     },
     context,
     ticket,
-    signal,
+    input.admissionSignal ?? signal,
   );
   const [row] = await db<{ native_session_id: string; input: unknown }[]>`
     select native_session_id,input from allrice_d_entry_task_queue where id=${task.id}`;

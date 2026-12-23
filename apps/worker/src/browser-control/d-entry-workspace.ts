@@ -55,6 +55,7 @@ type Controller = {
   live?: SidebarBrowserOwner;
 };
 const owned = new Map<string, Controller>();
+export const ownsDEntryBrowserWorkspace = (id: string) => owned.has(id);
 const unavailable = () => Error('BROWSER_CONTROLLER_UNAVAILABLE');
 function deferred<T>() {
   let resolve!: (value: T) => void;

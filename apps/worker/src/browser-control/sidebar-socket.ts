@@ -5,12 +5,14 @@ import {
   parseSidebarBrowserTarget,
   sidebarBrowserEnabled,
   sidebarBrowserFrameBytes,
+  sidebarBrowserHeartbeatMs,
+  sidebarBrowserViewerReplaced,
   sidebarBrowserMessage,
   sidebarBrowserPayloadBytes,
   sidebarBrowserWorkerPath,
 } from '@allrice/contracts';
 import {
-  authenticateSession,
+  readAuthenticatedStreamSession,
   readDEntrySidebarBrowser,
   requireDEntryNativeIdentity,
   subscribeDEntryScopedChanges,
@@ -122,21 +124,31 @@ export function createSidebarBrowserWorkerSocket() {
       const controller = new AbortController();
       const signal = controller.signal;
       let peer: WebSocket | undefined;
+      let heartbeat: NodeJS.Timeout | undefined;
+      let expires: NodeJS.Timeout | undefined;
       let stopFrames: (() => void) | undefined;
       let detach: SidebarViewerConnection['detach'] | undefined;
       let unwatch: (() => void) | undefined;
       let suspended = false;
       let generation = 0;
-      const close = () => {
+      const release = (replaced: boolean) => {
         if (signal.aborted) return;
         controller.abort();
+        clearInterval(heartbeat);
+        clearTimeout(expires);
         stopFrames?.();
         if (detach) void track(detach());
         unwatch?.();
         sockets.delete(close);
-        if (peer) peer.terminate();
+        if (replaced && peer?.readyState === WebSocket.OPEN) {
+          const retired = peer;
+          retired.close(sidebarBrowserViewerReplaced);
+          const deadline = setTimeout(() => retired.terminate(), 1000).unref();
+          retired.once('close', () => clearTimeout(deadline));
+        } else if (peer) peer.terminate();
         else socket.destroy();
       };
+      const close = () => release(false);
       socket.once('error', close);
       socket.once('close', close);
       sockets.add(close);
@@ -158,12 +170,18 @@ export function createSidebarBrowserWorkerSocket() {
         const target = parseSidebarBrowserTarget(
           new URL(req.url!, 'http://127.0.0.1').searchParams,
         );
-        const context = await authenticateSession(dEntryBearer(req), {
+        const login = await readAuthenticatedStreamSession(dEntryBearer(req), {
           organizationId: target.organizationId,
           workspaceId: target.workspaceId,
         });
         signal.throwIfAborted();
-        if (!context) throw Error();
+        if (!login) throw Error();
+        const { context } = login;
+        const expiresAt = login.expiresAt.getTime();
+        const remaining = expiresAt - Date.now();
+        if (!Number.isFinite(remaining) || remaining <= 0) throw Error();
+        expires = setTimeout(close, Math.min(remaining, 2 ** 31 - 1)).unref();
+        const loginCurrent = () => Date.now() < expiresAt && !signal.aborted;
         const identity = await requireDEntryNativeIdentity(context, {
           workspaceId: target.workspaceId,
           threadId: target.threadId,
@@ -182,7 +200,6 @@ export function createSidebarBrowserWorkerSocket() {
           context.sessionId,
           target.id,
         );
-        await owner.check();
         const watched = await subscribeDEntryScopedChanges(
           identity,
           context.sessionId,
@@ -221,12 +238,12 @@ export function createSidebarBrowserWorkerSocket() {
         const frames = sidebarFrameSender(
           ws,
           target.fence,
-          () => !signal.aborted && !suspended && owner.canView(target.fence),
+          () => loginCurrent() && !suspended && owner.canView(target.fence),
         );
         stopFrames = frames.close;
         const send = (value: unknown) => {
           if (
-            !signal.aborted &&
+            loginCurrent() &&
             ws.readyState === WebSocket.OPEN &&
             ws.bufferedAmount < 2 * sidebarBrowserFrameBytes
           )
@@ -239,8 +256,20 @@ export function createSidebarBrowserWorkerSocket() {
         let address: string | null = null;
         ws.on('error', close);
         ws.on('close', close);
+        let waitingForPong = false;
+        ws.on('pong', () => {
+          waitingForPong = false;
+        });
+        heartbeat = setInterval(() => {
+          if (waitingForPong || ws.readyState !== WebSocket.OPEN)
+            return close();
+          waitingForPong = true;
+          ws.ping(undefined, false, (error) => {
+            if (error) close();
+          });
+        }, sidebarBrowserHeartbeatMs).unref();
         ws.on('message', (data, binary) => {
-          if (binary || busy || signal.aborted) {
+          if (binary || busy || !loginCurrent()) {
             close();
             return;
           }
@@ -252,20 +281,24 @@ export function createSidebarBrowserWorkerSocket() {
             signal.throwIfAborted();
             if (message.kind === 'ready' && !ready) {
               ready = true;
-              const viewer = await owner.attach(target.fence, {
-                frame: (frame) => {
-                  if (suspended) return;
-                  frames.offer(frame);
-                  if (!connection) return;
-                  const view = owner.view();
-                  if (view.address !== address) {
-                    address = view.address;
-                    send({ kind: 'state', view });
-                  }
+              const viewer = await owner.attach(
+                target.fence,
+                {
+                  frame: (frame) => {
+                    if (suspended) return;
+                    frames.offer(frame);
+                    if (!connection) return;
+                    const view = owner.view();
+                    if (view.address !== address) {
+                      address = view.address;
+                      send({ kind: 'state', view });
+                    }
+                  },
+                  point: (point) => send({ kind: 'point', ...point }),
+                  stop: (replaced) => release(Boolean(replaced)),
                 },
-                point: (point) => send({ kind: 'point', ...point }),
-                stop: close,
-              });
+                signal,
+              );
               if (signal.aborted) {
                 await viewer.detach();
                 return;

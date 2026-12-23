@@ -343,6 +343,7 @@ declare global {
       ): {
         openState?: string;
         draft?: { phase: string; draftLength: number };
+        native?: { blank: boolean };
         schedule?: { status: string; settled: boolean };
         authorizedCatalog: boolean;
       };
@@ -13249,6 +13250,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const response = await request.response();
                 if (!response) throw Error('Missing selection receipt');
                 expect(response.status()).toBe(200);
+                // Keep the route installed until the held bootstrap body has
+                // reached Chromium. Headers alone do not complete navigation.
                 expect(await response.finished()).toBeNull();
                 expect(brandThread(response.request())).toBe(pendingB.threadId);
                 expect(
@@ -14873,8 +14876,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(browserEventFrames).toEqual(nativeEventFrames);
           expect(browserEventFrames[1]).not.toEqual(browserEventFrames[0]);
           await expectAccountSurfaceLight(page);
-          // Give the conversation a genuine rc.2 turn before using the
-          // native rename shortcut, which is disabled on blank sessions.
+          // The native rename shortcut depends on the session-list projection.
+          // The transcript can show the first completed turn before it updates.
           await writeFile(join(host.root, 'fixture-plugin', 'release-b'), '');
           await sendNativeRpc(
             {
@@ -14894,6 +14897,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           await page.getByText(/A6-b-complete/).waitFor();
           await guide.waitFor({ state: 'hidden' });
+          await page.waitForFunction(
+            ({ threadId, nativeSessionId }) =>
+              window.__a6Observed?.inspectSidebar(threadId, nativeSessionId)
+                .native?.blank === false,
+            {
+              threadId: pendingB.threadId,
+              nativeSessionId: pendingB.nativeSessionId,
+            },
+          );
+          await reconnectEditor.focus();
           const renamedTitle = '账号工作台改名验收';
           await renameAccountSessionFromConversation(page, renamedTitle);
           await expect(

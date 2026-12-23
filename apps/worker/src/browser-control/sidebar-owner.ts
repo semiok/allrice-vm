@@ -20,7 +20,7 @@ type Point = { x: number; y: number };
 type Viewer = {
   frame(frame: BrowserScreencastFrame): void;
   point(point: Point): void;
-  stop(): void;
+  stop(replaced?: boolean): void;
 };
 export type SidebarViewerConnection = {
   detach(): Promise<void>;
@@ -161,7 +161,7 @@ export class SidebarBrowserOwner {
     };
   }
 
-  private disconnect() {
+  private disconnect(replaced = false) {
     const current = this.viewer;
     this.viewer = undefined;
     this.inputViewer = undefined;
@@ -181,25 +181,32 @@ export class SidebarBrowserOwner {
       if (!this.signal.aborted)
         this.abort(Error('BROWSER_SCREENCAST_STOP_FAILED'));
     });
-    current?.stop();
+    current?.stop(replaced);
   }
 
   async attach(
     fence: number,
     viewer: Viewer,
+    signal = this.signal,
   ): Promise<SidebarViewerConnection> {
     await this.check();
+    signal.throwIfAborted();
     const driver = this.driver;
-    if (!driver || !this.canView(fence) || this.viewer)
+    if (!driver || !this.canView(fence))
       throw Error('BROWSER_VIEW_UNAVAILABLE');
+    // The upgrade already matched the exact login, employee and thread. Drop
+    // the old viewer synchronously, then join its input and renderer teardown.
+    if (this.viewer) this.disconnect(true);
     this.viewer = viewer;
     try {
       await Promise.all([this.viewing, this.draining]);
       if (this.viewer !== viewer || !this.canView(fence))
         throw Error('BROWSER_VIEW_UNAVAILABLE');
+      signal.throwIfAborted();
       await driver.startScreencast((frame) => {
         if (this.viewer === viewer && this.canView(fence)) viewer.frame(frame);
       });
+      signal.throwIfAborted();
       if (this.viewer !== viewer || !this.canView(fence))
         throw Error('BROWSER_VIEW_UNAVAILABLE');
     } catch {

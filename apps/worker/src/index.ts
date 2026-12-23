@@ -46,6 +46,7 @@ import { createDEntryProfile } from './d-entry/profile.js';
 import { createDEntryMuxHandler } from './d-entry/mux.js';
 import { createSidebarBrowserWorkerSocket } from './browser-control/sidebar-socket.js';
 import { recoverSidebarBrowserStops } from './browser-control/sidebar-recovery.js';
+import { ownsDEntryBrowserWorkspace } from './browser-control/d-entry-workspace.js';
 import { createWorkerCurrentBusinessRuntime } from './business-runtime/current-producer.js';
 import {
   createProductionPersonVmHost,
@@ -377,7 +378,7 @@ function mcpRecoveryTick() {
 function cloudRecoveryTick() {
   if (cloudRecoveryTask || stopping || !readiness.ready) return;
   cloudRecoveryTask = runProducer('cloud_recovery', async () => {
-    await recoverSidebarBrowserStops().catch(() =>
+    await recoverSidebarBrowserStops(ownsDEntryBrowserWorkspace).catch(() =>
       console.error('[browser] stop recovery unavailable'),
     );
     await recoverCloudCommandOperations();

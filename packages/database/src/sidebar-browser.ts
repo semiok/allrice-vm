@@ -1,4 +1,5 @@
 import {
+  BrowserProfileSchema,
   sidebarBrowserEnabled,
   sidebarBrowserView,
   type DEntryIdentity,
@@ -6,6 +7,66 @@ import {
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
 import { browserControlEnabled } from './browser-control-authority.ts';
+import { hasVocationalBrowserSkill } from './employees/development-cloud-grants.ts';
+
+export async function readDEntrySidebarBrowserAvailability(
+  identity: DEntryIdentity,
+  db = getDatabase(),
+): Promise<'available' | 'unavailable' | 'denied'> {
+  if (
+    !sidebarBrowserEnabled() ||
+    !browserControlEnabled() ||
+    !identity.threadId
+  )
+    return 'denied';
+  const [authority] = await db<
+    {
+      online: boolean;
+      entitled: boolean;
+      has_grant: boolean;
+      default_target: { state: string; profile: unknown } | null;
+    }[]
+  >`
+    with grants as (
+      select g.enabled and g.revoked_at is null
+        and g.profile->>'network' is distinct from 'local_sites'
+        and t.id is not null and t.state<>'revoked' as entitled,
+        t.state='online' and (t.metadata->>'healthManaged' is distinct from 'true'
+          or t.last_heartbeat_at between clock_timestamp()-interval '120 seconds' and clock_timestamp()) as online
+      from allrice_browser_control_grants g
+      left join allrice_execution_targets t on t.id=g.target_id
+        and t.organization_id=g.organization_id and t.workspace_id=g.workspace_id
+        and t.kind='cloud_sandbox' and t.capabilities ? 'browser.navigate'
+      where g.organization_id=${identity.organizationId} and g.workspace_id=${identity.workspaceId}
+        and g.owner_id=${identity.personId} and g.transport='cloud'
+    )
+    select coalesce(bool_or(entitled and online),false) as online,
+      coalesce(bool_or(entitled),false) as entitled,
+      count(*)>0 as has_grant,
+      case when count(*)=0 then (
+        select jsonb_build_object('state',state,'profile',metadata->'browserProfile')
+        from allrice_execution_targets
+        where organization_id=${identity.organizationId} and workspace_id=${identity.workspaceId}
+          and kind='cloud_sandbox' and metadata->>'managedBy'='allrice'
+          and (target_key='allrice.cloud.browser' or capabilities ? 'browser.navigate')
+        order by (state<>'revoked') desc,(state='online') desc,created_at desc,id limit 1
+      ) end as default_target
+    from grants`;
+  if (!authority) return 'denied';
+  if (!authority.entitled) {
+    // Health publication can provision the first target and grant for an
+    // eligible employee. Explicitly disabled authority stays denied.
+    const target = authority.default_target;
+    if (authority.has_grant || target?.state === 'revoked') return 'denied';
+    if (target?.state === 'online') {
+      const profile = BrowserProfileSchema.safeParse(target.profile);
+      if (!profile.success || profile.data.network === 'local_sites')
+        return 'denied';
+    }
+  }
+  if (!(await hasVocationalBrowserSkill(db, identity))) return 'denied';
+  return authority.online ? 'available' : 'unavailable';
+}
 
 type Row = {
   id: string;
@@ -37,14 +98,23 @@ export async function readDEntrySidebarBrowser(
       case when w.state='agent' then w.observation->>'url' end address,
       case when t.status='queued' then (
         select left(coalesce(employee.profile->>'name',version.name),200)
-        from allrice_browser_workspaces peer
-        join allrice_managed_browser_tasks busy on busy.id=peer.task_id and busy.status='running'
-        join allrice_chat_sessions thread on thread.id=peer.session_id
+        from allrice_runs active_run
+        join allrice_managed_browser_tasks busy on busy.run_id=active_run.id
+          and busy.organization_id=active_run.organization_id and busy.workspace_id=active_run.workspace_id
+          and busy.status='running'
+        left join allrice_browser_workspaces peer on peer.a5_call_id=busy.a5_call_id and peer.task_id=busy.id
+          and peer.owner_id=w.owner_id and peer.organization_id=w.organization_id and peer.workspace_id=w.workspace_id
+        left join allrice_browser_workspaces legacy on busy.a5_call_id is null
+          and legacy.job_id=busy.job_id and legacy.job_attempt=busy.job_attempt and legacy.task_id=busy.id
+          and legacy.owner_id=w.owner_id and legacy.organization_id=w.organization_id and legacy.workspace_id=w.workspace_id
+        join allrice_chat_sessions thread on thread.id=coalesce(peer.session_id,legacy.session_id)
+          and thread.owner_id=w.owner_id and thread.organization_id=w.organization_id and thread.workspace_id=w.workspace_id
         join allrice_employee_instances employee on employee.id=thread.employee_instance_id
           and employee.owner_id=w.owner_id and employee.organization_id=w.organization_id and employee.workspace_id=w.workspace_id
         join allrice_employee_versions version on version.id=employee.creation_version_id
-        where peer.owner_id=w.owner_id and peer.organization_id=w.organization_id
-          and peer.workspace_id=w.workspace_id and peer.id<>w.id and peer.stopped_at is null
+        where active_run.owner_id=w.owner_id and active_run.organization_id=w.organization_id
+          and active_run.workspace_id=w.workspace_id and coalesce(peer.id,legacy.id)<>w.id
+          and peer.stopped_at is null and legacy.stopped_at is null
         order by busy.started_at,busy.id limit 1
       ) end occupying_employee
     from allrice_browser_workspaces w

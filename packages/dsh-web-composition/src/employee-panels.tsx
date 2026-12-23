@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ComponentProps,
   type ReactNode,
 } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
@@ -173,38 +174,34 @@ function sidebarScope(
   return browser;
 }
 
-function SidebarBrowserEntry({
+const noSidebarStatus = () => undefined;
+const noSidebarSubscription = () => () => undefined;
+
+function useSidebarBrowserAvailable(browser: SidebarScope | null) {
+  return (
+    useSyncExternalStore(
+      browser?.status.subscribe ?? noSidebarSubscription,
+      browser?.status.snapshot ?? noSidebarStatus,
+      browser?.status.snapshot ?? noSidebarStatus,
+    )?.availability === 'available'
+  );
+}
+
+function SidebarBrowserGuideEntry({
   browser,
   open,
-  inGuide = false,
 }: {
   browser: SidebarScope;
   open(): void;
-  inGuide?: boolean;
 }) {
-  const status = useSyncExternalStore(
-    browser.status.subscribe,
-    browser.status.snapshot,
-    browser.status.snapshot,
-  );
-  if (status.pending || status.denied) return null;
-  return inGuide ? (
+  if (!useSidebarBrowserAvailable(browser)) return null;
+  return (
     <WorkbenchGuideAction
       icon={<IconGlobeOutlineRegular size={27} />}
       title="云端浏览器"
       description="查看 AI 浏览并接管网页"
       onClick={open}
     />
-  ) : (
-    <Button
-      size="sm"
-      variant="ghost"
-      aria-label="云端浏览器"
-      title="云端浏览器"
-      onClick={open}
-    >
-      <IconGlobeOutlineRegular size={16} />
-    </Button>
   );
 }
 
@@ -253,6 +250,7 @@ function SidebarBrowserDock({
     const open = (url: string) => {
       assertEmployeePanelSession(ctx, sessionId);
       assertEmployeePanelsCurrent(binding, sessionId, snapshot, browser.signal);
+      if (browser.status.snapshot().availability !== 'available') return false;
       if (input.phase !== 'plain' || input.draft || input.attachmentIds.length)
         return false;
       if (
@@ -670,6 +668,7 @@ export function EmployeePanelsHeader({
   const snapshot = useOwner(binding, sessionId);
   const filesUnread = useEmployeePanelsUnread(snapshot);
   const browser = sidebarScope(binding, snapshot);
+  const browserAvailable = useSidebarBrowserAvailable(browser);
   useEffect(() => {
     // The native store is adopted during render, after the selection signal.
     const sidebar = ctx.sidebarRight;
@@ -685,22 +684,25 @@ export function EmployeePanelsHeader({
         sessionId={sessionId}
         snapshot={snapshot}
         filesUnread={filesUnread}
+        additionalEntry={
+          browser && browserAvailable
+            ? {
+                label: '云端浏览器',
+                icon: <IconGlobeOutlineRegular size={20} />,
+                open() {
+                  assertEmployeePanelSession(ctx, sessionId);
+                  assertEmployeePanelsCurrent(
+                    binding,
+                    sessionId,
+                    snapshot,
+                    browser.signal,
+                  );
+                  ctx.sidebarRight.openTab(sidebarBrowserTab);
+                },
+              }
+            : undefined
+        }
       />
-      {browser && (
-        <SidebarBrowserEntry
-          browser={browser}
-          open={() => {
-            assertEmployeePanelSession(ctx, sessionId);
-            assertEmployeePanelsCurrent(
-              binding,
-              sessionId,
-              snapshot,
-              browser.signal,
-            );
-            ctx.sidebarRight.openTab(sidebarBrowserTab);
-          }}
-        />
-      )}
     </EmployeePanelSurface>
   ) : null;
 }
@@ -726,15 +728,18 @@ export function EmployeePanelsEntries({
   sessionId,
   snapshot,
   filesUnread = snapshot.filesUnread,
+  additionalEntry,
 }: {
   ctx: Context;
   binding: EmployeePanelsBinding;
   sessionId: SessionIdOf;
   snapshot: EmployeePanelsSnapshot;
   filesUnread?: number | null;
+  additionalEntry?: ComponentProps<typeof WorkbenchEntries>['additionalEntry'];
 }) {
   return (
     <WorkbenchEntries
+      additionalEntry={additionalEntry}
       counts={{
         files: filesUnread ?? 0,
         materials: 0,
@@ -864,9 +869,8 @@ export function EmployeePanelsGuide({
         additionalEntry={
           <>
             {browser && (
-              <SidebarBrowserEntry
+              <SidebarBrowserGuideEntry
                 browser={browser}
-                inGuide
                 open={() => {
                   assertEmployeePanelSession(ctx, sessionId);
                   assertEmployeePanelsCurrent(

@@ -54,9 +54,9 @@ export async function openBrandMediaAiBrowserRunner(input: {
       ticket: BrandMediaAiTicket,
       caller: AbortSignal,
     ) {
-      const signal = AbortSignal.any([input.signal, caller]);
+      const admissionSignal = AbortSignal.any([input.signal, caller]);
       const existing = await db.begin(async (tx) => {
-        await assertBrandMediaAiTicket(tx, context, ticket, signal);
+        await assertBrandMediaAiTicket(tx, context, ticket, admissionSignal);
         return findBrandMediaAiRun(tx, ticket);
       });
       if (existing) return existing;
@@ -64,7 +64,7 @@ export async function openBrandMediaAiBrowserRunner(input: {
         context,
         ticket,
         ...input,
-        signal,
+        admissionSignal,
       });
       const inbox = await prepared.reserve();
       const gate = Promise.withResolvers<void>();
@@ -114,7 +114,8 @@ export async function openBrandMediaAiBrowserRunner(input: {
           relay,
           host: input.host,
           context,
-          signal,
+          // The durable Worker task outlives the HTTP admission response.
+          signal: input.signal,
           identity: { ...ticket.identity, threadId: binding.threadId },
           sessionId: binding.nativeSessionId,
           title: '',

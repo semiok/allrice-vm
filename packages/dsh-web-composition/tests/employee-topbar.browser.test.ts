@@ -32,9 +32,10 @@ import {
   sessionPanelToggle,
   subagentPanel,
 } from './child-pane.browser-cases';
-import type {
-  SidebarBrowserInput,
-  SidebarBrowserView,
+import {
+  sidebarBrowserViewerReplaced,
+  type SidebarBrowserInput,
+  type SidebarBrowserView,
 } from '@allrice/contracts';
 
 declare global {
@@ -77,6 +78,9 @@ suite('installed employee topbar and native Start', () => {
   let sidebarJpeg: Buffer | undefined;
   let sidebarSocket: WebSocketRoute | undefined;
   let dropNextReturn = false;
+  let returnGate: Promise<void> | undefined;
+  let wheelAckDelay = 0;
+  let wheelAckGate: Promise<void> | undefined;
   const returnRequests: Array<string | null> = [];
   const browserInput: SidebarBrowserInput[] = [];
   const wireTrace: string[] = [];
@@ -256,6 +260,9 @@ suite('installed employee topbar and native Start', () => {
     sidebarJpeg = undefined;
     sidebarSocket = undefined;
     dropNextReturn = false;
+    returnGate = undefined;
+    wheelAckDelay = 0;
+    wheelAckGate = undefined;
     returnRequests.length = 0;
     browserInput.length = 0;
     wireTrace.length = 0;
@@ -265,7 +272,7 @@ suite('installed employee topbar and native Start', () => {
         (socket) => {
           sidebarSocket = socket;
           wireTrace.push('fixture attached');
-          socket.onMessage((raw) => {
+          socket.onMessage(async (raw) => {
             const message = JSON.parse(raw.toString());
             wireTrace.push(message.kind);
             if (message.kind === 'ready' && sidebarJpeg) {
@@ -276,6 +283,14 @@ suite('installed employee topbar and native Start', () => {
               socket.send(packet);
             } else if (message.kind === 'input') {
               browserInput.push(message.input);
+              if (message.input.type === 'wheel') {
+                const gate = wheelAckGate;
+                if (wheelAckDelay)
+                  await new Promise<void>((resolve) =>
+                    setTimeout(resolve, wheelAckDelay),
+                  );
+                await gate;
+              }
               socket.send(JSON.stringify({ kind: 'ack', seq: message.seq }));
             } else if (message.kind === 'control') {
               expect(message.control.fence).toBe(browserView!.fence);
@@ -286,6 +301,7 @@ suite('installed employee topbar and native Start', () => {
                   void socket.close({ code: 1012 });
                   return;
                 }
+                await returnGate;
               }
               browserView = {
                 ...browserView!,
@@ -415,9 +431,35 @@ suite('installed employee topbar and native Start', () => {
       await subagentPanel(page).waitFor();
       await catalog().click();
       await subagentPanel(page).waitFor({ state: 'hidden' });
-      await page
-        .getByRole('button', { name: '云端浏览器', exact: true })
-        .click();
+      const globe = entries().getByRole('button', {
+        name: '云端浏览器',
+        exact: true,
+      });
+      await globe.waitFor();
+      await page.setViewportSize({ width: 390, height: 844 });
+      await command('renameSession', shortTitle);
+      await settle(page);
+      await nativeHeader(shortTitle, 390);
+      expect(await globe.getAttribute('type')).toBe('button');
+      await reachable(globe, '云端浏览器');
+      const group = (await entries().boundingBox())!;
+      const titleBox = (await title(shortTitle).boundingBox())!;
+      const toggleBox = (await corner().boundingBox())!;
+      const globeBox = (await globe.boundingBox())!;
+      const filesBox = (await entries()
+        .getByRole('button', { name: /^交付成果(?:，|$)/ })
+        .boundingBox())!;
+      expect(globeBox.width).toBe(26);
+      expect(globeBox.width).toBe(filesBox.width);
+      expect(globeBox.height).toBe(filesBox.height);
+      expect(titleBox.x + titleBox.width).toBeLessThanOrEqual(group.x);
+      expect(group.x + group.width).toBeLessThanOrEqual(toggleBox.x);
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth),
+      ).toBe(390);
+      await shot('sidebar-browser-390-light-collapsed');
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await globe.click();
       await tab('云端浏览器').waitFor();
       await reachable(catalog(), '原生子智能体目录');
       const panel = page.getByRole('region', {
@@ -484,7 +526,27 @@ suite('installed employee topbar and native Start', () => {
         foreground: 'rgb(255, 255, 255)',
         fill: [18, 19, 22, 255],
       });
-      browserView = { ...browserView!, mode: 'login' };
+      const viewerCount = () =>
+        wireTrace.filter((event) => event === 'fixture attached').length;
+      const viewers = viewerCount();
+      await sidebarSocket!.close({ code: sidebarBrowserViewerReplaced });
+      await panel.getByText('已在其他窗口打开', { exact: true }).waitFor();
+      // An automatic reconnect would race the explicit action and add a second
+      // attached transport. Let the initial reconnect delay elapse first.
+      await page.waitForTimeout(1250);
+      expect(viewerCount()).toBe(viewers);
+      await panel.getByRole('button', { name: '重新接管查看' }).click();
+      await expect.poll(viewerCount).toBe(viewers + 1);
+      await expect
+        .poll(() => panel.getByRole('button', { name: '接管操作' }).isEnabled())
+        .toBe(true);
+
+      browserView = {
+        ...browserView!,
+        mode: 'login',
+        fence: browserView!.fence + 1,
+      };
+      await sidebarSocket!.close({ code: 1000 });
       await panel.getByText('需要登录后继续', { exact: true }).waitFor();
       await shot('sidebar-browser-1440-light-login');
       await panel
@@ -566,6 +628,49 @@ suite('installed employee topbar and native Start', () => {
         await keyboard.detach();
       }
       await inputSink.blur();
+      await sidebarSocket!.close({ code: sidebarBrowserViewerReplaced });
+      await panel.getByRole('button', { name: '重新接管查看' }).click();
+      await expect.poll(() => giveBack.isEnabled()).toBe(true);
+      const previousWheels = browserInput.filter(
+        ({ type }) => type === 'wheel',
+      ).length;
+      const connectedViewers = viewerCount();
+      const expectedWheels = Array.from({ length: 72 }, (_, index) =>
+        index < 36 ? -120 : 120,
+      );
+      const canvas = panel.locator('canvas');
+      const scroll = (deltas: number[], interval = 0) =>
+        canvas.evaluate(
+          async (node, { deltas, interval }) => {
+            for (const deltaY of deltas) {
+              node.dispatchEvent(
+                new WheelEvent('wheel', {
+                  deltaY,
+                  clientX: 150,
+                  clientY: 150,
+                  cancelable: true,
+                }),
+              );
+              if (interval)
+                await new Promise<void>((resolve) =>
+                  setTimeout(resolve, interval),
+                );
+            }
+          },
+          { deltas, interval },
+        );
+      wheelAckDelay = 8;
+      await scroll(expectedWheels, 16);
+      await expect
+        .poll(() =>
+          browserInput
+            .filter((event) => event.type === 'wheel')
+            .slice(previousWheels)
+            .map(({ dy }) => dy),
+        )
+        .toEqual(expectedWheels);
+      expect(viewerCount()).toBe(connectedViewers);
+      wheelAckDelay = 0;
       await shot('sidebar-browser-1440-light-human');
       await page.setViewportSize({ width: 1280, height: 800 });
       await shot('sidebar-browser-1280-light-human');
@@ -581,8 +686,38 @@ suite('installed employee topbar and native Start', () => {
       await panel.getByText('another.test/', { exact: true }).waitFor();
       expect(await saveLogin.isChecked()).toBe(false);
 
+      const overloadedAck = Promise.withResolvers<void>();
+      wheelAckGate = overloadedAck.promise;
+      try {
+        await scroll(expectedWheels);
+        await panel.getByText('连接较慢，请核对页面后继续输入。').waitFor();
+        await expect
+          .poll(viewerCount, { timeout: 7000 })
+          .toBe(connectedViewers + 1);
+        await expect.poll(() => giveBack.isEnabled()).toBe(true);
+        expect(returnRequests).toEqual([]);
+      } finally {
+        overloadedAck.resolve();
+        wheelAckGate = undefined;
+      }
+
       dropNextReturn = true;
-      await giveBack.click();
+      const lastAck = Promise.withResolvers<void>();
+      const inputsBeforeReturn = browserInput.length;
+      wheelAckGate = lastAck.promise;
+      try {
+        await scroll([120]);
+        await expect
+          .poll(() => browserInput.length)
+          .toBe(inputsBeforeReturn + 1);
+        await giveBack.click();
+        expect(await giveBack.isDisabled()).toBe(true);
+        await settle(page);
+        expect(returnRequests).toEqual([]);
+      } finally {
+        lastAck.resolve();
+        wheelAckGate = undefined;
+      }
       await expect.poll(() => returnRequests.slice()).toEqual([null]);
       // The first return never reached the owner. The original human fence
       // becomes actionable after reconnect, without replaying that return.
@@ -591,10 +726,30 @@ suite('installed employee topbar and native Start', () => {
         .toBe(true);
       expect(returnRequests).toEqual([null]);
       await saveLogin.check();
-      await giveBack.click();
-      await expect
-        .poll(() => returnRequests.slice())
-        .toEqual([null, 'https://another.test']);
+      const finishReturn = Promise.withResolvers<void>();
+      returnGate = finishReturn.promise;
+      try {
+        await giveBack.click();
+        await expect
+          .poll(() => returnRequests.slice())
+          .toEqual([null, 'https://another.test']);
+        expect(await giveBack.isDisabled()).toBe(true);
+        const inputs = browserInput.length;
+        await canvas.dispatchEvent('pointermove', {
+          clientX: 150,
+          clientY: 150,
+        });
+        await canvas.dispatchEvent('wheel', {
+          deltaY: 120,
+          clientX: 150,
+          clientY: 150,
+        });
+        await settle(page);
+        expect(browserInput).toHaveLength(inputs);
+      } finally {
+        finishReturn.resolve();
+        returnGate = undefined;
+      }
       await panel.getByText('已交还给 AI', { exact: true }).waitFor();
       await shot('sidebar-browser-390-dark-return');
       await page.setViewportSize({ width: 1440, height: 900 });
@@ -604,6 +759,7 @@ suite('installed employee topbar and native Start', () => {
         mode: 'queued',
         occupyingEmployee: '自媒体内容官',
       };
+      await sidebarSocket!.close({ code: 1000 });
       await panel.getByText('云端浏览器正由 自媒体内容官 使用中').waitFor();
       await shot('sidebar-browser-1440-light-queue');
       browserView = { ...browserView, mode: 'closed' };

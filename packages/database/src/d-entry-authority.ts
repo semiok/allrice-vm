@@ -440,7 +440,7 @@ export async function subscribeDEntryScopedChanges(
   setup?: AbortSignal,
   semanticVm = setup !== undefined,
   browser?: {
-    browserId: string;
+    browserId?: string;
     grantId: string;
     targetId: string;
     checkVm?: () => void;

@@ -4,6 +4,7 @@ import {
   CloudExecutionProfileSchema,
   isNativeWorkflowMetadataSupported,
   WorkflowSkillFrontmatterSchema,
+  type DEntryIdentity,
   type OfficialSkillSource,
 } from '@allrice/contracts';
 import type postgres from 'postgres';
@@ -22,6 +23,7 @@ type Scope = {
   workspaceId: string;
   personIds?: readonly string[];
   employeeId?: string;
+  employeeInstanceId?: string;
   kinds?: readonly CloudGrantKind[];
 };
 export type ManagedCloudGrantSkill = Pick<
@@ -59,7 +61,7 @@ function stableGrantId(key: string) {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
-async function findVocationalBrowserUsers(tx: Tx, scope: Scope) {
+async function findVocationalBrowserUsers(tx: postgres.Sql | Tx, scope: Scope) {
   const browserSkills = managedVocationalBrowserSkills.filter(
     ({ requiredToolRefs }) =>
       requiredToolRefs.some((ref) => browserSkillTools.has(ref)),
@@ -94,6 +96,7 @@ async function findVocationalBrowserUsers(tx: Tx, scope: Scope) {
           and d.tenant_employee_id=a.employee_id and not d.active)
       ${scope.personIds ? tx`and i.owner_id=any(${tx.array([...scope.personIds])}::uuid[])` : tx``}
       ${scope.employeeId ? tx`and a.employee_id=${scope.employeeId}` : tx``}
+      ${scope.employeeInstanceId ? tx`and i.id=${scope.employeeInstanceId}` : tx``}
     order by i.owner_id,i.id`;
   if (!rows.length) return [];
   const selectionsByOwner = new Map<string, Record<string, Selection>>();
@@ -204,6 +207,21 @@ async function findVocationalBrowserUsers(tx: Tx, scope: Scope) {
       owners.add(candidate.ownerId);
   }
   return [...owners];
+}
+
+export async function hasVocationalBrowserSkill(
+  sql: postgres.Sql | Tx,
+  identity: DEntryIdentity,
+) {
+  if ((await readDEntryCutoverState(sql)) !== 'new-open') return false;
+  return (
+    await findVocationalBrowserUsers(sql, {
+      organizationId: identity.organizationId,
+      workspaceId: identity.workspaceId,
+      personIds: [identity.personId],
+      employeeInstanceId: identity.employeeInstanceId,
+    })
+  ).includes(identity.personId);
 }
 
 /** Existing cloud grants remain the execution authority. A revoked/paused grant

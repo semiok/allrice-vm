@@ -11,6 +11,7 @@ import {
   startBrowserControlDriver,
   type BrowserDriverOptions,
 } from './driver.js';
+import * as managedBrowser from '../managed-browser.js';
 import { sidebarFrameSender } from './sidebar-socket.js';
 import { browserProcessPresent } from './sidebar-recovery.js';
 const suite =
@@ -99,6 +100,73 @@ suite(
         await driver?.close();
         vi.unstubAllEnvs();
         await rm(root, { recursive: true, force: true });
+      }
+    });
+    it('reopens a live browser at capacity one after a non-live Chromium exits during failed teardown', async () => {
+      vi.stubEnv('ALLRICE_BROWSER_NODE_LIMIT', '1');
+      vi.stubEnv('ALLRICE_SIDEBAR_BROWSER_ENABLED', '1');
+      vi.stubEnv(
+        'PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH',
+        process.env.ALLRICE_MANAGED_BROWSER_EXECUTABLE ??
+          (process.platform === 'darwin'
+            ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+            : chromium.executablePath()),
+      );
+      const launch = vi.spyOn(chromium, 'launch');
+      const openProxy = managedBrowser.startManagedBrowserPinnedProxy;
+      const proxy = vi
+        .spyOn(managedBrowser, 'startManagedBrowserPinnedProxy')
+        .mockImplementationOnce(async (options) => {
+          const opened = await openProxy(options);
+          return {
+            ...opened,
+            async close() {
+              await opened.close();
+              throw Error('synthetic proxy teardown failure');
+            },
+          };
+        });
+      const options = {
+        profileId: randomUUID(),
+        profile: BrowserProfileSchema.parse({ version: 1, origins: [origin] }),
+        live: true as const,
+        assertCurrent: async () => {},
+        requestApproval: async () => ({ complete: async () => {} }),
+        requestSent: () => {},
+        requestStarted: () => () => {},
+      };
+      let first:
+        Awaited<ReturnType<typeof startBrowserControlDriver>> | undefined;
+      let second: typeof first;
+      try {
+        const onClosed = vi.fn();
+        first = await startBrowserControlDriver({
+          ...options,
+          live: undefined,
+          onClosed,
+        });
+        const launched = launch.mock.results[0];
+        if (launched?.type !== 'return') throw Error('Chromium launch missing');
+        const instance: Browser = await launched.value;
+        const admin = await instance.newBrowserCDPSession();
+        const { processInfo } = await admin.send('SystemInfo.getProcessInfo');
+        const group = processInfo.find(({ type }) => type === 'browser')!.id;
+        await admin.detach();
+        expect(browserProcessPresent(-group)).toBe(true);
+        await expect(startBrowserControlDriver(options)).rejects.toThrow(
+          'BROWSER_NODE_CAPACITY',
+        );
+        await expect(first.close()).rejects.toThrow('BROWSER_STOP_UNCONFIRMED');
+        expect(browserProcessPresent(-group)).toBe(false);
+        expect(onClosed).not.toHaveBeenCalled();
+        second = await startBrowserControlDriver(options);
+        await second.close();
+      } finally {
+        await first?.close().catch(() => {});
+        await second?.close().catch(() => {});
+        proxy.mockRestore();
+        launch.mockRestore();
+        vi.unstubAllEnvs();
       }
     });
     async function setup(

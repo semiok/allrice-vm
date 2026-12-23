@@ -750,27 +750,55 @@ export async function exerciseAccountBrandMedia({
     await page.unroute(calendar, hold);
     await page.unroute(bootstrap, partial);
   }
-  const launchRequested = Promise.withResolvers<void>();
+  const priorLocation = page.url();
+  const launchRequested = Promise.withResolvers<ReturnType<Route['request']>>();
   const releaseLaunch = Promise.withResolvers<void>();
+  const launchSettled = Promise.withResolvers<void>();
   const holdLaunch = async (route: Route) => {
-    launchRequested.resolve();
-    await releaseLaunch.promise;
-    await route.fallback().catch(() => {});
+    launchRequested.resolve(route.request());
+    try {
+      await releaseLaunch.promise;
+      // This gate is before Host selection. Escape cancels this request;
+      // the accepted-then-late-reply cases exercise the other boundary.
+      await route.abort().catch(() => {});
+    } finally {
+      launchSettled.resolve();
+    }
   };
   await page.route(bootstrap, holdLaunch);
   try {
     await detailTrigger.click();
     await launch.click();
-    await launchRequested.promise;
+    const request = await launchRequested.promise;
+    const cancelled = page.waitForEvent('requestfailed', {
+      predicate: (failed) => failed === request,
+      timeout: 7000,
+    });
+    void cancelled.catch(() => {});
     await pluginDetails.waitFor({ state: 'hidden' });
     await shell.getByRole('button', { name: '返回聊天' }).press('Escape');
     await shell.waitFor({ state: 'hidden' });
+    expect((await cancelled).failure()?.errorText).toBe('net::ERR_ABORTED');
+    expect(await workspace.count()).toBe(0);
+    expect(await retryNotice.count()).toBe(0);
+    await expect
+      .poll(() =>
+        detailTrigger.evaluate((node) => node === document.activeElement),
+      )
+      .toBe(true);
+    releaseLaunch.resolve();
+    await launchSettled.promise;
+    expect(await request.response()).toBeNull();
+    expect(page.url()).toBe(priorLocation);
     expect(await workspace.count()).toBe(0);
     expect(await retryNotice.count()).toBe(0);
   } finally {
     releaseLaunch.resolve();
     await page.unroute(bootstrap, holdLaunch);
   }
+  await back.click();
+  expect(await editor.innerHTML()).toBe(before);
+  await openShelf();
   await page.route(bootstrap, (route) => route.fulfill({ status: 503 }), {
     times: 1,
   });

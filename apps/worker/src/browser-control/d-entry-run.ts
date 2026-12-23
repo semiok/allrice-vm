@@ -7,9 +7,11 @@ import {
   getDatabase,
   requestRuntimeActionApproval,
   reserveDEntryBrowserRun,
+  retrySqlTransaction,
   runtimePolicyDigest,
   subscribeDEntryScopedChanges,
   subscribeDEntryTaskWakeups,
+  withRetryableTransaction,
   type createDEntryBrowserRun,
 } from '@allrice/database';
 import {
@@ -119,16 +121,27 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
   const admit = createRuntimePolicyAdmission(op.ledger.policyOptions);
   const assertCurrent = inFlightHeartbeat(async () => {
     lifetime.throwIfAborted();
-    await db.begin(async (transaction) => {
-      const [live] = await transaction`select id from allrice_runtime_operations
+    await withRetryableTransaction(
+      db,
+      async (transaction) => {
+        await transaction`set local lock_timeout='500ms'`;
+        // Admission pins the root before the policy, grant and browser rows.
+        await admit({ transaction, binding, phase: 'replay', now: new Date() });
+        const [live] =
+          await transaction`select id from allrice_runtime_operations
         where id=${operationId} and run_id=${binding.task.runId}
           and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
           and snapshot->'binding'=${transaction.json(binding)}
           and snapshot->>'cancelRequestId' is null
           and snapshot->>'status' in ('ready','waiting_user','dispatched','running')`;
-      if (!live) throw Error('BROWSER_AUTHORITY_LOST');
-      await admit({ transaction, binding, phase: 'replay', now: new Date() });
-    });
+        if (!live) throw Error('BROWSER_AUTHORITY_LOST');
+      },
+      {
+        site: 'd-entry-browser-assert-current',
+        retryLockTimeout: true,
+        signal: lifetime,
+      },
+    );
     lifetime.throwIfAborted();
   });
   const subscription = await subscribeDEntryScopedChanges(
@@ -143,6 +156,13 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
     stop,
     op.claim.session.threadId,
     true,
+    false,
+    undefined,
+    undefined,
+    {
+      grantId: binding.execution.grantId,
+      targetId: binding.execution.targetId,
+    },
   );
   const cancel = () =>
     op.ledger.cancelDEntryOperation(scope, operationId, randomUUID());
@@ -197,7 +217,14 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
     let outcome: 'succeeded' | 'failed' | 'canceled' | 'unknown';
     const keepLease = inFlightHeartbeat(async () => {
       lifetime.throwIfAborted();
-      await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
+      await retrySqlTransaction(
+        () => op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 }),
+        {
+          site: 'd-entry-browser-heartbeat',
+          retryLockTimeout: true,
+          signal: lifetime,
+        },
+      );
     });
     const sidebar = sidebarBrowserEnabled();
     const monitor = setInterval(

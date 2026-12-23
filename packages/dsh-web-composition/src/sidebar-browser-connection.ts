@@ -1,6 +1,7 @@
 import {
   sidebarBrowserSocketPath,
   sidebarBrowserView,
+  sidebarBrowserViewerReplaced,
   type SidebarBrowserControl,
   type SidebarBrowserInput,
   type SidebarBrowserView,
@@ -22,12 +23,18 @@ export function sidebarBrowserUrl(
 
 type Status = {
   view: SidebarBrowserView | null;
-  pending: boolean;
-  denied: boolean;
+  availability: 'pending' | 'available' | 'denied' | 'unavailable';
 };
-const initial: Status = { view: null, pending: true, denied: false };
+const initial: Status = { view: null, availability: 'pending' };
+const fastStatusModes = new Set([
+  'starting',
+  'queued',
+  'taking_over',
+  'resuming',
+  'closing',
+]);
 
-/** One read loop for the native conversation and its right pane. */
+/** One foreground read loop for the native conversation and its right pane. */
 export function sidebarBrowserStatus(
   selection: SidebarSelection,
   authority: AbortSignal,
@@ -35,15 +42,27 @@ export function sidebarBrowserStatus(
   let status = initial;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let read: AbortController | undefined;
+  let viewerConnected = false;
   const listeners = new Set<() => void>();
   const publish = (next: Status) => {
     if (JSON.stringify(status) === JSON.stringify(next)) return;
     status = next;
     for (const listener of listeners) listener();
   };
-  function refresh() {
+  const canRead = () =>
+    listeners.size > 0 &&
+    !authority.aborted &&
+    !document.hidden &&
+    !viewerConnected &&
+    status.availability !== 'denied';
+  function pause() {
     clearTimeout(timer);
-    if (read || authority.aborted || !listeners.size) return;
+    read?.abort();
+    read = undefined;
+  }
+  function refresh() {
+    if (read || !canRead()) return;
+    clearTimeout(timer);
     const owner = new AbortController();
     const signal = AbortSignal.any([authority, owner.signal]);
     read = owner;
@@ -52,7 +71,7 @@ export function sidebarBrowserStatus(
         if (signal.aborted) return;
         if (!response.ok) {
           if ([401, 403, 404].includes(response.status))
-            publish({ view: null, pending: false, denied: true });
+            publish({ view: null, availability: 'denied' });
           else throw Error();
           return;
         }
@@ -60,39 +79,63 @@ export function sidebarBrowserStatus(
         if (!signal.aborted)
           publish({
             view: view ? sidebarBrowserView.parse(view) : null,
-            pending: false,
-            denied: false,
+            availability: 'available',
           });
       })
       .catch(() => {
         if (!signal.aborted)
-          publish({ view: null, pending: false, denied: false });
+          publish({ view: null, availability: 'unavailable' });
       })
       .finally(() => {
         if (read === owner) read = undefined;
-        if (!signal.aborted && listeners.size && !status.denied)
-          timer = setTimeout(
-            refresh,
-            status.view && status.view.mode !== 'closed' ? 1100 : 3000,
-          );
+        if (!signal.aborted && canRead()) {
+          const mode = status.view?.mode;
+          const interval =
+            mode && fastStatusModes.has(mode)
+              ? 1100
+              : mode && mode !== 'closed'
+                ? 5000
+                : 12_000;
+          timer = setTimeout(refresh, interval);
+        }
       });
+  }
+  function visibilityChanged() {
+    if (document.hidden) pause();
+    else refresh();
+  }
+  function retire() {
+    pause();
+    publish({ view: null, availability: 'denied' });
   }
   return {
     subscribe(listener: () => void) {
+      const first = listeners.size === 0;
       listeners.add(listener);
-      refresh();
+      if (first) {
+        document.addEventListener('visibilitychange', visibilityChanged);
+        authority.addEventListener('abort', retire, { once: true });
+        refresh();
+      }
       return () => {
         listeners.delete(listener);
         if (!listeners.size) {
-          clearTimeout(timer);
-          read?.abort();
-          read = undefined;
+          document.removeEventListener('visibilitychange', visibilityChanged);
+          authority.removeEventListener('abort', retire);
+          pause();
           status = initial;
+          viewerConnected = false;
         }
       };
     },
     snapshot: () => status,
     refresh,
+    setViewerConnected(connected: boolean) {
+      if (connected === viewerConnected) return;
+      viewerConnected = connected;
+      if (connected) pause();
+      else refresh();
+    },
   };
 }
 
@@ -107,7 +150,7 @@ export function connectSidebarBrowser(
     painted(): void;
     point(x: number, y: number): void;
     notice(text: string): void;
-    disconnected(): void;
+    disconnected(replaced: boolean): void;
   },
 ) {
   const url = new URL(
@@ -125,14 +168,22 @@ export function connectSidebarBrowser(
   let decoding = false;
   const input: SidebarBrowserInput[] = [];
   let control: SidebarBrowserControl | undefined;
+  let controlInFlight = false;
   function transmit() {
-    if (disposed || !ready || awaiting || ws.readyState !== WebSocket.OPEN)
+    if (
+      disposed ||
+      !ready ||
+      awaiting ||
+      controlInFlight ||
+      ws.readyState !== WebSocket.OPEN
+    )
       return;
     const next = input.shift();
     if (next) {
       awaiting = ++seq;
       ws.send(JSON.stringify({ kind: 'input', seq, input: next }));
     } else if (control) {
+      controlInFlight = true;
       ws.send(JSON.stringify({ kind: 'control', control }));
       control = undefined;
     }
@@ -140,6 +191,7 @@ export function connectSidebarBrowser(
   function reset() {
     ready = false;
     awaiting = 0;
+    controlInFlight = false;
     input.length = 0;
     control = undefined;
     latest = undefined;
@@ -201,6 +253,7 @@ export function connectSidebarBrowser(
       } else if (message.kind === 'point' && ready) {
         events.point(message.x, message.y);
       } else if (message.kind === 'notice') {
+        controlInFlight = false;
         events.notice(
           message.code === 'LOGIN_REQUIRED'
             ? '请完成登录后再交还给 AI。'
@@ -213,14 +266,21 @@ export function connectSidebarBrowser(
       ws.close();
     }
   };
-  ws.onclose = () => {
+  ws.onclose = ({ code }) => {
     if (disposed) return;
     reset();
-    events.disconnected();
+    events.disconnected(code === sidebarBrowserViewerReplaced);
   };
   return {
     input(event: SidebarBrowserInput) {
-      if (!ready || disposed) return;
+      if (
+        !ready ||
+        disposed ||
+        control ||
+        controlInFlight ||
+        ws.readyState !== WebSocket.OPEN
+      )
+        return;
       const recent = input.at(-1);
       if (
         (event.type === 'move' || event.type === 'composition') &&
@@ -229,15 +289,23 @@ export function connectSidebarBrowser(
         input[input.length - 1] = event;
       else if (input.length < 48) input.push(event);
       else {
-        // Preserve causal input when the receiver cannot keep up. Reconnect
-        // with an empty queue and ask the user to check the actual page.
-        events.notice('连接较慢，请核对页面后继续输入。');
+        // Require the user to verify the page after losing queued input.
+        // Closing also prevents handing the page back with an unnoticed gap.
         ws.close();
+        events.notice('连接较慢，请核对页面后继续输入。');
+        return;
       }
       transmit();
     },
     control(request: SidebarBrowserControl) {
-      if (!ready || disposed || ws.readyState !== WebSocket.OPEN) return false;
+      if (
+        !ready ||
+        disposed ||
+        control ||
+        controlInFlight ||
+        ws.readyState !== WebSocket.OPEN
+      )
+        return false;
       control = request;
       transmit();
       return true;
