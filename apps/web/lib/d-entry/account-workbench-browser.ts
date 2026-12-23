@@ -1229,6 +1229,7 @@ export function createAccountWorkbenchBrowser(
         NonNullable<EmployeeAccountWorkbenchPort['bindScheduleAccess']>
       >[0]
     | undefined;
+  let nativeScheduleGrant: AbortSignal | undefined;
   const scheduleDenied = (employeeInstanceId?: string) =>
     scheduleAccess?.isDenied({ workspaceId, employeeInstanceId }) === true;
 
@@ -3894,7 +3895,16 @@ export function createAccountWorkbenchBrowser(
         return revision === handoffRevision ? draft : undefined;
       });
     },
-    withdrawScheduleCatalog: invalidateScheduleCatalog,
+    bindNativeScheduleGrant(grant) {
+      nativeScheduleGrant = grant;
+      grant.addEventListener(
+        'abort',
+        () => {
+          if (nativeScheduleGrant === grant) invalidateScheduleCatalog();
+        },
+        { once: true, signal },
+      );
+    },
     bindScheduleAccess(access) {
       scheduleAccess = access;
       const readDenied = () =>
@@ -4644,6 +4654,11 @@ export function createAccountWorkbenchBrowser(
         'upstream' | 'deduped-inflight' | 'deduped-cache' | 'local-error',
     ) => void,
   ) {
+    const grant = nativeScheduleGrant;
+    if (grant?.aborted) {
+      onOutcome?.('local-error');
+      return new Response(null, { status: 403 });
+    }
     const message = dEntryNativeRequestEnvelope.parse(JSON.parse(envelope));
     const manager = scheduleManagerId();
     const effectiveArgs = manager
@@ -4660,11 +4675,14 @@ export function createAccountWorkbenchBrowser(
     ): Promise<SettledStartupRpcResult> => {
       active.throwIfAborted();
       businessReads.signal.throwIfAborted();
+      if (grant !== nativeScheduleGrant)
+        throw new DOMException('Schedule grant changed', 'AbortError');
       if (scheduleWrites)
         throw new DOMException('Schedule write pending', 'AbortError');
       const revision = ++scheduleRead;
       const current = () =>
         revision === scheduleRead &&
+        grant === nativeScheduleGrant &&
         !businessReads.signal.aborted &&
         scheduleView.isCurrent();
       const assertCurrent = () => {
@@ -4751,7 +4769,11 @@ export function createAccountWorkbenchBrowser(
         ? canonicalJson(effectiveArgs)
         : undefined;
     if (canonicalArgs === undefined) {
-      const active = AbortSignal.any([signal, ...(caller ? [caller] : [])]);
+      const active = AbortSignal.any([
+        signal,
+        ...(caller ? [caller] : []),
+        ...(grant ? [grant] : []),
+      ]);
       onOutcome?.('upstream');
       const settled = await executeUpstream(active);
       return buildStartupRpcCallerResponse(settled, message.rpcId);
@@ -4763,7 +4785,7 @@ export function createAccountWorkbenchBrowser(
       hostRoot,
       caller,
       manager,
-      undefined,
+      grant,
       executeUpstream,
       onOutcome,
     );
@@ -5280,7 +5302,10 @@ export function createAccountWorkbenchBrowser(
               workspaceId: employee.workspaceId,
               employeeInstanceId: employee.id,
             }) === true;
-          if (denied())
+          const grant = nativeScheduleGrant;
+          const ownsCatalog = () =>
+            grant === nativeScheduleGrant && !grant?.aborted;
+          if (grant?.aborted || denied())
             return trackRpc(
               Promise.resolve(new Response(null, { status: 403 })),
             );
@@ -5294,19 +5319,21 @@ export function createAccountWorkbenchBrowser(
             (write ? runMutatingWrite(dispatch) : dispatch())
               .then(async (reply) => {
                 if (denied()) return new Response(null, { status: 403 });
-                if (!reply.ok) invalidateScheduleCatalog();
-                else if (write) {
+                if (!reply.ok && ownsCatalog()) invalidateScheduleCatalog();
+                else if (reply.ok && write && ownsCatalog()) {
                   const result = z
                     .object({ result: z.object({ ok: z.boolean() }) })
                     .parse(await reply.clone().json());
                   if (denied() || init.signal?.aborted)
                     return new Response(null, { status: 403 });
-                  if (result.result.ok) invalidateScheduleCatalog(true);
+                  if (result.result.ok && ownsCatalog())
+                    invalidateScheduleCatalog(true);
                 }
                 return reply;
               })
               .catch((error: unknown) => {
-                if (!init.signal?.aborted) invalidateScheduleCatalog();
+                if (!init.signal?.aborted && ownsCatalog())
+                  invalidateScheduleCatalog();
                 throw error;
               })
               .finally(() => {

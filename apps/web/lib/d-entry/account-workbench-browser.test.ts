@@ -5486,6 +5486,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         f.workbench.signal,
       );
       const unbind = f.workbench.bindScheduleAccess!(access);
+      const nativeGrant = new AbortController();
+      if (event === 'native schedule grant withdrawal')
+        f.workbench.bindNativeScheduleGrant!(nativeGrant.signal);
       const stop = registerScheduleManager();
       try {
         await read('warm');
@@ -5519,7 +5522,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           } else if (event === 'read denied') {
             expect((await read('denied', { page: 2 })).status).toBe(403);
           } else if (event === 'native schedule grant withdrawal') {
-            f.workbench.withdrawScheduleCatalog!();
+            nativeGrant.abort();
           } else if (
             event === 'employee access' ||
             event === 'workspace access'
@@ -5590,6 +5593,116 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       }
     },
   );
+
+  it('fences queued reads and a successful edit readback at native schedule grant withdrawal', async () => {
+    const f = fixture();
+    f.socket();
+    const directory = {
+      employees: [
+        {
+          id: f.first.employeeInstanceId,
+          workspaceId: f.first.workspaceId,
+          name: '策划',
+          available: true,
+        },
+      ],
+      tasks: [
+        {
+          id: 'fixture-task',
+          sessionId: f.first.nativeSessionId,
+          employeeId: f.first.employeeInstanceId,
+        },
+      ],
+    };
+    const records = [
+      {
+        id: 'fixture-task',
+        target: { kind: 'session', sessionId: f.first.nativeSessionId },
+        status: 'active',
+      },
+    ];
+    let replyToEdit!: (reply: Response) => void;
+    let replyToFresh!: (reply: Response) => void;
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', async (_path: string, init: RequestInit) => {
+      const { envelope } = JSON.parse(String(init.body));
+      const { rpcId } = JSON.parse(envelope);
+      requests.push(rpcId);
+      if (rpcId === 'edit') {
+        return new Promise<Response>((resolve) => (replyToEdit = resolve));
+      }
+      if (rpcId === 'fresh') {
+        return new Promise<Response>((resolve) => (replyToFresh = resolve));
+      }
+      return serverOk(rpcId, records, { scheduleDirectory: directory });
+    });
+    const read = (id: string, args = {}) =>
+      f.transport.fetch('api/schedule/catalog', {
+        method: 'POST',
+        body: rpcEnvelope('schedule/catalog', id, args),
+      });
+    const bindGrant = () => {
+      const grant = new AbortController();
+      f.workbench.bindNativeScheduleGrant!(grant.signal);
+      return grant;
+    };
+    const stopManager = registerScheduleManager();
+    try {
+      const initial = bindGrant();
+      await read('warm');
+      expect(getScheduleSnapshot()?.catalog?.records).toEqual(records);
+      const queued = expect(read('queued', { page: 1 })).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      initial.abort();
+      await queued;
+      expect(requests).toEqual(['warm']);
+      expect(getScheduleSnapshot()).toBeNull();
+
+      const editing = bindGrant();
+      await read('before-edit');
+      expect(getScheduleSnapshot()?.catalog?.records).toEqual(records);
+      const write = f.transport.fetch('api/schedule/edit', {
+        method: 'POST',
+        body: rpcEnvelope('schedule/edit', 'edit', {
+          request: {
+            id: 'fixture-task',
+            action: 'update',
+            expectedUpdatedAt: '2090-01-01T00:00:00.000Z',
+            patch: { active: false },
+          },
+        }),
+      });
+      await vi.waitFor(() => expect(replyToEdit).toBeTypeOf('function'));
+      editing.abort();
+      replyToEdit(serverOk('edit', { accepted: true }));
+      expect((await (await write).json()).result).toEqual({
+        ok: true,
+        value: { accepted: true },
+      });
+      expect((await read('readback')).status).toBe(403);
+      expect(requests).toEqual(['warm', 'before-edit', 'edit']);
+      expect(getScheduleSnapshot()).toBeNull();
+
+      bindGrant();
+      const fresh = read('fresh');
+      await vi.waitFor(() => expect(replyToFresh).toBeTypeOf('function'));
+      expect(getScheduleSnapshot()).toBeNull();
+      replyToFresh(
+        serverOk('fresh', [], {
+          scheduleDirectory: { ...directory, tasks: [] },
+        }),
+      );
+      expect((await fresh).ok).toBe(true);
+      expect(getScheduleSnapshot()?.catalog).toEqual({
+        manager: true,
+        records: [],
+      });
+      expect(requests).toEqual(['warm', 'before-edit', 'edit', 'fresh']);
+    } finally {
+      stopManager();
+    }
+  });
 
   it('auto-disconnects composer MutationObserver after 60s timeout, guards onExecEnd re-entrancy, and classifies locally aborted secondary dedupe callers as local-error (P2-2 & P2-3)', async () => {
     vi.useFakeTimers();

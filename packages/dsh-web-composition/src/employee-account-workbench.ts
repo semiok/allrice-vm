@@ -242,7 +242,7 @@ export interface EmployeeAccountWorkbenchPort {
   bindScheduleAccess?(
     access: Pick<WorkbenchQueryDocument, 'isDenied' | 'subscribeAccess'>,
   ): () => void;
-  withdrawScheduleCatalog?(): void;
+  bindNativeScheduleGrant?(authority: AbortSignal): void;
   readDraftReceipt?(
     selection: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
     signal: AbortSignal,
@@ -643,7 +643,7 @@ export function bindEmployeeAccountWorkbench(
               };
             },
             cancelStartupRestore,
-            withdraw: () => port.withdrawScheduleCatalog?.(),
+            bindGrant: (authority) => port.bindNativeScheduleGrant?.(authority),
           })
         : undefined;
       const subscribe = (listener: () => void) => {

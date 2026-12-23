@@ -717,7 +717,7 @@ export function bindEmployeeAutomationNavigation(
     current(): { workspaceId: string; accountId?: string } | undefined;
     subscribe(listener: () => void): () => void;
     cancelStartupRestore(): void;
-    withdraw(): void;
+    bindGrant(authority: AbortSignal): void;
   },
 ) {
   const panel = 'schedules' as MainPanelId;
@@ -725,14 +725,16 @@ export function bindEmployeeAutomationNavigation(
     ctx.slots.entries('main').some(({ options }) => options.key === panel);
   let cancelPending: (() => void) | undefined;
   // The account navigation is present before the native grant arrives.
-  let authorized = false;
+  let grant: AbortSignal | undefined;
+  const isAuthorized = () => grant?.aborted === false;
   ctx.inject(['remoteAccess'], (native) =>
     native.remoteAccess.whenAccess('schedule/catalog', () => {
-      authorized = true;
+      const authority = new AbortController();
+      grant = authority.signal;
+      scope.bindGrant(grant);
       return () => {
-        authorized = false;
+        authority.abort();
         cancelPending?.();
-        if (!lifetime.aborted) scope.withdraw();
       };
     }),
   );
@@ -740,7 +742,7 @@ export function bindEmployeeAutomationNavigation(
   return {
     open() {
       const target = scope.current();
-      if (lifetime.aborted || !authorized || !target) return;
+      if (lifetime.aborted || !isAuthorized() || !target) return;
       scope.cancelStartupRestore();
       if (hasSchedules()) {
         ctx.layout.selectPanel(panel);
@@ -751,7 +753,7 @@ export function bindEmployeeAutomationNavigation(
         const current = scope.current();
         return (
           !signal.aborted &&
-          authorized &&
+          isAuthorized() &&
           current?.workspaceId === target.workspaceId &&
           current.accountId === target.accountId
         );
@@ -782,7 +784,7 @@ export function bindEmployeeAutomationNavigation(
     cancel() {
       cancelPending?.();
     },
-    isAuthorized: () => authorized,
+    isAuthorized,
   };
 }
 

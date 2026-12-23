@@ -5247,6 +5247,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const finalRead = Promise.withResolvers<PlaywrightRequest>();
             const releaseRead = Promise.withResolvers<void>();
             const managerReads: PlaywrightRequest[] = [];
+            const passiveReads: PlaywrightRequest[] = [];
             let delayManager = false;
             const holdReads = async (route: Route) => {
               const request = route.request();
@@ -5255,14 +5256,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 initialList.resolve();
                 await releaseList.promise;
               }
-              if (
-                body?.endpoint === 'schedule/catalog' &&
-                JSON.parse(body.envelope).payload.args.includeUnopened
-              ) {
-                managerReads.push(request);
-                if (delayManager) {
-                  finalRead.resolve(request);
-                  await releaseRead.promise;
+              if (body?.endpoint === 'schedule/catalog') {
+                if (JSON.parse(body.envelope).payload.args.includeUnopened) {
+                  managerReads.push(request);
+                  if (delayManager) {
+                    finalRead.resolve(request);
+                    await releaseRead.promise;
+                  }
+                } else {
+                  passiveReads.push(request);
                 }
               }
               await route.fallback().catch(() => {});
@@ -5359,7 +5361,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(managerReads).toHaveLength(2);
 
               await hide();
+              await panel.waitFor({ state: 'hidden' });
+              const passiveBeforeRebind = passiveReads.length;
+              await show();
+              await expect
+                .poll(async () => (await snapshot()).registered)
+                .toBe(true);
+              expect(passiveReads).toHaveLength(passiveBeforeRebind);
+              await hide();
               await automations.click();
+              expect(passiveReads).toHaveLength(passiveBeforeRebind);
+              expect(managerReads).toHaveLength(2);
               await setSettingsAccess!(false);
               await expect
                 .poll(async () => (await snapshot()).granted)
@@ -5397,6 +5409,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const response = await read.response();
               expect(response?.ok()).toBe(true);
               expect(await response?.finished()).toBeNull();
+              await page.waitForFunction(() => {
+                const view = Reflect.get(
+                  document,
+                  Symbol.for('allrice.d-entry.schedule-directory'),
+                );
+                return (
+                  view?.catalog?.manager === true &&
+                  view.catalog.records.length === 0
+                );
+              });
               expect((await snapshot()).openings).toBe(3);
               expect(managerReads).toHaveLength(3);
               expect(errors).toEqual([]);
