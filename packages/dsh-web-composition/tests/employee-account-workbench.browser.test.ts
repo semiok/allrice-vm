@@ -5608,6 +5608,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 '/?' +
                 new URLSearchParams({ ...selection, threadId: root.threadId }),
             );
+            await page.waitForFunction(
+              () => window.__a6Observed?.generation() != null,
+            );
             await waitForFocusedRoot(root);
             const historicalAddress = {
               threadId: root.threadId,
