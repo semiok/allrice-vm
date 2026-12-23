@@ -59,6 +59,7 @@ export PATH="$HOME/.local/opt/node-24.22.3/bin:$SYSTEM_PATH"
 RESULT_FILE=""; RESULT_ID=""
 DRAIN_SOCKET=""; RELEASE_STOP_ATTEMPTED=""; RELEASE_STOP_UNCONFIRMED=""
 MANAGED_BOOT_UNCONFIRMED=""
+DOWNTIME_TIMING="" DOWNTIME_PHASE="" DOWNTIME_START="" DOWNTIME_PHASE_MS=""
 KEEP_RELEASES=3; BLOG=""; FAIL_REASON=""; INFLIGHT_MINE=""; LOCKED=""; BUILD_DIR=""; BUILT=""; PLIST_STAGE=""
 WEB_LABEL=ai.bplabs.allrice40-dev-web; WORKER_LABEL=ai.bplabs.allrice40-dev-worker
 WEB_PLIST="$HOME/Library/LaunchAgents/$WEB_LABEL.plist"
@@ -125,7 +126,8 @@ wait_for_worker_admission() {
 }
 wait_ready() { # url sha seconds role release [pinned-node]
   local i; for i in $(seq 1 "$3"); do [ "$(ready_sha "$1" "$4" "$5" "${6:-}")" = "$2" ] && return 0; sleep 1; done; return 1; }
-dev_sql() { "$BIN/with-env" worker env PATH="$PATH" sh -c 'psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -At -F " " -c "$1"' sh "$1"; }
+dev_psql() { "$BIN/with-env" worker env PATH="$PATH" sh -c 'exec psql "$DATABASE_URL" -X -At -F " " "$@"' sh "$@"; }
+dev_sql() { dev_psql -v ON_ERROR_STOP=1 -c "$1"; }
 preflight_smoke() { # staged release, sha, result directory
   local release=$1 sha=$2 out=$3
   local node_bin; node_bin=$(release_node_bin "$release") || return 1
@@ -165,9 +167,40 @@ deploy_smoke() { # release, sha, evidence directory
   say "smoke passed"
 }
 
-log_deploy() { "$M1_PY" - "$LOG" "$@" <<'PY'
+# Emit diagnostics separately from the commands that decide whether a deploy can progress.
+# CLOCK_MONOTONIC has a shared epoch across the system Python 3.9 processes on macOS.
+downtime_clock() { "$M1_PY" -c 'import time; print(time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000000)'; }
+phase_start() {
+  [ -n "$DOWNTIME_TIMING" ] || return 0
+  DOWNTIME_PHASE=$1
+  DOWNTIME_START=$(downtime_clock 2>/dev/null) || DOWNTIME_START=""
+}
+phase_end() {
+  [ -n "$DOWNTIME_PHASE" ] || return 0
+  local phase=$DOWNTIME_PHASE start=$DOWNTIME_START end
+  DOWNTIME_PHASE="" DOWNTIME_START=""
+  [[ "$start" =~ ^[0-9]{1,15}$ ]] || return 0
+  end=$(downtime_clock 2>/dev/null) || return 0
+  [[ "$end" =~ ^[0-9]{1,15}$ ]] && (( 10#$end >= 10#$start )) || return 0
+  DOWNTIME_PHASE_MS="${DOWNTIME_PHASE_MS}${DOWNTIME_PHASE_MS:+ }$phase=$(( 10#$end - 10#$start ))"
+}
+report_downtime_phases() {
+  [ -n "$DOWNTIME_PHASE_MS" ] || return 0
+  { printf '[deploy-dev] downtime phase milliseconds: %s\n' "$DOWNTIME_PHASE_MS" >> "$BLOG"; } 2>/dev/null || true
+}
+log_deploy() {
+  local phase_ms=""
+  if [ "$1" = kind ] && { [ "$2" = deploy ] || [ "$2" = failed ]; }; then
+    phase_ms=$DOWNTIME_PHASE_MS
+  fi
+  "$M1_PY" - "$LOG" "$phase_ms" "$@" <<'PY'
 import json,sys,time
-p,*kv=sys.argv[1:]; d=dict(zip(kv[::2],kv[1::2])); d['at']=time.strftime('%Y-%m-%dT%H:%M:%S%z')
+p,phase_ms,*kv=sys.argv[1:]; d=dict(zip(kv[::2],kv[1::2])); d['at']=time.strftime('%Y-%m-%dT%H:%M:%S%z')
+if phase_ms:
+    try:
+        d['downtimePhaseMs'] = {name: int(ms) for name,ms in (entry.split('=') for entry in phase_ms.split())}
+    except ValueError:
+        pass
 open(p,'a').write(json.dumps(d,ensure_ascii=False)+'\n')
 PY
 }
@@ -317,6 +350,9 @@ record_worker_exit_intent() {
 stop_release_web() {
   [ -z "$WEB_STOPPED" ] || return 0
   WEB_STOP_REQUESTED=1
+  # A signal inside stop_job may arrive after launchd has already stopped Web.
+  RELEASE_STOP_UNCONFIRMED=1
+  phase_start stopWeb
   stop_job "$WEB_LABEL" "$(web_port)" || return 1
   WEB_STOPPED=1
 }
@@ -371,10 +407,14 @@ PYTHON
     }
     verify_no_committed_vm_wakes || return 1
     stop_release_web || return 1
-    RELEASE_STOP_ATTEMPTED=1
+    RELEASE_STOP_ATTEMPTED=1; RELEASE_STOP_UNCONFIRMED=""
     WEB_SAFE_TO_REOPEN=""
-    stop_job "$WORKER_LABEL" "$port" "$plist" "$rel"
-    return
+    phase_end
+    phase_start claimAndJoinWorker
+    local stop_rc=0
+    stop_job "$WORKER_LABEL" "$port" "$plist" "$rel" || stop_rc=$?
+    phase_end
+    return "$stop_rc"
   fi
 
   process=$(job_state "$WORKER_LABEL" "$plist" "$rel") || return 1
@@ -415,8 +455,10 @@ PYTHON
       count=$(vm_upgrade_candidates) || return 1
       [ "$count" = 0 ] || return 1
     fi
+    phase_start claimAndJoinWorker
     wait_for_drained_worker_exit "$pid" "$plist" "$rel" "$port" || return 1
     "$M1_LAUNCHCTL" bootout "gui/$M1_UID/$WORKER_LABEL" || return 1
+    phase_end
     return
   fi
   [[ "$process" =~ ^running\ [1-9][0-9]*$ ]] || return 1
@@ -465,6 +507,8 @@ sys.exit(not (isinstance(keep, dict) and list(keep) == ["SuccessfulExit"] and ke
   fi
   # No new Web connections may reach the old Worker during its drain.
   stop_release_web || return 1
+  phase_end
+  phase_start drainWorker
   if [ "$(job_state "$WORKER_LABEL" "$plist" "$rel")" != "$process" ] ||
     [ "$(worker_boot)" != "$boot" ]; then return 1; fi
   if ! receipt=$(read_drain_receipt "$boot" "$pid"); then
@@ -483,6 +527,8 @@ sys.exit(not (isinstance(keep, dict) and list(keep) == ["SuccessfulExit"] and ke
     return 1
   fi
   validate_drain_receipt "$boot" <<<"$receipt" || return 1
+  phase_end
+  phase_start claimAndJoinWorker
   verify_no_committed_vm_wakes || return 1
   count=$(vm_upgrade_candidates) || return 1
   [ "$count" = 0 ] || return 1
@@ -498,6 +544,7 @@ sys.exit(not (isinstance(keep, dict) and list(keep) == ["SuccessfulExit"] and ke
   RELEASE_STOP_ATTEMPTED=1; RELEASE_STOP_UNCONFIRMED=""
   "$M1_LAUNCHCTL" bootout "$target" || return 1
   wait_for_worker_bootout "$plist" "$rel" "$port" "$pid" || return 1
+  phase_end
   say "Person VM drain consumed: $receipt"
   log_deploy kind person-vm-drain receipt "$receipt" log "$BLOG"
 }
@@ -521,9 +568,11 @@ stop_both() {
   if stop_release_worker "$mode" && stop_release_web; then
     RELEASE_STOP_ATTEMPTED=1
     RELEASE_STOP_UNCONFIRMED=""
+    phase_end
     if [ "$mode" != restore ]; then verify_no_committed_vm_wakes || return 1; fi
     return 0
   fi
+  phase_end
   if [ -n "$WEB_STOP_REQUESTED" ] && [ -n "$WEB_SAFE_TO_REOPEN" ] &&
     [[ "$worker_before" == running\ * ]] &&
     [ "$(job_state "$WORKER_LABEL" "$(dev_plist worker)" "$rel")" = "$worker_before" ] &&
@@ -545,14 +594,24 @@ stop_both() {
 }
 # Diagnostic only, never a gate (MET-221 D13): what the stopped Worker boot left behind.
 report_after_stop() { # boot of the stopped Worker, or ""
-  local open="" live
+  local open="?" live="?" output line error=""
+  local queries=()
   if [ -n "$1" ]; then
-    open=$(dev_sql "select count(*) from allrice_dsh_runtime_close_observations o where o.worker_boot_id='$1'
+    queries+=(-c "select 'open', count(*) from allrice_dsh_runtime_close_observations o where o.worker_boot_id='$1'
       and o.observation_kind='owned' and not exists (select 1 from allrice_dsh_runtime_close_observations c
-      where c.runtime_id=o.runtime_id and c.worker_boot_id=o.worker_boot_id and c.observation_kind='process_closed')" 2>&1) || open="? (${open:0:120})"
+      where c.runtime_id=o.runtime_id and c.worker_boot_id=o.worker_boot_id and c.observation_kind='process_closed')")
   fi
-  live=$(dev_sql "select count(*) from allrice_dsh_runtime_instances where status='live'" 2>&1) || live="? (${live:0:120})"
-  say "after stop (diagnostic, not a gate): stopped boot ${1:-unknown}: ${open:-?} runtimes owned without process_closed; $live live rows in allrice_dsh_runtime_instances"
+  queries+=(-c "select 'live', count(*) from allrice_dsh_runtime_instances where status='live'")
+  # Separate statements on one connection let each count survive a failure of the other.
+  output=$(dev_psql -v ON_ERROR_STOP=off "${queries[@]}" 2>&1) || true
+  while IFS= read -r line; do
+    case "$line" in
+      'open '*) open=${line#open } ;;
+      'live '*) live=${line#live } ;;
+      *) [ -n "$error" ] || error=$line ;;
+    esac
+  done <<<"$output"
+  say "after stop (diagnostic, not a gate): stopped boot ${1:-unknown}: $open runtimes owned without process_closed; $live live rows in allrice_dsh_runtime_instances${error:+ (${error:0:120})}"
 }
 
 # Pre-migration snapshot. Both services are stopped, so the database and the state
@@ -582,10 +641,14 @@ start_both_on() { # sha [restore wake evidence: yes/no] [pinned-node]
   local node_pin=${3:-}
   recovery_pair "$WEB_PLIST" "$WORKER_PLIST" "$1" "$node_pin" || return 1
   local rel; rel=$(release_of) || return 1
+  phase_start workerReady
   start_job "$WORKER_LABEL" "$WORKER_PLIST" || return 1
   wait_ready "http://127.0.0.1:$(worker_port)/health/ready" "$1" 180 worker "$rel" "$node_pin" || { say "worker did not become ready on ${1:0:8}"; return 1; }
+  phase_end
+  phase_start webReady
   start_job "$WEB_LABEL" "$WEB_PLIST" || return 1
   wait_ready "http://127.0.0.1:$(web_port)/api/health/ready" "$1" 120 web "$rel" "$node_pin" || { say "web did not become ready on ${1:0:8}"; return 1; }
+  phase_end
   # Recovery needs a fresh Worker response after Web startup. The Worker
   # can already have closed the listener while launchd still shows a PID.
   if [ "$#" -eq 2 ]; then
@@ -983,6 +1046,11 @@ on_exit() { # rc
   set -E # inherit the cleanup error handler in shell functions
   trap 'finish_result $?' ERR
   trap 'finish_result 130' INT TERM HUP
+  if [ -n "$DOWNTIME_TIMING" ]; then
+    phase_end
+    DOWNTIME_TIMING=""
+    report_downtime_phases
+  fi
   [ -z "$PLIST_STAGE" ] || rm -rf -- "$PLIST_STAGE" || true
   # A build that did not get past the pre-stop check is removed; a checked one is kept.
   if [ -n "$BUILD_DIR" ] && [ -z "$BUILT" ]; then discard "$BUILD_DIR" || true; fi
@@ -1681,7 +1749,10 @@ deploy() {
     die "smoke preflight declined while the old release is still running. See $smoke_out/result.json" 4
   fi
   local down_at boot previous_contract="" resign_capture=""
-  down_at=$(date +%s); boot=$(worker_boot)
+  down_at=$(date +%s)
+  DOWNTIME_TIMING=1
+  phase_start saveRecovery
+  boot=$(worker_boot)
   if [ "$resign" = 1 ]; then
     previous_contract=$(contract_row) || die "cannot read the pre-stop journal contract"
   fi
@@ -1691,27 +1762,40 @@ deploy() {
       sync_resign_recovery_state && matches_resign_contract_row ||
       die "could not prove the pre-stop journal contract"
   fi
+  phase_end
   say "stopping web and worker"
   stop_both release || die "services did not stop"
+  phase_start postStopDiagnostics
   report_after_stop "$boot"
+  phase_end
   if [ "$resign" = 1 ]; then
     # Keep logins from loading the old launch agents during an interrupted seal switch.
     park_plists || die "could not park stopped launch agents"
+    phase_start snapshot
     pre_migrate_snapshot "$(basename "$rel")" "$pending" 1
+    phase_end
     inflight_phase resigning
     sync_resign_recovery_state && matches_resign_contract_row ||
       die "the journal contract row changed during stop"
     say "replacing retained Person VM seals and running the stopped native check"
+    phase_start stoppedNativeVerification
     resign_capture=$(run_managed_resign apply) || die "$resign_capture" 4
+    phase_end
     record_managed_resign_handoff "$resign_capture" "$cur_active" "$smoke_out" &&
       sync_resign_recovery_state || die "could not save the stopped resign and smoke evidence"
   else
+    phase_start stoppedNativeVerification
     why=$(check_stopped_native "$rel" "$sha" "$art") || die "$why" 4
+    phase_end
+    phase_start snapshot
     pre_migrate_snapshot "$(basename "$rel")" "$pending" "$snap"
+    phase_end
   fi
   inflight_phase migrating
   say "db:prepare (migrate, sync platform content, verify)"
+  phase_start dbPrepare
   ( cd "$rel" && "$BIN/with-env" worker env PATH="$node_bin:$SYSTEM_PATH" "$node_bin/pnpm" db:prepare ) >> "$BLOG" 2>&1 || die "db:prepare failed; see $BLOG"
+  phase_end
   inflight_phase switching
   local start_args=("$sha")
   if [ "$resign" = 1 ]; then
@@ -1723,9 +1807,13 @@ deploy() {
       die "could not sync the journal activation phase"
     start_args+=("" pinned-node)
   fi
+  phase_start activatePlists
   activate_plists
+  phase_end
   start_both_on "${start_args[@]}" || die "${sha:0:8} did not become healthy"
   local downtime=$(( $(date +%s) - down_at ))
+  DOWNTIME_TIMING=""
+  report_downtime_phases
   if [ "$resign" = 1 ]; then
     local candidate_process boot smoke_rc=0
     MANAGED_BOOT_UNCONFIRMED=1

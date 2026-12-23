@@ -252,10 +252,11 @@ export function isSmokeDeliveryDownload(response, base, selection, objectId) {
 
 const docxMediaType =
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const maxDocxBytes = 32 * 1024 * 1024;
 
 export async function verifySmokeDocx(page, bytes) {
   if (
-    bytes.length > 32 * 1024 * 1024 ||
+    bytes.length > maxDocxBytes ||
     !bytes.subarray(0, 4).equals(Buffer.from('504b0304', 'hex'))
   )
     throw Error('office_docx_not_zip');
@@ -358,6 +359,41 @@ export async function verifySmokeDocx(page, bytes) {
   return { sizeBytes: bytes.length };
 }
 
+// Chromium sends the Secure session cookie on its HTTP loopback exception.
+// Use the current page's origin and cookie policy for both Office requests.
+async function fetchOfficeResponse(page, url, origin, format) {
+  if (url.origin !== origin) throw Error('office_docx_origin_mismatch');
+  return page.evaluate(
+    async ({ href, origin, format, maxDocxBytes }) => {
+      if (globalThis.location.origin !== origin)
+        throw Error('office_docx_origin_mismatch');
+      const response = await fetch(href, {
+        credentials: 'same-origin',
+        redirect: 'manual',
+        signal: globalThis.AbortSignal.timeout(30_000),
+      });
+      const status = response.status;
+      if (status !== 200) return { status };
+      if (format === 'json') return { status, body: await response.json() };
+      const blob = await response.blob();
+      if (blob.size > maxDocxBytes) throw Error('office_docx_not_zip');
+      const encoded = await new Promise((resolve, reject) => {
+        const reader = new globalThis.FileReader();
+        reader.onerror = () => reject(reader.error);
+        reader.onload = () => resolve(reader.result);
+        reader.readAsDataURL(blob);
+      });
+      return {
+        status,
+        disposition: response.headers.get('content-disposition'),
+        mediaType: response.headers.get('content-type'),
+        base64: encoded.slice(encoded.indexOf(',') + 1),
+      };
+    },
+    { href: url.href, origin, format, maxDocxBytes },
+  );
+}
+
 async function findOfficeDelivery(page, origin, selection, objectId) {
   const url = new URL(
     `/api/v1/d-entry/panels/${selection.employeeInstanceId}/deliverables`,
@@ -366,26 +402,18 @@ async function findOfficeDelivery(page, origin, selection, objectId) {
   for (const [key, value] of Object.entries(selection))
     url.searchParams.set(key, value);
   url.searchParams.set('objectId', objectId);
-  const response = await page.request.get(url.href, {
-    maxRedirects: 0,
-    timeout: 30_000,
-  });
-  try {
-    if (response.status() !== 200)
-      throw Error(`office_docx_catalog_http_${response.status()}`);
-    return (await response.json()).files?.find(
-      (file) =>
-        file.objectId === objectId &&
-        file.origin === 'business-deliverable' &&
-        file.sources?.some(
-          (source) =>
-            source.sessionId === selection.threadId &&
-            source.employeeInstanceId === selection.employeeInstanceId,
-        ),
-    );
-  } finally {
-    await response.dispose();
-  }
+  const { status, body } = await fetchOfficeResponse(page, url, origin, 'json');
+  if (status !== 200) throw Error(`office_docx_catalog_http_${status}`);
+  return body.files?.find(
+    (file) =>
+      file.objectId === objectId &&
+      file.origin === 'business-deliverable' &&
+      file.sources?.some(
+        (source) =>
+          source.sessionId === selection.threadId &&
+          source.employeeInstanceId === selection.employeeInstanceId,
+      ),
+  );
 }
 
 async function verifyOfficeDelivery(page, file, bytes) {
@@ -460,36 +488,26 @@ export async function downloadSmokeDocx(
     const nameHint = url.searchParams.get('name');
     if (nameHint !== null)
       local.search = '?name=' + encodeURIComponent(nameHint);
-    const response = await page.request.get(local.href, {
-      maxRedirects: 0,
-      timeout: 30_000,
-    });
-    try {
-      if (response.status() !== 200)
-        throw Error(`office_docx_download_http_${response.status()}`);
-      const headers = response.headers();
-      const name = /filename\*=UTF-8''([^;]+)/iu.exec(
-        headers['content-disposition'] ?? '',
-      );
-      const fileName = name ? decodeURIComponent(name[1]) : hintedName;
-      if (
-        !/\.docx$/iu.test(fileName) &&
-        headers['content-type']?.split(';')[0] !== docxMediaType
-      )
-        continue;
-      return {
-        source: 'reply-link',
-        fileName,
-        runId: delivery.runId,
-        ...(await verifyOfficeDelivery(
-          page,
-          delivery.file,
-          await response.body(),
-        )),
-      };
-    } finally {
-      await response.dispose();
-    }
+    const download = await fetchOfficeResponse(page, local, origin, 'bytes');
+    if (download.status !== 200)
+      throw Error(`office_docx_download_http_${download.status}`);
+    const name = /filename\*=UTF-8''([^;]+)/iu.exec(download.disposition ?? '');
+    const fileName = name ? decodeURIComponent(name[1]) : hintedName;
+    if (
+      !/\.docx$/iu.test(fileName) &&
+      download.mediaType?.split(';')[0] !== docxMediaType
+    )
+      continue;
+    return {
+      source: 'reply-link',
+      fileName,
+      runId: delivery.runId,
+      ...(await verifyOfficeDelivery(
+        page,
+        delivery.file,
+        Buffer.from(download.base64, 'base64'),
+      )),
+    };
   }
   const fileName = observed.files.find((name) => /\.docx$/iu.test(name));
   if (!fileName) throw Error('office_docx_delivery_missing');

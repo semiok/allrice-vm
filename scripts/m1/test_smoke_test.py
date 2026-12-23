@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(HERE, 'smoke-test')) as f:
@@ -69,7 +70,7 @@ esac
                               env=env, capture_output=True, text=True, timeout=60)
 
     @unittest.skipUnless(shutil.which('node'), 'node is not installed')
-    def test_node_proof_queries_only_accept_document_on_the_office_claim_path(self):
+    def test_office_proof_query_and_authenticated_loopback_download(self):
         stub = os.path.join(self.tmp, 'bin/psql')
         with open(stub, 'w') as file:
             file.write("""#!/bin/sh
@@ -96,6 +97,81 @@ esac
         self.assertEqual(json.loads(result.stdout), [
             {'objects': [{'id': 'exported-document'}]}, {'objects': []},
         ])
+
+        with self.subTest('Secure session on HTTP loopback'):
+            self.check_office_loopback()
+
+    def check_office_loopback(self):
+        document = os.path.join(self.tmp, 'delivery.docx')
+        with zipfile.ZipFile(document, 'w') as archive:
+            for name in ('[Content_Types].xml', '_rels/.rels', 'word/document.xml'):
+                archive.writestr(name, '<fixture/>')
+        result = subprocess.run(
+            ['node', '--input-type=module', '-e', """
+              import assert from 'node:assert/strict';
+              import { createHash } from 'node:crypto';
+              import { readFileSync } from 'node:fs';
+              const { downloadSmokeDocx } = await import(process.argv[1]);
+              const bytes = readFileSync(process.argv[2]);
+              const origin = 'http://127.0.0.1:3311';
+              const publicOrigin = 'https://allricevm.bplabs.xyz';
+              const objectId = 'aaaaaaaa-0000-4000-8000-000000000001';
+              const selection = {employeeInstanceId: 'employee', threadId: 'thread'};
+              const download = `/api/v1/files/${objectId}/download`;
+              const catalog = '/api/v1/d-entry/panels/employee/deliverables';
+              const file = {objectId, origin: 'business-deliverable', sizeBytes: bytes.length,
+                checksum: 'sha256:' + createHash('sha256').update(bytes).digest('hex'),
+                sources: [{sessionId: selection.threadId, employeeInstanceId: selection.employeeInstanceId}]};
+              const observed = {turn: 1, nativeSessionId: 'native', files: [],
+                fileLinks: [{href: publicOrigin + download + '?name=delivery.docx', text: 'Word'}]};
+              const proof = {threadId: selection.threadId, nativeSessionId: 'native', turn: 1,
+                taskId: 'task', requestId: 'request', objects: [{...file, id: objectId, runId: 'run'}]};
+              const secureCookie = 'allrice_session=fixture; Secure; HttpOnly';
+              const requests = [];
+              globalThis.location = {origin};
+              globalThis.FileReader = class {
+                async readAsDataURL(blob) {
+                  const buffer = Buffer.from(await blob.arrayBuffer());
+                  this.result = 'data:application/octet-stream;base64,' + buffer.toString('base64');
+                  this.onload();
+                }
+              };
+              let redirectedPath;
+              let sessionActive = true;
+              globalThis.fetch = async (href, options) => {
+                const {origin: target, hostname, pathname} = new URL(href);
+                requests.push(pathname);
+                assert.equal(target, origin);
+                assert.equal(options.redirect, 'manual');
+                const cookie = sessionActive && options.credentials === 'same-origin' && hostname === '127.0.0.1'
+                  ? secureCookie.split(';')[0] : '';
+                if (cookie !== 'allrice_session=fixture') return new Response('', {status: 401});
+                if (pathname === redirectedPath) return {status: 0};
+                if (pathname === catalog) return Response.json({files: [file]});
+                assert.equal(pathname, download);
+                return new Response(bytes, {headers: {'content-disposition': "attachment; filename*=UTF-8''delivery.docx"}});
+              };
+              const page = {
+                request: {get: async () => { throw Error('Node transport drops the Secure cookie'); }},
+                evaluate: async (fn, input) => input.document ? true : await fn(input),
+              };
+              const run = () => downloadSmokeDocx(page, null, origin, selection, observed, {publicOrigin, proof});
+              assert.deepEqual(await run(), {source: 'reply-link', fileName: 'delivery.docx', runId: 'run', sizeBytes: bytes.length});
+              assert.deepEqual(requests, [catalog, download]);
+              redirectedPath = catalog;
+              await assert.rejects(run, /office_docx_catalog_http_0/);
+              redirectedPath = download;
+              await assert.rejects(run, /office_docx_download_http_0/);
+              globalThis.location = {origin: publicOrigin};
+              await assert.rejects(run, /office_docx_origin_mismatch/);
+              globalThis.location = {origin};
+              sessionActive = false;
+              await assert.rejects(run, /office_docx_catalog_http_401/);
+              assert.deepEqual(requests, [catalog, download, catalog, catalog, download, catalog]);
+            """, os.path.join(HERE, 'smoke-reply.mjs'), document],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def write_result(self, name, entries, stamp='2026-12-21T00:00:00Z', account='smoke', **extra):
         directory = os.path.join(self.tmp, 'smoke', name)

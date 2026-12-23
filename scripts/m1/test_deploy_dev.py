@@ -326,13 +326,17 @@ class DeployDevMigrations(unittest.TestCase):
                   sleep() { :; }
                   mkdir -p "$STATE"
                   rm -f "$STATE/fixture-wake"
+                  downtime_clock() { echo 42; }
+                  [ "$MODE" != success ] || DOWNTIME_TIMING=1
                   stop_both release
+                  echo "$DOWNTIME_PHASE_MS"
                 """, FILES, MODE=mode)
                 lines = p.stdout.splitlines()
                 if mode == 'success':
                     self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
                     self.assertEqual(lines[:3], ['stop-web', 'claim', 'bootout'])
                     self.assertIn('Person VM drain consumed:', p.stdout)
+                    self.assertEqual(lines[-1], 'stopWeb=0 drainWorker=0 claimAndJoinWorker=0')
                     self.assertIn('stop-web', p.stdout)
                 else:
                     self.assertNotEqual(p.returncode, 0)
@@ -1213,6 +1217,81 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
         self.assertIn('changed-native-contents', p.stderr)
         with open(trace) as f:
             self.assertEqual(f.read().splitlines(), ['pre-stop', 'lock', 'stop', 'stopped'])
+        with open(os.path.join(self.home, 'allrice40-dev/qa/deploys.jsonl')) as f:
+            failed = json.loads(f.readlines()[-1])
+        self.assertEqual((failed['kind'], failed['phase'], failed['restored']), ('failed', 'stopping', 'untouched'))
+        self.assertEqual(set(failed['downtimePhaseMs']), {'saveRecovery', 'postStopDiagnostics', 'stoppedNativeVerification'})
+        self.assertNotIn('downtimeSeconds', failed)
+
+    def test_after_stop_totals_share_one_connection_even_if_a_statement_fails(self):
+        calls = os.path.join(self.tmp, 'psql-calls')
+        write(os.path.join(self.stubs, 'psql'), """#!/bin/sh
+printf '%s\n' "$@" >> "$CALLS"
+case "$*" in
+  *allrice_dsh_runtime_close_observations*)
+    if [ -n "$FAIL_OPEN" ]; then echo 'ERROR: open count unavailable' >&2
+    else echo 'open 2'; fi ;;
+esac
+echo 'live 7'
+""", 0o755)
+        for boot, failed, owned in [('boot', '', '2'), ('boot', '1', '?'), ('', '', '?')]:
+            with self.subTest(boot=boot, failed=failed):
+                write(calls, '')
+                p = self.run_dd('report_after_stop "$BOOT"', FILES, CALLS=calls, BOOT=boot, FAIL_OPEN=failed)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn(f'{owned} runtimes owned without process_closed; 7 live rows', p.stdout)
+                self.assertEqual('open count unavailable' in p.stdout, bool(failed))
+                with open(calls) as stream:
+                    args = stream.read().splitlines()
+                self.assertEqual(args.count('-X'), 1)
+                self.assertEqual(args.count('-c'), 2 if boot else 1)
+                self.assertIn('ON_ERROR_STOP=off', args)
+
+    def test_term_during_web_stop_and_timing_keeps_legacy_recovery_files(self):
+        stubs, smoke = self.successful_deploy_stubs()
+        stubs += """
+          stop_job() {
+            [ "$1" = "$WEB_LABEL" ] || return 0
+            touch "$STATE/web-stopped"
+            if [ "$WHEN" = stop-job ]; then kill -TERM "$$"; fi
+          }
+          downtime_clock() {
+            if [ "$WHEN" = timing ] && [ -f "$STATE/web-stopped" ]; then kill -TERM "$$"; fi
+            echo 42
+          }
+          restore() { return 1; }
+        """
+        for when, restored in [('stop-job', 'unconfirmed'), ('timing', 'no')]:
+            with self.subTest(when=when):
+                p = self.run_dd(stubs + 'deploy --skip-smoke', FILES + ARCHIVED, CONTRACT='row:1',
+                                CANDIDATE=self.release(sha='b' * 40), SMOKE=smoke,
+                                ART='sha256:' + 'b' * 64, WHEN=when)
+                self.assertEqual(p.returncode, 130, p.stdout + p.stderr)
+                state = os.path.join(self.home, 'allrice40-dev/qa')
+                with open(os.path.join(state, 'deploys.jsonl')) as f:
+                    failed = json.loads(f.readlines()[-1])
+                self.assertEqual((failed['phase'], failed['restored']), ('stopping', restored))
+                self.assertTrue(os.path.isfile(os.path.join(state, 'deploy-inflight/web.plist')))
+                shutil.rmtree(os.path.join(state, 'deploy-inflight'))
+                os.unlink(os.path.join(state, 'web-stopped'))
+                self.remove_deploy_build()
+
+    def test_unavailable_clock_or_timing_log_is_best_effort(self):
+        p = self.run_dd("""
+          DOWNTIME_TIMING=1
+          downtime_clock() { return 17; }
+          phase_start snapshot
+          phase_end
+          test -z "$DOWNTIME_PHASE_MS"
+          downtime_clock() { echo 0; }
+          phase_start dbPrepare
+          phase_end
+          BLOG="$STATE/no-such-directory/deploy.log"
+          report_downtime_phases
+          test "$DOWNTIME_PHASE_MS" = dbPrepare=0
+        """, FILES)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stderr, '')
 
     def test_managed_vm_switch_keeps_recovery_through_start_and_smoke(self):
         config = os.path.join(self.home, 'allrice40-dev/config/person-vm-host.json')
@@ -2201,6 +2280,12 @@ if (process.platform !== 'darwin')
                 self.assertEqual([r['kind'] for r in records[-2:]], ['deploy', 'smoke'])
                 self.assertEqual(records[-1]['result'], 'PASSED')
                 self.assertEqual(records[-2]['toSha'], 'b' * 40)
+                self.assertRegex(records[-2]['downtimeSeconds'], r'^\d+$')
+                phases = records[-2]['downtimePhaseMs']
+                self.assertEqual(set(phases), {'saveRecovery', 'stopWeb', 'claimAndJoinWorker',
+                                              'postStopDiagnostics', 'stoppedNativeVerification', 'snapshot', 'dbPrepare',
+                                              'activatePlists', 'workerReady', 'webReady'})
+                self.assertTrue(all(type(ms) is int and ms >= 0 for ms in phases.values()))
                 self.assertFalse(os.path.exists(os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight')))
                 self.assertFalse(os.path.exists(os.path.join(self.home, 'allrice40-dev/qa/deploy-disabled')))
                 if forward:
@@ -2209,9 +2294,13 @@ if (process.platform !== 'darwin')
                 else:
                     with open(os.path.join(self.home, 'allrice40-dev/qa/.previous-release')) as f:
                         self.assertEqual(f.read().splitlines(), [records[-2]['fromRelease'], records[-2]['toRelease']])
-                log_path = os.path.join(self.home, 'allrice40-dev/qa/deploy-logs')
-                with open(os.path.join(log_path, os.listdir(log_path)[0])) as f:
-                    self.assertIn('DB_PREPARE:db:prepare', f.read())
+                log_path = os.path.join(self.home, 'allrice40-dev/qa/deploy-logs',
+                                        os.path.basename(records[-2]['toRelease']) + '.log')
+                with open(log_path) as f:
+                    log = f.read()
+                self.assertIn('DB_PREPARE:db:prepare', log)
+                for phase, ms in phases.items():
+                    self.assertIn(f'{phase}={ms}', log)
                 self.remove_deploy_build()
 
     def test_with_env_does_not_pass_retired_settings_from_any_source(self):
