@@ -108,7 +108,6 @@ import { LocalStorageAdapter } from '@allrice/storage';
 import { Document, Packer, Paragraph } from 'docx';
 import { unzipSync } from 'fflate';
 import { chromium } from 'playwright-core';
-import type { TransactionSql } from 'postgres';
 import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
@@ -2353,7 +2352,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             browser?: BrowserDriverFactory;
           } = {},
         ) => {
-          const transactionWork = (transaction: TransactionSql) =>
+          const transactionWork = (
+            transaction: Parameters<typeof assertDEntryAccountHostWriter>[0],
+          ) =>
             prepareDEntryVocationalBackend(
               {
                 ...attempt,
