@@ -159,6 +159,7 @@ function readAccountDelivery(delivered) {
     (frames === undefined
       ? typeof frame !== 'string' || streamId !== undefined
       : frame !== undefined ||
+        streamId === accountMuxSeatStream ||
         (streamId !== undefined && !isAccountStreamId(streamId)) ||
         !Array.isArray(frames) ||
         !frames.length ||
@@ -1186,6 +1187,17 @@ export function createDEntryNativeGateway({
                 owner: proof.owner,
               };
             }
+            function assertPublicationIdentity(proof, required = false) {
+              if (
+                publicationIdentity
+                  ? proof.personId !== publicationIdentity.personId ||
+                    proof.loginSessionId !==
+                      publicationIdentity.loginSessionId ||
+                    !isDeepStrictEqual(proof.owner, publicationIdentity.owner)
+                  : required
+              )
+                throw Error('D_ENTRY_PUBLICATION_SCOPE');
+            }
             const cancelStream = (streamId) => {
               if (worker.readyState === WebSocket.OPEN)
                 worker.send(
@@ -1348,11 +1360,18 @@ export function createDEntryNativeGateway({
               const accountProof = { ...proof, sources: [] };
               delete accountProof.delegation;
               delete accountProof.delegationTeam;
-              const current = () =>
-                !retirement ||
-                (!retirement.cancelled &&
-                  retiredAccessStreams.get(streamId) === retirement &&
-                  !sharedStreams.has(streamId));
+              const discardTerminal = () => {
+                if (
+                  !retirement ||
+                  (!retirement.cancelled &&
+                    retiredAccessStreams.get(streamId) === retirement &&
+                    !sharedStreams.has(streamId))
+                )
+                  return false;
+                if (!cancelWorker)
+                  assertPublicationIdentity(accountProof, true);
+                return true;
+              };
               let sent;
               let skipped = false;
               await publishSocket(
@@ -1364,7 +1383,7 @@ export function createDEntryNativeGateway({
                     accountCloseCode !== 1000
                   )
                     throw Error('D_ENTRY_PUBLICATION_CLOSED');
-                  if (!current()) {
+                  if (discardTerminal()) {
                     skipped = true;
                     return;
                   }
@@ -1378,10 +1397,10 @@ export function createDEntryNativeGateway({
                 // PG can fail during settlement after a skipped handoff.
                 if (
                   sent !== undefined ||
-                  current() ||
                   accountAccessFailureCloseCode(error) ||
                   (!skipped &&
-                    !(error instanceof DEntryAccountPublicationUnavailable))
+                    !(error instanceof DEntryAccountPublicationUnavailable)) ||
+                  !discardTerminal()
                 )
                   throw error;
               });
@@ -1469,15 +1488,7 @@ export function createDEntryNativeGateway({
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
                 const values = readAccountDelivery(delivered);
-                if (
-                  access &&
-                  publicationIdentity &&
-                  (proof.personId !== publicationIdentity.personId ||
-                    proof.loginSessionId !==
-                      publicationIdentity.loginSessionId ||
-                    !isDeepStrictEqual(proof.owner, publicationIdentity.owner))
-                )
-                  throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                if (access) assertPublicationIdentity(proof);
                 const accessDelivery =
                   access &&
                   readAccountAccessDelivery(
@@ -1499,22 +1510,33 @@ export function createDEntryNativeGateway({
                     proof.sources.length ||
                     proof.modelDisclosure ||
                     proof.delegation ||
-                    proof.delegationTeam)
+                    proof.delegationTeam ||
+                    proof.navigation ||
+                    proof.renewedAccountId ||
+                    proof.brandMedia)
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
-                const currentAccess = () =>
-                  !access ||
-                  (access.generation &&
-                    !access.waitingForRelease &&
-                    sharedStreams.get(access.streamId) === access.generation &&
-                    !deniedStreams.has(access.streamId));
+                const discardAccessDelivery = () => {
+                  if (
+                    !access ||
+                    (access.generation &&
+                      !access.waitingForRelease &&
+                      sharedStreams.get(access.streamId) ===
+                        access.generation &&
+                      !deniedStreams.has(access.streamId))
+                  )
+                    return false;
+                  if (accessDelivery.terminal)
+                    assertPublicationIdentity(proof, true);
+                  return true;
+                };
                 if (access) {
                   const state = access.waitingForRelease
                     ? access.retired?.state
                     : (access.generation?.accessState ?? access.retired?.state);
                   if (!state || state.released)
                     throw Error('D_ENTRY_PUBLICATION_SCOPE');
-                  const current = currentAccess();
+                  const current = !discardAccessDelivery();
                   if (accessDelivery.kind === 'opening') {
                     if (current && state.baselineReceived)
                       throw Error('D_ENTRY_PUBLICATION_SCOPE');
@@ -1526,11 +1548,7 @@ export function createDEntryNativeGateway({
                       : state.baselineReceived)
                   )
                     throw Error('D_ENTRY_PUBLICATION_SCOPE');
-                  if (!current) {
-                    if (accessDelivery.terminal && !publicationIdentity)
-                      throw Error('D_ENTRY_PUBLICATION_SCOPE');
-                    continue;
-                  }
+                  if (!current) continue;
                 }
                 if (terminal) {
                   frameLog.streamId = terminal.streamId;
@@ -1672,7 +1690,7 @@ export function createDEntryNativeGateway({
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
                 const enqueue = (modelVisibility) => {
-                  if (!currentAccess()) return;
+                  if (discardAccessDelivery()) return;
                   publicationSignal.throwIfAborted();
                   if (
                     peer.readyState !== WebSocket.OPEN ||
@@ -1686,6 +1704,8 @@ export function createDEntryNativeGateway({
                   const reopening =
                     releasing && sharedStreams.get(control.streamId);
                   if (releasing) {
+                    if (reopening?.accessState && !reopening.reopening)
+                      throw Error('D_ENTRY_PUBLICATION_SCOPE');
                     const retired = retiredAccessStreams.get(control.streamId);
                     if (retired) {
                       retired.state.released = true;
@@ -1761,7 +1781,7 @@ export function createDEntryNativeGateway({
                     );
                 } catch (error) {
                   if (accountAccessFailureCloseCode(error)) throw error;
-                  if (sent === undefined && !currentAccess()) continue;
+                  if (sent === undefined && discardAccessDelivery()) continue;
                   const sourceLost =
                     error instanceof DEntryAccountPublicationSourceDenied ||
                     error instanceof DEntryA2WriteFrozenError;
@@ -1834,7 +1854,7 @@ export function createDEntryNativeGateway({
                       send,
                     );
                   }
-                  if (!currentAccess()) continue;
+                  if (discardAccessDelivery()) continue;
                   if (shared?.endpoint === '$events' && shared.opened) {
                     // The event consumer lives as long as the carrier.
                     continue;
@@ -1877,7 +1897,7 @@ export function createDEntryNativeGateway({
                   );
                   continue;
                 }
-                if (sent === undefined && !currentAccess()) continue;
+                if (sent === undefined && discardAccessDelivery()) continue;
                 frameLog.phase = 'browser-send';
                 await sent;
                 if (

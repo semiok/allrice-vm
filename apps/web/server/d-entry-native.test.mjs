@@ -2153,6 +2153,42 @@ it.each([
   },
 );
 
+it.each([
+  [
+    'protected',
+    { type: 'follow-publication-terminal', frame: unavailableAccessTerminal },
+  ],
+  ['ordinary', { frame: unavailableAccessTerminal }],
+])(
+  'checks identity when the first %s terminal is cancelled during PG publication',
+  async (_kind, terminal) => {
+    const f = await openAccountMuxFixture();
+    await f.openAccess();
+    const entered = deferred();
+    const release = deferred();
+    f.publishAccount.mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+      throw Object.assign(Error('fixture row lock'), { code: '55P03' });
+    });
+    const alive = '{"type":"item","streamId":"sibling","value":"alive"}';
+    const sibling = once(f.browser, 'message').then(([raw]) => raw.toString());
+    const closed = once(f.browser, 'close').then(([code]) => code);
+    try {
+      f.send(terminal);
+      await entered.promise;
+      await f.sendUplink({ type: 'cancel', streamId: 'access' });
+      f.send({ frame: f.baseline });
+      f.send({ streamId: 'sibling', frames: [alive] });
+      release.resolve();
+      expect(await Promise.race([closed, sibling])).toBe(1011);
+      expect(f.publishAccount).toHaveBeenCalledOnce();
+    } finally {
+      release.resolve();
+    }
+  },
+);
+
 it('publishes the first seat announcement before the protected terminal and release on an open carrier', async () => {
   const f = await openProductionAccountMuxFixture();
   const entered = deferred();
@@ -2797,6 +2833,43 @@ it.each([
     expect(f.publishAccount).toHaveBeenCalledOnce();
   },
 );
+
+it.each(['active access', 'batched receipt'])(
+  'rejects a release for %s before browser handoff',
+  async (kind) => {
+    const f = await openAccountMuxFixture();
+    const seats = once(f.browser, 'message');
+    f.send(seatFrame({ type: 'mux-seats', limit: accountMuxStreamLimit }));
+    await seats;
+    await f.openAccessWithBaseline();
+    const receipt = seatFrame({ type: 'stream-released', streamId: 'access' });
+    const message = once(f.browser, 'message').then(([raw]) => raw.toString());
+    const closed = once(f.browser, 'close').then(([code]) => code);
+    if (kind === 'batched receipt') {
+      await f.sendUplink({ type: 'cancel', streamId: 'access' });
+      f.send({ streamId: accountMuxSeatStream, frames: [receipt.frame] });
+    } else f.send(receipt);
+    expect(await Promise.race([closed, message])).toBe(1011);
+  },
+);
+
+it('rejects incompatible proof on a retired protected access terminal', async () => {
+  const f = await openAccountMuxFixture();
+  await f.openAccessWithBaseline();
+  await f.sendUplink({ type: 'cancel', streamId: 'access' });
+  const alive = '{"type":"item","streamId":"sibling","value":"alive"}';
+  const sibling = once(f.browser, 'message').then(([raw]) => raw.toString());
+  const closed = once(f.browser, 'close').then(([code]) => code);
+  f.send({
+    type: 'follow-publication-terminal',
+    frame: unavailableAccessTerminal,
+    proof: { ...f.makeProof(), renewedAccountId: randomUUID() },
+  });
+  f.send({ frame: f.baseline });
+  f.send({ streamId: 'sibling', frames: [alive] });
+  expect(await Promise.race([closed, sibling])).toBe(1011);
+  expect(f.publishAccount).toHaveBeenCalledOnce();
+});
 
 it('reuses a released access stream ID for terminal attach', async () => {
   const f = await openAccountMuxFixture();
