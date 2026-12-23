@@ -79,14 +79,15 @@ function requeuedPrompt() {
     parentNativeSessionId: null,
     receipts: [queue, fence],
   };
+  const inbox = {
+    type: 'agent/inbox/spliced',
+    seq: SessionSeq(0),
+    time: 0,
+    data: { target: 'next-turn', start: 0, inserted: [message] },
+  } satisfies SessionEvent;
   function journal(adopted: UserMessage): SessionEvent[] {
     return [
-      {
-        type: 'agent/inbox/spliced',
-        seq: SessionSeq(0),
-        time: 0,
-        data: { target: 'next-turn', start: 0, inserted: [message] },
-      },
+      inbox,
       {
         type: 'user/message',
         seq: SessionSeq(1),
@@ -97,7 +98,7 @@ function requeuedPrompt() {
     ];
   }
   const altered = { ...message, source: promptSource(randomUUID()) };
-  return { session, queue, fence, message, journal, altered };
+  return { session, queue, fence, message, journal, altered, inbox };
 }
 
 it('checks the original and native identities of a requeued prompt while verifying release receipts', () => {
@@ -220,6 +221,90 @@ it.each(['prompt', 'schedule'])(
   },
 );
 
+it.each(['queue', 'steer'])(
+  'rejects a %s receipt that claims a Goal round message',
+  (kind) => {
+    const { session, queue } = requeuedPrompt();
+    const goalId = GoalId(randomUUID());
+    const executionId = randomUUID();
+    const message = createUserMessage({
+      content: [{ type: 'text', text: 'Second Goal round' }],
+      source: { kind: 'goal', goalId, revision: 1, round: 2 },
+    });
+    const goal = {
+      kind: 'goal',
+      owner: queue.owner,
+      executionId,
+      round: {
+        goalId,
+        revision: 1,
+        round: 2,
+        scope: {
+          host: {
+            organizationId: session.organizationId,
+            personId: session.personId,
+            vmId: session.vmId,
+            instanceId: randomUUID(),
+            leaseEpoch: 1,
+            generation: randomUUID(),
+          },
+          nativeSessionId: session.nativeSessionId,
+          employeeInstanceId: session.employeeInstanceId,
+          loginSessionId: randomUUID(),
+          executionId,
+          attemptId: randomUUID(),
+        },
+        messageId: message.id,
+        cursor: 1,
+        nativeTurn: 2,
+        nativeTurnStartSequence: 0,
+        receiptId: randomUUID(),
+        runId: randomUUID(),
+      },
+    };
+    const events: SessionEvent[] = [
+      {
+        type: 'turn/start',
+        seq: SessionSeq(0),
+        time: 0,
+        data: { turn: 2 },
+      },
+      {
+        type: 'user/message',
+        seq: SessionSeq(1),
+        time: 1,
+        data: message,
+        surfaceOp: 'append',
+      },
+    ];
+    const claimed = {
+      ...queue,
+      kind,
+      id: message.id,
+      cursor: 1,
+      queueState: 'succeeded',
+      recoveryPending: false,
+      steeredInto: null,
+      admittedSteers: [],
+      targetMessageId: null,
+    };
+    expect(() =>
+      checkNativeReceipts(
+        { ...session, receipts: [goal] },
+        events,
+        SessionLogOffset(0),
+      ),
+    ).not.toThrow();
+    expect(() =>
+      checkNativeReceipts(
+        { ...session, receipts: [claimed, goal] },
+        events,
+        SessionLogOffset(0),
+      ),
+    ).toThrow('native_history_receipt_conflict');
+  },
+);
+
 it.each([
   'queued',
   'reserved',
@@ -285,12 +370,16 @@ it('requires the original native proof when PG has no committed acceptance', () 
 });
 
 it('checks a completed steer against PG and keeps its native proof while the target can recover', () => {
-  const { session, queue, journal, message } = requeuedPrompt();
+  const { session, queue, journal, message, inbox } = requeuedPrompt();
   const target = { ...queue, queueState: 'succeeded', recoveryPending: false };
   const taskId = randomUUID();
   const requestId = randomUUID();
   const scopeId = randomUUID();
-  const id = randomUUID();
+  const steered = createUserMessage({
+    content: [{ type: 'text', text: 'Steered input' }],
+    source: { kind: 'user', rpcId: requestId },
+  });
+  const id = steered.id;
   const cursor = 2;
   const steer = {
     kind: 'steer',
@@ -310,12 +399,8 @@ it('checks a completed steer against PG and keeps its native proof while the tar
       { taskId, requestId, scopeId, loginSessionId: randomUUID() },
     ],
   };
-  const check = (receipts: unknown[]) =>
-    checkNativeReceipts(
-      { ...session, receipts },
-      journal(message),
-      SessionLogOffset(0),
-    );
+  const check = (receipts: unknown[], events = journal(message)) =>
+    checkNativeReceipts({ ...session, receipts }, events, SessionLogOffset(0));
   expect(() => check([target, steer])).not.toThrow();
   expect(() => check([target, { ...steer, admittedSteers: [] }])).toThrow(
     'native_history_steer_receipt',
@@ -329,38 +414,83 @@ it('checks a completed steer against PG and keeps its native proof while the tar
   expect(() => check([{ ...target, recoveryPending: true }, steer])).toThrow(
     'native_history_steer_receipt',
   );
+  const steerInbox: SessionEvent = {
+    ...inbox,
+    seq: SessionSeq(1),
+    data: { target: 'next-step', start: 0, inserted: [steered] },
+  };
+  const failed = { ...target, queueState: 'failed' };
+  expect(() => check([failed, steer], [inbox, steerInbox])).not.toThrow();
+  expect(() => check([failed, steer], [inbox])).toThrow(
+    'native_history_own_message',
+  );
+  expect(() => check([target, steer], [inbox, steerInbox])).toThrow(
+    'native_history_own_message',
+  );
 });
 
-it('rejects a completed receipt if the readable journal has no own dialogue', () => {
-  const { session, queue, journal, message } = requeuedPrompt();
-  const terminal = {
-    ...session,
-    receipts: [{ ...queue, queueState: 'succeeded', recoveryPending: false }],
-  };
-  const title: SessionEvent = {
-    type: 'session/title',
-    seq: SessionSeq(0),
-    time: 0,
-    data: {
-      title: 'Restored title',
-      source: { kind: 'user' },
-      messageSeqs: [],
-    },
-  };
-  const incompleteJournals = [
-    { events: [], inheritedEventCount: 0 },
-    { events: journal(message), inheritedEventCount: 2 },
-    { events: [title], inheritedEventCount: 0 },
-  ];
-  for (const { events, inheritedEventCount } of incompleteJournals) {
-    expect(() =>
-      checkNativeReceipts(
-        terminal,
-        events,
-        SessionLogOffset(inheritedEventCount),
-      ),
-    ).toThrow('native_history_own_message');
-  }
+it.each(['succeeded', 'failed', 'cancelled'])(
+  'requires own dialogue or a matching pre-turn acceptance for a %s receipt',
+  (queueState) => {
+    const { session, queue, fence, journal, message, inbox } = requeuedPrompt();
+    const terminal = {
+      ...session,
+      receipts: [{ ...queue, queueState, recoveryPending: false }, fence],
+    };
+    const title: SessionEvent = {
+      type: 'session/title',
+      seq: SessionSeq(0),
+      time: 0,
+      data: {
+        title: 'Restored title',
+        source: { kind: 'user' },
+        messageSeqs: [],
+      },
+    };
+    const advisory: SessionEvent = {
+      type: 'user/message',
+      seq: SessionSeq(0),
+      time: 0,
+      surfaceOp: 'append',
+      data: createUserMessage({
+        content: [{ type: 'text', text: 'Runtime context' }],
+        source: { kind: 'runtime-context' },
+      }),
+    };
+    const unrelated: SessionEvent = {
+      ...inbox,
+      data: { ...inbox.data, inserted: [advisory.data] },
+    };
+    const incompleteJournals = [
+      { events: [], inheritedEventCount: 0 },
+      { events: journal(message), inheritedEventCount: 2 },
+      { events: [title], inheritedEventCount: 0 },
+      { events: [advisory], inheritedEventCount: 0 },
+      { events: [unrelated], inheritedEventCount: 0 },
+    ];
+    for (const { events, inheritedEventCount } of incompleteJournals) {
+      expect(() =>
+        checkNativeReceipts(
+          terminal,
+          events,
+          SessionLogOffset(inheritedEventCount),
+        ),
+      ).toThrow('native_history_own_message');
+    }
+    const accepted: SessionEvent = {
+      ...inbox,
+      data: { ...inbox.data, inserted: [{ ...advisory.data, id: message.id }] },
+    };
+    const checkAcceptance = () =>
+      checkNativeReceipts(terminal, [accepted], SessionLogOffset(0));
+    if (queueState === 'succeeded')
+      expect(checkAcceptance).toThrow('native_history_own_message');
+    else expect(checkAcceptance).not.toThrow();
+  },
+);
+
+it('accepts an empty journal without PG receipts', () => {
+  const { session } = requeuedPrompt();
   expect(() =>
     checkNativeReceipts({ ...session, receipts: [] }, [], SessionLogOffset(0)),
   ).not.toThrow();

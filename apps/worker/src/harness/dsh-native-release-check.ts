@@ -25,6 +25,7 @@ import type * as NativeSession from '@deepseek-ai/dsh-session';
 import {
   DEntryGoalRoundReceiptSchema,
   DEntryTaskTerminalOutcomeSchema,
+  type DEntryTaskTerminalOutcome,
   DSH_INSTALLED_DISTRIBUTION,
   NATIVE_JOURNAL_CONTRACT,
 } from '@allrice/contracts';
@@ -83,6 +84,7 @@ import {
   isAdmittedSteer,
   matchesNativeRequest,
 } from '../native-web/account-capabilities/native-proof.js';
+import { isNativeTurnAdvisory } from '../native-web/account-capabilities/tool-disclosure.js';
 import {
   checkRetiredDshNativeSettings,
   currentDshNativeControlArtifact,
@@ -175,6 +177,7 @@ const receiptSchema = z.discriminatedUnion('kind', [
   }),
   z.object({
     kind: z.literal('goal'),
+    acceptanceConflict: z.boolean().optional(),
     owner: queueOwner,
     executionId: z.uuid(),
     round: DEntryGoalRoundReceiptSchema,
@@ -220,26 +223,31 @@ export function checkNativeReceipts(
       kind: 'queue' | 'steer';
       id: string;
       cursor: number;
+      outcome: DEntryTaskTerminalOutcome;
       closedGenerations: ReadonlySet<string>;
     }
   >();
   const own = events.slice(inheritedEventCount);
   for (const fact of parsed.data) {
+    if (fact.kind === 'fence') continue;
+    if (fact.acceptanceConflict) throw Error('native_history_receipt_conflict');
     if (fact.kind !== 'goal') {
-      if (fact.kind === 'fence') continue;
-      if (fact.acceptanceConflict)
-        throw Error('native_history_receipt_conflict');
       if (
-        fact.recoveryPending === false &&
-        fact.acceptanceCommitted === true &&
-        fact.acceptanceConflict === false &&
-        DEntryTaskTerminalOutcomeSchema.safeParse(fact.queueState).success &&
-        (fact.kind === 'steer' || fact.checkpointSource === null)
+        fact.recoveryPending !== false ||
+        fact.acceptanceCommitted !== true ||
+        fact.acceptanceConflict !== false ||
+        (fact.kind === 'queue' && fact.checkpointSource !== null)
       )
+        continue;
+      const outcome = DEntryTaskTerminalOutcomeSchema.safeParse(
+        fact.queueState,
+      ).data;
+      if (outcome)
         terminalTasks.set(fact.taskId, {
           kind: fact.kind,
           id: fact.id,
           cursor: fact.cursor,
+          outcome,
           closedGenerations: new Set(fact.closedFenceGenerations),
         });
       continue;
@@ -281,8 +289,11 @@ export function checkNativeReceipts(
   let findAcceptance:
     ReturnType<typeof indexNativeInboxAcceptances> | undefined;
   let hasOwnMessage: boolean | undefined;
+  let ownInboxIds: Set<string> | undefined;
   for (const fact of parsed.data) {
     if (fact.kind === 'goal') continue;
+    if (fact.kind !== 'fence' && goals.has(fact.id))
+      throw Error('native_history_receipt_conflict');
     const checkpoint = fact.kind === 'queue' ? fact.checkpointSource : null;
     const checkpointScope =
       fact.kind === 'queue' &&
@@ -322,6 +333,9 @@ export function checkNativeReceipts(
     const terminal = terminalTasks.get(
       fact.kind === 'fence' ? fact.executionId : fact.taskId,
     );
+    const terminalTarget = steerTarget
+      ? terminalTasks.get(steerTarget)
+      : undefined;
     // An unpaired fence has no queue terminal proof. A committed steer can
     // still be restored while its target is recoverable.
     if (
@@ -332,12 +346,27 @@ export function checkNativeReceipts(
           terminal.closedGenerations.has(fact.hostGeneration) &&
           terminal.id === fact.id &&
           terminal.cursor <= fact.cursor) ||
-        (steerTarget && terminalTasks.get(steerTarget)?.kind === 'queue'))
+        terminalTarget?.kind === 'queue')
     ) {
       hasOwnMessage ??= own.some(
-        ({ type }) => type === 'user/message' || type === 'assistant/message',
+        (event) =>
+          event.type === 'assistant/message' ||
+          (event.type === 'user/message' && !isNativeTurnAdvisory(event.data)),
       );
-      if (!hasOwnMessage) throw Error('native_history_own_message');
+      if (!hasOwnMessage) {
+        const outcome = terminalTarget?.outcome ?? terminal.outcome;
+        if (outcome === 'succeeded') throw Error('native_history_own_message');
+        // A failed or cancelled task can settle before the inbox input becomes a turn.
+        ownInboxIds ??= new Set(
+          own.flatMap((event) =>
+            event.type === 'agent/inbox/spliced'
+              ? event.data.inserted.map(({ id }) => id)
+              : [],
+          ),
+        );
+        if (!ownInboxIds.has(fact.id))
+          throw Error('native_history_own_message');
+      }
       continue;
     }
 

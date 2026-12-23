@@ -9,6 +9,7 @@ import {
   ChatSessionSchema,
   DEntryIdentitySchema,
   DEntrySelectionInputSchema,
+  DEntryTaskTerminalOutcomeSchema,
   dEntryNewSessionTitle,
   type DEntrySessionChangeSchema,
   type DEntrySessionActivitySchema,
@@ -24,6 +25,7 @@ import { DataAccessError } from './data-access-error.ts';
 import type { subscribeDEntryScopedChanges } from './d-entry-authority.ts';
 import { dEntrySessionTitleChannel } from './d-entry-authority-channel.ts';
 import { nativePromptAccepted } from './d-entry-first-prompt.ts';
+import { dispatchReplayedKey } from './d-entry-task-queue/types.ts';
 import {
   assertDEntryBirthGeneration,
   assertDEntryNativeDistribution,
@@ -155,6 +157,10 @@ export async function inspectDEntryNativeSessions(
   // that same message and cursor both before and after the ACK.
   const queueMessage = tx`coalesce(q.native_message_id,q.checkpoint#>>'{source,messageId}')`;
   const queueCursor = tx`coalesce(to_jsonb(q.native_cursor),q.checkpoint#>'{source,cursor}')`;
+  // A verified retry can retire an empty cut and reuse its generation.
+  // Those links prove closure only, independent of the acceptance lineage.
+  const verifiedRetry = tx`q.source in ('prompt','delegation')
+    and q.input->${dispatchReplayedKey}::text='true'::jsonb`;
   // A recovered acceptance can be recorded by a successor Host while the
   // ticket still names the original dispatch. Follow only the committed
   // handoffs of this exact execution, account and native root.
@@ -182,10 +188,23 @@ export async function inspectDEntryNativeSessions(
       select generation,stage from scoped join lineage using (generation)
       where message_id=${queueMessage} and to_jsonb(cursor)>=${queueCursor}
         and superseded_by is null and (q.claim_generation is null or generation=q.claim_generation)
-    ), closed(generation) as (
+    ), retired(generation) as (
       select generation from acceptance where stage='finished'
+      union all
+      select generation from scoped where ${verifiedRetry}
+        and stage='finished' and superseded_by is null and message_id is null and cursor is null
+    ), closing_handoffs as (
+      select predecessor,successor from handoffs
+      union all
+      select p.generation,f.generation from scoped p join scoped f on f.generation=p.superseded_by
+      where ${verifiedRetry} and p.recovery_generation=f.generation
+        and p.recovery in ('requeue','needs-reconciliation')
+        and p.message_id is null and p.cursor is null and p.recovery_cursor is null
+        and f.message_id is not null
+    ), closed(generation) as (
+      select generation from retired
       union
-      select predecessor from handoffs join closed on successor=closed.generation
+      select predecessor from closing_handoffs join closed on successor=closed.generation
     )
     select exists (select 1 from acceptance) as matched,
       exists (select 1 from scoped join lineage using (generation) where message_id is not null) as has_message,
@@ -193,16 +212,17 @@ export async function inspectDEntryNativeSessions(
       exists (select 1 from scoped f where f.stage<>'finished'
         and not exists (select 1 from closed where generation=f.generation)) as recovery_pending
   ) fence on true`;
-  // A cut can still reference the same native message from another receipt.
+  // Recovery references follow message ownership across the account.
   // The exact execution's own fences are classified by the verified lineage.
   const hasRecoveryInventory = hasExecutionFences && hasTaskQueue;
   const recoveryCuts = hasRecoveryInventory
     ? tx`recovery_cuts as (
-      select person_id,organization_id,vm_id,native_session_id,message_id,
+      select person_id,organization_id,message_id,
         bool_or(execution_id is null) as queue_cut,
-        array_agg(distinct execution_id) filter (where execution_id is not null) as fence_executions
+        array_agg(distinct execution_id) filter (where execution_id is not null) as fence_executions,
+        array_agg(distinct generation) filter (where execution_id is not null) as fence_generations
       from (
-        select q.person_id,q.organization_id,q.vm_id,q.native_session_id,cut.message_id,null::uuid as execution_id
+        select q.person_id,q.organization_id,cut.message_id,null::uuid as execution_id,null::uuid as generation
         from allrice_d_entry_task_queue q
         cross join lateral (values
           (q.checkpoint#>>'{source,messageId}'),
@@ -211,19 +231,34 @@ export async function inspectDEntryNativeSessions(
         where (q.checkpoint is not null or (q.state='queued' and q.input ? 'steerAttempt'))
           and cut.message_id is not null
         union all
-        select person_id,organization_id,vm_id,native_session_id,message_id,execution_id
+        select person_id,organization_id,message_id,execution_id,generation
         from allrice_d_entry_account_execution_fences where stage<>'finished' and message_id is not null
+        union all
+        select person_id,organization_id,message_id,null::uuid,null::uuid
+        from goal_rounds where message_id is not null and state not in ${tx(DEntryTaskTerminalOutcomeSchema.options)}
       ) cut
-      group by person_id,organization_id,vm_id,native_session_id,message_id
+      group by person_id,organization_id,message_id
     )`
     : tx``;
   // Native acceptance ownership follows the account-wide schedule admission
   // boundary. A checkpoint reference does not claim the message for its task.
   const receiptFacts = hasTaskQueue
-    ? tx`with conflicting_acceptances as (
-      select person_id,organization_id,native_message_id
+    ? tx`with goal_rounds as (
+      select q.id,q.person_id,q.organization_id,q.vm_id,q.native_session_id,q.state,
+        ${queueOwner} as owner,r.value as round,r.value->>'messageId' as message_id
+      from allrice_d_entry_task_queue q
+      cross join lateral jsonb_array_elements(case
+        when jsonb_typeof(q.input#>'{goal,rounds}')='array' then q.input#>'{goal,rounds}'
+        else jsonb_build_array(q.input#>'{goal,rounds}') end) r(value)
+      where q.input ? 'goal'
+    ), owned_messages as (
+      select id,person_id,organization_id,native_message_id as message_id
       from allrice_d_entry_task_queue where native_message_id is not null
-      group by person_id,organization_id,native_message_id having count(*)>1
+      union
+      select id,person_id,organization_id,message_id from goal_rounds where message_id is not null
+    ), conflicting_acceptances as (
+      select person_id,organization_id,message_id from owned_messages
+      group by person_id,organization_id,message_id having count(*)>1
     ) ${hasRecoveryInventory ? tx`, ${recoveryCuts}` : tx``}`
     : tx``;
   // Only another employee's result can feed the lead's automatic return.
@@ -255,9 +290,13 @@ export async function inspectDEntryNativeSessions(
         ))
     )
   )`;
+  // A generation identifies a unique fence within this person's execution.
+  // The closed set was scoped to the queue row's exact VM and native session.
   const recoveryPending = hasRecoveryInventory
     ? tx`(q.checkpoint is not null or fence.recovery_pending or coalesce(cut.queue_cut,false)
-      or coalesce(cut.fence_executions<>array[q.id],false) or ${pendingTeamReturn})`
+      or coalesce(cut.fence_executions<>array[q.id]
+        or not (cut.fence_generations <@ coalesce(fence.closed_generations,'{}'::uuid[])),false)
+      or ${pendingTeamReturn})`
     : tx`null`;
   const accepted = [
     ...(hasExecutionFences
@@ -279,7 +318,7 @@ export async function inspectDEntryNativeSessions(
           'owner',${queueOwner},
           'queueState',q.state,'recoveryPending',${recoveryPending},
           'acceptanceCommitted',${hasExecutionFences ? nativePromptAccepted(tx) : tx`false`},
-          'acceptanceConflict',conflict.native_message_id is not null,
+          'acceptanceConflict',conflict.message_id is not null,
           'closedFenceGenerations',${hasExecutionFences ? tx`fence.closed_generations` : tx`null`},
           'source',q.source,'requestId',q.request_id,
           'nativeRequestId',case when q.source='prompt' and not (q.input ? 'steeredInto')
@@ -302,12 +341,11 @@ export async function inspectDEntryNativeSessions(
       from allrice_d_entry_task_queue q
       ${hasExecutionFences ? queueFence : tx``}
       left join conflicting_acceptances conflict on conflict.person_id=q.person_id
-        and conflict.organization_id=q.organization_id and conflict.native_message_id=q.native_message_id
+        and conflict.organization_id=q.organization_id and conflict.message_id=q.native_message_id
       ${
         hasRecoveryInventory
           ? tx`left join recovery_cuts cut
         on cut.person_id=q.person_id and cut.organization_id=q.organization_id
-        and cut.vm_id=q.vm_id and cut.native_session_id=q.native_session_id
         and cut.message_id=${queueMessage}`
           : tx``
       }
@@ -323,13 +361,12 @@ export async function inspectDEntryNativeSessions(
         or (q.native_operation='resume' and (q.checkpoint is not null
           ${hasExecutionFences ? tx`or fence.has_message` : tx``})))
       union all
-      select q.vm_id,q.native_session_id,
-        jsonb_build_object('kind','goal','executionId',q.id,'round',r.value,'owner',${queueOwner}) as fact
-      from allrice_d_entry_task_queue q
-      cross join lateral jsonb_array_elements(case
-        when jsonb_typeof(q.input#>'{goal,rounds}')='array' then q.input#>'{goal,rounds}'
-        else jsonb_build_array(q.input#>'{goal,rounds}') end) r(value)
-      where q.input ? 'goal'`,
+      select r.vm_id,r.native_session_id,
+        jsonb_build_object('kind','goal','executionId',r.id,'round',r.round,'owner',r.owner,
+          'acceptanceConflict',conflict.message_id is not null) as fact
+      from goal_rounds r
+      left join conflicting_acceptances conflict on conflict.person_id=r.person_id
+        and conflict.organization_id=r.organization_id and conflict.message_id=r.message_id`,
         ]
       : []),
   ];
