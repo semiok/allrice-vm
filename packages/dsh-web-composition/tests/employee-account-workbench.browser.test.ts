@@ -311,7 +311,10 @@ declare global {
       inspectSidebar(
         threadId: string,
         nativeId: string,
-      ): { schedule?: { status: string; settled: boolean } };
+      ): {
+        schedule?: { status: string; settled: boolean };
+        authorizedCatalog: boolean;
+      };
       generation(): number | null;
       catalogsReady(): boolean;
       detailPluginState(
@@ -5317,6 +5320,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               await hide();
               await automations.click();
+              await automations.click();
               expect(managerReads).toHaveLength(0);
               releaseList.resolve();
               await page.waitForFunction(() =>
@@ -5350,6 +5354,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await show();
               expect(await focused(chat)).toBe(true);
               expect((await snapshot()).openings).toBe(1);
+
+              for (const [label, name] of [
+                ['创建员工', '创建 AI 员工'],
+                ['查看归档', '已归档'],
+                ['查看数据分析详情', /员工详情$/],
+                ['设置', '设置'],
+              ] as const) {
+                await hide();
+                await automations.click();
+                await sidebar
+                  .getByRole('button', { name: label, exact: true })
+                  .click();
+                const dialog = page.getByRole('dialog', { name, exact: true });
+                await dialog.waitFor();
+                const hasFocus = () =>
+                  dialog.evaluate((node) =>
+                    node.contains(document.activeElement),
+                  );
+                await expect.poll(hasFocus).toBe(true);
+                await show();
+                expect(await hasFocus()).toBe(true);
+                expect((await snapshot()).openings).toBe(1);
+                expect(managerReads).toHaveLength(1);
+                await page.keyboard.press('Escape');
+                await dialog.waitFor({ state: 'hidden' });
+              }
 
               // Establish a manager snapshot from the acknowledged session
               // before proving that a grant withdrawal retires it.
@@ -5423,6 +5453,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(managerReads).toHaveLength(3);
               expect(errors).toEqual([]);
               await witness();
+
+              await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+              await waitForFocusedRoot(pendingB);
+              const desktop = page.viewportSize()!;
+              await page.setViewportSize({ width: 390, height: 720 });
+              const expand = page.getByRole('button', {
+                name: '展开侧边栏',
+                exact: true,
+              });
+              if (await expand.isVisible()) await expand.click();
+              await hide();
+              await automations.click();
+              await sidebar
+                .getByRole('button', {
+                  name: '收起侧边栏',
+                  exact: true,
+                })
+                .click();
+              await show();
+              expect((await snapshot()).openings).toBe(3);
+              expect(managerReads).toHaveLength(3);
+              await panel.waitFor({ state: 'hidden' });
+              await page.setViewportSize(desktop);
             } finally {
               releaseList.resolve();
               releaseRead.resolve();
@@ -5430,6 +5483,57 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await binding.evaluate((value) => value.dispose());
               await binding.dispose();
             }
+
+            // Exercise the actual grant listener order with the registration
+            // interceptor removed and the manager closed.
+            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+            await waitForFocusedRoot(pendingB);
+            const scheduleAddress = {
+              threadId: pendingB.threadId,
+              nativeId: pendingB.nativeSessionId,
+            };
+            await setSettingsAccess!(false);
+            await page.waitForFunction(({ threadId, nativeId }) => {
+              const state = window.__a6Observed?.inspectSidebar(
+                threadId,
+                nativeId,
+              );
+              return (
+                state?.schedule === undefined &&
+                state?.authorizedCatalog === false
+              );
+            }, scheduleAddress);
+            const passiveReply = page.waitForResponse((response) => {
+              if (response.url() !== rpc) return false;
+              const body = response.request().postDataJSON();
+              return (
+                body?.endpoint === 'schedule/catalog' &&
+                !JSON.parse(body.envelope).payload.args.includeUnopened
+              );
+            });
+            void passiveReply.catch(() => {});
+            await setSettingsAccess!(true);
+            await page.waitForFunction(({ threadId, nativeId }) => {
+              const schedule = window.__a6Observed?.inspectSidebar(
+                threadId,
+                nativeId,
+              ).schedule;
+              return schedule?.settled === true || schedule?.status === 'error';
+            }, scheduleAddress);
+            expect(
+              await page.evaluate(
+                ({ threadId, nativeId }) =>
+                  window.__a6Observed!.inspectSidebar(threadId, nativeId),
+                scheduleAddress,
+              ),
+            ).toMatchObject({
+              schedule: { status: 'ready', settled: true },
+              authorizedCatalog: true,
+            });
+            const reply = await passiveReply;
+            expect(reply.ok()).toBe(true);
+            expect(await reply.finished()).toBeNull();
+            expect(await panel.count()).toBe(0);
             return;
           }
           async function openDraftModelChoices() {

@@ -643,7 +643,10 @@ export function bindEmployeeAccountWorkbench(
               };
             },
             cancelStartupRestore,
-            bindGrant: (authority) => port.bindNativeScheduleGrant?.(authority),
+            bindGrant(authority) {
+              port.bindNativeScheduleGrant?.(authority);
+              queueMicrotask(syncScheduleSource);
+            },
           })
         : undefined;
       const subscribe = (listener: () => void) => {
@@ -3286,9 +3289,14 @@ export function bindEmployeeAccountWorkbench(
       }
       const offScheduleDirectory = subscribeScheduleDirectory(updateSchedule);
       function syncScheduleSource() {
-        const entry = native.slots
-          .entriesOfSlot('main')
-          .find(({ options }) => options.key === 'schedules');
+        if (active.aborted) return;
+        // The native slot can register before the carrier receives its grant.
+        const entry =
+          automations?.isAuthorized() === false
+            ? undefined
+            : native.slots
+                .entriesOfSlot('main')
+                .find(({ options }) => options.key === 'schedules');
         const props = entry?.inject?.() as
           | {
               readonly hooks: { readonly catalog: ScheduleSource };
@@ -3441,6 +3449,7 @@ export function bindEmployeeAccountWorkbench(
         getSnapshot: () => sidebarSnapshot,
         subscribe,
         openAutomations: automations?.open,
+        cancelAutomationsNavigation: automations?.cancel,
         ...(port.loginSessionId && {
           vocationalSkillsPanel,
           prefetchVocationalSkills: () => prefetchVocationalSkillsRef?.(),

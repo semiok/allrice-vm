@@ -96,6 +96,7 @@ export interface EmployeeSidebarPort {
     employeeInstanceId: string;
   }): () => void;
   openAutomations?: () => void;
+  cancelAutomationsNavigation?: () => void;
   vocationalSkillsPanel?: Parameters<Context['layout']['selectPanel']>[0];
   prefetchVocationalSkills?: () => void;
   EmployeePlugins?: ComponentType<{
@@ -146,10 +147,14 @@ export function EmployeeSidebar({
   const [created, setCreated] = useState(false);
   const sidebarCollapsed = useRef(collapsed);
   const sidebarRevision = useRef(0);
+  const cancelAutomationsNavigation = port.cancelAutomationsNavigation;
   useLayoutEffect(() => {
-    if (sidebarCollapsed.current !== collapsed) sidebarRevision.current++;
+    if (sidebarCollapsed.current !== collapsed) {
+      sidebarRevision.current++;
+      if (compact && collapsed) cancelAutomationsNavigation?.();
+    }
     sidebarCollapsed.current = collapsed;
-  }, [collapsed]);
+  }, [cancelAutomationsNavigation, collapsed, compact]);
   useEffect(() => {
     if (!created) return;
     const root = document.documentElement;
@@ -249,6 +254,8 @@ export function EmployeeSidebar({
   if (!snapshot) return null;
   const archive = management?.archive ?? snapshot.archive;
   const creation = port.createEmployee;
+  const openArchive = management?.openArchive ?? port.openArchive;
+  const openDetails = management?.openDetails ?? snapshot.tree.onDetails;
   return (
     <>
       <ChatSidebarFrame
@@ -261,16 +268,24 @@ export function EmployeeSidebar({
         mobileHidden={mobileHidden}
         mobilePage={mobilePage}
         style={{ height: '100%' }}
-        onCollapsedChange={() => ctx.layout.toggleSidebar()}
-        onCreateEmployee={
-          typeof creation === 'function'
-            ? creation
-            : () => {
-                if (collapsed) ctx.layout.toggleSidebar();
-                setCreating(true);
+        onCollapsedChange={() => {
+          if (mobilePage) cancelAutomationsNavigation?.();
+          ctx.layout.toggleSidebar();
+        }}
+        onCreateEmployee={() => {
+          cancelAutomationsNavigation?.();
+          if (typeof creation === 'function') return creation();
+          if (collapsed) ctx.layout.toggleSidebar();
+          setCreating(true);
+        }}
+        onOpenArchive={
+          openArchive
+            ? () => {
+                cancelAutomationsNavigation?.();
+                openArchive();
               }
+            : undefined
         }
-        onOpenArchive={management?.openArchive ?? port.openArchive}
         onOpenAutomations={
           port.openAutomations ??
           (standaloneSchedules
@@ -315,7 +330,14 @@ export function EmployeeSidebar({
                   panel.activePanelId === employeeHistoryLoadingPanel ||
                   !!snapshot.tree.pendingEmployeeAssignmentId
                 }
-                onDetails={management?.openDetails ?? snapshot.tree.onDetails}
+                onDetails={
+                  openDetails
+                    ? (id, returnFocus) => {
+                        cancelAutomationsNavigation?.();
+                        openDetails(id, returnFocus);
+                      }
+                    : undefined
+                }
                 onNewSession={(id) => {
                   if (!snapshot.tree.pendingEmployeeAssignmentId) closePanel();
                   archive?.setFilter('default');

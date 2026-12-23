@@ -8,6 +8,7 @@ import {
   type ComponentType,
 } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
+import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { StoredEntry } from '@deepseek-ai/dsh-client-ui-slots';
 import {
   Badge,
@@ -28,7 +29,6 @@ import {
   IconUserOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {} from '@deepseek-ai/dsh-client-ui-schedule/client';
-import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import {
   type getScheduleDirectory,
   getScheduleSnapshot,
@@ -720,29 +720,39 @@ export function bindEmployeeAutomationNavigation(
     bindGrant(authority: AbortSignal): void;
   },
 ) {
+  if (lifetime.aborted) return;
   const panel = 'schedules' as MainPanelId;
   const hasSchedules = () =>
     ctx.slots.entries('main').some(({ options }) => options.key === panel);
   let cancelPending: (() => void) | undefined;
   // The account navigation is present before the native grant arrives.
-  let grant: AbortSignal | undefined;
-  const isAuthorized = () => grant?.aborted === false;
-  ctx.inject(['remoteAccess'], (native) =>
+  let grant: AbortController | undefined;
+  const isAuthorized = () => grant?.signal.aborted === false;
+  const access = ctx.inject(['remoteAccess'], (native) =>
     native.remoteAccess.whenAccess('schedule/catalog', () => {
+      if (lifetime.aborted) return [];
       const authority = new AbortController();
-      grant = authority.signal;
-      scope.bindGrant(grant);
+      scope.bindGrant(authority.signal);
+      grant = authority;
       return () => {
         authority.abort();
         cancelPending?.();
       };
     }),
   );
+  const disposeAccess = () => {
+    cancelPending?.();
+    grant?.abort();
+    void access.dispose();
+  };
+  if (lifetime.aborted) disposeAccess();
+  else lifetime.addEventListener('abort', disposeAccess, { once: true });
 
   return {
     open() {
       const target = scope.current();
       if (lifetime.aborted || !isAuthorized() || !target) return;
+      cancelPending?.();
       scope.cancelStartupRestore();
       if (hasSchedules()) {
         ctx.layout.selectPanel(panel);
@@ -762,10 +772,25 @@ export function bindEmployeeAutomationNavigation(
       const offScope = scope.subscribe(() => {
         if (!isCurrent()) cleanup();
       });
+      const eventRoot = typeof document === 'undefined' ? undefined : document;
+      function cancelForDialogFocus(event: FocusEvent) {
+        if (!(event.target instanceof Element)) return;
+        const dialog = event.target.closest('[role="dialog"]');
+        if (dialog && dialog.id !== 'chat-sidebar') cleanup();
+      }
+      function cancelForDialogClick(event: MouseEvent) {
+        if (
+          event.target instanceof Element &&
+          event.target.closest('#chat-sidebar [aria-haspopup="dialog"]')
+        )
+          cleanup();
+      }
       function cleanup() {
         if (cancelPending !== cleanup) return;
         cancelPending = undefined;
         signal.removeEventListener('abort', cleanup);
+        eventRoot?.removeEventListener('focusin', cancelForDialogFocus, true);
+        eventRoot?.removeEventListener('click', cancelForDialogClick, true);
         offMain();
         offScope();
       }
@@ -779,6 +804,8 @@ export function bindEmployeeAutomationNavigation(
       }
       cancelPending = cleanup;
       signal.addEventListener('abort', cleanup, { once: true });
+      eventRoot?.addEventListener('focusin', cancelForDialogFocus, true);
+      eventRoot?.addEventListener('click', cancelForDialogClick, true);
       openWhenReady();
     },
     cancel() {
