@@ -1050,12 +1050,13 @@ export async function readDEntryEmployeeDirectoryProjection(
     )
       throw new DataAccessError('not_found');
     const workCounts = account?.workCounts;
-    const materialsScienceEnabled = options.accountVmId
-      ? await isOrganizationMaterialsSciencePackEnabled(
-          identity.organizationId,
-          sql,
-        )
-      : undefined;
+    const materialsScienceEnabled =
+      options.accountVmId && options.nativeSessionIds === undefined
+        ? await isOrganizationMaterialsSciencePackEnabled(
+            identity.organizationId,
+            sql,
+          )
+        : undefined;
     return {
       employees: employees.map((employee) => ({
         ...employee,
@@ -1106,7 +1107,9 @@ export async function readDEntryEmployeeDirectoryProjection(
       sessions: result.sessions,
       ...(options.accountVmId && {
         writable: currentPrincipal?.writable === true,
-        materialsScienceEnabled: result.materialsScienceEnabled === true,
+      }),
+      ...(result.materialsScienceEnabled !== undefined && {
+        materialsScienceEnabled: result.materialsScienceEnabled,
       }),
     },
     roots: result.roots,

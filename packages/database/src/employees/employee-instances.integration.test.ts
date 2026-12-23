@@ -84,6 +84,7 @@ import * as queue from '../execution/queue.ts';
 import * as accessCancellation from './employee-access-cancellation.ts';
 import * as instances from './employee-instances.ts';
 import * as tenantAccess from '../tenant-employee-access.ts';
+import * as cloudGrants from './development-cloud-grants.ts';
 import * as serviceBuildIdentity from '../service-build-identity.ts';
 import {
   closeDEntryAuthorityFeeds,
@@ -2793,7 +2794,7 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     },
   );
 
-  it('employee market bounds receipt reads while the ledger table is locked', async () => {
+  it('employee market bounds catalog and receipt reads while the ledger table is locked', async () => {
     const f = await employeeMarketFixture();
     const requestId = randomUUID();
     await expect(f.hire('market', requestId)).resolves.toMatchObject({
@@ -2809,9 +2810,14 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     void locking.catch(held.reject);
     try {
       await held.promise;
-      await expect(
-        readEmployeeMarketReceipt(f.context, f.workspaceId, requestId),
-      ).rejects.toMatchObject({ code: '55P03' });
+      await Promise.all([
+        expect(
+          readEmployeeMarket(f.context, f.workspaceId),
+        ).rejects.toMatchObject({ code: '55P03' }),
+        expect(
+          readEmployeeMarketReceipt(f.context, f.workspaceId, requestId),
+        ).rejects.toMatchObject({ code: '55P03' }),
+      ]);
     } finally {
       release.resolve();
       await locking;
@@ -2926,6 +2932,55 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       requestId,
     });
   });
+
+  it(
+    'employee market rolls back a hire if the login expires before commit',
+    { timeout: 15_000 },
+    async () => {
+      const f = await employeeMarketFixture();
+      const before = await rosterCounts();
+      const [session] = await f.db<{ expires_at: Date }[]>`
+      update allrice_sessions set expires_at=clock_timestamp()+interval '3 seconds'
+      where id=${f.context.sessionId!} returning expires_at`;
+      const reachedCommit = gate();
+      const release = gate();
+      const prepare = cloudGrants.prepareTenantCloudGrants;
+      const intercept = vi
+        .spyOn(cloudGrants, 'prepareTenantCloudGrants')
+        .mockImplementationOnce(async (...args) => {
+          await prepare(...args);
+          reachedCommit.resolve();
+          await release.promise;
+        });
+      const requestId = randomUUID();
+      const hiring = f.hire('market', requestId);
+      void hiring.catch(reachedCommit.reject);
+      try {
+        await reachedCommit.promise;
+        await f.db`select pg_sleep(greatest(0,
+        extract(epoch from (${session!.expires_at}::timestamptz - clock_timestamp())
+      ))::double precision)`;
+        release.resolve();
+        await expect(hiring).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+        expect(await rosterCounts()).toEqual(before);
+        expect(
+          await f.db`select 1 from allrice_employee_market_hires
+        where owner_id=${f.owner.user.id} and request_id=${requestId}`,
+        ).toEqual([]);
+        expect(
+          await f.db`select key from allrice_settings
+        where scope_type='user' and scope_id=${f.owner.user.id}
+          and (key like 'employee-sidebar-order-v1:%' or key like 'vocational-skill-v1:%')`,
+        ).toEqual([]);
+      } finally {
+        release.resolve();
+        await hiring.catch(() => {});
+        intercept.mockRestore();
+      }
+    },
+  );
 
   it('employee market withholds a committed receipt when the login is revoked before delivery', async () => {
     const f = await employeeMarketFixture();

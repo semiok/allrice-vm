@@ -3,6 +3,8 @@ import { mkdir } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import {
   createDEntryCutoverGateStore,
   createEmployeeInstance,
@@ -17,6 +19,8 @@ import {
 } from '@allrice/contracts';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Browser } from '../../../worker/node_modules/playwright-core/index.js';
+import { build } from '../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture';
+import { DshIconSprite } from '../../components/theme/dsh-icon-sprite';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { dEntryReleasePolicyKey } from '../../../../packages/database/src/d-entry-release-policy.ts';
@@ -101,8 +105,6 @@ suite('employee market with Chromium and the real recruitment API', () => {
       profile: { name: '工作台助手', appearance: { accentColor: 'slate' } },
     });
 
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
     const output = await build({
       entryPoints: ['apps/web/test/employee-market-page.tsx'],
       bundle: true,
@@ -112,12 +114,7 @@ suite('employee market with Chromium and the real recruitment API', () => {
       outdir: '/employee-market-fixture',
       jsx: 'automatic',
       define: { 'process.env.NODE_ENV': '"development"', 'process.env': '{}' },
-      loader: {
-        '.svg': 'dataurl',
-        '.woff2': 'dataurl',
-        '.woff': 'dataurl',
-        '.ttf': 'dataurl',
-      },
+      loader: { '.svg': 'dataurl' },
     });
     const files = new Map<string, Uint8Array>(
       output.outputFiles.map((file: { path: string; contents: Uint8Array }) => [
@@ -125,6 +122,7 @@ suite('employee market with Chromium and the real recruitment API', () => {
         file.contents,
       ]),
     );
+    const iconSprite = renderToStaticMarkup(createElement(DshIconSprite));
     server = createServer(async (incoming, outgoing) => {
       const { pathname } = new URL(incoming.url!, origin);
       const asset = files.get(pathname);
@@ -140,7 +138,9 @@ suite('employee market with Chromium and the real recruitment API', () => {
         outgoing.setHeader('Content-Type', 'text/html; charset=utf-8');
         outgoing.end(
           // The standalone fixture uses the same heading token as the DSH theme.
-          '<!doctype html><html lang="zh-CN"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/employee-market-page.css"><style>body{margin:0;font:14px system-ui;--dsw-font-xl-24:600 24px/32px var(--dsw-font-family)}.fixture{display:grid;grid-template-columns:280px 1fr;height:100dvh}.fixture[data-sidebar=false]{grid-template-columns:minmax(0,1fr)}aside{display:flex;flex-direction:column;background:var(--ar-surface-subtle);color:var(--ar-text)}aside p{padding-inline:12px}</style><div id="root"></div><script type="module" src="/employee-market-page.js"></script>',
+          '<!doctype html><html lang="zh-CN"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/employee-market-page.css"><style>body{margin:0;font:14px system-ui;--dsw-font-xl-24:600 24px/32px var(--dsw-font-family)}.fixture{display:grid;grid-template-columns:280px 1fr;height:100dvh}.fixture[data-sidebar=false]{grid-template-columns:minmax(0,1fr)}aside{display:flex;flex-direction:column;background:var(--ar-surface-subtle);color:var(--ar-text)}aside p{padding-inline:12px}</style><body>' +
+            iconSprite +
+            '<div id="root"></div><script type="module" src="/employee-market-page.js"></script></body>',
         );
         return;
       }
@@ -382,7 +382,19 @@ suite('employee market with Chromium and the real recruitment API', () => {
         where owner_id=${owner.user.id} and profile->>'name'=${name}`
       )[0]!;
       await page.getByLabel('员工名字', { exact: true }).fill('内容策划');
+      const renameRequest = page.waitForRequest(
+        (request) =>
+          request.method() === 'PATCH' &&
+          new URL(request.url()).pathname.startsWith(
+            '/api/v1/employee-instances/',
+          ),
+      );
       await page.getByRole('button', { name: '保存', exact: true }).click();
+      expect((await renameRequest).postDataJSON().expectedSource).toMatchObject(
+        {
+          employeeVersionId: expect.any(String),
+        },
+      );
       await sidebar
         .getByRole('treeitem', { name: '内容策划', exact: true })
         .waitFor();
@@ -394,6 +406,114 @@ suite('employee market with Chromium and the real recruitment API', () => {
       expect(after.revision).toBe(before.revision + 1);
     } finally {
       dropCommittedHireReply = false;
+      await page.close();
+    }
+  }, 30_000);
+
+  it('discards employee shortcuts and hiring actions when the directory withdraws authority', async () => {
+    const page = await browser.newPage({
+      viewport: { width: 1440, height: 900 },
+    });
+    const releaseRead = Promise.withResolvers<void>();
+    const readRequested = Promise.withResolvers<void>();
+    const name = '工作台助手';
+    let target: string | undefined;
+    let writable = true;
+    let showEmployee = true;
+    const mutations: string[] = [];
+    page.on('request', (request) => {
+      const path = new URL(request.url()).pathname;
+      if (
+        request.method() !== 'GET' &&
+        (path.startsWith('/api/v1/employee-instances/') ||
+          path === '/api/v1/employee-market')
+      )
+        mutations.push(path);
+    });
+    const refresh = () =>
+      page.evaluate(() =>
+        window.dispatchEvent(new Event('fixture-directory-changed')),
+      );
+    const row = page.getByRole('treeitem', { name, exact: true });
+    const action = async (item: string) => {
+      await row.hover();
+      await page
+        .getByRole('button', { name: name + '的员工操作', exact: true })
+        .click();
+      await page.getByRole('menuitem', { name: item, exact: true }).click();
+    };
+    try {
+      await page.route('**/fixture-directory', async (route) => {
+        const reply = await route.fetch();
+        const directory = (await reply.json()) as {
+          employees: { instanceId: string }[];
+        };
+        await route.fulfill({
+          response: reply,
+          json: {
+            ...directory,
+            writable,
+            employees: showEmployee
+              ? directory.employees
+              : directory.employees.filter(
+                  ({ instanceId }) => instanceId !== target,
+                ),
+          },
+        });
+      });
+      await page.goto(origin);
+      await row.waitFor();
+      target = (await row.getAttribute('data-row-key'))!.slice(
+        'workspace:'.length,
+      );
+      await page.route(
+        (url) => url.pathname === '/api/v1/employee-instances/' + target,
+        async (route) => {
+          const reply = await route.fetch();
+          readRequested.resolve();
+          await releaseRead.promise;
+          await route.fulfill({ response: reply }).catch(() => {});
+        },
+      );
+      await action('重命名');
+      const renameDialog = page.getByRole('dialog', {
+        name: '重命名',
+        exact: true,
+      });
+      await renameDialog.waitFor();
+      await readRequested.promise;
+      showEmployee = false;
+      await refresh();
+      await row.waitFor({ state: 'hidden' });
+      await renameDialog.waitFor({ state: 'hidden' });
+      releaseRead.resolve();
+
+      showEmployee = true;
+      await refresh();
+      await action('归档员工');
+      const archiveDialog = page.getByRole('dialog', {
+        name: '归档“工作台助手”？',
+        exact: true,
+      });
+      await archiveDialog.waitFor();
+      writable = false;
+      await refresh();
+      await archiveDialog.waitFor({ state: 'hidden' });
+
+      await page.getByRole('button', { name: '市场团队', exact: true }).click();
+      const marketDetails = page.getByRole('dialog', {
+        name: '市场团队',
+        exact: true,
+      });
+      await marketDetails.waitFor();
+      expect(
+        await marketDetails
+          .getByRole('button', { name: /^招聘团队$|^再次招聘$/ })
+          .count(),
+      ).toBe(0);
+      expect(mutations).toEqual([]);
+    } finally {
+      releaseRead.resolve();
       await page.close();
     }
   }, 30_000);
@@ -435,6 +555,11 @@ suite('employee market with Chromium and the real recruitment API', () => {
           };
           await expectNoHorizontalOverflow();
           expect(
+            await market.evaluate((element) =>
+              element.ownerDocument.body.hasAttribute('data-ds-dark-theme'),
+            ),
+          ).toBe(theme === 'dark');
+          expect(
             await page
               .getByRole('heading', { name: '员工市场', exact: true })
               .evaluate((element) => getComputedStyle(element).fontSize),
@@ -475,6 +600,14 @@ suite('employee market with Chromium and the real recruitment API', () => {
           );
           expect(
             await dialog.getByText('①', { exact: true }).count(),
+          ).toBeGreaterThan(0);
+          const closeIcon = dialog
+            .getByRole('button', { name: '关闭弹框', exact: true })
+            .locator('svg use');
+          expect(
+            await closeIcon.evaluate(
+              (icon: SVGUseElement) => icon.getBBox().width,
+            ),
           ).toBeGreaterThan(0);
           await page.screenshot({
             path: resolve(evidence, 'team-detail-' + suffix + '.png'),

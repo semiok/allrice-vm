@@ -1328,8 +1328,6 @@ export async function createEmployeeInstance(
       workspaceId: scope.workspaceId,
       personId: ownerId,
     });
-    if (!assigned && !(await readContentPrincipal(scope, tx))?.writable)
-      throw new DataAccessError('authorization_denied');
     if (released) {
       await updateEmployeeSidebarMembership(
         tx,
@@ -1348,10 +1346,15 @@ export async function createEmployeeInstance(
         kinds: ['browser'],
       });
     }
+    if (!assigned && !(await readContentPrincipal(scope, tx))?.writable)
+      throw new DataAccessError('authorization_denied');
     return { result, released, ownerId };
   };
   if (transaction) return (await create(transaction)).result;
-  const created = await getDatabase().begin(create);
+  const created = await getDatabase().begin(async (tx) => {
+    await tx`set local lock_timeout='500ms'`;
+    return create(tx);
+  });
   if (created.released)
     await ensureWorkspaceManagedBrowserReady(
       {

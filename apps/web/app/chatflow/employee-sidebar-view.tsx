@@ -482,6 +482,11 @@ export function EmployeeSidebarView({
             group.sessions.length < group.sessionCount
           : archive?.hasMore(group.key);
         const remaining = Math.max(0, group.sessionCount - rows.length);
+        const setGroupExpanded = (expanded: boolean) => {
+          setExpansion((current) => ({ ...current, [group.key]: expanded }));
+          if (!expanded)
+            setAll((current) => ({ ...current, [group.key]: false }));
+        };
         return (
           <section
             key={group.key}
@@ -541,14 +546,17 @@ export function EmployeeSidebarView({
                     suppressClick.current = false;
                     return;
                   }
-                  setExpansion((current) => ({
-                    ...current,
-                    [group.key]: !group.expanded,
-                  }));
-                  if (group.expanded)
-                    setAll((current) => ({ ...current, [group.key]: false }));
+                  setGroupExpanded(!group.expanded);
                 }}
                 onKeyDown={(event) => {
+                  if (
+                    (event.key === 'ArrowRight' && !group.expanded) ||
+                    (event.key === 'ArrowLeft' && group.expanded)
+                  ) {
+                    event.preventDefault();
+                    setGroupExpanded(event.key === 'ArrowRight');
+                    return;
+                  }
                   if (
                     !canMove ||
                     !order ||

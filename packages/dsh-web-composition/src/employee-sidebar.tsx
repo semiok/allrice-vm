@@ -516,6 +516,7 @@ export function bindEmployeeSidebar(ctx: Context, port: EmployeeSidebarPort) {
               viewerId={workspace.viewerId}
               rosterFingerprint={roster}
               materialsScienceEnabled={workspace.materialsScienceEnabled}
+              writable={workspace.writable}
               management={management}
               subscribeIndustryPackChanges={subscribeIndustryPackChanges}
               onBack={() => ctx.layout.selectPanel(null)}

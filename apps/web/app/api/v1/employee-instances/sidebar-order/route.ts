@@ -21,6 +21,6 @@ export async function PATCH(request: Request) {
     const result = await reorderEmployeeSidebar(context, await request.json());
     return Response.json(result.order, { status: result.conflict ? 409 : 200 });
   } catch (error) {
-    return employeeHubErrorResponse(error);
+    return employeeHubErrorResponse(error, { lockUnavailable: true });
   }
 }

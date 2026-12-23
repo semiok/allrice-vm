@@ -249,7 +249,11 @@ export async function readEmployeeMarket(
 ): Promise<EmployeeMarketCatalog> {
   const scope = marketScope(context, UuidSchema.parse(workspaceIdInput));
   const db = getDatabase();
+  const { byRole } = skillsForMarket(
+    employeeMarketTeams.flatMap(({ roles }) => roles),
+  );
   const catalog = await db.begin(marketReadMode, async (tx) => {
+    await tx`set local lock_timeout='500ms'`;
     const principal = await requireMarketPrincipal(tx, scope);
     const materialsScienceEnabled =
       await isOrganizationMaterialsSciencePackEnabled(scope.organizationId, tx);
@@ -257,7 +261,6 @@ export async function readEmployeeMarket(
       (team) => materialsScienceEnabled || !team.requiresMaterialsScience,
     );
     const roleIds = teams.flatMap(({ roles }) => roles.map(({ id }) => id));
-    const { byRole } = skillsForMarket(teams.flatMap(({ roles }) => roles));
     const states = await readSelections(tx, scope);
     const counts = await tx<
       { kind: 'team' | 'role'; id: string; hired: number }[]
@@ -495,6 +498,10 @@ export async function hireFromEmployeeMarket(
       personIds: [personId],
       kinds: ['browser'],
     });
+    // The locked login row cannot be revoked concurrently, but its expiry
+    // can pass before the write commits.
+    if (!(await readContentPrincipal(scope, tx))?.writable)
+      throw new DataAccessError('authorization_denied');
     return {
       created: true,
       reply: EmployeeMarketHireReplySchema.parse({

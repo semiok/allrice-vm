@@ -33,7 +33,7 @@ export async function GET(request: Request) {
         : await readEmployeeMarketReceipt(context, workspaceId, receiptId);
     return Response.json(result, { headers });
   } catch (error) {
-    return employeeHubErrorResponse(error);
+    return employeeHubErrorResponse(error, { lockUnavailable: true });
   }
 }
 
@@ -52,6 +52,6 @@ export async function POST(request: Request) {
         message: '招聘结果待核对，请继续上次招聘。',
         requestId: error.requestId,
       });
-    return employeeHubErrorResponse(error);
+    return employeeHubErrorResponse(error, { lockUnavailable: true });
   }
 }

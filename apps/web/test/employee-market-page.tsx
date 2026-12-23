@@ -4,7 +4,7 @@ import { EmployeeMarket } from '../app/chatflow/employee-market';
 import { EmployeeSidebarView } from '../app/chatflow/employee-sidebar-view';
 import { useEmployeeSidebarManagement } from '../app/chatflow/4.0/employee-sidebar-management';
 import type { Workspace } from '../app/chatflow/chatflow-types';
-import { setAppearance } from '../lib/theme/appearance';
+import { applyTheme } from '../lib/theme/theme';
 import '../app/dsh-upstream/design-platform.css';
 import '../app/dsh-upstream/base.css';
 import '../app/dsh-upstream/scrollbar.css';
@@ -14,7 +14,7 @@ import '@allrice/ui/styles.css';
 import '../app/styles/sidebar-palette.css';
 
 const parameters = new URLSearchParams(location.search);
-setAppearance(parameters.get('theme') === 'dark' ? 'dark' : 'light');
+applyTheme(parameters.get('theme') === 'dark' ? 'dark' : 'light');
 const scopeId = crypto.randomUUID();
 
 function Page() {
@@ -92,6 +92,7 @@ function Page() {
           organizationId={workspace.organizationId}
           viewerId={workspace.viewerId}
           materialsScienceEnabled={workspace.materialsScienceEnabled}
+          writable={workspace.writable}
           management={owner}
           rosterFingerprint={workspace.employees
             .map(({ instanceId }) => instanceId)

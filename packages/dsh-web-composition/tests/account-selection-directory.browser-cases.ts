@@ -1054,9 +1054,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             first.root.nativeSessionId,
           ),
         ).toBe(false);
-        await page
-          .getByRole('button', { name: '查看' + name.b + '详情', exact: true })
-          .click({ timeout: 7_000 });
+        await openSidebarEmployeeDetails(page, name.b);
         const brand = page
           .getByRole('dialog', {
             name: name.b + '员工详情',
@@ -1226,7 +1224,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               name: '和 ' + name.a + ' 开新会话',
               exact: true,
             })
-            .click();
+            .press('Enter');
           await draftCard.waitFor();
           await setWidth(1700);
           await expectAligned(draftCard, dragged);
@@ -1257,7 +1255,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               name: '和 ' + names[index] + ' 开新会话',
               exact: true,
             })
-            .click();
+            .press('Enter');
           await editor.fill('草稿主题色');
           expect(await toggle.count()).toBe(0);
           const expected = await send.evaluate((node, accent) => {

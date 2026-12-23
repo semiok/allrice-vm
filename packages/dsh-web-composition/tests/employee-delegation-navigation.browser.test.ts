@@ -3471,7 +3471,7 @@ suite(
                 );
                 if (!(await targetThread.isVisible()))
                   await page
-                    .getByRole('treeitem', { name: /数据分析.*个工作/ })
+                    .getByRole('treeitem', { name: '数据分析', exact: true })
                     .click();
                 await targetThread.click();
                 try {

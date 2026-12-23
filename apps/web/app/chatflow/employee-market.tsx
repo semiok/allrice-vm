@@ -232,6 +232,7 @@ export function EmployeeMarket({
   viewerId,
   rosterFingerprint,
   materialsScienceEnabled,
+  writable,
   management,
   subscribeIndustryPackChanges,
   onBack,
@@ -241,6 +242,7 @@ export function EmployeeMarket({
   viewerId: string;
   rosterFingerprint?: string;
   materialsScienceEnabled?: boolean;
+  writable?: boolean;
   management: EmployeeSidebarManagement;
   subscribeIndustryPackChanges?: (changed: () => void) => () => void;
   onBack(): void;
@@ -265,12 +267,17 @@ export function EmployeeMarket({
   const receiptIds = useRef(new Map<string, string>());
   const scroller = useRef<HTMLElement>(null);
   const titleId = useId();
+  const canHire = writable !== false && catalog?.canHire === true;
 
   useEffect(() => {
     const controller = new AbortController();
     lifetimeRef.current = controller;
+    if (writable === false) {
+      setConfirm(false);
+      setBusy(false);
+    }
     return () => controller.abort();
-  }, [workspaceId, management.scopeId]);
+  }, [workspaceId, management.scopeId, writable]);
   useEffect(() => {
     const controller = new AbortController();
     const signal = lifetime
@@ -323,6 +330,7 @@ export function EmployeeMarket({
     lifetime,
     rosterFingerprint,
     materialsScienceEnabled,
+    writable,
     reload,
   ]);
 
@@ -442,7 +450,8 @@ export function EmployeeMarket({
   }
   async function checkHiddenReceipts() {
     const controller = lifetimeRef.current;
-    if (!controller || pending.current || !hiddenRequests.length) return;
+    if (!controller || pending.current || !canHire || !hiddenRequests.length)
+      return;
     const signal = lifetime
       ? AbortSignal.any([controller.signal, lifetime])
       : controller.signal;
@@ -499,7 +508,7 @@ export function EmployeeMarket({
       pending.current ||
       !selection ||
       !operationKey ||
-      !catalog?.canHire ||
+      !canHire ||
       !lifetimeRef.current
     )
       return;
@@ -590,7 +599,7 @@ export function EmployeeMarket({
             {receiptCheckError || '有招聘结果待核对。'}{' '}
             <Button
               variant="outline"
-              disabled={busy}
+              disabled={busy || !canHire}
               onClick={() => void checkHiddenReceipts()}
             >
               {busy ? '核对中…' : '核对招聘结果'}
@@ -882,7 +891,7 @@ export function EmployeeMarket({
               >
                 {confirm ? '返回详情' : '关闭'}
               </Button>
-              {catalog?.canHire && (
+              {canHire && (
                 <Button
                   disabled={busy}
                   onClick={() => {

@@ -894,15 +894,19 @@ suite('U1 employee archive lifecycle', () => {
     );
     const openDetails = async (name = flowName) => {
       const sidebar = page.locator('#chat-sidebar');
-      await sidebar.getByRole('treeitem', { name, exact: true }).hover();
-      const button = sidebar.getByRole('button', {
-        name: `${name}的员工操作`,
-        exact: true,
-      });
-      await button.click();
-      await page
-        .getByRole('menuitem', { name: '员工详情', exact: true })
-        .click();
+      if (options.confirmationScope) {
+        await sidebar
+          .getByRole('button', { name: `查看${name}详情`, exact: true })
+          .click();
+      } else {
+        await sidebar.getByRole('treeitem', { name, exact: true }).hover();
+        await sidebar
+          .getByRole('button', { name: `${name}的员工操作`, exact: true })
+          .click();
+        await page
+          .getByRole('menuitem', { name: '员工详情', exact: true })
+          .click();
+      }
       const dialog = page.getByRole('dialog', {
         name: `${name}员工详情`,
         exact: true,

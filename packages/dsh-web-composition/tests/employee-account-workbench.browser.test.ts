@@ -960,9 +960,7 @@ suite('A6 account workbench with the stock DSH AppFrame', () => {
           const entryDraft = nativeConversation(page);
           await entryDraft.getByRole('textbox').waitFor();
           expect(await entryDraft.getByRole('textbox').textContent()).toBe('');
-          await page
-            .getByRole('treeitem', { name: /产品策划.*个工作/ })
-            .waitFor();
+          await page.getByRole('treeitem', { name: /^产品策划$/ }).waitFor();
           await selectThread('a');
           await editor(a.nativeSessionId)
             .waitFor()
@@ -1558,7 +1556,8 @@ suite('A6 account workbench with the stock DSH AppFrame', () => {
           await page.goto(host.origin + '/?draft-fixture=zero');
           await nativeConversation(page).getByRole('textbox').waitFor();
           await page
-            .getByRole('treeitem', { name: /产品策划.*0 个工作/ })
+            .getByRole('treeitem', { name: '产品策划', exact: true })
+            .getByText('空闲待命', { exact: true })
             .waitFor();
           expect(await page.locator('[data-row-key^="session:"]').count()).toBe(
             0,
@@ -7410,9 +7409,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               )
                 selectErrors.push(response.status());
             });
-            await page
-              .getByRole('button', { name: '查看' + newEmployeeName + '详情' })
-              .click();
+            await clickEmployeeDetails(page, newEmployeeName);
             await page
               .getByRole('dialog', { name: newEmployeeName + '员工详情' })
               .getByRole('button', { name: '团队任务', exact: true })
@@ -7453,7 +7450,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               await db`select l.id from allrice_model_usage_ledger l join allrice_route_decisions d on d.id=l.route_decision_id join allrice_employee_runs r on r.run_id=d.run_id where r.session_id=${zero.threadId}`,
             ).toEqual([]);
-            await clickSidebarSession(/产品策划.*个工作/, threadId);
+            await clickSidebarSession(/^产品策划$/, threadId);
             await waitForFocusedRoot(directory.roots[0]!);
             await settings.waitFor();
             await expectAccountSurfaceLight(page);
@@ -7519,7 +7516,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await waitForFocusedRoot(first);
             for (const root of [other, first, other, first]) {
               await clickSidebarSession(
-                root === first ? /产品策划.*个工作/ : /数据分析.*个工作/,
+                root === first ? /^产品策划$/ : /^数据分析$/,
                 root.threadId,
               );
               await waitForFocusedRoot(root);
@@ -9115,7 +9112,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               url.searchParams.get('view') === 'vocational'
             );
           });
-          await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+          void otherModuleReply.catch(() => {});
+          await clickSidebarSession(/^数据分析$/, pendingB.threadId);
           await editor(roots[1]!).waitFor();
           await otherModuleReply;
           await guide.locator('[data-guide-pages="2"]').waitFor();
@@ -9231,22 +9229,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               name: plugin,
               exact: true,
             });
+          async function clickEmployeeDetails(surface: Page, employee: string) {
+            const tree = surface.getByRole('tree', { name: '员工与工作' });
+            await tree
+              .getByRole('treeitem', { name: employee, exact: true })
+              .hover();
+            await tree
+              .getByRole('button', {
+                name: `${employee}的员工操作`,
+                exact: true,
+              })
+              .click();
+            await surface
+              .getByRole('menuitem', { name: '员工详情', exact: true })
+              .click();
+          }
           async function openDetails(employee: string) {
             const dialog = detailsFor(employee);
-            if (!(await dialog.isVisible())) {
-              await sidebar
-                .getByRole('treeitem', { name: employee, exact: true })
-                .hover();
-              await sidebar
-                .getByRole('button', {
-                  name: `${employee}的员工操作`,
-                  exact: true,
-                })
-                .click();
-              await page
-                .getByRole('menuitem', { name: '员工详情', exact: true })
-                .click();
-            }
+            if (!(await dialog.isVisible()))
+              await clickEmployeeDetails(page, employee);
             await dialog
               .getByRole('region', { name: '应用插件', exact: true })
               .waitFor();
@@ -10195,7 +10196,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           async function reopenFirstEmployee() {
             await waitForThreadAddress(threadId);
             const beforeTeamRead = calls.length;
-            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+            await clickSidebarSession(/^数据分析$/, pendingB.threadId);
             await editor(roots[1]!)
               .waitFor()
               .catch(async (cause: unknown) => {
@@ -11545,7 +11546,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ).toBe(false);
               await loadingNotice.dispose();
               await prepareSidebar();
-              await clickSidebarSession(/产品策划.*个工作/, threadId);
+              await clickSidebarSession(/^产品策划$/, threadId);
               await editor(roots[0]!).waitFor();
 
               const beforeDirectOpen =
@@ -14158,7 +14159,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   and a.resource_type='chat_session' and a.action='session.brand_media.prepare'
                 limit 1
               ) marker on true where s.person_id=${viewerId}`,
-          ).toEqual([{ visible: 3, archived_fixture: fill.length, brand_media: 5 }]);
+          ).toEqual([
+            { visible: 3, archived_fixture: fill.length, brand_media: 5 },
+          ]);
           expect(await guestSessions()).toEqual(originalGuestSessions);
           // Exercise actual origin-storage denial in the top-level account
           // document. This does not model a particular browser extension.
@@ -14237,7 +14240,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page.route(teamRpcUrl, holdOldTeamRead);
           let teamReadFields: { endpoint: string; envelope: string };
           try {
-            await clickSidebarSession(/产品策划.*个工作/, threadId);
+            await clickSidebarSession(/^产品策划$/, threadId);
             await editor(roots[0]!).waitFor();
             await guide.locator('[data-guide-pages="2"]').waitFor();
             expect(await composerTeam.count()).toBe(0);
@@ -14302,7 +14305,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           expect(retired.status()).toBe(staleTeamReceipt.status);
           phase = 'storage-denied';
-          await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+          await clickSidebarSession(/^数据分析$/, pendingB.threadId);
           await editor(pendingB).waitFor();
 
           // Seed an authorized empty session independently of automation. It
@@ -14523,7 +14526,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const newSessionFrames = await recordComposerFrames(page);
           const releaseTeamRead = Promise.withResolvers<void>();
           try {
-            await clickSidebarSession(/产品策划.*个工作/, created.threadId);
+            await clickSidebarSession(/^产品策划$/, created.threadId);
             const receiptRevision = await waitForAccountFixture(
               'saved blank selection',
               firstAcknowledged.promise,
@@ -15108,7 +15111,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (new URL(page.url()).searchParams.get('mode') === 'draft') {
               await page.evaluate(() => history.back());
             } else {
-              await clickSidebarSession(/产品策划.*个工作/, created.threadId);
+              await clickSidebarSession(/^产品策划$/, created.threadId);
             }
             await waitForThreadAddress(created.threadId);
             await waitForFocusedRoot(created);
@@ -15615,7 +15618,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             scheduledTasks = [nativeTask];
             emitScheduleChange();
             await expandComposerSidebar();
-            await clickSidebarSession(/数据分析.*个工作/, turnRoot.threadId);
+            await clickSidebarSession(/^数据分析$/, turnRoot.threadId);
             await waitForThreadAddress(turnRoot.threadId);
             await waitForFocusedRoot(turnRoot);
             const card = page
@@ -16666,7 +16669,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           // Build adjacent entries for the two saved sessions independently
           // of the earlier automation drafts and the retired native blank.
           await expandComposerSidebar();
-          await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+          await clickSidebarSession(/^数据分析$/, pendingB.threadId);
           await waitForThreadAddress(pendingB.threadId);
           await waitForFocusedRoot(pendingB);
           await navigateTo(savedAddress);
@@ -17628,10 +17631,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await coldPage.reload({ waitUntil: 'domcontentloaded' });
               const name = '数据分析';
               const target = pendingB.employeeInstanceId;
-              const detailButton = coldPage.getByRole('button', {
-                name: `查看${name}详情`,
-                exact: true,
-              });
               const detail = coldPage.getByRole('dialog', {
                 name: `${name}员工详情`,
                 exact: true,
@@ -17661,7 +17660,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 readsDirectory(new URL(reply.url())),
               );
               void initialDirectory.catch(() => {});
-              await detailButton.click();
+              await clickEmployeeDetails(coldPage, name);
               await edit.waitFor();
               await expectQuietDetails();
               const initialReply = await initialDirectory;
@@ -17702,7 +17701,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               let withdrawnAssignment: string | undefined;
               await coldPage.route(readsDirectory, holdDirectory);
               try {
-                await detailButton.click();
+                await clickEmployeeDetails(coldPage, name);
                 await expectQuietDetails();
                 await edit.click();
                 await editor
@@ -17753,7 +17752,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   await denied.getByRole('button', close).click();
                   await denied.waitFor({ state: 'hidden' });
                 }
-                await detailButton.click();
+                await clickEmployeeDetails(coldPage, name);
                 await deniedNotice.waitFor();
                 expect(await detail.count()).toBe(0);
                 expect(

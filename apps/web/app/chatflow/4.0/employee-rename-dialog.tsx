@@ -14,6 +14,7 @@ import {
   DialogHeader,
   DialogTitle,
   StatusNotice,
+  type WorkbenchQueryScope,
 } from '@allrice/ui/workbench';
 import { Input } from '@deepseek-ai/dsh-client-ui-primitives';
 import { readJson } from '../chatflow-utils';
@@ -23,16 +24,22 @@ import type { EmployeeSidebarManagement } from './employee-sidebar-management';
 
 export function EmployeeRenameDialog({
   instanceId,
+  expectedVersionId,
+  lifetime,
+  query,
   workspace,
   management,
   onClose,
 }: {
   instanceId: string;
+  expectedVersionId: string;
+  lifetime?: AbortSignal;
+  query?: WorkbenchQueryScope;
   workspace: Workspace;
   management: EmployeeSidebarManagement;
   onClose: () => void;
 }) {
-  const { headers, lifetime, onAuthenticationRequired } = management;
+  const { headers, onAuthenticationRequired } = management;
   const [instance, setInstance] = useState<EmployeeInstance>();
   const [name, setName] = useState('');
   const [error, setError] = useState('');
@@ -50,6 +57,7 @@ export function EmployeeRenameDialog({
     const result = EmployeeInstanceSchema.parse(raw);
     if (
       result.id !== instanceId ||
+      result.source.employeeVersionId !== expectedVersionId ||
       result.archivedAt ||
       result.organizationId !== workspace.organizationId ||
       result.workspaceId !== workspace.workspaceId ||
@@ -94,6 +102,7 @@ export function EmployeeRenameDialog({
   }, [
     attempt,
     endpoint,
+    expectedVersionId,
     lifetime,
     workspace.workspaceId,
     workspace.viewerId,
@@ -114,6 +123,7 @@ export function EmployeeRenameDialog({
     setBusy(true);
     setError('');
     let finish: ReturnType<typeof beginEmployeePageWrite>;
+    let outcome: boolean | 'recorded' = false;
     try {
       finish = beginEmployeePageWrite(document, id);
       const reply = await fetch(endpoint, {
@@ -122,6 +132,7 @@ export function EmployeeRenameDialog({
         body: JSON.stringify({
           workspaceId: workspace.workspaceId,
           expectedRevision: instance.revision,
+          expectedSource: instance.source,
           requestId: id,
           profile:
             instance.kind === 'custom'
@@ -130,8 +141,14 @@ export function EmployeeRenameDialog({
         }),
         signal,
       });
-      finish?.(reply.ok ? 'recorded' : reply.status < 500);
+      outcome = reply.status >= 400 && reply.status < 500;
       if (signal.aborted) return;
+      if ([401, 403, 404].includes(reply.status)) {
+        setInstance(undefined);
+        setName('');
+        if (query && !query.signal.aborted)
+          void query.evict('employee-details').catch(() => {});
+      }
       if (reply.status === 409) {
         request.current = null;
         setInstance(undefined);
@@ -141,15 +158,26 @@ export function EmployeeRenameDialog({
       const body = await readJson<{ instance: unknown }>(reply, {
         onAuthenticationRequired,
       });
-      management.onEmployeeChanged(checked(body.instance));
+      if (signal.aborted) return;
+      const updated = checked(body.instance);
+      if (
+        updated.assignmentId !== instance.assignmentId ||
+        updated.revision !== instance.revision + 1 ||
+        JSON.stringify(updated.source) !== JSON.stringify(instance.source)
+      )
+        throw Error('员工设置回执不匹配，请重新读取详情。');
+      outcome = 'recorded';
+      if (query && !query.signal.aborted)
+        void query.evict('employee-details').catch(() => {});
+      management.onEmployeeChanged(updated);
       onClose();
     } catch (cause) {
-      finish?.(false);
       if (!signal.aborted)
         setError(
           cause instanceof Error ? cause.message : '保存结果待确认，请重试。',
         );
     } finally {
+      finish?.(outcome);
       pending.current = false;
       if (!signal.aborted) setBusy(false);
     }
