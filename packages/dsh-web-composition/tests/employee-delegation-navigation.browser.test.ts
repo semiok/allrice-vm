@@ -824,11 +824,16 @@ async function assertTeamSidebar(
   await expect.poll(() => retained(secondColleague.nativeSessionId)).toBe(0);
 
   await page.setViewportSize({ width: 390, height: 650 });
+  // The native AppFrame applies its drawer layout after the viewport resize.
+  await page
+    .locator('[data-sidebar-drawer][data-sidebar-collapsed]')
+    .waitFor({ state: 'attached' });
   const mobileSummary = menu
     .getByRole('article')
     .filter({ hasText: '独立整理并核对实验记录' });
   for (const mode of ['light', 'dark'] as const) {
     await theme(mode);
+    await trigger.scrollIntoViewIfNeeded();
     await show();
     const expand = mobileSummary.getByRole('button', {
       name: '展开',
