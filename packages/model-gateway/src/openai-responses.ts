@@ -247,6 +247,8 @@ export async function prepareOpenAiResponsesRequest(
   const tools = localResponsesTools(payload.tools ?? [], officialSol);
   const calls = new Map<string, string>();
   const reasoning = record(payload.reasoning);
+  const expectedWireEffort =
+    !deepSeek && expectedEffort === 'off' ? 'none' : expectedEffort;
   const input = payload.input;
   let hasEffortUpdate = false;
   let finalEffort: string | undefined;
@@ -258,7 +260,7 @@ export async function prepareOpenAiResponsesRequest(
       const effort = update.effort;
       if (
         deepSeek ||
-        expectedEffort === undefined ||
+        expectedWireEffort === undefined ||
         Object.keys(item).length !== 2 ||
         Object.keys(update).length !== 1 ||
         typeof effort !== 'string' ||
@@ -320,15 +322,15 @@ export async function prepareOpenAiResponsesRequest(
   if (hasEffortUpdate) {
     if (
       finalEffort === undefined ||
-      finalEffort !== expectedEffort ||
-      (reasoning.effort !== 'medium' && reasoning.effort !== expectedEffort)
+      finalEffort !== expectedWireEffort ||
+      (reasoning.effort !== 'medium' && reasoning.effort !== expectedWireEffort)
     )
       throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
     payload.reasoning = { ...reasoning, effort: finalEffort };
   } else if (
     !deepSeek &&
-    expectedEffort !== undefined &&
-    reasoning.effort !== expectedEffort
+    expectedWireEffort !== undefined &&
+    reasoning.effort !== expectedWireEffort
   ) {
     throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
   }

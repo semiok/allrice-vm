@@ -878,7 +878,7 @@ export function bindEmployeeAccountWorkbench(
           dispose?.();
           if (signal.aborted) return;
           const release = () => {
-            dispose = undefined;
+            if (dispose === release) dispose = undefined;
             signal.removeEventListener('abort', release);
             unregister();
           };

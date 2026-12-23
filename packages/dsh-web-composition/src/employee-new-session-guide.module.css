@@ -1434,8 +1434,9 @@
   }
 
   .column.draftDock {
+    /* Match the active InputBar's 4px padding and 26px dock with a signed delta. */
     padding-block-end: calc(
-      30px + max(0px, var(--dsh-content-font-delta-secondary, 0px))
+      30px + var(--dsh-content-font-delta-secondary, 0px)
     );
   }
 

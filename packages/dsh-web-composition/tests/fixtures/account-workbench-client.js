@@ -130,6 +130,7 @@ window.__ModuleLoader__.load({
           generation: () => ctx.connection.generation.getSnapshot()?.id ?? null,
           refreshSessions: () => ctx.sessions.refresh(),
           setTheme: (mode) => ctx.theme.setTheme(mode),
+          setTextFontSize: (size) => ctx.theme.setFontSize('text', size),
           clearDraft: () => visibleInput().setDraft(''),
           notifyComposer: (text) => visibleInput().notify('info', text),
           seedDraftReference(label) {

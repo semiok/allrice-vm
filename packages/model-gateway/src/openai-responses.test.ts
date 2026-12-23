@@ -286,6 +286,48 @@ it('preserves a matching ordinary effort and rejects updates outside the authori
   ).rejects.toMatchObject({ code: 'UNSUPPORTED_UPSTREAM' });
 });
 
+it.each([
+  ['the top-level effort', 'none', []],
+  ['an update over the SDK baseline', 'medium', [configurationUpdate('none')]],
+  [
+    'an update over the authorized baseline',
+    'none',
+    [configurationUpdate('none')],
+  ],
+] as const)(
+  'maps the authorized off effort in %s',
+  async (_label, effort, updates) => {
+    const request = effortRequest([userMessage, ...updates], { effort });
+    expect(
+      await (await prepareEffortRequest(request, 'off')).json(),
+    ).toMatchObject({
+      input: [userMessage],
+      reasoning: { effort: 'none' },
+    });
+  },
+);
+
+it.each([
+  ['a DSH effort name on the wire', 'off', []],
+  ['a raised top-level effort', 'high', []],
+  ['a raised final update', 'medium', [configurationUpdate('high')]],
+  [
+    'a raised baseline with a matching update',
+    'high',
+    [configurationUpdate('none')],
+  ],
+] as const)(
+  'rejects %s on an authorized off request',
+  async (_label, effort, updates) => {
+    await expect(
+      prepareEffortRequest(
+        effortRequest([userMessage, ...updates], { effort }),
+        'off',
+      ),
+    ).rejects.toMatchObject({ code: 'UNSUPPORTED_UPSTREAM' });
+  },
+);
+
 it.each([false, true])(
   'rejects raw provider session state and hosted history (search=%s)',
   async (search) => {

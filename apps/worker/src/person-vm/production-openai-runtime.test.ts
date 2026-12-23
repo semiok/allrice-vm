@@ -316,6 +316,34 @@ it.each([
   },
 );
 
+it.each([
+  ['default assistant', 'assistant', undefined],
+  ['explicit off', 'assistant', 'off'],
+  ['compaction', 'compaction', 'high'],
+  ['session-title', 'session-title', 'high'],
+] as const)(
+  'sends none for the %s call on an OpenAI API model that supports off',
+  async (_label, kind, effort) => {
+    const offModel = 'gpt-5.4';
+    vi.stubEnv('ALLRICE_OPENAI_API_KEY', apiKey);
+    vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', offModel);
+    vi.stubEnv('ALLRICE_DSH_OPENAI_WEB_SEARCH_MODEL', undefined);
+    const { f, requests } = await fixture(kind);
+    const input = f.input();
+    if (effort) input.reasoningEffort = ReasoningEffortId(effort);
+    if (kind !== 'assistant') input.purpose = kind;
+    await f.collect(input);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      authorization: 'Bearer ' + apiKey,
+      body: { model: offModel, reasoning: { effort: 'none' } },
+    });
+    expect(JSON.stringify(requests[0]?.body.input)).not.toContain(
+      'configuration_update',
+    );
+  },
+);
+
 it('leaves native requests unmodified when the host has not approved search for this model', async () => {
   vi.stubEnv('ALLRICE_DSH_OPENAI_WEB_SEARCH_MODEL', undefined);
   const { f, requests } = await fixture();

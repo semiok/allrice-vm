@@ -268,6 +268,7 @@ declare global {
       };
       selections: { threadId: string; at: number }[];
       setTheme(mode: 'light' | 'dark'): void;
+      setTextFontSize(size: number): void;
       clearDraft(): void;
       notifyComposer(text: string): void;
       seedDraftReference(label: string): boolean;
@@ -5197,12 +5198,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             const selectUrl = origin + '/api/v1/d-entry/account/select';
             const local = localSessionDraft(page);
+            const mobile = {
+              width: 390,
+              height: 720,
+              theme: overlayScrollbar ? 'light' : 'dark',
+              preference: undefined,
+            } as const;
             const scenarios = [
               {
                 width: 1440,
                 height: 900,
                 theme: 'light',
                 preference: undefined,
+                fontSize: 14,
                 lines: 1,
                 file: false,
               },
@@ -5211,32 +5219,46 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 height: 800,
                 theme: 'dark',
                 preference: '760.25',
+                fontSize: 14,
                 lines: 4,
                 file: false,
               },
-              {
-                width: 390,
-                height: 720,
-                theme: overlayScrollbar ? 'light' : 'dark',
-                preference: undefined,
-                lines: 14,
-                file: true,
-              },
+              { ...mobile, fontSize: 14, lines: 14, file: true },
+              ...[10, 13, 22].map((fontSize) => ({
+                ...mobile,
+                fontSize,
+                lines: 2,
+                file: false,
+              })),
             ] as const;
             try {
               for (const sample of scenarios) {
-                const { width, height, theme, preference, lines, file } =
-                  sample;
+                const {
+                  width,
+                  height,
+                  theme,
+                  preference,
+                  fontSize,
+                  lines,
+                  file,
+                } = sample;
+                const name = [
+                  selectedScenario,
+                  width,
+                  theme,
+                  fontSize + 'px',
+                ].join('-');
                 await page.setViewportSize({ width, height });
                 await page.evaluate(
-                  async ({ theme, preference }) => {
+                  async ({ theme, preference, fontSize }) => {
                     const key = 'dsh.conversation.contentWidth';
                     if (preference === undefined) localStorage.removeItem(key);
                     else localStorage.setItem(key, preference);
                     window.__a6Observed!.setTheme(theme);
+                    window.__a6Observed!.setTextFontSize(fontSize);
                     await document.fonts.ready;
                   },
-                  { theme, preference },
+                  { theme, preference, fontSize },
                 );
                 const expand = page.getByRole('button', {
                   name: '展开侧边栏',
@@ -5247,6 +5269,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .getByRole('button', { name: /和 产品策划 开新会话/ })
                   .click();
                 const input = local.getByRole('textbox');
+                await expect
+                  .poll(() =>
+                    input.evaluate((node) =>
+                      getComputedStyle(node)
+                        .getPropertyValue('--dsh-content-font-size')
+                        .trim(),
+                    ),
+                  )
+                  .toBe(fontSize + 'px');
                 const message = Array.from(
                   { length: lines },
                   (_, line) =>
@@ -5311,14 +5342,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       admitted.nativeSessionId +
                       '"][data-content-phase=active]',
                   );
-                  await content.locator('[data-composer-card]').waitFor();
+                  const nativeCard = content.locator('[data-composer-card]');
+                  await nativeCard.waitFor();
                   await local.waitFor({ state: 'hidden' });
                   await waitForThreadAddress(admitted.threadId);
+                  await waitForFocusedRoot(admitted);
                   await content
                     .getByText(message.split('\n').at(-1)!, { exact: false })
                     .first()
                     .waitFor();
-                  const name = selectedScenario + '-' + width + '-' + theme;
+                  expect(
+                    await nativeCard.evaluate((node) =>
+                      getComputedStyle(node)
+                        .getPropertyValue('--dsh-content-font-size')
+                        .trim(),
+                    ),
+                  ).toBe(fontSize + 'px');
                   await readFrames(
                     name,
                     overlayScrollbar ? 'overlay' : 'classic',
@@ -5344,6 +5383,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         .count(),
                     )
                     .toBe(0);
+                } catch (cause) {
+                  throw new Error(
+                    name +
+                      ' ' +
+                      JSON.stringify({
+                        url: page.url(),
+                        failures: failedResponses.slice(-5),
+                        draft: await local.allTextContents(),
+                        focus: await page.evaluate(() =>
+                          window.__a6Observed?.inspect(),
+                        ),
+                      }),
+                    { cause },
+                  );
                 } finally {
                   releaseCreate.resolve();
                   releaseIntake.resolve();
