@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   createLinkedAbortSignal,
   withLinkedAbortSignal,
@@ -307,6 +308,9 @@ export function createTurnMemoryContext(dependencies: {
         argumentsFromTool.value,
         active,
       );
+      // An independent contributing login can be withdrawn during memory I/O.
+      if (receipt.request.contributingRequestIds.length > 1)
+        await prompt.assertObserved(active);
       prompt.assertObservedNow();
       active.throwIfAborted();
       return toolResult;
@@ -329,8 +333,14 @@ export function createTurnMemoryContext(dependencies: {
     assertCurrent();
     if (!matchesMemoryTools(attempt.observation)) return reject();
     if (
-      JSON.stringify(attempt.observation?.human) !==
-      JSON.stringify(memoryEvidence.request.human)
+      !isDeepStrictEqual(
+        attempt.observation?.human,
+        memoryEvidence.request.human,
+      ) ||
+      // The account's tool observer can move to the adopted Steer, while
+      // the context being disclosed still belongs to the original Run.
+      (entry.account &&
+        memoryAuthor.requestId !== memoryEvidence.origin.originalRequestId)
     )
       return reject();
     const receipts = toolRequests.get(memoryAuthor);

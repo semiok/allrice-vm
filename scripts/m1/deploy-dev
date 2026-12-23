@@ -961,6 +961,10 @@ print(op)' "$INFLIGHT/person-vm-resign.json" "$rel" "$prev") || return 1
 # EXIT trap inside itself would not run a second EXIT trap. Publish the actual exit.
 finish_result() {
   local rc=$1
+  # An inherited trap must leave the caller to handle the substitution's status.
+  if (( BASH_SUBSHELL > 0 )); then
+    exit "$rc"
+  fi
   trap - EXIT ERR INT TERM HUP
   if [ -n "$RESULT_FILE" ]; then
     "$M1_PY" "$BIN/deploy-result.py" finish "$RESULT_FILE" "$RESULT_ID" "$rc" "${RESULT_INITIAL_EXIT:-$rc}" || {

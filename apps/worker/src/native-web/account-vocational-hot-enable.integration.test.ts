@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { readFile, rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage } from 'node:http';
 import { Readable } from 'node:stream';
 import { createRequire } from 'node:module';
@@ -44,6 +44,7 @@ import {
   subscribeDEntrySkillChanges,
   dEntryTeamReturnRequestId,
   requireEmployeePanelsAccess,
+  revokeSession,
   updateEmployeeInstance,
   type DEntryTaskClaim,
 } from '@allrice/database';
@@ -52,8 +53,10 @@ import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal
 import {
   ModelGatewayError,
   type ModelCallBinding,
+  type PreparedModelReferences,
 } from '@allrice/model-gateway';
 import { parsePersonalSkill } from '@allrice/skill-import';
+import { LocalStorageAdapter } from '@allrice/storage';
 import { lockTeamTaskEmployee } from '@allrice/database/team-task-plugin';
 import { changeTeamTaskPlugin } from '../../../../packages/database/src/team-task-plugin.fixture.ts';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
@@ -405,19 +408,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         return lookup();
       });
 
-      let revision = 0;
-      async function change(
+      function writeOfficialSkill(
+        installationId: string,
         operation: 'install' | 'enable' | 'disable',
+        expectedRevision: number,
         instanceId = employee.id,
       ) {
-        const updating = manageOfficialVocationalSkill(
+        return manageOfficialVocationalSkill(
           context,
           {
             source: 'official',
             workspaceId: workspace,
-            installationId: market.id,
+            installationId,
             requestId: randomUUID(),
-            expectedRevision: revision,
+            expectedRevision,
             operation,
             ...(operation !== 'install' && { instanceId }),
           },
@@ -427,6 +431,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
           },
           vocationalManagedTools,
+        );
+      }
+      let revision = 0;
+      async function change(
+        operation: 'install' | 'enable' | 'disable',
+        instanceId = employee.id,
+      ) {
+        const updating = writeOfficialSkill(
+          market.id,
+          operation,
+          revision,
+          instanceId,
         );
         const [updated] = await Promise.all([updating, readTeamStatus()]);
         revision = updated.revision;
@@ -480,6 +496,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expectedModelFrames?: number;
         beforeTool?: () => Promise<void>;
         beforeReference?: (frames: number) => Promise<void>;
+        prepareSteerFiles?: (
+          prepare: () => Promise<PreparedModelReferences | undefined>,
+        ) => Promise<PreparedModelReferences | undefined>;
+        modelTools?: (names: readonly string[]) => void;
         issuerRevoked?: true;
         issuerDenial?: 'AUTHORIZATION_DENIED';
         nativeCalls: NativeCall[];
@@ -814,6 +834,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               where run_id=${modelCall.execution.runId} and event_type='harness.native'
                 and payload->>'kind'='memory-root'`;
             expect(memoryRoot?.sealed).toBe(turn.delegated ? 0 : 1);
+            if (turn.frames > 0 && turn.prepareSteerFiles) {
+              const prepared = await turn.prepareSteerFiles(() =>
+                attached.prepareReferences!(modelCall, body.messages, active),
+              );
+              if (!prepared) {
+                turn.issuerRevoked = true;
+                response.writeHead(403).end();
+                return;
+              }
+              body.messages = prepared.messages;
+            }
             turn.frames++;
             const pluginDispatch =
               modelExecution.authority.teamModelDispatchGuard?.(
@@ -823,6 +854,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const teamOnThisTurn = teamEnabled && !turn.delegated;
             const names: string[] =
               body.tools?.map(({ name }: { name: string }) => name) ?? [];
+            turn.modelTools?.(names);
             expect(names).not.toContain('wait_agent');
             const staleListAgents = upgradeGrantTimeout && turn.frames === 2;
             const withoutSubagents = Boolean(turn.delegated || staleListAgents);
@@ -1201,6 +1233,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           accountHostKey: host,
           accountVocationalControl: true,
           accountSubagentControl: true,
+          accountSteerControl: true,
           additionalAccountEmployees: [
             colleagueProfile,
             secondColleagueProfile,
@@ -1635,6 +1668,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'upstreamUnavailable'
           | 'beforeTool'
           | 'beforeReference'
+          | 'prepareSteerFiles'
+          | 'modelTools'
           | 'nativeCalls'
           | 'reply'
           | 'runtimeDispatch'
@@ -1854,6 +1889,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         options?: {
           receiver?: DEntryEmployeeSessionBinding;
           beforeTool?: () => Promise<void>;
+          beforeReference?: Turn['beforeReference'];
+          prepareSteerFiles?: Turn['prepareSteerFiles'];
+          expectedModelFrames?: number;
+          modelTools?: Turn['modelTools'];
           moreCalls?: NativeCall[];
           prompt?: string;
           reply?: Turn['reply'];
@@ -1921,6 +1960,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ? [nativeCall, ...(options?.moreCalls ?? [])]
               : [],
             beforeTool: options?.beforeTool,
+            beforeReference: options?.beforeReference,
+            prepareSteerFiles: options?.prepareSteerFiles,
+            expectedModelFrames: options?.expectedModelFrames,
+            modelTools: options?.modelTools,
             reply: options?.reply,
           },
           signal,
@@ -1928,12 +1971,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const terminal = await finishTurn(active);
         if (upgradeGrantTimeout) expect(terminal.reason).toBe('completed');
         expect(
-          await queue.terminal(host, armed, 'succeeded', randomUUID()),
+          await queue.terminal(
+            host,
+            armed,
+            terminal.reason === 'completed' ? 'succeeded' : 'failed',
+            randomUUID(),
+          ),
         ).toBe(true);
         return {
           callId: active.turn.callId,
           result: active.turn.nativeResults[0],
           results: active.turn.nativeResults,
+          issuerDenial: active.turn.issuerDenial,
           runId: armed.id,
           terminal,
         };
@@ -2157,6 +2206,245 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ]);
       expect(lookup).toHaveBeenCalledTimes(2);
       expect(resultSeen).toHaveBeenCalledTimes(2);
+      async function acceptSteer(
+        requestId: string,
+        content: (
+          { type: 'text'; text: string } | { type: 'file'; receiptId: string }
+        )[],
+        issuer = context,
+      ) {
+        const allriceOccurrence = turns.get(sessionId)?.messageId;
+        if (!allriceOccurrence) throw Error('Missing accepted Steer target');
+        const ticket = await queue.enqueuePrompt(
+          context,
+          session,
+          {
+            requestId,
+            input: {
+              request: { sessionId, requestId, content, mode: 'queue' },
+            },
+          },
+          signal,
+        );
+        const begin = await queue.beginSteerQueued(
+          host,
+          issuer,
+          ticket.id,
+          session.threadId,
+        );
+        if (begin.kind !== 'armed')
+          throw Error('Expected a running root for Steer');
+        const scopeId = begin.attempt.attemptId;
+        const observer = fixture.owner.observeAccountPrompt(
+          {
+            adapterId: fixture.owner.modelAdapterId!,
+            sessionId,
+            requestId,
+            scopeId,
+            steerTargetMessageId: allriceOccurrence,
+            prepareTurn: false,
+          },
+          fixture.owner.revoked,
+          false,
+          true,
+        );
+        await observer.ready;
+        const receipt = z
+          .object({
+            kind: z.literal('steered'),
+            messageId: z.string(),
+            cursor: z.number(),
+          })
+          .parse(
+            await fixtureControl(
+              'steer-running-turn',
+              {
+                binding: session,
+                sessionId,
+                requestId,
+                scopeId,
+                allriceOccurrence,
+                content,
+              },
+              signal,
+            ),
+          );
+        expect(
+          await queue.commitSteerQueued(host, ticket.id, scopeId, {
+            ...receipt,
+            receiptId: receipt.messageId,
+          }),
+        ).toBe(true);
+        return {
+          taskId: ticket.id,
+          scopeId,
+          rootMessageId: allriceOccurrence,
+          messageId: receipt.messageId,
+          settled: observer.settled,
+        };
+      }
+      const fileSkill = skills.find(
+        ({ name }) => name === 'business-reconciliation',
+      )!;
+      const fileInstalled = await writeOfficialSkill(
+        fileSkill.id,
+        'install',
+        0,
+      );
+      const fileEnabled = await writeOfficialSkill(
+        fileSkill.id,
+        'enable',
+        fileInstalled.revision,
+      );
+      const documentRead = vocationalTools.find(
+        ({ ref }) => ref === 'workspace.document.read',
+      )!;
+      for (const revoked of [false, true]) {
+        const steeringLogin = await createSession(user);
+        const issuer = (await authenticateSession(steeringLogin.token, {
+          organizationId: org,
+          workspaceId: workspace,
+        }))!;
+        expect(issuer.sessionId).not.toBe(context.sessionId);
+        const fileName = 'steered-evidence.csv';
+        const csvRow = `${randomUUID()},42`;
+        const data = Buffer.from(`item,total\n${csvRow}\n`);
+        const checksum =
+          'sha256:' + createHash('sha256').update(data).digest('hex');
+        const {
+          value: { receiptId },
+        } = await fixture.owner.uploadAccountAttachment(
+          '3'.repeat(64),
+          { name: fileName, sessionId, operationId: randomUUID() },
+          async function* () {
+            yield data;
+          },
+          (checking) => fixture.current(issuer, binding, checking),
+          signal,
+        );
+        const args = { objectId: '' };
+        let steer: Awaited<ReturnType<typeof acceptSteer>> | undefined;
+        let stagedId: string | undefined;
+        const originalPut = LocalStorageAdapter.prototype.put;
+        const turn = await prompt(
+          false,
+          false,
+          { name: 'list_agents', args: {} },
+          {
+            moreCalls: [
+              { name: documentRead.name, args },
+              {
+                name: 'mcp__allrice__memory_remember',
+                args: { action: 'remember', summary: csvRow },
+              },
+            ],
+            expectedModelFrames: revoked ? 1 : 4,
+            async beforeReference(frames) {
+              if (frames !== 0) return;
+              steer = await acceptSteer(
+                randomUUID(),
+                [
+                  { type: 'text', text: '读取附上的当前对账样本。' },
+                  { type: 'file', receiptId },
+                ],
+                issuer,
+              );
+            },
+            async prepareSteerFiles(prepare) {
+              const storage = vi
+                .spyOn(LocalStorageAdapter.prototype, 'put')
+                .mockImplementationOnce(async function (
+                  this: LocalStorageAdapter,
+                  object,
+                  content,
+                ) {
+                  expect(object.checksum).toBe(checksum);
+                  stagedId = object.id;
+                  await originalPut.call(this, object, content);
+                  if (revoked) await revokeSession(steeringLogin.token);
+                });
+              try {
+                if (revoked) {
+                  await expect(prepare()).rejects.toMatchObject({
+                    code: 'AUTHORIZATION_DENIED',
+                  });
+                  return undefined;
+                }
+                const prepared = await prepare();
+                expect(stagedId).toEqual(expect.any(String));
+                args.objectId = stagedId!;
+                expect(
+                  prepared?.messages.find(({ id }) => id === steer?.messageId)
+                    ?.content,
+                ).toContainEqual({
+                  type: 'text',
+                  text: expect.stringContaining(
+                    JSON.stringify([
+                      { name: fileName, objectId: stagedId, checksum },
+                    ]),
+                  ),
+                });
+                return prepared;
+              } finally {
+                storage.mockRestore();
+              }
+            },
+          },
+        );
+        expect(stagedId).toEqual(expect.any(String));
+        expect(await steer?.settled).toBe('ended');
+        const [stored] =
+          await db`select state,object_key from allrice_storage_objects where id=${stagedId!}`;
+        const references =
+          await db`select file_name from allrice_file_references where object_id=${stagedId!}`;
+        const evidence = await db`select payload from allrice_run_events
+          where run_id=${turn.runId} and payload->>'source'='dsh-native-vocational-attachment-v1'`;
+        if (revoked) {
+          expect(turn.terminal.reason).toBe('error');
+          expect(turn.issuerDenial).toBe('AUTHORIZATION_DENIED');
+          expect(turn.results).toEqual([]);
+          expect(stored?.state).toBe('pending');
+          expect(references).toEqual([]);
+          expect(evidence).toEqual([]);
+          await expect(
+            authenticateSession(login.token, {
+              organizationId: org,
+              workspaceId: workspace,
+            }),
+          ).resolves.toMatchObject({ sessionId: context.sessionId });
+        } else {
+          expect(turn.terminal.reason).toBe('completed');
+          expect(turn.results[1]).toMatchObject({
+            isError: false,
+            text: expect.stringContaining(csvRow),
+          });
+          expect(turn.results[2]).toMatchObject({
+            isError: true,
+            text: expect.stringContaining('不得包含附件'),
+          });
+          expect(stored?.state).toBe('ready');
+          expect(
+            await readFile(join(isolated.storageRoot, stored!.object_key)),
+          ).toEqual(data);
+          expect(references).toEqual([{ file_name: fileName }]);
+          expect(evidence).toEqual([
+            {
+              payload: expect.objectContaining({
+                taskId: turn.runId,
+                messageId: steer?.rootMessageId,
+                steer: {
+                  taskId: steer?.taskId,
+                  scopeId: steer?.scopeId,
+                  messageId: steer?.messageId,
+                },
+                objectId: stagedId,
+                checksum,
+              }),
+            },
+          ]);
+        }
+      }
+      await writeOfficialSkill(fileSkill.id, 'disable', fileEnabled.revision);
       await expect(
         teamControl({ ...(await teamControl()), enabled: true }),
       ).resolves.toMatchObject({ enabled: true, revision: 1 });
@@ -3491,12 +3779,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         reply: afterRevoke,
       });
       expect(afterRevoke).toHaveBeenCalledOnce();
-      const resource = await submitSkill({
+      const readResource = {
         operation: 'read_resource',
         skillName: name,
         resourcePath: 'templates/check.txt',
         offset: null,
-      });
+      };
+      const resource = await submitSkill(readResource);
       const resourceStart = JSON.parse(resource.result!.text);
       expect(resourceStart).toMatchObject({
         kind: 'skill-resource',
@@ -3504,6 +3793,116 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         nextOffset: 16_384,
         resourcePin: expect.stringMatching(/^sha256:/),
       });
+      for (const batches of [[], [1], [2], [1, 1], [15]]) {
+        const memoryFact =
+          batches.length === 1
+            ? (
+                {
+                  1: '周报以北京时间统计',
+                  2: '周报指标保留两位小数',
+                } as Partial<Record<number, string>>
+              )[batches[0]!]
+            : undefined;
+        const admitted: {
+          requestId: string;
+          text: string;
+          messageId: string;
+        }[] = [];
+        const settled: Promise<'ended' | 'discarded'>[] = [];
+        const declarationOrder: string[][] = [];
+        const result = await prompt(
+          false,
+          false,
+          { name: 'skill', args: { name } },
+          {
+            prompt: '读取周报核对技能，再使用其模板。',
+            moreCalls: [
+              { name: employeeSkillAuthorTool, args: readResource },
+              ...(memoryFact
+                ? [
+                    {
+                      name: 'mcp__allrice__memory_remember',
+                      args: { action: 'remember', summary: memoryFact },
+                    },
+                  ]
+                : []),
+            ],
+            modelTools: (names) => declarationOrder.push([...names]),
+            async beforeReference(frames) {
+              const count = batches[frames];
+              if (!count) return;
+              for (let index = 0; index < count; index++) {
+                const requestId = randomUUID();
+                const text = memoryFact
+                  ? `请记住：${memoryFact}。核对编号 ${requestId}`
+                  : '追加周报核对项 ' + requestId;
+                const steer = await acceptSteer(requestId, [
+                  { type: 'text', text },
+                ]);
+                settled.push(steer.settled);
+                admitted.push({ requestId, text, messageId: steer.messageId });
+              }
+            },
+            reply(messages) {
+              for (const entry of admitted)
+                expect(JSON.stringify(messages)).toContain(entry.text);
+              return '已读取当前轮次要求的模板。';
+            },
+          },
+        );
+        expect(result.terminal.reason).toBe('completed');
+        expect(result.results[1]).toMatchObject({
+          isError: false,
+          text: expect.stringContaining(marker),
+        });
+        expect(declarationOrder).toHaveLength(memoryFact ? 4 : 3);
+        for (const names of declarationOrder)
+          expect(names).toEqual(declarationOrder[0]);
+        expect(await Promise.all(settled)).toEqual(admitted.map(() => 'ended'));
+        const [evidence] = await db`
+          select payload from allrice_run_events
+          where run_id=${result.runId} and payload->>'source'='dsh-native-execution-evidence-v1'
+            and payload->>'kind'='request'
+          order by sequence desc limit 1`;
+        const last = admitted.at(-1);
+        expect(evidence?.payload).toMatchObject({
+          contributingRequestIds: expect.arrayContaining(
+            admitted.map(({ requestId }) => requestId),
+          ),
+          human:
+            batches.at(-1) === 1
+              ? {
+                  kind: 'adopted-steering',
+                  occurrence: { messageId: last?.messageId },
+                }
+              : { kind: 'ordinary-human-message' },
+        });
+        if (memoryFact) {
+          const stored = await db`select summary from allrice_memories
+            where instance_id=${employee.id} and summary=${memoryFact} and archived_at is null`;
+          if (batches[0] === 1) {
+            expect(result.results[2]).toMatchObject({ isError: false });
+            expect(stored).toEqual([{ summary: memoryFact }]);
+            const [write] = await db`select payload->'tool'->'human' as human
+              from allrice_run_events where run_id=${result.runId}
+                and payload->>'source'='dsh-native-execution-evidence-v1'
+                and payload->>'kind'='memory-tool'`;
+            expect(write?.human).toMatchObject({
+              kind: 'adopted-steering',
+              occurrence: {
+                requestId: last?.requestId,
+                messageId: last?.messageId,
+              },
+            });
+          } else {
+            expect(result.results[2]).toMatchObject({
+              isError: true,
+              text: expect.stringContaining('当前唯一已采用的真人纯文本'),
+            });
+            expect(stored).toEqual([]);
+          }
+        }
+      }
       const resourceCatalog = (messages: unknown) =>
         z
           .array(z.object({ source: z.unknown() }))

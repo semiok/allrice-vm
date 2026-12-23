@@ -106,6 +106,74 @@ it('reports a Guest metadata receipt awaiting projection as active work', async 
   });
 });
 
+it('reports incomplete native work as busy and lets an active schedule block quiet', async () => {
+  const current = entry();
+  const signal = current.stop.signal;
+  const entries = new Map([[current.host.personId, current]]);
+  const owner = randomUUID();
+  const input = {
+    vmStore: {
+      read: async () => ({
+        ...current.host,
+        nativeCreated: true,
+        diskRetained: true,
+        phase: 'running',
+        leaseOwner: owner,
+      }),
+    },
+    store: {
+      read: async () => ({
+        key: current.host,
+        phase: 'running',
+        jobId: current.job!.jobId,
+      }),
+    },
+  } as unknown as AccountHostInput;
+  const native = createAccountHostNative(input, entries);
+  vi.spyOn(native, 'antActivity').mockResolvedValue({
+    busy: false,
+    revision: 1,
+  });
+  const readNativeActivity = vi
+    .fn()
+    .mockResolvedValueOnce({ complete: false, work: new Set(['turn']) })
+    .mockResolvedValue({ complete: true, work: new Set() });
+  const readScheduleCatalog = vi
+    .fn()
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ status: 'active' }])
+    .mockResolvedValue([]);
+  current.owner = {
+    revoked: signal,
+    nativeActivityRevision: () => 7,
+    readNativeActivity,
+    readScheduleCatalog,
+  } as unknown as NativeWebOwner;
+  const { control } = createAccountHostLifecycle(
+    input,
+    entries,
+    new Map(),
+    native,
+    createAccountHostInbox(input, entries, native),
+  );
+  const sample = () => control.readIdleSample!(current.host, signal, { owner });
+  await expect(sample()).resolves.toEqual({
+    revision: 7,
+    busy: true,
+    quiet: false,
+  });
+  await expect(sample()).resolves.toEqual({
+    revision: 7,
+    busy: false,
+    quiet: false,
+  });
+  await expect(sample()).resolves.toEqual({
+    revision: 7,
+    busy: false,
+    quiet: true,
+  });
+});
+
 it('passes delegated root authorization through to the Guest write boundary', async () => {
   const current = entry();
   const signal = current.stop.signal;

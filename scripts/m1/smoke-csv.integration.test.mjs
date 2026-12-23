@@ -13,6 +13,7 @@ import { createChatSession } from '../../packages/database/src/workspace/service
 import {
   findSmokeCsvDelivery,
   smokeCsvProofSql,
+  smokeOfficeProofSql,
   validateSmokeCsvPng,
 } from './smoke-reply.mjs';
 
@@ -23,6 +24,8 @@ const fileName = '渠道汇总.png';
 const nativeSessionId = 'dsh-smoke-native-session';
 const turn = 3;
 const artifact = 'sha256:' + 'a'.repeat(64);
+const docxMediaType =
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const chunk = (type, data = Buffer.alloc(0)) => {
   const result = Buffer.alloc(data.length + 12);
   result.writeUInt32BE(data.length);
@@ -52,7 +55,7 @@ const metadata = {
 };
 const rollback = Error('roll back isolated smoke assertion');
 
-suite('4.x CSV smoke proof on the migrated PostgreSQL schema', () => {
+suite('4.x delivery smoke proof on the migrated PostgreSQL schema', () => {
   let fixture, db, input, observed, ids, scope;
   beforeAll(async () => {
     fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
@@ -89,7 +92,7 @@ suite('4.x CSV smoke proof on the migrated PostgreSQL schema', () => {
     );
     const account = 'smoke-fixture';
     await db`update allrice_users set username=${account} where id=${user}`;
-    scope = { org, workspace, user };
+    scope = { org, workspace, user, loginSessionId: login.id };
     ids = { task, run, step, object, deliverable, request };
     input = { threadId, nativeSessionId, turn, prompt, account };
     observed = { nativeSessionId, turn, files: [fileName] };
@@ -155,6 +158,10 @@ suite('4.x CSV smoke proof on the migrated PostgreSQL schema', () => {
       mediaType = 'image/png',
       expired = false,
       stepId = step,
+      kind = 'file',
+      format = 'png',
+      name = fileName,
+      requestId = 'dsh-delivery:' + 'a'.repeat(64) + ':' + 'b'.repeat(64),
     } = overrides;
     const createdAt = expired
       ? new Date(Date.now() - 2 * 86_400_000)
@@ -166,12 +173,12 @@ suite('4.x CSV smoke proof on the migrated PostgreSQL schema', () => {
         ${metadata.sizeBytes},${metadata.checksum},${state},${immutable},${createdAt},${expires})`;
     await tx`insert into allrice_deliverable_versions(id,organization_id,workspace_id,owner_id,object_id,series_id,
       version,session_id,format,file_name)
-      values(${deliverable},${org},${workspace},${user},${object},gen_random_uuid(),1,${input.threadId},'png',${fileName})`;
+      values(${deliverable},${org},${workspace},${user},${object},gen_random_uuid(),1,${input.threadId},${format},${name})`;
     await tx`insert into allrice_workbench_artifacts(version_id,organization_id,workspace_id,owner_id,run_id,kind,
       provenance,request_id,request_digest)
-      values(${deliverable},${org},${workspace},${user},${run},'file',
+      values(${deliverable},${org},${workspace},${user},${run},${kind},
         ${db.json({ kind: 'tool_result', runId: run, stepId, operationId: null })},
-        ${'dsh-delivery:' + 'a'.repeat(64) + ':' + 'b'.repeat(64)},${artifact})`;
+        ${requestId},${artifact})`;
   }
 
   async function withDelivery(test, overrides) {
@@ -186,6 +193,33 @@ suite('4.x CSV smoke proof on the migrated PostgreSQL schema', () => {
 
   const proof = async (tx, changes = {}) =>
     (await tx.unsafe(smokeCsvProofSql({ ...input, ...changes })))[0]?.proof;
+  const officeProof = async (tx) =>
+    (await tx.unsafe(smokeOfficeProofSql(input)))[0]?.proof;
+  const callKey = 'sha256:' + 'c'.repeat(64);
+  const officeDelivery = {
+    kind: 'document',
+    format: 'docx',
+    name: '办公交付.docx',
+    mediaType: docxMediaType,
+    requestId: 'd-entry-data:' + callKey,
+  };
+  async function recordExportClaim(tx, overrides = {}) {
+    const { org, workspace, loginSessionId } = scope;
+    await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+      values(gen_random_uuid(),${org},${workspace},${ids.run},2,'harness.native',
+        ${db.json({
+          source: 'dsh-native-tool-operation-v1',
+          kind: 'claim',
+          tool: 'workspace.export.create',
+          taskId: ids.task,
+          operationId: randomUUID(),
+          turn,
+          loginSessionId,
+          session: { nativeSessionId, threadId: input.threadId },
+          callKey,
+          ...overrides,
+        })})`;
+  }
   const find = (proof, changes = {}) =>
     findSmokeCsvDelivery({
       observed,
@@ -211,6 +245,71 @@ suite('4.x CSV smoke proof on the migrated PostgreSQL schema', () => {
         validateSmokeCsvPng(bytes, find(confirmed), 'image/png'),
       ).toMatchObject({ width: 1, height: 1 });
     }));
+
+  it.each(['document', 'file'])(
+    'accepts a %s Office artifact with an exact export claim',
+    (kind) =>
+      withDelivery(
+        async (tx) => {
+          await recordExportClaim(tx);
+          expect((await officeProof(tx)).objects).toEqual([
+            expect.objectContaining({
+              id: ids.object,
+              runId: ids.run,
+              fileName: officeDelivery.name,
+              mediaType: docxMediaType,
+              checksum: metadata.checksum,
+            }),
+          ]);
+        },
+        { ...officeDelivery, kind },
+      ),
+  );
+
+  it.each([
+    { turn: turn - 1 },
+    { callKey: 'sha256:' + 'd'.repeat(64) },
+    { loginSessionId: randomUUID() },
+    { taskId: randomUUID() },
+    { tool: 'workspace.document.read' },
+  ])('refuses a document when the exact export claim differs: %j', (claim) =>
+    withDelivery(async (tx) => {
+      await recordExportClaim(tx, claim);
+      expect((await officeProof(tx)).objects).toEqual([]);
+    }, officeDelivery),
+  );
+
+  it('does not accept an Office export with the wrong MIME', () =>
+    withDelivery(
+      async (tx) => {
+        await recordExportClaim(tx);
+        expect((await officeProof(tx)).objects).toEqual([]);
+      },
+      { ...officeDelivery, mediaType: 'application/octet-stream' },
+    ));
+
+  it('keeps the native presented Office branch file-only', async () => {
+    const presented = { ...officeDelivery, requestId: undefined };
+    await withDelivery(async (tx) => {
+      expect((await officeProof(tx)).objects).toEqual([]);
+    }, presented);
+    await withDelivery(
+      async (tx) => {
+        expect((await officeProof(tx)).objects).toMatchObject([
+          { id: ids.object },
+        ]);
+      },
+      { ...presented, kind: 'file' },
+    );
+  });
+
+  it('keeps the CSV and PNG proof file-only', () =>
+    withDelivery(
+      async (tx) => {
+        expect((await proof(tx)).objects).toEqual([]);
+      },
+      { kind: 'document' },
+    ));
 
   it('rejects a different login owner, root, prompt or turn', () =>
     withDelivery(async (tx) => {

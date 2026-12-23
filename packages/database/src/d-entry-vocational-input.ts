@@ -16,6 +16,13 @@ import {
   writeDEntryToolStorage,
 } from './d-entry-tool-storage.ts';
 import type { DEntryToolOperationClaim } from './d-entry-tool-operation-claim.ts';
+import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
+import { readDEntryLoginDispatchDeadlines } from './d-entry-account-model-selection.ts';
+import {
+  readAdmittedSteers,
+  readSteeredInto,
+} from './d-entry-task-queue/steer.ts';
+import type { Row } from './d-entry-task-queue/types.ts';
 import { RuntimePolicyError } from './runtime-policy-digest.ts';
 
 export const vocationalInputSource = 'dsh-native-vocational-attachment-v1';
@@ -28,8 +35,18 @@ const unavailable = () =>
   new RuntimePolicyError('d_entry_vocational_input_unavailable');
 type Authority = Pick<
   DEntryToolOperationClaim,
-  'session' | 'taskId' | 'taskClaimId'
+  | 'session'
+  | 'taskId'
+  | 'taskClaimId'
+  | 'instanceId'
+  | 'leaseEpoch'
+  | 'generation'
 >;
+type InputProof = {
+  rootMessageId: string;
+  steer?: { taskId: string; scopeId: string; messageId: string };
+  logins?: readonly string[];
+};
 
 /** Host preflight borrows from the main pool before it joins this transaction. */
 export async function withDEntryVocationalInputTransaction<T>(
@@ -59,13 +76,20 @@ export async function publishDEntryVocationalInputs(
     session,
     taskId,
     taskClaimId,
+    instanceId,
+    leaseEpoch,
+    generation,
     runId,
+    humanKind,
+    scopeId,
     messageId,
     requestId,
     files,
     signal,
   }: Authority & {
     runId: string;
+    humanKind: 'ordinary-human-message' | 'adopted-steering';
+    scopeId: string;
     messageId: string;
     requestId: string;
     files: readonly { name: string; checksum: string; data: string }[];
@@ -86,6 +110,7 @@ export async function publishDEntryVocationalInputs(
     threadId,
     nativeSessionId,
     employeeInstanceId,
+    vmId,
   } = session;
   const maximumBytes = 20 * 1024 * 1024;
   if (
@@ -145,25 +170,125 @@ export async function publishDEntryVocationalInputs(
     });
     return { object, bytes, name };
   });
-  async function scoped(tx: TransactionSql, callback: () => Promise<void>) {
+  async function lockInput(tx: TransactionSql): Promise<InputProof> {
+    const queueScope = tx`source='prompt' and native_receipt_id is not null
+      and organization_id=${organizationId} and workspace_id=${workspaceId} and person_id=${personId}
+      and employee_instance_id=${employeeInstanceId} and thread_id=${threadId}
+      and vm_id=${vmId} and native_session_id=${nativeSessionId}`;
+    if (humanKind === 'ordinary-human-message') {
+      const [root] = await tx`select id from allrice_d_entry_task_queue
+        where id=${taskId} and claim_id=${taskClaimId} and state='running'
+          and native_message_id=${messageId} and request_id=${requestId}
+          and ${queueScope} for share`;
+      if (!root) throw unavailable();
+      return { rootMessageId: messageId };
+    }
+    if (humanKind !== 'adopted-steering') throw unavailable();
+    await assertDEntryAccountHostWriter(
+      tx,
+      { organizationId, personId, vmId, instanceId, leaseEpoch, generation },
+      true,
+    );
+    const findSteer = (input: Row['input']) => {
+      const matches = readAdmittedSteers(input).filter(
+        (steer) => steer.requestId === requestId && steer.scopeId === scopeId,
+      );
+      const [match] = matches;
+      return matches.length === 1 && match?.taskId !== taskId
+        ? match
+        : undefined;
+    };
+    // Discover the candidate primary key without taking the root lock first.
+    // Recheck the admission after pinning both rows in the A4 writer's order.
+    const [candidate] = await tx<Pick<Row, 'input'>[]>`
+      select input from allrice_d_entry_task_queue
+      where id=${taskId} and claim_id=${taskClaimId} and state='running' and ${queueScope}`;
+    const steerId = candidate && findSteer(candidate.input)?.taskId;
+    if (!steerId) throw unavailable();
+    const locked = await tx<
+      Pick<
+        Row,
+        | 'id'
+        | 'input'
+        | 'state'
+        | 'claim_id'
+        | 'request_id'
+        | 'native_attempt_id'
+        | 'native_message_id'
+        | 'native_cursor'
+        | 'login_session_id'
+      >[]
+    >`select id,input,state,claim_id,request_id,native_attempt_id,native_message_id,native_cursor,login_session_id
+      from allrice_d_entry_task_queue
+      where id in ${tx([taskId, steerId])} and ${queueScope}
+      order by id for share`;
+    const root = locked.find(({ id }) => id === taskId);
+    const steer = locked.find(({ id }) => id === steerId);
+    const admitted = root && findSteer(root.input);
+    const target = steer && readSteeredInto(steer.input);
+    if (
+      root?.state !== 'running' ||
+      root.claim_id !== taskClaimId ||
+      !root.login_session_id ||
+      !root.native_message_id ||
+      admitted?.taskId !== steerId ||
+      steer?.state !== 'succeeded' ||
+      steer.request_id !== requestId ||
+      steer.native_attempt_id !== scopeId ||
+      steer.native_message_id !== messageId ||
+      steer.native_cursor === null ||
+      target?.taskId !== taskId ||
+      target.messageId !== messageId ||
+      target.cursor !== Number(steer.native_cursor)
+    )
+      throw unavailable();
+
+    // A4 keeps the steering actor on the root's admission. The queued row
+    // retains the login that originally enqueued it.
+    const logins = [
+      ...new Set([root.login_session_id, admitted.loginSessionId]),
+    ];
+    return {
+      rootMessageId: root.native_message_id,
+      steer: { taskId: steerId, scopeId, messageId },
+      logins,
+    };
+  }
+  async function scoped(
+    tx: TransactionSql,
+    callback: (proof: InputProof) => Promise<void>,
+  ) {
     signal.throwIfAborted();
     await tx`set local lock_timeout = '500ms'`;
     await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
     await lockDEntryVocationalInputSkills(tx, organizationId);
+    // The business authorizer takes its own root share lock. Pin the Steer
+    // pair first so its root and queued rows are acquired in primary-key order.
+    const steering =
+      humanKind === 'adopted-steering' ? await lockInput(tx) : undefined;
     return authorize(tx, signal, async () => {
-      const [exact] = await tx`select id from allrice_d_entry_task_queue
-        where id=${taskId} and claim_id=${taskClaimId} and native_message_id=${messageId}
-          and request_id=${requestId} and native_receipt_id is not null and source='prompt' and state='running'
-          and organization_id=${organizationId} and workspace_id=${workspaceId} and person_id=${personId}
-          and employee_instance_id=${employeeInstanceId} and thread_id=${threadId}
-          and native_session_id=${nativeSessionId} for share`;
+      const proof = steering ?? (await lockInput(tx));
+      let deadline: number | undefined;
+      if (proof.logins) {
+        // The business authorizer already holds the user row.
+        const deadlines = await readDEntryLoginDispatchDeadlines(
+          tx,
+          personId,
+          proof.logins,
+        );
+        if (deadlines.size !== proof.logins.length) throw unavailable();
+        deadline = Math.min(...deadlines.values());
+      }
       const [run] =
         await tx`select id from allrice_runs where id=${runId} and organization_id=${organizationId}
         and workspace_id=${workspaceId} and owner_id=${personId} and visibility='private'
         and state='running' and execution_spec->>'generation'='4.0' for no key update`;
-      if (!exact || !run) throw unavailable();
-      await callback();
+      if (!run || (deadline !== undefined && performance.now() >= deadline))
+        throw unavailable();
+      await callback(proof);
       signal.throwIfAborted();
+      if (deadline !== undefined && performance.now() >= deadline)
+        throw unavailable();
     });
   }
   const objects = inputs.map(({ object }) => object);
@@ -176,24 +301,27 @@ export async function publishDEntryVocationalInputs(
   for (const { object, bytes } of inputs)
     await writeDEntryToolStorage(storage, object, bytes, signal);
 
-  const events = inputs.map(({ object, name }) => ({
-    eventId: cloudStableId(vocationalInputSource + ':event:' + object.id),
-    name,
-    objectId: object.id,
-    payload: {
-      source: vocationalInputSource,
-      taskId,
-      messageId,
-      nativeSessionId,
-      employeeInstanceId,
-      threadId,
-      objectId: object.id,
-      checksum: object.checksum,
-    },
-  }));
   await withDEntryVocationalInputTransaction(
     (tx) =>
-      scoped(tx, async () => {
+      scoped(tx, async ({ rootMessageId, steer }) => {
+        // Tool readers recognize selected uploads under the Run's root
+        // receipt. Preserve the exact occurrence that supplied the bytes too.
+        const events = inputs.map(({ object, name }) => ({
+          eventId: cloudStableId(vocationalInputSource + ':event:' + object.id),
+          name,
+          objectId: object.id,
+          payload: {
+            source: vocationalInputSource,
+            taskId,
+            messageId: rootMessageId,
+            ...(steer && { steer }),
+            nativeSessionId,
+            employeeInstanceId,
+            threadId,
+            objectId: object.id,
+            checksum: object.checksum,
+          },
+        }));
         const existing = await tx<{ id: string; matches: boolean }[]>`
         select e.id,(e.run_id=${runId} and e.organization_id=${organizationId}
           and e.workspace_id=${workspaceId} and e.event_type='harness.native'

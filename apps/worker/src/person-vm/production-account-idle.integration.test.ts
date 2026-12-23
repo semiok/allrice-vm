@@ -4141,7 +4141,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           _host: DEntryAccountHostKey,
           _signal: AbortSignal,
           frozen?: { owner: string },
-        ) => {
+        ): Promise<{ quiet: boolean; revision: number; busy?: boolean }> => {
           expect(_host).toEqual(host);
           expect(frozen?.owner).toBeTruthy();
           expect((await store.read(host.personId))?.leaseOwner).toBe(
@@ -5284,6 +5284,31 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     expect(f.h.log).not.toContain('native:stop');
     expect(f.h.mounts.has(f.host.vmId)).toBe(true);
   });
+
+  it.each([1, 2])(
+    'blocks known native work at idle sample %s without stopping the VM',
+    async (sample) => {
+      const f = await setup();
+      if (sample === 2)
+        f.native.readIdleSample.mockResolvedValueOnce({
+          quiet: true,
+          revision: 0,
+        });
+      f.native.readIdleSample.mockResolvedValueOnce({
+        busy: true,
+        quiet: false,
+        revision: 1,
+      });
+      await expect(f.drain()).rejects.toMatchObject({
+        code: 'VM_ACTIVE',
+        phase: 'CURRENT_ACTIVE',
+      });
+      expect(f.native.readIdleSample).toHaveBeenCalledTimes(sample);
+      expect(f.h.log).not.toContain('native:stop');
+      expect(f.h.mounts.has(f.host.vmId)).toBe(true);
+      expect(f.h.states.get(f.host.vmId)).toBe('running');
+    },
+  );
 
   it.each(['joined', 'detach ack lost', 'still running'] as const)(
     'uses production predecessor observation without a local Account Host owner: %s',

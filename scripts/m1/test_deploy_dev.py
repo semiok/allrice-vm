@@ -194,6 +194,47 @@ class DeployDevMigrations(unittest.TestCase):
         verdict, _, printed = p.stdout.strip().partition(' ')
         return verdict == 'OK', printed
 
+    def test_nested_launchctl_status_keeps_the_parent_cleanup_exit(self):
+        receipt = os.path.join(self.tmp, 'terminal.json')
+        subprocess.run([sys.executable, os.path.join(HERE, 'deploy-result.py'),
+                        'start', receipt, 'test-deploy'], check=True)
+        # Use the real job_state and Apple's Bash. The unguarded substitution
+        # also inherits ERR, so it exercises the parent-only receipt fence.
+        result = self.run_dd(textwrap.dedent('''
+            RESULT_FILE="$RECEIPT"
+            RESULT_ID=test-deploy
+            release_lock() {
+              local state probe
+              state=$(job_state fixture)
+              [ "$state" = gone ]
+              probe=$("$M1_LAUNCHCTL" print "gui/$M1_UID/fixture") || [ "$?" -eq 113 ]
+              probe=$(false || printf recovered)
+              [ "$probe" = recovered ]
+              "$M1_PY" -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"] == "running"' "$RECEIPT"
+              echo cleanup-complete
+            }
+            exit 4
+        '''), [], RECEIPT=receipt)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertEqual(result.stdout.splitlines(),
+                         ['cleanup-complete', '[deploy-dev] terminal result: ' + receipt])
+        with open(receipt) as file:
+            data = json.load(file)
+        self.assertEqual((data['status'], data['exitCode'], data['initialExitCode']),
+                         ('completed', 4, 4))
+
+    def test_terminal_persistence_failure_changes_only_a_successful_exit(self):
+        for initial, expected in [(0, 74), (4, 4)]:
+            with self.subTest(exit_code=initial):
+                result = self.run_dd(textwrap.dedent('''
+                    RESULT_FILE="$RECEIPT"
+                    RESULT_ID=test-deploy
+                    release_lock() { return 0; }
+                    exit "$INITIAL"
+                '''), [], RECEIPT=os.path.join(self.tmp, 'missing.json'), INITIAL=str(initial))
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertIn('could not persist terminal receipt', result.stderr)
+
     def test_release_node_pin_selects_new_generation_and_old_rollback(self):
         upgrade = self.release(sha='b' * 40)
         write(os.path.join(upgrade, 'package.json'), '{"engines":{"node":">=24.22.3"}}')

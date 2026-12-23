@@ -1,9 +1,11 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
 import {
   DEntryDelegationToolName,
   MATERIALS_SCIENCE_PACK_ID,
@@ -48,6 +50,10 @@ import {
   readSubagentPluginGrant,
 } from '@allrice/database/subagent-plugin';
 import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
+import {
+  createEgressGateway,
+  type GuestEgressAccess,
+} from '@allrice/egress-gateway';
 import { changeTeamTaskPlugin } from '../../../../packages/database/src/team-task-plugin.fixture.ts';
 import {
   installPrincipalSkillProvider,
@@ -102,6 +108,7 @@ import {
   listen,
 } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
+import { createProductionEgressAuthority } from '../person-vm/production-egress-authority.js';
 import type { ProductionAccountModelOwner } from '../person-vm/production-account-model.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
 import { vocationalTools } from '../person-vm/production-vocational-tools.js';
@@ -360,6 +367,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       let startChildren = false;
       let dispatchedChildren = false;
       let denyAssistantReference = false;
+      const denyModelSelection = new AsyncLocalStorage<boolean>();
+      const modelDenials = new Map<
+        boolean,
+        Promise<{ status: number; reason: string | null }>
+      >();
+      let modelDenialEgress!: GuestEgressAccess;
       const blockedCompaction = { armed: false, started: deferred() };
       let summary = '';
       const reinstallation = {
@@ -482,7 +495,54 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ({ path }) => path === request.url,
             )?.resolve;
             if (!resolve) throw Error('Missing production reference route');
-            const resolved = await resolve(request, binding, active);
+            let input = request;
+            if (
+              startChildren &&
+              modelDenials.size < 2 &&
+              request.url === '/v1/reference'
+            ) {
+              const chunks: Buffer[] = [];
+              for await (const chunk of request)
+                chunks.push(Buffer.from(chunk));
+              const body = Buffer.concat(chunks).toString('utf8');
+              const selection = JSON.parse(body) as {
+                sessionId: string;
+                subagentGrantEpoch?: string;
+              };
+              const child = selection.sessionId !== id;
+              if (!modelDenials.has(child)) {
+                expect(selection.subagentGrantEpoch).toEqual(
+                  expect.any(String),
+                );
+                const probe = (async () => {
+                  const denied = await fetch(
+                    modelDenialEgress.origin + '/v1/reference',
+                    {
+                      method: 'POST',
+                      headers: {
+                        authorization: 'Bearer ' + modelDenialEgress.capability,
+                        'content-type': 'application/json',
+                      },
+                      body,
+                      signal: active,
+                    },
+                  );
+                  await denied.arrayBuffer();
+                  return {
+                    status: denied.status,
+                    reason: denied.headers.get('x-allrice-model-denial'),
+                  };
+                })();
+                modelDenials.set(child, probe);
+                await probe;
+              }
+              input = Object.assign(Readable.from(chunks), {
+                headers: request.headers,
+                method: request.method,
+                url: request.url,
+              }) as IncomingMessage;
+            }
+            const resolved = await resolve(input, binding, active);
             await resolved.dispatch(response, active);
             // Lose both Team recheck replies after the reference is issued.
             // The child turns and native list result have already succeeded.
@@ -1397,10 +1457,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       cleanup.push(() => gateway.close());
       type Attach = typeof modelExecution.attach;
+      const current = createProductionPersonVmAuthority(life);
+      const egressAuthority = createProductionEgressAuthority({
+        startup: {
+          catalog() {
+            throw Error('Expected an account model route');
+          },
+        },
+        modelAuthority: modelExecution.authority,
+        modelRoute: selected,
+        accountHost: true,
+        lifetime: life,
+      });
       const attached = await modelExecution.attach(
         {
           account,
-          current: createProductionPersonVmAuthority(life),
+          current,
           lifetime: life,
           providers: { applicationBuild: build },
           nativeExecutionBuild: build,
@@ -1412,8 +1484,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           scoped: {
             accountModelSelection: option,
             allowsAccountSelection: (_vm, native) =>
-              native.parentSessionId === null ||
-              native.accountSubagent === true,
+              !denyModelSelection.getStore() &&
+              (native.parentSessionId === null ||
+                native.accountSubagent === true),
             accountModelPin: () => undefined,
             applies: () => false,
             select: (_vm, native) => selectScopedModel([], native, fallback),
@@ -1435,7 +1508,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           async assertRouteCurrent() {
             return life;
           },
-          bindReference() {},
+          bindReference: (call, active) =>
+            egressAuthority.bindModelCall(call, active, 'model-reference'),
           async issueCall(call) {
             const reference = randomBytes(32).toString('base64url');
             calls.set(reference, call);
@@ -1444,6 +1518,60 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
       );
       cleanup.push(() => attached.close());
+      const referenceService = attached.references?.find(
+        ({ path }) => path === '/v1/reference',
+      );
+      if (!referenceService?.resolve)
+        throw Error('Missing model reference service');
+      const resolve = referenceService.resolve;
+      const referenceEgress = createEgressGateway({
+        authority: egressAuthority.authority,
+        vm: {
+          async assertAdmissionBinding(context, expected, active) {
+            expect(expected).toEqual(binding);
+            await current.authority.authorize(context, 'read', active);
+          },
+        },
+        admission: new FixtureAdmission(),
+        transport: {
+          async read() {
+            throw Error('Unexpected egress upstream');
+          },
+        },
+        revokeModel: async () => {},
+        policy: { routes: [] },
+        provisioner: {
+          endpoint: async () => ({
+            host: '127.0.0.1',
+            port: 0,
+            guestOrigin: 'http://127.0.0.1:0',
+          }),
+          async install(_binding, _mount, access) {
+            modelDenialEgress = access;
+          },
+          remove: async () => {},
+        },
+        services: [
+          {
+            ...referenceService,
+            resolve: (...args) =>
+              denyModelSelection.run(true, () => resolve(...args)),
+          },
+        ],
+        lifetime: life,
+      });
+      const referenceEgressReceipt = await referenceEgress.prepare(
+        binding,
+        { mount: '/synthetic', gatewayPorts: [] },
+        signal,
+      );
+      cleanup.push(() =>
+        referenceEgress.revoke(
+          referenceEgressReceipt,
+          'stop',
+          AbortSignal.timeout(4_000),
+        ),
+      );
       async function prompt(
         text: string,
         expected?: {
@@ -1823,6 +1951,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         persisted: { reply: expectedReply, toolCallId: () => parallelListId },
       });
       startChildren = false;
+      await expect(modelDenials.get(true)).resolves.toEqual({
+        status: 403,
+        reason: 'D_ENTRY_ACCOUNT_SUBAGENT_MODEL_DENIED',
+      });
+      await expect(modelDenials.get(false)).resolves.toEqual({
+        status: 502,
+        reason: null,
+      });
       expect(summary).toBe(expectedReply);
       expect(droppedTeamReads).toBe(2);
       expect(

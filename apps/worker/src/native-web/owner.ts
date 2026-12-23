@@ -2008,14 +2008,27 @@ export async function openNativeWebOwner(input: {
       async accountMemoryPrompt(
         expected: NativePromptOccurrence,
         caller: AbortSignal,
+        root = expected,
       ) {
-        if (!input.account || expected.parentSessionId !== undefined)
+        if (
+          !input.account ||
+          expected.parentSessionId !== undefined ||
+          root.parentSessionId !== undefined ||
+          root.sessionId !== expected.sessionId ||
+          root.turn !== expected.turn
+        )
           throw new PersonVmError('AUTHORIZATION_DENIED');
         const entry = accountPrompts.get(accountPromptKey(expected));
-        if (!entry) return null;
-        const revoked = entry.revoked;
+        const rootEntry = accountPrompts.get(accountPromptKey(root));
+        if (!entry || !rootEntry) return null;
+        const revoked =
+          entry === rootEntry
+            ? entry.revoked
+            : AbortSignal.any([entry.revoked, rootEntry.revoked]);
         using claim = createLinkedAbortSignal([caller, revoked]);
         await entry.observer.assertClaimed(claim.signal, expected);
+        if (!isDeepStrictEqual(root, expected))
+          await rootEntry.observer.assertClaimed(claim.signal, root);
         revoked.throwIfAborted();
         return {
           revoked,

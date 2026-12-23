@@ -750,9 +750,18 @@ export async function setupNativeWebFixture(
                  if (steer && Object.hasOwn(steer, body.command)) {
                    const { binding } = body.args;
                    const workspace = enrolled.get(binding.employeeInstanceId);
-                   if (workspace?.id !== binding.nativeWorkspaceId)
+                   const home = ${JSON.stringify(configuration.workdir)};
+                   const primary = !workspace &&
+                     binding.employeeInstanceId === config.employees[0].employeeInstanceId &&
+                     ctx.workspaceRegistry.list().some(entry =>
+                       entry.id === binding.nativeWorkspaceId &&
+                       entry.path === home &&
+                       entry.sessionIds.includes(binding.nativeSessionId));
+                   if (!primary && workspace?.id !== binding.nativeWorkspaceId)
                      return new Response(null, {status: 403});
-                   const args = { ...body.args, binding: { ...binding, cwd: workspace.cwd } };
+                   const args = { ...body.args, binding: workspace
+                     ? { ...binding, cwd: workspace.cwd }
+                     : { ...binding, cwd: home, preset: { ...binding.preset, agentPreset: 'standard' } } };
                    return Response.json({ value: await steer[body.command](args, signal) });
                  }
                  if (steer && body.command === 'has-attachment-receipts') {

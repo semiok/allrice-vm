@@ -653,6 +653,7 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
   const empty = {
     request: request ?? null,
     human: null,
+    memoryWriteText: null,
     ...(Array.isArray(config?.tools) && {
       toolSchemas: config.tools,
     }),
@@ -670,21 +671,16 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
   const occurrences = new Map(
     origin.prompts.map((prompt) => [prompt.messageId, prompt]),
   );
-  let group = [];
+  const inputClaims = [];
+  let competingInput = false;
+  let unsupportedInput = false;
+  let step;
   let cleanMemoryTurn = true;
   let lastScheduleCall = -1;
-  let originalGroup;
-  let latestGroup;
   for (const event of currentTurn) {
     if (event.type === 'tool/call' && isNativeScheduleMutation(event.data.name))
       lastScheduleCall = event.seq;
-    if (event.type === 'step/start') {
-      if (group.length) {
-        originalGroup ??= group;
-        latestGroup = group;
-        group = [];
-      }
-    }
+    if (event.type === 'step/start') step = event.data.step;
     if (
       event.type === 'user/message' &&
       !isNativeScheduleChangeNotice(event.data) &&
@@ -701,48 +697,65 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
         ))
     )
       cleanMemoryTurn = false;
-    if (event.type !== 'user/message' || !nativeOriginInput(event.data.source))
+    if (event.type !== 'user/message') continue;
+    if (
+      isNativeRuntimeContext(event.data.source, event) ||
+      isNativeScheduleChangeNotice(event.data) ||
+      isNativeSkillInstructions(event)
+    )
       continue;
     const occurrence = occurrences.get(event.data.id);
     const input = occurrence && adoptedInput(event.data);
-    if (!input?.textOnly || group.length) cleanMemoryTurn = false;
-    group.push(
-      input
-        ? {
-            proof: { occurrence, sequence: event.seq, digest: input.digest },
-            textOnly: input.textOnly,
-            files: input.files,
-            text: input.text,
-          }
-        : null,
-    );
-    if (occurrence) occurrences.delete(event.data.id);
+    if (
+      !occurrence ||
+      event.data.source?.kind !== 'user' ||
+      event.surfaceOp !== 'append' ||
+      !Number.isSafeInteger(step)
+    ) {
+      competingInput = true;
+      continue;
+    }
+    occurrences.delete(event.data.id);
+    if (!input) {
+      unsupportedInput = true;
+      continue;
+    }
+    inputClaims.push({
+      proof: { occurrence, sequence: event.seq, digest: input.digest },
+      step,
+      steerTargetMessageId: event.data.source.principal?.steerTargetMessageId,
+      ...input,
+    });
   }
-  if (occurrences.size) return empty;
-  if (group.length) {
-    originalGroup ??= group;
-    latestGroup = group;
-  }
-  const first = originalGroup?.length === 1 ? originalGroup[0] : null;
-  const originalHuman = first?.textOnly ? first.proof : null;
-  const latest = latestGroup?.length === 1 ? latestGroup[0] : null;
+  if (competingInput || occurrences.size)
+    return { ...empty, competingInput: true };
+  if (unsupportedInput) return empty;
+  const [first] = inputClaims;
+  const tail = inputClaims.at(-1);
+  const latest = inputClaims.at(-2)?.step === tail?.step ? null : tail;
   const vocationalFiles = latest?.files.length ? latest.files : null;
   return {
     ...empty,
-    human: latest?.proof ?? null,
+    // If two inputs share the latest step, only the original prompt can
+    // identify the tool channel. Neither extra input is the sole write source.
+    human: (latest ?? first)?.proof ?? null,
+    inputClaims: inputClaims.map(({ proof, step, steerTargetMessageId }) => ({
+      proof,
+      step,
+      steerTargetMessageId,
+    })),
     memoryWriteText:
       cleanMemoryTurn &&
       latest?.textOnly &&
-      originalHuman &&
+      first?.textOnly &&
       latest.proof.sequence > lastScheduleCall
         ? latest.text
         : null,
     vocationalFiles,
-    originalHuman: latest?.textOnly === false ? null : originalHuman,
+    originalHuman: first?.proof ?? null,
     firstMemoryAttempt:
-      !vocationalFiles &&
-      !!originalHuman &&
-      originalGroup === latestGroup &&
+      inputClaims.length === 1 &&
+      first.textOnly &&
       !currentTurn.some(
         ({ type }) =>
           type === 'assistant/message' || type === 'assistant/attempt',

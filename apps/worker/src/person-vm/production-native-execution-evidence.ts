@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   nativeMemoryRememberVersion,
   type ApplicationBuiltinModulesProjection,
@@ -303,7 +304,8 @@ export async function recordNativeExecutionRequest(
         moduleConfigRevisionRef: origin.moduleConfigRevisionRef ?? null,
       };
       if (!saved) {
-        if (alreadyPersisted) return null;
+        if (alreadyPersisted || origin.human?.kind === 'adopted-steering')
+          return null;
         const [oldAttempt] = await tx`
         select id from allrice_run_events
         where run_id=${run.runId} and id<>${call.execution.executionId} and event_type='step.started'
@@ -314,38 +316,19 @@ export async function recordNativeExecutionRequest(
         if (oldAttempt) return null;
         await append(tx, run, storedOrigin);
       }
-      const sameHuman =
-        !saved ||
-        (saved.payload.human &&
-          origin.human &&
-          saved.payload.human.kind === origin.human.kind &&
-          saved.payload.human.digest === origin.human.digest &&
-          saved.payload.human.sequence === origin.human.sequence &&
-          saved.payload.human.occurrence.messageId ===
-            origin.human.occurrence.messageId &&
-          saved.payload.human.occurrence.scopeId ===
-            origin.human.occurrence.scopeId &&
-          saved.payload.human.occurrence.requestId ===
-            origin.human.occurrence.requestId &&
-          saved.payload.human.occurrence.turn ===
-            origin.human.occurrence.turn &&
-          saved.payload.human.occurrence.sessionId ===
-            origin.human.occurrence.sessionId);
-      const originalMatches =
-        !!originalHuman &&
-        !!saved?.payload.human &&
-        saved.payload.human.kind === 'ordinary-human-message' &&
-        saved.payload.human.digest === originalHuman.digest &&
-        saved.payload.human.sequence === originalHuman.sequence &&
-        saved.payload.human.occurrence.messageId ===
-          originalHuman.occurrence.messageId &&
-        saved.payload.human.occurrence.scopeId ===
-          originalHuman.occurrence.scopeId &&
-        saved.payload.human.occurrence.sessionId ===
-          originalHuman.occurrence.sessionId &&
-        saved.payload.human.occurrence.requestId ===
-          originalHuman.occurrence.requestId &&
-        saved.payload.human.occurrence.turn === originalHuman.occurrence.turn;
+      const sameHuman = isDeepStrictEqual(storedOrigin.human, origin.human);
+      const adoptedSteer =
+        originalHuman &&
+        origin.human?.kind === 'adopted-steering' &&
+        isDeepStrictEqual(saved?.payload.human, {
+          ...originalHuman,
+          kind: 'ordinary-human-message',
+        }) &&
+        originalHuman.occurrence.requestId === storedOrigin.originalRequestId &&
+        origin.human.occurrence.requestId !== storedOrigin.originalRequestId &&
+        origin.human.sequence > originalHuman.sequence &&
+        contributingRequestIds.includes(storedOrigin.originalRequestId) &&
+        contributingRequestIds.includes(origin.human.occurrence.requestId);
       const request: NativeExecutionRequestEvidence = {
         source: nativeExecutionEvidenceSource,
         kind: 'request',
@@ -359,11 +342,7 @@ export async function recordNativeExecutionRequest(
         adoptedModelConfiguration: origin.adoptedModelConfiguration,
         ...(managedTools && { managedTools }),
         ...teamReturn,
-        human:
-          sameHuman ||
-          (originalMatches && origin.human?.kind === 'adopted-steering')
-            ? origin.human
-            : null,
+        human: sameHuman || adoptedSteer ? origin.human : null,
       };
       const [existing] = await tx<{ exact: boolean }[]>`
       select payload=${tx.json(request)} as exact from allrice_run_events

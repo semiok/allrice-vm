@@ -6897,6 +6897,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         };
         const native = createAccountHostNative(hostInput, entries);
         let lostReceipt = false;
+        let lostSteerReceipt = false;
         let unknownReads = 0;
         const disconnected = new AbortController();
         const receipts = vi.fn<typeof native.call>(async (...args) => {
@@ -6910,6 +6911,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             return { kind: 'unknown' };
           }
           const reply = await native.call(...args);
+          if (
+            steerCase &&
+            command === 'steer-running-turn' &&
+            !lostSteerReceipt
+          ) {
+            lostSteerReceipt = true;
+            throw lost();
+          }
           if (
             command === 'read-inbox' &&
             pinned &&
@@ -7143,6 +7152,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             finishParent.resolve();
           }
           await submitted;
+          expect(lostSteerReceipt).toBe(true);
+          expect(
+            receipts.mock.calls.filter(
+              ([, command]) => command === 'steer-running-turn',
+            ),
+          ).toHaveLength(2);
           await expect
             .poll(() => f.state(admitted.task.id), { timeout: 15_000 })
             .toBe('succeeded');
@@ -29034,7 +29049,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   currentAttempt.id,
                   currentAttempt.cursor,
                   currentAttempt.turn,
-                  origin?.request?.human,
+                  origin,
                 )
               : { human: null, proofState: 'no-matching-attempt' };
             const observation = {
@@ -30363,7 +30378,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       rootSessionId: f.a.nativeSessionId,
       delegated: false,
       inheritedPromptIndexes: [],
-      observation: null,
+      observation: {
+        request: null,
+        proofState: 'adopted' as const,
+        originalHuman: {
+          occurrence: currentPrompts[0]!,
+          sequence: 3,
+          digest: 'sha256:' + '1'.repeat(64),
+        },
+        human: {
+          occurrence: currentPrompts.at(-1)!,
+          kind: 'adopted-steering' as const,
+          sequence: 10,
+          digest: 'sha256:' + '2'.repeat(64),
+        },
+      },
       recipient: 'e'.repeat(43),
       prompts: currentPrompts,
       promptIds: currentPrompts.map((p) => p.requestId),

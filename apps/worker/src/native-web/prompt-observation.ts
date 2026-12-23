@@ -212,6 +212,7 @@ export function observeNativePrompt(
     requestId: string;
     continuation?: true;
     resumeMessageId?: string;
+    steerTargetMessageId?: string;
     allowPreStepCompaction?: true;
   },
   signal: AbortSignal,
@@ -233,6 +234,7 @@ export function observeNativePrompt(
   let state: 'opening' | 'ready' | 'inserted' | 'claimed' = 'opening';
   let terminal: 'discarded' | 'ended' | undefined;
   let insertedMessageId: string | undefined;
+  let adoptedTurn: number | undefined;
   let tail = '';
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const memoryCalls = new Map<
@@ -247,6 +249,7 @@ export function observeNativePrompt(
       .occurrence;
     return (
       occurrence.messageId === insertedMessageId &&
+      occurrence.turn === adoptedTurn &&
       occurrence.sessionId === source.sessionId &&
       occurrence.parentSessionId === source.parentSessionId &&
       occurrence.scopeId === source.scopeId &&
@@ -359,6 +362,7 @@ export function observeNativePrompt(
             )
               throw failed();
             state = 'claimed';
+            adoptedTurn = adopted.data.turn;
             claim.resolve(adopted.data);
           } else if (record.startsWith('tool ') && state === 'claimed') {
             const fact = nativeToolObservation.safeParse(
