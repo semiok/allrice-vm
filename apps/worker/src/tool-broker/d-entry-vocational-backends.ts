@@ -8,6 +8,7 @@ import {
   RuntimePolicyError,
   createDEntryBrowserAction,
   readDEntryBrowserHandoff,
+  withRetryableTransaction,
   createDEntryCloudOperation,
   DEntryCloudOperationUnsettled,
   createDEntryReconciliationExport,
@@ -786,8 +787,11 @@ export async function prepareDEntryVocationalBackend(
       const handoff = await readDEntryBrowserHandoff(input, db);
       if (handoff)
         return async () => {
-          const current = await db.begin((transaction) =>
-            readDEntryBrowserHandoff({ ...input, transaction }, db),
+          const current = await withRetryableTransaction(
+            db,
+            (transaction) =>
+              readDEntryBrowserHandoff({ ...input, transaction }, db),
+            { site: 'd_entry_sidebar_browser_handoff', signal },
           );
           if (!current) throw Error('BROWSER_CONTROL_CHANGED');
           assertSidebarBrowserHandoff(current, input.workerId);

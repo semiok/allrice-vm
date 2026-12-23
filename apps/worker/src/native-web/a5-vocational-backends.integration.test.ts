@@ -111,7 +111,10 @@ import { chromium } from 'playwright-core';
 import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
-import { withDedicatedCallerTransaction } from '../../../../packages/database/src/business-runtime/caller-transaction.ts';
+import {
+  type BusinessTransaction,
+  withDedicatedCallerTransaction,
+} from '../../../../packages/database/src/business-runtime/caller-transaction.ts';
 import { transactionRetryCounts } from '../../../../packages/database/src/core/transaction-retries.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import {
@@ -2351,8 +2354,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             cloud?: CloudRunnerBackend;
             browser?: BrowserDriverFactory;
           } = {},
-        ) =>
-          db.begin((transaction) =>
+        ) => {
+          const transactionWork = (transaction: BusinessTransaction) =>
             prepareDEntryVocationalBackend(
               {
                 ...attempt,
@@ -2361,8 +2364,16 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 storageRoot: isolated.storageRoot,
               },
               { db, ...options },
-            ),
-          );
+            );
+          // Match the production admission retry while the live sidebar's
+          // heartbeat can own Root. Never retry browser dispatch here.
+          return kind === 'workspace' && outcome === 'sidebar_login'
+            ? withRetryableTransaction(db, transactionWork, {
+                site: 'test_d_entry_sidebar_browser_admission',
+                signal,
+              })
+            : db.begin(transactionWork);
+        };
         const png = Buffer.from(
           'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lAEAAAAASUVORK5CYII=',
           'base64',
