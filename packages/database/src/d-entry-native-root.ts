@@ -184,6 +184,32 @@ export async function inspectDEntryNativeSessions(
       coalesce(bool_or(message_id is not null),false) as has_message
     from lineage
   ) fence on true`;
+  // A cut can still reference the same native message from another receipt.
+  // Collect those references once in the inventory's read-only snapshot.
+  const hasRecoveryInventory = hasExecutionFences && hasTaskQueue;
+  const recoveryCuts = hasRecoveryInventory
+    ? tx`with recovery_cuts as (
+      select q.person_id,q.organization_id,q.vm_id,q.native_session_id,cut.message_id
+      from allrice_d_entry_task_queue q
+      cross join lateral (values
+        (q.checkpoint#>>'{source,messageId}'),
+        (case when q.state='queued' then q.input#>>'{steerAttempt,targetMessageId}' end)
+      ) cut(message_id)
+      where (q.checkpoint is not null or (q.state='queued' and q.input ? 'steerAttempt'))
+        and cut.message_id is not null
+      union
+      select person_id,organization_id,vm_id,native_session_id,message_id
+      from allrice_d_entry_account_execution_fences where stage<>'finished' and message_id is not null
+    )`
+    : tx``;
+  const recoveryPending = hasRecoveryInventory
+    ? tx`(q.checkpoint is not null or cut.message_id is not null or exists (
+      select 1 from allrice_d_entry_account_execution_fences active
+      where active.person_id=q.person_id and active.execution_id=q.id
+        and active.organization_id=q.organization_id and active.vm_id=q.vm_id
+        and active.native_session_id=q.native_session_id and active.stage<>'finished'
+    ))`
+    : tx`null`;
   const accepted = [
     ...(hasExecutionFences
       ? [
@@ -202,6 +228,7 @@ export async function inspectDEntryNativeSessions(
         jsonb_build_object('kind',case when q.input ? 'steeredInto' then 'steer' else 'queue' end,
           'id',${queueMessage},'cursor',${queueCursor},
           'owner',${queueOwner},
+          'queueState',q.state,'recoveryPending',${recoveryPending},
           'source',q.source,'requestId',q.request_id,
           'nativeRequestId',case when q.source='prompt' and not (q.input ? 'steeredInto')
             then q.input->>'requeuedPromptRequestId' end,
@@ -222,6 +249,14 @@ export async function inspectDEntryNativeSessions(
           'targetMessageId',coalesce(target.native_message_id,target.checkpoint#>>'{source,messageId}')) as fact
       from allrice_d_entry_task_queue q
       ${hasExecutionFences ? queueFence : tx``}
+      ${
+        hasRecoveryInventory
+          ? tx`left join recovery_cuts cut
+        on cut.person_id=q.person_id and cut.organization_id=q.organization_id
+        and cut.vm_id=q.vm_id and cut.native_session_id=q.native_session_id
+        and cut.message_id=${queueMessage}`
+          : tx``
+      }
       left join allrice_d_entry_task_queue target
         on target.id=case when pg_input_is_valid(q.input#>>'{steeredInto,taskId}','uuid')
           then (q.input#>>'{steeredInto,taskId}')::uuid end
@@ -246,6 +281,7 @@ export async function inspectDEntryNativeSessions(
   ];
   const receipts = accepted.length
     ? tx`left join (
+    ${recoveryCuts}
     select vm_id,native_session_id,jsonb_agg(fact order by fact) as receipts
     from (${accepted[0]!}${accepted[1] ? tx` union all ${accepted[1]}` : tx``}) accepted
     group by vm_id,native_session_id
