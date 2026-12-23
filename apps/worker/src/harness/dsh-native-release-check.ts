@@ -132,6 +132,7 @@ const queueRecoveryFacts = {
   queueState: z.string().optional(),
   recoveryPending: z.boolean().nullish(),
   acceptanceCommitted: z.boolean().optional(),
+  acceptanceConflict: z.boolean().optional(),
   closedFenceGenerations: z.array(z.uuid()).nullish(),
 };
 const receiptSchema = z.discriminatedUnion('kind', [
@@ -222,18 +223,16 @@ export function checkNativeReceipts(
       closedGenerations: ReadonlySet<string>;
     }
   >();
-  const acceptanceOwners = new Map<string, string>();
   const own = events.slice(inheritedEventCount);
   for (const fact of parsed.data) {
     if (fact.kind !== 'goal') {
       if (fact.kind === 'fence') continue;
-      const taskId = acceptanceOwners.get(fact.id);
-      if (taskId !== undefined && taskId !== fact.taskId)
+      if (fact.acceptanceConflict)
         throw Error('native_history_receipt_conflict');
-      acceptanceOwners.set(fact.id, fact.taskId);
       if (
         fact.recoveryPending === false &&
         fact.acceptanceCommitted === true &&
+        fact.acceptanceConflict === false &&
         DEntryTaskTerminalOutcomeSchema.safeParse(fact.queueState).success &&
         (fact.kind === 'steer' || fact.checkpointSource === null)
       )

@@ -2185,6 +2185,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             queueState: 'succeeded',
             recoveryPending: false,
             acceptanceCommitted: true,
+            acceptanceConflict: false,
             fenceMatched: true,
           };
           expect(rootReceipts(terminalContexts)).toHaveLength(3);
@@ -2526,6 +2527,32 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
                 (await inspect(nativeRootDigest(child))).dEntry.verified,
               ).toBe(3);
             }
+
+            await db.begin(async (tx) => {
+              await tx`update allrice_d_entry_task_queue set state='succeeded',source='schedule',
+                login_session_id=null,input='{}',native_receipt_id=${deliveredOnly.id},native_message_id=${deliveredOnly.id}
+                where id=${memberTask}`;
+              await tx`update allrice_d_entry_account_execution_fences set message_id=${deliveredOnly.id}
+                where execution_id=${memberTask}`;
+            });
+            expect(rootReceipts(await readContexts())).toContainEqual(
+              expect.objectContaining({
+                ...terminalQueueFact,
+                acceptanceConflict: true,
+              }),
+            );
+            await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+              'native_history_receipt_conflict',
+            );
+
+            const otherPerson = randomUUID();
+            await db`insert into allrice_users (id,email,display_name,password_hash)
+              values (${otherPerson},${otherPerson + '@example.test'},'Independent account fixture','not-login')`;
+            await db`insert into allrice_d_entry_task_quotas (person_id) values (${otherPerson})`;
+            await db`update allrice_d_entry_task_queue set person_id=${otherPerson} where id=${memberTask}`;
+            expect(rootReceipts(await readContexts())).toContainEqual(
+              expect.objectContaining(terminalQueueFact),
+            );
           } finally {
             await db`delete from allrice_d_entry_task_queue where id in (${memberTask},${returnTask})`;
             await db`delete from allrice_chat_sessions where id=${memberThread.id}`;

@@ -197,7 +197,7 @@ export async function inspectDEntryNativeSessions(
   // The exact execution's own fences are classified by the verified lineage.
   const hasRecoveryInventory = hasExecutionFences && hasTaskQueue;
   const recoveryCuts = hasRecoveryInventory
-    ? tx`with recovery_cuts as (
+    ? tx`recovery_cuts as (
       select person_id,organization_id,vm_id,native_session_id,message_id,
         bool_or(execution_id is null) as queue_cut,
         array_agg(distinct execution_id) filter (where execution_id is not null) as fence_executions
@@ -216,6 +216,15 @@ export async function inspectDEntryNativeSessions(
       ) cut
       group by person_id,organization_id,vm_id,native_session_id,message_id
     )`
+    : tx``;
+  // Native acceptance ownership follows the account-wide schedule admission
+  // boundary. A checkpoint reference does not claim the message for its task.
+  const receiptFacts = hasTaskQueue
+    ? tx`with conflicting_acceptances as (
+      select person_id,organization_id,native_message_id
+      from allrice_d_entry_task_queue where native_message_id is not null
+      group by person_id,organization_id,native_message_id having count(*)>1
+    ) ${hasRecoveryInventory ? tx`, ${recoveryCuts}` : tx``}`
     : tx``;
   // Only another employee's result can feed the lead's automatic return.
   // It still uses native history until dismissal or a stored return report.
@@ -270,6 +279,7 @@ export async function inspectDEntryNativeSessions(
           'owner',${queueOwner},
           'queueState',q.state,'recoveryPending',${recoveryPending},
           'acceptanceCommitted',${hasExecutionFences ? nativePromptAccepted(tx) : tx`false`},
+          'acceptanceConflict',conflict.native_message_id is not null,
           'closedFenceGenerations',${hasExecutionFences ? tx`fence.closed_generations` : tx`null`},
           'source',q.source,'requestId',q.request_id,
           'nativeRequestId',case when q.source='prompt' and not (q.input ? 'steeredInto')
@@ -291,6 +301,8 @@ export async function inspectDEntryNativeSessions(
           'targetMessageId',coalesce(target.native_message_id,target.checkpoint#>>'{source,messageId}')) as fact
       from allrice_d_entry_task_queue q
       ${hasExecutionFences ? queueFence : tx``}
+      left join conflicting_acceptances conflict on conflict.person_id=q.person_id
+        and conflict.organization_id=q.organization_id and conflict.native_message_id=q.native_message_id
       ${
         hasRecoveryInventory
           ? tx`left join recovery_cuts cut
@@ -323,7 +335,7 @@ export async function inspectDEntryNativeSessions(
   ];
   const receipts = accepted.length
     ? tx`left join (
-    ${recoveryCuts}
+    ${receiptFacts}
     select vm_id,native_session_id,jsonb_agg(fact order by fact) as receipts
     from (${accepted[0]!}${accepted[1] ? tx` union all ${accepted[1]}` : tx``}) accepted
     group by vm_id,native_session_id

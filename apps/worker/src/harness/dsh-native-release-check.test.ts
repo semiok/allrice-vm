@@ -61,6 +61,7 @@ function requeuedPrompt() {
     queueState: 'uncertain',
     recoveryPending: true,
     acceptanceCommitted: true,
+    acceptanceConflict: false,
     closedFenceGenerations: [hostGeneration],
   };
   const fence = {
@@ -199,23 +200,19 @@ it.each(['succeeded', 'failed'])(
 );
 
 it.each(['prompt', 'schedule'])(
-  'rejects a second %s task claiming a native prompt acceptance',
+  'rejects a PG ownership conflict for a %s receipt',
   (source) => {
     const { session, queue, journal, message } = requeuedPrompt();
-    const terminal = {
+    const conflicting = {
       ...queue,
+      source,
       queueState: 'succeeded',
       recoveryPending: false,
-    };
-    const other = {
-      ...terminal,
-      source,
-      taskId: randomUUID(),
-      requestId: randomUUID(),
+      acceptanceConflict: true,
     };
     expect(() =>
       checkNativeReceipts(
-        { ...session, receipts: [terminal, other] },
+        { ...session, receipts: [conflicting] },
         journal(message),
         SessionLogOffset(0),
       ),
@@ -306,6 +303,7 @@ it('checks a completed steer against PG and keeps its native proof while the tar
     queueState: 'succeeded',
     recoveryPending: false,
     acceptanceCommitted: true,
+    acceptanceConflict: false,
     targetMessageId: message.id,
     steeredInto: { taskId: target.taskId, messageId: id, cursor },
     admittedSteers: [
