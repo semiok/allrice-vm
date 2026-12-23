@@ -45,7 +45,7 @@ afterEach(async () => {
 
 async function fixture(
   attemptKind: ModelCallBinding['native']['attemptKind'] = 'assistant',
-  mode?: 'hold-sse' | 'hold-empty',
+  mode?: 'hold-sse' | 'hold-empty' | 'max-output-tokens',
 ) {
   const requests: Array<{
     authorization?: string;
@@ -129,10 +129,14 @@ async function fixture(
         ],
       };
       event('response.output_item.done', { output_index: 1, item });
-      event('response.completed', {
+      const truncated = mode === 'max-output-tokens';
+      event(truncated ? 'response.incomplete' : 'response.completed', {
         response: {
           id: 'res-synthetic',
-          status: 'completed',
+          status: truncated ? 'incomplete' : 'completed',
+          ...(truncated && {
+            incomplete_details: { reason: 'max_output_tokens' },
+          }),
           output: [web, item],
           usage: { input_tokens: 4, output_tokens: 2, total_tokens: 6 },
         },
@@ -283,7 +287,7 @@ it.each([
   ['compaction', apiKey],
   ['session-title', apiKey],
 ] as const)(
-  'uses low and omits hosted search on the authorized official Sol %s route with %s',
+  'uses the admitted compaction effort and lowest title effort without hosted search on the official Sol %s route with %s',
   async (purpose, credential) => {
     vi.stubEnv('ALLRICE_OPENAI_API_KEY', credential);
     vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', sol);
@@ -306,7 +310,9 @@ it.each([
       expect.objectContaining({ type: 'function', name: 'lookup' }),
     ]);
     expect(requests).toHaveLength(1);
-    expect(requests[0]?.body.reasoning).toMatchObject({ effort: 'low' });
+    expect(requests[0]?.body.reasoning).toMatchObject({
+      effort: purpose === 'compaction' ? 'high' : 'low',
+    });
     expect(JSON.stringify(requests[0]?.body.input)).not.toContain(
       'configuration_update',
     );
@@ -316,10 +322,36 @@ it.each([
   },
 );
 
+it.each([64, 4096])(
+  'keeps the low title effort and %i output token limit on truncation',
+  async (maxTokens) => {
+    vi.stubEnv('ALLRICE_OPENAI_API_KEY', apiKey);
+    vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', sol);
+    const { f, requests } = await fixture('session-title', 'max-output-tokens');
+    const chunks = await f.collect({
+      ...f.input(),
+      purpose: 'session-title',
+      maxTokens,
+    });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.body).toMatchObject({
+      reasoning: { effort: 'low' },
+      max_output_tokens: maxTokens,
+    });
+    expect(chunks.at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'max-tokens' },
+    });
+    expect([...f.store.rows.values()]).toMatchObject([
+      { terminal: 'incomplete', terminalReason: 'max_output_tokens' },
+    ]);
+  },
+);
+
 it.each([
   ['default assistant', 'assistant', undefined],
   ['explicit off', 'assistant', 'off'],
-  ['compaction', 'compaction', 'high'],
+  ['compaction', 'compaction', 'off'],
   ['session-title', 'session-title', 'high'],
 ] as const)(
   'sends none for the %s call on an OpenAI API model that supports off',

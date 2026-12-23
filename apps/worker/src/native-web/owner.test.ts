@@ -124,7 +124,13 @@ it('applies both maintenance task routes before preparation, preserving the nati
     nativeScopedModelPatches({ title, compaction }),
   ]);
   expect(entries.find(({ id }) => id === 'session-title-llm')).toMatchObject({
-    config: { ...title, maxInputBytes: 4096, timeoutMs: 60000 },
+    config: {
+      ...title,
+      maxInputBytes: 4096,
+      maxOutputTokens: 4096,
+      targetCjkCharacters: 10,
+      timeoutMs: 60000,
+    },
   });
   const presets = entries.filter(
     ({ name }) => name === '@deepseek-ai/dsh-agent-preset',

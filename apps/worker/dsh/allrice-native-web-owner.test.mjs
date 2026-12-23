@@ -3062,6 +3062,8 @@ it.each([
             throw Error('Missing exact reference at the model boundary');
           references.delete(reference);
           expect(input.purpose).toBe(route.purpose);
+          if (switching && !(explicit && input.purpose === 'compaction'))
+            expect(input.reasoningEffort).toBe('high');
           outbound.push(route);
           const text =
             input.purpose === 'compaction'
@@ -3095,6 +3097,13 @@ it.each([
                   contextWindow: key(route) === key(historical) ? 4096 : 1200,
                 },
                 defaultMaxTokens: 120,
+                reasoning: {
+                  defaultEffort: 'low',
+                  efforts: [
+                    { id: 'low', name: 'Low' },
+                    { id: 'high', name: 'High' },
+                  ],
+                },
               },
             }));
           const dispose = registerManagedGatewayAdapter(ctx.llm, {
@@ -3143,7 +3152,14 @@ it.each([
         try {
           await send('Old history: ' + 'alpha '.repeat(340));
           await send('Keep this recent message: ' + 'beta '.repeat(190));
-          expect(outbound).toHaveLength(2);
+          expect(
+            outbound,
+            JSON.stringify(
+              handle.agent.session
+                .snapshotEvents()
+                .findLast(({ type }) => type === 'turn/end')?.data.reason,
+            ),
+          ).toHaveLength(2);
           if (historical === retired) {
             const modelInfo = await ctx.llm.resolveModelInfo(
               retired.provider,
@@ -3163,7 +3179,7 @@ it.each([
           }
           switching = true;
           live = selected;
-          handle.agent.model.select(selected);
+          handle.agent.model.select({ ...selected, reasoningEffort: 'high' });
           await send('Continue after the model switch.');
           const events = handle.agent.session.snapshotEvents();
           const summaries = events.filter(

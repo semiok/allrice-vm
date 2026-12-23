@@ -2378,12 +2378,18 @@ export function createProductionNativeModelExecution(
               const option = input.scoped?.accountModelSelection;
               const fallback =
                 input.scoped?.select(binding, native) ?? input.route;
-              const maintenance = native.attemptKind !== 'assistant';
               const canChoose =
                 option &&
                 (native.parentSessionId === null ||
                   accountAdmission.subagentGrantEpoch) &&
                 input.scoped?.allowsAccountSelection(binding, native);
+              const pin =
+                canChoose && native.attemptKind !== 'assistant'
+                  ? input.scoped?.accountModelPin(binding, native)
+                  : undefined;
+              const useConversationChoice =
+                native.attemptKind === 'assistant' ||
+                (native.attemptKind === 'compaction' && !!canChoose && !pin);
               const preference = canChoose
                 ? await readAccountModelAuthority(
                     active,
@@ -2394,14 +2400,13 @@ export function createProductionNativeModelExecution(
                           ...option,
                           openAiSolHigh: accountAdmission.openAiSolHigh,
                         },
-                        maintenance
-                          ? (input.scoped?.accountModelPin(binding, native) ??
-                              wanted)
-                          : {
+                        useConversationChoice
+                          ? {
                               ...fallback,
                               reasoningEffort: option.reasoningEffort,
-                            },
-                        maintenance,
+                            }
+                          : (pin ?? wanted),
+                        !useConversationChoice,
                         tx,
                       ),
                     (checking) => assertAdmission(checking),
@@ -2422,7 +2427,7 @@ export function createProductionNativeModelExecution(
               }
               if (
                 accountAdmission.offerModelRoute &&
-                !maintenance &&
+                useConversationChoice &&
                 !isDeepStrictEqual(accountAdmission.offerModelRoute, preference)
               )
                 return reject();
@@ -2481,7 +2486,7 @@ export function createProductionNativeModelExecution(
                     preference && {
                       accountModelSelection: {
                         connectionId: preference.connectionId,
-                        ...(!maintenance && {
+                        ...(useConversationChoice && {
                           pickerRevision: preference.pickerRevision,
                         }),
                         reasoningEffort: preference.selected.reasoningEffort,
