@@ -24,6 +24,8 @@ import type * as NativePersistence from '@deepseek-ai/dsh-session-persistence-js
 import type * as NativeSession from '@deepseek-ai/dsh-session';
 import {
   DEntryGoalRoundReceiptSchema,
+  DEntryTaskTerminalOutcomeSchema,
+  type DEntryTaskTerminalOutcome,
   DSH_INSTALLED_DISTRIBUTION,
   NATIVE_JOURNAL_CONTRACT,
 } from '@allrice/contracts';
@@ -82,6 +84,7 @@ import {
   isAdmittedSteer,
   matchesNativeRequest,
 } from '../native-web/account-capabilities/native-proof.js';
+import { isNativeTurnAdvisory } from '../native-web/account-capabilities/tool-disclosure.js';
 import {
   checkRetiredDshNativeSettings,
   currentDshNativeControlArtifact,
@@ -126,6 +129,14 @@ const checkpointSource = z.object({
   messageId: receiptId,
   cursor: receiptCursor,
 });
+const queueRecoveryFacts = {
+  taskId: z.uuid(),
+  queueState: z.string().optional(),
+  recoveryPending: z.boolean().nullish(),
+  acceptanceCommitted: z.boolean().optional(),
+  acceptanceConflict: z.boolean().optional(),
+  closedFenceGenerations: z.array(z.uuid()).nullish(),
+};
 const receiptSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('fence'),
@@ -137,6 +148,7 @@ const receiptSchema = z.discriminatedUnion('kind', [
   }),
   z.object({
     kind: z.literal('queue'),
+    ...queueRecoveryFacts,
     owner: queueOwner,
     id: receiptId,
     cursor: receiptCursor,
@@ -153,18 +165,19 @@ const receiptSchema = z.discriminatedUnion('kind', [
   }),
   z.object({
     kind: z.literal('steer'),
+    ...queueRecoveryFacts,
     owner: queueOwner,
     id: receiptId,
     cursor: receiptCursor,
     requestId: receiptId,
     scopeId: z.uuid(),
-    taskId: z.uuid(),
     steeredInto: z.unknown(),
     admittedSteers: z.unknown(),
     targetMessageId: receiptId.nullable(),
   }),
   z.object({
     kind: z.literal('goal'),
+    acceptanceConflict: z.boolean().optional(),
     owner: queueOwner,
     executionId: z.uuid(),
     round: DEntryGoalRoundReceiptSchema,
@@ -204,9 +217,41 @@ export function checkNativeReceipts(
   )
     throw Error('native_history_scope');
   const goals = new Map<string, number>();
+  const terminalTasks = new Map<
+    string,
+    {
+      kind: 'queue' | 'steer';
+      id: string;
+      cursor: number;
+      outcome: DEntryTaskTerminalOutcome;
+      closedGenerations: ReadonlySet<string>;
+    }
+  >();
   const own = events.slice(inheritedEventCount);
   for (const fact of parsed.data) {
-    if (fact.kind !== 'goal') continue;
+    if (fact.kind === 'fence') continue;
+    if (fact.acceptanceConflict) throw Error('native_history_receipt_conflict');
+    if (fact.kind !== 'goal') {
+      if (
+        fact.recoveryPending !== false ||
+        fact.acceptanceCommitted !== true ||
+        fact.acceptanceConflict !== false ||
+        (fact.kind === 'queue' && fact.checkpointSource !== null)
+      )
+        continue;
+      const outcome = DEntryTaskTerminalOutcomeSchema.safeParse(
+        fact.queueState,
+      ).data;
+      if (outcome)
+        terminalTasks.set(fact.taskId, {
+          kind: fact.kind,
+          id: fact.id,
+          cursor: fact.cursor,
+          outcome,
+          closedGenerations: new Set(fact.closedFenceGenerations),
+        });
+      continue;
+    }
     const { scope, messageId, cursor, nativeTurn, nativeTurnStartSequence } =
       fact.round;
     const input = own[cursor - inheritedEventCount];
@@ -241,18 +286,14 @@ export function checkNativeReceipts(
       throw Error('native_history_goal_receipt');
     goals.set(messageId, cursor);
   }
-  const findAcceptance = indexNativeInboxAcceptances({
-    events,
-    inheritedEventCount,
-  });
+  let findAcceptance:
+    ReturnType<typeof indexNativeInboxAcceptances> | undefined;
+  let hasOwnMessage: boolean | undefined;
+  let ownInboxIds: Set<string> | undefined;
   for (const fact of parsed.data) {
     if (fact.kind === 'goal') continue;
-    const source =
-      fact.kind === 'queue'
-        ? fact.source
-        : fact.kind === 'steer'
-          ? 'prompt'
-          : 'recovery';
+    if (fact.kind !== 'fence' && goals.has(fact.id))
+      throw Error('native_history_receipt_conflict');
     const checkpoint = fact.kind === 'queue' ? fact.checkpointSource : null;
     const checkpointScope =
       fact.kind === 'queue' &&
@@ -284,6 +325,57 @@ export function checkNativeReceipts(
           fact.scopeId !== fact.attemptId))
     )
       throw Error('native_history_receipt');
+    const steerTarget =
+      fact.kind === 'steer' ? matchingSteerTarget(fact) : undefined;
+    if (fact.kind === 'steer' && (!steerTarget || !fact.targetMessageId))
+      throw Error('native_history_steer_receipt');
+
+    const terminal = terminalTasks.get(
+      fact.kind === 'fence' ? fact.executionId : fact.taskId,
+    );
+    const terminalTarget = steerTarget
+      ? terminalTasks.get(steerTarget)
+      : undefined;
+    // An unpaired fence has no queue terminal proof. A committed steer can
+    // still be restored while its target is recoverable.
+    if (
+      terminal &&
+      (fact.kind === 'queue' ||
+        (fact.kind === 'fence' &&
+          terminal.kind === 'queue' &&
+          terminal.closedGenerations.has(fact.hostGeneration) &&
+          terminal.id === fact.id &&
+          terminal.cursor <= fact.cursor) ||
+        terminalTarget?.kind === 'queue')
+    ) {
+      hasOwnMessage ??= own.some(
+        (event) =>
+          event.type === 'assistant/message' ||
+          (event.type === 'user/message' && !isNativeTurnAdvisory(event.data)),
+      );
+      if (!hasOwnMessage) {
+        const outcome = terminalTarget?.outcome ?? terminal.outcome;
+        if (outcome === 'succeeded') throw Error('native_history_own_message');
+        // A failed or cancelled task can settle before the inbox input becomes a turn.
+        ownInboxIds ??= new Set(
+          own.flatMap((event) =>
+            event.type === 'agent/inbox/spliced'
+              ? event.data.inserted.map(({ id }) => id)
+              : [],
+          ),
+        );
+        if (!ownInboxIds.has(fact.id))
+          throw Error('native_history_own_message');
+      }
+      continue;
+    }
+
+    const source =
+      fact.kind === 'queue'
+        ? fact.source
+        : fact.kind === 'steer'
+          ? 'prompt'
+          : 'recovery';
     const scopeId =
       fact.kind === 'fence' ? undefined : (fact.scopeId ?? checkpointScope);
     const continuation =
@@ -301,6 +393,10 @@ export function checkNativeReceipts(
                 nativeRequestId: fact.nativeRequestId,
               }),
           };
+    findAcceptance ??= indexNativeInboxAcceptances({
+      events,
+      inheritedEventCount,
+    });
     const acceptance = findAcceptance({
       source,
       messageId: fact.id,
@@ -327,8 +423,7 @@ export function checkNativeReceipts(
             ({ message }) =>
               !fact.targetMessageId ||
               !isAdmittedSteer(message, fact, fact.targetMessageId),
-          ) ||
-          !hasMatchingSteerAdmission(fact)))
+          )))
     )
       throw Error(
         fact.kind === 'steer'
@@ -381,7 +476,7 @@ export function checkNativeReceipts(
   }
 }
 
-function hasMatchingSteerAdmission(fact: {
+function matchingSteerTarget(fact: {
   taskId: string;
   requestId: string;
   scopeId: string;
@@ -391,7 +486,7 @@ function hasMatchingSteerAdmission(fact: {
   admittedSteers: unknown;
 }) {
   const receipt = readSteeredInto({ steeredInto: fact.steeredInto });
-  return (
+  if (
     receipt?.messageId === fact.id &&
     receipt.cursor === fact.cursor &&
     readAdmittedSteers({ admittedSteers: fact.admittedSteers }).some(
@@ -400,7 +495,8 @@ function hasMatchingSteerAdmission(fact: {
         requestId === fact.requestId &&
         scopeId === fact.scopeId,
     )
-  );
+  )
+    return receipt.taskId;
 }
 
 const readOnlyRegular =

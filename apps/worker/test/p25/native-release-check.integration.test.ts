@@ -10,6 +10,7 @@ import {
   mkdtemp,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -24,9 +25,11 @@ import {
   DSH_INSTALLED_DISTRIBUTION,
   NATIVE_JOURNAL_CONTRACT,
   dEntryEmployeeAgentPresetId,
+  dEntryMemberCancelRecord,
 } from '@allrice/contracts';
 import { createDEntryCutoverGateStore } from '../../../../packages/database/src/d-entry-account-cutover.ts';
 import { dEntryReleasePolicyKey } from '../../../../packages/database/src/d-entry-release-policy.ts';
+import { dispatchReplayedKey } from '../../../../packages/database/src/d-entry-task-queue/types.ts';
 import { requireDEntryNativeIdentity } from '../../../../packages/database/src/d-entry.ts';
 import { Context } from '@deepseek-ai/cordis';
 import { GoalId } from '@deepseek-ai/dsh-goal';
@@ -35,8 +38,11 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import {
   SESSION_FORMAT_VERSION,
   SessionId,
+  SessionLogOffset,
   SessionSeq,
+  type SessionEvent,
 } from '@deepseek-ai/dsh-session';
+import type {} from '@deepseek-ai/dsh-session-title';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import { descriptorOf } from '@deepseek-ai/dsh-storage-domain';
 import { workspaceDomainSpec } from '@deepseek-ai/dsh-workspace';
@@ -71,14 +77,24 @@ import {
   readDEntryEmployeeSessionOrigin,
 } from '../../../../packages/database/src/d-entry-employee-session.ts';
 import {
+  inspectDEntryNativeSessions,
   inspectDEntryLegacyRoots,
   readDEntryNativeRetentionManifest,
 } from '../../../../packages/database/src/d-entry-native-root.ts';
+import { inspectNativeContextCompatibility } from '../../../../packages/database/src/conversation/native-context-compatibility.ts';
+import {
+  dEntryTeamReturnRequestId,
+  readDEntryTeamReturns,
+} from '../../../../packages/database/src/d-entry-team-returns.ts';
 import { nativeRootDigest } from '../../../../packages/database/src/conversation/current-execution-binding.ts';
 import { prepareServiceBuildManifest } from '../../../../packages/database/src/service-build-identity.ts';
 import * as NativeArtifact from '../../src/harness/dsh-native-artifact.js';
 import { currentDEntryNativeDataPort } from '../../src/d-entry/native-data.js';
 import type { ResolvedDEntryNativeOwner } from '../../src/d-entry/native-owner.js';
+import {
+  nativeInboxFacts,
+  teamReturnInstruction,
+} from '../../src/native-web/account-capabilities/native-proof.js';
 import { installProductionDEntrySource } from '../../src/person-vm/production-dentry-source.js';
 import type { ProductionHostConfiguration } from '../../src/person-vm/production-config.js';
 import { productionInputsFixture } from '../../src/person-vm/production-inputs.fixture.js';
@@ -1380,25 +1396,34 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
         const writeWorkspace = async (
           archived: boolean,
           nativeSessionId = root.nativeSessionId,
+          extraRoot?: typeof root,
         ) => {
           const storage = new JsonStorageBackend(join(workspacePath, '..'));
           try {
             const unit = await storage.kv.open(
               descriptorOf(workspaceDomainSpec),
             );
+            const roots = [
+              { ...root, nativeSessionId },
+              ...(extraRoot ? [extraRoot] : []),
+            ];
             await unit.setGlobal({
               initialized: true,
-              workspaceIds: [target.nativeWorkspaceId],
+              workspaceIds: roots.map(
+                ({ nativeWorkspaceId }) => nativeWorkspaceId,
+              ),
               archivedSessionIds: archived ? [root.nativeSessionId] : [],
             });
             const now = new Date().toISOString();
-            await unit.putRecord('workspaces', target.nativeWorkspaceId, {
-              path: root.cwd,
-              title: 'Retained account chat',
-              sessionIds: [nativeSessionId],
-              createdAt: now,
-              updatedAt: now,
-            });
+            for (const item of roots) {
+              await unit.putRecord('workspaces', item.nativeWorkspaceId, {
+                path: item.cwd,
+                title: 'Retained account chat',
+                sessionIds: [item.nativeSessionId],
+                createdAt: now,
+                updatedAt: now,
+              });
+            }
           } finally {
             await storage.close();
           }
@@ -1430,38 +1455,59 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             },
           } as Parameters<typeof createUserMessage>[0]['source'],
         });
-        const ctx = new Context();
-        try {
-          await ctx.plugin(persistence, { root: readerRoot }).await();
-          const journal = ctx.get('sessionPersistence') as SessionPersistence;
-          for (const item of [root, child]) {
-            await using writer = await journal.create({
-              id: SessionId(item.nativeSessionId),
-              cwd: item.cwd,
-              agentPreset: preset.agentPreset,
-              createdAt: Date.now(),
-              version: SESSION_FORMAT_VERSION,
-              isSeeded: false,
-              ...(item.parentNativeSessionId && {
-                origin: 'subagent' as const,
-                parentSession: SessionId(item.parentNativeSessionId),
-              }),
-            });
-            if (item === root) {
-              await writer.append([
+        const writeJournals = async (
+          journals: {
+            session: typeof root | typeof child;
+            events?: readonly SessionEvent[];
+            inherited?: number;
+          }[],
+        ) => {
+          const ctx = new Context();
+          try {
+            await ctx.plugin(persistence, { root: readerRoot }).await();
+            const journal = ctx.get('sessionPersistence') as SessionPersistence;
+            for (const { session: item, events, inherited = 0 } of journals) {
+              const seeded = inherited > 0;
+              await using writer = await journal.create(
                 {
-                  type: 'agent/inbox/spliced',
-                  data: { target: 'next-turn', start: 0, inserted: [message] },
-                  seq: SessionSeq(0),
-                  time: Date.now(),
+                  id: SessionId(item.nativeSessionId),
+                  cwd: item.cwd,
+                  agentPreset: item.preset.agentPreset,
+                  createdAt: Date.now(),
+                  version: SESSION_FORMAT_VERSION,
+                  isSeeded: seeded,
+                  ...(item.parentNativeSessionId && {
+                    origin: 'subagent' as const,
+                    parentSession: SessionId(item.parentNativeSessionId),
+                  }),
                 },
-              ]);
+                seeded
+                  ? { inheritedEventCount: SessionLogOffset(inherited) }
+                  : undefined,
+              );
+              if (events?.length) await writer.append(events);
+              await writer.flush();
             }
-            await writer.flush();
+          } finally {
+            await ctx.fiber.dispose();
           }
-        } finally {
-          await ctx.fiber.dispose();
-        }
+        };
+        const writeRetainedJournals = (
+          events: readonly SessionEvent[],
+          inherited = 0,
+        ) =>
+          writeJournals([
+            { session: root, events, inherited },
+            { session: child },
+          ]);
+        await writeRetainedJournals([
+          {
+            type: 'agent/inbox/spliced',
+            data: { target: 'next-turn', start: 0, inserted: [message] },
+            seq: SessionSeq(0),
+            time: Date.now(),
+          },
+        ]);
         const launch = vi
           .spyOn(NativeArtifact, 'currentDshNativeLaunch')
           .mockReturnValue({
@@ -1528,6 +1574,28 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
               liveRetention,
             });
           };
+          async function withJournals(
+            journals: Parameters<typeof writeJournals>[0],
+            check: () => Promise<void>,
+          ) {
+            const saved = join(runtimeRoot, 'original-retained-journals');
+            await rename(readerRoot, saved);
+            try {
+              await writeJournals(journals);
+              storageDigest = await digestDEntryNativeStorage(
+                readerRoot,
+                workspacePath,
+              );
+              await check();
+            } finally {
+              await rm(readerRoot, { recursive: true, force: true });
+              await rename(saved, readerRoot);
+              storageDigest = await digestDEntryNativeStorage(
+                readerRoot,
+                workspacePath,
+              );
+            }
+          }
           await expect(inspect(digest('unrelated origin'))).rejects.toThrow(
             'missing_birth_generation',
           );
@@ -1714,7 +1782,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
               '{}','succeeded',${promptScope},'dispatch',${instanceId},1,${hostGeneration},${message.id},${message.id},0)`;
           await db`insert into allrice_d_entry_account_execution_fences
             (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
-            values (${f.user},${f.org},${ordinary},${hostGeneration},${vmId},${root.nativeSessionId},'finished',${message.id},1)`;
+            values (${f.user},${f.org},${ordinary},${hostGeneration},${vmId},${root.nativeSessionId},'accepted',${message.id},1)`;
           expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
             2,
           );
@@ -2100,13 +2168,16 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             cursor: number,
           ) => db`update allrice_d_entry_account_execution_fences
             set message_id=${id},cursor=${cursor} where execution_id=${ordinary}`;
+          const setFenceStage = (stage: 'accepted' | 'finished') =>
+            db`update allrice_d_entry_account_execution_fences set stage=${stage}
+              where execution_id=${ordinary} and generation=${hostGeneration}`;
           await setFence(rightTarget.id, 4);
           await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
             'native_history_receipt',
           );
 
           async function selectAccepted(
-            input: typeof message,
+            input: Pick<typeof message, 'id'>,
             requestId: string,
             scopeId: string,
             cursor: number,
@@ -2124,6 +2195,871 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
             'native_history_receipt',
           );
+          await setFenceStage('finished');
+          const readContexts = () =>
+            inspectNativeContextCompatibility(
+              { generation: primary.generation, storageRoots: [runtimeRoot] },
+              db,
+            );
+          const terminalContexts = await readContexts();
+          const rootReceipts = (contexts: typeof terminalContexts) =>
+            contexts.dEntrySessions.find(
+              ({ nativeSessionId }) => nativeSessionId === root.nativeSessionId,
+            )!.receipts;
+          const terminalQueueFact = {
+            kind: 'queue',
+            taskId: ordinary,
+            queueState: 'succeeded',
+            recoveryPending: false,
+            acceptanceCommitted: true,
+            acceptanceConflict: false,
+            fenceMatched: true,
+          };
+          expect(rootReceipts(terminalContexts)).toHaveLength(3);
+          expect(rootReceipts(terminalContexts)).toContainEqual(
+            expect.objectContaining(terminalQueueFact),
+          );
+          expect(
+            (await inspect(nativeRootDigest(child))).dEntry.sessions,
+          ).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                nativeSessionId: root.nativeSessionId,
+                status: 'compatible',
+                expectedMessages: rootReceipts(terminalContexts).length,
+              }),
+              expect.objectContaining({
+                nativeSessionId: child.nativeSessionId,
+                status: 'compatible',
+                expectedMessages: 0,
+              }),
+            ]),
+          );
+          await db`update allrice_d_entry_task_queue set native_receipt_id=null where id=${ordinary}`;
+          expect(rootReceipts(await readContexts())).toContainEqual(
+            expect.objectContaining({
+              ...terminalQueueFact,
+              acceptanceCommitted: false,
+            }),
+          );
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+          await db`update allrice_d_entry_task_queue set native_receipt_id=${deliveredOnly.id} where id=${ordinary}`;
+          await db`update allrice_d_entry_task_queue set state='uncertain',
+            claim_id=${attemptId},claim_instance_id=${instanceId},claim_epoch=1,claim_generation=${hostGeneration}
+            where id=${ordinary}`;
+          const uncertainContexts = await readContexts();
+          expect(rootReceipts(uncertainContexts)).toContainEqual(
+            expect.objectContaining({
+              ...terminalQueueFact,
+              queueState: 'uncertain',
+            }),
+          );
+          expect(nativeRootDigest(uncertainContexts)).not.toBe(
+            nativeRootDigest(terminalContexts),
+          );
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+          await db`update allrice_d_entry_task_queue set state='succeeded',
+            claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null
+            where id=${ordinary}`;
+          const unfinishedHost = randomUUID();
+          await db`insert into allrice_d_entry_account_execution_fences
+            (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage)
+            values (${f.user},${f.org},${ordinary},${unfinishedHost},${vmId},${root.nativeSessionId},'dispatching')`;
+          const unfinishedContexts = await readContexts();
+          expect(rootReceipts(unfinishedContexts)).toContainEqual(
+            expect.objectContaining({
+              ...terminalQueueFact,
+              recoveryPending: true,
+            }),
+          );
+          expect(nativeRootDigest(unfinishedContexts)).not.toBe(
+            nativeRootDigest(terminalContexts),
+          );
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+          await db`delete from allrice_d_entry_account_execution_fences
+            where execution_id=${ordinary} and generation=${unfinishedHost}`;
+
+          const pendingCut = randomUUID();
+          await db`insert into allrice_d_entry_task_queue
+            (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+             thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,
+             native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation,
+             claim_id,claim_instance_id,claim_epoch,claim_generation,checkpoint)
+            values (${pendingCut},304,304,${f.user},${f.org},${f.workspace},${employee.id},${thread.id},${vmId},
+              ${root.nativeSessionId},'prompt',${randomUUID()},${context.sessionId},'{}','uncertain',
+              ${attemptId},'resume',${instanceId},1,${hostGeneration},${attemptId},${instanceId},1,${hostGeneration},
+              ${db.json({ source: { operation: 'dispatch', attemptId: deliveredScope, messageId: deliveredOnly.id, cursor: deliveredOnlyCursor } })})`;
+          expect(rootReceipts(await readContexts())).toContainEqual(
+            expect.objectContaining({
+              ...terminalQueueFact,
+              recoveryPending: true,
+            }),
+          );
+          await db`delete from allrice_d_entry_task_queue where id=${pendingCut}`;
+
+          async function measureInventoryReads(receiptCount: number) {
+            const debug = db.options.debug;
+            const statements: number[] = [];
+            db.options.debug = (connection) => statements.push(connection);
+            try {
+              const sessions = await db.begin(
+                'isolation level repeatable read read only',
+                (tx) => inspectDEntryNativeSessions(tx, true, true),
+              );
+              expect(
+                sessions.find(
+                  ({ nativeSessionId }) =>
+                    nativeSessionId === root.nativeSessionId,
+                )?.receipts,
+              ).toHaveLength(receiptCount);
+              expect(new Set(statements).size).toBe(1);
+              return statements.length;
+            } finally {
+              db.options.debug = debug;
+            }
+          }
+          const smallInventoryReads = await measureInventoryReads(3);
+          expect(smallInventoryReads).toBe(3);
+          await db`with sample as (
+            insert into allrice_d_entry_task_queue
+              (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+              thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,
+              native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation,
+              native_receipt_id,native_message_id,native_cursor)
+            select gen_random_uuid(),400+n,400+n,${f.user}::uuid,${f.org}::uuid,${f.workspace}::uuid,${employee.id}::uuid,
+              ${thread.id}::uuid,${vmId}::uuid,${root.nativeSessionId},'prompt','inventory-probe-' || n,
+              ${context.sessionId}::uuid,'{}','succeeded',gen_random_uuid(),'dispatch',${instanceId}::uuid,
+              1,${hostGeneration}::uuid,'inventory-probe-' || n,'inventory-probe-' || n,n
+            from generate_series(1,24) series(n)
+            returning person_id,organization_id,id,native_generation,vm_id,native_session_id,native_message_id,native_cursor
+          )
+          insert into allrice_d_entry_account_execution_fences
+            (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
+          select person_id,organization_id,id,native_generation,vm_id,native_session_id,'finished',native_message_id,native_cursor
+          from sample`;
+          expect(await measureInventoryReads(51)).toBe(smallInventoryReads);
+          await db`delete from allrice_d_entry_account_execution_fences
+            where vm_id=${vmId} and native_session_id=${root.nativeSessionId} and message_id like 'inventory-probe-%'`;
+          await db`delete from allrice_d_entry_task_queue
+            where vm_id=${vmId} and native_session_id=${root.nativeSessionId} and request_id like 'inventory-probe-%'`;
+
+          const memberEmployee = await createEmployeeInstance(context, {
+            expectedOwnerId: f.user,
+            workspaceId: f.workspace,
+            requestId: randomUUID(),
+            profile: { name: 'Retained Team member' },
+          });
+          const memberThread = await createChatSession(
+            context,
+            {
+              workspaceId: f.workspace,
+              employeeInstanceId: memberEmployee.id,
+              title: 'Retained Team result',
+            },
+            { executionGeneration: '4.0' },
+          );
+          const member = {
+            ...root,
+            employeeInstanceId: memberEmployee.id,
+            threadId: memberThread.id,
+            nativeWorkspaceId: randomUUID(),
+            nativeSessionId: randomUUID(),
+            cwd: '/work/employees/' + memberEmployee.id,
+            preset: {
+              agentPreset: dEntryEmployeeAgentPresetId(
+                memberEmployee.id,
+                memberEmployee.revision,
+                memberEmployee.source.employeeVersionId,
+              ),
+              employeeRevision: memberEmployee.revision,
+              employeeVersionId: memberEmployee.source.employeeVersionId,
+            },
+          };
+          const memberTask = randomUUID();
+          const returnTask = randomUUID();
+          try {
+            await db.begin(async (tx) => {
+              expect(
+                await claimDEntryEmployeeSessionRoot(tx, member, {
+                  ...member.preset,
+                  instructions: 'Immutable Team member fixture',
+                }),
+              ).toBeTruthy();
+              await pinDEntryEmployeeSession(tx, member, artifact);
+            });
+            const teamScope = randomUUID();
+            const memberRpcId = randomUUID();
+            const memberMessage = createUserMessage({
+              content: [{ type: 'text', text: 'A retained Team request' }],
+              source: {
+                kind: 'user',
+                rpcId: memberRpcId,
+                principal: {
+                  kind: 'allrice-d-entry',
+                  scopeId: teamScope,
+                  identity: {
+                    ...messageIdentity,
+                    threadId: member.threadId,
+                    employeeInstanceId: member.employeeInstanceId,
+                  },
+                },
+              } as Parameters<typeof createUserMessage>[0]['source'],
+            });
+            const memberInbox = {
+              type: 'agent/inbox/spliced',
+              seq: SessionSeq(0),
+              time: 0,
+              data: {
+                target: 'next-turn',
+                start: 0,
+                inserted: [memberMessage],
+              },
+            } satisfies SessionEvent;
+            await writeJournals([
+              {
+                session: member,
+                events: [
+                  memberInbox,
+                  {
+                    type: 'user/message',
+                    seq: SessionSeq(1),
+                    time: 1,
+                    surfaceOp: 'append',
+                    data: memberMessage,
+                  },
+                ],
+              },
+            ]);
+            await writeWorkspace(false, root.nativeSessionId, member);
+            storageDigest = await digestDEntryNativeStorage(
+              readerRoot,
+              workspacePath,
+            );
+
+            const teamAuthorization = {
+              kind: 'built-in',
+              grantEpoch: randomUUID(),
+            };
+            const leadOrigin = {
+              runId: ordinary,
+              nativeSessionId: root.nativeSessionId,
+            };
+            await db`update allrice_d_entry_task_queue set input=${db.json({
+              builtInDelegation: {
+                kind: 'built-in',
+                taskId: ordinary,
+                requestId: deliveredRequest,
+                loginSessionId: context.sessionId!,
+                binding: root,
+              },
+            })} where id=${ordinary}`;
+            const memberRequest = 'c'.repeat(64);
+            await db`insert into allrice_d_entry_task_queue
+              (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+               thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,
+               native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation,
+               native_receipt_id,native_message_id,native_cursor)
+              values (${memberTask},305,305,${f.user},${f.org},${f.workspace},${member.employeeInstanceId},${member.threadId},${vmId},
+                ${member.nativeSessionId},'delegation',${memberRequest},${context.sessionId},${db.json(
+                  {
+                    delegation: { ...leadOrigin, callId: 'delegate-member' },
+                    teamReturnAuthorization: teamAuthorization,
+                    nativeDispatchScopeId: teamScope,
+                  },
+                )},'succeeded',${teamScope},'dispatch',${instanceId},1,${hostGeneration},
+                ${memberMessage.id},${memberMessage.id},0)`;
+            await db`insert into allrice_d_entry_account_execution_fences
+              (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
+              values (${f.user},${f.org},${memberTask},${hostGeneration},${vmId},${member.nativeSessionId},'finished',${memberMessage.id},0)`;
+            const host = {
+              organizationId: f.org,
+              personId: f.user,
+              vmId,
+              generation: hostGeneration,
+              instanceId,
+              leaseEpoch: 1,
+            };
+            expect(await readDEntryTeamReturns(db, host)).toEqual([
+              expect.objectContaining({
+                runId: ordinary,
+                members: [expect.objectContaining({ id: memberTask })],
+              }),
+            ]);
+            await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+              `native_history_receipt ${vmId}/${member.nativeSessionId}`,
+            );
+            await db`update allrice_d_entry_task_queue set input=input || '{"teamReturnToLead":true}'
+              where id=${memberTask}`;
+            await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+              `native_history_receipt ${vmId}/${member.nativeSessionId}`,
+            );
+            await db`update allrice_d_entry_task_queue set input=input - 'teamReturnToLead'
+              where id=${memberTask}`;
+
+            const returnRequest = dEntryTeamReturnRequestId(ordinary);
+            const report =
+              teamReturnInstruction +
+              '\n' +
+              JSON.stringify({
+                originatingRunId: ordinary,
+                reports: [
+                  {
+                    delegationId: memberTask,
+                    status: 'succeeded',
+                    task: null,
+                    result: 'Stored Team result',
+                    employee: 'Retained Team member',
+                    threadId: member.threadId,
+                  },
+                ],
+              });
+            await db`insert into allrice_d_entry_task_queue
+              (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+               thread_id,vm_id,native_session_id,source,request_id,login_session_id,input)
+              values (${returnTask},306,306,${f.user},${f.org},${f.workspace},${root.employeeInstanceId},${root.threadId},${vmId},
+                ${root.nativeSessionId},'delegation',${returnRequest},${context.sessionId},${db.json(
+                  {
+                    delegation: { ...leadOrigin, callId: returnRequest },
+                    teamReturnToLead: true,
+                    teamReturnAuthorization: teamAuthorization,
+                    teamReturnMemberIds: [memberTask],
+                    request: {
+                      requestId: returnRequest,
+                      sessionId: root.nativeSessionId,
+                      mode: 'queue',
+                      content: [{ type: 'text', text: report }],
+                    },
+                  },
+                )})`;
+            expect(await readDEntryTeamReturns(db, host)).toEqual([]);
+            expect(
+              (await inspect(nativeRootDigest(child))).dEntry.verified,
+            ).toBe(3);
+            await db`delete from allrice_d_entry_task_queue where id=${returnTask}`;
+            await db`update allrice_d_entry_task_queue set input=input || '{"teamReturnDismissed":true}'
+              where id=${ordinary}`;
+            expect(await readDEntryTeamReturns(db, host)).toEqual([]);
+            expect(
+              (await inspect(nativeRootDigest(child))).dEntry.verified,
+            ).toBe(3);
+
+            const leadEvents: SessionEvent[] = [
+              {
+                ...memberInbox,
+                data: { ...memberInbox.data, inserted: [message] },
+              },
+              {
+                type: 'user/message',
+                seq: SessionSeq(1),
+                time: 1,
+                data: deliveredOnly,
+                surfaceOp: 'append',
+              },
+            ];
+            const leadJournals = [
+              { session: root, events: leadEvents },
+              { session: child },
+            ];
+            const memberRemoval = {
+              ...memberInbox.data,
+              inserted: [],
+              removedCount: 1,
+            };
+            const begin = {
+              type: 'turn/start',
+              seq: SessionSeq(1),
+              time: 1,
+              data: { turn: 1 },
+            } satisfies SessionEvent;
+            const claimed = {
+              ...memberInbox,
+              seq: SessionSeq(2),
+              time: 2,
+              data: memberRemoval,
+            };
+            const cancelled = {
+              ...claimed,
+              data: { ...memberRemoval, outcome: 'canceled' },
+            } satisfies SessionEvent;
+            // The JSONL reader exposes ignorable plugin records alongside SessionEvent.
+            const memberStop = (seq: number, turnStart: number | null) =>
+              ({
+                type: dEntryMemberCancelRecord,
+                ignorable: true,
+                seq: SessionSeq(seq),
+                time: seq,
+                data: {
+                  attemptId: teamScope,
+                  messageId: memberMessage.id,
+                  turnStart,
+                } satisfies ContractExports.DEntryMemberCancelRecord,
+              }) as unknown as SessionEvent;
+            const preMessageTerminals = [
+              {
+                source: 'delegation',
+                state: 'cancelled',
+                nativeTerminalTurn: null,
+                events: [memberInbox, memberStop(1, null), cancelled],
+              },
+              {
+                source: 'delegation',
+                state: 'cancelled',
+                nativeTerminalTurn: 1,
+                events: [
+                  memberInbox,
+                  begin,
+                  claimed,
+                  memberStop(3, 1),
+                  {
+                    type: 'turn/end',
+                    seq: SessionSeq(4),
+                    time: 4,
+                    data: {
+                      turn: 1,
+                      reason: { kind: 'aborted', reason: { kind: 'user' } },
+                    },
+                  },
+                ],
+              },
+              {
+                source: 'prompt',
+                state: 'failed',
+                nativeTerminalTurn: 1,
+                events: [
+                  memberInbox,
+                  begin,
+                  claimed,
+                  { ...memberInbox, seq: SessionSeq(3), time: 3 },
+                  { ...cancelled, seq: SessionSeq(4), time: 4 },
+                  {
+                    type: 'turn/end',
+                    seq: SessionSeq(5),
+                    time: 5,
+                    data: {
+                      turn: 1,
+                      reason: {
+                        kind: 'error',
+                        error: {
+                          code: 'MODEL_SWITCH_COMPACTION_FAILED',
+                          message: 'Summary unavailable',
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            ] satisfies {
+              source: 'delegation' | 'prompt';
+              state: string;
+              nativeTerminalTurn: number | null;
+              events: SessionEvent[];
+            }[];
+            for (const {
+              source,
+              state,
+              nativeTerminalTurn,
+              events,
+            } of preMessageTerminals) {
+              expect(
+                nativeInboxFacts(
+                  { events, inheritedEventCount: SessionLogOffset(0) },
+                  {
+                    source,
+                    requestId: memberRpcId,
+                    messageId: memberMessage.id,
+                    settlement: { cursor: 0, dispatchScopeId: teamScope },
+                    terminalDetails: true,
+                  },
+                ),
+              ).toMatchObject({
+                cursor: 0,
+                terminal: state,
+                terminalTurn: nativeTerminalTurn,
+              });
+              await db`update allrice_d_entry_task_queue set source=${source},state=${state},
+                request_id=${memberRpcId},
+                input=(case when ${source}='prompt' then '{}'::jsonb else input end) || ${db.json({ nativeTerminalTurn })}
+                where id=${memberTask}`;
+              await withJournals(
+                [...leadJournals, { session: member, events }],
+                async () => {
+                  expect(
+                    (await inspect(nativeRootDigest(child))).dEntry.verified,
+                  ).toBe(3);
+                },
+              );
+            }
+
+            await db.begin(async (tx) => {
+              await tx`update allrice_d_entry_task_queue set state='succeeded',source='schedule',
+                login_session_id=null,input='{}',native_receipt_id=${deliveredOnly.id},native_message_id=${deliveredOnly.id}
+                where id=${memberTask}`;
+              await tx`update allrice_d_entry_account_execution_fences set message_id=${deliveredOnly.id}
+                where execution_id=${memberTask}`;
+            });
+            expect(rootReceipts(await readContexts())).toContainEqual(
+              expect.objectContaining({
+                ...terminalQueueFact,
+                acceptanceConflict: true,
+              }),
+            );
+            await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+              'native_history_receipt_conflict',
+            );
+
+            const otherPerson = randomUUID();
+            await db`insert into allrice_users (id,email,display_name,password_hash)
+              values (${otherPerson},${otherPerson + '@example.test'},'Independent account fixture','not-login')`;
+            await db`insert into allrice_d_entry_task_quotas (person_id) values (${otherPerson})`;
+            await db`update allrice_d_entry_task_queue set person_id=${otherPerson} where id=${memberTask}`;
+            expect(rootReceipts(await readContexts())).toContainEqual(
+              expect.objectContaining(terminalQueueFact),
+            );
+
+            // A resumed task releases its accepted message column but still
+            // owns a recovery cut in a different native session.
+            const checkpoint = db.json({
+              source: {
+                operation: 'dispatch',
+                attemptId: teamScope,
+                messageId: memberMessage.id,
+                cursor: 0,
+              },
+            });
+            await selectAccepted(
+              memberMessage,
+              deliveredRequest,
+              deliveredScope,
+              0,
+            );
+            await db`update allrice_d_entry_task_queue set source='prompt',
+              request_id=${memberRpcId},login_session_id=${context.sessionId},
+              state='uncertain',native_operation='resume',native_attempt_id=${randomUUID()},
+              native_receipt_id=null,native_message_id=null,native_cursor=null,
+              claim_id=${teamScope},claim_instance_id=${instanceId},claim_epoch=1,claim_generation=${hostGeneration},
+              checkpoint=${checkpoint} where id=${memberTask}`;
+            const assertPeerRecovery = async (recoveryPending: boolean) =>
+              expect(rootReceipts(await readContexts())).toContainEqual(
+                expect.objectContaining({
+                  ...terminalQueueFact,
+                  recoveryPending,
+                }),
+              );
+            await assertPeerRecovery(false);
+            await db`update allrice_d_entry_task_queue set person_id=${f.user},
+              organization_id=${randomUUID()} where id=${memberTask}`;
+            await assertPeerRecovery(false);
+            await db`update allrice_d_entry_task_queue set organization_id=${f.org} where id=${memberTask}`;
+            await assertPeerRecovery(true);
+            await db.begin(async (tx) => {
+              await tx`update allrice_d_entry_account_execution_fences set stage='accepted',
+                message_id=${memberMessage.id},cursor=0 where execution_id=${memberTask}`;
+              await tx`update allrice_d_entry_task_queue set checkpoint=null where id=${memberTask}`;
+            });
+            await assertPeerRecovery(true);
+            const peerGeneration = randomUUID();
+            await db`update allrice_d_entry_account_execution_fences set execution_id=${ordinary},
+              generation=${peerGeneration} where execution_id=${memberTask}`;
+            await assertPeerRecovery(true);
+            await db`update allrice_d_entry_account_execution_fences set execution_id=${memberTask},
+              generation=${hostGeneration} where execution_id=${ordinary} and generation=${peerGeneration}`;
+            await db`update allrice_d_entry_task_queue set checkpoint=${checkpoint} where id=${memberTask}`;
+            await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+              `native_history_receipt ${vmId}/${root.nativeSessionId}`,
+            );
+            await selectAccepted(
+              deliveredOnly,
+              deliveredRequest,
+              deliveredScope,
+              deliveredOnlyCursor,
+            );
+
+            // Only round one is mirrored in the queue's accepted message.
+            function goalHistory(
+              scope: typeof round.scope,
+              prefix: SessionEvent[] = [],
+              sharedId?: typeof message.id,
+            ) {
+              const goalId = GoalId(randomUUID());
+              const events = [...prefix];
+              function appendRound(n: number, id?: typeof message.id) {
+                const start = events.length;
+                const input = createUserMessage({
+                  source: { kind: 'goal', goalId, revision: 1, round: n },
+                  content: [{ type: 'text', text: `Goal round ${n}` }],
+                });
+                const messageId = id ?? input.id;
+                events.push(
+                  {
+                    type: 'turn/start',
+                    seq: SessionSeq(start),
+                    time: start,
+                    data: { turn: n },
+                  },
+                  {
+                    type: 'user/message',
+                    seq: SessionSeq(start + 1),
+                    time: start + 1,
+                    data: { ...input, id: messageId },
+                    surfaceOp: 'append',
+                  },
+                  {
+                    type: 'turn/end',
+                    seq: SessionSeq(start + 2),
+                    time: start + 2,
+                    data: { turn: n, reason: { kind: 'completed' } },
+                  },
+                );
+                return {
+                  ...round,
+                  goalId,
+                  scope,
+                  round: n,
+                  nativeTurn: n,
+                  nativeTurnStartSequence: start,
+                  messageId,
+                  cursor: start + 1,
+                  receiptId: randomUUID(),
+                  runId: randomUUID(),
+                };
+              }
+              return {
+                events,
+                first: appendRound(1),
+                second: appendRound(2, sharedId),
+              };
+            }
+            const {
+              first,
+              second,
+              events: goalEvents,
+            } = goalHistory({
+              ...round.scope,
+              executionId: memberTask,
+              attemptId: teamScope,
+              nativeSessionId: member.nativeSessionId,
+              employeeInstanceId: member.employeeInstanceId,
+            });
+            async function assertConflictingGoalSessions() {
+              const error: unknown = await inspect(
+                nativeRootDigest(child),
+              ).catch((failure: unknown) => failure);
+              if (!(error instanceof Error))
+                throw Error('expected conflicting receipts');
+              const [, details] = error.message.split('\n', 2);
+              expect(JSON.parse(details ?? '')).toMatchObject({
+                incompatible: 2,
+                sessions: expect.arrayContaining(
+                  [root, member].map(({ nativeSessionId }) =>
+                    expect.objectContaining({
+                      nativeSessionId,
+                      status: 'native_history_receipt_conflict',
+                    }),
+                  ),
+                ),
+              });
+            }
+            await db.begin(async (tx) => {
+              await tx`update allrice_d_entry_task_queue set source='goal',state='running',
+                input=${goalEvidence([first, second])},native_operation='dispatch',native_attempt_id=${teamScope},
+                native_message_id=${first.messageId},native_cursor=${first.cursor},
+                native_receipt_id=${first.receiptId},checkpoint=null where id=${memberTask}`;
+              await tx`update allrice_d_entry_account_execution_fences set message_id=${first.messageId},
+                cursor=${first.cursor} where execution_id=${memberTask}`;
+            });
+            await withJournals(
+              [...leadJournals, { session: member, events: goalEvents }],
+              async () => {
+                expect(
+                  (await inspect(nativeRootDigest(child))).dEntry.verified,
+                ).toBe(3);
+                await selectAccepted(
+                  { id: second.messageId },
+                  deliveredRequest,
+                  deliveredScope,
+                  deliveredOnlyCursor,
+                );
+                const assertGoalConflict = async (recoveryPending: boolean) => {
+                  expect(rootReceipts(await readContexts())).toContainEqual(
+                    expect.objectContaining({
+                      ...terminalQueueFact,
+                      acceptanceConflict: true,
+                      recoveryPending,
+                    }),
+                  );
+                  await assertConflictingGoalSessions();
+                };
+                await assertGoalConflict(true);
+                await db.begin(async (tx) => {
+                  await tx`update allrice_d_entry_task_queue set state='succeeded',
+                    claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null
+                    where id=${memberTask}`;
+                  await tx`update allrice_d_entry_account_execution_fences set stage='finished'
+                    where execution_id=${memberTask}`;
+                });
+                await assertGoalConflict(false);
+              },
+            );
+            const leadGoal = goalHistory(
+              {
+                ...round.scope,
+                executionId: ordinary,
+                attemptId: deliveredScope,
+              },
+              leadEvents,
+              second.messageId,
+            );
+            await selectAccepted(
+              { id: leadGoal.first.messageId },
+              deliveredRequest,
+              deliveredScope,
+              leadGoal.first.cursor,
+            );
+            await db`update allrice_d_entry_task_queue set source='goal',
+              input=${goalEvidence([leadGoal.first, leadGoal.second])},
+              native_receipt_id=${leadGoal.first.receiptId} where id=${ordinary}`;
+            await withJournals(
+              [
+                { session: root, events: leadGoal.events },
+                { session: child },
+                { session: member, events: goalEvents },
+              ],
+              async () => {
+                const contexts = await readContexts();
+                for (const { nativeSessionId } of [root, member]) {
+                  expect(
+                    contexts.dEntrySessions.find(
+                      (item) => item.nativeSessionId === nativeSessionId,
+                    )?.receipts,
+                  ).toContainEqual(
+                    expect.objectContaining({
+                      kind: 'goal',
+                      round: expect.objectContaining({
+                        messageId: second.messageId,
+                      }),
+                      acceptanceConflict: true,
+                    }),
+                  );
+                }
+                await assertConflictingGoalSessions();
+              },
+            );
+          } finally {
+            await db`delete from allrice_d_entry_task_queue where id in (${memberTask},${returnTask})`;
+            await db`delete from allrice_chat_sessions where id=${memberThread.id}`;
+            await db`update allrice_d_entry_task_queue set source='prompt',input='{}' where id=${ordinary}`;
+            await selectAccepted(
+              deliveredOnly,
+              deliveredRequest,
+              deliveredScope,
+              deliveredOnlyCursor,
+            );
+            await writeWorkspace(false);
+            storageDigest = await digestDEntryNativeStorage(
+              readerRoot,
+              workspacePath,
+            );
+          }
+
+          await db`update allrice_d_entry_account_execution_fences set stage='finished',message_id=null,cursor=null
+            where execution_id=${execution}`;
+          try {
+            const previousMessage: SessionEvent = {
+              type: 'user/message',
+              seq: SessionSeq(0),
+              time: 0,
+              data: deliveredOnly,
+              surfaceOp: 'append',
+            };
+            const inheritedEnd: SessionEvent = {
+              type: 'session/end-seed',
+              seq: SessionSeq(1),
+              time: 1,
+              data: { inherited: true },
+            };
+            const title: SessionEvent = {
+              type: 'session/title',
+              seq: SessionSeq(0),
+              time: 0,
+              data: {
+                title: 'Restored title',
+                source: { kind: 'user' },
+                messageSeqs: [],
+              },
+            };
+            const advisory: SessionEvent = {
+              ...previousMessage,
+              data: createUserMessage({
+                content: [{ type: 'text', text: 'Runtime context' }],
+                source: { kind: 'runtime-context' },
+              }),
+            };
+            const unpairedAnswer = {
+              type: 'allrice/input/answered',
+              seq: SessionSeq(2),
+              time: 2,
+              data: {
+                inputId: randomUUID(),
+                questionId: 'q',
+                turnId: root.nativeSessionId + ':turn:1',
+              },
+            } as unknown as SessionEvent;
+            for (const { events, inherited, failure } of [
+              {
+                events: [],
+                inherited: 0,
+                failure: 'native_history_own_message',
+              },
+              {
+                events: [previousMessage, inheritedEnd],
+                inherited: 1,
+                failure: 'native_history_own_message',
+              },
+              {
+                events: [title],
+                inherited: 0,
+                failure: 'native_history_own_message',
+              },
+              {
+                events: [advisory],
+                inherited: 0,
+                failure: 'native_history_own_message',
+              },
+              {
+                events: [
+                  {
+                    type: 'turn/start',
+                    seq: SessionSeq(0),
+                    time: 0,
+                    data: { turn: 1 },
+                  } satisfies SessionEvent,
+                  { ...previousMessage, seq: SessionSeq(1), time: 1 },
+                  unpairedAnswer,
+                ],
+                inherited: 0,
+                failure: 'native_session_projection',
+              },
+            ]) {
+              await withJournals(
+                [{ session: root, events, inherited }, { session: child }],
+                async () => {
+                  await expect(
+                    inspect(nativeRootDigest(child)),
+                  ).rejects.toThrow(failure);
+                },
+              );
+            }
+          } finally {
+            await db`update allrice_d_entry_account_execution_fences set stage='accepted',message_id=${message.id},cursor=0
+              where execution_id=${execution}`;
+          }
+          await setFenceStage('accepted');
           await selectAccepted(
             originalConflict,
             conflictRequest,
@@ -2133,6 +3069,107 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
             'native_history_principal',
           );
+          await setFenceStage('finished');
+          expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
+            2,
+          );
+          await db`update allrice_d_entry_task_queue set native_operation='resume',native_receipt_id=null where id=${ordinary}`;
+          expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
+            2,
+          );
+          await db`update allrice_d_entry_task_queue set native_operation='dispatch',native_receipt_id=${originalConflict.id}
+            where id=${ordinary}`;
+          const predecessor = randomUUID();
+          await db`insert into allrice_d_entry_account_execution_fences
+            (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor,
+             recovery,recovery_cursor,recovery_generation,superseded_by)
+            values (${f.user},${f.org},${ordinary},${predecessor},${vmId},${root.nativeSessionId},'accepted',
+              ${originalConflict.id},${conflictCursor},'resume-native',${conflictCursor},${hostGeneration},${hostGeneration})`;
+          for (const generation of [predecessor, hostGeneration]) {
+            await db`update allrice_d_entry_task_queue set native_generation=${generation} where id=${ordinary}`;
+            expect(
+              (await inspect(nativeRootDigest(child))).dEntry.verified,
+            ).toBe(2);
+          }
+          const unrelatedGeneration = randomUUID();
+          await db`insert into allrice_d_entry_account_execution_fences
+            (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
+            values (${f.user},${f.org},${ordinary},${unrelatedGeneration},${vmId},${root.nativeSessionId},'finished',
+              ${originalConflict.id},${conflictCursor})`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_principal',
+          );
+          await db`delete from allrice_d_entry_account_execution_fences
+            where execution_id=${ordinary} and generation=${unrelatedGeneration}`;
+          const missingSuccessor = randomUUID();
+          await db`update allrice_d_entry_account_execution_fences
+            set recovery_generation=${missingSuccessor},superseded_by=${missingSuccessor}
+            where execution_id=${ordinary} and generation=${predecessor}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_principal',
+          );
+          await db`delete from allrice_d_entry_account_execution_fences
+            where execution_id=${ordinary} and generation=${predecessor}`;
+
+          const retryPredecessor = randomUUID();
+          const unofferedGeneration = randomUUID();
+          await db`insert into allrice_d_entry_account_execution_fences
+            (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,
+              recovery,recovery_generation,superseded_by)
+            values (${f.user},${f.org},${ordinary},${retryPredecessor},${vmId},${root.nativeSessionId},'dispatching',
+                'needs-reconciliation',${unofferedGeneration},${unofferedGeneration}),
+              (${f.user},${f.org},${ordinary},${unofferedGeneration},${vmId},${root.nativeSessionId},'finished',
+                null,null,null)`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_principal',
+          );
+          await db`update allrice_d_entry_task_queue set input=${db.json({ [dispatchReplayedKey]: true })}
+            where id=${ordinary}`;
+          for (const generation of [unofferedGeneration, hostGeneration]) {
+            await db`update allrice_d_entry_account_execution_fences
+              set recovery_generation=${generation},superseded_by=${generation}
+              where execution_id=${ordinary} and generation=${retryPredecessor}`;
+            const receipts = rootReceipts(await readContexts());
+            expect(receipts).toContainEqual(
+              expect.objectContaining(terminalQueueFact),
+            );
+            expect(
+              (await inspect(nativeRootDigest(child))).dEntry.verified,
+            ).toBe(2);
+          }
+          await db`update allrice_d_entry_task_queue set native_generation=${retryPredecessor} where id=${ordinary}`;
+          expect(rootReceipts(await readContexts())).toContainEqual(
+            expect.objectContaining({
+              ...terminalQueueFact,
+              recoveryPending: true,
+              fenceMatched: false,
+            }),
+          );
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_principal',
+          );
+          await db.begin(async (tx) => {
+            await tx`update allrice_d_entry_task_queue set native_generation=${hostGeneration},source='delegation',state='failed',
+              input=${db.json({
+                [dispatchReplayedKey]: true,
+                nativeDispatchScopeId: conflictScope,
+                teamReturnToLead: true,
+                teamReturnAuthorization: {
+                  kind: 'built-in',
+                  grantEpoch: randomUUID(),
+                },
+              })} where id=${ordinary}`;
+            await tx`update allrice_d_entry_account_execution_fences
+              set recovery_generation=${unofferedGeneration},superseded_by=${unofferedGeneration}
+              where execution_id=${ordinary} and generation=${retryPredecessor}`;
+          });
+          expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
+            2,
+          );
+          await db`update allrice_d_entry_task_queue set source='prompt',state='succeeded',input='{}' where id=${ordinary}`;
+          await db`delete from allrice_d_entry_account_execution_fences where execution_id=${ordinary}
+            and generation in (${retryPredecessor},${unofferedGeneration})`;
+          await setFenceStage('accepted');
 
           await selectAccepted(
             delegationInput,
@@ -2189,7 +3226,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           await db`delete from allrice_d_entry_account_execution_fences
             where execution_id=${ordinary} and generation in (${adoptedHost},${terminalHost})`;
           await db`update allrice_d_entry_account_execution_fences
-            set stage='finished',message_id=${delegationInput.id},cursor=${delegationCursor},
+            set stage='accepted',message_id=${delegationInput.id},cursor=${delegationCursor},
               recovery=null,recovery_generation=null,superseded_by=null
             where execution_id=${ordinary} and generation=${hostGeneration}`;
           await db`update allrice_d_entry_task_queue set native_attempt_id=${randomUUID()} where id=${ordinary}`;
@@ -2295,6 +3332,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             'native_history_resume_receipt',
           );
           await db`update allrice_d_entry_task_queue set native_operation='dispatch' where id=${ordinary}`;
+          await setFenceStage('accepted');
           for (const {
             requestId,
             scopeId,
