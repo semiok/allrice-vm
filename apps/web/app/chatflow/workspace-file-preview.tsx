@@ -766,7 +766,10 @@ export function WorkspaceFilePreview(props: {
             <span className={detail.deliveryAuthor}>
               <EmployeeAvatar
                 name={author.employeeName}
-                accentColor={props.employeeColors?.[author.employeeInstanceId]}
+                accentColor={
+                  props.employeeColors?.[author.employeeInstanceId] ??
+                  author.accentColor
+                }
                 size={18}
               />
               {author.employeeName}

@@ -36,15 +36,22 @@ import {
 import type { SessionAuthorityRead } from './workspace/service.ts';
 import { requireCurrentWorkspaceWriteAuthority } from './identity.ts';
 import {
+  dEntryOrganizationReleaseQuery,
   readDEntryOrganizationRelease,
   readDEntryReleasePolicy,
+  resolveDEntryOrganizationRelease,
 } from './d-entry-release-policy.ts';
 import { getDatabase } from './core/client.ts';
 import {
+  contentPrincipalQuery,
   readContentPrincipal,
   usesContentPrincipalReadSnapshot,
 } from './content-maintenance.ts';
-import { readDEntryCutoverState } from './d-entry-account-cutover.ts';
+import {
+  dEntryCutoverSettingQuery,
+  parseDEntryCutoverSetting,
+  readDEntryCutoverState,
+} from './d-entry-account-cutover.ts';
 import { accountBrandMediaRoot } from './brand-media/account-root.ts';
 import {
   accountDelegationPrepared,
@@ -465,7 +472,7 @@ export async function requireDEntryNativeIdentity(
 
 /** Read pinned 4.0 history independently of a live page or guest. Archived
  * employees retain owner history; neither the list nor its cursor grants execution. */
-export function readDEntrySessionArchivePage(
+export async function readDEntrySessionArchivePage(
   context: RequestContext,
   workspaceIdInput: string,
   options: {
@@ -484,7 +491,8 @@ export function readDEntrySessionArchivePage(
     throw new DataAccessError('authorization_denied');
   const personId = context.actor.id;
   const scope = { ...context, workspaceId };
-  return getDatabase().begin(
+  const database = getDatabase();
+  const { page, lane } = await database.begin(
     'isolation level repeatable read read only',
     async (sql) => {
       if (
@@ -510,7 +518,7 @@ export function readDEntrySessionArchivePage(
         // An unprovisioned account has no A1 origins.
         accountVmId = vm?.vm_id ?? null;
       }
-      return readDEntrySidebarSessionPage(
+      const page = await readDEntrySidebarSessionPage(
         scope,
         workspaceId,
         undefined,
@@ -529,8 +537,33 @@ export function readDEntrySessionArchivePage(
           accountVmId,
         },
       );
+      return { page, lane };
     },
   );
+  const [current] = await database<
+    {
+      value: string | null;
+      eligible: boolean;
+      cutover: unknown;
+    }[]
+  >`
+    with principal as (${contentPrincipalQuery(scope, database)}),
+      release as (${dEntryOrganizationReleaseQuery(database, scope.organizationId, false)}),
+      cutover as (${dEntryCutoverSettingQuery(database)})
+    select release.value,release.eligible,(select value from cutover) as cutover
+    from principal cross join release`;
+  if (
+    !current ||
+    !resolveDEntryOrganizationRelease(current, {
+      organizationId: scope.organizationId,
+      personId,
+    }).released ||
+    (current.cutover === null
+      ? 'legacy'
+      : parseDEntryCutoverSetting(current.cutover).state) !== lane
+  )
+    throw new DataAccessError('authorization_denied');
+  return page;
 }
 
 type DirectoryOptions = {

@@ -226,18 +226,6 @@ main.shell {
   padding: 2px 2px 6px;
 }
 
-.employeeProfileAvatar {
-  display: grid;
-  width: 42px;
-  height: 42px;
-  place-items: center;
-  border-radius: 13px;
-  background: var(--dsw-alias-button-info-fill);
-  color: var(--employee-foreground, #fff);
-  font-size: 17px;
-  font-weight: 700;
-}
-
 .employeeProfileIntro > div {
   min-width: 0;
 }
@@ -1263,24 +1251,6 @@ div.composerAttachmentMenu,
   color: var(--dsw-alias-label-secondary);
 }
 
-.assistantIdentity {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin-bottom: 6px;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 15px;
-  font-weight: 500;
-  line-height: 22px;
-}
-
-.assistantIdentity i {
-  width: 18px;
-  height: 18px;
-  border-radius: 6px;
-  background: var(--employee-end, var(--dsw-alias-button-info-fill));
-}
-
 .assistantCopy {
   overflow-wrap: anywhere;
 }
@@ -2097,9 +2067,6 @@ div.composerAttachmentMenu,
   display: inline-flex;
   animation: nativeEventPulse 1.4s ease-in-out infinite;
 }
-[data-working='true'] > .assistantIdentity i {
-  animation: nativeEventPulse 1.4s ease-in-out infinite;
-}
 .processStatus {
   color: var(--dsw-alias-label-tertiary);
 }
@@ -2112,8 +2079,7 @@ div.composerAttachmentMenu,
   display: flex;
 }
 @media (prefers-reduced-motion: reduce) {
-  .processPulse,
-  [data-working='true'] > .assistantIdentity i {
+  .processPulse {
     animation: none;
   }
 }

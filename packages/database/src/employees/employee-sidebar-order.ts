@@ -78,18 +78,20 @@ export async function reorderEmployeeSidebar(
   context: RequestContext,
   input: unknown,
 ) {
+  if (!context.sessionId) throw new DataAccessError('authentication_required');
   const value = EmployeeSidebarOrderInputSchema.parse(input);
   if (context.workspaceId && context.workspaceId !== value.workspaceId)
     throw new DataAccessError('authorization_denied');
   const scopedContext = { ...context, workspaceId: value.workspaceId };
-  return getDatabase().begin(async (tx) => {
+  const database = getDatabase();
+  const result = await database.begin(async (tx) => {
     await tx`set local lock_timeout='500ms'`;
     const principal = await readContentPrincipal(
       scopedContext,
       tx,
       'update_user',
     );
-    if (!principal) throw new DataAccessError('authorization_denied');
+    if (!principal?.writable) throw new DataAccessError('authorization_denied');
     const scope = {
       organizationId: context.organizationId,
       workspaceId: value.workspaceId,
@@ -107,17 +109,20 @@ export async function reorderEmployeeSidebar(
     const activeIds = roster.map(({ id }) => id);
     const submitted = new Set(value.employeeInstanceIds);
     const order = { revision: stored.revision, employeeInstanceIds: activeIds };
-    if (
+    const conflict =
       value.expectedRevision !== stored.revision ||
       value.employeeInstanceIds.length !== activeIds.length ||
-      !activeIds.every((id) => submitted.has(id))
-    )
-      return { conflict: true, order };
-    if (activeIds.every((id, index) => value.employeeInstanceIds[index] === id))
-      return { conflict: false, order };
-    return {
-      conflict: false,
-      order: await writeOrder(tx, scope, order, value.employeeInstanceIds),
-    };
+      !activeIds.every((id) => submitted.has(id));
+    const updated =
+      !conflict &&
+      activeIds.some((id, index) => value.employeeInstanceIds[index] !== id)
+        ? await writeOrder(tx, scope, order, value.employeeInstanceIds)
+        : order;
+    if (!(await readContentPrincipal(scopedContext, tx))?.writable)
+      throw new DataAccessError('authorization_denied');
+    return { conflict, order: updated };
   });
+  if (!(await readContentPrincipal(scopedContext, database))?.writable)
+    throw new DataAccessError('authorization_denied');
+  return result;
 }

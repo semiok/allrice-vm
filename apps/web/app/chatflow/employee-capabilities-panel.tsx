@@ -1,5 +1,6 @@
 'use client';
 
+import type { EmployeeAccentColor } from '@allrice/contracts';
 import {
   createContext,
   useContext,
@@ -19,6 +20,7 @@ import { useCapabilityEscape } from './use-capability-escape';
 
 type CapabilitiesBodyProps = {
   employeeName: string;
+  accentColor?: EmployeeAccentColor;
   scopeKey: string;
   active: boolean;
   onRead: () => void;
@@ -59,6 +61,7 @@ export function EmployeeCapabilitiesPanel({
 
 function EmployeeCapabilitiesBody({
   employeeName,
+  accentColor,
   scopeKey,
   active,
   onRead,
@@ -109,7 +112,11 @@ function EmployeeCapabilitiesBody({
       data-employee-capabilities
     >
       <header className={css.identity}>
-        <EmployeeAvatar name={employeeName} size={28} />
+        <EmployeeAvatar
+          name={employeeName}
+          accentColor={accentColor}
+          size={28}
+        />
         <div>
           <h2>{employeeName} · 能力</h2>
           <p>{workflow ? '工作场景和技能' : '插件、工作场景和技能'}</p>

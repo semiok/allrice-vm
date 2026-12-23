@@ -6856,8 +6856,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             await page.getByText(savedMessage, { exact: true }).waitFor();
             await verifyDraftComposerParity(page, {
-              nativeAccent: employeeColorPalette.amber.value,
-              draftAccent: employeeColorPalette.amber.value,
+              nativeAccent: employeeColorPalette.blue.value,
+              draftAccent: employeeColorPalette.blue.value,
               async openDraft() {
                 const expand = page.getByRole('button', {
                   name: '展开侧边栏',
@@ -16269,11 +16269,46 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
               void managerCatalog.catch(() => {});
               await openAutomations();
-              const authorizedCatalog = await (await managerCatalog).json();
-              expect(authorizedCatalog.result.ok).toBe(true);
+              await (await managerCatalog).finished();
+              // The mount's HTTP receipt can be superseded before the native
+              // catalog settles. Use the picker action's scoped read when it
+              // needs to populate the employee directory.
+              await page.waitForFunction(
+                ({ threadId, nativeSessionId }) => {
+                  const catalog = window.__a6Observed?.inspectSidebar(
+                    threadId,
+                    nativeSessionId,
+                  ).schedule;
+                  const snapshot = Reflect.get(
+                    document,
+                    Symbol.for('allrice.d-entry.schedule-directory'),
+                  );
+                  return (
+                    snapshot?.catalog?.manager === true ||
+                    (catalog?.status === 'error' && catalog.settled)
+                  );
+                },
+                {
+                  threadId: created.threadId,
+                  nativeSessionId: created.nativeSessionId,
+                },
+              );
+              await newAutomation.click();
+              await employeePicker.waitFor();
+              await waitForScheduleCatalog(created, {
+                employeeId: employeeInstanceId,
+              });
+              const automationAvatar = employeePicker
+                .getByRole('button', { name: '数据分析', exact: true })
+                .locator('svg[data-employee-avatar]');
               expect(
-                authorizedCatalog.scheduleDirectory.employees.length,
-              ).toBeGreaterThan(1);
+                await automationAvatar.getAttribute('data-employee-avatar'),
+              ).toBe('teal');
+              await page.keyboard.press('Escape');
+              await employeePicker.waitFor({ state: 'detached' });
+              await waitForScheduleCatalog(created, {
+                employeeId: employeeInstanceId,
+              });
               const invalidation = await page.evaluateHandle(() => {
                 const presentation = Symbol.for(
                   'allrice.d-entry.schedule-presentation',

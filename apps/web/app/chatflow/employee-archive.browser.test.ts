@@ -1176,6 +1176,70 @@ suite('U1 employee archive lifecycle', () => {
     }
   });
 
+  it('keeps the inherited identity in both archive tabs after the employee leaves the directory', async () => {
+    const f = await fixture({
+      loginScope: true,
+      archived: true,
+      sessionArchived: true,
+    });
+    try {
+      const dialog = f.page.getByRole('dialog', {
+        name: '已归档',
+        exact: true,
+      });
+      await dialog
+        .getByRole('button', { name: '关闭归档', exact: true })
+        .click();
+      await dialog.waitFor({ state: 'hidden' });
+      const employee = {
+        ...f.state.instances[1]!,
+        kind: 'general',
+        profile: {},
+      };
+      const name = '归档模板员工';
+      f.state.historyReply = async () =>
+        json({
+          instances: [employee],
+          restorableInstances: [employee],
+          identities: [{ id: employee.id, name, accentColor: 'plum' }],
+          nextBeforeId: null,
+        });
+      f.state.sessionReply = async () =>
+        json({
+          sessions: [
+            {
+              ...session(17),
+              employeeName: name,
+              employeeAccentColor: 'plum',
+              archivedAt: now,
+            },
+          ],
+          nextCursor: null,
+        });
+      await f.page
+        .getByRole('button', { name: '查看归档', exact: true })
+        .click();
+      await dialog.getByRole('heading', { name, exact: true }).waitFor();
+      const avatar = dialog.locator('svg[data-employee-avatar]');
+      expect(await avatar.getAttribute('data-employee-avatar')).toBe('plum');
+      await dialog
+        .getByRole('button', { name: '查看对话', exact: true })
+        .click();
+      const group = dialog.getByRole('treeitem', {
+        name: name + '（已撤回）',
+        exact: true,
+      });
+      await group.waitFor();
+      expect(
+        await group
+          .locator('svg[data-employee-avatar]')
+          .getAttribute('data-employee-avatar'),
+      ).toBe('plum');
+    } finally {
+      await f.close();
+    }
+  });
+
   it('restores an eligible employee from the paginated 4.0 workbench archive', async () => {
     const { page, state, close } = await fixture({
       archived: true,

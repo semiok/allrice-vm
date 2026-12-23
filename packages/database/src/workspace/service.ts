@@ -18,7 +18,11 @@ import {
   BrandMediaInvocationSchema,
   type BrandMediaInvocation,
 } from '@allrice/contracts';
-import { personalInstanceNameSql } from '../employees/employee-instance-policy.ts';
+import {
+  employeeDisplayAccentSql,
+  personalInstanceNameSql,
+} from '../employees/employee-instance-policy.ts';
+import type { EmployeeAccentColor } from '@allrice/contracts';
 import { freezeConversationCapabilities } from './conversation-capabilities.ts';
 import {
   CreatePersonalEmployeeMemoryInputSchema,
@@ -782,12 +786,24 @@ type ChatSessionPageOptions = {
   query?: string;
 };
 
-export function listChatSessions(
+export async function listChatSessions(
   context: RequestContext,
   workspaceId: string,
   options: ChatSessionPageOptions = {},
 ) {
-  return readChatSessionPage(context, workspaceId, options, getDatabase());
+  const database = getDatabase();
+  const page = await readChatSessionPage(
+    context,
+    workspaceId,
+    options,
+    database,
+  );
+  if (
+    options.includeArchivedEmployeeHistory &&
+    !(await readContentPrincipal({ ...context, workspaceId }, database))
+  )
+    throw new DataAccessError('authorization_denied');
+  return page;
 }
 
 /** Private employee profile directory. Filter eligible owned 4.0 work before
@@ -951,15 +967,30 @@ async function readChatSessionPage(
             )`
       }`
     : sql``;
+  const archiveAccent = options.includeArchivedEmployeeHistory
+    ? sql`case when s.owner_id=${requireUser(context)} then (
+        select ${employeeDisplayAccentSql(sql)}
+        from allrice_employee_versions v
+        left join allrice_employee_instances i on i.id=coalesce(s.employee_instance_id,s.employee_assignment_id)
+          and i.organization_id=s.organization_id and i.workspace_id=s.workspace_id and i.owner_id=s.owner_id
+        where v.id=s.employee_version_id and v.organization_id=s.organization_id and v.workspace_id=s.workspace_id
+      ) end`
+    : sql`null::text`;
   // Bind cursor timestamps as text so postgres.js does not serialize them
   // through Date before PostgreSQL compares the full microsecond value.
   const rows = await sql<
-    (SessionRow & { employee_name: string; cursor_updated_at: string })[]
+    (SessionRow & {
+      employee_name: string;
+      employee_accent: EmployeeAccentColor | null;
+      cursor_updated_at: string;
+    })[]
   >`
     select *, to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cursor_updated_at,
       coalesce(case when owner_id=${requireUser(context)} then
         (select i.profile->>'name' from allrice_employee_instances i where i.id=coalesce(s.employee_instance_id,s.employee_assignment_id) and ${personalInstanceNameSql(sql)}) end,
-        (select v.name from allrice_employee_versions v where v.id=s.employee_version_id)) as employee_name from allrice_chat_sessions s
+        (select v.name from allrice_employee_versions v where v.id=s.employee_version_id)) as employee_name,
+      ${archiveAccent} as employee_accent
+    from allrice_chat_sessions s
     where organization_id = ${context.organizationId}
       and workspace_id = ${workspaceId}
       ${publishedSession}
@@ -1021,16 +1052,24 @@ async function readChatSessionPage(
           employeeAssignmentId: string;
           employeeInstanceId: string;
           employeeName: string;
+          accent: EmployeeAccentColor | null;
           count: number;
         }[]
       >`
         select s.employee_assignment_id as "employeeAssignmentId",
           coalesce(s.employee_instance_id,s.employee_assignment_id) as "employeeInstanceId",
           (array_agg(coalesce(case when s.owner_id=${requireUser(context)} and ${personalInstanceNameSql(sql)} then i.profile->>'name' end,v.name) order by s.updated_at desc, s.id desc))[1] as "employeeName",
+          ${
+            options.includeArchivedEmployeeHistory
+              ? sql`(array_agg(case when s.owner_id=${requireUser(context)} then ${employeeDisplayAccentSql(sql)} end
+                order by s.updated_at desc, s.id desc))[1]`
+              : sql`null::text`
+          } as accent,
           count(*)::integer as count
         from allrice_chat_sessions s
         join allrice_employee_versions v on v.id = s.employee_version_id
         left join allrice_employee_instances i on i.id=coalesce(s.employee_instance_id,s.employee_assignment_id)
+          and i.organization_id=s.organization_id and i.workspace_id=s.workspace_id and i.owner_id=s.owner_id
         where s.organization_id = ${context.organizationId}
           and s.workspace_id = ${workspaceId}
           and not ${accountBrandMediaRoot(sql)}
@@ -1043,10 +1082,16 @@ async function readChatSessionPage(
       `
     : undefined;
   return {
-    ...(employeeGroups ? { employeeGroups } : {}),
+    ...(employeeGroups && {
+      employeeGroups: employeeGroups.map(({ accent, ...group }) => ({
+        ...group,
+        ...(accent && { accentColor: accent }),
+      })),
+    }),
     sessions: page.map((row) => ({
       ...mapSession(row),
       employeeName: row.employee_name,
+      ...(row.employee_accent && { employeeAccentColor: row.employee_accent }),
       activeRunIds: activity.get(row.id)?.active_run_ids ?? [],
       running: !!activity.get(row.id)?.active_run_ids.length,
       pendingInteraction: activity.get(row.id)?.pending_approval

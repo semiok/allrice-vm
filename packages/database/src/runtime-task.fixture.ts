@@ -1,14 +1,22 @@
 /** Generic isolated Run, session, storage and operation ledger; no retired executor. */
 import { createHash, randomUUID } from 'node:crypto';
 import type postgres from 'postgres';
-import type { RequestContext, WorkbenchArtifact } from '@allrice/contracts';
+import type {
+  EmployeeAccentColor,
+  RequestContext,
+  WorkbenchArtifact,
+} from '@allrice/contracts';
 import { createRuntimeOperationLedger } from './runtime-ledger/ledger.ts';
 import { employeeManifest } from './employees/employee-config.ts';
 import { runtimeFixtureStorage } from './runtime.fixture.ts';
 export async function runtimeTaskFixture(
   db: ReturnType<typeof postgres>,
   capacity = 12,
-  options: { nativeSessionId?: string; allowedTools?: string[] } = {},
+  options: {
+    nativeSessionId?: string;
+    allowedTools?: string[];
+    accentColor?: EmployeeAccentColor;
+  } = {},
 ) {
   const org = randomUUID(),
     workspace = randomUUID(),
@@ -29,6 +37,13 @@ export async function runtimeTaskFixture(
     key: 'p25-fixture',
     name: 'P25 Fixture',
     description: 'Synthetic fixture only',
+    ...(options.accentColor && {
+      appearance: {
+        avatarType: 'initials',
+        avatarValue: 'P',
+        accentColor: options.accentColor,
+      },
+    }),
     toolNames: ['workspace.document.read'],
   });
   await db`insert into allrice_employees(id,organization_id,workspace_id,employee_key,name) values(${employeeId},${org},${workspace},'p25-fixture','P25 Fixture')`;

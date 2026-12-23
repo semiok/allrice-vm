@@ -4,10 +4,12 @@ import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
 import { requestFailureMessage } from '../../lib/chatflow/request-failure';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArchivedEmployeeIdentitySchema,
   EmployeeInstanceLifecycleInputSchema,
   EmployeeDetailsSchema,
   EmployeeInstanceSchema,
   UuidSchema,
+  type ArchivedEmployeeIdentity,
   type EmployeeDetailsProfile,
   type EmployeeInstance,
 } from '@allrice/contracts';
@@ -62,6 +64,7 @@ export async function readEmployeeArchiveHistory(
   onAuthenticationRequired?: () => void,
 ) {
   const instances = new Map<string, EmployeeInstance>();
+  const identities = new Map<string, ArchivedEmployeeIdentity>();
   const cursors = new Set<string>();
   const restorableInstanceIds = new Set<string>();
   let cursor: string | null = null;
@@ -103,9 +106,20 @@ export async function readEmployeeArchiveHistory(
         restorableInstanceIds.add(instance.id);
       }
     }
+    const display = ArchivedEmployeeIdentitySchema.array()
+      .optional()
+      .parse(
+        body && typeof body === 'object' && 'identities' in body
+          ? body.identities
+          : undefined,
+      );
+    for (const identity of display ?? []) {
+      if (instances.has(identity.id)) identities.set(identity.id, identity);
+    }
   } while (cursor);
   return {
     instances,
+    identities,
     restorableInstanceIds,
   };
 }
@@ -171,6 +185,7 @@ export function useEmployeeArchive({
   const [page, setPage] = useState<{
     scope: string;
     instances: EmployeeInstance[];
+    identities?: ReadonlyMap<string, ArchivedEmployeeIdentity>;
     restorableInstanceIds?: ReadonlySet<string>;
     loading: boolean;
     error?: string;
@@ -292,6 +307,8 @@ export function useEmployeeArchive({
         return {
           scope,
           loading: previous?.scope === scope && previous.loading,
+          identities:
+            previous?.scope === scope ? previous.identities : undefined,
           restorableInstanceIds:
             previous?.scope === scope
               ? previous.restorableInstanceIds
@@ -360,13 +377,14 @@ export function useEmployeeArchive({
     setPage((old) => ({
       scope,
       instances: old?.scope === scope ? old.instances : [],
+      identities: old?.scope === scope ? old.identities : undefined,
       loading: true,
       ...(old?.scope === scope && old.denied
         ? { denied: true, error: old.error }
         : {}),
     }));
     void (async () => {
-      const { instances, restorableInstanceIds } =
+      const { instances, identities, restorableInstanceIds } =
         await readEmployeeArchiveHistory(
           async (cursor) => {
             if (!isCurrentScope()) controller.abort();
@@ -403,6 +421,7 @@ export function useEmployeeArchive({
           scope,
           loading: false,
           instances: [...instances.values()],
+          identities,
           restorableInstanceIds,
         };
       });
@@ -759,6 +778,8 @@ export function useEmployeeArchive({
   return {
     scope,
     restorableInstances,
+    identities:
+      page?.scope === scope && !page.denied ? page.identities : undefined,
     archivedIds,
     loading: historyEnabled && (!page || page.scope !== scope || page.loading),
     error: page?.scope === scope ? page.error : undefined,

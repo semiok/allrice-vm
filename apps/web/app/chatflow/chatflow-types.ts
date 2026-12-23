@@ -40,6 +40,7 @@ export interface Session {
   archivedAt: string | null;
   pinnedAt?: string | null;
   employeeName?: string;
+  employeeAccentColor?: EmployeeAccentColor;
   running?: boolean;
   teamSession?: boolean;
   awaitingFirstPrompt?: true;
@@ -261,5 +262,6 @@ export type EmployeeSessionGroup = {
   employeeAssignmentId: string;
   employeeInstanceId?: string;
   employeeName: string;
+  accentColor?: EmployeeAccentColor;
   count: number;
 };

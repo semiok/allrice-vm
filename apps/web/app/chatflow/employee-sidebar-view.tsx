@@ -362,7 +362,9 @@ export function EmployeeSidebarView({
           profile ||
           group.sessionCount
         );
-        const color = employee?.currentVersion.manifest.appearance?.accentColor;
+        const color =
+          employee?.currentVersion.manifest.appearance?.accentColor ??
+          group.historicalAccent;
         const accent = employeeAccent(group.label, color);
         const working = group.working;
         if (collapsed) {

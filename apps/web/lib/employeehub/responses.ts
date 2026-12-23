@@ -30,13 +30,17 @@ export function employeeHubErrorResponse(
       message: workflowSkillInvalidMessage,
       retryable: false,
     });
-  if (error instanceof EmployeeAccessBusyError)
-    return apiProblem({
-      status: 409,
-      code: 'CONFLICT',
+  if (error instanceof EmployeeAccessBusyError) {
+    const response = apiProblem({
+      status: lockUnavailable ? 503 : 409,
+      code: lockUnavailable ? 'DEPENDENCY_UNAVAILABLE' : 'CONFLICT',
       message: '任务正在更新执行状态，本次修改未生效。请稍后重试。',
       retryable: true,
     });
+    if (lockUnavailable)
+      response.headers.set('cache-control', 'private, no-store');
+    return response;
+  }
   if (error instanceof EmployeeRuntimeContentError)
     return apiProblem({
       status: 409,

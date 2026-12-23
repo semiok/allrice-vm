@@ -19,8 +19,13 @@ export async function PATCH(request: Request) {
     )
       throw new DataAccessError('authentication_required');
     const result = await reorderEmployeeSidebar(context, await request.json());
-    return Response.json(result.order, { status: result.conflict ? 409 : 200 });
+    return Response.json(result.order, {
+      status: result.conflict ? 409 : 200,
+      headers: { 'cache-control': 'private, no-store' },
+    });
   } catch (error) {
-    return employeeHubErrorResponse(error, { lockUnavailable: true });
+    const response = employeeHubErrorResponse(error, { lockUnavailable: true });
+    response.headers.set('cache-control', 'private, no-store');
+    return response;
   }
 }

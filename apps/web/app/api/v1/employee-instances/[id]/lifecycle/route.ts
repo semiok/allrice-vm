@@ -32,6 +32,6 @@ export async function POST(
       ),
     });
   } catch (error) {
-    return employeeHubErrorResponse(error);
+    return employeeHubErrorResponse(error, { lockUnavailable: true });
   }
 }

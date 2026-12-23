@@ -6,8 +6,7 @@ import {
 } from '@allrice/ui/workbench';
 import {
   employeeChoice,
-  employeeChoiceId,
-  employeeChoices,
+  employeeColorsByInstance,
 } from '../../../apps/web/app/chatflow/employee-instances';
 import type { Workspace } from '../../../apps/web/app/chatflow/chatflow-types';
 import { unreadKeys } from '../../../apps/web/app/chatflow/workbench-modules';
@@ -244,14 +243,7 @@ export function bindEmployeeAccountPanels(
         : undefined;
     if (roster?.employees !== colorRoster) {
       colorRoster = roster?.employees;
-      employeeColors = roster
-        ? Object.fromEntries(
-            employeeChoices(roster).map((employee) => [
-              employeeChoiceId(employee),
-              employee.currentVersion.manifest.appearance?.accentColor,
-            ]),
-          )
-        : undefined;
+      employeeColors = roster ? employeeColorsByInstance(roster) : undefined;
     }
     const name =
       view &&

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { TimestampSchema, UuidSchema } from './common.ts';
 import { ChecksumSchema } from './runs.ts';
+import { EmployeeAccentColorSchema } from './employee-colors.ts';
 import {
   ReferenceAudienceSchema,
   ReferenceRevisionSchema,
@@ -67,6 +68,7 @@ export const WorkbenchDeliverableSourceSchema = z.object({
   employeeAssignmentId: UuidSchema,
   employeeInstanceId: UuidSchema,
   employeeName: z.string(),
+  accentColor: EmployeeAccentColorSchema.optional(),
 });
 export const WorkbenchDeliverableSchema = WorkbenchFileSchema.extend({
   origin: z.enum(['business-deliverable', 'user-upload']),

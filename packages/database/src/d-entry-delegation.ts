@@ -51,6 +51,7 @@ export {
   readDEntryActiveDelegationSessions,
 } from './d-entry-delegation-participants.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
+import { employeeDisplayAccentSql } from './employees/employee-instance-policy.ts';
 
 export class DEntryDelegationIssuerRevoked extends DataAccessError {
   constructor() {
@@ -624,7 +625,7 @@ function participantJoins(tx: TransactionSql) {
 function participantColumns(tx: TransactionSql) {
   return tx`n.workspace_id as "workspaceId",n.employee_instance_id as "employeeInstanceId",
     n.thread_id as "threadId",n.native_session_id as "nativeSessionId",
-    coalesce(i.profile->>'name',v.name) as "employeeName",i.profile->'appearance'->>'accentColor' as accent`;
+    coalesce(i.profile->>'name',v.name) as "employeeName",${employeeDisplayAccentSql(tx)} as accent`;
 }
 
 type ParticipantRow = Omit<DEntryDelegationReadRoot, 'nativeWorkspaceId'> & {

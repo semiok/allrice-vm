@@ -75,6 +75,7 @@ import {
   DefaultPartnerProfile,
   EmployeeInstanceProfileSchema,
   type DEntryEmployeeSessionBinding,
+  type EmployeeAccentColor,
   type EmployeeInstance,
 } from '@allrice/contracts';
 import { spawn } from 'node:child_process';
@@ -96,7 +97,10 @@ import { lockSchedulePrincipal } from '../native-schedule-authority.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
 import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { readPersonVmEmployeeInstructions } from '../capabilities/person-vm-scheduled-wake.ts';
-import { dEntryReleasePolicyKey } from '../d-entry-release-policy.ts';
+import {
+  dEntryReleasePolicyKey,
+  readPersonVmDiskPreparationTarget,
+} from '../d-entry-release-policy.ts';
 import { createDEntryAccountHostStore } from '../d-entry-account-host.ts';
 import {
   createDEntryCutoverGateStore,
@@ -222,13 +226,19 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     if (!context) throw Error('fixture_login');
     return { ...p, login, context };
   }
-  async function setup(profileWrite = false, basicRice = false) {
+  async function setup(
+    profileWrite = false,
+    basicRice = false,
+    accentColor?: EmployeeAccentColor,
+  ) {
     const slug = `instance-${randomUUID()}`;
     const admin = await principal(undefined, 'admin'),
       a = await principal(slug),
       b = await principal(slug);
     vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', admin.user.email);
-    const original = await createEmployeeAdministrationFixture(fixture.db);
+    const original = await createEmployeeAdministrationFixture(fixture.db, {
+      accentColor,
+    });
     const [rice] = basicRice
       ? await fixture.db`select id from allrice_platform_employees where employee_key='rice'`
       : [];
@@ -1833,6 +1843,101 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     30_000,
   );
 
+  it('projects inherited employee identity for automation and both archive listings', async () => {
+    const f = await setup(false, false, 'plum');
+    await preparePersonNativeWebRoster(f.a.context);
+    const employee = (
+      await listEmployeeInstances(f.a.context, f.a.workspaceId)
+    ).find(
+      ({ assignmentId, kind }) =>
+        assignmentId === f.assignment.id && kind === 'general',
+    )!;
+    const chat = await f.session(employee.id);
+    const name = f.source.definition.name;
+    const display = { id: employee.id, name, accentColor: 'plum' };
+    await expect(
+      readPersonAutomationRoster(f.a.context, new AbortController().signal),
+    ).resolves.toContainEqual({ ...display, workspaceId: f.a.workspaceId });
+    const archived = await changeEmployeeInstanceLifecycle(
+      f.a.context,
+      employee.id,
+      {
+        workspaceId: f.a.workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: employee.revision,
+        operation: 'archive',
+      },
+    );
+    const history = await listHistoricalEmployeeInstances(
+      f.a.context,
+      f.a.workspaceId,
+    );
+    expect(history.instances).toContainEqual(archived);
+    expect(history.identities).toContainEqual(display);
+    const page = await listChatSessions(f.a.context, f.a.workspaceId, {
+      archivedOnly: true,
+      includeArchivedEmployeeHistory: true,
+      includeEmployeeGroups: true,
+    });
+    expect(page.sessions).toContainEqual(
+      expect.objectContaining({
+        id: chat.id,
+        employeeName: name,
+        employeeAccentColor: 'plum',
+      }),
+    );
+    expect(page.employeeGroups).toContainEqual(
+      expect.objectContaining({
+        employeeInstanceId: employee.id,
+        employeeName: name,
+        accentColor: 'plum',
+      }),
+    );
+  });
+
+  it('withholds archive identities when the login is revoked during the historical read', async () => {
+    const f = await setup();
+    const employee = await f.custom('保留归档身份');
+    await changeEmployeeInstanceLifecycle(f.a.context, employee.id, {
+      workspaceId: f.a.workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: employee.revision,
+      operation: 'archive',
+    });
+    const held = gate<number>();
+    const release = gate();
+    const database = fixture.db;
+    const blocking = database.begin(async (tx) => {
+      await tx`lock table allrice_employee_instances in access exclusive mode`;
+      const [server] = await tx<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid`;
+      held.resolve(server!.pid);
+      await release.promise;
+    });
+    void blocking.catch(held.reject);
+    const pid = await held.promise;
+    const reading = listHistoricalEmployeeInstances(
+      f.a.context,
+      f.a.workspaceId,
+    );
+    void reading.catch(() => {});
+    try {
+      await vi.waitFor(async () => {
+        expect(
+          await database`select 1 from pg_stat_activity where ${pid}=any(pg_blocking_pids(pid))`,
+        ).not.toHaveLength(0);
+      });
+      await revokeSession(f.a.login.token);
+    } finally {
+      release.resolve();
+      await blocking;
+    }
+    await expect(reading).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+  });
+
   it('archives only the selected instance and restores a source profile into a new immutable revision', async () => {
     const f = await setup(),
       i = await f.custom('Original'),
@@ -2196,6 +2301,51 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     ).toContainEqual(expect.objectContaining({ id: i.id }));
   });
 
+  it('denies sidebar order changes without a user session or writable membership', async () => {
+    const f = await principal();
+    const input = {
+      workspaceId: f.workspaceId,
+      expectedRevision: 0,
+      employeeInstanceIds: [],
+    };
+    await expect(
+      sidebarOrder.reorderEmployeeSidebar(
+        { ...f.context, sessionId: '' },
+        input,
+      ),
+    ).rejects.toMatchObject({ code: 'authentication_required' });
+    await fixture.db`update allrice_memberships set role='viewer'
+      where organization_id=${f.organizationId} and user_id=${f.user.id}`;
+    e3HttpAuth.context = f.context;
+    try {
+      const routePath =
+        '../../../../apps/web/app/api/v1/employee-instances/sidebar-order/route.ts';
+      const { PATCH } = await import(routePath);
+      const response = await PATCH(
+        new Request(
+          'https://allrice.test/api/v1/employee-instances/sidebar-order',
+          {
+            method: 'PATCH',
+            headers: {
+              origin: 'https://allrice.test',
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify(input),
+          },
+        ),
+      );
+      expect(response.status).toBe(403);
+      expect(response.headers.get('cache-control')).toBe('private, no-store');
+      expect(
+        await fixture.db`select 1 from allrice_settings
+        where scope_type='user' and scope_id=${f.user.id}
+          and key like 'employee-sidebar-order-v1:%'`,
+      ).toEqual([]);
+    } finally {
+      e3HttpAuth.context = null;
+    }
+  });
+
   it('keeps employee order authoritative across drag, creation, archive and restore', async () => {
     const f = await setup();
     const { workspaceId, organizationId, context, user } = f.a;
@@ -2388,6 +2538,30 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       setPack,
     };
   }
+  it('recognizes market recruitment provenance for disk preparation', async () => {
+    const f = await employeeMarketFixture();
+    const receipt = await f.hire();
+    if (receipt.status !== 'hired') throw Error('Missing recruitment receipt');
+    const personId = f.owner.user.id;
+    const target = () =>
+      readPersonVmDiskPreparationTarget(personId, new AbortController().signal);
+    const prepared = await target();
+    expect(prepared).toMatchObject({
+      personId,
+      workspaceId: f.workspaceId,
+      policyRevision: 'employee-market-test',
+    });
+    expect(receipt.employees.map(({ id }) => id)).toContain(
+      prepared && prepared !== 'version-source-unverified'
+        ? prepared.employeeInstanceId
+        : undefined,
+    );
+    await f.db`update allrice_audit_events set reason='unrecognized'
+      where actor_id=${personId} and resource_id=${receipt.employees[0]!.id}
+        and reason='employee_market_hire'`;
+    await expect(target()).resolves.toBe('version-source-unverified');
+  });
+
   it('employee market hires at 2 seats, rejects 0 and 1, and replays a whole team', async () => {
     const f = await employeeMarketFixture();
     const starter = await f.create('Existing');
@@ -2418,6 +2592,9 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
         }),
       );
       expect(denied.status).toBe(403);
+      expect(denied.headers.get('x-allrice-employee-market-result')).toBe(
+        'not-committed',
+      );
     } finally {
       e3HttpAuth.context = null;
     }

@@ -3,11 +3,13 @@ import type postgres from 'postgres';
 import {
   UuidSchema,
   type DEntryIdentity,
+  type EmployeeAccentColor,
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
 import { PersonVmError } from '@allrice/person-vm';
+import { employeeDisplayAccentSql } from './employee-instance-policy.ts';
 import {
   activeAssignmentPredicate,
   ensureGeneralEmployeeInstances,
@@ -118,7 +120,12 @@ export async function readPersonAutomationRosterInTransaction(
   tx: Tx,
 ): Promise<
   {
-    employee: { id: string; name: string; workspaceId: string };
+    employee: {
+      id: string;
+      name: string;
+      workspaceId: string;
+      accentColor?: EmployeeAccentColor;
+    };
     identity: DEntryIdentity;
   }[]
 > {
@@ -144,10 +151,12 @@ export async function readPersonAutomationRosterInTransaction(
       workspaceId: string;
       revision: number;
       version: string;
+      accent: EmployeeAccentColor | null;
     }[]
   >`
       select i.id,coalesce(i.profile->>'name',v.name) as name,
-        i.workspace_id as "workspaceId",i.revision,v.id as version
+        i.workspace_id as "workspaceId",i.revision,v.id as version,
+        ${employeeDisplayAccentSql(tx)} as accent
       from allrice_employee_instances i
       join allrice_employee_assignments a on a.id=i.assignment_id and a.user_id=i.owner_id
         and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
@@ -161,8 +170,8 @@ export async function readPersonAutomationRosterInTransaction(
         and coalesce(i.profile->>'name',v.name)<>''
       order by i.workspace_id,i.kind desc,i.created_at,i.id`;
   signal.throwIfAborted();
-  return rows.map(({ id, name, workspaceId, revision, version }) => ({
-    employee: { id, name, workspaceId },
+  return rows.map(({ id, name, workspaceId, revision, version, accent }) => ({
+    employee: { id, name, workspaceId, ...(accent && { accentColor: accent }) },
     identity: {
       ...owner,
       workspaceId,

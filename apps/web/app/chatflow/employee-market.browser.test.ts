@@ -18,7 +18,10 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { Browser } from '../../../worker/node_modules/playwright-core/index.js';
+import type {
+  Browser,
+  Route,
+} from '../../../worker/node_modules/playwright-core/index.js';
 import { build } from '../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture';
 import { DshIconSprite } from '../../components/theme/dsh-icon-sprite';
 import * as database from '../../../../packages/database/src/core/client.ts';
@@ -270,6 +273,74 @@ suite('employee market with Chromium and the real recruitment API', () => {
     }
   });
 
+  it('clears the hire key after a quota refusal or an uncommitted skills confirmation', async () => {
+    const page = await browser.newPage();
+    const ids: string[] = [];
+    try {
+      await page.route('**/api/v1/employee-market', async (route) => {
+        if (route.request().method() !== 'POST') return route.fallback();
+        ids.push(route.request().postDataJSON().requestId);
+        if (ids.length === 1) {
+          await route.fulfill({
+            status: 409,
+            json: {
+              error: { code: 'QUOTA_EXCEEDED', message: '员工名额不足' },
+            },
+          });
+        } else {
+          await route.fulfill({
+            json: {
+              status: 'confirm_skills',
+              skills: [
+                {
+                  id: randomUUID(),
+                  title: '重新安装技能',
+                  needsReinstall: true,
+                },
+              ],
+            },
+          });
+        }
+      });
+      await page.goto(origin);
+      await page.getByRole('button', { name: '市场团队', exact: true }).click();
+      const dialog = page.getByRole('dialog');
+      const recruit = dialog.getByRole('button', {
+        name: '招聘团队',
+        exact: true,
+      });
+      const confirm = dialog.getByRole('button', {
+        name: '确认招聘',
+        exact: true,
+      });
+      const back = dialog.getByRole('button', {
+        name: '返回详情',
+        exact: true,
+      });
+      const pending = () =>
+        page.evaluate(() =>
+          Object.keys(sessionStorage).filter((key) =>
+            key.startsWith('allrice.employee-market.request/'),
+          ),
+        );
+      await recruit.click();
+      await confirm.click();
+      await dialog.getByRole('alert').waitFor();
+      expect(await pending()).toEqual([]);
+      await back.click();
+      await recruit.click();
+      await confirm.click();
+      await dialog.getByText(/之前卸载过「重新安装技能」/).waitFor();
+      expect(await pending()).toEqual([]);
+      await back.click();
+      await recruit.waitFor();
+      expect(ids).toHaveLength(2);
+      expect(ids[1]).not.toBe(ids[0]);
+    } finally {
+      await page.close();
+    }
+  });
+
   it('confirms one team, shows it on the sidebar, drags and renames through the refresh', async () => {
     const page = await browser.newPage({
       viewport: { width: 1440, height: 900 },
@@ -330,15 +401,50 @@ suite('employee market with Chromium and the real recruitment API', () => {
       await market
         .getByRole('button', { name: '市场团队', exact: true })
         .click();
-      await detail
-        .getByRole('button', { name: '继续上次招聘', exact: true })
-        .click();
-      await detail
-        .getByRole('button', { name: '确认招聘', exact: true })
-        .click();
+      const resume = detail.getByRole('button', {
+        name: '继续上次招聘',
+        exact: true,
+      });
+      const confirm = detail.getByRole('button', {
+        name: '确认招聘',
+        exact: true,
+      });
+      let refusal = 404;
+      const refuseReplay = (route: Route) =>
+        route.request().method() === 'POST'
+          ? route.fulfill({
+              status: refusal,
+              ...(refusal === 403 && {
+                headers: {
+                  'x-allrice-employee-market-result': 'not-committed',
+                },
+              }),
+              json: {
+                error: {
+                  code:
+                    refusal === 403
+                      ? 'AUTHORIZATION_DENIED'
+                      : 'RESOURCE_NOT_FOUND',
+                },
+              },
+            })
+          : route.fallback();
+      await page.route('**/api/v1/employee-market', refuseReplay);
+      for (const status of [404, 403]) {
+        refusal = status;
+        await resume.click();
+        await confirm.click();
+        await detail.getByRole('alert').waitFor();
+        await detail
+          .getByRole('button', { name: '返回详情', exact: true })
+          .click();
+      }
+      await page.unroute('**/api/v1/employee-market', refuseReplay);
+      await resume.click();
+      await confirm.click();
       await detail.waitFor({ state: 'hidden' });
-      expect(requestIds).toHaveLength(2);
-      expect(requestIds[1]).toBe(requestIds[0]);
+      expect(requestIds).toHaveLength(4);
+      expect(new Set(requestIds).size).toBe(1);
       const hires = await fixture.db`
         select request_id,employee_instance_id from allrice_employee_market_hires
         where owner_id=${owner.user.id}
@@ -507,6 +613,12 @@ suite('employee market with Chromium and the real recruitment API', () => {
       writable = false;
       await refresh();
       await archiveDialog.waitFor({ state: 'hidden' });
+      expect(await row.getAttribute('aria-keyshortcuts')).toBeNull();
+      expect(
+        await row.evaluate((node) =>
+          node.closest('[data-employee-heading]')?.getAttribute('draggable'),
+        ),
+      ).toBe('false');
 
       await page.getByRole('button', { name: '市场团队', exact: true }).click();
       const marketDetails = page.getByRole('dialog', {

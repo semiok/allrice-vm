@@ -156,6 +156,14 @@ async function verifyMarketDelivery(
   });
 }
 
+/** The current owner was checked and this request had no committed receipt. */
+export class EmployeeMarketPackUnavailableError extends DataAccessError {
+  constructor() {
+    super('authorization_denied');
+    this.name = 'EmployeeMarketPackUnavailableError';
+  }
+}
+
 export class EmployeeMarketReceiptPendingError extends Error {
   constructor(
     readonly requestId: string,
@@ -416,7 +424,7 @@ export async function hireFromEmployeeMarket(
         where organization_id=${scope.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}
         for share
       `;
-      if (!pack?.enabled) throw new DataAccessError('authorization_denied');
+      if (!pack?.enabled) throw new EmployeeMarketPackUnavailableError();
     }
     const states = await readSelections(tx, scope);
     const acknowledged = new Set(value.restoreSkillIds);

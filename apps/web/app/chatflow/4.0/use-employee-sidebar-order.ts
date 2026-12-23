@@ -15,7 +15,7 @@ export function useEmployeeSidebarOrder(
   management?: EmployeeSidebarManagement,
 ) {
   const scope =
-    workspace && management
+    workspace?.writable === true && management
       ? [
           management.scopeId,
           workspace.organizationId,
@@ -32,7 +32,8 @@ export function useEmployeeSidebarOrder(
   const controller = useRef<AbortController>(null);
   useEffect(() => () => controller.current?.abort(), [scope]);
   const revision = workspace?.employeeOrderRevision;
-  if (!workspace || !management || revision === undefined) return;
+  if (workspace?.writable !== true || !management || revision === undefined)
+    return;
   const authoritative =
     receipt?.scope === scope && receipt.order.revision > revision
       ? receipt.order
@@ -77,7 +78,6 @@ export function useEmployeeSidebarOrder(
             },
             body: JSON.stringify({
               workspaceId: workspace.workspaceId,
-              requestId,
               expectedRevision: authoritative.revision,
               employeeInstanceIds: ids,
             }),

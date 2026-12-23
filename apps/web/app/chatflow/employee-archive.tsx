@@ -333,7 +333,9 @@ export function EmployeeArchiveDialog({
                             },
                             instance.id,
                           );
+                          const identity = archive.identities?.get(instance.id);
                           const name =
+                            identity?.name ??
                             profile?.name ??
                             (instance.kind === 'custom'
                               ? instance.profile.name
@@ -352,7 +354,10 @@ export function EmployeeArchiveDialog({
                             <article className={css.employee} key={instance.id}>
                               <EmployeeAvatar
                                 name={name}
-                                accentColor={appearance?.accentColor}
+                                accentColor={
+                                  identity?.accentColor ??
+                                  appearance?.accentColor
+                                }
                                 size={28}
                               />
                               <h3 className={css.identity}>{name}</h3>

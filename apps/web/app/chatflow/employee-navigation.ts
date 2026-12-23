@@ -179,9 +179,13 @@ export function employeeGroups(
   );
   const counts = new Map(summaries.map((g) => [sessionEmployeeKey(g), g]));
   const ids = [...new Set([...assignments.keys(), ...counts.keys()])];
-  for (const session of sessions)
-    if (!ids.includes(sessionEmployeeKey(session)))
-      ids.push(sessionEmployeeKey(session));
+  const sessionColors = new Map<string, EmployeeAccentColor>();
+  for (const session of sessions) {
+    const id = sessionEmployeeKey(session);
+    if (!ids.includes(id)) ids.push(id);
+    if (session.employeeAccentColor && !sessionColors.has(id))
+      sessionColors.set(id, session.employeeAccentColor);
+  }
   const nativeGroups: WorkspaceView[] = ids.map((id) => {
     const employee = assignments.get(id);
     const history = sessions.filter(
@@ -283,6 +287,8 @@ export function employeeGroups(
   ).map((group) => ({
     ...group,
     working: working.has(group.key),
+    historicalAccent:
+      counts.get(group.key)?.accentColor ?? sessionColors.get(group.key),
     sessions: group.sessions.map((session) => ({
       ...session,
       runningSubagentCount: nativeChildCounts.get(session.id) ?? 0,

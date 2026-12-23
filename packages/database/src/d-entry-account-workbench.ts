@@ -3,6 +3,7 @@ import {
   accountThreadAwaitingFirstPrompt,
 } from './d-entry-first-prompt.ts';
 import { randomUUID } from 'node:crypto';
+import { prepareNativeWebSlots } from './employees/native-web-capacity.ts';
 import {
   dEntryNewSessionTitle,
   accountStartupTarget,
@@ -160,6 +161,9 @@ export async function createDEntryFirstEmployee(
   jobId: string,
   signal: AbortSignal,
 ) {
+  signal.throwIfAborted();
+  const slots = await prepareNativeWebSlots();
+  signal.throwIfAborted();
   const created = await getDatabase().begin(async (tx) => {
     if (!(await firstEmployeeAvailable(context, workspaceId, tx, true, signal)))
       return null;
@@ -195,6 +199,7 @@ export async function createDEntryFirstEmployee(
         },
       },
       tx,
+      slots,
     );
     signal.throwIfAborted();
     return {

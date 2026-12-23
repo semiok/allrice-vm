@@ -13,6 +13,7 @@ create table allrice_employee_market_hires (
   position integer not null check (position between 1 and 2),
   employee_instance_id uuid not null,
   created_at timestamptz not null default clock_timestamp(),
+  check (kind = 'team' or position = 1),
   primary key (organization_id,workspace_id,owner_id,request_id,position),
   unique (organization_id,workspace_id,owner_id,role_id,ordinal),
   unique (organization_id,workspace_id,owner_id,employee_instance_id),

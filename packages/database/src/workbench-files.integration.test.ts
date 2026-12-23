@@ -196,7 +196,9 @@ suite(
         where object_id=${objectId}`;
     }
     it('lists my actual uploads and every business object, filters before paging, and keeps cursor authority private', async () => {
-      const synthetic = await runtimeTaskFixture(fixture.db);
+      const synthetic = await runtimeTaskFixture(fixture.db, undefined, {
+        accentColor: 'coral',
+      });
       const owner = {
         ...(await authenticateSession(
           (await createSession(synthetic.context.actor.id)).token,
@@ -310,6 +312,7 @@ suite(
             sessionTitle: 'Synthetic runtime session',
             employeeInstanceId: session!.employee_assignment_id,
             employeeName: 'P25 Fixture',
+            accentColor: 'coral',
           },
         ],
       });

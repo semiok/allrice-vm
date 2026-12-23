@@ -1128,11 +1128,6 @@ function EmployeeTemplateEditor({
             wide
             onChange={(value) => update(['description'], value)}
           />
-          <Field
-            label="头像内容"
-            value={draft.appearance.avatarValue}
-            onChange={(value) => update(['appearance', 'avatarValue'], value)}
-          />
         </div>
         <EmployeeTaskSuggestions
           value={draft.taskSuggestions}

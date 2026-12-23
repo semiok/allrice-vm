@@ -430,15 +430,13 @@ export function EmployeeMarket({
     }
     return id;
   }
-  function saveReceiptId(key: string) {
-    const id = readReceiptId(key) ?? crypto.randomUUID();
+  function saveReceiptId(key: string, id: string) {
     try {
       sessionStorage.setItem(key, id);
     } catch {
       throw Error('当前浏览器无法保存招聘请求，请允许保存网站数据后重试。');
     }
     receiptIds.current.set(key, id);
-    return id;
   }
   function forgetReceiptId(key: string) {
     receiptIds.current.delete(key);
@@ -523,7 +521,9 @@ export function EmployeeMarket({
     let outcome: boolean | 'recorded' = false;
     try {
       signal.throwIfAborted();
-      const id = saveReceiptId(key);
+      const outstanding = readReceiptId(key);
+      const id = outstanding ?? crypto.randomUUID();
+      saveReceiptId(key, id);
       finish = beginEmployeePageWrite(document, key);
       const reply = await fetch('/api/v1/employee-market', {
         method: 'POST',
@@ -536,12 +536,23 @@ export function EmployeeMarket({
         }),
         signal,
       });
-      outcome = reply.status >= 400 && reply.status < 500;
+      const refused =
+        reply.headers.get('x-allrice-employee-market-result') ===
+          'not-committed' || [400, 401, 404, 409, 422].includes(reply.status);
+      // A refusal only settles this attempt. An earlier request with the same
+      // key can still be preparing its write outside the server's transaction.
+      if (!outstanding && refused) {
+        outcome = 'recorded';
+        forgetReceiptId(key);
+      }
       const receipt = EmployeeMarketHireReplySchema.parse(
         await readJson(reply, { onAuthenticationRequired }),
       );
       if (receipt.status === 'confirm_skills') {
-        outcome = 'recorded';
+        if (!outstanding) {
+          outcome = 'recorded';
+          forgetReceiptId(key);
+        }
         if (!signal.aborted)
           setAddedWarnings((previous) => [...previous, ...receipt.skills]);
         return;
@@ -796,7 +807,7 @@ export function EmployeeMarket({
                   <p>
                     {activeRole
                       ? '招聘后，该员工会置顶显示在「我的员工」。'
-                      : '招聘后，两位员工会按团队顺序置顶显示在「我的员工」。'}
+                      : `招聘后，${activeTeam.roles.length} 位员工会按团队顺序置顶显示在「我的员工」。`}
                   </p>
                   {warnings.length > 0 && (
                     <p className={css.reinstall} role="status">

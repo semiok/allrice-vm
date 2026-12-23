@@ -8,6 +8,7 @@ import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client
 import type { Workspace } from '../../../apps/web/app/chatflow/chatflow-types';
 import {
   employeeChoice,
+  employeeColorsByInstance,
   sessionEmployeeKey,
 } from '../../../apps/web/app/chatflow/employee-instances';
 import { unreadKeys } from '../../../apps/web/app/chatflow/workbench-modules';
@@ -1016,7 +1017,12 @@ export function installEmployeeProductOwner(ctx: Context) {
                   name:
                     instance.profile.name ??
                     employee.currentVersion.manifest.name,
-                  appearance: instance.profile.appearance,
+                  appearance: instance.profile.appearance
+                    ? {
+                        ...employee.currentVersion.manifest.appearance,
+                        ...instance.profile.appearance,
+                      }
+                    : employee.currentVersion.manifest.appearance,
                 },
               };
               return [
@@ -1033,14 +1039,17 @@ export function installEmployeeProductOwner(ctx: Context) {
                   (row) => sessionEmployeeKey(row) !== instance.id,
                 )
               : current.tree.sessions;
+            const nextWorkspace = { ...workspace, employees, sessions };
             sidebar.update({
               ...current,
-              tree: {
-                ...current.tree,
-                sessions,
-                workspace: { ...workspace, employees, sessions },
-              },
+              tree: { ...current.tree, sessions, workspace: nextWorkspace },
             });
+            const currentPanels = panels.getSnapshot();
+            if (currentPanels)
+              panels.update({
+                ...currentPanels,
+                employeeColors: employeeColorsByInstance(nextWorkspace),
+              });
           },
         },
         openEmployeeSettings: () => notice('当前入口暂无法打开员工设置。'),
@@ -1116,6 +1125,9 @@ export function installEmployeeProductOwner(ctx: Context) {
         },
         filesUnread: null,
         filesUnreadSource: unread,
+        employeeColors: employeeColorsByInstance(
+          sidebar.getSnapshot()?.tree.workspace ?? workspace,
+        ),
         materials: { ...common, readOnly: true },
         files: {
           ...common,

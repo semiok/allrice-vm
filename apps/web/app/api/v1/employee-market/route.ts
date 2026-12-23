@@ -1,5 +1,7 @@
 import {
   DataAccessError,
+  EmployeeInstanceError,
+  EmployeeMarketPackUnavailableError,
   EmployeeMarketReceiptPendingError,
   hireFromEmployeeMarket,
   readEmployeeMarket,
@@ -45,13 +47,22 @@ export async function POST(request: Request) {
     const result = await hireFromEmployeeMarket(context, await request.json());
     return Response.json(result, { headers });
   } catch (error) {
-    if (error instanceof EmployeeMarketReceiptPendingError)
-      return apiProblem({
-        status: 503,
-        code: 'DEPENDENCY_UNAVAILABLE',
-        message: '招聘结果待核对，请继续上次招聘。',
-        requestId: error.requestId,
-      });
-    return employeeHubErrorResponse(error, { lockUnavailable: true });
+    const response =
+      error instanceof EmployeeMarketReceiptPendingError
+        ? apiProblem({
+            status: 503,
+            code: 'DEPENDENCY_UNAVAILABLE',
+            message: '招聘结果待核对，请继续上次招聘。',
+            requestId: error.requestId,
+          })
+        : employeeHubErrorResponse(error, { lockUnavailable: true });
+    response.headers.set('cache-control', headers['cache-control']);
+    if (
+      error instanceof EmployeeMarketPackUnavailableError ||
+      (error instanceof EmployeeInstanceError &&
+        error.code === 'employee_port_slots_full')
+    )
+      response.headers.set('x-allrice-employee-market-result', 'not-committed');
+    return response;
   }
 }

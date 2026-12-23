@@ -6,7 +6,6 @@ import { readServicePersonVmEmployeePortSlots } from '../service-build-identity.
 import { EmployeeAccessBusyError } from './employee-access-cancellation.ts';
 import { EmployeeInstanceError } from './employee-instances.ts';
 import {
-  readNativeWebEmployeeIds,
   readNativeWebEmployeeIdsBatch,
   rosterOwnerKey,
   type NativeWebCapacityEntry,
@@ -14,6 +13,21 @@ import {
 
 type Tx = postgres.TransactionSql;
 type Owner = DEntryRolloutPolicy['selections'][number];
+
+export type PreparedNativeWebSlots = () => number;
+
+/** Read the sealed default before taking locks. A verified VM can still use
+ * its current capacity if the service default is temporarily unavailable. */
+export async function prepareNativeWebSlots(): Promise<PreparedNativeWebSlots> {
+  try {
+    const slots = await readServicePersonVmEmployeePortSlots();
+    return () => slots;
+  } catch (error) {
+    return () => {
+      throw error;
+    };
+  }
+}
 
 const rosterRefusals = new WeakSet<Error>();
 
@@ -101,7 +115,7 @@ async function assertCapacities(
   tx: Tx,
   items: readonly { owner: Owner; after: number }[],
   enrolling: boolean,
-  preparedDefaultSlots?: number,
+  preparedDefaultSlots?: number | PreparedNativeWebSlots,
 ) {
   if (!items.length) return;
   const personIds = items.map(({ owner }) => owner.personId.toLowerCase());
@@ -127,9 +141,13 @@ async function assertCapacities(
       for (const [id, row] of await readVms(tx, missing)) vms.set(id, row);
     }
   }
-  let defaultSlots = preparedDefaultSlots;
+  let defaultSlots =
+    typeof preparedDefaultSlots === 'number' ? preparedDefaultSlots : undefined;
   const readDefaultSlots = async () =>
-    (defaultSlots ??= await readServicePersonVmEmployeePortSlots());
+    (defaultSlots ??=
+      typeof preparedDefaultSlots === 'function'
+        ? preparedDefaultSlots()
+        : await readServicePersonVmEmployeePortSlots());
   for (const { owner, after } of items) {
     const refusal = await nativeWebCapacityRefusal(
       vms.get(owner.personId.toLowerCase()),
@@ -177,8 +195,13 @@ export async function hasNativeWebEmployeeRestoreCapacity(
   tx: Tx,
 ) {
   const vm = await readVm(tx, owner.personId, false);
-  const roster = await readNativeWebEmployeeIds(tx, owner, true);
-  return !(await nativeWebCapacityRefusal(vm, owner, roster.size + 1, true));
+  const roster = await readNativeWebEmployeeIdsBatch(tx, [owner], true);
+  return !(await nativeWebCapacityRefusal(
+    vm,
+    owner,
+    roster.get(rosterOwnerKey(owner))!.size + 1,
+    true,
+  ));
 }
 
 /** Self-service already holds the current user's identity and rollout locks. */
@@ -186,7 +209,7 @@ export async function assertNativeWebEmployeeCapacity(
   context: RequestContext,
   tx: Tx,
   additions = 1,
-  defaultSlots?: number,
+  defaultSlots?: number | PreparedNativeWebSlots,
 ) {
   const owner = {
     personId: context.actor.id.toLowerCase(),

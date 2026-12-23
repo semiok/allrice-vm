@@ -609,6 +609,7 @@ export {
 
 export { reorderEmployeeSidebar } from './employees/employee-sidebar-order.ts';
 export {
+  EmployeeMarketPackUnavailableError,
   EmployeeMarketReceiptPendingError,
   readEmployeeMarket,
   readEmployeeMarketReceipt,

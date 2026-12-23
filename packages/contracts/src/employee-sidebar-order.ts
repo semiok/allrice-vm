@@ -11,7 +11,8 @@ export const EmployeeSidebarOrderInputSchema = EmployeeSidebarOrderSchema.omit({
 }).extend({
   workspaceId: UuidSchema,
   expectedRevision: z.int().nonnegative(),
-  requestId: UuidSchema,
+  // Older workbenches send this field. The write is guarded by the revision.
+  requestId: UuidSchema.optional(),
 });
 
 export type EmployeeSidebarOrder = z.infer<typeof EmployeeSidebarOrderSchema>;

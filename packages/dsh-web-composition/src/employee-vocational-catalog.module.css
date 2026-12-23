@@ -167,9 +167,6 @@
   flex: none;
   inline-size: var(--ar-space-6);
   block-size: var(--ar-space-6);
-  border-radius: var(--dsw-radius-sm);
-  font: var(--ar-font-caption);
-  font-weight: var(--ar-font-weight-strong);
 }
 
 .categoryTab[data-starts-group] {
@@ -1040,9 +1037,6 @@
   .sidebarAvatar.sidebarAvatar {
     inline-size: var(--ar-space-5);
     block-size: var(--ar-space-5);
-    border-radius: var(--ar-radius-pill);
-    font: var(--ar-font-caption);
-    font-weight: var(--ar-font-weight-strong);
   }
 
   .categoryTab[data-starts-group] {

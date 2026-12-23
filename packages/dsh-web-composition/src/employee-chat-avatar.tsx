@@ -1,8 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
-import { resolveEmployeeAccent } from '@allrice/contracts';
-import { useSyncExternalStore } from 'react';
+import {
+  resolveEmployeeAccent,
+  type DEntryDelegationTeam,
+} from '@allrice/contracts';
+import { createContext, useContext, useSyncExternalStore } from 'react';
 import { EmployeeAvatar } from '../../../apps/web/app/chatflow/employee-avatar';
 import {
   employeeChoice,
@@ -10,6 +13,9 @@ import {
 } from '../../../apps/web/app/chatflow/employee-instances';
 
 const tail = 'conversation.chat.turnTail';
+export const EmployeeDelegationAvatar = createContext<
+  DEntryDelegationTeam['lead'] | undefined
+>(undefined);
 
 export function bindEmployeeChatAvatar(ctx: Context) {
   const port = ctx.allriceEmployeeSidebar;
@@ -20,8 +26,21 @@ export function bindEmployeeChatAvatar(ctx: Context) {
     useSession,
   }: PropsRuntime<typeof tail>) {
     const running = useSession((session) => Boolean(session.running));
+    const member = useContext(EmployeeDelegationAvatar);
     const color = useSyncExternalStore(port.subscribe, () => {
       const snapshot = port.getSnapshot();
+      if (member && member.nativeSessionId === sessionId) {
+        const workspace = snapshot?.tree.workspace;
+        const manifest =
+          workspace?.workspaceId === member.workspaceId
+            ? employeeChoice(workspace, member.employeeInstanceId)
+                ?.currentVersion.manifest
+            : undefined;
+        return resolveEmployeeAccent(
+          manifest?.name ?? member.employeeName,
+          manifest?.appearance?.accentColor ?? member.accentColor,
+        );
+      }
       if (!snapshot) return;
       const { tree, nativeSessionIds, activeNativeEmployee } = snapshot;
       const session = nativeSessionIds
