@@ -4238,7 +4238,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let refreshFixtureTitles: (() => Promise<void>) | undefined;
           let pendingDraftPublication: Promise<void> | undefined;
           let beforeDraftPublication:
-            ((draftThreadId: string) => Promise<void>) | undefined;
+            | ((draftThreadId: string) => Promise<void | (() => Promise<void>)>)
+            | undefined;
+          let captureFixtureRefresh: (() => () => Promise<void>) | undefined;
           const draftRosterRevisions = new Map<string, number>();
           let unlistedThread: string | undefined;
           const unloadedTitle = '员工会话待载入';
@@ -4278,6 +4280,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const focusFixtureRoot = (
             root: (typeof directory.roots)[number],
             document?: DEntryAccountDocument,
+            revision = directory.revision,
             admittedDirectory?: AccountDirectory,
           ) => {
             const carrier = carrierFor(document);
@@ -4288,11 +4291,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (draft)
               carrier.setSelection?.(
                 root,
-                directory.revision,
+                revision,
                 root.threadId,
                 admittedDirectory,
               );
-            else carrier.setSelection?.(root, directory.revision);
+            else carrier.setSelection?.(root, revision);
           };
           const fixtureAnchors = new WeakMap<DEntryAccountDocument, string>();
           const fixtureAnchor = (document: DEntryAccountDocument) =>
@@ -4393,21 +4396,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 throw Error('Missing fixture session');
               if (target && (!operationId || existing)) {
                 const reveal = target.threadId === unlistedThread;
+                const revision = ++directory.revision;
                 const receipt = {
                   threadId: target.threadId,
                   directory: {
                     ...(reveal
                       ? directory
                       : browserDirectory(target.threadId, retainedDraft)),
-                    revision: directory.revision + 1,
+                    revision,
                   },
                 };
                 await publish!(receipt, () => {
                   if (reveal) unlistedThread = undefined;
-                  directory.revision = receipt.directory.revision;
                   if (fixtureAnchors.has(this))
                     fixtureAnchors.set(this, target.threadId);
-                  focusFixtureRoot(target, this);
+                  focusFixtureRoot(target, this, revision);
                 });
                 return receipt;
               }
@@ -4496,11 +4499,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               const { threadId } = root;
               explicitCreates.push(root);
-              if (request.draft) await beforeDraftPublication?.(threadId);
-              if (request.draft && beforeDraftPublication) {
+              const settleOlderRefresh = request.draft
+                ? await beforeDraftPublication?.(threadId)
+                : undefined;
+              if (request.draft && beforeDraftPublication)
                 await refreshFixtureTitles!();
-                draftRosterRevisions.set(threadId, directory.revision);
-              }
               while (request.draft && pendingDraftPublication)
                 await pendingDraftPublication;
               signal.throwIfAborted();
@@ -4509,26 +4512,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 : undefined;
               if (publication) pendingDraftPublication = publication.promise;
               try {
+                if (request.draft) {
+                  if (beforeDraftPublication)
+                    draftRosterRevisions.set(threadId, directory.revision);
+                  directory.revision++;
+                }
                 const snapshot = browserDirectory(threadId, retainedDraft);
                 const receipt = {
                   threadId,
-                  directory: {
-                    ...snapshot,
-                    revision: snapshot.revision + (request.draft ? 1 : 0),
-                  },
+                  directory: snapshot,
                   ...(nativeDraft && { nativeDraft }),
                 };
+                await settleOlderRefresh?.();
                 await publish!(receipt, () => {
-                  directory.revision = Math.max(
-                    directory.revision,
-                    receipt.directory.revision,
-                  );
                   if (fixtureAnchors.has(this))
                     fixtureAnchors.set(this, root.threadId);
                   focusFixtureRoot(
                     root,
                     this,
-                    request.draft ? receipt.directory : undefined,
+                    snapshot.revision,
+                    request.draft ? snapshot : undefined,
                   );
                 });
                 return receipt;
@@ -4619,6 +4622,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 );
               fixtureMuxSignal = signal;
               publishFixtureDirectory = publish;
+              captureFixtureRefresh = () => {
+                directory.revision++;
+                const snapshot = structuredClone(
+                  browserDirectory(fixtureAnchor(this)),
+                );
+                return () => socket.publish(snapshot);
+              };
               let titleReads = Promise.resolve();
               const publishTitles = () => {
                 const read = titleReads.then(async () => {
@@ -7377,6 +7387,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .catch(() => {});
                 await refresh.dispose();
               }
+              // Hold a refresh for the old anchor until the draft reserves its revision.
+              if (explicitCreates.length === 2) return captureFixtureRefresh!();
             };
             if (overlayScrollbar) {
               await page.addStyleTag({
