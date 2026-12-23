@@ -28,6 +28,7 @@ import {
   IconUserOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {} from '@deepseek-ai/dsh-client-ui-schedule/client';
+import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import {
   type getScheduleDirectory,
   getScheduleSnapshot,
@@ -706,6 +707,78 @@ function wrapScheduleCatalog(
         }
       />
     );
+  };
+}
+
+export function bindEmployeeAutomationNavigation(
+  ctx: Context,
+  lifetime: AbortSignal,
+  scope: {
+    current(): { workspaceId: string; accountId?: string } | undefined;
+    subscribe(listener: () => void): () => void;
+  },
+) {
+  const panel = 'schedules' as MainPanelId;
+  const hasSchedules = () =>
+    ctx.slots.entries('main').some(({ options }) => options.key === panel);
+  let cancelPending: (() => void) | undefined;
+  // The initial grant can arrive after the sidebar, while a withdrawn grant
+  // must retire an existing click even if the slot is still being disposed.
+  let access: boolean | undefined;
+  ctx.inject(['remoteAccess'], (native) =>
+    native.remoteAccess.whenAccess('schedule/catalog', () => {
+      access = true;
+      return () => {
+        access = false;
+        cancelPending?.();
+      };
+    }),
+  );
+
+  return {
+    open() {
+      const target = scope.current();
+      if (lifetime.aborted || access === false || !target) return;
+      if (hasSchedules()) {
+        ctx.layout.selectPanel(panel);
+        return;
+      }
+      const signal = AbortSignal.any([lifetime, ctx.layout.beginNavigation()]);
+      const isCurrent = () => {
+        const current = scope.current();
+        return (
+          !signal.aborted &&
+          access !== false &&
+          current?.workspaceId === target.workspaceId &&
+          current.accountId === target.accountId
+        );
+      };
+      const offMain = ctx.slots.subscribe('main', openWhenReady);
+      const offScope = scope.subscribe(() => {
+        if (!isCurrent()) cleanup();
+      });
+      function cleanup() {
+        if (cancelPending !== cleanup) return;
+        cancelPending = undefined;
+        signal.removeEventListener('abort', cleanup);
+        offMain();
+        offScope();
+      }
+      function openWhenReady() {
+        if (cancelPending !== cleanup) return;
+        if (!isCurrent()) cleanup();
+        else if (hasSchedules()) {
+          cleanup();
+          ctx.layout.selectPanel(panel);
+        }
+      }
+      cancelPending = cleanup;
+      signal.addEventListener('abort', cleanup, { once: true });
+      openWhenReady();
+    },
+    cancel() {
+      cancelPending?.();
+    },
   };
 }
 

@@ -95,6 +95,7 @@ export interface EmployeeSidebarPort {
     workspaceId: string;
     employeeInstanceId: string;
   }): () => void;
+  openAutomations?: () => void;
   vocationalSkillsPanel?: Parameters<Context['layout']['selectPanel']>[0];
   prefetchVocationalSkills?: () => void;
   EmployeePlugins?: ComponentType<{
@@ -130,9 +131,11 @@ export function EmployeeSidebar({
     ctx.slots
       .entries('main')
       .some(({ options }) => options.key === 'schedules');
-  const schedulesReady = useSyncExternalStore(
-    (listener) => ctx.slots.subscribe('main', listener),
-    hasSchedules,
+  // Standalone profiles still expose the native panel only when installed.
+  const standaloneSchedules = useSyncExternalStore(
+    (listener) =>
+      port.openAutomations ? () => {} : ctx.slots.subscribe('main', listener),
+    () => !port.openAutomations && hasSchedules(),
   );
   const compact = useSyncExternalStore(
     subscribeCompact,
@@ -269,14 +272,15 @@ export function EmployeeSidebar({
         }
         onOpenArchive={management?.openArchive ?? port.openArchive}
         onOpenAutomations={
-          schedulesReady
+          port.openAutomations ??
+          (standaloneSchedules
             ? () => {
                 if (hasSchedules())
                   ctx.layout.selectPanel(
                     'schedules' as Parameters<typeof ctx.layout.selectPanel>[0],
                   );
               }
-            : undefined
+            : undefined)
         }
         automationsActive={panel.activePanelId === 'schedules'}
         onOpenVocationalSkills={openManagement}

@@ -128,6 +128,68 @@ window.__ModuleLoader__.load({
             };
           },
           generation: () => ctx.connection.generation.getSnapshot()?.id ?? null,
+          watchScheduleRebind() {
+            const slots = Object.getPrototypeOf(ctx.slots);
+            const layout = Object.getPrototypeOf(ctx.layout);
+            const register = slots.register;
+            const selectPanel = layout.selectPanel;
+            let binding;
+            let paused = true;
+            let openings = 0;
+            // Delay only the native registration. Its real disposer and the
+            // AllRice decorator still drive the regular slot notifications.
+            slots.register = function (options, component) {
+              if (
+                options.name !== 'main' ||
+                options.key !== 'schedules' ||
+                options.priority === -100
+              )
+                return register.call(this, options, component);
+              let dispose;
+              const entry = {
+                show: () => {
+                  dispose ??= register.call(this, options, component);
+                },
+                hide: () => {
+                  const previous = dispose;
+                  dispose = undefined;
+                  previous?.();
+                },
+              };
+              binding = entry;
+              if (!paused) entry.show();
+              return () => {
+                entry.hide();
+                if (binding === entry) binding = undefined;
+              };
+            };
+            layout.selectPanel = function (panel) {
+              if (panel === 'schedules') openings++;
+              return selectPanel.call(this, panel);
+            };
+            return {
+              hide() {
+                paused = true;
+                binding?.hide();
+              },
+              show() {
+                paused = false;
+                binding?.show();
+              },
+              snapshot: () => ({
+                granted: !!binding,
+                registered: ctx.slots
+                  .entries('main')
+                  .some(({ options }) => options.key === 'schedules'),
+                openings,
+              }),
+              dispose() {
+                slots.register = register;
+                layout.selectPanel = selectPanel;
+                binding?.show();
+              },
+            };
+          },
           refreshSessions: () => ctx.sessions.refresh(),
           setTheme: (mode) => ctx.theme.setTheme(mode),
           setTextFontSize: (size) => ctx.theme.setFontSize('text', size),
