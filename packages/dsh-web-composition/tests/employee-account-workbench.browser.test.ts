@@ -4001,7 +4001,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const modelProjections: unknown[] = [];
           let publishFixtureDirectory:
             Parameters<DEntryAccountDocument['mux']>[0]['publish'] | undefined;
-          let beforeDraftPublication: (() => Promise<void>) | undefined;
+          let refreshFixtureTitles: (() => Promise<void>) | undefined;
+          let beforeDraftPublication:
+            ((draftThreadId: string) => Promise<void>) | undefined;
+          const draftRosterRevisions = new Map<string, number>();
           let unlistedThread: string | undefined;
           const unloadedTitle = '员工会话待载入';
           let fixtureHostThread = directory.roots[0]!.threadId;
@@ -4171,7 +4174,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               const { threadId } = root;
               explicitCreates.push(root);
-              if (request.draft) await beforeDraftPublication?.();
+              if (request.draft) await beforeDraftPublication?.(threadId);
               const snapshot = browserDirectory(threadId);
               const receipt = {
                 threadId,
@@ -4180,6 +4183,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   revision: snapshot.revision + (request.draft ? 1 : 0),
                 },
               };
+              if (request.draft && beforeDraftPublication) {
+                // Replay a roster notification arriving after the draft snapshot.
+                await refreshFixtureTitles!();
+                draftRosterRevisions.set(threadId, directory.revision);
+              }
               await publish!(receipt, () => {
                 directory.revision = Math.max(
                   directory.revision,
@@ -4253,29 +4261,44 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const { incoming, send, signal, publish } = socket;
               fixtureMuxSignal = signal;
               publishFixtureDirectory = publish;
-              const publishDirectory = async () => {
-                const titles = await db<{ id: string; title: string }[]>`
-                  select id, title from allrice_chat_sessions
-                  where id in ${db(directory.roots.map((root) => root.threadId))}
-                `;
-                const sessions = directory.workspace.sessions.map(
-                  (session) => ({
-                    ...session,
-                    title:
+              let titleReads = Promise.resolve();
+              const publishTitles = () => {
+                const read = titleReads.then(async () => {
+                  const titles = await db<{ id: string; title: string }[]>`
+                    select id, title from allrice_chat_sessions
+                    where id in ${db(directory.roots.map((root) => root.threadId))}
+                  `;
+                  const previous = directory.workspace.sessions;
+                  const sessions = previous.map((session) => {
+                    const title =
                       titles.find(({ id }) => id === session.id)?.title ??
-                      session.title,
-                  }),
-                );
-                directory.workspace.sessions = sessions;
-                directory.revision++;
-                await publish(browserDirectory());
+                      session.title;
+                    return title === session.title
+                      ? session
+                      : { ...session, title };
+                  });
+                  // Preparing a private draft also sends a roster notification.
+                  // A no-op title read must not consume the select receipt's revision.
+                  if (
+                    sessions.every(
+                      (session, index) => session === previous[index],
+                    )
+                  )
+                    return;
+                  directory.workspace.sessions = sessions;
+                  directory.revision++;
+                  await publish(browserDirectory());
+                });
+                titleReads = read.catch(() => {});
+                return read;
               };
+              refreshFixtureTitles = publishTitles;
               const unsubscribe = await subscribeDEntryEmployeeArchive(
                 { organizationId, personId: viewerId },
                 async () => {},
                 signal,
-                publishDirectory,
-                publishDirectory,
+                publishTitles,
+                publishTitles,
               );
               const stopReceipts = subscribeDEntryTaskWakeups(viewerId, {
                 receive({ acceptedThreadId }) {
@@ -6299,39 +6322,47 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }),
             );
             await waitForFocusedRoot(root);
-            beforeDraftPublication = async () => {
+            beforeDraftPublication = async (draftThreadId) => {
               // Deliver a directory refresh before the select reply, while
               // the prepared draft is still private to the selection.
-              const updated = directory.workspace.sessions.find(
-                ({ id }) => id === root.threadId,
-              )!;
-              const title = '交接前的目录 ' + ++directory.revision;
-              updated.title = title;
+              const title = '交接前的目录 ' + explicitCreates.length;
               const refresh = await page.evaluateHandle(
-                ({ threadId, title }) => {
+                ({ threadId, title, draftThreadId }) => {
                   const port = window.__ALLRICE_ACCOUNT_WORKBENCH__!;
-                  const seen = Promise.withResolvers<void>();
+                  const seen = Promise.withResolvers<{
+                    hasDraftSession: boolean;
+                    hasDraftRoot: boolean;
+                  }>();
                   const unsubscribe = port.subscribeDirectory(() => {
+                    const directory = port.getDirectory();
                     if (
-                      port
-                        .getDirectory()
-                        ?.workspace.sessions.some(
-                          (row) => row.id === threadId && row.title === title,
-                        )
+                      directory?.workspace.sessions.some(
+                        (row) => row.id === threadId && row.title === title,
+                      )
                     )
-                      seen.resolve();
+                      seen.resolve({
+                        hasDraftSession: directory.workspace.sessions.some(
+                          ({ id }) => id === draftThreadId,
+                        ),
+                        hasDraftRoot: directory.roots.some(
+                          ({ target }) => target.threadId === draftThreadId,
+                        ),
+                      });
                   });
                   return { seen: seen.promise, unsubscribe };
                 },
-                { threadId: root.threadId, title },
+                { threadId: root.threadId, title, draftThreadId },
               );
               try {
-                await publishFixtureDirectory!(browserDirectory());
-                await waitForAccountFixture(
-                  'the directory refresh before draft selection',
-                  refresh.evaluate(({ seen }) => seen),
-                  5_000,
-                );
+                await db`update allrice_chat_sessions set title = ${title} where id = ${root.threadId}`;
+                await refreshFixtureTitles!();
+                expect(
+                  await waitForAccountFixture(
+                    'the directory refresh before draft selection',
+                    refresh.evaluate(({ seen }) => seen),
+                    5_000,
+                  ),
+                ).toEqual({ hasDraftSession: false, hasDraftRoot: false });
               } finally {
                 await refresh
                   .evaluate(({ unsubscribe }) => unsubscribe())
@@ -6513,13 +6544,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   });
                 const releaseCreate = Promise.withResolvers<void>();
                 releaseIntake = Promise.withResolvers<void>();
+                const firstCreate = Promise.withResolvers<PlaywrightRequest>();
                 const holdCreation = async (route: Route) => {
+                  const request = route.request();
                   if (
-                    route.request().method() === 'POST' &&
-                    typeof route.request().postDataJSON()?.operationId ===
-                      'string'
-                  )
+                    request.method() === 'POST' &&
+                    typeof request.postDataJSON()?.operationId === 'string'
+                  ) {
+                    firstCreate.resolve(request);
                     await releaseCreate.promise;
+                  }
                   await route.fallback();
                 };
                 await page.route(selectUrl, holdCreation);
@@ -6540,6 +6574,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       ),
                   );
                   releaseCreate.resolve();
+                  const request = await waitForAccountFixture(
+                    'the first draft creation request',
+                    firstCreate.promise,
+                  );
+                  const reply = await waitForAccountFixture(
+                    'the first draft selection reply',
+                    request.response(),
+                  );
+                  expect(reply?.status()).toBe(200);
+                  const receipt = accountSelectReceiptSchema.parse(
+                    await reply!.json(),
+                  );
+                  expect(draftRosterRevisions.get(receipt.threadId)).toBe(
+                    receipt.directory.revision - 1,
+                  );
                   await page
                     .locator(
                       '[data-allrice-draft-overlay] form[aria-busy=true]',
