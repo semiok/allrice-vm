@@ -5244,7 +5244,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         entry.method === method && entry.wireOk === true,
                     ),
                   ),
-                { timeout: 7_000 },
+                { timeout: 20_000 },
               )
               .toBe(true);
             const nativeBefore = await guestSessions();

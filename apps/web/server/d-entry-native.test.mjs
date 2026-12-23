@@ -1464,6 +1464,79 @@ async function openAccountMuxFixture() {
   };
 }
 
+it('publishes an account-only terminal after a model disclosure source is denied', async () => {
+  const f = await openAccountMuxFixture();
+  const streamId = 'disclosure';
+  await f.sendUplink({
+    type: 'open',
+    streamId,
+    endpoint: 'session/control',
+    payload: { args: {} },
+  });
+  const { sourceNativeSessionId, proofs } = mixedModelHistory().disclosure;
+  const proof = {
+    ...f.makeProof([
+      {
+        employeeInstanceId: f.worker.identity.employeeInstanceId,
+        threadId: randomUUID(),
+        nativeSessionId: sourceNativeSessionId,
+      },
+    ]),
+    modelDisclosure: {
+      sourceNativeSessionId,
+      proofs,
+      projections: [[['todos'], 1]],
+    },
+  };
+  f.publishAccount.mockImplementation(async (proof, _token, signal, write) => {
+    signal.throwIfAborted();
+    if (proof.modelDisclosure) throw new DEntryAccountPublicationSourceDenied();
+    write();
+  });
+
+  const cancelled = f.takeUplink();
+  const terminal = Promise.race([
+    once(f.browser, 'message').then(([data]) => JSON.parse(data.toString())),
+    once(f.browser, 'close').then(([code]) => ({ closeCode: code })),
+  ]);
+  f.send({
+    proof,
+    frame: JSON.stringify({
+      type: 'item',
+      streamId,
+      value: {
+        type: 'projection',
+        sessionId: sourceNativeSessionId,
+        seq: 9,
+        changes: [
+          {
+            key: 'todos',
+            val: [{ content: 'withdrawn Team todo', status: 'pending' }],
+          },
+        ],
+      },
+    }),
+  });
+  expect(await cancelled).toEqual({ type: 'cancel', streamId });
+  expect(await terminal).toEqual({
+    type: 'error',
+    streamId,
+    error: {
+      code: 'gateway/forbidden',
+      message: 'ENTRY_ACTION_UNAVAILABLE',
+      details: {},
+    },
+  });
+  expect(f.publishAccount.mock.calls.map(([proof]) => proof)).toEqual([
+    proof,
+    f.makeProof(),
+  ]);
+  const sibling = { type: 'item', streamId: 'other', value: 'authorized' };
+  const available = once(f.browser, 'message');
+  f.send({ frame: JSON.stringify(sibling) });
+  expect(JSON.parse((await available)[0].toString())).toEqual(sibling);
+});
+
 async function openProductionAccountMuxFixture() {
   const upstream = deferred();
   const f = await fixture((url, options) => {

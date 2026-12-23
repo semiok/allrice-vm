@@ -1386,6 +1386,7 @@ export function createDEntryNativeGateway({
               const accountProof = { ...proof, sources: [] };
               delete accountProof.delegation;
               delete accountProof.delegationTeam;
+              delete accountProof.modelDisclosure;
               const discardTerminal = () => {
                 if (
                   !retirement ||
@@ -1946,9 +1947,7 @@ export function createDEntryNativeGateway({
                             details: sourceLost ? {} : { stage },
                           },
                         },
-                    webOnlyPublication
-                      ? { ...proof, modelDisclosure: undefined }
-                      : proof,
+                    proof,
                     send,
                     true,
                   );
