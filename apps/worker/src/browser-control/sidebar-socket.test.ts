@@ -4,11 +4,12 @@ import { PassThrough } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
 import { sidebarBrowserWorkerPath } from '@allrice/contracts';
 import { authenticateSession } from '@allrice/database';
+import type * as Database from '@allrice/database';
 import { expect, it, vi } from 'vitest';
 import { createSidebarBrowserWorkerSocket } from './sidebar-socket.js';
 
 vi.mock('@allrice/database', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@allrice/database')>()),
+  ...(await importOriginal<typeof Database>()),
   authenticateSession: vi.fn(),
 }));
 
