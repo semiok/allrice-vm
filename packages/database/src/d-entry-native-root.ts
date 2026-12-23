@@ -159,56 +159,96 @@ export async function inspectDEntryNativeSessions(
   // ticket still names the original dispatch. Follow only the committed
   // handoffs of this exact execution, account and native root.
   const queueFence = tx`left join lateral (
-    with recursive lineage as (
-      select f.generation,f.message_id,f.cursor,f.recovery,f.recovery_cursor,
-        f.recovery_generation,f.superseded_by,array[f.generation] as visited
+    with recursive scoped as (
+      select f.generation,f.stage,f.message_id,f.cursor,f.recovery,f.recovery_cursor,
+        f.recovery_generation,f.superseded_by
       from allrice_d_entry_account_execution_fences f
       where f.person_id=q.person_id and f.execution_id=q.id
-        and f.generation=q.native_generation and f.organization_id=q.organization_id
+        and f.organization_id=q.organization_id
         and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
-      union all
-      select f.generation,f.message_id,f.cursor,f.recovery,f.recovery_cursor,
-        f.recovery_generation,f.superseded_by,p.visited || f.generation
-      from lineage p join allrice_d_entry_account_execution_fences f
-        on f.person_id=q.person_id and f.execution_id=q.id and f.generation=p.superseded_by
-        and f.organization_id=q.organization_id and f.vm_id=q.vm_id
-        and f.native_session_id=q.native_session_id
-      where p.recovery_generation=f.generation and not (f.generation=any(p.visited))
+    ), handoffs as (
+      select p.generation as predecessor,f.generation as successor
+      from scoped p join scoped f on f.generation=p.superseded_by
+      where p.recovery_generation=f.generation
         and (p.message_id=f.message_id or (p.message_id is null and (
           f.message_id is null or (q.source='delegation' and p.recovery='needs-reconciliation'))))
         and (greatest(p.cursor,p.recovery_cursor) is null or f.cursor>=greatest(p.cursor,p.recovery_cursor))
         and (p.recovery_cursor is null or p.recovery_cursor>=p.cursor)
+    ), lineage(generation) as (
+      select generation from scoped where generation=q.native_generation
+      union
+      select successor from handoffs join lineage on predecessor=lineage.generation
+    ), acceptance as (
+      select generation,stage from scoped join lineage using (generation)
+      where message_id=${queueMessage} and to_jsonb(cursor)>=${queueCursor}
+        and superseded_by is null and (q.claim_generation is null or generation=q.claim_generation)
+    ), closed(generation) as (
+      select generation from acceptance where stage='finished'
+      union
+      select predecessor from handoffs join closed on successor=closed.generation
     )
-    select coalesce(bool_or(message_id=${queueMessage} and to_jsonb(cursor)>=${queueCursor}
-      and superseded_by is null and (q.claim_generation is null or generation=q.claim_generation)),false) as matched,
-      coalesce(bool_or(message_id is not null),false) as has_message
-    from lineage
+    select exists (select 1 from acceptance) as matched,
+      exists (select 1 from scoped join lineage using (generation) where message_id is not null) as has_message,
+      exists (select 1 from scoped f where f.stage<>'finished'
+        and not exists (select 1 from closed where generation=f.generation)) as recovery_pending
   ) fence on true`;
   // A cut can still reference the same native message from another receipt.
-  // Collect those references once in the inventory's read-only snapshot.
+  // The exact execution's own fences are classified by the verified lineage.
   const hasRecoveryInventory = hasExecutionFences && hasTaskQueue;
   const recoveryCuts = hasRecoveryInventory
     ? tx`with recovery_cuts as (
-      select q.person_id,q.organization_id,q.vm_id,q.native_session_id,cut.message_id
-      from allrice_d_entry_task_queue q
-      cross join lateral (values
-        (q.checkpoint#>>'{source,messageId}'),
-        (case when q.state='queued' then q.input#>>'{steerAttempt,targetMessageId}' end)
-      ) cut(message_id)
-      where (q.checkpoint is not null or (q.state='queued' and q.input ? 'steerAttempt'))
-        and cut.message_id is not null
-      union
-      select person_id,organization_id,vm_id,native_session_id,message_id
-      from allrice_d_entry_account_execution_fences where stage<>'finished' and message_id is not null
+      select person_id,organization_id,vm_id,native_session_id,message_id,
+        bool_or(execution_id is null) as queue_cut,
+        array_agg(distinct execution_id) filter (where execution_id is not null) as fence_executions
+      from (
+        select q.person_id,q.organization_id,q.vm_id,q.native_session_id,cut.message_id,null::uuid as execution_id
+        from allrice_d_entry_task_queue q
+        cross join lateral (values
+          (q.checkpoint#>>'{source,messageId}'),
+          (case when q.state='queued' then q.input#>>'{steerAttempt,targetMessageId}' end)
+        ) cut(message_id)
+        where (q.checkpoint is not null or (q.state='queued' and q.input ? 'steerAttempt'))
+          and cut.message_id is not null
+        union all
+        select person_id,organization_id,vm_id,native_session_id,message_id,execution_id
+        from allrice_d_entry_account_execution_fences where stage<>'finished' and message_id is not null
+      ) cut
+      group by person_id,organization_id,vm_id,native_session_id,message_id
     )`
     : tx``;
+  // The automatic team return reads a successful member's native result
+  // until the lead dismisses it or a scoped return row stores the report.
+  const pendingTeamReturn = tx`(
+    q.source='delegation' and q.state='succeeded' and q.input ? 'teamReturnAuthorization'
+    and q.input->>'teamReturnToLead' is distinct from 'true'
+    and not exists (
+      select 1 from allrice_d_entry_task_queue lead
+      where lead.id=case when pg_input_is_valid(q.input#>>'{delegation,runId}','uuid')
+        then (q.input#>>'{delegation,runId}')::uuid end
+        and lead.source='prompt' and lead.person_id=q.person_id
+        and lead.organization_id=q.organization_id and lead.vm_id=q.vm_id
+        and lead.native_session_id=q.input#>>'{delegation,nativeSessionId}'
+        and lead.employee_instance_id<>q.employee_instance_id and lead.login_session_id=q.login_session_id
+        and (lead.state='cancelled' or (
+          lead.state in ('succeeded','failed') and (
+            lead.input->>'teamReturnDismissed'='true' or exists (
+              select 1 from allrice_d_entry_task_queue returned
+              where returned.person_id=lead.person_id and returned.organization_id=lead.organization_id
+                and returned.vm_id=lead.vm_id and returned.source='delegation'
+                and returned.native_session_id=lead.native_session_id and returned.thread_id=lead.thread_id
+                and returned.workspace_id=lead.workspace_id and returned.employee_instance_id=lead.employee_instance_id
+                and returned.login_session_id=lead.login_session_id
+                and returned.input->'delegation'->>'runId'=lead.id::text
+                and returned.input#>>'{delegation,nativeSessionId}'=lead.native_session_id
+                and returned.input->>'teamReturnToLead'='true'
+            )
+          )
+        ))
+    )
+  )`;
   const recoveryPending = hasRecoveryInventory
-    ? tx`(q.checkpoint is not null or cut.message_id is not null or exists (
-      select 1 from allrice_d_entry_account_execution_fences active
-      where active.person_id=q.person_id and active.execution_id=q.id
-        and active.organization_id=q.organization_id and active.vm_id=q.vm_id
-        and active.native_session_id=q.native_session_id and active.stage<>'finished'
-    ))`
+    ? tx`(q.checkpoint is not null or fence.recovery_pending or coalesce(cut.queue_cut,false)
+      or coalesce(cut.fence_executions<>array[q.id],false) or ${pendingTeamReturn})`
     : tx`null`;
   const accepted = [
     ...(hasExecutionFences

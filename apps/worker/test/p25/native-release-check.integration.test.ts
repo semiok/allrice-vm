@@ -80,11 +80,16 @@ import {
   readDEntryNativeRetentionManifest,
 } from '../../../../packages/database/src/d-entry-native-root.ts';
 import { inspectNativeContextCompatibility } from '../../../../packages/database/src/conversation/native-context-compatibility.ts';
+import {
+  dEntryTeamReturnRequestId,
+  readDEntryTeamReturns,
+} from '../../../../packages/database/src/d-entry-team-returns.ts';
 import { nativeRootDigest } from '../../../../packages/database/src/conversation/current-execution-binding.ts';
 import { prepareServiceBuildManifest } from '../../../../packages/database/src/service-build-identity.ts';
 import * as NativeArtifact from '../../src/harness/dsh-native-artifact.js';
 import { currentDEntryNativeDataPort } from '../../src/d-entry/native-data.js';
 import type { ResolvedDEntryNativeOwner } from '../../src/d-entry/native-owner.js';
+import { teamReturnInstruction } from '../../src/native-web/account-capabilities/native-proof.js';
 import { installProductionDEntrySource } from '../../src/person-vm/production-dentry-source.js';
 import type { ProductionHostConfiguration } from '../../src/person-vm/production-config.js';
 import { productionInputsFixture } from '../../src/person-vm/production-inputs.fixture.js';
@@ -1386,25 +1391,34 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
         const writeWorkspace = async (
           archived: boolean,
           nativeSessionId = root.nativeSessionId,
+          extraRoot?: typeof root,
         ) => {
           const storage = new JsonStorageBackend(join(workspacePath, '..'));
           try {
             const unit = await storage.kv.open(
               descriptorOf(workspaceDomainSpec),
             );
+            const roots = [
+              { ...root, nativeSessionId },
+              ...(extraRoot ? [extraRoot] : []),
+            ];
             await unit.setGlobal({
               initialized: true,
-              workspaceIds: [target.nativeWorkspaceId],
+              workspaceIds: roots.map(
+                ({ nativeWorkspaceId }) => nativeWorkspaceId,
+              ),
               archivedSessionIds: archived ? [root.nativeSessionId] : [],
             });
             const now = new Date().toISOString();
-            await unit.putRecord('workspaces', target.nativeWorkspaceId, {
-              path: root.cwd,
-              title: 'Retained account chat',
-              sessionIds: [nativeSessionId],
-              createdAt: now,
-              updatedAt: now,
-            });
+            for (const item of roots) {
+              await unit.putRecord('workspaces', item.nativeWorkspaceId, {
+                path: item.cwd,
+                title: 'Retained account chat',
+                sessionIds: [item.nativeSessionId],
+                createdAt: now,
+                updatedAt: now,
+              });
+            }
           } finally {
             await storage.close();
           }
@@ -1436,21 +1450,24 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             },
           } as Parameters<typeof createUserMessage>[0]['source'],
         });
-        const writeRetainedJournals = async (
-          rootEvents: readonly SessionEvent[],
-          inherited = 0,
+        const writeJournals = async (
+          journals: {
+            session: typeof root | typeof child;
+            events?: readonly SessionEvent[];
+            inherited?: number;
+          }[],
         ) => {
           const ctx = new Context();
           try {
             await ctx.plugin(persistence, { root: readerRoot }).await();
             const journal = ctx.get('sessionPersistence') as SessionPersistence;
-            for (const item of [root, child]) {
-              const seeded = item === root && inherited > 0;
+            for (const { session: item, events, inherited = 0 } of journals) {
+              const seeded = inherited > 0;
               await using writer = await journal.create(
                 {
                   id: SessionId(item.nativeSessionId),
                   cwd: item.cwd,
-                  agentPreset: preset.agentPreset,
+                  agentPreset: item.preset.agentPreset,
                   createdAt: Date.now(),
                   version: SESSION_FORMAT_VERSION,
                   isSeeded: seeded,
@@ -1463,14 +1480,21 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
                   ? { inheritedEventCount: SessionLogOffset(inherited) }
                   : undefined,
               );
-              if (item === root && rootEvents.length)
-                await writer.append(rootEvents);
+              if (events?.length) await writer.append(events);
               await writer.flush();
             }
           } finally {
             await ctx.fiber.dispose();
           }
         };
+        const writeRetainedJournals = (
+          events: readonly SessionEvent[],
+          inherited = 0,
+        ) =>
+          writeJournals([
+            { session: root, events, inherited },
+            { session: child },
+          ]);
         await writeRetainedJournals([
           {
             type: 'agent/inbox/spliced',
@@ -2285,6 +2309,215 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           await db`delete from allrice_d_entry_task_queue
             where vm_id=${vmId} and native_session_id=${root.nativeSessionId} and request_id like 'inventory-probe-%'`;
 
+          const memberEmployee = await createEmployeeInstance(context, {
+            expectedOwnerId: f.user,
+            workspaceId: f.workspace,
+            requestId: randomUUID(),
+            profile: { name: 'Retained Team member' },
+          });
+          const memberThread = await createChatSession(
+            context,
+            {
+              workspaceId: f.workspace,
+              employeeInstanceId: memberEmployee.id,
+              title: 'Retained Team result',
+            },
+            { executionGeneration: '4.0' },
+          );
+          const member = {
+            ...root,
+            employeeInstanceId: memberEmployee.id,
+            threadId: memberThread.id,
+            nativeWorkspaceId: randomUUID(),
+            nativeSessionId: randomUUID(),
+            cwd: '/work/employees/' + memberEmployee.id,
+            preset: {
+              agentPreset: dEntryEmployeeAgentPresetId(
+                memberEmployee.id,
+                memberEmployee.revision,
+                memberEmployee.source.employeeVersionId,
+              ),
+              employeeRevision: memberEmployee.revision,
+              employeeVersionId: memberEmployee.source.employeeVersionId,
+            },
+          };
+          const memberTask = randomUUID();
+          const returnTask = randomUUID();
+          try {
+            await db.begin(async (tx) => {
+              expect(
+                await claimDEntryEmployeeSessionRoot(tx, member, {
+                  ...member.preset,
+                  instructions: 'Immutable Team member fixture',
+                }),
+              ).toBeTruthy();
+              await pinDEntryEmployeeSession(tx, member, artifact);
+            });
+            const teamScope = randomUUID();
+            const memberMessage = createUserMessage({
+              content: [{ type: 'text', text: 'A retained Team request' }],
+              source: {
+                kind: 'user',
+                rpcId: randomUUID(),
+                principal: {
+                  kind: 'allrice-d-entry',
+                  scopeId: teamScope,
+                  identity: {
+                    ...messageIdentity,
+                    threadId: member.threadId,
+                    employeeInstanceId: member.employeeInstanceId,
+                  },
+                },
+              } as Parameters<typeof createUserMessage>[0]['source'],
+            });
+            await writeJournals([
+              {
+                session: member,
+                events: [
+                  {
+                    type: 'agent/inbox/spliced',
+                    seq: SessionSeq(0),
+                    time: 0,
+                    data: {
+                      target: 'next-turn',
+                      start: 0,
+                      inserted: [memberMessage],
+                    },
+                  },
+                  {
+                    type: 'user/message',
+                    seq: SessionSeq(1),
+                    time: 1,
+                    surfaceOp: 'append',
+                    data: memberMessage,
+                  },
+                ],
+              },
+            ]);
+            await writeWorkspace(false, root.nativeSessionId, member);
+            storageDigest = await digestDEntryNativeStorage(
+              readerRoot,
+              workspacePath,
+            );
+
+            const teamAuthorization = {
+              kind: 'built-in',
+              grantEpoch: randomUUID(),
+            };
+            const leadOrigin = {
+              runId: ordinary,
+              nativeSessionId: root.nativeSessionId,
+            };
+            await db`update allrice_d_entry_task_queue set input=${db.json({
+              builtInDelegation: {
+                kind: 'built-in',
+                taskId: ordinary,
+                requestId: deliveredRequest,
+                loginSessionId: context.sessionId!,
+                binding: root,
+              },
+            })} where id=${ordinary}`;
+            const memberRequest = 'c'.repeat(64);
+            await db`insert into allrice_d_entry_task_queue
+              (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+               thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,
+               native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation,
+               native_receipt_id,native_message_id,native_cursor)
+              values (${memberTask},305,305,${f.user},${f.org},${f.workspace},${member.employeeInstanceId},${member.threadId},${vmId},
+                ${member.nativeSessionId},'delegation',${memberRequest},${context.sessionId},${db.json(
+                  {
+                    delegation: { ...leadOrigin, callId: 'delegate-member' },
+                    teamReturnAuthorization: teamAuthorization,
+                    nativeDispatchScopeId: teamScope,
+                  },
+                )},'succeeded',${teamScope},'dispatch',${instanceId},1,${hostGeneration},
+                ${memberMessage.id},${memberMessage.id},0)`;
+            await db`insert into allrice_d_entry_account_execution_fences
+              (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
+              values (${f.user},${f.org},${memberTask},${hostGeneration},${vmId},${member.nativeSessionId},'finished',${memberMessage.id},0)`;
+            const host = {
+              organizationId: f.org,
+              personId: f.user,
+              vmId,
+              generation: hostGeneration,
+              instanceId,
+              leaseEpoch: 1,
+            };
+            expect(await readDEntryTeamReturns(db, host)).toEqual([
+              expect.objectContaining({
+                runId: ordinary,
+                members: [expect.objectContaining({ id: memberTask })],
+              }),
+            ]);
+            await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+              `native_history_receipt ${vmId}/${member.nativeSessionId}`,
+            );
+
+            const returnRequest = dEntryTeamReturnRequestId(ordinary);
+            const report =
+              teamReturnInstruction +
+              '\n' +
+              JSON.stringify({
+                originatingRunId: ordinary,
+                reports: [
+                  {
+                    delegationId: memberTask,
+                    status: 'succeeded',
+                    task: null,
+                    result: 'Stored Team result',
+                    employee: 'Retained Team member',
+                    threadId: member.threadId,
+                  },
+                ],
+              });
+            await db`insert into allrice_d_entry_task_queue
+              (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+               thread_id,vm_id,native_session_id,source,request_id,login_session_id,input)
+              values (${returnTask},306,306,${f.user},${f.org},${f.workspace},${root.employeeInstanceId},${root.threadId},${vmId},
+                ${root.nativeSessionId},'delegation',${returnRequest},${context.sessionId},${db.json(
+                  {
+                    delegation: { ...leadOrigin, callId: returnRequest },
+                    teamReturnToLead: true,
+                    teamReturnAuthorization: teamAuthorization,
+                    teamReturnMemberIds: [memberTask],
+                    request: {
+                      requestId: returnRequest,
+                      sessionId: root.nativeSessionId,
+                      mode: 'queue',
+                      content: [{ type: 'text', text: report }],
+                    },
+                  },
+                )})`;
+            expect(await readDEntryTeamReturns(db, host)).toEqual([]);
+            expect(
+              (await inspect(nativeRootDigest(child))).dEntry.verified,
+            ).toBe(3);
+            await db`delete from allrice_d_entry_task_queue where id=${returnTask}`;
+            await db`update allrice_d_entry_task_queue set input=input || '{"teamReturnDismissed":true}'
+              where id=${ordinary}`;
+            expect(await readDEntryTeamReturns(db, host)).toEqual([]);
+            expect(
+              (await inspect(nativeRootDigest(child))).dEntry.verified,
+            ).toBe(3);
+
+            for (const nativeTerminalTurn of [1, null]) {
+              await db`update allrice_d_entry_task_queue set state='cancelled',
+                input=input || ${db.json({ nativeTerminalTurn })} where id=${memberTask}`;
+              expect(
+                (await inspect(nativeRootDigest(child))).dEntry.verified,
+              ).toBe(3);
+            }
+          } finally {
+            await db`delete from allrice_d_entry_task_queue where id in (${memberTask},${returnTask})`;
+            await db`delete from allrice_chat_sessions where id=${memberThread.id}`;
+            await db`update allrice_d_entry_task_queue set input='{}' where id=${ordinary}`;
+            await writeWorkspace(false);
+            storageDigest = await digestDEntryNativeStorage(
+              readerRoot,
+              workspacePath,
+            );
+          }
+
           const originalJournals = join(
             runtimeRoot,
             'original-retained-journals',
@@ -2391,6 +2624,27 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
             2,
           );
+          const predecessor = randomUUID();
+          await db`insert into allrice_d_entry_account_execution_fences
+            (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor,
+             recovery,recovery_cursor,recovery_generation,superseded_by)
+            values (${f.user},${f.org},${ordinary},${predecessor},${vmId},${root.nativeSessionId},'accepted',
+              ${originalConflict.id},${conflictCursor},'resume-native',${conflictCursor},${hostGeneration},${hostGeneration})`;
+          for (const generation of [predecessor, hostGeneration]) {
+            await db`update allrice_d_entry_task_queue set native_generation=${generation} where id=${ordinary}`;
+            expect(
+              (await inspect(nativeRootDigest(child))).dEntry.verified,
+            ).toBe(2);
+          }
+          const missingSuccessor = randomUUID();
+          await db`update allrice_d_entry_account_execution_fences
+            set recovery_generation=${missingSuccessor},superseded_by=${missingSuccessor}
+            where execution_id=${ordinary} and generation=${predecessor}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_principal',
+          );
+          await db`delete from allrice_d_entry_account_execution_fences
+            where execution_id=${ordinary} and generation=${predecessor}`;
           await setFenceStage('accepted');
 
           await selectAccepted(

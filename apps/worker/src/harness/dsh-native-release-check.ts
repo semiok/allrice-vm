@@ -216,11 +216,18 @@ export function checkNativeReceipts(
     string,
     Extract<NativeReceipt, { kind: 'queue' | 'steer' }>
   >();
+  const acceptanceOwners = new Map<string, string>();
   const own = events.slice(inheritedEventCount);
   for (const fact of parsed.data) {
     if (fact.kind !== 'goal') {
+      if (fact.kind === 'fence') continue;
+      if (fact.kind === 'steer' || fact.source !== 'schedule') {
+        const taskId = acceptanceOwners.get(fact.id);
+        if (taskId !== undefined && taskId !== fact.taskId)
+          throw Error('native_history_receipt_conflict');
+        acceptanceOwners.set(fact.id, fact.taskId);
+      }
       if (
-        (fact.kind === 'queue' || fact.kind === 'steer') &&
         fact.recoveryPending === false &&
         DEntryTaskTerminalOutcomeSchema.safeParse(fact.queueState).success &&
         (fact.kind === 'steer' || fact.checkpointSource === null)

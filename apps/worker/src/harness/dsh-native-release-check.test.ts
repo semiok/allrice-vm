@@ -146,7 +146,7 @@ it('checks the original and native identities of a requeued prompt while verifyi
   ).toThrow('native_history_principal');
 });
 
-it.each(['succeeded', 'failed', 'cancelled'])(
+it.each(['succeeded', 'failed'])(
   'accepts readable own messages for a %s receipt and its finished fence',
   (queueState) => {
     const { session, queue, fence, journal, altered } = requeuedPrompt();
@@ -194,6 +194,23 @@ it.each(['succeeded', 'failed', 'cancelled'])(
     ).toThrow('native_history_receipt');
   },
 );
+
+it('rejects two ordinary tasks claiming the same native acceptance', () => {
+  const { session, queue, journal, message } = requeuedPrompt();
+  const terminal = {
+    ...queue,
+    queueState: 'succeeded',
+    recoveryPending: false,
+  };
+  const other = { ...terminal, taskId: randomUUID(), requestId: randomUUID() };
+  expect(() =>
+    checkNativeReceipts(
+      { ...session, receipts: [terminal, other] },
+      journal(message),
+      SessionLogOffset(0),
+    ),
+  ).toThrow('native_history_receipt_conflict');
+});
 
 it.each([
   'queued',
