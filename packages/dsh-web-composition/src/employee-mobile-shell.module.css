@@ -45,19 +45,42 @@
 
 /* The draft receipt bridges into the native seat while the first send settles. */
 .workbenchShell
-  :global([data-composer-seat]:has([data-allrice-draft-overlay])) {
-  position: absolute;
-  inset: 0;
+  :global(
+    [data-conversation-scroll]
+      > [data-composer-seat]:has([data-allrice-draft-overlay])
+  ) {
+  position: relative;
+  inset: auto;
+  flex: 1 1 0;
+  min-block-size: 0;
+  min-inline-size: 0;
+  align-self: stretch;
+  margin: 0;
   visibility: visible;
   z-index: 7;
 }
 
 .workbenchShell
   :global(
-    [data-conversation-scroll]:has([data-allrice-draft-overlay])
+    [data-conversation-scroll]:has(
+        > [data-composer-seat] [data-allrice-draft-overlay]
+      )
       > :not([data-composer-seat])
   ) {
-  visibility: hidden;
+  /* The slot outlet normally supplies display: contents inline. */
+  display: none !important;
+}
+
+.workbenchShell
+  :global([data-composer-card][data-allrice-first-prompt-height]) {
+  min-block-size: var(--ar-first-prompt-composer-height);
+}
+
+.workbenchShell
+  :global(
+    [data-composer-card][data-allrice-first-prompt-height] > [data-input-scroll]
+  ) {
+  margin-block-end: auto;
 }
 
 .workbenchShell:global(html[data-ar-viewport-shrunk])

@@ -100,6 +100,7 @@ import {
   type EmployeeDraftHandoffSnapshot,
   type EmployeeDraftHandoffScope,
   EmployeeSessionDraftView,
+  FirstPromptComposerHeight,
   waitForDraftSnapshot,
   type DraftModel,
   type DraftModelPickerProps,
@@ -832,7 +833,7 @@ export function bindEmployeeAccountWorkbench(
           key: owner.view.key,
           draft: owner.view,
           renderGuide: (input) => binding?.renderDraft(input),
-          send: () => void sendDraft(owner),
+          send: (cardHeight) => void sendDraft(owner, cardHeight),
           checkReceipt: () => reconcileDraft(owner),
           retireUnrecorded: () => reconcileDraft(owner, true),
         });
@@ -864,6 +865,41 @@ export function bindEmployeeAccountWorkbench(
           );
         return () => {
           coverDraft = undefined;
+        };
+      });
+
+      let retainComposerHeight:
+        | ((sessionId: string, height: number, signal: AbortSignal) => void)
+        | undefined;
+      const composerOverlay = 'conversation.input.overlay';
+      native.slots.inject(composerOverlay, () => {
+        let dispose: (() => void) | undefined;
+        retainComposerHeight = (sessionId, height, signal) => {
+          dispose?.();
+          if (signal.aborted) return;
+          const release = () => {
+            dispose = undefined;
+            signal.removeEventListener('abort', release);
+            unregister();
+          };
+          const unregister = native.slots.register(
+            {
+              name: composerOverlay,
+              id: 'allrice-first-prompt-composer-height',
+            },
+            () =>
+              createElement(FirstPromptComposerHeight, {
+                sessionId,
+                height,
+                release,
+              }),
+          );
+          signal.addEventListener('abort', release, { once: true });
+          dispose = release;
+        };
+        return () => {
+          dispose?.();
+          retainComposerHeight = undefined;
         };
       });
 
@@ -1039,9 +1075,16 @@ export function bindEmployeeAccountWorkbench(
       function revealAcceptedDraft(owner: DraftOwner, threadId: string) {
         const visible = isVisibleDraft(owner);
         const { workspaceId, employeeInstanceId } = owner.view.scope;
+        const current = getSelected();
+        const height = owner.view.snapshot().submittedCardHeight;
+        if (visible && current?.root.target.threadId === threadId && height)
+          retainComposerHeight?.(
+            current.root.target.nativeSessionId,
+            height,
+            current.signal,
+          );
         closeDraft(owner);
         if (!visible || active.aborted) return;
-        const current = getSelected();
         if (!current || current.root.target.threadId !== threadId) {
           void select(
             { workspaceId, employeeInstanceId, threadId },
@@ -1220,7 +1263,10 @@ export function bindEmployeeAccountWorkbench(
         );
       }
 
-      async function sendDraft(owner: DraftOwner) {
+      async function sendDraft(
+        owner: DraftOwner,
+        submittedCardHeight: number | undefined,
+      ) {
         if (owner.recovery) await owner.recovery;
         const { view } = owner;
         const input = view.snapshot();
@@ -1234,7 +1280,12 @@ export function bindEmployeeAccountWorkbench(
         )
           return;
         retainedDrafts.set(draftKey(owner), owner);
-        view.patch({ busy: true, checkingReceipt: false, failure: undefined });
+        view.patch({
+          busy: true,
+          submittedCardHeight,
+          checkingReceipt: false,
+          failure: undefined,
+        });
         const conversation = native.get(
           'conversation',
         ) as ConversationController;

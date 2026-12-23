@@ -42,6 +42,15 @@ const allowedInputTypes = new Set([
   'custom_tool_call_output',
 ]);
 const messageRoles = new Set(['user', 'assistant', 'system', 'developer']);
+const reasoningEfforts = new Set([
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
 
 function isNeutralContent(value: unknown, assistant = false): boolean {
   if (typeof value === 'string') return true;
@@ -218,6 +227,7 @@ export async function prepareOpenAiResponsesRequest(
   deepSeek = false,
   managedHostedSearch = hostedSearch,
   visualInput = false,
+  expectedEffort?: string,
 ): Promise<Request> {
   const payload = await readModelJsonRequest(request);
   if (
@@ -236,9 +246,31 @@ export async function prepareOpenAiResponsesRequest(
     managedHostedSearch && !deepSeek && model === ACCOUNT_OPENAI_SOL_HIGH.model;
   const tools = localResponsesTools(payload.tools ?? [], officialSol);
   const calls = new Map<string, string>();
-  payload.input = payload.input.flatMap((value: unknown) => {
+  const reasoning = record(payload.reasoning);
+  const input = payload.input;
+  let hasEffortUpdate = false;
+  let finalEffort: string | undefined;
+  payload.input = input.flatMap((value: unknown, index) => {
     const item = record(value);
     const type = item.type ?? 'message';
+    if (type === 'configuration_update') {
+      const update = record(item.reasoning);
+      const effort = update.effort;
+      if (
+        deepSeek ||
+        expectedEffort === undefined ||
+        Object.keys(item).length !== 2 ||
+        Object.keys(update).length !== 1 ||
+        typeof effort !== 'string' ||
+        !reasoningEfforts.has(effort)
+      )
+        throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+      // Earlier tool steps can carry their own update. Only the update at
+      // the end can select the effort for this stateless request.
+      hasEffortUpdate = true;
+      if (index === input.length - 1) finalEffort = effort;
+      return [];
+    }
     // RC.4's native Responses adapter sends tool definitions in transcript
     // order. Apply the same local-only policy as on top-level declarations.
     if (type === 'additional_tools' && !deepSeek && item.role === 'developer') {
@@ -285,6 +317,21 @@ export async function prepareOpenAiResponsesRequest(
     delete item.id;
     return [item];
   });
+  if (hasEffortUpdate) {
+    if (
+      finalEffort === undefined ||
+      finalEffort !== expectedEffort ||
+      (reasoning.effort !== 'medium' && reasoning.effort !== expectedEffort)
+    )
+      throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+    payload.reasoning = { ...reasoning, effort: finalEffort };
+  } else if (
+    !deepSeek &&
+    expectedEffort !== undefined &&
+    reasoning.effort !== expectedEffort
+  ) {
+    throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+  }
   if (hostedSearch) payload.tools = [...tools, { type: 'web_search' }];
   else if (officialSol && payload.tools !== undefined) payload.tools = tools;
   if (deepSeek) {

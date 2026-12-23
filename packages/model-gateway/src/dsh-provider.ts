@@ -193,6 +193,7 @@ export function createDshGatewayProvider(
       signal,
       onPredispatchFailure,
       visualReferences,
+      onPreparedReasoningEffort,
     ) {
       if (
         binding.provider !== route.provider ||
@@ -241,6 +242,7 @@ export function createDshGatewayProvider(
           (!scopeStream || !prepared.inputModalities?.includes('image'))
         )
           throw new ModelGatewayError('REFERENCE_VISUAL_MODEL_REQUIRED');
+        onPreparedReasoningEffort?.(prepared.config.reasoningEffort);
       } catch (error) {
         onPredispatchFailure?.('prepare-call', error);
         throw error;

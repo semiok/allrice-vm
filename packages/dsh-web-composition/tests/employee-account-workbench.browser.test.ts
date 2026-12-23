@@ -165,6 +165,7 @@ import {
   localSessionDraft,
   verifyDraftComposerParity,
   recordComposerFrames,
+  recordFirstPromptComposer,
   timeIdleNewSessionClick,
   recordGuidePaints,
   verifyComposerFrames,
@@ -2571,6 +2572,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'appearance-no-storage'
           | 'settings-lifetime'
           | 'composer-parity'
+          | 'composer-handoff-overlay'
+          | 'composer-handoff-classic'
           | 'timeout'
           | 'background'
           | 'root'
@@ -2763,6 +2766,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const browser = await (browserOpening = chromium.launch({
             headless: true,
             executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+            ...(selectedScenario === 'composer-handoff-overlay' && {
+              args: ['--enable-features=OverlayScrollbar'],
+              ignoreDefaultArgs: ['--hide-scrollbars'],
+            }),
           }));
           assertOpen();
           const browserOptions = {
@@ -5148,6 +5155,206 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 );
               },
             });
+            return;
+          }
+          if (
+            selectedScenario === 'composer-handoff-overlay' ||
+            selectedScenario === 'composer-handoff-classic'
+          ) {
+            phase = selectedScenario;
+            const overlayScrollbar =
+              selectedScenario === 'composer-handoff-overlay';
+            const root = directory.roots[0]!;
+            await page.goto(
+              origin +
+                '/?' +
+                new URLSearchParams({
+                  workspaceId,
+                  employeeInstanceId,
+                  threadId: root.threadId,
+                }),
+            );
+            await waitForFocusedRoot(root);
+            if (overlayScrollbar) {
+              // Use the browser's own overlay bar on the two matched scrollports.
+              // The profile's WebKit scrollbar skin takes layout space.
+              await page.addStyleTag({
+                content:
+                  [
+                    '[data-conversation-scroll]',
+                    '[data-allrice-session-draft] > div:has(> div > form)',
+                  ].join(',') + '{scrollbar-width:thin!important}',
+              });
+            }
+            await runtime.close();
+            expect(await taskQueue.cancel(context, queued.id)).toBe(
+              'cancelled',
+            );
+            await taskQueue.configureAccount(viewerId, 2);
+            let releaseIntake: PromiseWithResolvers<void> | undefined;
+            const draftRuntime = startDraftPromptRuntime(async () => {
+              await releaseIntake?.promise;
+            });
+            const selectUrl = origin + '/api/v1/d-entry/account/select';
+            const local = localSessionDraft(page);
+            const scenarios = [
+              {
+                width: 1440,
+                height: 900,
+                theme: 'light',
+                preference: undefined,
+                lines: 1,
+                file: false,
+              },
+              {
+                width: 1281,
+                height: 800,
+                theme: 'dark',
+                preference: '760.25',
+                lines: 4,
+                file: false,
+              },
+              {
+                width: 390,
+                height: 720,
+                theme: overlayScrollbar ? 'light' : 'dark',
+                preference: undefined,
+                lines: 14,
+                file: true,
+              },
+            ] as const;
+            try {
+              for (const sample of scenarios) {
+                const { width, height, theme, preference, lines, file } =
+                  sample;
+                await page.setViewportSize({ width, height });
+                await page.evaluate(
+                  async ({ theme, preference }) => {
+                    const key = 'dsh.conversation.contentWidth';
+                    if (preference === undefined) localStorage.removeItem(key);
+                    else localStorage.setItem(key, preference);
+                    window.__a6Observed!.setTheme(theme);
+                    await document.fonts.ready;
+                  },
+                  { theme, preference },
+                );
+                const expand = page.getByRole('button', {
+                  name: '展开侧边栏',
+                  exact: true,
+                });
+                if (await expand.isVisible()) await expand.click();
+                await page
+                  .getByRole('button', { name: /和 产品策划 开新会话/ })
+                  .click();
+                const input = local.getByRole('textbox');
+                const message = Array.from(
+                  { length: lines },
+                  (_, line) =>
+                    '核对交接 ' + width + '，第 ' + (line + 1) + ' 行',
+                ).join('\n');
+                await input.fill(message);
+                if (file)
+                  await local.locator('input[type="file"]').setInputFiles({
+                    name: 'composer-handoff.png',
+                    mimeType: 'image/png',
+                    buffer: Buffer.from(
+                      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+                      'base64',
+                    ),
+                  });
+                const releaseCreate = Promise.withResolvers<void>();
+                releaseIntake = Promise.withResolvers<void>();
+                const holdCreation = async (route: Route) => {
+                  if (
+                    route.request().method() === 'POST' &&
+                    typeof route.request().postDataJSON()?.operationId ===
+                      'string'
+                  )
+                    await releaseCreate.promise;
+                  await route.fallback();
+                };
+                await page.route(selectUrl, holdCreation);
+                const readFrames = await recordFirstPromptComposer(page);
+                try {
+                  await local.getByRole('button', { name: '发送消息' }).click();
+                  await page
+                    .locator(
+                      '[data-allrice-session-draft]:not([data-allrice-draft-overlay]) form[aria-busy=true]',
+                    )
+                    .waitFor();
+                  await page.evaluate(
+                    () =>
+                      new Promise<void>((resolve) =>
+                        requestAnimationFrame(() =>
+                          requestAnimationFrame(() => resolve()),
+                        ),
+                      ),
+                  );
+                  releaseCreate.resolve();
+                  await page
+                    .locator(
+                      '[data-allrice-draft-overlay] form[aria-busy=true]',
+                    )
+                    .waitFor();
+                  await page.evaluate(
+                    () =>
+                      new Promise<void>((resolve) =>
+                        requestAnimationFrame(() =>
+                          requestAnimationFrame(() => resolve()),
+                        ),
+                      ),
+                  );
+                  releaseIntake.resolve();
+                  const admitted = explicitCreates.at(-1)!;
+                  const content = page.locator(
+                    '[data-conversation-session="' +
+                      admitted.nativeSessionId +
+                      '"][data-content-phase=active]',
+                  );
+                  await content.locator('[data-composer-card]').waitFor();
+                  await local.waitFor({ state: 'hidden' });
+                  await waitForThreadAddress(admitted.threadId);
+                  await content
+                    .getByText(message.split('\n').at(-1)!, { exact: false })
+                    .first()
+                    .waitFor();
+                  const name = selectedScenario + '-' + width + '-' + theme;
+                  await readFrames(
+                    name,
+                    overlayScrollbar ? 'overlay' : 'classic',
+                  );
+                  const scrollport = content.locator(
+                    '[data-conversation-scroll]',
+                  );
+                  await expect
+                    .poll(() =>
+                      scrollport.evaluate(
+                        (port) =>
+                          port.scrollHeight -
+                          port.clientHeight -
+                          port.scrollTop,
+                      ),
+                    )
+                    .toBeLessThanOrEqual(1);
+                  await editor(admitted).pressSequentially('next');
+                  await expect
+                    .poll(() =>
+                      content
+                        .locator('[data-allrice-first-prompt-height]')
+                        .count(),
+                    )
+                    .toBe(0);
+                } finally {
+                  releaseCreate.resolve();
+                  releaseIntake.resolve();
+                  await page.unroute(selectUrl, holdCreation);
+                }
+              }
+              expect(explicitCreates).toHaveLength(scenarios.length);
+              expect(errors).toEqual([]);
+            } finally {
+              await draftRuntime.close();
+            }
             return;
           }
           if (selectedScenario === 'appearance-no-storage') {
@@ -15363,6 +15570,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       [
         'composer-parity',
         'aligns the new-session draft and admitted native composer across desktop and mobile',
+      ],
+      [
+        'composer-handoff-overlay',
+        'holds first prompt composer geometry through every frame with overlay scrollbars',
+      ],
+      [
+        'composer-handoff-classic',
+        'holds first prompt composer geometry through every frame with classic scrollbars',
       ],
       [
         'cold-draft',

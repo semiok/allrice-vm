@@ -25,7 +25,7 @@ export function conversationWidthPreference(): CSSProperties | undefined {
     const width = Number(localStorage.getItem('dsh.conversation.contentWidth'));
     if (Number.isFinite(width) && width > 0)
       return {
-        '--ar-draft-content-width': `clamp(640px, ${width}px, max(640px, 100cqi - 176px))`,
+        '--ar-draft-content-width': `clamp(640px, ${width}px, max(640px, round(nearest, 100cqi, 1px) - 176px))`,
       } as CSSProperties;
   } catch {
     // The draft can use the default width when browser storage is unavailable.

@@ -169,8 +169,20 @@ it.each([
       purpose,
       reasoningEffort: ReasoningEffortId('xhigh'),
     };
-    for await (const chunk of gateway.stream(call, request, request.signal!))
+    const bindEffort = vi.fn();
+    for await (const chunk of gateway.stream(
+      call,
+      request,
+      request.signal!,
+      undefined,
+      undefined,
+      bindEffort,
+    ))
       expect(chunk).toBe(chunks.at(-1));
+    expect(bindEffort).toHaveBeenCalledExactlyOnceWith(expected);
+    expect(bindEffort.mock.invocationCallOrder[0]).toBeLessThan(
+      send.mock.invocationCallOrder[0]!,
+    );
     expect(readInfo).toHaveBeenCalledTimes(purpose ? 1 : 0);
     expect(prepareCall).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ provider: call.provider, model: call.model }),

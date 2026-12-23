@@ -1116,9 +1116,13 @@
 /* Keep the guide on the native Conversation width contract even
    when the workspace panel temporarily owns the main seat. */
 .pendingShell .column,
-.draftShell .column {
+.draftShell:not(.draftOverlay) .column {
   --dsh-composer-card-max-width: calc(
-    var(--ar-draft-content-width, clamp(680px, 64cqi, 880px)) + 32px
+    var(
+        --ar-draft-content-width,
+        clamp(680px, calc(round(nearest, 100cqi, 1px) * 0.64), 880px)
+      ) +
+      32px
   );
 }
 
@@ -1166,9 +1170,13 @@
 }
 
 .draftDockSeat {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   flex: none;
   margin-block-start: auto;
   min-inline-size: 0;
+  padding-inline: var(--dsh-composer-side-clearance, 16px);
 }
 
 .draftShell:not(.draftOverlay) > :is(.draftDockSeat, .scroll),
@@ -1191,6 +1199,9 @@
 
 .draftShell:not(.draftOverlay) > .draftDockSeat {
   padding-block-start: var(--ar-space-10);
+  padding-inline-end: calc(
+    var(--dsh-composer-side-clearance, 16px) + var(--dsh-chat-end-inset, 0px)
+  );
   pointer-events: none;
 }
 
@@ -1198,8 +1209,11 @@
   pointer-events: auto;
 }
 
-.draftDock {
+.column.draftDock {
   flex: none;
+  inline-size: 100%;
+  max-inline-size: var(--dsh-composer-card-max-width);
+  margin-inline: 0;
   margin-block-start: auto;
   padding-block: 0
     calc(
@@ -1262,6 +1276,14 @@
 
 .draftGrow {
   position: relative;
+}
+
+.draftFrame {
+  box-sizing: border-box;
+}
+
+.draftFrame[aria-busy='true'] .draftEditor {
+  margin-block-end: auto;
 }
 
 .draftFrame .draftEditor [data-composer-input] {
@@ -1407,13 +1429,17 @@
 }
 
 @media (width < 768px) {
-  .draftShell {
+  .draftShell:not(.draftOverlay) {
     --dsh-composer-side-clearance: var(--ar-space-3);
   }
 
-  .draftDock {
+  .column.draftDock {
     padding-block-end: calc(
       30px + max(0px, var(--dsh-content-font-delta-secondary, 0px))
     );
+  }
+
+  .draftShell:not(.draftOverlay) > .draftDockSeat {
+    padding-block-end: env(safe-area-inset-bottom);
   }
 }

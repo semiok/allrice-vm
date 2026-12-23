@@ -1708,6 +1708,8 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
         `allrice-${binding.vmId}${converted ? '-web' : ''}`,
       ]);
     },
+    // Conversion runs another real CLI restore and stop before the reopen.
+    15_000,
   );
   it.each(['alias removed', 'root removed', 'conflicting alias'] as const)(
     'preflights and reopens an exact retained VM after %s',

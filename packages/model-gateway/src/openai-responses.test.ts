@@ -140,6 +140,152 @@ it('adds hosted search exactly once and preserves function tools, tool choice, a
   });
 });
 
+const configurationUpdate = (effort: string) => ({
+  type: 'configuration_update',
+  reasoning: { effort },
+});
+const userMessage = { role: 'user', content: 'Continue' };
+const effortRequest = (
+  input: unknown[],
+  reasoning: unknown = { effort: 'medium', summary: 'auto' },
+) =>
+  new Request(OPENAI_RESPONSES_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: 'fixture',
+      stream: true,
+      store: false,
+      input,
+      reasoning,
+      include: ['reasoning.encrypted_content'],
+      tools: [{ type: 'function', name: 'lookup' }],
+    }),
+  });
+const prepareEffortRequest = (
+  request: Request,
+  expectedEffort?: string,
+  deepSeek = false,
+) =>
+  prepareOpenAiResponsesRequest(
+    request,
+    'fixture',
+    !deepSeek,
+    deepSeek,
+    !deepSeek,
+    false,
+    expectedEffort,
+  );
+
+it.each(['medium', 'high'])(
+  'projects tool history and the authorized final effort from the %s baseline',
+  async (baseline) => {
+    const call = { type: 'function_call', call_id: 'c1', name: 'lookup' };
+    const result = {
+      type: 'function_call_output',
+      call_id: 'c1',
+      output: 'ok',
+    };
+    const request = effortRequest(
+      [
+        userMessage,
+        configurationUpdate('low'),
+        call,
+        result,
+        configurationUpdate('high'),
+      ],
+      { effort: baseline, summary: 'auto' },
+    );
+    expect(await (await prepareEffortRequest(request, 'high')).json()).toEqual({
+      model: 'fixture',
+      stream: true,
+      store: false,
+      input: [userMessage, call, result],
+      reasoning: { effort: 'high', summary: 'auto' },
+      include: ['reasoning.encrypted_content'],
+      tools: [{ type: 'function', name: 'lookup' }, { type: 'web_search' }],
+    });
+  },
+);
+
+it.each([
+  [
+    'an unapproved final effort',
+    [userMessage, configurationUpdate('max')],
+    'medium',
+  ],
+  ['an unapproved baseline', [userMessage, configurationUpdate('high')], 'max'],
+  [
+    'an update without a final update',
+    [configurationUpdate('high'), userMessage],
+    'medium',
+  ],
+  ['an unapproved effort without updates', [userMessage], 'medium'],
+  [
+    'an extra update field',
+    [{ ...configurationUpdate('high'), id: 'update' }],
+    'medium',
+  ],
+  [
+    'an extra reasoning field',
+    [
+      {
+        type: 'configuration_update',
+        reasoning: { effort: 'high', summary: 'auto' },
+      },
+    ],
+    'medium',
+  ],
+  ['an empty effort', [configurationUpdate('')], 'medium'],
+  ['an unknown effort', [configurationUpdate('other')], 'medium'],
+  ['an absent reasoning object', [{ type: 'configuration_update' }], 'medium'],
+  [
+    'a reasoning array',
+    [{ type: 'configuration_update', reasoning: ['high'] }],
+    'medium',
+  ],
+  [
+    'a non-string effort',
+    [{ type: 'configuration_update', reasoning: { effort: 1 } }],
+    'medium',
+  ],
+  [
+    'a malformed earlier update',
+    [configurationUpdate('other'), userMessage, configurationUpdate('high')],
+    'medium',
+  ],
+] as const)('rejects %s before dispatch', async (_label, input, effort) => {
+  await expect(
+    prepareEffortRequest(effortRequest([...input], { effort }), 'high'),
+  ).rejects.toMatchObject({ code: 'UNSUPPORTED_UPSTREAM' });
+});
+
+it('preserves a matching ordinary effort and rejects updates outside the authorized OpenAI path', async () => {
+  const request = effortRequest([userMessage], {
+    effort: 'high',
+    summary: 'auto',
+  });
+  expect(
+    await (await prepareEffortRequest(request, 'high')).json(),
+  ).toMatchObject({
+    input: [userMessage],
+    reasoning: { effort: 'high', summary: 'auto' },
+  });
+  const withUpdate = () =>
+    effortRequest([userMessage, configurationUpdate('high')]);
+  await expect(prepareEffortRequest(withUpdate())).rejects.toMatchObject({
+    code: 'UNSUPPORTED_UPSTREAM',
+  });
+  await expect(
+    prepareEffortRequest(withUpdate(), 'high', true),
+  ).rejects.toMatchObject({
+    code: 'UNSUPPORTED_UPSTREAM',
+  });
+  await expect(
+    prepareEffortRequest(effortRequest([userMessage], {}), 'high'),
+  ).rejects.toMatchObject({ code: 'UNSUPPORTED_UPSTREAM' });
+});
+
 it.each([false, true])(
   'rejects raw provider session state and hosted history (search=%s)',
   async (search) => {

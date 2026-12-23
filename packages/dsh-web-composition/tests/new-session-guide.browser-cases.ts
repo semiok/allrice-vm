@@ -492,6 +492,132 @@ export async function timeIdleNewSessionClick(page: Page, plus: Locator) {
   }
 }
 
+export async function recordFirstPromptComposer(page: Page) {
+  const measurement = await page.evaluateHandle(() => {
+    const shape = (element: Element | null | undefined) => {
+      if (!element?.getClientRects().length) return null;
+      const { left, right, top, bottom, width, height } =
+        element.getBoundingClientRect();
+      return { left, right, top, bottom, width, height };
+    };
+    const visible = (element: Element) =>
+      !!element.getClientRects().length &&
+      getComputedStyle(element).visibility === 'visible';
+    const sample = () => {
+      const forms = [
+        ...document.querySelectorAll('[data-allrice-session-draft] form'),
+      ].filter(visible);
+      const draft =
+        forms.find((form) => form.closest('[data-allrice-draft-overlay]')) ??
+        forms[0];
+      const overlay = draft?.closest('[data-allrice-draft-overlay]');
+      const native = [
+        ...document.querySelectorAll(
+          '[data-conversation-variant="main"] [data-composer-card]',
+        ),
+      ].find(visible);
+      const card = draft ?? native;
+      const row = card?.lastElementChild;
+      const scrollport =
+        card?.closest<HTMLElement>('[data-conversation-scroll]') ??
+        (draft?.parentElement?.parentElement as HTMLElement | undefined);
+      const style = scrollport && getComputedStyle(scrollport);
+      const border = style
+        ? parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth)
+        : 0;
+      return {
+        stage: overlay
+          ? 'overlay'
+          : draft
+            ? draft.getAttribute('aria-busy') === 'true'
+              ? 'busy'
+              : 'draft'
+            : native
+              ? 'native'
+              : 'missing',
+        card: shape(card),
+        attach: shape(
+          draft
+            ? draft.querySelector('[data-composer-action="attach"]')
+            : row?.firstElementChild?.querySelector('button'),
+        ),
+        primary: shape(
+          draft
+            ? draft.querySelector('[data-composer-action="send"]')
+            : row?.lastElementChild?.lastElementChild,
+        ),
+        scrollport: scrollport && {
+          clientWidth: scrollport.clientWidth,
+          gutter: scrollport.offsetWidth - scrollport.clientWidth - border,
+          padding: style?.paddingInlineEnd,
+          maxWidth: card && getComputedStyle(card).maxInlineSize,
+          seatWidth: card?.closest('[data-composer-seat]')?.clientWidth,
+        },
+      };
+    };
+    const frames: ReturnType<typeof sample>[] = [];
+    let next = 0;
+    const tick = () => {
+      frames.push(sample());
+      next = requestAnimationFrame(tick);
+    };
+    tick();
+    return {
+      async finish() {
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        );
+        cancelAnimationFrame(next);
+        return frames;
+      },
+    };
+  });
+  return async (name: string, gutter: 'overlay' | 'classic') => {
+    try {
+      const frames = await measurement.evaluate((value) => value.finish());
+      const parent = process.env.ALLRICE_DRAFT_COMPOSER_ARTIFACT_DIR;
+      if (parent) {
+        const dir = await createBrowserArtifacts(parent);
+        await writeFile(
+          join(dir, name + '.json'),
+          JSON.stringify(frames, null, 2),
+        );
+      }
+      const stages = frames
+        .filter(({ stage }, index) => stage !== frames[index - 1]?.stage)
+        .map(({ stage }) => stage);
+      expect(stages, name).toEqual(['draft', 'busy', 'overlay', 'native']);
+      const first = frames[0]!;
+      expect(first.card?.height, name).toBeGreaterThan(0);
+      expect(first.attach?.height, name).toBe(32);
+      expect(first.primary?.height, name).toBe(32);
+      for (const frame of frames) {
+        const context =
+          name + ' ' + frame.stage + ' ' + JSON.stringify(frame.scrollport);
+        expect(frame.card, context).toEqual(first.card);
+        expect(frame.attach, context).toEqual(first.attach);
+        expect(frame.primary, context).toEqual(first.primary);
+        expect(frame.scrollport?.gutter, context).toBe(
+          first.scrollport?.gutter,
+        );
+      }
+      if (gutter === 'classic')
+        expect(first.scrollport?.gutter).toBeGreaterThan(0);
+      else expect(first.scrollport?.gutter).toBe(0);
+      console.info('First prompt composer', {
+        name,
+        size: first.card,
+        gutter: first.scrollport?.gutter,
+        stages,
+        frames: frames.length,
+        maxDelta: 0,
+      });
+    } finally {
+      await measurement.dispose();
+    }
+  };
+}
+
 export async function recordComposerFrames(page: Page) {
   await page.evaluate(() => {
     window.__newSessionComposerFrames?.();

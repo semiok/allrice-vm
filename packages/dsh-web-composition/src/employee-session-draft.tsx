@@ -66,6 +66,7 @@ type DraftInput = {
   model?: DraftModel;
   modelsLoading: boolean;
   busy: boolean;
+  submittedCardHeight?: number;
   restoring?: boolean;
   checkingReceipt?: boolean;
   focusRequest: number;
@@ -150,6 +151,41 @@ export class EmployeeSessionDraft {
   }
 }
 
+export function FirstPromptComposerHeight({
+  sessionId,
+  height,
+  release,
+}: {
+  sessionId: string;
+  height: number;
+  release(): void;
+}) {
+  const anchor = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const card = anchor.current?.closest<HTMLElement>('[data-composer-card]');
+    if (
+      !card ||
+      card
+        .closest(
+          '[data-conversation-variant="main"][data-conversation-session]',
+        )
+        ?.getAttribute('data-conversation-session') !== sessionId
+    )
+      return;
+    const property = '--ar-first-prompt-composer-height';
+    card.style.setProperty(property, height + 'px');
+    card.setAttribute('data-allrice-first-prompt-height', '');
+    // Lexical may handle beforeinput without emitting a browser input event.
+    card.addEventListener('beforeinput', release, true);
+    return () => {
+      card.removeEventListener('beforeinput', release, true);
+      card.style.removeProperty(property);
+      card.removeAttribute('data-allrice-first-prompt-height');
+    };
+  }, [sessionId, height, release]);
+  return <span ref={anchor} hidden />;
+}
+
 export type DraftModelPickerProps = {
   models: readonly DraftModel[];
   selected: DraftModel | undefined;
@@ -176,7 +212,7 @@ export function EmployeeSessionDraftView({
   PendingMessage: ComponentType<{ className?: string; children: ReactNode }>;
   draft: EmployeeSessionDraft;
   renderGuide(input: DraftGuideInput): ReactNode;
-  send(): void;
+  send(cardHeight: number | undefined): void;
   checkReceipt?(): void;
   retireUnrecorded?(): Promise<void> | undefined;
   overlay?: boolean;
@@ -259,7 +295,7 @@ export function EmployeeSessionDraftView({
         end: editor.selectionEnd,
         direction: editor.selectionDirection ?? 'none',
       };
-    send();
+    send(editor?.form?.getBoundingClientRect().height);
   };
   return (
     <section
@@ -267,7 +303,7 @@ export function EmployeeSessionDraftView({
       className={`${css.shell} ${css.draftShell}${overlay ? ` ${css.draftOverlay}` : ''}`}
       data-allrice-session-draft=""
       data-allrice-draft-overlay={overlay ? '' : undefined}
-      style={conversationWidthPreference()}
+      style={overlay ? undefined : conversationWidthPreference()}
     >
       {input.busy ? (
         <div className={css.scroll}>
@@ -354,6 +390,9 @@ export function EmployeeSessionDraftView({
           <Frame
             className={css.draftFrame}
             aria-busy={input.busy}
+            style={{
+              minBlockSize: input.busy ? input.submittedCardHeight : undefined,
+            }}
             onSubmit={(event) => {
               event.preventDefault();
               submit();

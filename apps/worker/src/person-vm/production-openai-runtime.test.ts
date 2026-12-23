@@ -24,6 +24,8 @@ import { responseFixtureTools } from '../../../../packages/model-gateway/src/rev
 import { createProductionOpenAiRuntime } from './production-openai-runtime.js';
 
 const key = 'synthetic-api-fixture';
+const apiKey = 'sk-synthetic-api-fixture';
+const sol = ACCOUNT_OPENAI_SOL_HIGH.model;
 const model = 'gpt-4.1-mini';
 const exactUrl = 'https://api.openai.com/v1/responses';
 const cleanups: (() => Promise<void>)[] = [];
@@ -199,9 +201,14 @@ async function fixture(
   return { f, host, requests, opened, closed, releaseEmpty };
 }
 
-it.each([model, 'gpt-6.2-sol'])(
-  'uses the native public API adapter for %s, meters the exact host call, and delivers citations',
-  async (selected) => {
+it.each([
+  [model, key],
+  [sol, key],
+  [sol, apiKey],
+])(
+  'uses the native public API adapter for %s with %s, meters the exact host call, and delivers citations',
+  async (selected, credential) => {
+    vi.stubEnv('ALLRICE_OPENAI_API_KEY', credential);
     vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', selected);
     vi.stubEnv('ALLRICE_DSH_OPENAI_WEB_SEARCH_MODEL', selected);
     const { f, requests } = await fixture();
@@ -229,7 +236,7 @@ it.each([model, 'gpt-6.2-sol'])(
       /uncited\.example|synthetic-api-fixture/,
     );
     expect(requests).toHaveLength(1);
-    expect(requests[0]?.authorization).toBe('Bearer ' + key);
+    expect(requests[0]?.authorization).toBe('Bearer ' + credential);
     expect(requests[0]?.body).toMatchObject({
       model: selected,
       store: false,
@@ -237,6 +244,9 @@ it.each([model, 'gpt-6.2-sol'])(
         reasoning: { effort: 'high' },
       }),
     });
+    expect(JSON.stringify(requests[0]?.body.input)).not.toContain(
+      'configuration_update',
+    );
     expect(responseFixtureTools(requests[0]!.body)).toMatchObject([
       { type: 'function', name: 'lookup' },
       { type: 'web_search' },
@@ -267,10 +277,16 @@ it.each(['compaction', 'session-title'] as const)(
   },
 );
 
-it.each(['compaction', 'session-title'] as const)(
-  'uses low and omits hosted search on the authorized official Sol %s route',
-  async (purpose) => {
-    vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', 'gpt-6.2-sol');
+it.each([
+  ['compaction', key],
+  ['session-title', key],
+  ['compaction', apiKey],
+  ['session-title', apiKey],
+] as const)(
+  'uses low and omits hosted search on the authorized official Sol %s route with %s',
+  async (purpose, credential) => {
+    vi.stubEnv('ALLRICE_OPENAI_API_KEY', credential);
+    vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', sol);
     const { f, requests } = await fixture(purpose);
     const input = f.input();
     await f.collect({
@@ -291,6 +307,9 @@ it.each(['compaction', 'session-title'] as const)(
     ]);
     expect(requests).toHaveLength(1);
     expect(requests[0]?.body.reasoning).toMatchObject({ effort: 'low' });
+    expect(JSON.stringify(requests[0]?.body.input)).not.toContain(
+      'configuration_update',
+    );
     expect([...f.store.rows.values()]).toMatchObject([
       { httpStatus: 200, usage: { totalTokens: 6 } },
     ]);
@@ -372,69 +391,83 @@ it('keeps an empty Web body in flight until the raw HTTP response completes', as
   }
 });
 
-it('uses provider-neutral history and retains native function results on a second turn', async () => {
-  const { f, requests } = await fixture();
-  const callId = ToolCallId('call_fixture|fc_fixture');
-  const input = f.input();
-  await f.collect({
-    ...input,
-    messages: [
-      ...input.messages,
-      createAssistantMessage({
-        content: [
-          { type: 'reasoning', text: 'Fixture reasoning' },
-          { type: 'text', text: 'Previous assistant answer.' },
-          { type: 'tool-call', id: callId, name: 'lookup', arguments: '{}' },
-        ],
-        source: {
-          provider: 'openai',
-          model,
-          replayState: {
-            response: {
-              kind: 'pi-ai',
-              version: 2,
-              api: 'openai-responses',
-              provider: 'openai',
-              model,
-              stopReason: 'toolUse',
-            },
-            blocks: [
-              {
-                type: 'reasoning',
-                thinkingSignature: JSON.stringify({
-                  type: 'reasoning',
-                  id: 'rs_synthetic',
-                  summary: [],
-                  encrypted_content: 'synthetic-wire-state',
-                }),
+it.each([
+  [model, key],
+  [sol, apiKey],
+])(
+  'uses neutral history and retains native function results on a second %s call',
+  async (selected, credential) => {
+    vi.stubEnv('ALLRICE_OPENAI_API_KEY', credential);
+    vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', selected);
+    vi.stubEnv('ALLRICE_DSH_OPENAI_WEB_SEARCH_MODEL', selected);
+    const { f, requests } = await fixture();
+    const callId = ToolCallId('call_fixture|fc_fixture');
+    const input = f.input();
+    if (selected === sol) input.reasoningEffort = ReasoningEffortId('high');
+    await f.collect(input);
+    await f.collect({
+      ...input,
+      messages: [
+        ...input.messages,
+        createAssistantMessage({
+          content: [
+            { type: 'reasoning', text: 'Fixture reasoning' },
+            { type: 'text', text: 'Previous assistant answer.' },
+            { type: 'tool-call', id: callId, name: 'lookup', arguments: '{}' },
+          ],
+          source: {
+            provider: 'openai',
+            model: selected,
+            replayState: {
+              response: {
+                kind: 'pi-ai',
+                version: 2,
+                api: 'openai-responses',
+                provider: 'openai',
+                model: selected,
+                stopReason: 'toolUse',
               },
-              { type: 'text', textSignature: 'msg_previous' },
-              { type: 'tool-call' },
-            ],
+              blocks: [
+                {
+                  type: 'reasoning',
+                  thinkingSignature: JSON.stringify({
+                    type: 'reasoning',
+                    id: 'rs_synthetic',
+                    summary: [],
+                    encrypted_content: 'synthetic-wire-state',
+                  }),
+                },
+                { type: 'text', textSignature: 'msg_previous' },
+                { type: 'tool-call' },
+              ],
+            },
           },
-        },
-      }),
-      createToolResultMessage({
-        callId,
-        content: [{ type: 'text', text: 'Fixture result' }],
-        isError: false,
-      }),
-    ],
-  });
-  expect(requests[0]?.body.input).toEqual(
-    expect.arrayContaining([
-      { role: 'assistant', content: 'Previous assistant answer.' },
-      expect.objectContaining({ type: 'function_call', name: 'lookup' }),
-      expect.objectContaining({
-        type: 'function_call_output',
-        output: 'Fixture result',
-      }),
-    ]),
-  );
-  expect(JSON.stringify(requests[0]?.body)).not.toMatch(
-    /rs_synthetic|synthetic-wire-state|msg_previous|output_text/,
-  );
-});
+        }),
+        createToolResultMessage({
+          callId,
+          content: [{ type: 'text', text: 'Fixture result' }],
+          isError: false,
+        }),
+      ],
+    });
+    expect(requests).toHaveLength(2);
+    if (selected === sol)
+      expect(requests[1]?.body.reasoning).toMatchObject({ effort: 'high' });
+    expect(requests[1]?.body.input).toEqual(
+      expect.arrayContaining([
+        { role: 'assistant', content: 'Previous assistant answer.' },
+        expect.objectContaining({ type: 'function_call', name: 'lookup' }),
+        expect.objectContaining({
+          type: 'function_call_output',
+          output: 'Fixture result',
+        }),
+      ]),
+    );
+    expect(JSON.stringify(requests[1]?.body)).not.toMatch(
+      /rs_synthetic|synthetic-wire-state|msg_previous|output_text|configuration_update/,
+    );
+  },
+);
 
 it('refuses another approved model or a missing host credential and revokes a changed key', async () => {
   const signal = new AbortController().signal;

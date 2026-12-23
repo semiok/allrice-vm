@@ -915,6 +915,7 @@ export function createModelTurnHandler(
                 signal,
                 reportFailure,
                 visualReferences,
+                transport!.bindPreparedReasoningEffort,
               );
               return source[Symbol.asyncIterator]();
             });

@@ -337,6 +337,7 @@ export interface GatewayProvider {
     signal: AbortSignal,
     onPredispatchFailure?: ModelPredispatchFailure,
     visualReferences?: readonly ModelVisualReference[],
+    onPreparedReasoningEffort?: (effort: string | undefined) => void,
   ): AsyncIterable<StreamChunk>;
   /** Fixed host configuration recognizes its model and refresh endpoints;
    * never select credentials, owners or arbitrary destinations from guest data.
