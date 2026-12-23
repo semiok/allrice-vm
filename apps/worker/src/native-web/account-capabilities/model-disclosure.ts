@@ -152,84 +152,202 @@ declare module '@deepseek-ai/dsh-session/types' {
   }
 }
 
-type Evidence = readonly DEntryModelDisclosureProof[];
+type Proof = DEntryModelDisclosureProof;
+type Evidence = Readonly<{
+  firstBrand?: Proof['brandMedia'];
+  protectsTitle?: boolean;
+}> &
+  (
+    | Readonly<{ proof: Proof | undefined }>
+    | Readonly<{ left: Evidence; right: Evidence }>
+  );
 type AttemptEvidence = { evidence: Evidence; liveLoginIds?: readonly string[] };
-const unconfirmed: Evidence = [{ unconfirmed: true }];
 type UserMessage = Extract<SessionEvent, { type: 'user/message' }>['data'];
 
-function joinEvidence(
-  proof: Evidence,
-  liveLoginIds?: readonly string[],
-): DEntryModelDisclosureProof {
-  const epochs = new Set(
-    proof.flatMap(({ teamGrantEpoch }) => teamGrantEpoch ?? []),
-  );
-  if (epochs.size > 1 || proof.some(({ unconfirmed }) => unconfirmed))
-    return { unconfirmed: true };
-  const [teamGrantEpoch] = epochs;
-  const materialHistory = [
-    ...new Map(
-      proof.flatMap(({ materialHistory }) =>
-        (materialHistory ?? []).map(
-          (pin) => [JSON.stringify(pin), pin] as const,
-        ),
-      ),
-    ).values(),
-  ];
-  const [brandMedia, ...otherBrand] = proof.flatMap(({ brandMedia }) =>
-    brandMedia ? [brandMedia] : [],
-  );
-  if (
-    brandMedia &&
-    otherBrand.some(
-      (source) =>
-        source.rootNativeSessionId !== brandMedia.rootNativeSessionId ||
-        source.grant !== brandMedia.grant,
-    )
-  )
-    return { unconfirmed: true };
-  const brandSources = [
-    ...new Map(
-      [brandMedia, ...otherBrand].flatMap((source) =>
-        (source?.sources ?? []).map((pin) => [brandMediaHistoryKey(pin), pin]),
-      ),
-    ).values(),
-  ];
-  if (
-    materialHistory.length > modelSourceHistoryLimit ||
-    brandSources.length > modelSourceHistoryLimit
-  )
-    return { unconfirmed: true };
+// An explicit empty dispatch or reply can suppress the legacy fallback.
+const emptyEvidence: Evidence = { proof: undefined };
+const unconfirmedProof = Object.freeze({ unconfirmed: true } as const);
+const unconfirmed = evidenceOf(unconfirmedProof);
+
+function evidenceOf(proof: Proof): Evidence {
   return {
-    ...(teamGrantEpoch && { teamGrantEpoch }),
-    teamHistorySubjects: [
-      ...new Set(
-        proof.flatMap(({ teamHistorySubjects }) => teamHistorySubjects ?? []),
+    proof,
+    firstBrand: proof.brandMedia,
+    protectsTitle: Boolean(
+      proof.returnFileProofIds?.length ||
+      proof.materialHistory?.some(
+        (source) => source.kind === 'quote' && source.derived,
       ),
-    ],
-    teamHistoryReturns: [
-      ...new Map(
-        proof.flatMap(({ teamHistoryReturns }) =>
-          (teamHistoryReturns ?? []).map(
-            (report) => [JSON.stringify(report), report] as const,
-          ),
-        ),
-      ).values(),
-    ],
-    returnFileProofIds: [
-      ...new Set(
-        proof.flatMap(({ returnFileProofIds }) => returnFileProofIds ?? []),
-      ),
-    ],
-    ...(materialHistory.length && { materialHistory }),
-    ...(brandMedia && {
-      brandMedia: {
-        ...brandMedia,
-        ...(brandSources.length && { sources: brandSources }),
-      },
-    }),
-    ...(liveLoginIds?.length && { liveLoginIds: [...new Set(liveLoginIds)] }),
+    ),
   };
+}
+
+function hasEvidence(evidence: Evidence | undefined): evidence is Evidence {
+  return evidence !== undefined && evidence !== emptyEvidence;
+}
+
+/** Materialize evidence for one publication read or relay. The active prefix
+ * keeps the first occurrence of each proof identity, as the journal fold did.
+ * Only the output maps apply serialized keys and last-value replacement. */
+function readEvidence() {
+  const encodings = new WeakMap<object, string>();
+  function encode(value: object) {
+    let key = encodings.get(value);
+    if (key === undefined) {
+      key = JSON.stringify(value);
+      encodings.set(value, key);
+    }
+    return key;
+  }
+
+  function fold() {
+    const visited = new WeakSet<Evidence | Proof>();
+    const subjects = new Set<string>();
+    const returns = new Map<
+      string,
+      NonNullable<Proof['teamHistoryReturns']>[number]
+    >();
+    const fileIds = new Set<string>();
+    const materials = new Map<string, ModelSourceHistoryProof>();
+    const brandSources = new Map<string, ModelSourceHistoryProof>();
+    let epoch: string | undefined;
+    let brand: Proof['brandMedia'];
+    let output: Proof | undefined;
+    let invalid = false;
+
+    function add<T>(
+      values: Map<string, T>,
+      key: string,
+      value: T,
+      changed = !values.has(key),
+    ) {
+      if (changed) output = undefined;
+      values.set(key, value);
+    }
+
+    return {
+      extend(node: Evidence) {
+        // Walk left to right without recursing down the inheritance chain.
+        const pending = ['left' in node ? node.right : node];
+        while (pending.length && !invalid) {
+          const next = pending.pop()!;
+          if ('left' in next) {
+            if (visited.has(next)) continue;
+            visited.add(next);
+            pending.push(next.right, next.left);
+            continue;
+          }
+          const { proof } = next;
+          if (!proof || visited.has(proof)) continue;
+          visited.add(proof);
+          const { teamGrantEpoch, brandMedia } = proof;
+          if (
+            proof.unconfirmed ||
+            (epoch && teamGrantEpoch && epoch !== teamGrantEpoch) ||
+            (brand &&
+              brandMedia &&
+              (brand.rootNativeSessionId !== brandMedia.rootNativeSessionId ||
+                brand.grant !== brandMedia.grant))
+          ) {
+            invalid = true;
+            break;
+          }
+          if (!epoch && teamGrantEpoch) {
+            epoch = teamGrantEpoch;
+            output = undefined;
+          }
+          if (!brand && brandMedia) {
+            brand = brandMedia;
+            output = undefined;
+          }
+          for (const subject of proof.teamHistorySubjects ?? []) {
+            if (!subjects.has(subject)) output = undefined;
+            subjects.add(subject);
+          }
+          for (const report of proof.teamHistoryReturns ?? [])
+            add(returns, encode(report), report);
+          for (const id of proof.returnFileProofIds ?? []) {
+            if (!fileIds.has(id)) output = undefined;
+            fileIds.add(id);
+          }
+          for (const pin of proof.materialHistory ?? [])
+            add(materials, encode(pin), pin);
+          for (const pin of brandMedia?.sources ?? []) {
+            const key = brandMediaHistoryKey(pin);
+            const previous = brandSources.get(key);
+            // Brand keys ignore property order. Replacing a pin can change
+            // its bytes even when it occupies the same position in the map.
+            add(
+              brandSources,
+              key,
+              pin,
+              previous === undefined ||
+                (previous !== pin && encode(previous) !== encode(pin)),
+            );
+          }
+          invalid =
+            materials.size > modelSourceHistoryLimit ||
+            brandSources.size > modelSourceHistoryLimit;
+        }
+        if ('left' in node) visited.add(node);
+      },
+      proof(): Proof {
+        if (invalid) return unconfirmedProof;
+        return (output ??= {
+          ...(epoch && { teamGrantEpoch: epoch }),
+          teamHistorySubjects: [...subjects],
+          teamHistoryReturns: [...returns.values()],
+          returnFileProofIds: [...fileIds],
+          ...(materials.size && { materialHistory: [...materials.values()] }),
+          ...(brand && {
+            brandMedia: {
+              ...brand,
+              ...(brandSources.size && { sources: [...brandSources.values()] }),
+            },
+          }),
+        });
+      },
+    };
+  }
+
+  const empty: Proof = {
+    teamHistorySubjects: [],
+    teamHistoryReturns: [],
+    returnFileProofIds: [],
+  };
+  const joined = new WeakMap<Evidence, Proof>();
+  let prefix: Evidence | undefined;
+  let active: ReturnType<typeof fold> | undefined;
+  return (evidence: Evidence | undefined) => {
+    if (!hasEvidence(evidence)) return empty;
+    if (evidence === unconfirmed) return unconfirmedProof;
+    const cached = joined.get(evidence);
+    if (cached) return cached;
+
+    const suffix: Evidence[] = [];
+    let base = evidence;
+    while (base !== prefix) {
+      suffix.push(base);
+      if (!('left' in base)) break;
+      base = base.left;
+    }
+    const state = base === prefix && active ? active : fold();
+    for (let i = suffix.length - 1; i >= 0; i--) state.extend(suffix[i]!);
+    const proof = state.proof();
+    joined.set(evidence, proof);
+    // An unrelated singleton can appear between two inherited records.
+    if ('left' in evidence || !active) {
+      prefix = evidence;
+      active = state;
+    }
+    return proof;
+  };
+}
+
+function withLiveLogins(proof: Proof, liveLoginIds?: readonly string[]): Proof {
+  return !proof.unconfirmed && liveLoginIds?.length
+    ? { ...proof, liveLoginIds: [...new Set(liveLoginIds)] }
+    : proof;
 }
 
 function appendLogins(
@@ -264,15 +382,6 @@ function hasPreview(
     length += block.text.length + (length === 0 ? 0 : 1);
   }
   return false;
-}
-
-function appendEvidence(
-  left: Evidence | undefined,
-  right: Evidence | undefined,
-): Evidence | undefined {
-  if (!left?.length) return right;
-  if (!right?.length || left === right) return left;
-  return [...new Set([...left, ...right])];
 }
 
 function settlementOutputSequences(events: readonly SessionEvent[]) {
@@ -310,6 +419,30 @@ function historyIndex(
   childStartAt: number | undefined,
   sessionId: SessionId,
 ) {
+  const combinations = new WeakMap<Evidence, WeakMap<Evidence, Evidence>>();
+  function appendEvidence(
+    left: Evidence | undefined,
+    right: Evidence | undefined,
+  ) {
+    if (!hasEvidence(left)) return right;
+    if (!hasEvidence(right) || left === right) return left;
+    let byRight = combinations.get(left);
+    if (!byRight) {
+      byRight = new WeakMap();
+      combinations.set(left, byRight);
+    }
+    let combined = byRight.get(right);
+    if (!combined) {
+      combined = {
+        left,
+        right,
+        firstBrand: left.firstBrand ?? right.firstBrand,
+        protectsTitle: left.protectsTitle || right.protectsTitle,
+      };
+      byRight.set(right, combined);
+    }
+    return combined;
+  }
   const bySequence = new Map<number, Evidence>();
   const internalProofSequences = new Set<number>();
   const liveLoginsBySequence = new Map<
@@ -399,7 +532,7 @@ function historyIndex(
       (referenceSeen && !attemptReferencesExcluded) ||
         (legacyBrandHistory &&
           !projectedBrandHistory &&
-          !attemptProof?.some(({ brandMedia }) => brandMedia))
+          !attemptProof?.firstBrand)
         ? unconfirmed
         : undefined,
     );
@@ -432,7 +565,9 @@ function historyIndex(
       }
     }
     if (adoptedMaterial.size === previous) return;
-    legacyTurnMaterial = [{ materialHistory: [...adoptedMaterial.values()] }];
+    legacyTurnMaterial = evidenceOf({
+      materialHistory: [...adoptedMaterial.values()],
+    });
     rememberStepProof();
   }
   function currentCompactionProof() {
@@ -440,21 +575,21 @@ function historyIndex(
       (referenceSeen && !compactionReferencesExcluded) ||
       (legacyBrandHistory &&
         !projectedBrandHistory &&
-        !compactionProof?.some(({ brandMedia }) => brandMedia))
+        !compactionProof?.firstBrand)
     )
       return unconfirmed;
     if (compaction === undefined || compactionCheckedRelays)
       return compactionProof;
     const relay = relayInputs();
     // An explicit empty stamp attests to an ordinary projected checkpoint.
-    return relay?.length
+    return hasEvidence(relay)
       ? appendEvidence(compactionProof, relay)
       : compactionProof;
   }
   function rememberStepProof() {
     if (!step) return;
     const evidence = currentAttemptProof();
-    if (evidence?.length) byStep.set(stepKey(step.data), evidence);
+    if (hasEvidence(evidence)) byStep.set(stepKey(step.data), evidence);
     else byStep.delete(stepKey(step.data));
   }
   function remember(
@@ -462,7 +597,7 @@ function historyIndex(
     evidence: Evidence | undefined,
     logins?: readonly string[],
   ) {
-    if (evidence?.length) bySequence.set(seq, evidence);
+    if (hasEvidence(evidence)) bySequence.set(seq, evidence);
     else bySequence.delete(seq);
     if (logins?.length) liveLoginsBySequence.set(seq, { logins, turnStart });
     else liveLoginsBySequence.delete(seq);
@@ -494,7 +629,7 @@ function historyIndex(
     return seq === undefined
       ? { evidence: unconfirmed }
       : {
-          evidence: bySequence.get(seq) ?? [],
+          evidence: bySequence.get(seq) ?? emptyEvidence,
           liveLoginIds: liveLoginsBySequence.get(seq)?.logins,
         };
   }
@@ -522,14 +657,15 @@ function historyIndex(
   ): AttemptEvidence | undefined {
     const { source } = message;
     const forwarded = dEntryDelegatedFilePromptProof(source);
-    if (forwarded) return { evidence: [{ returnFileProofIds: [forwarded] }] };
+    if (forwarded)
+      return { evidence: evidenceOf({ returnFileProofIds: [forwarded] }) };
     if (isRetainedSessionReference(source)) return { evidence: unconfirmed };
     if (source.kind === 'user-question-reply') {
       const ask = questionCalls.get(source.callId);
       return ask === undefined
         ? { evidence: unconfirmed }
         : {
-            evidence: bySequence.get(ask) ?? [],
+            evidence: bySequence.get(ask) ?? emptyEvidence,
             liveLoginIds: liveLoginsBySequence.get(ask)?.logins,
           };
     }
@@ -557,7 +693,7 @@ function historyIndex(
       proof = appendEvidence(proof, bySequence.get(seq));
       logins = appendLogins(logins, liveLoginsBySequence.get(seq)?.logins);
     }
-    return { evidence: proof ?? [], liveLoginIds: logins };
+    return { evidence: proof ?? emptyEvidence, liveLoginIds: logins };
   }
   function refreshSplice(
     seq: number,
@@ -650,10 +786,10 @@ function historyIndex(
       return bySequence.size > 0;
     },
     get hasProtectedRelayInput() {
-      return Boolean(childInput?.evidence.length || consumedRelays?.length);
+      return hasEvidence(childInput?.evidence) || hasEvidence(consumedRelays);
     },
     get hasLegacyMaterialInput() {
-      return Boolean(legacyTurnMaterial?.length);
+      return hasEvidence(legacyTurnMaterial);
     },
     get hasRetainedSessionReference() {
       return referenceSeen;
@@ -683,8 +819,8 @@ function historyIndex(
         proof = appendEvidence(proof, bySequence.get(seq));
         logins = appendLogins(logins, liveLoginsBySequence.get(seq)?.logins);
       }
-      return proof?.length || logins?.length
-        ? joinEvidence(proof ?? [], logins)
+      return hasEvidence(proof) || logins?.length
+        ? withLiveLogins(readEvidence()(proof), logins)
         : undefined;
     },
     projection(
@@ -698,7 +834,7 @@ function historyIndex(
     ): AttemptEvidence {
       if (key === 'title') {
         const title = titles.findLast(({ seq }) => seq <= (cut ?? cursor));
-        return { evidence: title?.protected ? unconfirmed : [] };
+        return { evidence: title?.protected ? unconfirmed : emptyEvidence };
       }
       if (cut === undefined || cut > cursor) return { evidence: unconfirmed };
       const origins = originAt(key, item, cut, path, occurrence).filter(
@@ -723,7 +859,7 @@ function historyIndex(
             itemSource ? itemSource.liveLoginIds : origin,
           );
       }
-      return { evidence: evidence ?? [], liveLoginIds };
+      return { evidence: evidence ?? emptyEvidence, liveLoginIds };
     },
     attempt(attempt: DEntryModelLiveOpening): AttemptEvidence | undefined {
       const key = attemptKey(attempt.attemptId, attempt.startedAfterSeq);
@@ -809,8 +945,8 @@ function historyIndex(
           proof.materialHistory?.length ||
           proof.brandMedia ||
           proof.unconfirmed
-            ? [proof]
-            : [];
+            ? evidenceOf(proof)
+            : emptyEvidence;
         if (kind === 'compaction' && anchor === compaction) {
           compactionCheckedRelays ||= relayInputsChecked === true;
           compactionReferencesExcluded ||= referenceInputsExcluded === true;
@@ -841,7 +977,7 @@ function historyIndex(
           rememberStepProof();
           if (opening)
             byAttempt.set(opening, {
-              evidence: currentAttemptProof() ?? [],
+              evidence: currentAttemptProof() ?? emptyEvidence,
               liveLoginIds: attemptLogins,
             });
         }
@@ -865,7 +1001,7 @@ function historyIndex(
           ? recordedProof.shape.proof.safeParse({ returnFileProofIds })
           : undefined;
         const evidence = parsed?.success
-          ? [parsed.data]
+          ? evidenceOf(parsed.data)
           : parsed && unconfirmed;
         if (phase === 'compaction' && anchor === compaction) {
           compactionCheckedRelays ||= relayInputsChecked === true;
@@ -895,9 +1031,9 @@ function historyIndex(
           const { liveLoginIds, ...upstream } = relay.data ?? {};
           let evidence: Evidence = claims.teamEpoch
             ? business.success
-              ? [business.data]
+              ? evidenceOf(business.data)
               : unconfirmed
-            : [];
+            : emptyEvidence;
           // Older stamps establish the sender and Team grant but cannot
           // attest that the sender did not consume a protected file.
           if (earlier.modelDisclosure !== null && !relay.success)
@@ -909,9 +1045,9 @@ function historyIndex(
             upstream.materialHistory?.length ||
             upstream.brandMedia
           )
-            evidence = appendEvidence(evidence, [upstream])!;
+            evidence = appendEvidence(evidence, evidenceOf(upstream))!;
           const proof = {
-            evidence: appendEvidence(splice.parent, evidence) ?? [],
+            evidence: appendEvidence(splice.parent, evidence) ?? emptyEvidence,
             liveLoginIds: appendLogins(splice.parentLogins, liveLoginIds),
           };
           splice.messages.set(earlier.messageId, proof);
@@ -965,7 +1101,7 @@ function historyIndex(
             : undefined;
         const knownBrand = (
           phase === 'compaction' ? compactionProof : attemptProof
-        )?.some(({ brandMedia }) => brandMedia !== undefined);
+        )?.firstBrand;
         const unprovedBrand = !knownBrand && hasHistoricalBrandProof(legacy);
         if (unprovedBrand) legacyBrandHistory = true;
         if (
@@ -993,9 +1129,7 @@ function historyIndex(
             unconfirmed: true as const,
           }),
         });
-        const proof: Evidence = [
-          parsed.success ? parsed.data : { unconfirmed: true },
-        ];
+        const proof = parsed.success ? evidenceOf(parsed.data) : unconfirmed;
         if (phase === 'compaction' && anchor === compaction) {
           compactionProof = appendEvidence(compactionProof, proof);
         } else if (phase === 'assistant' && step && step.seq === anchor) {
@@ -1030,16 +1164,7 @@ function historyIndex(
           for (const seq of event.data.messageSeqs ?? [])
             proof = appendEvidence(proof, bySequence.get(seq));
           const protectedTitle =
-            event.data.source?.kind !== 'user' &&
-            Boolean(
-              proof?.some(
-                ({ returnFileProofIds, materialHistory }) =>
-                  returnFileProofIds?.length ||
-                  materialHistory?.some(
-                    (source) => source.kind === 'quote' && source.derived,
-                  ),
-              ),
-            );
+            event.data.source?.kind !== 'user' && Boolean(proof?.protectsTitle);
           titles.push({ seq: event.seq, protected: protectedTitle });
           remember(
             event.seq,
@@ -1061,7 +1186,7 @@ function historyIndex(
           if (
             event.type === 'assistant/message' &&
             isBrandHistoryMessage(event.data.message) &&
-            !attemptProof?.some(({ brandMedia }) => brandMedia)
+            !attemptProof?.firstBrand
           ) {
             legacyBrandHistory = true;
             projectedBrandHistory = false;
@@ -1083,7 +1208,7 @@ function historyIndex(
           // An ordinary committed reply has an empty result proof. Keep
           // that verdict through its tool calls and any subsequent relay.
           resultProof = committed
-            ? (bySequence.get(event.seq) ?? [])
+            ? (bySequence.get(event.seq) ?? emptyEvidence)
             : undefined;
           resultLogins = committed
             ? liveLoginsBySequence.get(event.seq)?.logins
@@ -1165,23 +1290,22 @@ function historyIndex(
                 historicalBrandSkill,
               ))
           ) {
-            const brand = proof?.find(
-              ({ brandMedia }) => brandMedia,
-            )?.brandMedia;
+            const brand = proof?.firstBrand;
             const sources =
               call.data.name === historicalBrandReader
                 ? brandMediaResultSources(message.content)
                 : [];
-            proof = appendEvidence(proof, [
+            proof = appendEvidence(
+              proof,
               brand && sources && sources.length <= modelSourceHistoryLimit
-                ? {
+                ? evidenceOf({
                     brandMedia: {
                       ...brand,
                       ...(sources.length && { sources }),
                     },
-                  }
-                : { unconfirmed: true },
-            ]);
+                  })
+                : unconfirmed,
+            );
           }
           const team = accountTeamResultSource(meta);
           if (team.source !== undefined) {
@@ -1194,9 +1318,10 @@ function historyIndex(
                     teamHistorySubjects: team.claims.teamSubjects,
                   })
                 : undefined;
-            proof = appendEvidence(proof, [
-              parsed?.success ? parsed.data : { unconfirmed: true },
-            ]);
+            proof = appendEvidence(
+              proof,
+              parsed?.success ? evidenceOf(parsed.data) : unconfirmed,
+            );
           }
           const file = fileReceipts.get(message.toolCallId);
           if (file && !message.isError && !file.rejected) {
@@ -1207,11 +1332,12 @@ function historyIndex(
                 call.data.name ===
                   'mcp__allrice__vocational_workspace_export_create') &&
               file.digest === skillContentDigest(message.content);
-            proof = appendEvidence(proof, [
+            proof = appendEvidence(
+              proof,
               verified
-                ? { returnFileProofIds: [file.returnFileProofId] }
-                : { unconfirmed: true },
-            ]);
+                ? evidenceOf({ returnFileProofIds: [file.returnFileProofId] })
+                : unconfirmed,
+            );
           }
           fileReceipts.delete(message.toolCallId);
           if (
@@ -1230,7 +1356,11 @@ function historyIndex(
           const callLogins = currentCall
             ? liveLoginsBySequence.get(call.seq)?.logins
             : undefined;
-          if (proof?.length || callLogins?.length || parentLogins?.length) {
+          if (
+            hasEvidence(proof) ||
+            callLogins?.length ||
+            parentLogins?.length
+          ) {
             protectedResults.set(event.seq, {
               id: message.id,
               callId: message.toolCallId,
@@ -1331,7 +1461,7 @@ function historyIndex(
             }
             reminderMessageSources.delete(message.id);
             splice.messages.set(message.id, {
-              evidence: appendEvidence(parentProof, evidence) ?? [],
+              evidence: appendEvidence(parentProof, evidence) ?? emptyEvidence,
               liveLoginIds: appendLogins(parentLogins, liveLoginIds),
             });
           }
@@ -1530,19 +1660,15 @@ export function installModelDisclosureHistory(
   });
   const object = z.looseObject({});
   const entries = z.array(object);
-  const indexes = new WeakMap<Session, ReturnType<typeof historyIndex>>();
-  const livePageIndexes = new WeakMap<
-    Session,
-    { cursor: number; index: ReturnType<typeof historyIndex> }
-  >();
+  type HistoryIndex = ReturnType<typeof historyIndex>;
+  type PageIndex = { cursor: number; index: HistoryIndex };
+  const indexes = new WeakMap<Session, HistoryIndex>();
+  const livePageIndexes = new WeakMap<Session, PageIndex>();
   // Prepared cuts share their immutable event array within one persistence
   // revision. Cache journal evidence only. Publication still checks current grants.
   const preparedIndexes = new WeakMap<
     readonly SessionEvent[],
-    {
-      full?: ReturnType<typeof historyIndex>;
-      page?: { cursor: number; index: ReturnType<typeof historyIndex> };
-    }
+    { full?: HistoryIndex; page?: PageIndex }
   >();
   ctx.on(
     'session/event',
@@ -1554,6 +1680,7 @@ export function installModelDisclosureHistory(
     inheritedEventCount: number,
     origin: string | undefined,
     sessionId: SessionId,
+    cursor = events.length - 1,
   ) {
     const index = historyIndex(
       recordedProof,
@@ -1566,8 +1693,26 @@ export function installModelDisclosureHistory(
       origin === 'subagent' ? inheritedEventCount : undefined,
       sessionId,
     );
-    for (const event of events) index.accept(event);
+    const count = Math.min(events.length, cursor + 1);
+    for (let offset = 0; offset < count; offset++)
+      index.accept(events[offset]!);
     return index;
+  }
+  function indexPage(
+    previous: PageIndex | undefined,
+    cursor: number,
+    events: readonly SessionEvent[],
+    inheritedEventCount: number,
+    origin: string | undefined,
+    id: SessionId,
+  ): PageIndex {
+    // A later journal entry can change evidence for an older event.
+    return previous?.cursor === cursor
+      ? previous
+      : {
+          cursor,
+          index: buildIndex(events, inheritedEventCount, origin, id, cursor),
+        };
   }
   function liveIndex(input: Session) {
     const session = original(input);
@@ -1752,10 +1897,10 @@ export function installModelDisclosureHistory(
       }
 
       const loaded = ctx.sessions.get(id);
-      let index: ReturnType<typeof historyIndex>;
+      let index: HistoryIndex;
       if (loaded) {
         const session = original(loaded);
-        let pageIndex: ReturnType<typeof historyIndex> | undefined;
+        let pageIndex: PageIndex | undefined;
         if (page) {
           const events = await session.readEvents();
           signal.throwIfAborted();
@@ -1766,24 +1911,18 @@ export function installModelDisclosureHistory(
             );
           assertPageSource(events, events.length - 1, firstSeq);
           if (page.cursor < session.seq - 1) {
-            // A later journal entry can update evidence for an older event.
-            const retained = livePageIndexes.get(session);
-            pageIndex =
-              retained?.cursor === page.cursor
-                ? retained.index
-                : buildIndex(
-                    events.slice(0, page.cursor + 1),
-                    session.inheritedEventCount,
-                    session.header.origin,
-                    id,
-                  );
-            livePageIndexes.set(session, {
-              cursor: page.cursor,
-              index: pageIndex,
-            });
+            pageIndex = indexPage(
+              livePageIndexes.get(session),
+              page.cursor,
+              events,
+              session.inheritedEventCount,
+              session.header.origin,
+              id,
+            );
+            livePageIndexes.set(session, pageIndex);
           }
         }
-        index = pageIndex ?? liveIndex(session);
+        index = pageIndex?.index ?? liveIndex(session);
       } else {
         const snapshot = await inspectNativeSession(ctx, id, signal);
         assertPageSource(snapshot.events, snapshot.cursor, firstSeq);
@@ -1793,43 +1932,58 @@ export function installModelDisclosureHistory(
         const retained = prepared
           ? (preparedIndexes.get(snapshot.events) ?? {})
           : undefined;
-        const cached =
-          cut === undefined
-            ? retained?.full
-            : retained?.page && retained.page.cursor === cut
-              ? retained.page.index
-              : undefined;
-        index =
-          cached ??
-          buildIndex(
-            cut === undefined
-              ? snapshot.events
-              : snapshot.events.slice(0, cut + 1),
-            snapshot.inheritedEventCount,
-            snapshot.meta.origin,
+        const { events, inheritedEventCount, meta } = snapshot;
+        if (cut === undefined) {
+          index =
+            retained?.full ??
+            buildIndex(events, inheritedEventCount, meta.origin, id);
+          if (retained) retained.full = index;
+        } else {
+          const pageIndex = indexPage(
+            retained?.page,
+            cut,
+            events,
+            inheritedEventCount,
+            meta.origin,
             id,
           );
-        if (retained && !cached) {
-          if (cut === undefined) retained.full = index;
-          else retained.page = { cursor: cut, index };
-          preparedIndexes.set(snapshot.events, retained);
+          index = pageIndex.index;
+          if (retained) retained.page = pageIndex;
         }
+        if (retained) preparedIndexes.set(events, retained);
       }
       signal.throwIfAborted();
       const proofs: DEntryModelDisclosureProof[] = [];
       const positions = new Map<string, number>();
+      const byProof = new WeakMap<
+        Proof,
+        Map<readonly string[] | undefined, number>
+      >();
+      const join = readEvidence();
       function position(
-        proof: Evidence | undefined,
+        evidence: Evidence | undefined,
         liveLoginIds?: readonly string[],
       ) {
-        if (!proof?.length && !liveLoginIds?.length) return;
-        const joined = joinEvidence(proof ?? [], liveLoginIds);
+        if (!hasEvidence(evidence) && !liveLoginIds?.length) return;
+        const proof = join(evidence);
+        const logins =
+          !proof.unconfirmed && liveLoginIds?.length ? liveLoginIds : undefined;
+        let byLogins = byProof.get(proof);
+        if (!byLogins) {
+          byLogins = new Map();
+          byProof.set(proof, byLogins);
+        }
+        const cached = byLogins.get(logins);
+        if (cached !== undefined) return cached;
+        const joined = withLiveLogins(proof, logins);
         const key = JSON.stringify(joined);
-        const previous = positions.get(key);
-        if (previous !== undefined) return previous;
-        const next = proofs.push(joined) - 1;
-        positions.set(key, next);
-        return next;
+        let position = positions.get(key);
+        if (position === undefined) {
+          position = proofs.push(joined) - 1;
+          positions.set(key, position);
+        }
+        byLogins.set(logins, position);
+        return position;
       }
       const activeAttempt = frame.assistantStream?.activeAttempt;
       const live = frame.frame;

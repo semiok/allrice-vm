@@ -1,4 +1,3 @@
-import { isNativeScheduleChangeNotice } from '../native-inbox-facts.mjs';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { BrandMediaHistoryProof } from '@allrice/contracts';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
@@ -22,12 +21,12 @@ import {
   brandMediaHistoryLimit,
   brandMediaHistoryKey,
   confirmedFilesOnly,
-  fileInputs,
   hasHistoricalBrandProof,
   isEmployeeMaterialHistoryCandidate,
   projectedBrandRequests,
   readAccountToolDisclosure,
   readBrandMediaHistoryProof,
+  readHistoryUserInputs,
 } from './tool-disclosure.js';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import type { ContextSnapshotSection } from '@deepseek-ai/dsh-llm/message';
@@ -489,7 +488,26 @@ export function hasRecordedBrandHistory(events: readonly SessionEvent[]) {
       (event.type === 'tool/call' &&
         historicalBrandTools.some((name) => name === event.data.name)),
   );
-  recordedBrandHistory.set(events, found);
+  if (Object.isFrozen(events)) recordedBrandHistory.set(events, found);
+  return found;
+}
+
+const recordedFileHistory = new WeakMap<readonly SessionEvent[], boolean>();
+function hasRecordedFileHistory(events: readonly SessionEvent[]) {
+  const checked = recordedFileHistory.get(events);
+  if (checked !== undefined) return checked;
+  const userInput = readHistoryUserInputs(events);
+  const found = events.some((event) => {
+    if (event.type !== 'user/message') return false;
+    const { kind, scheduleChange, files } = userInput(event.data);
+    return (
+      !scheduleChange &&
+      (kind === 'user' || kind === 'schedule') &&
+      // Material sourcing adopts text blocks even beside native attachments.
+      files(true)?.length !== 0
+    );
+  });
+  if (Object.isFrozen(events)) recordedFileHistory.set(events, found);
   return found;
 }
 
@@ -587,19 +605,7 @@ export async function projectOfflineAccountHistory(input: {
     ) ||
     original.messages.some(isBrandHistoryMessage) ||
     (events && hasRecordedBrandHistory(events));
-  const hasFileSources = events?.some((event) => {
-    if (
-      event.type !== 'user/message' ||
-      isNativeScheduleChangeNotice(event.data)
-    )
-      return false;
-    const kind: string = event.data.source.kind;
-    return (
-      (kind === 'user' || kind === 'schedule') &&
-      // Material sourcing adopts text blocks even beside native attachments.
-      fileInputs(event.data.content, kind === 'schedule', true)?.length !== 0
-    );
-  });
+  const hasFileSources = events && hasRecordedFileHistory(events);
   if (!hasBrand && !hasFileSources)
     return projectPersonalMemoryHistory(request, events, acceptsMemory);
 
