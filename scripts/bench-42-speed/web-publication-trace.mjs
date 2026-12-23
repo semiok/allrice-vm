@@ -8,10 +8,10 @@ const symbol = Symbol.for('allrice.bench-42.web-publication');
 const use = "globalThis[Symbol.for('allrice.bench-42.web-publication')]";
 
 export function webPublicationSource(source) {
-  const publish = 'await publish(proof, token, pinned, enqueue).catch(';
+  const publish = 'const publication = webOnlyPublication';
   const claim =
     'followClaims.set(id, { started: now, streamId: offer.streamId });';
-  const enqueue = 'sent = Promise.all(values.map(send));';
+  const enqueued = 'rememberPublicationIdentity(proof);';
   const join = /frameLog\.phase = 'browser-send';\s+await sent;/u.exec(
     source,
   )?.[0];
@@ -20,13 +20,13 @@ export function webPublicationSource(source) {
     [claim, claim + use + '("claim-sent", id);', 'claim'],
     [publish, use + '("pg-start", delivered.pin?.id);' + publish, 'pg-start'],
     [
-      enqueue,
-      enqueue +
-        use +
+      enqueued,
+      use +
         '("pg-handoff", delivered.pin?.id);' +
         'void sent.then(() => ' +
         use +
-        '("socket-complete", delivered.pin?.id), () => {});',
+        '("socket-complete", delivered.pin?.id), () => {});' +
+        enqueued,
       'handoff',
     ],
     [

@@ -1,5 +1,5 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { on, once } from 'node:events';
 import {
   createServer,
@@ -614,6 +614,9 @@ type Trial = {
   attempt: number;
   holdAt?: number;
   holdBeforeClaim?: true;
+  holdModelFollow?: true;
+  webCredential?: 'missing-credential' | 'invalid-credential';
+  followPg?: { worker: number; web: number };
   receipts: Receipt[];
   observed: string[];
   atGate?: ReturnType<typeof deferred<void>>;
@@ -683,6 +686,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     if (!databaseUrl) throw Error('Missing isolated authority feed database');
     vi.stubEnv('DATABASE_URL', databaseUrl);
     vi.stubEnv('ALLRICE_STORAGE_ROOT', fixture.storageRoot);
+    vi.stubEnv(
+      'ALLRICE_PORTAL_SESSION_SECRET',
+      randomBytes(32).toString('hex'),
+    );
     const databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
     const stop = new AbortController();
     const peers = new Set<WsClient>();
@@ -872,6 +879,25 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         nativeWorkspaceId: root.nativeWorkspaceId,
         nativeSessionId: root.nativeSessionId,
       };
+      const followSource = {
+        ...source,
+        employeeVersionId: preset.employeeVersionId,
+        employeeRevision: preset.employeeRevision,
+      };
+      function recordFollowPg(
+        active: Trial,
+        proof: DEntryAccountPublication,
+        hop: 'worker' | 'web',
+      ) {
+        if (
+          active.followPg &&
+          proof.sources.some(
+            ({ employeeVersionId }) =>
+              employeeVersionId === preset.employeeVersionId,
+          )
+        )
+          active.followPg[hop]++;
+      }
       let scope = { accountId: randomUUID(), organizationId, workspaceId };
       const connectedAccounts = new Set<string>();
       const directory: DEntryAccountDirectory = {
@@ -1035,7 +1061,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ) {
                 const { value, proof } = running.nativeHistory.follow;
                 await socket.sendPinned!(
-                  [source],
+                  [followSource],
                   socket.signal,
                   async (active) => {
                     active.throwIfAborted();
@@ -1048,12 +1074,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     };
                   },
                   streamId,
+                  'root-follow',
                 );
-                await socket.sendBatch!(
-                  [JSON.stringify({ type: 'end', streamId })],
+                await socket.finishFollow!(
+                  JSON.stringify({ type: 'end', streamId }),
                   socket.signal,
-                  [source],
-                  streamId,
                 );
                 continue;
               }
@@ -1061,7 +1086,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               // Guest archive holder itself is exercised in host.test.ts.
               const sendDelta = (ordinal: number) =>
                 socket.sendPinned!(
-                  [source],
+                  [followSource],
                   socket.signal,
                   async (signal) => {
                     signal.throwIfAborted();
@@ -1077,6 +1102,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     };
                   },
                   streamId,
+                  'root-follow',
                 );
               try {
                 await sendDelta(0);
@@ -1130,6 +1156,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         assertOpen: async () => {},
         publishAccount: async (proof, token, signal, write) => {
           const active = trial!;
+          recordFollowPg(active, proof, 'worker');
           if (active.beforeWorkerPublication)
             await active.beforeWorkerPublication(proof);
           return publishDEntryAccountOutput(
@@ -1151,6 +1178,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
       });
       worker.on('upgrade', (request, socket, head) => {
+        const header = 'x-allrice-account-web-publication-v1';
+        if (trial?.webCredential === 'missing-credential')
+          delete request.headers[header];
+        else if (trial?.webCredential === 'invalid-credential')
+          request.headers[header] = '0'.repeat(64);
         void handlers!.upgrade(request, socket, head);
       });
       const workerOrigin = await listen(worker);
@@ -1194,17 +1226,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         if (!proof.owner && !proof.navigation && !proof.renewedAccountId)
           return publishDEntryAccountOutput(proof, token, signal, write, db);
         const active = trial!;
+        recordFollowPg(active, proof, 'web');
         const attempt = active.attempt++;
         // A mux always receives a directory frame before opening a stream.
         const offset =
           active.sink === 'http-body' || active.sink === 'directory' ? 0 : 1;
         const ordinal = attempt - offset;
-        if (
-          ordinal ===
-            (active.holdAt ?? (active.sink === 'directory' ? 0 : 1)) &&
-          active.atGate &&
-          !active.holdBeforeClaim
-        ) {
+        const holdPublication = active.holdModelFollow
+          ? proof.modelDisclosure !== undefined && active.followPg?.web === 1
+          : ordinal ===
+            (active.holdAt ?? (active.sink === 'directory' ? 0 : 1));
+        if (holdPublication && active.atGate && !active.holdBeforeClaim) {
           active.atGate.resolve();
           await active.resume!.promise;
         }
@@ -2288,7 +2320,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
       const samples: AuthoritySample[] = [];
       for (const sink of authoritySinks)
-        for (const revoked of [false, true]) {
+        for (const scenario of sink === 'ws-mux'
+          ? ([
+              'allow',
+              'revoke',
+              'archive',
+              'logout',
+              'missing-credential',
+              'invalid-credential',
+            ] as const)
+          : (['allow', 'revoke'] as const)) {
+          const revoked =
+            scenario === 'revoke' ||
+            scenario === 'archive' ||
+            scenario === 'logout';
           const login = await createSession(personId);
           const context = await authenticateSession(login.token, {
             organizationId,
@@ -2298,6 +2343,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           scope = { ...scope, accountId: randomUUID() };
           owner = document(context);
           const active = (trial = queueTrial(sink, login, revoked));
+          if (sink !== 'http-body' && sink !== 'directory')
+            active.followPg = { worker: 0, web: 0 };
+          if (
+            scenario === 'missing-credential' ||
+            scenario === 'invalid-credential'
+          )
+            active.webCredential = scenario;
           const cookie = 'allrice_session=' + login.token;
           const stop = AbortSignal.timeout(8_000);
           let completed: Promise<void>;
@@ -2478,7 +2530,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 throw Error('trial did not reach held publication');
               }),
             ]);
-            if (sink === 'ws-mux')
+            if (scenario === 'archive')
+              await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${thread.id}`;
+            else if (scenario === 'logout') await revokeSession(login.token);
+            else if (sink === 'ws-mux')
               await db`update allrice_employee_assignments set active=false where id=${employee.assignmentId}`;
             else if (sink === 'model-delta')
               await db`update allrice_d_entry_account_hosts set job_id=${randomUUID()} where person_id=${personId}`;
@@ -2489,16 +2544,26 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             active.resume!.resolve();
           }
           await completed;
+          if (active.followPg)
+            expect(active.followPg, scenario).toEqual({
+              worker: active.webCredential ? 2 : 0,
+              web: sink === 'native-terminal' ? 1 : 2,
+            });
           const streamRevoked =
-            revoked && (sink === 'ws-mux' || sink === 'native-terminal');
+            revoked &&
+            scenario !== 'logout' &&
+            (sink === 'ws-mux' || sink === 'native-terminal');
           if (streamRevoked) expect(active.closeCode).toBe(1000);
+          if (scenario === 'logout') expect(active.closeCode).toBe(4401);
           if (revoked && sink === 'native-terminal') {
             trial = queueTrial('directory', login, false);
             const current = await readAccountResponse(login);
             expect(current.status).toBe(200);
             expect(await current.json()).toEqual(directory);
           }
-          if (revoked && sink === 'ws-mux')
+          if (scenario === 'archive')
+            await db`update allrice_chat_sessions set archived_at=null where id=${thread.id}`;
+          if (scenario === 'revoke' && sink === 'ws-mux')
             await db`update allrice_employee_assignments set active=true where id=${employee.assignmentId}`;
           if (revoked && sink === 'model-delta')
             await db`update allrice_d_entry_account_hosts set job_id=${jobId} where person_id=${personId}`;
@@ -2740,29 +2805,62 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               seatStream: accountMuxSeatStream,
             },
           );
-        trial = queueTrial('ws-mux', followLogin, false);
-        const openedFollow = await openFollow();
         const snapshotDirectory = {
           type: 'directory',
           directory,
           hostGeneration: host.generation,
         };
-        expect(openedFollow.directory).toEqual(snapshotDirectory);
-        expect(openedFollow.seatLimit).toBe(accountMuxStreamLimit);
-        expect(openedFollow.frames).toMatchObject([
-          {
-            type: 'item',
-            streamId: 'ordinary-follow',
-            value: { type: 'snapshot', header: { id: nativeSessionId } },
-          },
-          { type: 'end', streamId: 'ordinary-follow' },
-        ]);
-        // Use a fresh authenticated document for a second browser connection.
+        for (const webCredential of [
+          'missing-credential',
+          undefined,
+        ] as const) {
+          scope = { ...scope, accountId: randomUUID() };
+          owner = { ...document(followContext), mux: carrier.mux };
+          const active = (trial = queueTrial('ws-mux', followLogin, false));
+          active.webCredential = webCredential;
+          active.followPg = { worker: 0, web: 0 };
+          const connections = new Set<number>();
+          let sqlCount = 0;
+          const debug = db.options.debug;
+          db.options.debug = (connection) => {
+            connections.add(connection);
+            sqlCount++;
+          };
+          const started = performance.now();
+          try {
+            const openedFollow = await openFollow();
+            expect(active.followPg).toEqual({
+              worker: Number(Boolean(webCredential)),
+              web: 1,
+            });
+            expect(openedFollow.directory).toEqual(snapshotDirectory);
+            expect(openedFollow.seatLimit).toBe(accountMuxStreamLimit);
+            expect(openedFollow.frames).toMatchObject([
+              {
+                type: 'item',
+                streamId: 'ordinary-follow',
+                value: { type: 'snapshot', header: { id: nativeSessionId } },
+              },
+              { type: 'end', streamId: 'ordinary-follow' },
+            ]);
+            console.info('[root-follow-publication]', {
+              path: webCredential ? 'worker-pg' : 'web-relay',
+              ...active.followPg,
+              sqlCount,
+              connectionsUsed: connections.size,
+              elapsedMs: Math.round(performance.now() - started),
+            });
+          } finally {
+            db.options.debug = debug;
+          }
+        }
+        // Hold the Web fence while Guest archive waits out its native pin.
         scope = { ...scope, accountId: randomUUID() };
         owner = { ...document(followContext), mux: carrier.mux };
         const heldNative = (trial = queueTrial('ws-mux', followLogin, true));
         // The mux advertises capacity before the native follow snapshot.
         heldNative.holdAt = 1;
+        heldNative.followPg = { worker: 0, web: 0 };
         const withdrawing = openFollow();
         await Promise.race([
           heldNative.atGate!.promise,
@@ -2794,7 +2892,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           ],
         });
-        expect(guest.catalog.follows).toHaveLength(2);
+        expect(heldNative.followPg).toEqual({ worker: 0, web: 1 });
+        expect(guest.catalog.follows).toHaveLength(3);
       }
       // Open the public BrandMedia route against the real Worker and the
       // same isolated PostgreSQL module: revoke the binding before Web E.
@@ -3297,12 +3396,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).toBe(false);
         return protectedBytes;
       }
-      const readFollow = async () => {
+      const readFollow = async (
+        failure?: 'source-denied' | 'pg-contention',
+      ) => {
         const previous = { scope, owner };
         scope = { ...scope, accountId: randomUUID() };
         owner = document(historyContext);
-        trial = queueTrial('ws-mux', historyLogin, false);
-        trial.nativeHistory = observedNative;
+        const active = (trial = queueTrial(
+          'ws-mux',
+          historyLogin,
+          Boolean(failure),
+        ));
+        active.nativeHistory = observedNative;
+        active.followPg = { worker: 0, web: 0 };
+        if (failure) active.holdModelFollow = true;
         const peer = new WsClient(
           origin.replace('http:', 'ws:') +
             '/api/v1/d-entry/account-mux?' +
@@ -3315,40 +3422,95 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           },
         );
         peers.add(peer);
+        const receive = (stage: string) =>
+          once(peer, 'message', { signal: AbortSignal.timeout(5_000) }).catch(
+            (cause: unknown) => {
+              throw Error(
+                `History follow ${failure ?? 'allowed'} waiting for ${stage}, socket=${peer.readyState}, Web attempts=${active.attempt}, followed=${active.followPg?.web}`,
+                { cause },
+              );
+            },
+          );
         try {
-          const [directoryFrame] = await once(peer, 'message', {
-            signal: AbortSignal.timeout(5_000),
-          });
+          const [directoryFrame] = await receive('directory');
           expect(directoryFrame.toString()).toContain('"type":"directory"');
-          const opened = once(peer, 'message', {
-            signal: AbortSignal.timeout(5_000),
-          });
-          peer.send(
-            JSON.stringify({
-              type: 'open',
-              streamId: 'brand-follow',
-              endpoint: 'session/follow',
-              payload: {
-                args: {
-                  request: {
-                    address: {
-                      kind: 'session',
-                      sessionId: root.nativeSessionId,
+          const open = async (streamId: string) => {
+            const opened = receive(streamId);
+            peer.send(
+              JSON.stringify({
+                type: 'open',
+                streamId,
+                endpoint: 'session/follow',
+                payload: {
+                  args: {
+                    request: {
+                      address: {
+                        kind: 'session',
+                        sessionId: root.nativeSessionId,
+                      },
                     },
                   },
                 },
-              },
-            }),
-          );
-          const [bytes] = await opened;
-          const frame = JSON.parse(bytes.toString());
+              }),
+            );
+            const [bytes] = await opened;
+            return JSON.parse(bytes.toString());
+          };
+          let streamId = 'brand-follow';
+          let pending = open(streamId);
+          if (failure) {
+            await Promise.race([
+              active.atGate!.promise,
+              pending.then(() => {
+                throw Error('history did not reach its Web PG gate');
+              }),
+            ]);
+            const assertIsolated = async () => {
+              active.resume!.resolve();
+              expect(await pending).toEqual({
+                type: 'error',
+                streamId,
+                error: {
+                  code:
+                    failure === 'source-denied'
+                      ? 'gateway/forbidden'
+                      : 'gateway/unavailable',
+                  message: 'ENTRY_ACTION_UNAVAILABLE',
+                  details:
+                    failure === 'source-denied'
+                      ? {}
+                      : { stage: 'publication-read-unavailable' },
+                },
+              });
+              expect(peer.readyState).toBe(WsClient.OPEN);
+              expect(active.followPg).toEqual({ worker: 0, web: 1 });
+            };
+            if (failure === 'source-denied') {
+              await db`update allrice_employee_assignments set active=false where id=${employee.assignmentId}`;
+              try {
+                await assertIsolated();
+              } finally {
+                await db`update allrice_employee_assignments set active=true where id=${employee.assignmentId}`;
+              }
+            } else {
+              await db.begin(async (tx) => {
+                await tx`select id from allrice_employee_assignments where id=${employee.assignmentId} for update`;
+                await assertIsolated();
+              });
+            }
+            streamId = 'sibling-follow';
+            pending = open(streamId);
+          }
+          const frame = await pending;
           expect(frame).toMatchObject({
             type: 'item',
-            streamId: 'brand-follow',
+            streamId,
             value: { type: 'snapshot' },
           });
+          expect(active.followPg).toEqual({ worker: 0, web: failure ? 2 : 1 });
           return frame.value as RawRecords;
         } finally {
+          active.resume?.resolve();
           peer.close();
           ({ scope, owner } = previous);
         }
@@ -3385,6 +3547,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         observedNative.continuationReply,
       );
       assertRawHistory(rawFollow, allowedFollow, false);
+      for (const failure of ['source-denied', 'pg-contention'] as const)
+        assertRawHistory(rawFollow, await readFollow(failure), false);
       const foreign = await createRunAuthorityFixture(db, { configure: false });
       const foreignLogin = await createSession(foreign.user);
       const foreignRead = await readAccountResponse(foreignLogin, {}, 'rpc');
@@ -3781,7 +3945,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect((await deniedAi.arrayBuffer()).byteLength).toBe(0);
 
       const result = verifyAuthorityAcceptance(samples);
-      expect(result).toHaveLength(10);
+      expect(result).toHaveLength(14);
       console.info(
         '[authority-acceptance]',
         JSON.stringify({

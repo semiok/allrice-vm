@@ -1382,6 +1382,17 @@ function workerPublicationSource(source) {
     throw Error('BENCH_TRACE_ANCHOR_CHANGED worker-publication');
   let section = source.slice(start, end);
   const publish = 'await publishAccount(proof, token, pinned, enqueue).catch(';
+  const eligible =
+    'const relayToWeb = trustedWebPublication && rootFollowPublication;';
+  section = replaceObservation(
+    section,
+    eligible,
+    eligible +
+      'if (rootFollowPublication) ' +
+      use +
+      '.publicationFrame("root-follow-eligible", pin?.id);',
+    'worker-publication-root-follow',
+  );
   for (const [anchor, insertion, after, phase] of [
     [
       'const id = randomUUID();',
@@ -1398,9 +1409,9 @@ function workerPublicationSource(source) {
     [publish, '.publicationFrame("pg-start", pin?.id);', false, 'pg-start'],
     [
       `sent = send(wrapped.slice(0, -1) + ',"pin":' + receipt + '}');`,
-      '.publicationFrame("pg-handoff", pin.id);',
+      '.publicationFrame(relayToWeb ? "relay-handoff" : "pg-handoff", pin.id);',
       true,
-      'pg-handoff',
+      'handoff',
     ],
     ['await sent;', '.publicationFrame("joined", pin?.id);', true, 'joined'],
   ]) {
@@ -1414,7 +1425,9 @@ function workerPublicationSource(source) {
   section = replaceObservation(
     section,
     'await sent;',
-    use + '.publicationFrame("pg-end", pin?.id);await sent;',
+    'if (!relayToWeb) ' +
+      use +
+      '.publicationFrame("pg-end", pin?.id);await sent;',
     'worker-publication-pg-end',
   );
   const socket = /void sent\.catch\(\(\) => \{\s*\}\);/u.exec(section)?.[0];

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHmac, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -2991,6 +2991,11 @@ it.each(['session/events', 'session/attachment'] as const)(
 );
 
 it('binds follow pins to their streams and isolates source denial, failed claims and expired holds', async () => {
+  const secret = randomBytes(32).toString('hex');
+  vi.stubEnv('ALLRICE_PORTAL_SESSION_SECRET', secret);
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
   const f = await fixture({ onTestFinished });
   const owner = {
     host: {
@@ -3008,6 +3013,13 @@ it('binds follow pins to their streams and isolates source denial, failed claims
     threadId: randomUUID(),
     nativeSessionId: randomUUID(),
     a2WriteOpen: true as const,
+  };
+  const root = {
+    employeeInstanceId: leadSource.employeeInstanceId,
+    threadId: leadSource.threadId,
+    nativeSessionId: leadSource.nativeSessionId,
+    employeeVersionId: randomUUID(),
+    employeeRevision: 1,
   };
   const delegationTeam = {
     firstTaskId: randomUUID(),
@@ -3085,16 +3097,21 @@ it('binds follow pins to their streams and isolates source denial, failed claims
   });
   const peer = randomUUID();
   const port = (server.address() as AddressInfo).port;
-  const ws = new WebSocket(
-    `ws://127.0.0.1:${port}/internal/d-entry/account/mux?` +
-      new URLSearchParams(f.scope),
-    {
-      headers: {
-        authorization: f.bearer,
-        [database.accountPublicationPeerHeader]: peer,
-      },
+  const path = '/internal/d-entry/account/mux?' + new URLSearchParams(f.scope);
+  const header = 'x-allrice-account-web-publication-v1';
+  const signature = createHmac(
+    'sha256',
+    Buffer.from(hkdfSync('sha256', secret, '', header, 32)),
+  )
+    .update(JSON.stringify([header, path, peer, f.bearer.slice(7), null, null]))
+    .digest('hex');
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, {
+    headers: {
+      authorization: f.bearer,
+      [database.accountPublicationPeerHeader]: peer,
+      [header]: signature,
     },
-  );
+  });
   onTestFinished(() => ws.terminate());
   const received: string[] = [];
   const offers: string[] = [];
@@ -3199,7 +3216,7 @@ it('binds follow pins to their streams and isolates source denial, failed claims
   ).rejects.toBe(guestDenied);
   await expect(
     capturedSocket!.sendPinned!(
-      [leadSource],
+      [root],
       new AbortController().signal,
       async () => ({
         frame: '{"type":"item","streamId":"expired-claim","value":"private"}',
@@ -3208,6 +3225,7 @@ it('binds follow pins to their streams and isolates source denial, failed claims
         validForMs: 750,
       }),
       'expired-claim',
+      'root-follow',
     ),
   ).rejects.toMatchObject({ stage: 'follow-pin-expired' });
   await capturedSocket!.sendPinned!(
@@ -3268,6 +3286,36 @@ it('binds follow pins to their streams and isolates source denial, failed claims
   await Promise.all([webTimeout, guestTimeout]);
   expect(neverClaimed).not.toHaveBeenCalled();
   expect(ws.readyState).toBe(WebSocket.OPEN);
+
+  expect(publishSpy).toHaveBeenCalledTimes(3);
+  publishSpy.mockClear();
+  const rootFrame =
+    '{"type":"item","streamId":"root-follow","value":"ordinary"}';
+  await capturedSocket!.sendPinned!(
+    [root],
+    new AbortController().signal,
+    async () => ({
+      frame: rootFrame,
+      deadline: performance.now() + 750,
+      observedMs: 0,
+      validForMs: 750,
+    }),
+    'root-follow',
+    'root-follow',
+  );
+  await vi.waitFor(() => expect(received).toHaveLength(baseCount + 3));
+  expect(JSON.parse(received.at(-1)!)).toMatchObject({
+    peer,
+    frame: rootFrame,
+    proof: { sources: [root] },
+    pin: {
+      id: offers.at(-1),
+      streamId: 'root-follow',
+      remainingMs: 750,
+      webOnly: true,
+    },
+  });
+  expect(publishSpy).not.toHaveBeenCalled();
 
   const unknown = Error('Unexpected Guest claim failure');
   const closed = once(ws, 'close');

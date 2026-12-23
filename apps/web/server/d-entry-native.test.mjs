@@ -1,7 +1,7 @@
 /* global Response */
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
-import { randomUUID } from 'node:crypto';
+import { createHmac, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, get as httpGet } from 'node:http';
 import { EventEmitter, once } from 'node:events';
 import { URLSearchParams } from 'node:url';
@@ -429,6 +429,9 @@ it('filters the buffered native HTTP history at the last synchronous write', asy
 });
 
 it('filters a claimed follow snapshot using the final browser WebSocket verdict', async () => {
+  const secret = randomBytes(32).toString('hex');
+  vi.stubEnv('ALLRICE_PORTAL_SESSION_SECRET', secret);
+  const serviceHeader = 'x-allrice-account-web-publication-v1';
   const f = await fixture();
   const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(worker, 'listening');
@@ -453,6 +456,7 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
       headers: {
         origin: f.origin,
         cookie: 'allrice_session=original_browser_session_token',
+        [serviceHeader]: 'browser-supplied',
       },
     },
   );
@@ -463,6 +467,24 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
   const id = randomUUID();
   const streamId = 'history';
   const publicationPeer = request.headers[accountPublicationPeerHeader];
+  expect(publicationPeer).toBeDefined();
+  expect(request.headers[serviceHeader]).toBe(
+    createHmac(
+      'sha256',
+      Buffer.from(hkdfSync('sha256', secret, '', serviceHeader, 32)),
+    )
+      .update(
+        JSON.stringify([
+          serviceHeader,
+          request.url,
+          publicationPeer,
+          'original_browser_session_token',
+          null,
+          null,
+        ]),
+      )
+      .digest('hex'),
+  );
   const claimed = new Promise((resolve) => {
     const onPing = (data) => {
       if (String(data) !== accountPublicationClaimPrefix + id) return;
@@ -519,7 +541,13 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
         streamId,
         value: { type: 'snapshot', cursor: 2, records },
       }),
-      pin: { id, streamId, remainingMs: 750, modelDisclosure: disclosure },
+      pin: {
+        id,
+        streamId,
+        remainingMs: 750,
+        modelDisclosure: disclosure,
+        webOnly: true,
+      },
     }),
   );
   const [bytes] = await received;

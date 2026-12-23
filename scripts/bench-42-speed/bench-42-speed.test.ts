@@ -537,25 +537,47 @@ it('uses the exact browser stream to time terminals received in a follow snapsho
     { claimKey: firstClaim, streamKey, atMonoMs: 26 },
     { claimKey: otherClaim, streamKey: '2'.repeat(24), atMonoMs: 25 },
   ];
-  const worker = claims.flatMap((claim) =>
-    ['claimed', 'pg-handoff'].map((phase) => ({
+  const worker = claims.flatMap((claim) => {
+    const publication =
+      claim.claimKey === firstClaim
+        ? ([['relay-handoff', -2]] as const)
+        : ([
+            ['pg-start', -5],
+            ['pg-handoff', -2],
+            ['pg-end', -1],
+          ] as const);
+    return (
+      [
+        ['claimed', -6],
+        ['root-follow-eligible', -5],
+        ...publication,
+        ['socket-complete', -1],
+        ['joined', 0],
+      ] as const
+    ).map(([phase, offset]) => ({
       claimKey: claim.claimKey,
       stage: 'worker.follow_frame',
       phase,
-      atMonoMs: claim.atMonoMs - 2,
+      atMonoMs: claim.atMonoMs + offset,
       ...(phase === 'claimed' && { frameKey, streamKey: claim.streamKey }),
       workerPid: 1,
+    }));
+  });
+  const web = claims.flatMap(({ claimKey, atMonoMs }) =>
+    (
+      [
+        ['pg-handoff', 0],
+        ['pg-start', -1],
+        ['pg-end', 1],
+        ['socket-complete', 2],
+      ] as const
+    ).map(([phase, offset]) => ({
+      stage: 'web.follow_frame' as const,
+      phase,
+      claimKey,
+      atMonoMs: atMonoMs + offset,
+      webPid: 2,
     })),
-  );
-  const web = claims.map(
-    ({ claimKey, atMonoMs }) =>
-      ({
-        stage: 'web.follow_frame',
-        phase: 'pg-handoff',
-        claimKey,
-        atMonoMs,
-        webPid: 2,
-      }) as const,
   );
   const deliveries = publicationBreakdown([sample], guest, worker, web);
   expect(deliveries).toMatchObject([
@@ -564,9 +586,27 @@ it('uses the exact browser stream to time terminals received in a follow snapsho
       requestKey,
       cursor: 18,
       appendToOfferMs: 3,
+      workerRootFollow: true,
+      workerPublication: 'web-relay',
+      workerPgMs: undefined,
+      workerPgReleaseMs: undefined,
+      workerSocketMs: 1,
+      workerSendJoinMs: 2,
+      workerToWebMs: 1,
+      webPgMs: 1,
+      webPgReleaseMs: 1,
+      webSocketMs: 2,
       webToNativeTerminalMs: 9,
     },
-    { frameKey, requestKey: undefined, webToNativeTerminalMs: undefined },
+    {
+      frameKey,
+      workerRootFollow: true,
+      workerPublication: 'worker-pg',
+      workerPgMs: 3,
+      workerPgReleaseMs: 1,
+      requestKey: undefined,
+      webToNativeTerminalMs: undefined,
+    },
   ]);
   const withoutWorkerHandoff = worker.filter(
     (mark) => mark.phase === 'claimed',
