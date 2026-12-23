@@ -5593,20 +5593,41 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 new URLSearchParams({ ...selection, threadId: root.threadId }),
             );
             await waitForFocusedRoot(root);
-            // Settle the already mounted native composer's catalog warm-up
-            // before measuring the draft. Reply timestamps can lag the click.
-            await expect
-              .poll(
-                () =>
-                  ['commands/list', 'skills/list'].every((method) =>
-                    calls.some(
-                      (entry) =>
-                        entry.method === method && entry.wireOk === true,
-                    ),
-                  ),
-                { timeout: 20_000 },
-              )
-              .toBe(true);
+            const rpcUrl = origin + '/api/v1/d-entry/account/rpc';
+            // A mounted composer can satisfy either catalog from cache. Seed
+            // the warm setup through authorized RPCs before tracing the draft.
+            const historicalCatalogs = [
+              ['commands/list', { agentId: root.nativeSessionId }],
+              ['skills/list', { request: { sessionId: root.nativeSessionId } }],
+            ] as const;
+            const accountId = await page.evaluate(
+              () => window.__ALLRICE_ACCOUNT_WORKBENCH__!.accountId,
+            );
+            for (const [endpoint, args] of historicalCatalogs) {
+              const rpcId = randomUUID();
+              const reply = await page.request.post(rpcUrl, {
+                headers: { origin },
+                data: {
+                  accountId,
+                  workspaceId,
+                  endpoint,
+                  envelope: JSON.stringify({
+                    type: 'client-request',
+                    rpcId,
+                    method: endpoint,
+                    payload: { args },
+                  }),
+                },
+              });
+              expect(reply.status(), endpoint).toBe(200);
+              expect(
+                recordReply.parse(await reply.json()),
+                endpoint,
+              ).toMatchObject({
+                rpcId,
+                result: { ok: true },
+              });
+            }
             const nativeBefore = await guestSessions();
             const savedThreads = () => db`select id from allrice_chat_sessions
               where owner_id=${viewerId} and workspace_id=${workspaceId} order by id`;
@@ -5618,14 +5639,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
             const preSendRpc: string[] = [];
             const recordDraftRpc = (request: PlaywrightRequest) => {
-              if (
-                request.url() === origin + '/api/v1/d-entry/account/rpc' &&
-                request.method() === 'POST'
-              )
+              if (request.url() === rpcUrl && request.method() === 'POST')
                 preSendRpc.push(request.postDataJSON().endpoint);
             };
             page.on('request', recordDraftRpc);
-            const guestBefore = guestStatuses.length;
+            // A request started before the draft can finish after it opens.
+            const guestBefore = sendNativeRpc.mock.calls.length;
             const local = localSessionDraft(page);
             const plus = page.getByRole('button', {
               name: /和 产品策划 开新会话/,
@@ -5679,7 +5698,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               exact: true,
             });
             const send = local.getByRole('button', { name: '发送消息' });
-            const rpcUrl = origin + '/api/v1/d-entry/account/rpc';
             let withdrawModel = false;
             let emptyCatalog = false;
             const interceptCatalog = async (route: Route) => {
@@ -5913,9 +5931,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               preSendRpc.filter((method) => forbidden.test(method)),
             ).toEqual([]);
             expect(
-              guestStatuses
+              sendNativeRpc.mock.calls
                 .slice(guestBefore)
-                .filter(({ method }) => forbidden.test(method)),
+                .map(([call]) => call.endpoint)
+                .filter((endpoint) => forbidden.test(endpoint)),
             ).toEqual([]);
 
             await runtime.close();
