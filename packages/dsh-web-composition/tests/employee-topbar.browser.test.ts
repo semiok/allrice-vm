@@ -410,10 +410,16 @@ suite('installed employee topbar and native Start', () => {
         return canvas.toDataURL('image/jpeg').split(',')[1];
       });
       sidebarJpeg = Buffer.from(jpeg!, 'base64');
+      await reachable(catalog(), '原生子智能体目录');
+      await openSessionPanel(page);
+      await subagentPanel(page).waitFor();
+      await catalog().click();
+      await subagentPanel(page).waitFor({ state: 'hidden' });
       await page
         .getByRole('button', { name: '云端浏览器', exact: true })
         .click();
       await tab('云端浏览器').waitFor();
+      await reachable(catalog(), '原生子智能体目录');
       const panel = page.getByRole('region', {
         name: '云端浏览器',
         exact: true,

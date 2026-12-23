@@ -12,12 +12,13 @@
 实时推流默认上限为 18 FPS，JPEG 持续预算为 9 Mbit/s。链路拥塞时只保留最近待发帧。
 
 使用仓库锁定的 Node 和 pnpm。实时模式使用 Playwright 1.62.1 配套 Chromium，
-Worker 要能读取 Playwright 浏览器缓存。安装后先构建和更新隔离库。
+Worker 要能读取 Playwright 浏览器缓存。安装后先构建，再向隔离库应用 `0293_sidebar_browser.sql` 和
+`0294_sidebar_browser_authority.sql`。
 Ubuntu 环境若启用了 AppArmor 的用户命名空间限制，需为实际运行的固定 Chromium
 可执行文件配置对应权限，使 Chromium 保持沙箱运行。[Chromium 环境说明](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)
 
 ```sh
-export PATH="$HOME/.local/opt/node-22.23.2/bin:$PATH"
+export PATH="$HOME/.local/opt/node-24.22.3/bin:$PATH"
 pnpm install --frozen-lockfile
 pnpm --filter @allrice/worker exec playwright-core install chromium
 pnpm build:test-sources
