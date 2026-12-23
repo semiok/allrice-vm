@@ -640,7 +640,7 @@ describe('public native settings assembly', () => {
     ])
       ctx.slots.register({ name: 'settings.general.item', id }, native);
     const display = 'settings.general.group.display.item';
-    for (const id of ['permission', 'developer-tools'])
+    for (const id of ['permission', 'developer-tools', 'new-file-preview'])
       ctx.slots.register({ name: display, id }, native);
     ctx.slots.register(
       { name: 'settings.action', id: 'open-document' },
@@ -672,7 +672,7 @@ describe('public native settings assembly', () => {
         .entriesOfSlot(display)
         .filter(({ component }) => component === native)
         .map(({ options }) => options.id),
-    ).toEqual(['permission', 'developer-tools']);
+    ).toEqual(['permission', 'developer-tools', 'new-file-preview']);
     expect(ctx.slots.entries('settings.section')).toHaveLength(0);
     expect(ctx.slots.entriesOfSlot('settings.action')[0]?.component).toBe(
       native,
@@ -790,7 +790,7 @@ describe('public native settings assembly', () => {
       ctx.slots.register({ name: 'settings.general.item', id }, native);
     const display = 'settings.general.group.display.item';
     const interaction = 'settings.general.group.interaction.item';
-    for (const id of ['permission', 'developer-tools'])
+    for (const id of ['permission', 'developer-tools', 'new-file-preview'])
       ctx.slots.register({ name: display, id }, native);
     ctx.slots.register({ name: interaction, id: 'composer-enter' }, native);
     const plugin = ctx.plugin(
@@ -836,6 +836,12 @@ describe('public native settings assembly', () => {
 
     await plugin.dispose();
     expect(ctx.slots.entriesOfSlot(interaction)[0]?.component).toBe(native);
+    expect(
+      ctx.slots
+        .entriesOfSlot(display)
+        .filter(({ component }) => component === native)
+        .map(({ options }) => options.id),
+    ).toEqual(['permission', 'developer-tools', 'new-file-preview']);
   });
 
   it('hides native QueueDock only when Account Workbench owns the queue dock', async () => {

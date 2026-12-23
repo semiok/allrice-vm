@@ -880,6 +880,12 @@ PDF/Excel将现有LoadingIndicator传给真实原生正文的必需loading注入
 
 `fontSize/transcriptView/collapseTiming` 与原有 `streamingOutput` 共用 `/api/v1/me/preferences` 和认证用户主键。PATCH 原子更新实际提交的字段，旧客户端的单一流式开关保存不重置新字段；默认正文14px、详细、回答结束后。正文字体复用现有原生 theme token，派生变量在会话边界重算；代码11px和终端13px保留原生默认，不提供配置。设置菜单移除经验记录，经验能力与正式工作台入口不变。以上均为展示偏好，不更改模型执行配置、权限或工具记录。
 
+### 员工文件预览（DSH 0.3.0-rc.4）
+
+2026-12-23，用户确认员工工作台默认启用原生新版文件预览。DSH `ui-sidebar-documentpreview.newFilePreview` 的默认值为 `false`，员工 Cordis profile 通过公开配置固定为 `true`。代码正文与文件内查找由 DSH 渲染。公开设置插槽隐藏该开关，该字段由封存 profile 管理，Worker presentation 写入权限维持原范围。
+
+同次确认的员工工作台界面调整沿用 DSH 自动化管理器，推荐列表仅展示每日简报、每周回顾、主题和论文追踪、一周运动计划。正式账号入口通过公开标题栏和 `conversation.chat.aside` 插槽隐藏侧边会话面板。原生 `ui-session-panel` 插件及 `sessionPanelActivities` 服务继续供其他消费者使用。
+
 ## MET200：原生上下文覆盖与按需工具参数（2026-10-24）
 
 继续固定 DSH `0.2.1-rc.2`、官方 commit

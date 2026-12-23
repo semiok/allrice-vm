@@ -130,7 +130,7 @@ export function apply(ctx: Context) {
   );
   for (const [name, id] of [
     ['settings.general.item', 'language'],
-    ['settings.general.group.updates.item', 'current-version'],
+    ['settings.general.group', 'updates'],
   ] as const)
     ctx.slots.inject(name, () =>
       ctx.slots.register({ name, id, priority: -100 }, () => null),

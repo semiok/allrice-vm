@@ -111,15 +111,29 @@ function smokeArtifactProofSql(
   const delivery = office
     ? `(
     ${presented}
-    or (a.kind in ('document','file') and exists (
-      select 1 from allrice_run_events e
-      where e.run_id=r.id and e.organization_id=r.organization_id and e.workspace_id=r.workspace_id
-        and e.event_type='harness.native'
-        and e.payload @> jsonb_build_object('source','dsh-native-tool-operation-v1','kind','claim',
-          'tool','workspace.export.create','taskId',q.id,'turn',${turn},'loginSessionId',q.login_session_id,
-          'session',jsonb_build_object('nativeSessionId',q.native_session_id,'threadId',q.thread_id))
-        and a.request_id in ('d-entry-data:' || (e.payload->>'callKey'),
-          'd-entry-data:' || (e.payload->>'callKey') || ':delegated-sources')
+    or (a.kind in ('document','file') and r.id=q.id and exists (
+      select 1 from allrice_run_events w
+      join allrice_run_events d using (run_id,organization_id,workspace_id)
+      join allrice_run_events x using (run_id,organization_id,workspace_id)
+      where w.run_id=r.id and w.organization_id=r.organization_id and w.workspace_id=r.workspace_id
+        and w.event_type='harness.native' and d.event_type='harness.native'
+        and x.event_type='harness.native' and d.sequence<w.sequence and w.sequence<x.sequence
+        and w.payload @> jsonb_build_object('source','dsh-native-tool-operation-v1','kind','witness',
+          'tool','workspace.export.create','nativeSessionId',q.native_session_id,'turn',${turn})
+        and d.payload @> jsonb_build_object('source','dsh-native-execution-evidence-v1','kind','request',
+          'b',r.id::text,'turn',${turn})
+        and (d.payload->'contributingRequestIds') ? q.request_id
+        and d.payload->>'executionId'=w.payload->>'executionId'
+        and d.payload->>'nativeAttemptId'=w.payload->>'attemptId'
+        and d.payload->'nativeCursor'=w.payload->'cursor'
+        and d.payload->'managedTools'->'workspace.export.create'=jsonb_build_object(
+          'version',w.payload->>'toolVersion','schemaDigest',w.payload->>'toolSchemaDigest')
+        and x.payload @> jsonb_build_object('source','dsh-native-workspace-export-v1','state','pending',
+          'nativeSessionId',q.native_session_id,'runId',r.id::text,'witnessId',w.id::text)
+        and x.payload->>'attemptId'=w.payload->>'attemptId'
+        and x.payload->>'argumentsDigest'=w.payload->>'argumentsDigest'
+        and a.request_id in ('d-entry-data:' || (x.payload->>'callKey'),
+          'd-entry-data:' || (x.payload->>'callKey') || ':delegated-sources')
     ))
   )`
     : presented;

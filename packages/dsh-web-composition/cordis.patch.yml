@@ -105,6 +105,9 @@
 - id: ui-chat
   config:
     performanceUsage: compact
+- id: ui-sidebar-documentpreview
+  config:
+    newFilePreview: true
 # The installed employee profile publishes a single immutable release graph.
 - id: client-hmr
   disabled: true

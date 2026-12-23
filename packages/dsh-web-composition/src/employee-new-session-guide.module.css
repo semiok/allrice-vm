@@ -1185,6 +1185,19 @@
   }
 }
 
+.draftShell:not(.draftOverlay) > :is(.shell, .scroll) {
+  margin-block-end: calc(-1 * var(--ar-space-10));
+}
+
+.draftShell:not(.draftOverlay) > .draftDockSeat {
+  padding-block-start: var(--ar-space-10);
+  pointer-events: none;
+}
+
+.draftShell:not(.draftOverlay) > .draftDockSeat > .draftDock {
+  pointer-events: auto;
+}
+
 .draftDock {
   flex: none;
   margin-block-start: auto;

@@ -5184,6 +5184,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
           if (selectedScenario === 'cold-draft') {
             phase = 'cold-draft';
+            await page.addInitScript(() => {
+              localStorage.setItem('dsh.sessionPanel.pinned', 'true');
+            });
             const query = new URLSearchParams({
               workspaceId,
               employeeInstanceId,
@@ -5281,6 +5284,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               await page.getByText(/缓存命中\s+\d+%|\d+\s+tok\/s/).count(),
             ).toBe(0);
+            const size = page.viewportSize()!;
+            for (const width of [1440, 390]) {
+              await page.setViewportSize({ ...size, width });
+              expect(
+                await page
+                  .locator('html')
+                  .getAttribute('data-allrice-account-workbench'),
+              ).not.toBeNull();
+              for (const selector of [
+                '[data-session-panel-toggle]',
+                '[data-session-panel]',
+                '[data-session-panel-probe]',
+              ])
+                expect(
+                  await page.locator(selector).count(),
+                  `${width} ${selector}`,
+                ).toBe(0);
+            }
+            await page.setViewportSize(size);
             expect(selectErrors).toEqual([]);
             expect(errors).toEqual([]);
             return;
@@ -12476,10 +12498,59 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await openAutomations();
           await automationEmpty.waitFor();
           const coldAutomationMs = performance.now() - coldAutomationStart;
-          const recommendation = automationPanel
-            .getByTestId('schedule-recommendations')
-            .getByRole('button')
-            .first();
+          const recommendations = automationPanel.getByTestId(
+            'schedule-recommendations',
+          );
+          const buttons = recommendations.getByRole('button');
+          expect(
+            await buttons.evaluateAll((items) =>
+              items.map((item) => item.getAttribute('aria-label')),
+            ),
+          ).toEqual(['每日简报', '每周回顾', '主题和论文追踪', '一周运动计划']);
+          const hidden = await recommendations
+            .locator('li:not(:visible) > button')
+            .evaluateAll((items) =>
+              items.map((item) => {
+                (item as HTMLButtonElement).focus();
+                return {
+                  id: item.getAttribute('aria-describedby')?.split('-').at(-2),
+                  focusable: item === document.activeElement,
+                };
+              }),
+            );
+          expect(hidden).toEqual([
+            { id: 'issueScan', focusable: false },
+            { id: 'pluginCompat', focusable: false },
+            { id: 'branchCleanup', focusable: false },
+            { id: 'weather', focusable: false },
+          ]);
+          for (const width of [600, 601]) {
+            const grid = await recommendations.evaluate((section, width) => {
+              const original = section.style.inlineSize;
+              section.style.inlineSize = width + 'px';
+              try {
+                const list = section.querySelector('ul')!;
+                return {
+                  columns:
+                    getComputedStyle(list).gridTemplateColumns.split(' ')
+                      .length,
+                  borders: [...list.children]
+                    .filter((item) => item.getClientRects().length > 0)
+                    .map(
+                      (item) => getComputedStyle(item).borderBlockStartWidth,
+                    ),
+                };
+              } finally {
+                section.style.inlineSize = original;
+              }
+            }, width);
+            expect(grid, `recommendations at ${width}px`).toEqual(
+              width === 600
+                ? { columns: 1, borders: ['0px', '1px', '1px', '1px'] }
+                : { columns: 2, borders: ['0px', '0px', '1px', '1px'] },
+            );
+          }
+          const recommendation = buttons.first();
           const beforeRecommendation = explicitCreates.length;
           await recommendation.click();
           await employeePicker

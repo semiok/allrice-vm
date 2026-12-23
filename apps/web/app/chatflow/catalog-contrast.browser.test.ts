@@ -364,6 +364,10 @@ suite('muted words stay readable in both themes', { timeout: 60_000 }, () => {
           .toBe(name !== selected);
       }
     };
+    await readable(
+      '交付成果员工筛选',
+      page.getByRole('combobox', { name: '按员工筛选' }),
+    );
     await verifyFileTabs('全部');
     await page.getByRole('tab', { name: '员工交付', exact: true }).click();
     await verifyFileTabs('员工交付');

@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import type { Locator, Page, Route } from 'playwright-core';
 import { expect } from 'vitest';
 import { createBrowserArtifacts } from './browser-artifacts';
+import { compareSidebarPixels } from './sidebar-pixels';
 import { industryPackChangedEvent } from '../src/employee-science-pack-http';
 
 type GuidePaint = {
@@ -256,13 +257,57 @@ export async function verifyDraftComposerParity(
           await editor.fill(text);
           await expect.poll(() => editor.inputValue()).toBe(text);
           await page.mouse.move(0, 0);
+          const local = await read(draft, true);
           results.push({
             width,
             theme,
             state: index,
             stock: stock[index]!,
-            local: await read(draft, true),
+            local,
           });
+          if (index === 0) {
+            const { left, right, top } = local.cardBox;
+            const clip = {
+              x: Math.ceil(left),
+              y: Math.floor(top) - 40,
+              width: Math.floor(right) - Math.ceil(left),
+              height: 40,
+            };
+            const shadow = await page.screenshot({
+              clip,
+              animations: 'disabled',
+              ...(artifacts && {
+                path: join(artifacts, `draft-${width}-${theme}-shadow.png`),
+              }),
+            });
+            const frame = '[data-allrice-session-draft] form';
+            let painted = shadow;
+            if (theme === 'dark') {
+              // DSH's 3% black blur rounds to the surface color in dark mode.
+              // Increase contrast for this capture with the same shadow geometry.
+              const probe = local.card[3]!.replaceAll(
+                'rgba(0, 0, 0, 0.03)',
+                'rgba(255, 255, 255, 0.8)',
+              );
+              expect(probe).not.toBe(local.card[3]);
+              painted = await page.screenshot({
+                clip,
+                animations: 'disabled',
+                style: `${frame} { box-shadow: ${probe} !important; }`,
+              });
+            }
+            const flat = await page.screenshot({
+              clip,
+              animations: 'disabled',
+              style: `${frame} { box-shadow: none !important; }`,
+            });
+            const pixels = compareSidebarPixels(flat, painted);
+            expect(pixels.dimensionsMatch).toBe(true);
+            expect(
+              pixels.firstDifference?.y ?? clip.height,
+              `${width} ${theme} draft shadow above the border`,
+            ).toBeLessThan(clip.height - 1);
+          }
           if (artifacts && index < 2)
             await draft.screenshot({
               path: join(artifacts, `draft-${width}-${theme}-${index}.png`),
@@ -296,6 +341,16 @@ export async function verifyDraftComposerParity(
             menuBox!.x + menuBox!.width,
           );
           await back.click();
+          const mobile = page.viewportSize()!;
+          await page.setViewportSize({ width: 390, height: 360 });
+          try {
+            const lastCard = guide.locator('[data-guide-page]').last();
+            await lastCard.click();
+            await back.waitFor();
+            await back.click();
+          } finally {
+            await page.setViewportSize(mobile);
+          }
         }
         await options.openNative();
       }
@@ -330,6 +385,7 @@ export async function verifyDraftComposerParity(
           ).toBeLessThanOrEqual(0.5);
       };
       sameBox(local.cardBox, stock.cardBox, 'card');
+      expect(local.cardBox, label).toEqual(stock.cardBox);
       for (const key of ['card', 'groups'] as const)
         expect(local[key], label).toEqual(stock[key]);
       expect(stock.send.style[0], `${label} native accent`).toBe(

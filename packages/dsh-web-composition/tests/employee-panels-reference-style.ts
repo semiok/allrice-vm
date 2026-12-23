@@ -6,11 +6,20 @@ export const referenceDocumentSelector =
 
 export const approvedPanelToolbarLayout = `
   @scope (${referenceDocumentSelector}) {
-    .workbench_files_panel_toolbar { padding: 20px 20px 12px; }
+    .workbench_files_panel_toolbar {
+      flex: none;
+      align-items: stretch;
+      padding: 20px 20px 4px;
+      gap: 8px;
+    }
     .workbench_files_panel_toolbar .workbench_files_panel_scopePicker {
       height: 38px;
       border-radius: 9px;
       font: 400 13px / 18px var(--dsw-font-family);
+      background: var(--dsw-alias-bg-base);
+    }
+    .workbench_files_panel_toolbar .workbench_files_panel_scopePicker > select {
+      align-content: center;
     }
     .enterprise_materials_panel_tools {
       align-items: stretch;

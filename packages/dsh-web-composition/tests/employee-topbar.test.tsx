@@ -68,7 +68,27 @@ it('removes the preset label and keeps the employee panel actions', async () => 
     { name, id: 'agent-preset', order: -10 },
     () => '标准模式',
   );
-  await ctx.plugin(presentation);
+  const utilities = 'conversation.session.header.utilities';
+  ctx.slots.register(
+    { name: utilities, id: 'session-panel' },
+    () => 'native panel',
+  );
+  vi.stubGlobal('document', {
+    documentElement: {
+      hasAttribute: (name: string) => name === 'data-allrice-account-workbench',
+    },
+  });
+  try {
+    await ctx.plugin(presentation);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  const items = () => ctx.slots.entriesOfSlot(utilities);
+  expect(
+    items()
+      .find(({ options }) => options.id === 'session-panel')
+      ?.component(),
+  ).toBeNull();
   await ctx.plugin({ apply });
   await bindEmployeePanels(ctx, syntheticPanelsOwner().port);
   const entries = ctx.slots.entriesOfSlot(name);

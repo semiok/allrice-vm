@@ -930,6 +930,33 @@ suite('production settings owner in the installed rc.2 workbench', () => {
         for (const width of [1440, 390]) {
           await page.setViewportSize({ width, height: 900 });
           await settle(page);
+          const createGeometry = await createTask.evaluate((button) => {
+            const style = getComputedStyle(button);
+            const menu = button.parentElement?.querySelector<HTMLButtonElement>(
+              'button[aria-haspopup="menu"][aria-label=""]',
+            );
+            menu?.focus();
+            return {
+              radii: [
+                style.borderTopLeftRadius,
+                style.borderTopRightRadius,
+                style.borderBottomRightRadius,
+                style.borderBottomLeftRadius,
+              ],
+              height: button.getBoundingClientRect().height,
+              menu: menu
+                ? {
+                    display: getComputedStyle(menu).display,
+                    focused: menu === document.activeElement,
+                  }
+                : null,
+            };
+          });
+          expect(createGeometry).toEqual({
+            radii: ['12px', '12px', '12px', '12px'],
+            height: 32,
+            menu: { display: 'none', focused: false },
+          });
           await page.screenshot({
             path: join(
               target,
@@ -1086,8 +1113,97 @@ suite('production settings owner in the installed rc.2 workbench', () => {
       expect(await dialog.getByText('语言', { exact: true }).count()).toBe(0);
       expect(await dialog.getByText(/当前版本|0\.3\.0-rc\.4/).count()).toBe(0);
 
+      expect(
+        await dialog
+          .getByRole('heading', { name: '版本与更新', exact: true })
+          .count(),
+      ).toBe(0);
+      expect(
+        await dialog
+          .locator('section[aria-labelledby$="-updates"]:visible')
+          .count(),
+      ).toBe(0);
+      expect(
+        await dialog.getByText('启用新版文件预览', { exact: true }).count(),
+      ).toBe(0);
+
+      const originalPlatform = await page
+        .locator('html')
+        .getAttribute('data-platform');
+      const setPlatform = (platform: string | null) =>
+        page.locator('html').evaluate((html, value) => {
+          if (value === null) html.removeAttribute('data-platform');
+          else html.setAttribute('data-platform', value);
+        }, platform);
       for (const mode of ['light', 'dark'] as const) {
         await setTheme(mode);
+        await general.click();
+        try {
+          for (const platform of [null, 'darwin']) {
+            await setPlatform(platform);
+            for (const width of [390, 600, 767, 768, 1440]) {
+              await page.setViewportSize({ width, height: 900 });
+              await settle(page);
+              const layout = await dialog.evaluate((popup) => {
+                const title = popup.firstElementChild!;
+                const nav = popup.querySelector(':scope > nav > :only-child')!;
+                const close = popup.querySelector(
+                  ':scope > nav + div > button:last-child',
+                )!;
+                const options = popup.lastElementChild!;
+                const titleText = document.createRange();
+                titleText.selectNodeContents(title);
+                const edges = ({ left, right, top, bottom }: DOMRect) => ({
+                  left,
+                  right,
+                  top,
+                  bottom,
+                });
+                return {
+                  title: edges(titleText.getBoundingClientRect()),
+                  pill: edges(nav.getBoundingClientRect()),
+                  close: edges(close.getBoundingClientRect()),
+                  contentLeft:
+                    options.getBoundingClientRect().left +
+                    parseFloat(getComputedStyle(options).paddingLeft),
+                  areas: getComputedStyle(popup).gridTemplateAreas,
+                };
+              });
+              const where = `${platform ?? 'browser'} ${width}px ${mode}`;
+              if (width <= 767) {
+                expect(layout.areas, where).toBe(
+                  '"title header" "nav nav" "options options"',
+                );
+                expect(layout.title.bottom, where).toBeLessThanOrEqual(
+                  layout.pill.top,
+                );
+                expect(layout.close.bottom, where).toBeLessThanOrEqual(
+                  layout.pill.top,
+                );
+                expect(layout.title.left, where).toBe(layout.pill.left);
+                expect(layout.contentLeft, where).toBe(layout.pill.left);
+              } else {
+                expect(layout.areas, where).toBe(
+                  '"title nav header" "options options options"',
+                );
+                expect(layout.title.right, where).toBeLessThanOrEqual(
+                  layout.pill.left,
+                );
+                expect(layout.close.left, where).toBeGreaterThanOrEqual(
+                  layout.pill.right,
+                );
+                expect(layout.title.bottom, where).toBeGreaterThan(
+                  layout.pill.top,
+                );
+                expect(layout.close.top, where).toBeLessThan(
+                  layout.pill.bottom,
+                );
+              }
+            }
+          }
+        } finally {
+          await setPlatform(originalPlatform);
+        }
         for (const width of [1440, 390]) {
           await page.setViewportSize({ width, height: 900 });
           await general.click();

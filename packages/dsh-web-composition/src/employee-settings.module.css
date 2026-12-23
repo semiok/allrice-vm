@@ -163,16 +163,72 @@
     box-sizing: border-box;
     padding-inline: var(--settings-gutter);
   }
+
+  .workbenchAppearance
+    :global(
+      [data-shortcut-modal='settings'][role='dialog'][aria-modal='true']
+    ) {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-areas:
+      'title header'
+      'nav nav'
+      'options options';
+  }
+
+  .workbenchAppearance
+    :global(
+      [data-shortcut-modal='settings'][role='dialog'][aria-modal='true']
+        > :first-child
+    ) {
+    min-inline-size: 0;
+    padding: var(--ar-space-5) 0 0 var(--settings-gutter);
+  }
+
+  .workbenchAppearance
+    :global(
+      [data-shortcut-modal='settings'][role='dialog'][aria-modal='true']
+        > nav
+        + div
+    ) {
+    block-size: auto;
+    padding: var(--ar-space-5) var(--settings-gutter) 0 var(--ar-space-1);
+  }
+
+  .workbenchAppearance
+    :global(
+      [data-shortcut-modal='settings'][role='dialog'][aria-modal='true'] > nav
+    ) {
+    justify-self: stretch;
+    padding: var(--ar-space-3) var(--settings-gutter) var(--ar-space-4);
+  }
+
+  .workbenchAppearance
+    :global(
+      [data-shortcut-modal='settings'][role='dialog'][aria-modal='true']
+        > nav
+        > :only-child
+    ) {
+    box-sizing: border-box;
+    max-inline-size: 100%;
+    gap: var(--ar-space-1);
+    padding: var(--ar-space-1);
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .workbenchAppearance
+    :global(
+      [data-shortcut-modal='settings'][role='dialog'][aria-modal='true']
+        > :last-child
+    ) {
+    padding: 0 var(--settings-gutter) var(--settings-gutter);
+  }
 }
 
 @media (max-width: 600px) {
   .workbenchAppearance
     :global([role='presentation']:has(> [data-shortcut-modal='settings'])) {
     --settings-gutter: var(--ar-space-4);
-  }
-
-  .workbenchAppearance
-    :global([data-shortcut-modal='settings'] > :first-child) {
-    padding-inline-end: var(--ar-space-4);
   }
 }

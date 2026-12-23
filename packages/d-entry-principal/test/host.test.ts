@@ -1711,6 +1711,209 @@ describe('Host issuer, generated faces and real in-process Node carrier', () => 
     },
   );
 
+  it.each([
+    'unchanged',
+    'archived',
+    'ancestor archived',
+    'deleted',
+    'reparented',
+    'cancelled',
+  ] as const)(
+    'rechecks a new page refresh after reading follow disclosure (%s)',
+    async (transition) => {
+      const fixture = await setup(issue(), false);
+      const root = SessionId('root');
+      const child = SessionId('child');
+      const other = SessionId('other');
+      const target = transition === 'unchanged' ? root : child;
+      const scopeId = fixture.selected.scopeId;
+      await installFollowWorkspace(fixture, [root, child, other]);
+      fixture.host.provide('allriceAccountWorkspaceScope', {
+        permits: async () => true,
+      });
+      await fixture.host.plugin(PrincipalHost, {
+        ...fixture.config,
+        profile: [fixture.config.profile],
+      });
+      const observer = fixture.host.allricePrincipal.observeProfileGraph({
+        graph: () => ({ rev: 'fixture-refresh-during-disclosure' }),
+        onGraphChanged: () => () => {},
+      });
+      fixture.host.effect(() => observer.close);
+      await observer.ready;
+      const control = TYPERT_REMOTE.methods[
+        'allricePrincipal/openScope'
+      ].invoke(fixture.node.remote, {
+        issue: { ...fixture.selected, access: 'page' },
+      });
+      const controlFrames = control[Symbol.asyncIterator]();
+      expect(await controlFrames.next()).toMatchObject({
+        value: { type: 'opened' },
+      });
+
+      const disclosureEntered = deferred();
+      const allowDisclosure = deferred();
+      const refreshEntered = deferred();
+      const allowRefresh = deferred();
+      const history: DEntryModelDisclosure = {
+        sourceNativeSessionId: target,
+        proofs: [{ unconfirmed: true }],
+        records: [[1, 0]],
+      };
+      const readModelDisclosure = vi.fn(
+        async (source: string, frame: unknown) => {
+          expect(source).toBe(target);
+          expect(frame).toMatchObject({
+            type: 'snapshot',
+            header: { id: target },
+          });
+          disclosureEntered.resolve();
+          await allowDisclosure.promise;
+          return history;
+        },
+      );
+      fixture.host.provide('allriceAccountGuestReady', { readModelDisclosure });
+      const followId = randomUUID();
+      const follow = TYPERT_REMOTE.methods[
+        'allricePrincipal/streamScoped'
+      ].invoke(fixture.node.remote, {
+        call: {
+          kind: 'page',
+          scopeId,
+          endpoint: 'session/follow',
+          followId,
+          args: {
+            allriceFollowPublication: true,
+            request: {
+              address:
+                target === root
+                  ? { kind: 'session', sessionId: root }
+                  : {
+                      kind: 'subagent',
+                      childSessionId: child,
+                      parentSessionId: root,
+                      mode: 'one-shot',
+                    },
+            },
+          },
+        },
+      });
+      const frames = follow[Symbol.asyncIterator]();
+      const hold = vi.spyOn(
+        fixture.host.allricePrincipal,
+        'holdFollowPublication',
+      );
+      try {
+        const offer = await frames.next();
+        expect(offer).toMatchObject({
+          value: {
+            type: 'page-item',
+            value: { allriceFollowFrame: expect.any(String) },
+          },
+        });
+        const { allriceFollowFrame: frameId } = (
+          offer.value as { value: { allriceFollowFrame: string } }
+        ).value;
+        const claim = (signal?: AbortSignal) =>
+          TYPERT_REMOTE.methods['allricePrincipal/invokeScoped'].invoke(
+            fixture.node.remote,
+            {
+              call: {
+                kind: 'page',
+                scopeId,
+                endpoint: 'allrice/follow-publication',
+                args: { followId, frameId },
+              },
+            },
+            signal,
+          );
+        const cancel = new AbortController();
+        let settled = false;
+        const result = claim(cancel.signal).then(
+          (value) => {
+            settled = true;
+            return value;
+          },
+          (error: unknown) => {
+            settled = true;
+            return { ok: false as const, error };
+          },
+        );
+        await disclosureEntered.promise;
+        fixture.catalog.beforeList = async () => {
+          refreshEntered.resolve();
+          await allowRefresh.promise;
+        };
+        const activated = summary('another-session');
+        fixture.catalog.items.push(activated);
+        fixture.host.emit('api-session/added', activated);
+        await refreshEntered.promise;
+
+        allowDisclosure.resolve();
+        await nextTurn();
+        expect(settled).toBe(false);
+        expect(hold).not.toHaveBeenCalled();
+
+        switch (transition) {
+          case 'archived':
+            await fixture.host.workspaceRegistry.archiveSession(child);
+            break;
+          case 'ancestor archived':
+            await fixture.host.workspaceRegistry.archiveSession(root);
+            break;
+          case 'deleted':
+            fixture.catalog.items = fixture.catalog.items.filter(
+              ({ sessionId }) => sessionId !== child,
+            );
+            break;
+          case 'reparented':
+            fixture.catalog.items = fixture.catalog.items.map((row) =>
+              row.sessionId === child ? summary(child, other) : row,
+            );
+            break;
+          case 'cancelled':
+            cancel.abort();
+            break;
+        }
+        allowRefresh.resolve();
+        const delivered = await result;
+        expect(readModelDisclosure).toHaveBeenCalledTimes(1);
+        if (transition === 'unchanged') {
+          expect(delivered).toMatchObject({
+            ok: true,
+            value: {
+              value: { value: readModelDisclosure.mock.calls[0]![1], history },
+            },
+          });
+          expect(hold).toHaveBeenCalledTimes(1);
+          expect(await claim()).toMatchObject({ ok: false });
+          expect(readModelDisclosure).toHaveBeenCalledTimes(1);
+        } else {
+          expect(delivered).toMatchObject({ ok: false });
+          expect(delivered).not.toHaveProperty('value');
+          expect(hold).not.toHaveBeenCalled();
+          if (transition !== 'cancelled') {
+            expect(delivered).toMatchObject({
+              error: {
+                code: 'remote-access/denied',
+                details: { reason: 'session-changed' },
+              },
+            });
+            expect(await controlFrames.next()).toMatchObject({
+              value: { type: 'follow-revoked', followId },
+            });
+          }
+        }
+      } finally {
+        allowDisclosure.resolve();
+        allowRefresh.resolve();
+        follow.dispose();
+        control.dispose();
+        hold.mockRestore();
+      }
+    },
+  );
+
   it('retains a transient catalog read error and performs a fresh lookup for the next page request', async () => {
     const fixture = await setup();
     const scope = await opened(fixture);

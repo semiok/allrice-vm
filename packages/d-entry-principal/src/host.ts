@@ -1111,45 +1111,48 @@ class Scope implements Projection {
     let catalogWaitMs = 0;
     let failed = false;
     try {
+      const disclosureCursor = { ...publication.disclosureCursor };
+      let prepared: { history: JsonValue | undefined } | undefined;
       for (;;) {
         active.throwIfAborted();
         const refreshing = this.pendingPageRefresh;
         const pending = this.pendingPublicationRead(follow.chain);
-        if (!pending) break;
-        const queued = performance.now();
-        try {
-          await waitForRead(pending, active);
-        } finally {
-          if (pending === refreshing)
-            pageRefreshMs += performance.now() - queued;
-          else catalogWaitMs += performance.now() - queued;
+        if (pending) {
+          const queued = performance.now();
+          try {
+            await waitForRead(pending, active);
+          } finally {
+            if (pending === refreshing)
+              pageRefreshMs += performance.now() - queued;
+            else catalogWaitMs += performance.now() - queued;
+          }
+          continue;
         }
+        if (
+          !this.active ||
+          publication.offer !== offer ||
+          this.archivedFollow(follow.chain)
+        )
+          throw followDenied();
+        if (!prepared) {
+          prepared = {
+            history: await this.host.readModelDisclosure(
+              [...follow.chain.keys()][0]!,
+              offer.value,
+              active,
+              disclosureCursor,
+            ),
+          };
+          // A directory refresh may have started while disclosure was read.
+          continue;
+        }
+
+        const deadline = this.host.holdFollowPublication(follow.chain.keys());
+        publication.disclosureCursor = disclosureCursor;
+        publication.offer = undefined;
+        offer.resolve();
+        return { deadline, value: offer.value, history: prepared.history };
       }
-      if (
-        !this.active ||
-        publication.offer !== offer ||
-        this.archivedFollow(follow.chain)
-      )
-        throw followDenied();
-      const disclosureCursor = { ...publication.disclosureCursor };
-      const history = await this.host.readModelDisclosure(
-        [...follow.chain.keys()][0]!,
-        offer.value,
-        active,
-        disclosureCursor,
-      );
-      active.throwIfAborted();
-      if (
-        !this.active ||
-        publication.offer !== offer ||
-        this.archivedFollow(follow.chain)
-      )
-        throw followDenied();
-      const deadline = this.host.holdFollowPublication(follow.chain.keys());
-      publication.disclosureCursor = disclosureCursor;
-      publication.offer = undefined;
-      offer.resolve();
-      return { deadline, value: offer.value, history };
     } catch (error) {
       failed = true;
       throw error;

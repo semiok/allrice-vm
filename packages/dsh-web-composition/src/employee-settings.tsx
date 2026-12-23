@@ -235,7 +235,7 @@ export function apply(ctx: Context, options: EmployeeSettingsOptions = {}) {
   const renderLauncher = options.renderLauncher;
   const Hidden = () => null;
   const display = 'settings.general.group.display.item';
-  for (const id of ['permission', 'developer-tools'])
+  for (const id of ['permission', 'developer-tools', 'new-file-preview'])
     ctx.slots.inject(display, () =>
       ctx.slots.register({ name: display, id, priority: -100 }, Hidden),
     );
