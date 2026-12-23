@@ -123,7 +123,7 @@ export function createSidebarBrowserWorkerSocket() {
       const signal = controller.signal;
       let peer: WebSocket | undefined;
       let stopFrames: (() => void) | undefined;
-      let detach: (() => void) | undefined;
+      let detach: SidebarViewerConnection['detach'] | undefined;
       let unwatch: (() => void) | undefined;
       let suspended = false;
       let generation = 0;
@@ -131,7 +131,7 @@ export function createSidebarBrowserWorkerSocket() {
         if (signal.aborted) return;
         controller.abort();
         stopFrames?.();
-        detach?.();
+        if (detach) void track(detach());
         unwatch?.();
         sockets.delete(close);
         if (peer) peer.terminate();
@@ -267,7 +267,7 @@ export function createSidebarBrowserWorkerSocket() {
                 stop: close,
               });
               if (signal.aborted) {
-                viewer.detach();
+                await viewer.detach();
                 return;
               }
               connection = viewer;
@@ -319,12 +319,12 @@ export function createSidebarBrowserWorkerSocket() {
     close() {
       if (closing) return closing;
       for (const stop of sockets) stop();
-      return (closing = Promise.allSettled([...pending]).then(
-        () =>
-          new Promise<void>((resolve, reject) =>
-            wss.close((error) => (error ? reject(error) : resolve())),
-          ),
-      ));
+      return (closing = (async () => {
+        while (pending.size) await Promise.allSettled([...pending]);
+        await new Promise<void>((resolve, reject) =>
+          wss.close((error) => (error ? reject(error) : resolve())),
+        );
+      })());
     },
   };
 }

@@ -43,7 +43,8 @@ describe('sidebar browser viewer lifetime', () => {
     const pending = expect(
       connection.input({ type: 'composition', text: 'ni' }),
     ).rejects.toThrow('input ended');
-    connection.detach();
+    const finished = vi.fn();
+    const retiring = connection.detach().then(finished);
     expect(first.stop).toHaveBeenCalledOnce();
     const replacement = owner.attach(1, viewer());
     expect(driver.startScreencast).toHaveBeenCalledOnce();
@@ -53,7 +54,10 @@ describe('sidebar browser viewer lifetime', () => {
     await pending;
     await expect.poll(() => driver.clearInput.mock.calls.length).toBe(1);
     expect(driver.startScreencast).toHaveBeenCalledOnce();
+    expect(finished).not.toHaveBeenCalled();
     finishClear();
+    await retiring;
+    expect(finished).toHaveBeenCalledOnce();
     const current = await replacement;
     expect(driver.startScreencast).toHaveBeenCalledTimes(2);
     await expect(
@@ -62,7 +66,7 @@ describe('sidebar browser viewer lifetime', () => {
     await current.input({ type: 'text', text: 'fresh' });
     expect(driver.input).toHaveBeenCalledTimes(2);
     expect(failure).not.toHaveBeenCalled();
-    current.detach();
+    await current.detach();
   });
 
   it.each(['browser', 'caller'] as const)(
@@ -113,6 +117,6 @@ describe('sidebar browser viewer lifetime', () => {
     expect(abort).not.toHaveBeenCalled();
     await connection.input({ type: 'text', text: 'continued' });
     expect(driver.input).toHaveBeenCalledOnce();
-    connection.detach();
+    await connection.detach();
   });
 });

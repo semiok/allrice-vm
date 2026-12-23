@@ -3106,6 +3106,14 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               unlock.resolve();
               await hold;
             }
+            await db.begin(async (blocker) => {
+              await blocker`select t.id from allrice_managed_browser_tasks t
+                join allrice_browser_workspaces w on w.task_id=t.id
+                where w.id=${held!.workspaceId} for update of t`;
+              await expect(
+                recordRecoveredDEntryBrowserStops(proofs, db),
+              ).resolves.toEqual([free!.workspaceId]);
+            });
             await expect(
               recordRecoveredDEntryBrowserStops(proofs, db),
             ).resolves.toEqual(proofs.map(({ workspaceId }) => workspaceId));

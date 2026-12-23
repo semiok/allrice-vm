@@ -23,7 +23,7 @@ type Viewer = {
   stop(): void;
 };
 export type SidebarViewerConnection = {
-  detach(): void;
+  detach(): Promise<void>;
   input(event: SidebarBrowserInput): Promise<void>;
   control(request: SidebarBrowserControl): Promise<void>;
 };
@@ -177,11 +177,11 @@ export class SidebarBrowserOwner {
             this.abort(Error('BROWSER_INPUT_STATE_UNKNOWN'));
         });
     }
-    current?.stop();
     this.viewing = driver?.stopScreencast().catch(() => {
       if (!this.signal.aborted)
         this.abort(Error('BROWSER_SCREENCAST_STOP_FAILED'));
     });
+    current?.stop();
   }
 
   async attach(
@@ -204,11 +204,13 @@ export class SidebarBrowserOwner {
         throw Error('BROWSER_VIEW_UNAVAILABLE');
     } catch {
       if (this.viewer === viewer) this.disconnect();
+      await Promise.all([this.viewing, this.draining]);
       throw Error('BROWSER_VIEW_UNAVAILABLE');
     }
     return {
-      detach: () => {
+      detach: async () => {
         if (this.viewer === viewer) this.disconnect();
+        await Promise.all([this.viewing, this.draining]);
       },
       input: (event) => this.input(fence, viewer, event),
       control: (request) => this.control(viewer, request),

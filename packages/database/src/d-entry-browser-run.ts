@@ -1574,7 +1574,7 @@ export async function recordRecoveredDEntryBrowserStops(
             and o.snapshot->>'status' in ('dispatched','running','cancel_requested'),false)
         order by o.id for update of o skip locked
       ), owned as materialized (
-        select w.id,w.stopped_at from proof p
+        select w.id,w.task_id,w.stopped_at from proof p
         join allrice_browser_workspaces w on w.id=p."workspaceId" and w.worker_id=p."workerId"
           and w.organization_id=p."organizationId" and w.workspace_id=p."tenantWorkspaceId"
           and w.run_id=p."rootRunId"
@@ -1584,26 +1584,32 @@ export async function recordRecoveredDEntryBrowserStops(
           and w.execution_context->>'operationId'=p."operationId"::text
           and encode(sha256(convert_to(i.lease_token,'UTF8')),'hex')=p."leaseDigest"
         order by w.id for update of w skip locked
+      ), tasks as materialized (
+        select t.id from allrice_managed_browser_tasks t
+        where t.id=any(array(select task_id from owned where stopped_at is null))
+        order by t.id for update of t skip locked
       ), retired as (
         update allrice_browser_workspaces w set state='closed',desired_control='closed',
           observation=null,control_fence=control_fence+1,stopped_at=clock_timestamp()
-        where w.id=any(array(select id from owned where stopped_at is null))
-        returning w.task_id,w.owner_id
-      ), tasks as materialized (
-        select t.id from allrice_managed_browser_tasks t
-        where t.id=any(array(select task_id from retired)) and t.status in ('queued','running')
-        order by t.id for update of t nowait
+        where w.id=any(array(
+          select owned.id from owned join tasks on tasks.id=owned.task_id where owned.stopped_at is null
+        ))
+        returning w.id,w.task_id,w.owner_id
       ), settled as (
         update allrice_managed_browser_tasks t set status='canceled',completed_at=clock_timestamp()
-        where t.id=any(array(select id from tasks))
+        where t.id=any(array(select task_id from retired)) and t.status in ('queued','running')
         returning t.id
       ), wake as materialized (
         select pg_notify(${dEntryTaskWakeChannel},jsonb_build_object('personId',owner_id,'kind','settled')::text)
         from (select distinct owner_id from retired) affected
       )
-      select owned.id from owned
+      select accepted.id from (
+        select id from owned where stopped_at is not null
+        union all select id from retired
+      ) accepted
+      cross join (select count(*) from settled) released
       cross join (select count(*) from wake) notified
-      order by owned.id`;
+      order by accepted.id`;
   });
   return accepted.map(({ id }) => id);
 }
