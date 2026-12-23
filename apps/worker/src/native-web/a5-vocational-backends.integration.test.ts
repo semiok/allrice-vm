@@ -2833,6 +2833,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               const socket = connect(f.login.token, fence);
               let frame: Buffer | undefined;
               let currentMode: string | undefined;
+              let notice: string | undefined;
               let seq = 0;
               let acknowledged: { seq: number; failed?: boolean } | undefined;
               socket.on('message', (data, binary) => {
@@ -2842,6 +2843,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 }
                 const message = JSON.parse(data.toString());
                 if (message.kind === 'state') currentMode = message.view.mode;
+                if (message.kind === 'notice') notice = message.code;
                 if (message.kind === 'ack') acknowledged = message;
               });
               await once(socket, 'open');
@@ -2853,6 +2855,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               return {
                 socket,
                 frame: () => frame,
+                notice: () => notice,
                 async input(input: SidebarBrowserInput) {
                   socket.send(
                     JSON.stringify({ kind: 'input', seq: ++seq, input }),
@@ -3012,8 +3015,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             const agentViewer = await attach(safe.control_fence, 'agent');
             agentViewer.control('takeover');
             await expect
-              .poll(async () => (await workspace())?.state)
-              .toBe('human');
+              .poll(async () => ({
+                state: (await workspace())?.state,
+                controlNotice: agentViewer.notice(),
+              }))
+              .toEqual({ state: 'human', controlNotice: undefined });
             const secondHuman = await attach(safe.control_fence + 1, 'human');
             secondHuman.control('return');
             await expect
