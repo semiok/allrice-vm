@@ -2184,6 +2184,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             taskId: ordinary,
             queueState: 'succeeded',
             recoveryPending: false,
+            acceptanceCommitted: true,
             fenceMatched: true,
           };
           expect(rootReceipts(terminalContexts)).toHaveLength(3);
@@ -2206,6 +2207,17 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
               }),
             ]),
           );
+          await db`update allrice_d_entry_task_queue set native_receipt_id=null where id=${ordinary}`;
+          expect(rootReceipts(await readContexts())).toContainEqual(
+            expect.objectContaining({
+              ...terminalQueueFact,
+              acceptanceCommitted: false,
+            }),
+          );
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+          await db`update allrice_d_entry_task_queue set native_receipt_id=${deliveredOnly.id} where id=${ordinary}`;
           await db`update allrice_d_entry_task_queue set state='uncertain',
             claim_id=${attemptId},claim_instance_id=${instanceId},claim_epoch=1,claim_generation=${hostGeneration}
             where id=${ordinary}`;
@@ -2452,6 +2464,13 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
               `native_history_receipt ${vmId}/${member.nativeSessionId}`,
             );
+            await db`update allrice_d_entry_task_queue set input=input || '{"teamReturnToLead":true}'
+              where id=${memberTask}`;
+            await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+              `native_history_receipt ${vmId}/${member.nativeSessionId}`,
+            );
+            await db`update allrice_d_entry_task_queue set input=input - 'teamReturnToLead'
+              where id=${memberTask}`;
 
             const returnRequest = dEntryTeamReturnRequestId(ordinary);
             const report =
@@ -2624,6 +2643,12 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
             2,
           );
+          await db`update allrice_d_entry_task_queue set native_operation='resume',native_receipt_id=null where id=${ordinary}`;
+          expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
+            2,
+          );
+          await db`update allrice_d_entry_task_queue set native_operation='dispatch',native_receipt_id=${originalConflict.id}
+            where id=${ordinary}`;
           const predecessor = randomUUID();
           await db`insert into allrice_d_entry_account_execution_fences
             (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor,
@@ -2636,6 +2661,16 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
               (await inspect(nativeRootDigest(child))).dEntry.verified,
             ).toBe(2);
           }
+          const unrelatedGeneration = randomUUID();
+          await db`insert into allrice_d_entry_account_execution_fences
+            (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
+            values (${f.user},${f.org},${ordinary},${unrelatedGeneration},${vmId},${root.nativeSessionId},'finished',
+              ${originalConflict.id},${conflictCursor})`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_principal',
+          );
+          await db`delete from allrice_d_entry_account_execution_fences
+            where execution_id=${ordinary} and generation=${unrelatedGeneration}`;
           const missingSuccessor = randomUUID();
           await db`update allrice_d_entry_account_execution_fences
             set recovery_generation=${missingSuccessor},superseded_by=${missingSuccessor}

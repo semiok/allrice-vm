@@ -189,6 +189,7 @@ export async function inspectDEntryNativeSessions(
     )
     select exists (select 1 from acceptance) as matched,
       exists (select 1 from scoped join lineage using (generation) where message_id is not null) as has_message,
+      (select array_agg(generation order by generation) from closed) as closed_generations,
       exists (select 1 from scoped f where f.stage<>'finished'
         and not exists (select 1 from closed where generation=f.generation)) as recovery_pending
   ) fence on true`;
@@ -216,11 +217,10 @@ export async function inspectDEntryNativeSessions(
       group by person_id,organization_id,vm_id,native_session_id,message_id
     )`
     : tx``;
-  // The automatic team return reads a successful member's native result
-  // until the lead dismisses it or a scoped return row stores the report.
+  // Only another employee's result can feed the lead's automatic return.
+  // It still uses native history until dismissal or a stored return report.
   const pendingTeamReturn = tx`(
     q.source='delegation' and q.state='succeeded' and q.input ? 'teamReturnAuthorization'
-    and q.input->>'teamReturnToLead' is distinct from 'true'
     and not exists (
       select 1 from allrice_d_entry_task_queue lead
       where lead.id=case when pg_input_is_valid(q.input#>>'{delegation,runId}','uuid')
@@ -228,8 +228,8 @@ export async function inspectDEntryNativeSessions(
         and lead.source='prompt' and lead.person_id=q.person_id
         and lead.organization_id=q.organization_id and lead.vm_id=q.vm_id
         and lead.native_session_id=q.input#>>'{delegation,nativeSessionId}'
-        and lead.employee_instance_id<>q.employee_instance_id and lead.login_session_id=q.login_session_id
-        and (lead.state='cancelled' or (
+        and lead.login_session_id=q.login_session_id
+        and (lead.employee_instance_id=q.employee_instance_id or lead.state='cancelled' or (
           lead.state in ('succeeded','failed') and (
             lead.input->>'teamReturnDismissed'='true' or exists (
               select 1 from allrice_d_entry_task_queue returned
@@ -269,6 +269,8 @@ export async function inspectDEntryNativeSessions(
           'id',${queueMessage},'cursor',${queueCursor},
           'owner',${queueOwner},
           'queueState',q.state,'recoveryPending',${recoveryPending},
+          'acceptanceCommitted',${hasExecutionFences ? nativePromptAccepted(tx) : tx`false`},
+          'closedFenceGenerations',${hasExecutionFences ? tx`fence.closed_generations` : tx`null`},
           'source',q.source,'requestId',q.request_id,
           'nativeRequestId',case when q.source='prompt' and not (q.input ? 'steeredInto')
             then q.input->>'requeuedPromptRequestId' end,

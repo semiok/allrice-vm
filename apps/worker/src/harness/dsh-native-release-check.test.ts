@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { GoalId } from '@deepseek-ai/dsh-goal';
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm';
 import {
   SessionLogOffset,
   SessionSeq,
@@ -42,6 +42,7 @@ function requeuedPrompt() {
     content: [{ type: 'text', text: 'Transferred steer' }],
   });
   const taskId = randomUUID();
+  const hostGeneration = randomUUID();
   const queue = {
     kind: 'queue',
     owner,
@@ -59,6 +60,8 @@ function requeuedPrompt() {
     taskId,
     queueState: 'uncertain',
     recoveryPending: true,
+    acceptanceCommitted: true,
+    closedFenceGenerations: [hostGeneration],
   };
   const fence = {
     kind: 'fence',
@@ -66,7 +69,7 @@ function requeuedPrompt() {
     id: message.id,
     cursor: 1,
     executionId: taskId,
-    hostGeneration: randomUUID(),
+    hostGeneration,
   };
   const session = {
     ...owner,
@@ -75,7 +78,7 @@ function requeuedPrompt() {
     parentNativeSessionId: null,
     receipts: [queue, fence],
   };
-  function journal(adopted: typeof message): SessionEvent[] {
+  function journal(adopted: UserMessage): SessionEvent[] {
     return [
       {
         type: 'agent/inbox/spliced',
@@ -195,22 +198,30 @@ it.each(['succeeded', 'failed'])(
   },
 );
 
-it('rejects two ordinary tasks claiming the same native acceptance', () => {
-  const { session, queue, journal, message } = requeuedPrompt();
-  const terminal = {
-    ...queue,
-    queueState: 'succeeded',
-    recoveryPending: false,
-  };
-  const other = { ...terminal, taskId: randomUUID(), requestId: randomUUID() };
-  expect(() =>
-    checkNativeReceipts(
-      { ...session, receipts: [terminal, other] },
-      journal(message),
-      SessionLogOffset(0),
-    ),
-  ).toThrow('native_history_receipt_conflict');
-});
+it.each(['prompt', 'schedule'])(
+  'rejects a second %s task claiming a native prompt acceptance',
+  (source) => {
+    const { session, queue, journal, message } = requeuedPrompt();
+    const terminal = {
+      ...queue,
+      queueState: 'succeeded',
+      recoveryPending: false,
+    };
+    const other = {
+      ...terminal,
+      source,
+      taskId: randomUUID(),
+      requestId: randomUUID(),
+    };
+    expect(() =>
+      checkNativeReceipts(
+        { ...session, receipts: [terminal, other] },
+        journal(message),
+        SessionLogOffset(0),
+      ),
+    ).toThrow('native_history_receipt_conflict');
+  },
+);
 
 it.each([
   'queued',
@@ -254,6 +265,28 @@ it.each([true, null, undefined])(
   },
 );
 
+it('requires the original native proof when PG has no committed acceptance', () => {
+  const { session, queue, fence, journal, message, altered } = requeuedPrompt();
+  const incomplete = {
+    ...session,
+    receipts: [
+      {
+        ...queue,
+        queueState: 'succeeded',
+        recoveryPending: false,
+        acceptanceCommitted: false,
+      },
+      fence,
+    ],
+  };
+  expect(() =>
+    checkNativeReceipts(incomplete, journal(message), SessionLogOffset(0)),
+  ).not.toThrow();
+  expect(() =>
+    checkNativeReceipts(incomplete, journal(altered), SessionLogOffset(0)),
+  ).toThrow('native_history_principal');
+});
+
 it('checks a completed steer against PG and keeps its native proof while the target can recover', () => {
   const { session, queue, journal, message } = requeuedPrompt();
   const target = { ...queue, queueState: 'succeeded', recoveryPending: false };
@@ -272,6 +305,7 @@ it('checks a completed steer against PG and keeps its native proof while the tar
     cursor,
     queueState: 'succeeded',
     recoveryPending: false,
+    acceptanceCommitted: true,
     targetMessageId: message.id,
     steeredInto: { taskId: target.taskId, messageId: id, cursor },
     admittedSteers: [

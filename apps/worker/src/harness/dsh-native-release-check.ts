@@ -131,6 +131,8 @@ const queueRecoveryFacts = {
   taskId: z.uuid(),
   queueState: z.string().optional(),
   recoveryPending: z.boolean().nullish(),
+  acceptanceCommitted: z.boolean().optional(),
+  closedFenceGenerations: z.array(z.uuid()).nullish(),
 };
 const receiptSchema = z.discriminatedUnion('kind', [
   z.object({
@@ -177,7 +179,6 @@ const receiptSchema = z.discriminatedUnion('kind', [
     round: DEntryGoalRoundReceiptSchema,
   }),
 ]);
-type NativeReceipt = z.infer<typeof receiptSchema>;
 
 export function checkNativeReceipts(
   session: Pick<
@@ -214,25 +215,34 @@ export function checkNativeReceipts(
   const goals = new Map<string, number>();
   const terminalTasks = new Map<
     string,
-    Extract<NativeReceipt, { kind: 'queue' | 'steer' }>
+    {
+      kind: 'queue' | 'steer';
+      id: string;
+      cursor: number;
+      closedGenerations: ReadonlySet<string>;
+    }
   >();
   const acceptanceOwners = new Map<string, string>();
   const own = events.slice(inheritedEventCount);
   for (const fact of parsed.data) {
     if (fact.kind !== 'goal') {
       if (fact.kind === 'fence') continue;
-      if (fact.kind === 'steer' || fact.source !== 'schedule') {
-        const taskId = acceptanceOwners.get(fact.id);
-        if (taskId !== undefined && taskId !== fact.taskId)
-          throw Error('native_history_receipt_conflict');
-        acceptanceOwners.set(fact.id, fact.taskId);
-      }
+      const taskId = acceptanceOwners.get(fact.id);
+      if (taskId !== undefined && taskId !== fact.taskId)
+        throw Error('native_history_receipt_conflict');
+      acceptanceOwners.set(fact.id, fact.taskId);
       if (
         fact.recoveryPending === false &&
+        fact.acceptanceCommitted === true &&
         DEntryTaskTerminalOutcomeSchema.safeParse(fact.queueState).success &&
         (fact.kind === 'steer' || fact.checkpointSource === null)
       )
-        terminalTasks.set(fact.taskId, fact);
+        terminalTasks.set(fact.taskId, {
+          kind: fact.kind,
+          id: fact.id,
+          cursor: fact.cursor,
+          closedGenerations: new Set(fact.closedFenceGenerations),
+        });
       continue;
     }
     const { scope, messageId, cursor, nativeTurn, nativeTurnStartSequence } =
@@ -320,6 +330,7 @@ export function checkNativeReceipts(
       (fact.kind === 'queue' ||
         (fact.kind === 'fence' &&
           terminal.kind === 'queue' &&
+          terminal.closedGenerations.has(fact.hostGeneration) &&
           terminal.id === fact.id &&
           terminal.cursor <= fact.cursor) ||
         (steerTarget && terminalTasks.get(steerTarget)?.kind === 'queue'))
