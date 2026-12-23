@@ -427,7 +427,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ): GatewayProvider {
         return {
           ...upstream,
-          stream(call, input, active, onError) {
+          stream(call, input, active, onError, references, onEffort) {
             const prepared = createDshGatewayProvider(
               {
                 async prepareCall(config) {
@@ -454,7 +454,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               undefined,
               async () => modelInfo(model),
             );
-            return prepared.stream(call, input, active, onError);
+            return prepared.stream(
+              call,
+              input,
+              active,
+              onError,
+              references,
+              onEffort,
+            );
           },
         };
       }
@@ -766,6 +773,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           preset,
         });
       });
+      const unsaved = await resolveAccountModelRoute(
+        root,
+        option,
+        selected,
+        false,
+        db,
+      );
+      expect(unsaved).toEqual({
+        selected,
+        connectionId,
+        pickerRevision: null,
+      });
       const modelSelection = await saveDEntryAccountModelSelection(
         context,
         host,
@@ -900,15 +919,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ) {
             expect(call.accountModelSelection).toEqual({
               ...option,
-              ...(call.native.attemptKind === 'assistant' && {
-                pickerRevision: modelSelection.revision,
-              }),
+              pickerRevision: modelSelection.revision,
             });
             if (call.native.attemptKind === 'assistant')
               expect(effort).toBe(selected.reasoningEffort);
             return withDEntryAccountModelPoolDispatch(
               root,
-              { ...option, model },
+              { ...call.accountModelSelection!, model },
               active,
               (tx) =>
                 withDEntryAccountFirstModelDispatch(
@@ -946,9 +963,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               employeeInstanceId: employee.id,
             });
             const maintenance = call.native.attemptKind === 'compaction';
-            expect(input.reasoningEffort).toBe(
-              maintenance ? 'low' : selected.reasoningEffort,
-            );
+            expect(input.reasoningEffort).toBe(selected.reasoningEffort);
             const wire = await fetch(upstream, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
@@ -2116,6 +2131,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(compactions[0]).toMatchObject({
         execution: { runId: armed!.id },
         native: { attemptKind: 'compaction', sessionId: id },
+        accountModelSelection: {
+          connectionId,
+          pickerRevision: modelSelection.revision,
+          reasoningEffort: 'high',
+        },
       });
       const trace = await readControl(
         'fixture-subagent-turn',
@@ -2234,6 +2254,37 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           signal,
         ),
       ).toBeNull();
+
+      // Hold the admitted compaction between route selection and the wire
+      // guard while a new picker write commits the same tuple at a new revision.
+      const admitted = compactions[0]!.accountModelSelection!;
+      const dispatch = deferred<void>();
+      const send = vi.fn(async () => {});
+      const wire = dispatch.promise.then(() =>
+        withDEntryAccountModelPoolDispatch(
+          root,
+          { ...admitted, model },
+          signal,
+          send,
+        ),
+      );
+      try {
+        const next = await saveDEntryAccountModelSelection(
+          context,
+          host,
+          root,
+          connectionId,
+          selected,
+          signal,
+        );
+        expect(next.revision).toBe(modelSelection.revision + 1);
+      } finally {
+        dispatch.resolve();
+        await expect(wire).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+      }
+      expect(send).not.toHaveBeenCalled();
     } finally {
       try {
         for (const close of cleanup.reverse()) await close();

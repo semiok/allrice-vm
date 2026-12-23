@@ -29,6 +29,16 @@ exports.apply = function apply(ctx) {
       'data-allrice-account-workbench',
     )
   ) {
+    ctx.slots.inject(utilities, () =>
+      ctx.slots.register(
+        { name: utilities, id: 'session-panel', priority: -100 },
+        Hidden,
+      ),
+    );
+    const aside = 'conversation.chat.aside';
+    ctx.slots.inject(aside, () =>
+      ctx.slots.register({ name: aside, priority: -100 }, Hidden),
+    );
     const section = 'conversation.session.panel.section';
     ctx.slots.inject(section, () =>
       ctx.slots.register(

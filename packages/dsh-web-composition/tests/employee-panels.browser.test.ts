@@ -12,6 +12,7 @@ import {
   chromium,
   type Browser,
   type BrowserContext,
+  type Locator,
   type Page,
   type Route,
 } from 'playwright-core';
@@ -885,6 +886,42 @@ suite('installed native employee panels with synthetic business owner', () => {
     expect(
       await entries.getByRole('button', { name: '能力', exact: true }).count(),
     ).toBe(0);
+  });
+
+  it('keeps both header actions usable when account Workbench hides the session panel', async () => {
+    await page.addInitScript(() => {
+      const mark = () => {
+        if (!document.documentElement) return false;
+        document.documentElement.setAttribute(
+          'data-allrice-account-workbench',
+          '',
+        );
+        localStorage.setItem('dsh.sessionPanel.pinned', 'true');
+        return true;
+      };
+      if (!mark()) {
+        const observer = new MutationObserver(() => {
+          if (mark()) observer.disconnect();
+        });
+        observer.observe(document, { childList: true });
+      }
+    });
+    await page.reload();
+    await advanceNativePanelsEntry(page);
+    await page.waitForFunction(
+      () => window.__allricePanelsIntegration?.evidence().nativeInputReady,
+    );
+    expect(
+      await page
+        .locator(
+          '[data-session-panel-toggle], [data-session-panel], [data-session-panel-probe]',
+        )
+        .count(),
+    ).toBe(0);
+    for (const kind of kinds) {
+      await open(kind);
+      expect(await body(page, kind).isVisible()).toBe(true);
+    }
   });
 
   it.each([390, 767])(
@@ -2425,6 +2462,36 @@ suite('installed native employee panels with synthetic business owner', () => {
     await open('files');
     const filesSection = body(page, 'files');
     await filesSection.waitFor({ state: 'visible' });
+    const toolbarRows = (section: Locator) =>
+      section.evaluate((panel) => {
+        const frame = panel.getBoundingClientRect();
+        const search = panel.querySelector('[data-search-field]')!;
+        const row = search.parentElement!;
+        const first = row.firstElementChild!.getBoundingClientRect();
+        const last = row.lastElementChild!.getBoundingClientRect();
+        const tabs = panel
+          .querySelector('[role="tablist"]')!
+          .getBoundingClientRect();
+        return {
+          first: {
+            top: first.top - frame.top,
+            left: first.left - frame.left,
+            height: first.height,
+          },
+          right: frame.right - last.right,
+          tabs: {
+            top: tabs.top - frame.top,
+            left: tabs.left - frame.left,
+            right: frame.right - tabs.right,
+          },
+        };
+      });
+    const filesRows = await toolbarRows(filesSection);
+    expect(filesRows).toEqual({
+      first: { top: 20, left: 20, height: 38 },
+      right: 20,
+      tabs: { top: 62, left: 20, right: 20 },
+    });
     await filesSection.locator('xpath=..').evaluate((node) => {
       node.setAttribute('data-keep-alive-probe', 'files-s0');
     });
@@ -2454,6 +2521,7 @@ suite('installed native employee panels with synthetic business owner', () => {
     await open('materials');
     const materialsSection = body(page, 'materials');
     await materialsSection.waitFor({ state: 'visible' });
+    expect(await toolbarRows(materialsSection)).toEqual(filesRows);
     await materialsSection.locator('xpath=..').evaluate((node) => {
       node.setAttribute('data-keep-alive-probe', 'materials-s0');
     });
@@ -2483,6 +2551,7 @@ suite('installed native employee panels with synthetic business owner', () => {
     expect(
       await hiddenFiles.evaluate((node) => node.hasAttribute('hidden')),
     ).toBe(false);
+    expect(await toolbarRows(filesSection)).toEqual(filesRows);
     await expect
       .poll(() => scrollList.evaluate((node) => node.scrollTop))
       .toBe(savedScrollTop);

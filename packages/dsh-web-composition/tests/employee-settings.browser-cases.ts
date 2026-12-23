@@ -66,6 +66,21 @@ export function employeeSettingsBrowserCases(
           await page.getByRole('switch', { name, exact: true }).count(),
         ).toBe(0);
       expect((await harness.ownerEvidence()).notificationCalls).toBe(0);
+
+      const dialog = page.getByRole('dialog', { name: '设置', exact: true });
+      expect(
+        await dialog
+          .getByRole('heading', { name: '版本与更新', exact: true })
+          .count(),
+      ).toBe(0);
+      expect(
+        await dialog
+          .locator('section[aria-labelledby$="-updates"]:visible')
+          .count(),
+      ).toBe(0);
+      expect(
+        await dialog.getByText('启用新版文件预览', { exact: true }).count(),
+      ).toBe(0);
       expect(await page.getByText('设计预览', { exact: false }).count()).toBe(
         0,
       );

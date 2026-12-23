@@ -219,6 +219,32 @@ suite('installed AllRice native Web composition', () => {
       expect(
         await page.getByText('56.30 元', { exact: true }).isVisible(),
       ).toBe(true);
+      const openWith = page.getByRole('button', {
+        name: '打开方式',
+        exact: true,
+      });
+      await openWith.click();
+      await page.getByRole('menuitem', { name: '代码', exact: true }).click();
+      const code = page.getByRole('textbox', { name: '代码', exact: true });
+      await code.waitFor();
+      expect(await code.getAttribute('aria-readonly')).toBe('true');
+      expect(await code.innerText()).toContain('# 原生文档保留验证');
+      await page
+        .getByRole('button', { name: '在文件中查找', exact: true })
+        .click();
+      const find = page.getByRole('textbox', { name: '查找', exact: true });
+      await find.fill('56.30 元');
+      await find.press('Enter');
+      await code.locator('.cm-searchMatch', { hasText: '56.30 元' }).waitFor();
+      await openWith.click();
+      await page
+        .getByRole('menuitem', { name: 'Markdown', exact: true })
+        .click();
+      await code.waitFor({ state: 'hidden' });
+      await page.getByText('原生文档保留验证', { exact: true }).waitFor();
+      expect(
+        await page.getByText('56.30 元', { exact: true }).isVisible(),
+      ).toBe(true);
       await page.reload();
       await page.waitForFunction(() => !!window.__allriceCompositionTest);
       await page.evaluate(

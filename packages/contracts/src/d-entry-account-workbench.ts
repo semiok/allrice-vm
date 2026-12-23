@@ -14,6 +14,7 @@ import { ImageMediaTypeSchema } from './storage.ts';
 import { DEntryAccountWorkbenchRootSchema } from './d-entry-employee-session.ts';
 import {
   DEntryDraftModelSchema,
+  DEntryDraftSkillsSchema,
   DEntryTaskQueueStateSchema,
   DEntryTaskSteerRequestSchema,
 } from './d-entry-task-queue.ts';
@@ -397,6 +398,7 @@ export const accountRpcSchema = z
     teamThreadId: UuidSchema.optional(),
     promptReceipt: z.strictObject({ taskId: UuidSchema.optional() }).optional(),
     draftModel: DEntryDraftModelSchema.optional(),
+    draftSkills: DEntryDraftSkillsSchema.optional(),
     envelope: z.string().max(accountPromptMaxEnvelopeBytes),
   })
   .refine(
@@ -404,8 +406,8 @@ export const accountRpcSchema = z
       promptReceipt === undefined || endpoint === 'session/prompt',
   )
   .refine(
-    ({ endpoint, promptReceipt, draftModel }) =>
-      draftModel === undefined ||
+    ({ endpoint, promptReceipt, draftModel, draftSkills }) =>
+      (draftModel === undefined && draftSkills === undefined) ||
       (endpoint === 'session/prompt' && !promptReceipt),
   )
   .refine(

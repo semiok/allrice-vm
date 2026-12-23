@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DEntryAccountHostKey,
   DEntryDraftModel,
+  DEntryDraftSkill,
   DEntryEmployeeSessionBinding,
   DEntryTaskEnqueue,
   DEntryTaskSteer,
@@ -888,6 +889,7 @@ export function createAccountTaskRuntime(input: {
         lookup?: { taskId?: string };
         deadline?: number;
         draftModel?: DEntryDraftModel;
+        draftSkills?: readonly DEntryDraftSkill[];
       },
     ) {
       using activeLink = createLinkedAbortSignal([signal, lifetime]);
@@ -935,8 +937,11 @@ export function createAccountTaskRuntime(input: {
             undefined,
             {
               guardFirstPrompt: true,
-              ...(options?.draftModel && {
-                draft: { model: options.draftModel },
+              ...((options?.draftModel || options?.draftSkills) && {
+                draft: {
+                  model: options.draftModel,
+                  skills: options.draftSkills,
+                },
               }),
             },
           );

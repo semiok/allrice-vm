@@ -13,7 +13,16 @@ import styles from './workbench.module.css';
 
 export interface ButtonProps extends ComponentPropsWithRef<typeof BaseButton> {
   variant?: 'outline' | 'ghost' | 'installed' | 'default';
-  size?: 'md' | 'sm' | 'xs' | 'field' | 'inline' | 'tile' | 'compact';
+  size?:
+    | 'md'
+    | 'sm'
+    | 'xs'
+    | 'field'
+    | 'inline'
+    | 'tile'
+    | 'compact'
+    | 'menu-trigger'
+    | 'menu-item';
   tone?: 'neutral' | 'danger' | 'success';
   loading?: boolean;
   startIcon?: ReactNode;

@@ -130,7 +130,11 @@ it.each([false, true])(
     expect(ids).toContain('@deepseek-ai/dsh-client-file-upload');
     expect(ids).toContain('@deepseek-ai/dsh-client-ui-sidebar-files');
     expect(ids).toContain('@deepseek-ai/dsh-client-ui-sidebar-terminal');
-    expect(ids).toContain('@deepseek-ai/dsh-client-ui-sidebar-documentpreview');
+    const previewId = '@deepseek-ai/dsh-client-ui-sidebar-documentpreview';
+    expect(ids).toContain(previewId);
+    expect(
+      profile.graph.entries.find(({ id }) => id === previewId)?.config,
+    ).toMatchObject({ newFilePreview: true });
     expect(ids).not.toContain(
       '@deepseek-ai/dsh-client-ui-settings-session-log',
     );
@@ -151,16 +155,17 @@ it.each([false, true])(
     );
     try {
       const page = await native.run(signal);
-      const change = (ns: string) =>
+      const change = (
+        ns: string,
+        path = 'preference',
+        value: string | boolean = 'light',
+      ) =>
         page.invokePage(
           {
             kind: 'page',
             scopeId,
             endpoint: 'settings/mutate',
-            args: {
-              ns,
-              ops: [{ op: 'set', path: ['preference'], value: 'light' }],
-            },
+            args: { ns, ops: [{ op: 'set', path: [path], value }] },
           },
           signal,
         );
@@ -169,6 +174,10 @@ it.each([false, true])(
       });
       await profile.assertCurrent(signal);
       await expect(change('agent-preset-registry')).rejects.toThrow();
+      await expect(
+        change('ui-sidebar-documentpreview', 'newFilePreview', false),
+      ).rejects.toThrow();
+      await profile.assertCurrent(signal);
     } finally {
       await native.close();
     }
@@ -652,6 +661,13 @@ it(
     );
     const ids = native.entries.map(({ id }) => id);
     const sealedIds = expected.entries.map(({ id }) => id);
+    for (const graph of [expected, native])
+      expect(
+        graph.entries.find(
+          ({ id }) =>
+            id === '@deepseek-ai/dsh-client-ui-sidebar-documentpreview',
+        )?.config,
+      ).toMatchObject({ newFilePreview: true });
     const pickerIds = (entries: string[]) =>
       entries.filter((id) =>
         id.startsWith('@deepseek-ai/dsh-client-ui-directory-picker-'),

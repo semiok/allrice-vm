@@ -59,6 +59,7 @@ import {
   createEmployeeInstance,
   ensureDEntryNativeRoot,
   getVocationalSkillPanelCatalog,
+  getDraftInvocableSkillCatalog,
   pinDEntryEmployeeSession,
   readDEntryAccountDirectory,
   readDEntryEmployeeDirectory,
@@ -649,7 +650,9 @@ suite(
     }
 
     it('bounds the vocational catalog snapshot with 0, 1, 8 and 50 other employees and bindings', async () => {
-      const { context, selection, versionId } = await person();
+      const fixture = await person();
+      await release(fixture);
+      const { context, selection, versionId } = fixture;
       const {
         organizationId,
         actor: { id: ownerId },
@@ -662,6 +665,7 @@ suite(
       const closeCutover = await openVocationalCutover();
       try {
         let previous = 0;
+        let invocableBudget: number | undefined;
         let collisionName = '';
         for (const size of [0, 1, 8, 50]) {
           const added = siblings.slice(previous, size);
@@ -779,6 +783,35 @@ suite(
               .enabledEmployeeIds.slice()
               .sort(),
           ).toEqual([anchor, ...siblings.slice(0, size)].sort());
+          const invocableQueries: string[] = [];
+          const invocableConnections = new Set<number>();
+          f.db.options.debug = (connection, sql) => {
+            invocableConnections.add(connection);
+            invocableQueries.push(sql);
+          };
+          const invocable = await getDraftInvocableSkillCatalog(
+            context,
+            anchor,
+            signal,
+          ).finally(() => {
+            f.db.options.debug = debug;
+          });
+          invocableBudget ??= invocableQueries.length;
+          expect(invocableQueries.length).toBe(invocableBudget);
+          expect(invocableConnections.size).toBe(1);
+          expect(
+            invocable.find(({ name }) => name === collisionName),
+          ).toMatchObject({
+            name: collisionName,
+            revision: expect.stringMatching(/^sha256:/),
+            modelInvocable: true,
+          });
+          expect(invocable.every((entry) => !('content' in entry))).toBe(true);
+          console.info('DRAFT_INVOCABLE_BUDGET', {
+            bindings: size,
+            queries: invocableQueries.length,
+            connections: invocableConnections.size,
+          });
           previous = size;
         }
       } finally {

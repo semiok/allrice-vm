@@ -18,6 +18,8 @@ DSH 不拥有 SaaS 当前本人/企业、受管VM instance/epoch、员工release
 
 rc.2 不公开 pi-ai 的请求及原始事件钩子。新 API 路由只通过 DSH 的 provider-neutral 历史转换重放，保留普通文本及函数调用/结果，在宿主检查实际发出的无状态 JSON 并移除上游 item ID。引用在同一次 HTTP 尝试的文本段定稿时，从真实 `url_citation` 投影为现有 Markdown 文本。SSE 账本仍观察原始字节，取消要有完整传输或真实连接关闭证据。请求校验限 32 MiB，引用观察以 1 MiB 单事件和 128 条每尝试为界。升级时核 SDK 的工具形状、字符偏移、定稿事件和实际取消。
 
+PR #499 按 2026-12-23 的用户决定沿用公开的 `LlmRuntime.prepareCall` 和中立历史投影。RC.4 的 pi-ai 1.10.0 在官方 Responses API 密钥路径发送固定基准档位与 `configuration_update`。宿主门卫使用本次 prepared config 冻结的档位校验末尾更新，逐项校验历史更新后将其移除，并以实际批准档位重建顶层 `reasoning.effort`。标题与压缩沿用原生维护选路。出站检查限于现有 HTTP 投影，复用原准入与计量。
+
 新三表分别为不可变native-call幂等关联、实际上游尝试账本、全局person的8格准入租约，均在MET-268授权和写前四类检查内。排队重查现权，真实reader收尾与receipt提交后才放slot；crash/DB失败保留unknown及占位，无TTL释放/自动重放。`reconcileOwner`只能凭可信宿主死进程/全部transport停止事实恢复，guest回执无效。原生pi-ai正常terminal后会取消私有consumer signal，因此不把该信号等同真人取消；实际host/client/revoke信号与raw terminal、awaited reader close共同决定回执。
 
 升级须核公开消息/stream/replay词汇、pi-ai HTTP transport及fetch接缝、原生私有consumer close语义、wire终止/usage字段和缓存子集口径。上游若能直接提供host可信身份/逐HTTP attempt/全局person准入合同，可替换相应薄适配；租户授权和实际费用审计不能随替换删除。当前fixture证明loopback HTTP文本/工具往返、失败/取消/重连/8路隔离；数据库、多进程恢复及真实VM/模型验收另列，不把fixture当上线通过。完整owner合同见[model-gateway.md](model-gateway.md)。MET-225待主会话登记同名行。
@@ -880,6 +882,12 @@ PDF/Excel将现有LoadingIndicator传给真实原生正文的必需loading注入
 
 `fontSize/transcriptView/collapseTiming` 与原有 `streamingOutput` 共用 `/api/v1/me/preferences` 和认证用户主键。PATCH 原子更新实际提交的字段，旧客户端的单一流式开关保存不重置新字段；默认正文14px、详细、回答结束后。正文字体复用现有原生 theme token，派生变量在会话边界重算；代码11px和终端13px保留原生默认，不提供配置。设置菜单移除经验记录，经验能力与正式工作台入口不变。以上均为展示偏好，不更改模型执行配置、权限或工具记录。
 
+### 员工文件预览（DSH 0.3.0-rc.4）
+
+2026-12-23，用户确认员工工作台默认启用原生新版文件预览。DSH `ui-sidebar-documentpreview.newFilePreview` 的默认值为 `false`，员工 Cordis profile 通过公开配置固定为 `true`。代码正文与文件内查找由 DSH 渲染。公开设置插槽隐藏该开关，该字段由封存 profile 管理，Worker presentation 写入权限维持原范围。
+
+同次确认的员工工作台界面调整沿用 DSH 自动化管理器，推荐列表仅展示每日简报、每周回顾、主题和论文追踪、一周运动计划。正式账号入口通过公开标题栏和 `conversation.chat.aside` 插槽隐藏侧边会话面板。原生 `ui-session-panel` 插件及 `sessionPanelActivities` 服务继续供其他消费者使用。
+
 ## MET200：原生上下文覆盖与按需工具参数（2026-10-24）
 
 继续固定 DSH `0.2.1-rc.2`、官方 commit
@@ -1083,3 +1091,14 @@ DSH rc.2 保留原生收件、轮次、工具执行与结果日志。Host 把团
 门卫使用公开的 `tools/execute`、`tools/result` 和 `agent.cancel`，按原生轮次统计同工具同类错误，保留已开始的调用结果和待处理收件。导出的待核记录与成果版本一起提交。Host 按同一 root 回读旧 Run 的原发布，并用原生工具结果确认回执已到达。旧 Run 缺少待核记录时，用原生未确认调用与正式成果凭证共同恢复。
 
 账号 mux 在保留控制流 `allrice-account-mux-seats-v1` 上用原生 item 帧公布容量，资源清理后发送 `stream-released` 和原流 ID。旧客户端忽略未分配流上的 item。升级时核对 DSH 工具结果提交顺序、取消保留收件语义，以及旧客户端对未分配流的处理行为。
+
+## Account new-session composer
+
+The account draft has no native session before the first send. Its model and
+trigger menus use the public DSH menu primitives. They read the existing
+account model grant and threadless workbench catalogs. The native composer,
+input receipts and skill gestures take over on first send. File mentions
+use the existing immutable reference locators bound to the created AllRice
+thread. The Host gateway matches selected skill versions to native pre-step
+injections and holds the existing skill fence through the first wire write
+(`allrice-host-model-gateway-v1`).

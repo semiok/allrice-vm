@@ -243,11 +243,23 @@ export function readPromptOrigins(
   let unclassified = false;
   let onlyTeamRelays = true;
   let retry;
+  let firstHumanSequence;
+  let priorAssistantSequence;
   const subagentEpochs = new Set();
   const relayMessageIds = [];
   for (let seq = start.seq + 1; seq <= cursor; seq++) {
     const event = events[seq];
     if (event.type === 'turn/end' || event.type === 'turn/start') return null;
+    // The unprojected journal retains the first successful assistant step
+    // even if compaction has replaced it in the current model context.
+    if (
+      purpose === 'assistant' &&
+      firstHumanSequence !== undefined &&
+      event.type === 'assistant/message' &&
+      event.data.turn === turn &&
+      !event.data.interrupted
+    )
+      priorAssistantSequence ??= event.seq;
     if (event.type !== 'user/message') continue;
     const source = event.data.source;
     if (source?.kind === 'goal') {
@@ -295,6 +307,8 @@ export function readPromptOrigins(
       const occurrence = readDirect(event, turn);
       if (!occurrence) return null;
       if (isNativeContinuationInput(event.data)) retry = occurrence;
+      if (isNativeRpcPrompt(source) && !prompts.size)
+        firstHumanSequence = event.seq;
       collectPrompt(prompts, occurrence);
       continue;
     }
@@ -334,6 +348,8 @@ export function readPromptOrigins(
     prompts: directPrompts,
     delegated,
     inherited: [...inherited.values()],
+    ...(priorAssistantSequence !== undefined &&
+      !inherited.size && { priorAssistantSequence }),
     ...(continued && { continuedTurns: continued }),
     ...(inherited.size && onlyTeamRelays && { teamRelay: true }),
     ...(subagentEpochs.size === 1 &&

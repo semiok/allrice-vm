@@ -482,6 +482,7 @@ export function createMeteredTransport(options: {
   let closureKnown = true;
   let stopped = false;
   let hasStartedAttempt = false;
+  let preparedReasoning: { effort: string | undefined } | undefined;
   const unsentFailures = new Map<
     string,
     { stage: FirstWriteStage; error: unknown }
@@ -772,6 +773,7 @@ export function createMeteredTransport(options: {
             options.binding.provider === 'deepseek',
             managedHostedSearch,
             options.visualInput,
+            preparedReasoning?.effort,
           );
         else if (
           options.binding.provider === 'deepseek' &&
@@ -1653,6 +1655,10 @@ export function createMeteredTransport(options: {
     },
   };
   return {
+    bindPreparedReasoningEffort(effort: string | undefined) {
+      if (preparedReasoning) throw new ModelGatewayError('BINDING_INVALID');
+      preparedReasoning = { effort };
+    },
     unsentFailure(attemptId: string) {
       return unsentFailures.get(attemptId);
     },

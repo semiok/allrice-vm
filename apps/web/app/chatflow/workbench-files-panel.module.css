@@ -132,9 +132,10 @@
 }
 .toolbar {
   display: flex;
-  gap: 10px;
-  align-items: center;
-  padding: var(--ar-space-5) var(--ar-space-5) var(--ar-space-3);
+  flex: none;
+  gap: var(--ar-space-2);
+  align-items: stretch;
+  padding: var(--ar-space-5) var(--ar-space-5) var(--ar-space-1);
 }
 .scopePicker {
   composes: field from '../../components/search-field.module.css';
@@ -144,9 +145,12 @@
   width: 126px;
   height: 38px;
   padding: 0;
-  background: var(--dsw-alias-bg-layer-1);
+  background: var(--dsw-alias-bg-base);
   font: var(--dsw-font-xs-13);
   font-family: var(--ar-font-family-ui);
+}
+.toolbar .scopePicker > select {
+  align-content: center;
 }
 .favorite {
   display: inline-flex;
@@ -268,9 +272,6 @@
 @media (max-width: 520px) {
   .metadata {
     grid-template-columns: 58px minmax(0, 1fr);
-  }
-  .toolbar {
-    gap: 7px;
   }
   .toolbar .upload {
     margin-left: auto;

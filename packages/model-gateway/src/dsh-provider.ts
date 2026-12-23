@@ -193,6 +193,7 @@ export function createDshGatewayProvider(
       signal,
       onPredispatchFailure,
       visualReferences,
+      onPreparedReasoningEffort,
     ) {
       if (
         binding.provider !== route.provider ||
@@ -205,19 +206,17 @@ export function createDshGatewayProvider(
       )
         throw new ModelGatewayError('BINDING_INVALID');
       const kind = binding.native.attemptKind;
-      const maintenance =
-        (kind === 'compaction' || kind === 'session-title') &&
-        kind === input.purpose &&
-        readModelInfo;
+      const titleModelInfo =
+        kind === 'session-title' && kind === input.purpose && readModelInfo;
       let prepared;
       try {
         const selectedEffort =
           binding.accountModelSelection?.reasoningEffort ??
           input.reasoningEffort;
-        // Keep the sealed account selection for authorization. Only the
-        // proven native maintenance attempt gets this per-request control.
-        const effort = maintenance
-          ? (await maintenance(signal)).reasoning?.efforts[0]?.id
+        // Native titles select the least supported effort.
+        // Compaction follows the admitted conversation choice.
+        const effort = titleModelInfo
+          ? (await titleModelInfo(signal)).reasoning?.efforts[0]?.id
           : selectedEffort === undefined
             ? undefined
             : ReasoningEffortId(selectedEffort);
@@ -241,6 +240,7 @@ export function createDshGatewayProvider(
           (!scopeStream || !prepared.inputModalities?.includes('image'))
         )
           throw new ModelGatewayError('REFERENCE_VISUAL_MODEL_REQUIRED');
+        onPreparedReasoningEffort?.(prepared.config.reasoningEffort);
       } catch (error) {
         onPredispatchFailure?.('prepare-call', error);
         throw error;
@@ -262,7 +262,7 @@ export function createDshGatewayProvider(
               }
             : {}),
           ...prepared.config,
-          ...(maintenance && {
+          ...(titleModelInfo && {
             reasoningEffort: prepared.config.reasoningEffort,
           }),
           signal,

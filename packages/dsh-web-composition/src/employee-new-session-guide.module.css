@@ -1116,9 +1116,13 @@
 /* Keep the guide on the native Conversation width contract even
    when the workspace panel temporarily owns the main seat. */
 .pendingShell .column,
-.draftShell .column {
+.draftShell:not(.draftOverlay) .column {
   --dsh-composer-card-max-width: calc(
-    var(--ar-draft-content-width, clamp(680px, 64cqi, 880px)) + 32px
+    var(
+        --ar-draft-content-width,
+        clamp(680px, calc(round(nearest, 100cqi, 1px) * 0.64), 880px)
+      ) +
+      32px
   );
 }
 
@@ -1166,9 +1170,13 @@
 }
 
 .draftDockSeat {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   flex: none;
   margin-block-start: auto;
   min-inline-size: 0;
+  padding-inline: var(--dsh-composer-side-clearance, 16px);
 }
 
 .draftShell:not(.draftOverlay) > :is(.draftDockSeat, .scroll),
@@ -1185,8 +1193,27 @@
   }
 }
 
-.draftDock {
+.draftShell:not(.draftOverlay) > :is(.shell, .scroll) {
+  margin-block-end: calc(-1 * var(--ar-space-10));
+}
+
+.draftShell:not(.draftOverlay) > .draftDockSeat {
+  padding-block-start: var(--ar-space-10);
+  padding-inline-end: calc(
+    var(--dsh-composer-side-clearance, 16px) + var(--dsh-chat-end-inset, 0px)
+  );
+  pointer-events: none;
+}
+
+.draftShell:not(.draftOverlay) > .draftDockSeat > .draftDock {
+  pointer-events: auto;
+}
+
+.column.draftDock {
   flex: none;
+  inline-size: 100%;
+  max-inline-size: var(--dsh-composer-card-max-width);
+  margin-inline: 0;
   margin-block-start: auto;
   padding-block: 0
     calc(
@@ -1251,6 +1278,14 @@
   position: relative;
 }
 
+.draftFrame {
+  box-sizing: border-box;
+}
+
+.draftFrame[aria-busy='true'] .draftEditor {
+  margin-block-end: auto;
+}
+
 .draftFrame .draftEditor [data-composer-input] {
   display: block;
   min-block-size: 36px;
@@ -1303,38 +1338,59 @@
   margin-inline-start: auto;
 }
 
-.draftTrailing [data-slot='workbench-select-trigger'] {
-  /* Match the native InputBar gap on each side of its activity slot. */
+.draftModelAnchor {
+  /* Match the native input row's gap on both sides of the activity slot. */
   margin-inline-end: var(--ar-draft-control-gap);
+  min-inline-size: 0;
 }
 
-.draftFrame .draftTrailing [data-slot='workbench-select-trigger'] {
+.draftModelTrigger {
+  min-inline-size: 0;
   max-inline-size: 360px;
 }
 
-.draftTrailing [data-slot='workbench-select-trigger'] > :last-child {
-  flex: none;
-  inline-size: 12px;
-  block-size: 12px;
-  color: var(--dsw-alias-label-caption);
+.draftModelTrigger:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
 }
 
-.draftModelValue {
-  display: block;
-  min-inline-size: 0;
+.draftModelTrigger:focus-visible {
+  outline: 2px solid
+    var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
 }
 
-.draftModelText {
-  display: flex;
-  min-inline-size: 0;
-  align-items: center;
-  gap: 4px;
-}
-
-.draftModelName {
+.draftModelName,
+.draftEffort {
   min-inline-size: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.draftModelChevron {
+  flex: none;
+  color: var(--dsw-alias-label-caption);
+}
+
+.draftModelRow {
+  width: 100%;
+  text-align: start;
+}
+
+.draftModelRow span {
+  margin-inline-start: auto;
+}
+
+.draftModelRow[role='menuitemradio'] span {
+  margin-inline-start: 0;
+  margin-inline-end: auto;
+}
+
+.draftModelRow:is(:hover, :focus-visible) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.draftModelMenu {
+  min-inline-size: min(240px, calc(100vw - 24px));
 }
 
 .draftFrame .draftTools [data-composer-action='attach'],
@@ -1359,7 +1415,7 @@
 }
 
 .draftModelIcon,
-.draftControls[data-model-compact] .draftModelText {
+.draftControls[data-model-compact] :is(.draftModelName, .draftEffort) {
   display: none;
 }
 
@@ -1376,7 +1432,7 @@
 }
 
 .draftEffort {
-  flex: none;
+  flex-shrink: 1000;
   color: var(--dsw-alias-label-caption);
 }
 
@@ -1394,13 +1450,30 @@
 }
 
 @media (width < 768px) {
-  .draftShell {
+  .draftShell:not(.draftOverlay) {
     --dsh-composer-side-clearance: var(--ar-space-3);
   }
 
-  .draftDock {
+  /* Retain the mobile hero's button clearance through the first receipt. */
+  .column.draftDock {
     padding-block-end: calc(
       30px + max(0px, var(--dsh-content-font-delta-secondary, 0px))
     );
   }
+
+  .draftShell:not(.draftOverlay) > .draftDockSeat {
+    padding-block-end: env(safe-area-inset-bottom);
+  }
+}
+
+.draftTriggerAnchor {
+  position: absolute;
+}
+
+.draftTriggerDescription {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-caption);
 }

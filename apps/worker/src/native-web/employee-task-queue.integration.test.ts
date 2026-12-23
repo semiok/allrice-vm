@@ -3459,6 +3459,49 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
   });
 
+  it('binds the draft skill expectation to the first prompt and its exact replay', async () => {
+    const f = await setup();
+    const skills = [{ name: 'office', revision: 'revision-a' }];
+    const enqueue = (requestId: string, expected = skills) =>
+      f.queue.enqueuePrompt(
+        f.context,
+        f.a,
+        {
+          requestId,
+          input: {
+            request: {
+              sessionId: f.a.nativeSessionId,
+              requestId,
+              content: [{ type: 'text', text: '/office 核对原件。' }],
+            },
+          },
+        },
+        signal,
+        undefined,
+        { guardFirstPrompt: true, draft: { skills: expected } },
+      );
+    const first = await enqueue('draft-skill-first');
+    await expect(enqueue('draft-skill-first')).resolves.toEqual(first);
+    await expect(
+      enqueue('draft-skill-first', [
+        { name: 'office', revision: 'revision-b' },
+      ]),
+    ).rejects.toThrow('D_ENTRY_TASK_REQUEST_CONFLICT');
+    const reserved = (await f.queue.reserve(f.initial))!;
+    expect(reserved.id).toBe(first.id);
+    expect(reserved.input.draftSkillsExpectation).toEqual(skills);
+    const armed = (await f.queue.arm(f.initial, reserved, 'dispatch'))!;
+    expect(await f.queue.accepted(f.initial, armed, acceptance(armed))).toBe(
+      true,
+    );
+    await expect(enqueue('draft-skill-after-first')).rejects.toBeInstanceOf(
+      DEntryDraftPromptConflict,
+    );
+    expect(
+      await isolated.db`select request_id from allrice_d_entry_task_queue where thread_id=${f.a.threadId}`,
+    ).toEqual([{ request_id: 'draft-skill-first' }]);
+  });
+
   it('definitively rejects a new draft before enqueue on a competing model selection lock', async () => {
     const f = await setup();
     const { db } = isolated;

@@ -39,6 +39,7 @@ declare global {
     __sessionKeepalive: {
       background(): number[];
       refreshCatalog(): Promise<void>;
+      setTheme(mode: 'light' | 'dark'): void;
       live(): number[];
       retained(nativeId: string): Record<string, number>;
       state(
@@ -217,6 +218,21 @@ function installFixture({
       if (!chosen || chosen.signal.aborted) throw Error('Unknown fixture root');
       hostSelection = chosen;
       return chosen.target.threadId;
+    },
+    onSelectionCommitted(
+      { workspaceId, employeeInstanceId, threadId },
+      replace,
+    ) {
+      if (!threadId) return;
+      const url = new URL(location.href);
+      url.search = new URLSearchParams({
+        workspaceId,
+        employeeInstanceId,
+        threadId,
+      }).toString();
+      if (replace) history.replaceState(history.state, '', url);
+      else history.pushState(history.state, '', url);
+      return undefined;
     },
   };
   window.__sessionKeepaliveFixture = {
@@ -826,6 +842,21 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const cold = Promise.withResolvers<void>();
         const delayedHistory = Promise.withResolvers<void>();
         const teamHistory = Promise.withResolvers<void>();
+        let rapidSessions: readonly string[] = [];
+        const rapidFollows = new Map<
+          string,
+          {
+            sessionId: string;
+            frames: (() => void)[];
+            cancel?: () => void;
+          }
+        >();
+        const releaseRapidFollow = (streamId: string) => {
+          const gate = rapidFollows.get(streamId);
+          rapidFollows.delete(streamId);
+          gate?.cancel?.();
+          for (const send of gate?.frames ?? []) send();
+        };
         const childId = 'session-00000000-0000-4000-8000-000000000037';
         let childTimeouts = 0;
         let failChildOnce = true;
@@ -876,12 +907,19 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               }
               streams.set(frame.streamId, id);
               followOpens.push(id);
+              if (rapidSessions.includes(id))
+                rapidFollows.set(frame.streamId, { sessionId: id, frames: [] });
               if (delaySession && id === delaySession)
                 delayed.add(frame.streamId);
             } else if (frame.type === 'cancel') {
               const id = streams.get(frame.streamId);
               if (id) followCancels.push(id);
               streams.delete(frame.streamId);
+              const gate = rapidFollows.get(frame.streamId);
+              if (gate) {
+                gate.cancel = () => upstream.send(data);
+                return;
+              }
             }
             upstream.send(data);
           });
@@ -890,6 +928,11 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               typeof data === 'string' && data.startsWith('{')
                 ? JSON.parse(data)
                 : {};
+            const gate = rapidFollows.get(streamId);
+            if (gate) {
+              gate.frames.push(() => socket.send(data));
+              return;
+            }
             if (delayed.has(streamId)) {
               void delayedHistory.promise.then(() => {
                 if (streams.has(streamId)) socket.send(data);
@@ -1630,6 +1673,135 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(followOpens.filter((id) => id === withdrawnParent)).toHaveLength(
           priorFollows + 1,
         );
+        // Leave A1's cancellation and reply in flight while the user reselects A.
+        const a = 8;
+        const b = 9;
+        const collapsed = page.getByRole('button', {
+          name: /^展开其余 \d+ 个会话$/,
+        });
+        if (await collapsed.isVisible()) await collapsed.click();
+        const aId = seeds[a]!.sessionId;
+        const bId = seeds[b]!.sessionId;
+        rapidSessions = [aId];
+        const priorBOpens = followOpens.filter((id) => id === bId).length;
+        const opensFor = (id: string) =>
+          [...rapidFollows].filter(([, gate]) => gate.sessionId === id);
+        const watchSidebar = await page.evaluateHandle((title) => {
+          const rows = () =>
+            [
+              ...document.querySelectorAll<HTMLElement>('[role="treeitem"]'),
+            ].filter((row) => row.getClientRects().length > 0);
+          const initial = rows().length;
+          let fewest = initial;
+          let missing = false;
+          let unavailable = 0;
+          const sample = () => {
+            const current = rows();
+            fewest = Math.min(fewest, current.length);
+            missing ||= !current.some((row) =>
+              row.textContent?.includes(title),
+            );
+            if (
+              [
+                ...document.querySelectorAll<HTMLElement>('[role="status"]'),
+              ].some(
+                (status) =>
+                  status.getClientRects().length &&
+                  status.textContent?.includes('当前会话不可用'),
+              )
+            )
+              unavailable++;
+          };
+          const observer = new MutationObserver(sample);
+          observer.observe(document.body, {
+            subtree: true,
+            childList: true,
+            characterData: true,
+            attributes: true,
+          });
+          return {
+            read() {
+              sample();
+              return { initial, fewest, missing, unavailable };
+            },
+            stop() {
+              observer.disconnect();
+            },
+          };
+        }, seeds[a]!.title);
+        const themeBefore = await page.evaluate(() =>
+          document.body.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light',
+        );
+        try {
+          await show(a);
+          await expect.poll(() => opensFor(aId)).toHaveLength(1);
+          await page.waitForTimeout(600);
+          await show(b);
+          await expect
+            .poll(() => followOpens.filter((id) => id === bId).length)
+            .toBe(priorBOpens + 1);
+          await page.evaluate(
+            (before) =>
+              window.__sessionKeepalive.setTheme(
+                before === 'dark' ? 'light' : 'dark',
+              ),
+            themeBefore,
+          );
+          await page.waitForFunction(
+            (before) =>
+              document.body.hasAttribute('data-ds-dark-theme') ===
+              (before === 'light'),
+            themeBefore,
+          );
+          await page.waitForTimeout(600);
+          await show(a);
+          await loading.waitFor();
+          const openings = opensFor(aId);
+          expect(openings[0]![1].frames.length).toBeGreaterThan(0);
+          expect(openings.length).toBeLessThanOrEqual(2);
+          expect(await background()).not.toContain(a);
+          // The installed client may reuse A1's pending binding. If it has
+          // already opened a replacement, deliver the old wire frames first.
+          for (const [streamId] of openings) releaseRapidFollow(streamId);
+          rapidSessions = [];
+          await history(a);
+          await expect
+            .poll(() => page.evaluate(() => window.__sessionKeepalive.live()))
+            .toEqual([a]);
+          expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+            threadIds[a],
+          );
+          await page
+            .getByRole('treeitem', { name: seeds[a]!.title })
+            .and(page.locator('[aria-selected="true"]'))
+            .waitFor();
+          expect(
+            await page
+              .locator('[data-conversation-content]:visible')
+              .getAttribute('data-conversation-session'),
+          ).toBe(aId);
+          expect(
+            await page.getByText('当前会话不可用', { exact: true }).count(),
+          ).toBe(0);
+          const sidebar = await watchSidebar.evaluate((watch) => watch.read());
+          expect(sidebar.initial).toBeGreaterThanOrEqual(5);
+          expect(sidebar).toEqual({
+            initial: sidebar.initial,
+            fewest: sidebar.initial,
+            missing: false,
+            unavailable: 0,
+          });
+        } finally {
+          rapidSessions = [];
+          for (const streamId of rapidFollows.keys())
+            releaseRapidFollow(streamId);
+          await watchSidebar.evaluate((watch) => watch.stop());
+          await watchSidebar.dispose();
+          await page.evaluate(
+            (before) => window.__sessionKeepalive.setTheme(before),
+            themeBefore,
+          );
+        }
         // Measure the installed controller on a clean document at each size.
         // These counters describe the loopback native Host, whose model is a fixture.
         const journalReads: string[] = [];

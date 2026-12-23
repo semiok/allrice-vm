@@ -92,7 +92,7 @@ it.each([
     kind: 'compaction',
     purpose: 'compaction',
     reasoning: true,
-    expected: 'low',
+    expected: 'xhigh',
   },
   {
     kind: 'compaction',
@@ -105,10 +105,12 @@ it.each([
   'passes $kind with the exact route effort ($expected)',
   async ({ kind, purpose, reasoning, expected }) => {
     const base = modelBinding();
-    const selection = {
-      connectionId: 'fixture-connection',
-      reasoningEffort: 'xhigh' as const,
-    };
+    const selection = reasoning
+      ? {
+          connectionId: 'fixture-connection',
+          reasoningEffort: 'xhigh' as const,
+        }
+      : undefined;
     const call = {
       ...base,
       native: { ...base.native, attemptKind: kind },
@@ -167,11 +169,23 @@ it.each([
         },
       ],
       purpose,
-      reasoningEffort: ReasoningEffortId('xhigh'),
+      reasoningEffort: reasoning ? ReasoningEffortId('xhigh') : undefined,
     };
-    for await (const chunk of gateway.stream(call, request, request.signal!))
+    const bindEffort = vi.fn();
+    for await (const chunk of gateway.stream(
+      call,
+      request,
+      request.signal!,
+      undefined,
+      undefined,
+      bindEffort,
+    ))
       expect(chunk).toBe(chunks.at(-1));
-    expect(readInfo).toHaveBeenCalledTimes(purpose ? 1 : 0);
+    expect(bindEffort).toHaveBeenCalledExactlyOnceWith(expected);
+    expect(bindEffort.mock.invocationCallOrder[0]).toBeLessThan(
+      send.mock.invocationCallOrder[0]!,
+    );
+    expect(readInfo).toHaveBeenCalledTimes(kind === 'session-title' ? 1 : 0);
     expect(prepareCall).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ provider: call.provider, model: call.model }),
       request.signal,

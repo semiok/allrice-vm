@@ -2,7 +2,7 @@
 window.__ModuleLoader__.load({
   id: '@allrice/composition-test-fixture',
   factory: () => ({
-    inject: ['sessions', 'uiSession'],
+    inject: ['sessions', 'uiSession', 'theme'],
     apply(ctx) {
       ctx.effect(() => {
         const { ids } = window.__sessionKeepaliveFixture;
@@ -48,6 +48,7 @@ window.__ModuleLoader__.load({
               retained(id).allriceAccountBackground ? [index] : [],
             ),
           refreshCatalog: () => ctx.sessions.refresh(),
+          setTheme: (theme) => ctx.theme.setTheme(theme),
           retained,
           state: (id) => {
             const current = ctx.sessions.binding(id)?.session.getSnapshot();

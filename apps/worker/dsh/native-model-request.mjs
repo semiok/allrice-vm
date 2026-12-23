@@ -992,6 +992,9 @@ export function mountNativeModel({
                   subagentGrantEpoch: origin.subagentGrantEpoch,
                 }),
                 delegated: origin.delegated,
+                ...(origin.priorAssistantSequence !== undefined && {
+                  priorAssistantSequence: origin.priorAssistantSequence,
+                }),
                 ...(origin.teamRelay &&
                   origin.rootSessionId === found.session.id && {
                     teamRootRelay: true,

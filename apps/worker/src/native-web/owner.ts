@@ -1006,6 +1006,7 @@ export async function openNativeWebOwner(input: {
       id?: unknown;
       recipient?: unknown;
       sourceTurn?: unknown;
+      priorAssistantSequence?: unknown;
       prompts?: unknown;
       continuedTurns?: unknown;
       scheduled?: unknown;
@@ -1054,6 +1055,7 @@ export async function openNativeWebOwner(input: {
           (Object.hasOwn(value, 'subagentGrantEpoch') ? 1 : 0) +
           (Object.hasOwn(value, 'goal') ? 1 : 0) +
           (Object.hasOwn(value, 'continuedTurns') ? 1 : 0) +
+          (Object.hasOwn(value, 'priorAssistantSequence') ? 1 : 0) +
           (Object.hasOwn(value, 'firstWriteFence') ? 1 : 0) ||
       (Object.hasOwn(value, 'firstWriteFence') &&
         (!canFenceWrite || value.firstWriteFence !== true)) ||
@@ -1127,6 +1129,20 @@ export async function openNativeWebOwner(input: {
     )
       throw new PersonVmError('PROVIDER_FAILED');
     const witness = observation.success ? observation.data : null;
+    const priorAssistantSequence = value.priorAssistantSequence;
+    if (
+      priorAssistantSequence !== undefined &&
+      (attempt.kind !== 'assistant' ||
+        typeof priorAssistantSequence !== 'number' ||
+        !Number.isSafeInteger(priorAssistantSequence) ||
+        priorAssistantSequence <= 0 ||
+        priorAssistantSequence > attempt.cursor ||
+        (witness?.originalHuman &&
+          priorAssistantSequence <= witness.originalHuman.sequence) ||
+        !prompts.data[0] ||
+        references.has(0))
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
     const continuedTurns = continued.data;
     if (
       continuedTurns &&
@@ -1175,6 +1191,7 @@ export async function openNativeWebOwner(input: {
         sourceTurn: value.sourceTurn as number,
         rootSessionId: value.rootSessionId,
         delegated: value.delegated,
+        ...(priorAssistantSequence !== undefined && { priorAssistantSequence }),
         inheritedPromptIndexes: inherited.data,
         ...(value.teamRootRelay === true && { teamRootRelay: true }),
         ...(value.teamChild === true && { teamChild: true }),
@@ -3042,6 +3059,7 @@ export async function openNativeWebOwner(input: {
                 prompts: [],
                 scheduled: undefined,
                 sourceTurn: null,
+                priorAssistantSequence: undefined,
                 rootSessionId: null,
                 delegated: false,
                 inheritedPromptIndexes: [] as number[],

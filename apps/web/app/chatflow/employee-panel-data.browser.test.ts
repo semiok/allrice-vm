@@ -49,7 +49,7 @@ const control = (
 const readLayout = (page: Page) =>
   root(page).evaluate((node) => {
     const search = node.querySelector<HTMLElement>('[data-search-field]');
-    const panelTop = search?.closest('section')?.getBoundingClientRect().top;
+    const panel = search?.closest('section')?.getBoundingClientRect();
     const inspect = (selector: string) => {
       const element = node.querySelector<HTMLElement>(selector);
       if (!element) return null;
@@ -60,7 +60,10 @@ const readLayout = (page: Page) =>
         className: element.className,
         width: box.width,
         height: box.height,
-        top: panelTop === undefined ? null : box.top - panelTop,
+        top: panel ? box.top - panel.top : null,
+        left: panel ? box.left - panel.left : null,
+        right: panel ? panel.right - box.right : null,
+        alignContent: style.alignContent,
         radius: style.borderTopLeftRadius,
         fontSize: style.fontSize,
         display: style.display,
@@ -72,7 +75,9 @@ const readLayout = (page: Page) =>
     };
     return {
       select: inspect('[data-select-field]'),
+      selectControl: inspect('[data-select-field] > select'),
       search: inspect('[data-search-field]'),
+      tabs: inspect('[role="tablist"]'),
       input: inspect('input[type="search"]'),
       upload: inspect('[data-search-field] + button'),
       root: { width: node.clientWidth, scrollWidth: node.scrollWidth },
@@ -1712,6 +1717,9 @@ suite(
             path: join(output, `${env.width}-${env.theme}-${name}.png`),
             fullPage: true,
           });
+        let filesRows:
+          | { first: number | null; last: number | null; tabs: number | null }
+          | undefined;
         const checkSearch = async (kind: 'files' | 'materials') => {
           const layout = await readLayout(page);
           await writeFile(
@@ -1740,7 +1748,23 @@ suite(
             expect(Math.abs(layout.select!.width - 126)).toBeLessThanOrEqual(
               0.5,
             );
+            expect(layout.selectControl?.alignContent).toBe('center');
           } else expect(layout.upload).toMatchObject(chrome);
+
+          const [first, last] =
+            kind === 'files'
+              ? [layout.select!, layout.search!]
+              : [layout.search!, layout.upload!];
+          const rows = {
+            first: first.left,
+            last: last.right,
+            tabs: layout.tabs!.top,
+          };
+          expect(rows).toEqual({ first: 20, last: 20, tabs: 62 });
+          expect(last.left! - first.left! - first.width).toBe(8);
+          expect(layout.tabs).toMatchObject({ left: 20, right: 20 });
+          if (kind === 'files') filesRows = rows;
+          else expect(rows).toEqual(filesRows);
         };
         try {
           await page.goto(origin + '/?theme=' + env.theme);

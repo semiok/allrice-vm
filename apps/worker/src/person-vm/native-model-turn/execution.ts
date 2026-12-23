@@ -17,6 +17,7 @@ import {
   readAccountModelAuthority,
   resolveAccountModelRoute,
 } from '../../native-web/account-model-selection.js';
+import { hasDraftSkillInvocations } from '../../native-web/account-capabilities/skill-history.js';
 import type { NativeWebModelAdapter } from '../../native-web/launch.js';
 import { createProductionFileMentionContext } from './file-mentions.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
@@ -147,6 +148,9 @@ type Installed = Awaited<
 > & {
   accountWebSearchEnabled: boolean;
   assertCall: ModelGatewayAuthority['assertCall'];
+  assertPreparedInput: NonNullable<
+    ModelGatewayAuthority['assertPreparedInput']
+  >;
   hasAccountAttribution(call: ModelCallBinding): boolean;
   requiresCompleteModelRequest(call: ModelCallBinding): boolean;
   recordsPersonalMemory: NonNullable<
@@ -283,6 +287,10 @@ export function createProductionNativeModelExecution(
       return guestModelAdapter(binding, signal);
     },
     authority: {
+      assertPreparedInput(call, input) {
+        if (!installed) return reject();
+        installed.assertPreparedInput(call, input);
+      },
       hasAccountAttribution(call) {
         return installed?.hasAccountAttribution(call) ?? false;
       },
@@ -2378,12 +2386,18 @@ export function createProductionNativeModelExecution(
               const option = input.scoped?.accountModelSelection;
               const fallback =
                 input.scoped?.select(binding, native) ?? input.route;
-              const maintenance = native.attemptKind !== 'assistant';
               const canChoose =
                 option &&
                 (native.parentSessionId === null ||
                   accountAdmission.subagentGrantEpoch) &&
                 input.scoped?.allowsAccountSelection(binding, native);
+              const pin =
+                canChoose && native.attemptKind !== 'assistant'
+                  ? input.scoped?.accountModelPin(binding, native)
+                  : undefined;
+              const useConversationChoice =
+                native.attemptKind === 'assistant' ||
+                (native.attemptKind === 'compaction' && !!canChoose && !pin);
               const preference = canChoose
                 ? await readAccountModelAuthority(
                     active,
@@ -2394,14 +2408,13 @@ export function createProductionNativeModelExecution(
                           ...option,
                           openAiSolHigh: accountAdmission.openAiSolHigh,
                         },
-                        maintenance
-                          ? (input.scoped?.accountModelPin(binding, native) ??
-                              wanted)
-                          : {
+                        useConversationChoice
+                          ? {
                               ...fallback,
                               reasoningEffort: option.reasoningEffort,
-                            },
-                        maintenance,
+                            }
+                          : (pin ?? wanted),
+                        !useConversationChoice,
                         tx,
                       ),
                     (checking) => assertAdmission(checking),
@@ -2422,7 +2435,7 @@ export function createProductionNativeModelExecution(
               }
               if (
                 accountAdmission.offerModelRoute &&
-                !maintenance &&
+                useConversationChoice &&
                 !isDeepStrictEqual(accountAdmission.offerModelRoute, preference)
               )
                 return reject();
@@ -2481,7 +2494,7 @@ export function createProductionNativeModelExecution(
                     preference && {
                       accountModelSelection: {
                         connectionId: preference.connectionId,
-                        ...(!maintenance && {
+                        ...(useConversationChoice && {
                           pickerRevision: preference.pickerRevision,
                         }),
                         reasoningEffort: preference.selected.reasoningEffort,
@@ -3288,6 +3301,19 @@ export function createProductionNativeModelExecution(
       const delivery = createTurnDelivery({ calls, host, run, assertCall });
       let closing: Promise<void> | undefined;
       const owner: Installed = {
+        assertPreparedInput(call, input) {
+          const expected = calls.get(call.native.callId)?.account
+            ?.draftSkillInput;
+          if (
+            expected &&
+            !hasDraftSkillInvocations(
+              input.messages,
+              expected.messageId,
+              expected.skills,
+            )
+          )
+            throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        },
         requiresCompleteModelRequest(call) {
           return (
             calls.get(call.native.callId)?.account

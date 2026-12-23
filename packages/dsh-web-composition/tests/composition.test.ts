@@ -132,6 +132,63 @@ it('keeps native conversation controls and hides only the employee header entrie
   remove();
 });
 
+it.each([false, true])(
+  'keeps the session panel available outside account Workbench (%s)',
+  async (managed) => {
+    const ctx = new Context();
+    contexts.push(ctx);
+    const { SlotRegistry } = nativeClientModule(
+      '@deepseek-ai/dsh-client-ui-renderer',
+    );
+    new SlotRegistry(ctx);
+    ctx.provide('theme', { overrideTokens: () => () => {} });
+    const utilities = 'conversation.session.header.utilities';
+    const aside = 'conversation.chat.aside';
+    const native = () => 'native';
+    ctx.slots.register(
+      {
+        name: 'root',
+        children: {
+          [utilities]: { kind: 'list', scope: 'session' },
+          [aside]: { kind: 'single', scope: 'session' },
+        },
+      },
+      native,
+    );
+    ctx.slots.register({ name: utilities, id: 'session-panel' }, native);
+    ctx.slots.register({ name: utilities, id: 'other-utility' }, native);
+    ctx.slots.register({ name: aside }, native);
+    vi.stubGlobal('document', {
+      documentElement: {
+        hasAttribute: (name: string) =>
+          managed && name === 'data-allrice-account-workbench',
+      },
+    });
+    const plugin = ctx.plugin(product);
+    try {
+      await plugin;
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const panelToggle = () =>
+      ctx.slots
+        .entriesOfSlot(utilities)
+        .find(({ options }) => options.id === 'session-panel')?.component;
+    expect(panelToggle()?.()).toBe(managed ? null : 'native');
+    expect(ctx.slots.entriesOfSlot(aside)[0]?.component()).toBe(
+      managed ? null : 'native',
+    );
+    expect(
+      ctx.slots
+        .entriesOfSlot(utilities)
+        .find(({ options }) => options.id === 'other-utility')?.component,
+    ).toBe(native);
+    await plugin.dispose();
+    expect(panelToggle()).toBe(native);
+    expect(ctx.slots.entriesOfSlot(aside)[0]?.component).toBe(native);
+  },
+);
+
 it('assembles the independent profile with native question, document and catalog intact', async () => {
   const root = await realpath(
     await mkdtemp(join(tmpdir(), 'allrice-composition-profile-')),
@@ -167,6 +224,7 @@ it('assembles the independent profile with native question, document and catalog
     expect(entry(id)?.disabled).toBe(true);
   for (const id of [
     'ui-user-questions',
+    'ui-session-panel',
     'ui-sidebar-documentpreview',
     'ui-subagent',
     'ui-deliverables',
@@ -179,6 +237,9 @@ it('assembles the independent profile with native question, document and catalog
   expect(entry('locale')?.config).toMatchObject({ preference: 'zh-x-allrice' });
   expect(entry('ui-chat')?.config).toMatchObject({
     performanceUsage: 'compact',
+  });
+  expect(entry('ui-sidebar-documentpreview')?.config).toMatchObject({
+    newFilePreview: true,
   });
   for (const id of ['ui-model-selection', 'session-stats']) {
     expect(entry(id), id).toBeDefined();

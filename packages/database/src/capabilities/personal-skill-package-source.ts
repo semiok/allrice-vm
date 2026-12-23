@@ -9,7 +9,7 @@ import {
   type PersonalSkillPin,
   type RequestContext,
 } from '@allrice/contracts';
-import type { Sql, TransactionSql } from 'postgres';
+import type { PendingQuery, Row, Sql, TransactionSql } from 'postgres';
 import type { z } from 'zod';
 import { DataAccessError } from '../data.ts';
 import {
@@ -37,16 +37,18 @@ type Host = {
    * owner's currentEmployeeBusiness call, including actual cancellation. */
   requireCurrent(signal: AbortSignal): Promise<void>;
 };
-type Pending<T> = PromiseLike<T> & { cancel(): void };
-
 /** Join actual SELECT/current promises. No driver transaction scope is started. */
 async function joined<T>(
   signal: AbortSignal,
-  work: (query: <R>(pending: Pending<R>) => Promise<R>) => Promise<T>,
+  work: (
+    query: <Rows extends Row[]>(pending: PendingQuery<Rows>) => Promise<Rows>,
+  ) => Promise<T>,
 ): Promise<T> {
   signal.throwIfAborted();
   const failures: unknown[] = [];
-  const query = async <R>(pending: Pending<R>): Promise<R> => {
+  const query = async <Rows extends Row[]>(
+    pending: PendingQuery<Rows>,
+  ): Promise<Rows> => {
     const cancel = () => pending.cancel();
     signal.addEventListener('abort', cancel, { once: true });
     try {

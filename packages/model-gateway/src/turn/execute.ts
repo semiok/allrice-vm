@@ -708,6 +708,7 @@ export function createModelTurnHandler(
                 references?.messages ?? messages,
               ),
             };
+            options.authority.assertPreparedInput?.(binding, input);
             const serialized = JSON.stringify(input);
             const visualReferences = references?.visualReferences;
             const visualBytes =
@@ -915,6 +916,7 @@ export function createModelTurnHandler(
                 signal,
                 reportFailure,
                 visualReferences,
+                transport!.bindPreparedReasoningEffort,
               );
               return source[Symbol.asyncIterator]();
             });

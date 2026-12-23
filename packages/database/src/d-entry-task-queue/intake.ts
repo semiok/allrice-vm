@@ -9,8 +9,11 @@ import {
   D_ENTRY_DELEGATION_RESERVE_THRESHOLD,
   dEntryTaskModelSelectionKey,
   dEntryDraftModelKey,
+  dEntryDraftSkillsKey,
+  DEntryDraftSkillsSchema,
   isNativeContinuationRequest,
   type DEntryDraftModel,
+  type DEntryDraftSkill,
   dEntryBuiltInDelegationKey,
   readBuiltInDelegationEvidence,
   dEntryAdmittedTeamIntentKey,
@@ -85,6 +88,7 @@ export class DEntryDraftPromptConflict extends Error {
 }
 type DraftAdmission = {
   model?: DEntryDraftModel;
+  skills?: readonly DEntryDraftSkill[];
 };
 
 const jsonValue = z.json();
@@ -93,6 +97,7 @@ const reservedInputKeys = [
   ownerSkipKey,
   dEntryTaskModelSelectionKey,
   dEntryDraftModelKey,
+  dEntryDraftSkillsKey,
   dEntryAdmittedTeamIntentKey,
   dEntryBuiltInDelegationKey,
   steerAttemptKey,
@@ -519,10 +524,13 @@ export function createIntakeMethods(
   }> {
     signal.throwIfAborted();
     const input = DEntryTaskEnqueueSchema.parse(submitted);
+    const draftSkills = DEntryDraftSkillsSchema.optional().parse(draft?.skills);
     const continuation =
       source === 'prompt' && isNativeContinuationRequest(input.input.request);
     if (
       reservedInputKeys.some((key) => key in input.input) ||
+      (draftSkills !== undefined &&
+        (source !== 'prompt' || !guardFirstPrompt)) ||
       (continuation &&
         (draft || admittedTeamIntent || input.input.brandMediaAi)) ||
       (source === 'prompt' &&
@@ -594,7 +602,8 @@ export function createIntakeMethods(
               - 'nativeDispatchScopeId' - 'requeuedPromptRequestId'
               - ${dEntryTaskModelSelectionKey} - ${dEntryAdmittedTeamIntentKey} - ${dEntryBuiltInDelegationKey} - ${dEntryDraftModelKey}
               - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey}
-              = ${tx.json(input.input)}::jsonb)) is true as same_request
+              - ${dEntryDraftSkillsKey} = ${tx.json(input.input)}::jsonb
+              and (input->${dEntryDraftSkillsKey}) is not distinct from ${draftSkills ? tx.json(draftSkills) : null}::jsonb)) is true as same_request
           from allrice_d_entry_task_queue where person_id=${binding.personId}
             and organization_id=${binding.organizationId} and source='prompt'
             and request_id=${input.requestId}`;
@@ -661,7 +670,7 @@ export function createIntakeMethods(
             lacks_native_history: boolean;
           }[]
         >`
-          select first.*, (case when first.state='failed' and not first.native_accepted
+          select first.*, (case when ${draftSkills !== undefined} or (first.state='failed' and not first.native_accepted)
             then ${lacksNativePromptHistory(tx, root)} else true end) as lacks_native_history
           from (
             select q.id,q.request_id,q.login_session_id,q.state,
@@ -670,6 +679,8 @@ export function createIntakeMethods(
             where ${root} and ${promptPosition(tx)} and not q.native_prompt_not_accepted
             order by q.position limit 1
           ) first`;
+        if (draftSkills && first && !first.lacks_native_history)
+          throw new DEntryDraftPromptConflict();
         if (
           first &&
           first.request_id !== input.requestId &&
@@ -736,6 +747,7 @@ export function createIntakeMethods(
         }
         admittedInput[dEntryAdmittedTeamIntentKey] = intent;
       }
+      if (draftSkills) admittedInput[dEntryDraftSkillsKey] = draftSkills;
       if (draft?.model) {
         await lockDEntryAccountModelSelection(tx, binding).catch(
           (error: unknown) => {

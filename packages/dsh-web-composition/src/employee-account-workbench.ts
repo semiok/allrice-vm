@@ -14,11 +14,6 @@ import {
 import {
   Button,
   ComposerFrame,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
   StatusNotice,
   UserMessageBubble,
   type WorkbenchQueryDocument,
@@ -26,7 +21,6 @@ import {
 } from '@allrice/ui/workbench';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { Context } from '@deepseek-ai/cordis';
-import { IconDataOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client';
 import type { ConversationController } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import {
@@ -40,6 +34,7 @@ import {
   type AccountDraftModelCatalog,
   type AccountDraftModelCatalogInput,
   type DEntryDraftModel,
+  type DEntryDraftSkill,
 } from '@allrice/contracts';
 import type { DelegationReader } from './employee-delegation-card';
 import {
@@ -80,6 +75,11 @@ import {
   markAccountRootTiming,
 } from '../../../apps/web/lib/d-entry/account-workbench-timing';
 import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
+import {
+  draftSkills,
+  serializeDraftReferences,
+  validateDraftReferences,
+} from './employee-draft-references';
 import { trackEmployeePluginSelection } from './employee-plugin-carrier-selection';
 import { bindEmployeeAccountPanels } from './employee-account-panels';
 import {
@@ -100,11 +100,17 @@ import {
   type EmployeeDraftHandoffSnapshot,
   type EmployeeDraftHandoffScope,
   EmployeeSessionDraftView,
+  FirstPromptComposerGeometry,
+  type DraftComposerGeometry,
   waitForDraftSnapshot,
-  type DraftModel,
-  type DraftModelPickerProps,
 } from './employee-session-draft.js';
-import draftStyles from './employee-new-session-guide.module.css';
+import {
+  AccountDraftModelPicker,
+  authorizedDraftModel,
+  sameDraftModel,
+  sameDraftRoute,
+  type DraftModel,
+} from './employee-draft-model-picker';
 import { watchGuideIndustry } from './employee-new-session-guide-catalog';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 import { bindEmployeeMemoryToolViews } from './employee-memory-tool-view';
@@ -142,83 +148,6 @@ function AccountDraftView(
     Notice: StatusNotice,
     PendingMessage: UserMessageBubble,
   });
-}
-
-function AccountDraftModelPicker({
-  models,
-  selected,
-  disabled,
-  loading,
-  onSelect,
-}: DraftModelPickerProps) {
-  const effort = ({ reasoningEffort }: DraftModel) =>
-    reasoningEffort &&
-    reasoningEffort[0]?.toUpperCase() + reasoningEffort.slice(1);
-  const fallback = loading
-    ? '正在加载模型…'
-    : models.length
-      ? '选择模型'
-      : '模型不可用';
-  return createElement(
-    Select<string>,
-    {
-      value: selected?.key ?? '',
-      disabled,
-      onValueChange: (key: string | null) => {
-        if (key) onSelect(key);
-      },
-    },
-    createElement(
-      SelectTrigger,
-      {
-        'aria-label': '选择模型',
-        size: 'compact',
-        title: selected?.label ?? fallback,
-      },
-      createElement(
-        SelectValue,
-        { className: draftStyles.draftModelValue },
-        createElement(
-          'span',
-          { className: draftStyles.draftModelText },
-          createElement(
-            'span',
-            { className: draftStyles.draftModelName },
-            createElement(
-              'span',
-              { 'data-draft-model-name': '' },
-              selected?.label ?? fallback,
-            ),
-          ),
-          selected && effort(selected)
-            ? createElement(
-                'span',
-                {
-                  className: draftStyles.draftEffort,
-                  'data-draft-model-effort': '',
-                },
-                effort(selected),
-              )
-            : null,
-        ),
-        createElement(IconDataOutlineRegular, {
-          size: 16,
-          className: draftStyles.draftModelIcon,
-        }),
-      ),
-    ),
-    createElement(
-      SelectContent,
-      null,
-      models.map((model) =>
-        createElement(
-          SelectItem,
-          { key: model.key, value: model.key },
-          [model.label, effort(model)].filter(Boolean).join(' '),
-        ),
-      ),
-    ),
-  );
 }
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
@@ -304,6 +233,7 @@ export interface EmployeeAccountWorkbenchPort {
     root: AccountWorkbenchRoot,
     requestId: string,
     model?: DEntryDraftModel,
+    skills?: readonly DEntryDraftSkill[],
   ): void;
   subscribeDraftModelCatalog?(listener: () => void): () => void;
   bindScheduleAccess?(
@@ -524,14 +454,24 @@ export function bindEmployeeAccountWorkbench(
         if (!owner || owner.view.signal.aborted) return;
         const { workspaceId, employeeInstanceId } = owner.view.scope;
         const scope = { workspaceId, employeeInstanceId };
-        const { text, files, model, busy, failure, checkingReceipt } =
-          owner.view.snapshot();
+        const {
+          text,
+          references,
+          skills,
+          files,
+          model,
+          busy,
+          failure,
+          checkingReceipt,
+        } = owner.view.snapshot();
         if (!text && !files.length && !model && !owner.threadId)
           return { scope };
         return {
           scope,
           draft: {
             text,
+            references,
+            skills,
             files,
             model,
             failure,
@@ -818,6 +758,7 @@ export function bindEmployeeAccountWorkbench(
         }
         return recoverDraftReceipt(owner, retireUnrecorded);
       }
+      const draftWorkspace = () => port.getDirectory()?.workspace;
       function DraftPanel() {
         const owner = useSyncExternalStore(subscribe, () => draft);
         const binding = useSyncExternalStore(
@@ -831,8 +772,9 @@ export function bindEmployeeAccountWorkbench(
         return createElement(AccountDraftView, {
           key: owner.view.key,
           draft: owner.view,
+          workspace: draftWorkspace,
           renderGuide: (input) => binding?.renderDraft(input),
-          send: () => void sendDraft(owner),
+          send: (geometry) => void sendDraft(owner, geometry),
           checkReceipt: () => reconcileDraft(owner),
           retireUnrecorded: () => reconcileDraft(owner, true),
         });
@@ -855,6 +797,7 @@ export function bindEmployeeAccountWorkbench(
             () =>
               createElement(AccountDraftView, {
                 draft: owner.view,
+                workspace: draftWorkspace,
                 renderGuide: () => null,
                 send: () => {},
                 checkReceipt: () => reconcileDraft(owner),
@@ -864,6 +807,45 @@ export function bindEmployeeAccountWorkbench(
           );
         return () => {
           coverDraft = undefined;
+        };
+      });
+
+      let retainComposerGeometry:
+        | ((
+            sessionId: string,
+            geometry: DraftComposerGeometry,
+            signal: AbortSignal,
+          ) => void)
+        | undefined;
+      const composerOverlay = 'conversation.input.overlay';
+      native.slots.inject(composerOverlay, () => {
+        let dispose: (() => void) | undefined;
+        retainComposerGeometry = (sessionId, geometry, signal) => {
+          dispose?.();
+          if (signal.aborted) return;
+          const release = () => {
+            if (dispose === release) dispose = undefined;
+            signal.removeEventListener('abort', release);
+            unregister();
+          };
+          const unregister = native.slots.register(
+            {
+              name: composerOverlay,
+              id: 'allrice-first-prompt-composer-height',
+            },
+            () =>
+              createElement(FirstPromptComposerGeometry, {
+                sessionId,
+                geometry,
+                release,
+              }),
+          );
+          signal.addEventListener('abort', release, { once: true });
+          dispose = release;
+        };
+        return () => {
+          dispose?.();
+          retainComposerGeometry = undefined;
         };
       });
 
@@ -1002,6 +984,8 @@ export function bindEmployeeAccountWorkbench(
             const checking = saved.checkingReceipt === true;
             view.patch({
               text: saved.text,
+              references: saved.references,
+              skills: saved.skills,
               files: saved.files,
               model: saved.model,
               busy: checking,
@@ -1039,9 +1023,16 @@ export function bindEmployeeAccountWorkbench(
       function revealAcceptedDraft(owner: DraftOwner, threadId: string) {
         const visible = isVisibleDraft(owner);
         const { workspaceId, employeeInstanceId } = owner.view.scope;
+        const current = getSelected();
+        const geometry = owner.view.snapshot().submittedGeometry;
+        if (visible && current?.root.target.threadId === threadId && geometry)
+          retainComposerGeometry?.(
+            current.root.target.nativeSessionId,
+            geometry,
+            current.signal,
+          );
         closeDraft(owner);
         if (!visible || active.aborted) return;
-        const current = getSelected();
         if (!current || current.root.target.threadId !== threadId) {
           void select(
             { workspaceId, employeeInstanceId, threadId },
@@ -1165,7 +1156,11 @@ export function bindEmployeeAccountWorkbench(
         if (fresh) catalog.evictResource('models');
         view.patch({
           modelsLoading: true,
-          ...(changedAccount && { models: [], currentModel: undefined }),
+          ...(changedAccount && {
+            models: [],
+            modelsVerified: false,
+            currentModel: undefined,
+          }),
         });
         try {
           const result = await catalog.fetch({
@@ -1180,25 +1175,22 @@ export function bindEmployeeAccountWorkbench(
             },
           });
           if (!current()) return;
-          const withKey = (
-            model: AccountDraftModelCatalog['options'][number],
-          ): DraftModel => ({
-            ...model,
-            key: draftModelKey(model.provider, model.model),
-          });
+          const models = result?.options ?? [];
+          const saved = view.snapshot().model;
           view.patch({
-            models: result?.options.map(withKey) ?? [],
-            currentModel: result?.current ? withKey(result.current) : undefined,
+            models,
+            modelsVerified: true,
+            currentModel: result?.current ?? undefined,
+            ...(saved && {
+              model: authorizedDraftModel(saved, models) ?? saved,
+            }),
           });
         } catch {
-          if (current()) view.patch({ models: [], currentModel: undefined });
+          // A sleeping carrier or a temporary read failure gives no new
+          // authorization information. An explicit send rechecks the route.
         } finally {
           if (current()) view.patch({ modelsLoading: false });
         }
-      }
-
-      function draftModelKey(provider: string, model: string) {
-        return JSON.stringify([provider, model]);
       }
 
       function firstMessageTitle(text: string) {
@@ -1208,33 +1200,48 @@ export function bindEmployeeAccountWorkbench(
           : characters.join('') || '含附件的消息';
       }
 
-      function sameDraftModel(
-        a: Pick<DraftModel, 'provider' | 'model' | 'reasoningEffort'>,
-        b: Pick<DraftModel, 'provider' | 'model' | 'reasoningEffort'>,
-      ) {
-        return (
-          a.provider === b.provider &&
-          a.model === b.model &&
-          (b.reasoningEffort === undefined ||
-            a.reasoningEffort === b.reasoningEffort)
-        );
-      }
+      let draftSkillRemote: Context['remote']['skills'] | undefined;
 
-      async function sendDraft(owner: DraftOwner) {
+      async function sendDraft(
+        owner: DraftOwner,
+        submittedGeometry: DraftComposerGeometry | undefined,
+      ) {
         if (owner.recovery) await owner.recovery;
         const { view } = owner;
         const input = view.snapshot();
-        const text = input.text.trim() ? input.text : '';
+        const displayText = input.text.trim() ? input.text : '';
         if (
           draft !== owner ||
           view.signal.aborted ||
           input.busy ||
           input.restoring ||
-          (!text && !input.files.length)
+          (!displayText && !input.files.length)
         )
           return;
+        const intendedModel =
+          input.model && input.modelsVerified
+            ? authorizedDraftModel(input.model, input.models)
+            : input.model;
+        if (input.model && !intendedModel) return;
+        let selectedSkills;
+        try {
+          validateDraftReferences(input);
+          selectedSkills = draftSkills(input);
+        } catch (error) {
+          view.patch({
+            validationError: (error as Error).message,
+            ...(input.failure === 'prepare' && { failure: undefined }),
+          });
+          return;
+        }
         retainedDrafts.set(draftKey(owner), owner);
-        view.patch({ busy: true, checkingReceipt: false, failure: undefined });
+        view.patch({
+          busy: true,
+          validationError: undefined,
+          submittedGeometry,
+          checkingReceipt: false,
+          failure: undefined,
+        });
         const conversation = native.get(
           'conversation',
         ) as ConversationController;
@@ -1290,15 +1297,6 @@ export function bindEmployeeAccountWorkbench(
           const { root } = rootView;
           submittedRoot = root;
           owner.receivedCreation = true;
-          const id = root.target
-            .nativeSessionId as SessionReference['sessionId'];
-          const binding = native.sessions.binding(id);
-          if (
-            !binding ||
-            !binding.session.getSnapshot().blank ||
-            !owner.releasePending
-          )
-            throw Error('Draft binding unavailable');
           const authority = port.firstPrompt?.readAuthority(root);
           const submitting = AbortSignal.any([
             owner.authority,
@@ -1311,6 +1309,38 @@ export function bindEmployeeAccountWorkbench(
             rootView.signal,
             submitting,
           ]);
+          signal.throwIfAborted();
+          const wireText = displayText
+            ? serializeDraftReferences(input, root.target.threadId)
+            : '';
+          if (selectedSkills.length) {
+            const catalog = await draftSkillRemote?.list(
+              {
+                sessionId: root.target
+                  .nativeSessionId as SessionReference['sessionId'],
+              },
+              signal,
+            );
+            signal.throwIfAborted();
+            if (!catalog?.ok) throw Error('Draft skill catalog unavailable');
+            if (
+              !selectedSkills.every(({ name }) =>
+                catalog.value.skills.some((entry) => entry.name === name),
+              )
+            ) {
+              view.patch({ validationError: '所选技能已不可用，请重新选择。' });
+              throw Error('Draft skill unavailable');
+            }
+          }
+          const id = root.target
+            .nativeSessionId as SessionReference['sessionId'];
+          const binding = native.sessions.binding(id);
+          if (
+            !binding ||
+            !binding.session.getSnapshot().blank ||
+            !owner.releasePending
+          )
+            throw Error('Draft binding unavailable');
           const readySignal = AbortSignal.any([
             signal,
             AbortSignal.timeout(8_000),
@@ -1340,7 +1370,6 @@ export function bindEmployeeAccountWorkbench(
                 if (!ok) throw Error('Draft attachment upload failed');
               }),
           ]);
-          const intendedModel = input.model;
           let draftModel: DEntryDraftModel | undefined;
           if (intendedModel) {
             if (port.isHostSelectionCurrent?.(root.target) === false)
@@ -1354,7 +1383,12 @@ export function bindEmployeeAccountWorkbench(
                 intendedModel,
                 signal,
               );
-              if (!draftModel || !sameDraftModel(draftModel, intendedModel))
+              if (
+                !draftModel ||
+                !sameDraftRoute(draftModel, intendedModel) ||
+                (intendedModel.reasoningEffort !== undefined &&
+                  !sameDraftModel(draftModel, intendedModel))
+              )
                 throw Error('Draft model unavailable');
               view.patch({
                 currentModel: {
@@ -1393,8 +1427,13 @@ export function bindEmployeeAccountWorkbench(
             (requestId) => {
               submittedId = requestId;
               owner.requestId = requestId;
-              port.prepareDraftPrompt?.(root, requestId, draftModel);
-              firstMessageTitles.set(root, firstMessageTitle(text));
+              port.prepareDraftPrompt?.(
+                root,
+                requestId,
+                draftModel,
+                selectedSkills.length ? selectedSkills : undefined,
+              );
+              firstMessageTitles.set(root, firstMessageTitle(displayText));
               stagingThreads.delete(root.target.threadId);
               publish();
               if (tracker)
@@ -1421,7 +1460,7 @@ export function bindEmployeeAccountWorkbench(
           // Only evidence for this request decides when to reveal the session.
           submission = conversation.sendSession(
             binding.session,
-            text,
+            wireText,
             ids,
             'queue',
             submitting,
@@ -1469,6 +1508,7 @@ export function bindEmployeeAccountWorkbench(
             view.patch({
               busy: Boolean(submittedId),
               checkingReceipt: Boolean(submittedId),
+              validationError: undefined,
               failure: submittedId ? undefined : 'prepare',
             });
             void recoverDraftReceipt(owner);
@@ -1481,13 +1521,15 @@ export function bindEmployeeAccountWorkbench(
           view.patch({
             busy: false,
             checkingReceipt: false,
-            failure: owner.receivedCreation
-              ? 'prepare'
-              : owner.threadId
-                ? create || replaying
-                  ? 'check'
-                  : 'retry-create'
-                : 'create',
+            failure: view.snapshot().validationError
+              ? undefined
+              : owner.receivedCreation
+                ? 'prepare'
+                : owner.threadId
+                  ? create || replaying
+                    ? 'check'
+                    : 'retry-create'
+                  : 'create',
           });
           if (
             draft === owner &&
@@ -3407,13 +3449,19 @@ export function bindEmployeeAccountWorkbench(
       const loginSessionId = port.loginSessionId;
       if (loginSessionId) {
         native.inject(['conversation', 'remote', 'remote.skills'], (ctx) =>
-          ctx.effect(() =>
-            bindEmployeeVocationalSkills(ctx, port, selection, {
+          ctx.effect(() => {
+            const skills = ctx.remote.skills;
+            draftSkillRemote = skills;
+            const off = bindEmployeeVocationalSkills(ctx, port, selection, {
               onPrefetchReady(prefetch) {
                 prefetchVocationalSkillsRef = prefetch;
               },
-            }),
-          ),
+            });
+            return () => {
+              if (draftSkillRemote === skills) draftSkillRemote = undefined;
+              off();
+            };
+          }),
         );
         native.inject(['conversation', 'allriceEmployeePluginCarrier'], (ctx) =>
           ctx.effect(() => {

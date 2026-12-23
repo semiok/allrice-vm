@@ -86,10 +86,11 @@ suite('4.x delivery smoke proof on the migrated PostgreSQL schema', () => {
       },
       { executionGeneration: '4.0' },
     );
-    const [vm, task, request, run, step, object, deliverable] = Array.from(
-      { length: 7 },
+    const [vm, task, request, step, object, deliverable] = Array.from(
+      { length: 6 },
       () => randomUUID(),
     );
+    const run = task;
     const account = 'smoke-fixture';
     await db`update allrice_users set username=${account} where id=${user}`;
     scope = { org, workspace, user, loginSessionId: login.id };
@@ -150,14 +151,16 @@ suite('4.x delivery smoke proof on the migrated PostgreSQL schema', () => {
   }, 30_000);
   async function publish(tx, overrides = {}) {
     const { org, workspace, user } = scope;
-    const { object, run, step, deliverable } = ids;
+    const { object, step, deliverable } = ids;
     const {
       state = 'ready',
       immutable = true,
       category = 'exports',
       mediaType = 'image/png',
       expired = false,
+      run = ids.run,
       stepId = step,
+      provenanceKind = 'tool_result',
       kind = 'file',
       format = 'png',
       name = fileName,
@@ -177,13 +180,14 @@ suite('4.x delivery smoke proof on the migrated PostgreSQL schema', () => {
     await tx`insert into allrice_workbench_artifacts(version_id,organization_id,workspace_id,owner_id,run_id,kind,
       provenance,request_id,request_digest)
       values(${deliverable},${org},${workspace},${user},${run},${kind},
-        ${db.json({ kind: 'tool_result', runId: run, stepId, operationId: null })},
+        ${db.json({ kind: provenanceKind, runId: run, stepId, operationId: null })},
         ${requestId},${artifact})`;
   }
 
-  async function withDelivery(test, overrides) {
+  async function withDelivery(test, overrides, prepare) {
     await expect(
       db.begin(async (transaction) => {
+        await prepare?.(transaction);
         await publish(transaction, overrides);
         await test(transaction);
         throw rollback;
@@ -202,23 +206,85 @@ suite('4.x delivery smoke proof on the migrated PostgreSQL schema', () => {
     name: '办公交付.docx',
     mediaType: docxMediaType,
     requestId: 'd-entry-data:' + callKey,
+    provenanceKind: 'model_proposal',
+    stepId: null,
   };
-  async function recordExportClaim(tx, overrides = {}) {
-    const { org, workspace, loginSessionId } = scope;
+  async function recordExportEvent(
+    tx,
+    run,
+    sequence,
+    payload,
+    id = randomUUID(),
+  ) {
+    const { org, workspace } = scope;
     await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
-      values(gen_random_uuid(),${org},${workspace},${ids.run},2,'harness.native',
-        ${db.json({
-          source: 'dsh-native-tool-operation-v1',
-          kind: 'claim',
-          tool: 'workspace.export.create',
-          taskId: ids.task,
-          operationId: randomUUID(),
-          turn,
-          loginSessionId,
-          session: { nativeSessionId, threadId: input.threadId },
-          callKey,
-          ...overrides,
-        })})`;
+      values(${id},${org},${workspace},${run},${sequence},'harness.native',${tx.json(payload)})`;
+  }
+
+  async function recordExportPublication(tx, options = {}) {
+    const {
+      run = ids.run,
+      request = {},
+      witness = {},
+      receipt = {},
+      requestSequence = 2,
+      witnessSequence = 3,
+      receiptSequence = 4,
+      witnessOnly = false,
+    } = options;
+    const tool = 'workspace.export.create';
+    const witnessId = randomUUID();
+    const attemptId = randomUUID();
+    const argumentsDigest = 'sha256:' + 'e'.repeat(64);
+    const schemaDigest = 'sha256:' + 'f'.repeat(64);
+    const version = '1';
+    if (!witnessOnly)
+      await recordExportEvent(tx, run, requestSequence, {
+        source: 'dsh-native-execution-evidence-v1',
+        kind: 'request',
+        b: run,
+        executionId: ids.step,
+        nativeAttemptId: attemptId,
+        nativeCursor: 2,
+        turn,
+        contributingRequestIds: [ids.request],
+        managedTools: { [tool]: { version, schemaDigest } },
+        ...request,
+      });
+    await recordExportEvent(
+      tx,
+      run,
+      witnessSequence,
+      {
+        source: 'dsh-native-tool-operation-v1',
+        kind: 'witness',
+        tool,
+        toolVersion: version,
+        toolSchemaDigest: schemaDigest,
+        executionId: ids.step,
+        nativeSessionId,
+        attemptId,
+        cursor: 2,
+        turn,
+        argumentsDigest,
+        ...witness,
+      },
+      witnessId,
+    );
+    const pending = {
+      source: 'dsh-native-workspace-export-v1',
+      state: 'pending',
+      runId: run,
+      witnessId,
+      nativeSessionId,
+      attemptId,
+      argumentsDigest,
+      callKey,
+      ...receipt,
+    };
+    if (!witnessOnly)
+      await recordExportEvent(tx, run, receiptSequence, pending);
+    return pending;
   }
   const find = (proof, changes = {}) =>
     findSmokeCsvDelivery({
@@ -246,13 +312,16 @@ suite('4.x delivery smoke proof on the migrated PostgreSQL schema', () => {
       ).toMatchObject({ width: 1, height: 1 });
     }));
 
-  it.each(['document', 'file'])(
-    'accepts a %s Office artifact with an exact export claim',
-    (kind) =>
+  it.each([
+    ['document', ''],
+    ['file', ':delegated-sources'],
+  ])(
+    'accepts a %s Office artifact with its original export receipt',
+    (kind, suffix) =>
       withDelivery(
         async (tx) => {
-          await recordExportClaim(tx);
-          expect((await officeProof(tx)).objects).toEqual([
+          const receipt = await recordExportPublication(tx);
+          const expected = [
             expect.objectContaining({
               id: ids.object,
               runId: ids.run,
@@ -260,36 +329,122 @@ suite('4.x delivery smoke proof on the migrated PostgreSQL schema', () => {
               mediaType: docxMediaType,
               checksum: metadata.checksum,
             }),
-          ]);
+          ];
+          expect((await officeProof(tx)).objects).toEqual(expected);
+          await recordExportEvent(tx, ids.run, 5, {
+            ...receipt,
+            state: 'readback',
+          });
+          await recordExportEvent(tx, ids.run, 6, {
+            ...receipt,
+            state: 'settled',
+          });
+          expect((await officeProof(tx)).objects).toEqual(expected);
         },
-        { ...officeDelivery, kind },
+        {
+          ...officeDelivery,
+          kind,
+          requestId: officeDelivery.requestId + suffix,
+        },
       ),
   );
 
   it.each([
-    { turn: turn - 1 },
-    { callKey: 'sha256:' + 'd'.repeat(64) },
-    { loginSessionId: randomUUID() },
-    { taskId: randomUUID() },
-    { tool: 'workspace.document.read' },
-  ])('refuses a document when the exact export claim differs: %j', (claim) =>
-    withDelivery(async (tx) => {
-      await recordExportClaim(tx, claim);
-      expect((await officeProof(tx)).objects).toEqual([]);
-    }, officeDelivery),
+    { witness: { turn: turn - 1 } },
+    { request: { turn: turn - 1 } },
+    { witness: { nativeSessionId: 'another-native-session' } },
+    { receipt: { nativeSessionId: 'another-native-session' } },
+    { request: { contributingRequestIds: [randomUUID()] } },
+    { request: { b: randomUUID() } },
+    { request: { executionId: randomUUID() } },
+    { request: { nativeAttemptId: randomUUID() } },
+    { receipt: { attemptId: randomUUID() } },
+    { request: { nativeCursor: 1 } },
+    { request: { managedTools: {} } },
+    { witness: { tool: 'workspace.document.read' } },
+    { receipt: { argumentsDigest: artifact } },
+    { receipt: { callKey: artifact } },
+    { receipt: { witnessId: randomUUID() } },
+    { receipt: { runId: randomUUID() } },
+    { receipt: { state: 'readback' } },
+    { receipt: { state: 'settled' } },
+    { requestSequence: 5 },
+    { witnessSequence: 4, receiptSequence: 3 },
+    { witnessOnly: true },
+  ])(
+    'refuses an Office artifact with missing or mismatched export evidence: %j',
+    (options) =>
+      withDelivery(async (tx) => {
+        await recordExportPublication(tx, options);
+        expect((await officeProof(tx)).objects).toEqual([]);
+      }, officeDelivery),
   );
+
+  it('rejects an obsolete claim on its own', () =>
+    withDelivery(async (tx) => {
+      await recordExportEvent(tx, ids.run, 2, {
+        source: 'dsh-native-tool-operation-v1',
+        kind: 'claim',
+        tool: 'workspace.export.create',
+        taskId: ids.task,
+        operationId: randomUUID(),
+        loginSessionId: scope.loginSessionId,
+        turn,
+        session: { nativeSessionId, threadId: input.threadId },
+        callKey,
+      });
+      expect((await officeProof(tx)).objects).toEqual([]);
+    }, officeDelivery));
+
+  it('rejects Office export evidence bound to another login', () =>
+    withDelivery(async (tx) => {
+      await recordExportPublication(tx);
+      await tx`update allrice_runs set execution_spec=execution_spec ||
+        ${tx.json({ loginSessionId: randomUUID() })} where id=${ids.run}`;
+      expect((await officeProof(tx)).objects).toEqual([]);
+    }, officeDelivery));
+
+  it('rejects another Run’s Office artifact even when this task reads it back', () => {
+    const oldRun = randomUUID();
+    return withDelivery(
+      async (tx) => {
+        const receipt = await recordExportPublication(tx, { run: oldRun });
+        await recordExportEvent(tx, ids.run, 2, {
+          ...receipt,
+          state: 'readback',
+        });
+        await recordExportEvent(tx, ids.run, 3, {
+          ...receipt,
+          state: 'settled',
+        });
+        expect((await officeProof(tx)).objects).toEqual([]);
+      },
+      { ...officeDelivery, run: oldRun },
+      async (tx) => {
+        // The rest of the Run metadata can agree with this task, as in recovery.
+        await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
+        select ${oldRun},organization_id,workspace_id,owner_id,state,execution_spec
+        from allrice_runs where id=${ids.run}`;
+      },
+    );
+  });
 
   it('does not accept an Office export with the wrong MIME', () =>
     withDelivery(
       async (tx) => {
-        await recordExportClaim(tx);
+        await recordExportPublication(tx);
         expect((await officeProof(tx)).objects).toEqual([]);
       },
       { ...officeDelivery, mediaType: 'application/octet-stream' },
     ));
 
   it('keeps the native presented Office branch file-only', async () => {
-    const presented = { ...officeDelivery, requestId: undefined };
+    const presented = {
+      ...officeDelivery,
+      requestId: undefined,
+      provenanceKind: 'tool_result',
+      stepId: ids.step,
+    };
     await withDelivery(async (tx) => {
       expect((await officeProof(tx)).objects).toEqual([]);
     }, presented);

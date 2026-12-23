@@ -1,5 +1,9 @@
 import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
-import { accountMuxSeatStream, brandMediaRelease } from '@allrice/contracts';
+import {
+  accountDraftModelCatalogEndpoint,
+  accountMuxSeatStream,
+  brandMediaRelease,
+} from '@allrice/contracts';
 import { IdentityError } from '@allrice/database';
 import { pluginCarrierFixture } from '../../../../packages/dsh-web-composition/tests/fixtures/employee-plugin-carrier';
 import { createAccountReadLifetime } from '../../../../packages/dsh-web-composition/src/employee-account-read-lifetime';
@@ -2356,6 +2360,50 @@ it('renews an authenticated carrier with its own directory revision and preserve
   expect(history.pushState).not.toHaveBeenCalled();
 });
 
+it('keeps a read-only draft catalog from renewing a retired account carrier', async () => {
+  const f = fixture(false, false, true, 'draft');
+  const original = fetch;
+  const renew = vi.fn(async () => Response.json(f.bootstrap));
+  const rpc = vi.fn(async () =>
+    Response.json(
+      { state: 'renew' },
+      {
+        status: 409,
+        headers: { 'x-allrice-account-renew': '1' },
+      },
+    ),
+  );
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+    if (path.endsWith('/renew')) return renew();
+    if (
+      path.endsWith('/rpc') &&
+      JSON.parse(String(init.body)).endpoint ===
+        accountDraftModelCatalogEndpoint
+    )
+      return rpc();
+    return original(path, init);
+  });
+  const current = f.bootstrap.initial;
+  try {
+    await expect(
+      f.workbench.readDraftModelCatalog!(
+        {
+          workspaceId: current.workspaceId,
+          employeeInstanceId: current.employeeInstanceId,
+          employeeVersionId: crypto.randomUUID(),
+        },
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow('Draft model catalog unavailable');
+    expect(rpc).toHaveBeenCalledOnce();
+    expect(renew).not.toHaveBeenCalled();
+    expect(f.workbench.signal.aborted).toBe(false);
+    expect(f.workbench.getDirectory()?.roots).toEqual([]);
+  } finally {
+    f.cancel();
+  }
+});
+
 it('renews the authenticated draft without an exact Session or a navigation', async () => {
   const f = fixture(false, false, true, 'draft');
   const original = fetch;
@@ -2421,8 +2469,31 @@ it.each([
     const replace = vi.fn();
     Object.assign(location, { replace });
     const readAuthority = f.workbench.queryReadAuthority!();
+    const text = '原始草稿 @企业资料\n第二行 /office ';
     const saved = {
-      text: '原始草稿 @企业资料\n第二行',
+      text,
+      references: [
+        {
+          start: text.indexOf('@'),
+          end: text.indexOf('\n'),
+          target: {
+            fileName: '企业资料',
+            pin: {
+              kind: 'deliverable' as const,
+              objectId: crypto.randomUUID(),
+              checksum: 'sha256:' + 'd'.repeat(64),
+            },
+          },
+        },
+      ],
+      skills: [
+        {
+          start: text.indexOf('/office'),
+          end: text.trimEnd().length,
+          name: 'office',
+          revision: 'fixture-revision',
+        },
+      ],
       files: [
         new File(['原始附件'], 'reference.csv', {
           type: 'text/csv',

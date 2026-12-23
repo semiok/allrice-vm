@@ -241,16 +241,19 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
     },
     { accountHost: true, accountCodexSearch: true },
   );
+  const codexEfforts: string[] = [];
   const codex = await responsesFixture({
     codex: true,
     onRequestBody(body, encoding) {
       const payload = JSON.parse(
         (encoding === 'zstd' ? zstdDecompressSync(body) : body).toString(),
       );
-      expect(responseFixtureTools(payload)).toMatchObject([
-        { type: 'function', name: 'lookup' },
-        { type: 'function', name: 'web_search' },
-      ]);
+      codexEfforts.push(payload.reasoning?.effort);
+      if (codexEfforts.length <= 2)
+        expect(responseFixtureTools(payload)).toMatchObject([
+          { type: 'function', name: 'lookup' },
+          { type: 'function', name: 'web_search' },
+        ]);
     },
   });
   const openai = await responsesFixture({
@@ -310,7 +313,19 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
       reasoningEffort: api.reasoningEffort,
     },
   });
-  const bindings = [fallback, official, freshCall(fallback)];
+  const bindings = [
+    fallback,
+    official,
+    freshCall(fallback),
+    freshCall({
+      ...fallback,
+      native: { ...fallback.native, attemptKind: 'compaction' },
+    }),
+    freshCall({
+      ...fallback,
+      native: { ...fallback.native, attemptKind: 'session-title' },
+    }),
+  ];
   const gateway = await gatewayFixture({
     provider: routing.provider,
     nextBinding: (index) => bindings[index]!,
@@ -368,8 +383,10 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
     ).toBe(false);
     for (let i = 0; i < bindings.length; i++) {
       const input = gateway.input();
+      const attemptKind = bindings[i]!.native.attemptKind;
       const chunks = await gateway.collect({
         ...input,
+        ...(attemptKind !== 'assistant' && { purpose: attemptKind }),
         reasoningEffort: ReasoningEffortId('high'),
         tools: [
           ...(input.tools ?? []),
@@ -386,7 +403,14 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
       });
     }
     const [codexUrl, officialUrl] = Object.keys(upstream);
-    expect(requests).toEqual([codexUrl, officialUrl, codexUrl]);
+    expect(requests).toEqual([
+      codexUrl,
+      officialUrl,
+      codexUrl,
+      codexUrl,
+      codexUrl,
+    ]);
+    expect(codexEfforts).toEqual(['high', 'high', 'high', 'low']);
     expect(
       [...gateway.store.rows.values()].map((receipt) => [
         gateway.store.calls.get(receipt.callId)?.binding.provider,
@@ -396,6 +420,8 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
     ).toEqual([
       ['openai-codex', api.model, 15],
       ['openai', api.model, 15],
+      ['openai-codex', api.model, 15],
+      ['openai-codex', api.model, 15],
       ['openai-codex', api.model, 15],
     ]);
     vi.stubEnv('ALLRICE_OPENAI_API_KEY', 'new-synthetic-key');

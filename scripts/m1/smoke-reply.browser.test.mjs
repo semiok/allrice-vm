@@ -297,7 +297,7 @@ suite(
     it.each(['reply-link', 'presented-file'])(
       'downloads an authenticated real DOCX from the exact turn (%s)',
       async (source) => {
-        const fileName = '冒烟测试.docx';
+        const fileName = '冒烟测试（4）.docx';
         const objectId = id(4);
         const bytes = await docxFixture();
         const checksum =
@@ -367,7 +367,7 @@ suite(
                 (source === 'reply-link'
                   ? assistant(
                       2,
-                      `<a href="https://unrelated.invalid${formal}">outside.docx</a><a href="${publicOrigin}${formal}">${fileName}</a>`,
+                      `<a href="https://unrelated.invalid${formal}">outside.docx</a><a href="${publicOrigin}${formal}"><svg aria-hidden="true"></svg>下载 Word 文档</a>`,
                     )
                   : assistant(2, '文档已生成') + tail(2, fileName)),
             ) +
@@ -397,6 +397,11 @@ suite(
           const observed = await transcript.evaluate(readSmokeReply, {
             prompt,
           });
+          if (source === 'reply-link')
+            expect(observed.fileLinks).toContainEqual({
+              href: publicOrigin + formal,
+              text: '下载 Word 文档',
+            });
           const proof = {
             threadId: selection.threadId,
             nativeSessionId,

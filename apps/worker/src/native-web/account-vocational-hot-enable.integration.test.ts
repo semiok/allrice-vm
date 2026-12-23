@@ -27,6 +27,7 @@ import {
   createDEntryTaskQueue,
   dEntryDelegationDeliveryIds,
   createEmployeeInstance,
+  getDraftInvocableSkillCatalog,
   createSession,
   dEntryReleasePolicyKey,
   isDEntryNativeRunJournalCurrent,
@@ -114,6 +115,7 @@ import { createEmployeeTaskDispatcher } from './employee-task-queue.js';
 import { runAccountTeamTaskControl } from '../../test/account-team-task-control.fixture.js';
 import * as nativeSkills from './skill-source.js';
 import { createBrowserArtifacts } from '../../../../packages/dsh-web-composition/tests/browser-artifacts.ts';
+import { assertSkillModelHistory } from '../person-vm/model-authorization/account-model-history.js';
 import {
   matchesSkillDispatchFence,
   readSkillDispatchFence,
@@ -2158,11 +2160,68 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect.objectContaining({ name: market.name }),
           ]),
         });
+        const cold = await getDraftInvocableSkillCatalog(
+          context,
+          employee.id,
+          signal,
+        );
+        const visible = z
+          .object({
+            skills: z.array(
+              z.object({
+                name: z.string(),
+                description: z.string(),
+                modelInvocable: z.boolean(),
+              }),
+            ),
+          })
+          .parse(catalog.value).skills;
+        expect(
+          cold.map(({ revision, ...skill }) => {
+            expect(revision).toMatch(/^sha256:[a-f0-9]{64}$/);
+            return skill;
+          }),
+        ).toEqual(
+          expect.arrayContaining([
+            visible.find(({ name }) => name === market.name),
+          ]),
+        );
+        expect(visible).toEqual(
+          expect.arrayContaining(
+            cold.map(({ name, description, modelInvocable }) => ({
+              name,
+              description,
+              modelInvocable,
+            })),
+          ),
+        );
         if (!catalog.skillObservation || !page.pinSkillPublication)
           throw Error('Missing scoped native catalog observation');
         const publication = page.pinSkillPublication(catalog.skillObservation);
         await publication.verify(signal);
-        await change('disable');
+        const fence = catalog.skillObservation.fence;
+        const waiting = deferred<void>();
+        const providerWrite = vi.fn();
+        const send = waiting.promise.then(() =>
+          db.begin(async (tx) => {
+            await assertSkillModelHistory(tx, session, fence, signal);
+            providerWrite();
+          }),
+        );
+        try {
+          await change('disable');
+        } finally {
+          waiting.resolve();
+          await expect(send).rejects.toThrow();
+        }
+        expect(providerWrite).not.toHaveBeenCalled();
+        expect(
+          await getDraftInvocableSkillCatalog(context, employee.id, signal),
+        ).not.toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ name: market.name }),
+          ]),
+        );
         await expect(publication.verify(signal)).rejects.toHaveProperty(
           'reason',
           'catalog_changed',

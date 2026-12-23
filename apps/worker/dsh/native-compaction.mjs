@@ -140,6 +140,7 @@ export function accountCompactionEngine(Native, LlmError) {
             active.throwIfAborted();
             request.provider = selected.provider;
             request.model = selected.model;
+            request.reasoningEffort = selected.reasoningEffort;
           }
           return next();
         },

@@ -83,6 +83,14 @@
   display: none !important;
 }
 
+.scheduleSurface
+  :global(
+    span[role='group']:has(button[aria-haspopup='menu'][aria-label=''])
+      > button:first-child
+  ) {
+  border-radius: var(--dsw-radius-md);
+}
+
 .panel :global([data-testid='task-manager-page']) :global(h1) {
   font: var(--dsw-font-xl-24);
 }
@@ -112,6 +120,34 @@
   :global([data-testid='task-manager-page'])
   :global(li > button[aria-describedby]:focus-visible) {
   outline-offset: calc(-1 * var(--ar-focus-ring-width));
+}
+
+.scheduleSurface
+  :global(
+    [data-testid='schedule-recommendations']
+      > ul
+      > li:not(
+        :has(
+          > button[aria-describedby$='-dailyBrief-schedule'],
+          > button[aria-describedby$='-weeklyReview-schedule'],
+          > button[aria-describedby$='-topicTracking-schedule'],
+          > button[aria-describedby$='-workout-schedule']
+        )
+      )
+  ) {
+  display: none;
+}
+
+@container (width > 600px) {
+  .panel
+    .scheduleSurface
+    :global(
+      [data-testid='schedule-recommendations']
+        > ul
+        > li:has(> button[aria-describedby$='-weeklyReview-schedule'])
+    ) {
+    border-block-start: 0;
+  }
 }
 
 .scheduleCardScope

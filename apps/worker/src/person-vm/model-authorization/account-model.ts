@@ -29,6 +29,8 @@ export type { AccountModelEvidenceReader } from './account-model-evidence.js';
 
 import {
   DEntryDelegationOriginSchema,
+  DEntryDraftSkillsSchema,
+  dEntryDraftSkillsKey,
   dEntryDelegatedFileProofId,
   DEntryGoalModelReceiptSchema,
   DEntryTeamReturnAuthorizationSchema,
@@ -803,6 +805,17 @@ export function createProductionAccountModel(
 
     markStage?.('account_authority');
     const acceptedTask = task;
+    const draftSkills =
+      kind === 'assistant' &&
+      !parent &&
+      !rootRelay &&
+      attempt.priorAssistantSequence === undefined &&
+      task.source === 'prompt'
+        ? DEntryDraftSkillsSchema.optional().parse(
+            task.input[dEntryDraftSkillsKey],
+          )
+        : undefined;
+    if (draftSkills && !wanted.skillHistoryFence) return denied();
     const taskTeamIntent = readDEntryAdmittedTeamIntent(
       task.input,
       root.binding.nativeSessionId,
@@ -2067,7 +2080,11 @@ export function createProductionAccountModel(
           }
         : undefined,
       ...capability?.nativeFlags,
+      ...(draftSkills && {
+        draftSkillInput: { messageId, skills: draftSkills },
+      }),
       requiresCompleteModelRequest: Boolean(
+        draftSkills ||
         protectMaterialHistory ||
         capability?.requiresCompleteModelRequest ||
         forwardedFiles ||

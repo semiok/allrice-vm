@@ -130,7 +130,7 @@ export function apply(ctx: Context) {
   );
   for (const [name, id] of [
     ['settings.general.item', 'language'],
-    ['settings.general.group.updates.item', 'current-version'],
+    ['settings.general.group', 'updates'],
   ] as const)
     ctx.slots.inject(name, () =>
       ctx.slots.register({ name, id, priority: -100 }, () => null),
@@ -149,7 +149,7 @@ export function apply(ctx: Context) {
         locale.register('conversation', pack.id, {
           'hero.headline': '',
           'hero.preview': '',
-          'placeholder.hero': '发消息或创建任务, / 调用指令, @ 文件或对话',
+          'placeholder.hero': '发消息或创建任务, / 调用指令, @ 文件或员工',
           'error.sessionInUse': pack.sessionInUse,
         }),
         locale.register('model', pack.id, {
