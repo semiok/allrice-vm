@@ -40,6 +40,8 @@ import {
   ACCOUNT_OPENAI_SOL_HIGH,
   accountDraftModelCatalogEndpoint,
   accountDraftModelCatalogResult,
+  decodeEmployeeFileMention,
+  DEntryDraftModelSchema,
   accountModelSelectionRevisionHeader,
   employeeColorPalette,
   materialsSciencePackRelease,
@@ -82,6 +84,7 @@ import {
   readDEntryAccountModelSelection,
   readLockedPersonVmEmployeeInstructions,
   readPlatformModelSettings,
+  requireEmployeePanelsAccess,
   withDEntryAccountModelPoolDispatch,
   subscribeDEntryEmployeeArchive,
   subscribeDEntryTaskWakeups,
@@ -92,6 +95,15 @@ import * as database from '../../database/src/core/client';
 import * as modelGateway from '../../model-gateway/src/index';
 import { preparePersonNativeWebRoster } from '../../database/src/employees/native-web-roster';
 import { publishBrandMediaReference } from '../../../apps/worker/test/account-brand-media-reference.fixture';
+import { createEmployeePanelsHandlers } from '../../../apps/web/lib/d-entry/employee-panels-http';
+import { employeePanelsDependencies } from '../../../apps/web/lib/d-entry/employee-panels-context';
+import { readVocationalSkills } from '../../../apps/web/lib/d-entry/employee-panels-skill-writes';
+import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
+import { createProductionFileMentionContext } from '../../../apps/worker/src/person-vm/production-file-mentions';
+import type {
+  GatewayModelInput,
+  ModelCallBinding,
+} from '@allrice/model-gateway';
 import { fixtureSkillPageAuthority } from '../../../apps/worker/test/account-skill-page.fixture';
 import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
 import {
@@ -2573,6 +2585,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'appearance-no-storage'
           | 'settings-lifetime'
           | 'composer-parity'
+          | 'draft-native-menus'
           | 'composer-handoff-overlay'
           | 'composer-handoff-classic'
           | 'timeout'
@@ -2733,6 +2746,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   import.meta.url,
                 ),
                 patch: [
+                  ...(selectedScenario === 'draft-native-menus'
+                    ? [
+                        {
+                          id: 'composition-test-fixture',
+                          config: { firstPromptDraftSkill: true },
+                        },
+                      ]
+                    : []),
                   ...accountNativeProfileRestrictions.filter(
                     (entry) =>
                       'insert' in entry ||
@@ -4510,6 +4531,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 release: Promise<void>;
               }
             | undefined;
+          const draftPanelHandlers = createEmployeePanelsHandlers({
+            ...employeePanelsDependencies,
+            storage: () => runtimeFixtureStorage(db),
+          });
           listener.on('request', (request, response) => {
             if (lifetime.signal.aborted) {
               response.destroy();
@@ -4735,6 +4760,58 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 authorityGate.entered();
                 await whileFixtureOpen(authorityGate.release);
                 if (response.destroyed) return;
+              }
+              if (selectedScenario === 'draft-native-menus') {
+                const panel = `/api/v1/d-entry/panels/${employeeInstanceId}/`;
+                const handler =
+                  url.pathname === panel + 'materials'
+                    ? draftPanelHandlers.queryMaterials
+                    : url.pathname === panel + 'deliverables'
+                      ? request.method === 'POST'
+                        ? draftPanelHandlers.uploadDeliverable
+                        : draftPanelHandlers.listDeliverables
+                      : url.pathname === panel + 'vocational-skills'
+                        ? readVocationalSkills
+                        : undefined;
+                if (handler) {
+                  const headers = new Headers();
+                  for (
+                    let index = 0;
+                    index < request.rawHeaders.length;
+                    index += 2
+                  )
+                    headers.append(
+                      request.rawHeaders[index]!,
+                      request.rawHeaders[index + 1]!,
+                    );
+                  const chunks: Buffer[] = [];
+                  if (request.method === 'POST')
+                    for await (const chunk of request) chunks.push(chunk);
+                  const reply = await accountCookie.run(session, () =>
+                    handler(
+                      new Request(url, {
+                        method: request.method,
+                        headers,
+                        signal: disconnected.signal,
+                        ...(request.method === 'POST' && {
+                          body: Buffer.concat(chunks).toString('utf8'),
+                        }),
+                      }),
+                      {
+                        params: Promise.resolve({
+                          panelEmployeeInstanceId: employeeInstanceId,
+                        }),
+                      },
+                    ),
+                  );
+                  for (const [key, value] of reply.headers)
+                    response.setHeader(key, value);
+                  return send(
+                    Buffer.from(await reply.arrayBuffer()),
+                    reply.headers.get('content-type') ?? 'application/json',
+                    reply.status,
+                  );
+                }
               }
               if (
                 await accountCookie.run(session, () =>
@@ -5078,6 +5155,335 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             page.waitForURL(
               (url) => url.searchParams.get('threadId') === threadId,
             );
+          async function openDraftModelChoices() {
+            const root = page.locator('[data-draft-model-pane="root"]');
+            const models = page.locator('[data-draft-model-pane="models"]');
+            await root.or(models).waitFor();
+            if (await root.isVisible())
+              await root.getByRole('menuitem', { name: /^模型/ }).click();
+            await models.waitFor();
+            return models;
+          }
+          if (selectedScenario === 'draft-native-menus') {
+            phase = selectedScenario;
+            const root = directory.roots[0]!;
+            const selection = { workspaceId, employeeInstanceId };
+            const material = await publishBrandMediaReference(
+              isolated,
+              context,
+              {
+                fileName: '首发企业资料.txt',
+                text: 'MANAGED_DRAFT_MATERIAL_MARKER',
+              },
+            );
+            const panel = createEmployeePanelsHttpClient(selection, {
+              expectedViewerId: viewerId,
+              expectedLoginSessionId: login.id,
+              fetch: (input, init = {}) => {
+                const headers = new Headers(init.headers);
+                headers.set('cookie', 'allrice_session=' + token);
+                headers.set('origin', origin);
+                return fetch(new URL(String(input), origin), {
+                  ...init,
+                  headers,
+                });
+              },
+            });
+            const deliveryName = '本人交付文件.md';
+            const delivery = await panel.uploadDeliverable(
+              {
+                workspaceId,
+                requestId: randomUUID(),
+                fileName: deliveryName,
+                mediaType: 'text/markdown',
+                contentBase64: Buffer.from(
+                  'MANAGED_DRAFT_DELIVERY_MARKER',
+                ).toString('base64'),
+              },
+              active,
+            );
+            await db`insert into allrice_deliverable_versions
+              (id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
+              values (${randomUUID()},${organizationId},${workspaceId},${viewerId},
+                ${delivery.objectId},${randomUUID()},1,${root.threadId},${deliveryName},'markdown')`;
+            await page.goto(
+              origin +
+                '/?' +
+                new URLSearchParams({ ...selection, threadId: root.threadId }),
+            );
+            await waitForFocusedRoot(root);
+            // Settle the already mounted native composer's catalog warm-up
+            // before measuring the draft. Reply timestamps can lag the click.
+            await expect
+              .poll(() =>
+                ['commands/list', 'skills/list'].every((method) =>
+                  calls.some(
+                    (entry) => entry.method === method && entry.wireOk === true,
+                  ),
+                ),
+              )
+              .toBe(true);
+            const nativeBefore = await guestSessions();
+            const savedThreads = () => db`select id from allrice_chat_sessions
+              where owner_id=${viewerId} and workspace_id=${workspaceId} order by id`;
+            const instance = () =>
+              db`select instance_id,lease_epoch,vm_id from person_virtual_machines where person_id=${viewerId}`;
+            const before = {
+              threads: await savedThreads(),
+              vm: await instance(),
+            };
+            const preSendRpc: string[] = [];
+            const recordDraftRpc = (request: PlaywrightRequest) => {
+              if (
+                request.url() === origin + '/api/v1/d-entry/account/rpc' &&
+                request.method() === 'POST'
+              )
+                preSendRpc.push(request.postDataJSON().endpoint);
+            };
+            page.on('request', recordDraftRpc);
+            const guestBefore = guestStatuses.length;
+            const local = localSessionDraft(page);
+            const plus = page.getByRole('button', {
+              name: /和 产品策划 开新会话/,
+            });
+            await plus.click();
+            const editor = local.getByRole('textbox');
+            const menu = page.locator('[data-draft-trigger-menu]');
+            const choose = (name: string | RegExp) =>
+              menu.getByRole('menuitem', { name }).click();
+            await editor.fill('/file');
+            const fileDialog = page.waitForEvent('filechooser');
+            await choose('/file');
+            await (
+              await fileDialog
+            ).setFiles({
+              name: '首发附件.txt',
+              mimeType: 'text/plain',
+              buffer: Buffer.from('test file'),
+            });
+            await editor.fill('/model');
+            await choose('/model');
+            const models = await openDraftModelChoices();
+            await models
+              .getByRole('menuitemradio', { name: /OpenAI API/ })
+              .click();
+
+            await editor.fill('/office');
+            await choose(/^\/office(?:\s|$)/);
+            await editor.pressSequentially('请核对 @');
+            await choose('企业资料');
+            await choose(material.fileName);
+            await editor.pressSequentially('和 @');
+            await choose(deliveryName);
+            await editor.pressSequentially('后通知 @');
+            await choose('数据分析');
+            expect(await editor.inputValue()).toContain(
+              '/office 请核对 @首发企业资料.txt 和 @本人交付文件.md 后通知 @数据分析',
+            );
+            expect(
+              await local
+                .getByRole('button', { name: '移除附件 首发附件.txt' })
+                .count(),
+            ).toBe(1);
+            expect(await savedThreads()).toEqual(before.threads);
+            expect(await instance()).toEqual(before.vm);
+            expect(explicitCreates).toEqual([]);
+            expect(await guestSessions()).toEqual(nativeBefore);
+            const forbidden =
+              /^(skills\/list|commands\/list|sessionReferenceResolver\/.*|session\/selectModel|session\/prompt)$/;
+            page.off('request', recordDraftRpc);
+            expect(
+              preSendRpc.filter((method) => forbidden.test(method)),
+            ).toEqual([]);
+            expect(
+              guestStatuses
+                .slice(guestBefore)
+                .filter(({ method }) => forbidden.test(method)),
+            ).toEqual([]);
+
+            await runtime.close();
+            expect(await taskQueue.cancel(context, queued.id)).toBe(
+              'cancelled',
+            );
+            await taskQueue.configureAccount(viewerId, 2);
+            const loaded =
+              Promise.withResolvers<
+                Parameters<DEntryTaskNativeInbox['send']>[0]
+              >();
+            const draftRuntime = startDraftPromptRuntime(async (task) => {
+              const { revision, ...model } = DEntryDraftModelSchema.parse(
+                task.input.draftModelExpectation,
+              );
+              expect(revision).toBeGreaterThan(0);
+              expect(
+                await guestRpc('session/selectModel', {
+                  request: { sessionId: task.nativeSessionId, ...model },
+                }),
+              ).toMatchObject({ selected: model });
+              loaded.resolve(task);
+            });
+            try {
+              await local.getByRole('button', { name: '发送消息' }).click();
+              const task = await waitForAccountFixture(
+                'the structured draft intake',
+                loaded.promise,
+                12_000,
+              ).catch(async (cause: unknown) => {
+                throw Error(
+                  JSON.stringify({
+                    draft: await local.allTextContents(),
+                    calls: calls.slice(-12),
+                    failures: failedResponses.slice(-6),
+                    console: consoleErrors.slice(-4),
+                  }),
+                  { cause },
+                );
+              });
+              expect(task.input.draftSkillsExpectation).toEqual([
+                {
+                  name: 'office',
+                  revision: expect.stringMatching(/^sha256:/),
+                },
+              ]);
+              expect(task.input.draftModelExpectation).toMatchObject({
+                provider: 'openai',
+                model: 'gpt-6.2-sol',
+                reasoningEffort: 'high',
+              });
+              const content = z
+                .object({
+                  content: z.array(
+                    z.object({ type: z.string(), text: z.string().optional() }),
+                  ),
+                })
+                .parse(task.input.request).content;
+              expect(content.some(({ type }) => type === 'file')).toBe(true);
+              const text = content.find(({ type }) => type === 'text')?.text;
+              expect(text).toContain('/office');
+              expect(text).toContain('@数据分析');
+              expect(
+                text
+                  ?.split('\n')
+                  .map(decodeEmployeeFileMention)
+                  .filter(Boolean),
+              ).toEqual([
+                expect.objectContaining({
+                  threadId: task.threadId,
+                  label: material.fileName,
+                  pin: expect.objectContaining({
+                    kind: 'material',
+                    sourceId: material.pin.sourceId,
+                  }),
+                }),
+                expect.objectContaining({
+                  threadId: task.threadId,
+                  label: deliveryName,
+                  pin: expect.objectContaining({
+                    kind: 'deliverable',
+                    objectId: delivery.objectId,
+                  }),
+                }),
+              ]);
+              await waitForThreadAddress(task.threadId);
+              const native = await vi
+                .waitFor(
+                  async () => {
+                    const payload = JSON.parse(
+                      await readFile(
+                        join(
+                          host.root,
+                          'fixture-plugin',
+                          'draft-model-input.json',
+                        ),
+                        'utf8',
+                      ),
+                    ) as Pick<
+                      GatewayModelInput,
+                      'messages' | 'reasoningEffort'
+                    > & { sessionId: string; provider: string; model: string };
+                    expect(payload.sessionId).toBe(task.nativeSessionId);
+                    return payload;
+                  },
+                  { timeout: 8_000 },
+                )
+                .catch(async (cause: unknown) => {
+                  const nativeTurn = await readFile(
+                    join(
+                      host.root,
+                      'fixture-plugin',
+                      'draft-turn-' + task.nativeSessionId + '.json',
+                    ),
+                    'utf8',
+                  ).catch(() => '');
+                  throw Error(
+                    'Native first prompt did not reach the model ' + nativeTurn,
+                    { cause },
+                  );
+                });
+              expect(native).toMatchObject({
+                provider: 'openai',
+                model: 'gpt-6.2-sol',
+                reasoningEffort: 'high',
+              });
+              expect(native.messages).toEqual(
+                expect.arrayContaining([
+                  expect.objectContaining({
+                    source: expect.objectContaining({
+                      kind: 'skill-invocation',
+                      name: 'office',
+                    }),
+                    content: expect.arrayContaining([
+                      expect.objectContaining({
+                        text: expect.stringContaining(
+                          'DRAFT_NATIVE_SKILL_INJECTION_MARKER',
+                        ),
+                      }),
+                    ]),
+                  }),
+                ]),
+              );
+              const human = native.messages.find(
+                (message) =>
+                  message.role === 'user' &&
+                  message.source?.kind === 'user' &&
+                  message.content.some(
+                    (part) => part.type === 'text' && part.text === text,
+                  ),
+              );
+              expect(human?.id).toBeTypeOf('string');
+              const identity = await requireEmployeePanelsAccess(context, {
+                ...selection,
+                threadId: task.threadId,
+              });
+              const prepare = createProductionFileMentionContext(
+                runtimeFixtureStorage(db),
+              );
+              const references = await prepare(
+                {
+                  provider: native.provider,
+                  context,
+                  employeeInstanceId,
+                  employeeRelease: identity.employeeVersionId,
+                  allriceThreadRef: task.threadId,
+                } as ModelCallBinding,
+                native.messages,
+                new Set([human!.id!]),
+                active,
+              );
+              expect(JSON.stringify(references?.messages)).toContain(
+                material.text,
+              );
+              expect(JSON.stringify(references?.messages)).toContain(
+                'MANAGED_DRAFT_DELIVERY_MARKER',
+              );
+              const dispatch = vi.fn(async () => {});
+              await references!.withCurrent(active, undefined, dispatch);
+              expect(dispatch).toHaveBeenCalledOnce();
+            } finally {
+              await draftRuntime.close();
+            }
+            return;
+          }
           if (selectedScenario === 'composer-parity') {
             const root = directory.roots[0]!;
             const previous = directory.roots[1]!.nativeSessionId;
@@ -5269,6 +5675,40 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .getByRole('button', { name: /和 产品策划 开新会话/ })
                   .click();
                 const input = local.getByRole('textbox');
+                const model = local.getByRole('button', {
+                  name: '选择模型',
+                  exact: true,
+                });
+                await expect.poll(() => model.isEnabled()).toBe(true);
+                if (fontSize === 14 && width === 1440) {
+                  await model.click();
+                  const menu = page.locator('[data-draft-model-pane="root"]');
+                  await menu
+                    .getByRole('menuitem', { name: /^推理等级/ })
+                    .click();
+                  const efforts = page.locator(
+                    '[data-draft-model-pane="efforts"]',
+                  );
+                  await expect
+                    .poll(() =>
+                      efforts.getByRole('menuitemradio').allInnerTexts(),
+                    )
+                    .toEqual(['High']);
+                  expect(
+                    await efforts
+                      .getByRole('menuitemradio')
+                      .getAttribute('aria-checked'),
+                  ).toBe('true');
+                  await page.keyboard.press('Escape');
+                  await expect
+                    .poll(() =>
+                      model.evaluate(
+                        (element) => element === document.activeElement,
+                      ),
+                    )
+                    .toBe(true);
+                }
+
                 await expect
                   .poll(() =>
                     input.evaluate((node) =>
@@ -5725,7 +6165,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   await newA.click();
                 }
                 await model.click();
-                await page.getByRole('option', { name: /OpenAI API/ }).click();
+                await (
+                  await openDraftModelChoices()
+                )
+                  .getByRole('menuitemradio', { name: /OpenAI API/ })
+                  .click();
               }
               const text = '续期后仍在当前员工的草稿中 @资料';
               await local.getByRole('textbox').fill(text);
@@ -5771,23 +6215,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 Object.fromEntries(selectedBeforeRenewal.searchParams),
               ).toEqual(startup);
               await page.route(
-                rpcUrl,
-                (route) =>
-                  route.fulfill({
-                    status: 409,
-                    headers: { 'x-allrice-account-renew': '1' },
-                  }),
+                origin + '/api/v1/d-entry/account/status',
+                (route) => route.fulfill({ status: 404 }),
                 { times: 1 },
               );
-              await page.evaluate(
-                (selection) => {
-                  void window.__ALLRICE_ACCOUNT_WORKBENCH__!
-                    .readDraftModelCatalog!(
-                    selection,
-                    new AbortController().signal,
-                  ).catch(() => {});
-                },
-                { ...scope, employeeVersionId: employee.currentVersion.id },
+              await page.evaluate(() =>
+                window.dispatchEvent(new Event('focus')),
               );
               expect((await renewing).postDataJSON().selection).toEqual(
                 startup,
@@ -6116,7 +6549,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     { cause },
                   );
                 });
-                await page.getByRole('option', { name: /OpenAI API/ }).click();
+                await (
+                  await openDraftModelChoices()
+                )
+                  .getByRole('menuitemradio', { name: /OpenAI API/ })
+                  .click();
               }
               await local.getByRole('textbox').fill(content);
               await local.locator('input[type="file"]').setInputFiles({
@@ -6202,26 +6639,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     new URL(frame.url()).searchParams.get('mode') === 'draft',
                   timeout: 20_000,
                 });
-                const renewReply = (route: Route) =>
-                  route.fulfill({
-                    status: 409,
-                    headers: { 'x-allrice-account-renew': '1' },
-                  });
-                await page.route(rpcUrl, renewReply, { times: 1 });
-                await page.evaluate(
-                  (selection) => {
-                    void window.__ALLRICE_ACCOUNT_WORKBENCH__!
-                      .readDraftModelCatalog!(
-                      selection,
-                      new AbortController().signal,
-                    ).catch(() => {});
-                  },
-                  {
-                    ...scope,
-                    employeeVersionId: directory.workspace.employees.find(
-                      ({ instanceId }) => instanceId === employeeInstanceId,
-                    )!.currentVersion.id,
-                  },
+                await page.route(
+                  origin + '/api/v1/d-entry/account/status',
+                  (route) => route.fulfill({ status: 404 }),
+                  { times: 1 },
+                );
+                await page.evaluate(() =>
+                  window.dispatchEvent(new Event('focus')),
                 );
                 await navigation;
                 await renewalReceipt;
@@ -14949,8 +15373,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             holdDraftCatalog = undefined;
           }
           await offModel.click();
-          await page
-            .getByRole('option', { name: /GPT-6\.2 Sol.*OpenAI API/ })
+          await (
+            await openDraftModelChoices()
+          )
+            .getByRole('menuitemradio', { name: /GPT-6\.2 Sol.*OpenAI API/ })
             .click();
           const pickerBeforeExplicitSend = await savedEmployeeChoices();
           const offRuntime = startDraftPromptRuntime();
@@ -15096,8 +15522,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           });
           await offModel.click();
-          await page
-            .getByRole('option', { name: /GPT-6\.2 Sol.*Codex OAuth/ })
+          await (
+            await openDraftModelChoices()
+          )
+            .getByRole('menuitemradio', { name: /GPT-6\.2 Sol.*Codex OAuth/ })
             .click();
           await modelRetry.click();
           await expectBuiltInDraftAdmission(offRoot.nativeSessionId);
@@ -15298,9 +15726,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect([403, 404]).toContain(wrongVersion.status);
             await wrongVersion.body?.cancel();
             await picker.click();
-            const authorized = page.getByRole('option', {
-              name: /GPT-6\.2 Sol.*OpenAI API/,
-            });
+            const authorized = (await openDraftModelChoices()).getByRole(
+              'menuitemradio',
+              {
+                name: /GPT-6\.2 Sol.*OpenAI API/,
+              },
+            );
             await authorized.click();
             expect(await picker.innerText()).toMatch(/OpenAI API\s+High$/);
             await expect.poll(() => coldPackRead).toBe(true);
@@ -15619,6 +16050,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       [
         'settings-lifetime',
         'unmounts native settings before revocation and pagehide, then restores one shell',
+      ],
+      [
+        'draft-native-menus',
+        'uses sessionless native-style draft menus and submits the complete structured first prompt',
       ],
       [
         'composer-parity',

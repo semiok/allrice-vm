@@ -15,6 +15,7 @@ import {
   accountModelSelectionRevisionHeader,
   DEntryDraftModelSchema,
   type DEntryDraftModel,
+  type DEntryDraftSkill,
   accountPromptPendingSchema,
   accountPreparationResult,
   accountStartupSelectionSchema,
@@ -1102,6 +1103,7 @@ export function createAccountWorkbenchBrowser(
     {
       requestId: string;
       draftModel?: DEntryDraftModel;
+      draftSkills?: readonly DEntryDraftSkill[];
     }
   >();
   const draftModelListeners = new Set<() => void>();
@@ -1908,16 +1910,25 @@ export function createAccountWorkbenchBrowser(
     active.throwIfAborted();
     if (dispatchedAccount !== accountId)
       throw new DOMException('Superseded account carrier', 'AbortError');
-    return acceptAccountReply(reply, active);
+    return acceptAccountReply(
+      reply,
+      active,
+      path !== 'rpc' || fields.endpoint !== accountDraftModelCatalogEndpoint,
+    );
   }
 
-  function acceptAccountReply(reply: Response, active: AbortSignal) {
+  function acceptAccountReply(
+    reply: Response,
+    active: AbortSignal,
+    renew = true,
+  ) {
     active.throwIfAborted();
     // A forbidden operation is distinct from a withdrawn account. The Host
     // sends the withdrawn account receipt on the account socket.
     if (reply.status === 401) cancel('sign-in');
     if (reply.status === 410) cancel('denied');
     if (
+      renew &&
       reply.status === 409 &&
       reply.headers.get('x-allrice-account-renew') === '1'
     )
@@ -4079,9 +4090,9 @@ export function createAccountWorkbenchBrowser(
         ),
       });
     },
-    prepareDraftPrompt(root, requestId, draftModel) {
+    prepareDraftPrompt(root, requestId, draftModel, draftSkills) {
       localDraftRoots.add(root);
-      draftPrompts.set(root, { requestId, draftModel });
+      draftPrompts.set(root, { requestId, draftModel, draftSkills });
     },
     get accountId() {
       return accountId;
@@ -4934,6 +4945,8 @@ export function createAccountWorkbenchBrowser(
                   ...(promptReceipt && { promptReceipt }),
                   ...(!promptReceipt &&
                     draft?.draftModel && { draftModel: draft.draftModel }),
+                  ...(!promptReceipt &&
+                    draft?.draftSkills && { draftSkills: draft.draftSkills }),
                 },
                 caller,
               );

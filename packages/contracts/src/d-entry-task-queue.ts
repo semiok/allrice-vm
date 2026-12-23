@@ -32,6 +32,26 @@ export const DEntryDraftModelSchema = z.strictObject({
   reasoningEffort: z.string().min(1).max(32),
 });
 export type DEntryDraftModel = z.infer<typeof DEntryDraftModelSchema>;
+export const dEntryDraftSkillsKey = 'draftSkillsExpectation';
+export const DEntryDraftSkillSchema = z.strictObject({
+  name: z
+    .string()
+    .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
+    .max(128),
+  revision: z.string().min(1).max(256),
+});
+export const DEntryDraftSkillsSchema = z
+  .array(DEntryDraftSkillSchema)
+  .nonempty()
+  .refine(
+    (skills) => new Set(skills.map(({ name }) => name)).size === skills.length,
+  );
+export type DEntryDraftSkill = z.infer<typeof DEntryDraftSkillSchema>;
+export const DraftSkillCandidateSchema = DEntryDraftSkillSchema.extend({
+  description: z.string(),
+  modelInvocable: z.boolean(),
+});
+export type DraftSkillCandidate = z.infer<typeof DraftSkillCandidateSchema>;
 export const D_ENTRY_DELEGATION_RESERVE_THRESHOLD = 13;
 export const D_ENTRY_DELEGATION_ACTIVE_TASK_LIMIT = 13;
 

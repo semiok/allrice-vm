@@ -95,9 +95,7 @@ export async function verifyDraftComposerParity(
         ? card.querySelector('[data-composer-action="send"]')!
         : trailing.lastElementChild!;
       const model = trailing.querySelector(
-        local
-          ? '[data-slot="workbench-select-trigger"]'
-          : '[aria-haspopup="menu"]',
+        local ? '[data-draft-model-trigger]' : '[aria-haspopup="menu"]',
       )!;
       const effort = local
         ? model.querySelector('[data-draft-model-effort]')
@@ -316,13 +314,20 @@ export async function verifyDraftComposerParity(
         }
         await editor.fill('');
         if (width === 390 && theme === 'light') {
-          const model = draft.locator('[data-slot="workbench-select-trigger"]');
+          const model = draft.locator('[data-draft-model-trigger]');
           await model.hover();
           expect(
-            await model.evaluate(
-              (node) => getComputedStyle(node, '::before').height,
-            ),
-          ).toBe('28px');
+            await model.evaluate((node) => {
+              const style = getComputedStyle(node);
+              return {
+                height: style.height,
+                background: style.backgroundColor,
+              };
+            }),
+          ).toEqual({
+            height: '28px',
+            background: expect.not.stringMatching(/^rgba\(0, 0, 0, 0\)$/),
+          });
           const guide = localSessionDraft(page);
           await guide.locator('[data-guide-page]').first().click();
           const back = guide.getByRole('button', {
@@ -541,6 +546,13 @@ export async function recordFirstPromptComposer(page: Page) {
             ? draft.querySelector('[data-composer-action="attach"]')
             : row?.firstElementChild?.querySelector('button'),
         ),
+        model: shape(
+          draft
+            ? draft.querySelector('[data-draft-model-trigger]')
+            : row?.querySelector(
+                '[data-slot="conversation.input.model"] button, button[aria-label^="选择模型，当前"]',
+              ),
+        ),
         primary: shape(
           draft
             ? draft.querySelector('[data-composer-action="send"]')
@@ -590,6 +602,7 @@ export async function recordFirstPromptComposer(page: Page) {
       const first = frames[0]!;
       expect(first.card?.height, name).toBeGreaterThan(0);
       expect(first.attach?.height, name).toBe(32);
+      expect(first.model?.height, name).toBe(28);
       expect(first.primary?.height, name).toBe(32);
       for (const frame of frames) {
         const context =
@@ -597,6 +610,7 @@ export async function recordFirstPromptComposer(page: Page) {
         expect(frame.card, context).toEqual(first.card);
         expect(frame.attach, context).toEqual(first.attach);
         expect(frame.primary, context).toEqual(first.primary);
+        expect(frame.model, context).toEqual(first.model);
         expect(frame.scrollport?.gutter, context).toBe(
           first.scrollport?.gutter,
         );

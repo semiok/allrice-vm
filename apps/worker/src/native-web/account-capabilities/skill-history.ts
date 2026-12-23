@@ -130,6 +130,41 @@ const readManagedName = (message: Pick<Message, 'content'>) => {
   return managedInstructions.exec(block.text)?.[1];
 };
 
+/** For the admitted first prompt, disclose a selected skill only if the
+ * native pre-step actually injected that exact version into this turn. */
+export function hasDraftSkillInvocations(
+  messages: readonly Message[],
+  messageId: string,
+  expected: readonly { name: string; revision: string }[],
+) {
+  const anchor = messages.findIndex(
+    (message) =>
+      message.role === 'user' &&
+      message.source?.kind === 'user' &&
+      message.id === messageId,
+  );
+  if (anchor < 0) return false;
+  const injected = new Map<string, string>();
+  for (const message of messages.slice(anchor + 1)) {
+    if (message.role === 'assistant') break;
+    if (message.role !== 'user' || message.source?.kind !== 'skill-invocation')
+      continue;
+    const name = readManagedName(message);
+    const source = message.source;
+    if (
+      name &&
+      'name' in source &&
+      source.name === name &&
+      'allriceSkillRevision' in source &&
+      typeof source.allriceSkillRevision === 'string'
+    )
+      injected.set(name, source.allriceSkillRevision);
+  }
+  return expected.every(
+    ({ name, revision }) => injected.get(name) === revision,
+  );
+}
+
 const noSources: readonly string[] = [];
 export const scheduleContentFields = ['title', 'prompt'] as const;
 type CatalogTool =

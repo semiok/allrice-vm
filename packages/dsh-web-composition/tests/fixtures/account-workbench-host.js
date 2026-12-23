@@ -45,6 +45,7 @@ export function apply(
     teamLeadSession,
     keepaliveHistoryCount = 0,
     firstPromptLifecycle = false,
+    firstPromptDraftSkill = false,
   } = {},
 ) {
   const isolationRuns = new Map();
@@ -77,6 +78,22 @@ export function apply(
     content: 'Compare the supplied business filings.',
     source: 'runtime',
   });
+  if (firstPromptDraftSkill)
+    ctx.skills.register({
+      name: 'office',
+      description: 'Fixture office instructions.',
+      content: 'DRAFT_NATIVE_SKILL_INJECTION_MARKER',
+      source: 'runtime',
+    });
+  if (firstPromptDraftSkill)
+    ctx.on(
+      'session/event',
+      (session, event) => {
+        if (event.type === 'turn/end')
+          void publish('draft-turn-' + session.id + '.json', event.data);
+      },
+      { global: true },
+    );
   const employeeBySession = new Map();
   const historyBySession = new Map();
   const requests = [];
@@ -171,6 +188,29 @@ export function apply(
         }
         yield { type: 'block-end', index: 0, block: { type: 'text', text } };
         yield { type: 'usage', usage: { inputTokens: 3, outputTokens: 4 } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+      const draftInput =
+        firstPromptDraftSkill &&
+        request.messages.some((message) =>
+          message.content.some(
+            (part) =>
+              part.type === 'text' && part.text.includes('/office 请核对'),
+          ),
+        );
+      if (draftInput) {
+        await publish('draft-model-input.json', {
+          sessionId,
+          provider: request.provider,
+          model: request.model,
+          reasoningEffort: request.reasoningEffort,
+          messages: request.messages,
+        });
+        const text = '已收到首发材料。';
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } };
         yield { type: 'finish', reason: { kind: 'stop' } };
         return;
       }

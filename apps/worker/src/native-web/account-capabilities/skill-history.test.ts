@@ -23,6 +23,7 @@ import * as NativeSkillTool from '@deepseek-ai/dsh-tool-skill';
 import { GoalId } from '@deepseek-ai/dsh-goal';
 import { expect, it, vi } from 'vitest';
 import {
+  hasDraftSkillInvocations,
   needsLiveSkillProof,
   projectSkillHistory,
   readSkillHistory,
@@ -35,6 +36,52 @@ import {
 import { installSkillLoadGuard } from './skill-load.js';
 import { accountEmployeeToolUnavailable } from './native-proof.js';
 import { redactAccountToolDenials } from './tool-disclosure.js';
+
+it('requires the actual versioned skill injection after the admitted human prompt', () => {
+  const prompt = createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: '/office 核对文档。' }],
+  });
+  const instruction = createUserMessage({
+    source: { kind: 'user' },
+    content: [
+      {
+        type: 'text',
+        text: renderSkillContent({
+          name: 'office',
+          provider: 'allrice',
+          resourceBase: {
+            kind: 'opaque',
+            description: 'AllRice instruction-only Skill',
+          },
+          content: 'Check headings.',
+        }),
+      },
+    ],
+  });
+  const injected = {
+    ...instruction,
+    source: {
+      kind: 'skill-invocation' as const,
+      name: 'office',
+      form: 'instructions' as const,
+      allriceSkillRevision: 'revision-a',
+    },
+  };
+  const expected = [{ name: 'office', revision: 'revision-a' }];
+  expect(
+    hasDraftSkillInvocations([prompt, injected], prompt.id!, expected),
+  ).toBe(true);
+  expect(hasDraftSkillInvocations([prompt], prompt.id!, expected)).toBe(false);
+  expect(
+    hasDraftSkillInvocations([injected, prompt], prompt.id!, expected),
+  ).toBe(false);
+  expect(
+    hasDraftSkillInvocations([prompt, injected], prompt.id!, [
+      { ...expected[0]!, revision: 'revision-b' },
+    ]),
+  ).toBe(false);
+});
 
 it('redacts confirmed Team return arguments and their detailed repeat reminders', async () => {
   const session = await createDetachedFixtureSession(

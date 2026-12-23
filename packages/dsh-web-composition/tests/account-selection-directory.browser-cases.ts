@@ -953,7 +953,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const nativeCard = page.locator(
           `[data-conversation-content][data-conversation-session="${first.root.nativeSessionId}"] [data-composer-card]`,
         );
-        const placeholder = '发消息或创建任务, / 调用指令, @ 文件或对话';
+        const placeholder = '发消息或创建任务, / 调用指令, @ 文件或员工';
         const horizontal = (card: ReturnType<Page['locator']>) =>
           card.evaluate((node) => {
             const { left, width, right } = node.getBoundingClientRect();

@@ -20,6 +20,7 @@ import {
   PersonalSkillError,
   ReferenceLibraryError,
   getVocationalSkillPanelCatalog,
+  getDraftInvocableSkillCatalog,
   manageOfficialVocationalSkill,
   managePersonalSkill,
   manageVocationalSkill,
@@ -203,6 +204,15 @@ export async function readVocationalSkills(
           ...(!principal.writable && { 'x-allrice-panel-read-only': '1' }),
         },
       });
+    }
+    if (new URL(request.url).searchParams.get('projection') === 'invocable') {
+      const candidates = await getDraftInvocableSkillCatalog(
+        scope.context,
+        scope.selection.employeeInstanceId,
+        request.signal,
+      );
+      await scope.current();
+      return Response.json(candidates, { headers: workbenchFileHeaders });
     }
     const data = await getVocationalSkillPanelCatalog(
       scope.context,

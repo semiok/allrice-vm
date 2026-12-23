@@ -1,6 +1,10 @@
 import { UuidSchema } from '@allrice/contracts';
 import { z } from 'zod';
 import type { EmployeeDraftHandoff } from '../../../../packages/dsh-web-composition/src/employee-session-draft';
+import {
+  draftReferenceSchema,
+  draftSkillSpanSchema,
+} from '../../../../packages/dsh-web-composition/src/employee-draft-references';
 
 export const accountIntentStore = 'intents';
 const handoffKey = 'allrice:account-draft-handoff:v1';
@@ -13,11 +17,13 @@ const pointerSchema = z.object({
 });
 const draftSchema = z.object({
   text: z.string(),
+  references: z.array(draftReferenceSchema).optional(),
+  skills: z.array(draftSkillSpanSchema).optional(),
   files: z.array(z.custom<File>((value) => value instanceof File)),
   model: z
     .object({
       label: z.string(),
-      key: z.string(),
+      key: z.string().optional(),
       provider: z.string(),
       model: z.string(),
       reasoningEffort: z.string().optional(),

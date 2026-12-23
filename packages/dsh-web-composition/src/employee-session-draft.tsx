@@ -1,5 +1,6 @@
 import {
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -20,15 +21,24 @@ import { conversationWidthPreference } from './employee-account-navigation-panel
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
 import css from './employee-new-session-guide.module.css';
 
-export type DraftModel = {
-  key: string;
-  label: string;
-  provider: string;
-  model: string;
-  reasoningEffort?: string;
-};
+import {
+  authorizedDraftModel,
+  type DraftModel,
+  type DraftModelPickerProps,
+} from './employee-draft-model-picker';
 
-const composerPlaceholder = '发消息或创建任务, / 调用指令, @ 文件或对话';
+import {
+  editDraftText,
+  replaceDraftRange,
+  type DraftDocument,
+  type DraftEdit,
+} from './employee-draft-references';
+import {
+  createDraftCandidateSource,
+  useDraftTriggerMenu,
+} from './employee-draft-trigger-menu';
+import type { Workspace } from '../../../apps/web/app/chatflow/chatflow-types';
+const composerPlaceholder = '发消息或创建任务, / 调用指令, @ 文件或员工';
 
 export function waitForDraftSnapshot<T>(
   read: () => T | undefined,
@@ -58,24 +68,30 @@ export function waitForDraftSnapshot<T>(
   });
 }
 
-type DraftInput = {
-  text: string;
+export type DraftComposerGeometry = {
+  height: number;
+  modelWidth?: number;
+  modelCompact: boolean;
+};
+
+type DraftInput = DraftDocument & {
   files: readonly File[];
   models: readonly DraftModel[];
   currentModel?: DraftModel;
   model?: DraftModel;
   modelsLoading: boolean;
   busy: boolean;
-  submittedCardHeight?: number;
+  submittedGeometry?: DraftComposerGeometry;
   restoring?: boolean;
   checkingReceipt?: boolean;
   focusRequest: number;
+  validationError?: string;
   failure?: 'create' | 'check' | 'retry-create' | 'prepare';
 };
 
 export type EmployeeDraftHandoff = Pick<
   DraftInput,
-  'text' | 'files' | 'model' | 'failure'
+  'text' | 'references' | 'skills' | 'files' | 'model' | 'failure'
 > & {
   operationId?: string;
   requestId?: string;
@@ -95,6 +111,9 @@ export type EmployeeDraftHandoffSnapshot = {
 
 export class EmployeeSessionDraft {
   private readonly listeners = new Set<() => void>();
+  private readonly undoStack: DraftDocument[] = [];
+  private readonly redoStack: DraftDocument[] = [];
+
   selection?: {
     start: number;
     end: number;
@@ -121,6 +140,8 @@ export class EmployeeSessionDraft {
         this.value = {
           ...this.value,
           text: '',
+          references: undefined,
+          skills: undefined,
           files: [],
           models: [],
           model: undefined,
@@ -128,6 +149,8 @@ export class EmployeeSessionDraft {
         };
         this.listeners.forEach((listener) => listener());
         this.listeners.clear();
+        this.undoStack.length = 0;
+        this.redoStack.length = 0;
       },
       { once: true },
     );
@@ -144,6 +167,27 @@ export class EmployeeSessionDraft {
     return () => this.listeners.delete(listener);
   };
 
+  edit(document: DraftDocument) {
+    if (document === this.value) return;
+    this.undoStack.push(this.document());
+    if (this.undoStack.length > 100) this.undoStack.shift();
+    this.redoStack.length = 0;
+    this.patch({ ...document, validationError: undefined });
+  }
+
+  undo(redo = false) {
+    const from = redo ? this.redoStack : this.undoStack;
+    const next = from.pop();
+    if (!next) return;
+    (redo ? this.undoStack : this.redoStack).push(this.document());
+    this.patch({ ...next, validationError: undefined });
+  }
+
+  private document(): DraftDocument {
+    const { text, references, skills } = this.value;
+    return { text, references, skills };
+  }
+
   patch(part: Partial<DraftInput>) {
     if (this.signal.aborted) return;
     this.value = { ...this.value, ...part };
@@ -151,13 +195,13 @@ export class EmployeeSessionDraft {
   }
 }
 
-export function FirstPromptComposerHeight({
+export function FirstPromptComposerGeometry({
   sessionId,
-  height,
+  geometry,
   release,
 }: {
   sessionId: string;
-  height: number;
+  geometry: DraftComposerGeometry;
   release(): void;
 }) {
   const anchor = useRef<HTMLSpanElement>(null);
@@ -173,26 +217,27 @@ export function FirstPromptComposerHeight({
     )
       return;
     const property = '--ar-first-prompt-composer-height';
-    card.style.setProperty(property, height + 'px');
+    card.style.setProperty(property, geometry.height + 'px');
+    const modelWidth = '--ar-first-prompt-model-width';
+    if (geometry.modelWidth)
+      card.style.setProperty(modelWidth, geometry.modelWidth + 'px');
+    card.toggleAttribute(
+      'data-allrice-first-prompt-model-compact',
+      geometry.modelCompact,
+    );
     card.setAttribute('data-allrice-first-prompt-height', '');
     // Lexical may handle beforeinput without emitting a browser input event.
     card.addEventListener('beforeinput', release, true);
     return () => {
       card.removeEventListener('beforeinput', release, true);
       card.style.removeProperty(property);
+      card.style.removeProperty(modelWidth);
+      card.removeAttribute('data-allrice-first-prompt-model-compact');
       card.removeAttribute('data-allrice-first-prompt-height');
     };
-  }, [sessionId, height, release]);
+  }, [sessionId, geometry, release]);
   return <span ref={anchor} hidden />;
 }
-
-export type DraftModelPickerProps = {
-  models: readonly DraftModel[];
-  selected: DraftModel | undefined;
-  disabled: boolean;
-  loading: boolean;
-  onSelect(key: string): void;
-};
 
 export function EmployeeSessionDraftView({
   Frame,
@@ -201,6 +246,7 @@ export function EmployeeSessionDraftView({
   PendingMessage,
   draft,
   renderGuide,
+  workspace,
   send,
   checkReceipt,
   retireUnrecorded,
@@ -212,7 +258,8 @@ export function EmployeeSessionDraftView({
   PendingMessage: ComponentType<{ className?: string; children: ReactNode }>;
   draft: EmployeeSessionDraft;
   renderGuide(input: DraftGuideInput): ReactNode;
-  send(cardHeight: number | undefined): void;
+  workspace(): Workspace | undefined;
+  send(geometry: DraftComposerGeometry | undefined): void;
   checkReceipt?(): void;
   retireUnrecorded?(): Promise<void> | undefined;
   overlay?: boolean;
@@ -223,6 +270,31 @@ export function EmployeeSessionDraftView({
   const controls = useRef<HTMLDivElement>(null);
   const attachments = useRef<HTMLInputElement>(null);
   const composingUntil = useRef(0);
+  const beforeEdit = useRef<DraftEdit | undefined>(undefined);
+  useLayoutEffect(() => {
+    const editor = field.current?.querySelector('textarea');
+    if (!editor) return;
+    function remember(event: InputEvent) {
+      if (!editor) return;
+      if (
+        event.inputType === 'historyUndo' ||
+        event.inputType === 'historyRedo'
+      ) {
+        if (event.cancelable) {
+          event.preventDefault();
+          draft.undo(event.inputType === 'historyRedo');
+        }
+        return;
+      }
+      beforeEdit.current = {
+        start: editor.selectionStart,
+        end: editor.selectionEnd,
+        inputType: event.inputType,
+      };
+    }
+    editor.addEventListener('beforeinput', remember);
+    return () => editor.removeEventListener('beforeinput', remember);
+  }, [draft]);
   useLayoutEffect(() => {
     if (draft.signal.aborted || input.busy) return;
     const editor = field.current?.querySelector('textarea');
@@ -254,6 +326,70 @@ export function EmployeeSessionDraftView({
     return !draft.signal.aborted && !busy && !restoring;
   };
   const selectedModel = input.model ?? input.currentModel;
+  const modelWithdrawn =
+    !!input.model &&
+    !input.modelsLoading &&
+    !authorizedDraftModel(input.model, input.models);
+  const [modelOpenRequest, setModelOpenRequest] = useState(0);
+  const readCandidates = useMemo(
+    () => createDraftCandidateSource(draft.scope, draft.signal, workspace),
+    [draft, workspace],
+  );
+  const openLocal = (command: 'file' | 'model') => {
+    if (command === 'file') attachments.current?.click();
+    else setModelOpenRequest((request) => request + 1);
+  };
+  const trigger = useDraftTriggerMenu(
+    field,
+    readCandidates,
+    (range, item) => {
+      if (!editable()) return;
+      const current = draft.snapshot();
+      if (
+        current.text.slice(range.start, range.end) !==
+        range.trigger + range.query
+      )
+        return;
+      const editor = field.current?.querySelector('textarea');
+      if (!editor) return;
+      const value =
+        item.kind === 'materials'
+          ? '@企业资料/'
+          : item.kind === 'file' || item.kind === 'model'
+            ? ''
+            : item.kind === 'skill'
+              ? item.label + ' '
+              : '@' + item.label + ' ';
+      draft.edit(
+        replaceDraftRange(
+          current,
+          range,
+          value,
+          item.kind === 'reference'
+            ? { target: item.target }
+            : item.kind === 'skill'
+              ? {
+                  skill: {
+                    name: item.skill.name,
+                    revision: item.skill.revision,
+                  },
+                }
+              : undefined,
+        ),
+      );
+      const end = range.start + value.length;
+      draft.selection = { start: end, end, direction: 'none' };
+      if (item.kind === 'file' || item.kind === 'model') openLocal(item.kind);
+      else {
+        draft.focus();
+        if (item.kind === 'materials')
+          requestAnimationFrame(() => {
+            if (editor.isConnected && editable()) trigger.update(editor);
+          });
+      }
+    },
+    !input.busy && !input.restoring && !overlay,
+  );
   useLayoutEffect(() => {
     const row = controls.current;
     if (!row) return;
@@ -285,17 +421,37 @@ export function EmployeeSessionDraftView({
   const canSend =
     !input.busy &&
     !input.restoring &&
+    !modelWithdrawn &&
     (!!input.text.trim() || input.files.length > 0);
   const submit = () => {
     if (!canSend || !editable()) return;
     const editor = field.current?.querySelector('textarea');
+    const command = draft.snapshot().text.trim();
+    if (command === '/file' || command === '/model') {
+      trigger.close();
+      draft.edit(editDraftText(draft.snapshot(), ''));
+      openLocal(command === '/file' ? 'file' : 'model');
+      return;
+    }
     if (editor)
       draft.selection = {
         start: editor.selectionStart,
         end: editor.selectionEnd,
         direction: editor.selectionDirection ?? 'none',
       };
-    send(editor?.form?.getBoundingClientRect().height);
+    const card = editor?.form;
+    send(
+      card
+        ? {
+            height: card.getBoundingClientRect().height,
+            modelWidth: card
+              .querySelector('[data-draft-model-trigger]')
+              ?.getBoundingClientRect().width,
+            modelCompact:
+              !!controls.current?.hasAttribute('data-model-compact'),
+          }
+        : undefined,
+    );
   };
   return (
     <section
@@ -376,6 +532,12 @@ export function EmployeeSessionDraftView({
       )}
       <div className={css.draftDockSeat}>
         <div className={`${css.column} ${css.draftDock}`}>
+          {input.validationError && (
+            <Notice tone="danger">{input.validationError}</Notice>
+          )}
+          {modelWithdrawn && (
+            <Notice tone="danger">所选模型已不可用，请重新选择。</Notice>
+          )}
           {input.failure && (
             <Notice tone={input.failure === 'check' ? 'neutral' : 'danger'}>
               {input.failure === 'check'
@@ -391,7 +553,9 @@ export function EmployeeSessionDraftView({
             className={css.draftFrame}
             aria-busy={input.busy}
             style={{
-              minBlockSize: input.busy ? input.submittedCardHeight : undefined,
+              minBlockSize: input.busy
+                ? input.submittedGeometry?.height
+                : undefined,
             }}
             onSubmit={(event) => {
               event.preventDefault();
@@ -431,15 +595,41 @@ export function EmployeeSessionDraftView({
                   value={input.busy ? '' : input.text}
                   readOnly={input.busy || input.restoring}
                   onChange={(event) => {
-                    if (editable()) draft.patch({ text: event.target.value });
+                    if (!editable()) return;
+                    const editor = event.currentTarget;
+                    const change = beforeEdit.current;
+                    beforeEdit.current = undefined;
+                    draft.edit(
+                      editDraftText(draft.snapshot(), editor.value, change),
+                    );
+                    if (composingUntil.current !== Infinity)
+                      trigger.update(editor);
                   }}
                   onCompositionStart={() => {
                     composingUntil.current = Infinity;
+                    trigger.close();
                   }}
-                  onCompositionEnd={() => {
+                  onCompositionEnd={(event) => {
                     composingUntil.current = Date.now() + 10;
+                    trigger.update(event.currentTarget);
                   }}
                   onKeyDown={(event) => {
+                    if (
+                      event.nativeEvent.isComposing ||
+                      event.keyCode === 229 ||
+                      Date.now() < composingUntil.current
+                    )
+                      return;
+                    if (
+                      (event.metaKey || event.ctrlKey) &&
+                      event.key.toLowerCase() === 'z'
+                    ) {
+                      event.preventDefault();
+                      trigger.close();
+                      draft.undo(event.shiftKey);
+                      return;
+                    }
+                    if (trigger.key(event)) return;
                     if (
                       event.key === 'Enter' &&
                       !event.shiftKey &&
@@ -461,6 +651,7 @@ export function EmployeeSessionDraftView({
                   {composerPlaceholder}
                 </span>
               </div>
+              {trigger.menu}
             </div>
             <div className={css.draftControls} ref={controls}>
               <input
@@ -500,12 +691,9 @@ export function EmployeeSessionDraftView({
                   disabled={
                     input.busy || input.restoring || !input.models.length
                   }
-                  onSelect={(key) => {
-                    if (!editable()) return;
-                    const model = input.models.find(
-                      (option) => option.key === key,
-                    );
-                    if (model) draft.patch({ model });
+                  openRequest={modelOpenRequest}
+                  onSelect={(model) => {
+                    if (editable()) draft.patch({ model });
                   }}
                 />
                 {input.failure ? (

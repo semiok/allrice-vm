@@ -1338,38 +1338,89 @@
   margin-inline-start: auto;
 }
 
-.draftTrailing [data-slot='workbench-select-trigger'] {
-  /* Match the native InputBar gap on each side of its activity slot. */
+.draftModelAnchor {
+  /* Match the native input row's gap on both sides of the activity slot. */
   margin-inline-end: var(--ar-draft-control-gap);
-}
-
-.draftFrame .draftTrailing [data-slot='workbench-select-trigger'] {
-  max-inline-size: 360px;
-}
-
-.draftTrailing [data-slot='workbench-select-trigger'] > :last-child {
-  flex: none;
-  inline-size: 12px;
-  block-size: 12px;
-  color: var(--dsw-alias-label-caption);
-}
-
-.draftModelValue {
-  display: block;
   min-inline-size: 0;
 }
 
-.draftModelText {
+.draftModelTrigger {
   display: flex;
-  min-inline-size: 0;
   align-items: center;
   gap: 4px;
+  min-inline-size: 0;
+  max-inline-size: 360px;
+  block-size: 28px;
+  padding: 0 4px 0 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  cursor: pointer;
 }
 
-.draftModelName {
+.draftModelTrigger:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.draftModelTrigger:disabled {
+  color: var(--dsw-alias-label-dimmed);
+  cursor: default;
+}
+
+.draftModelTrigger:focus-visible {
+  outline: 2px solid
+    var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+}
+
+.draftModelName,
+.draftEffort {
   min-inline-size: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.draftModelChevron {
+  flex: none;
+  color: var(--dsw-alias-label-caption);
+}
+
+.draftModelRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.draftModelRow span {
+  margin-inline-start: auto;
+}
+
+.draftModelRow[role='menuitemradio'] span {
+  margin-inline-start: 0;
+  margin-inline-end: auto;
+}
+
+.draftModelRow:is(:hover, :focus-visible) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.draftModelMenu {
+  min-inline-size: min(240px, calc(100vw - 24px));
 }
 
 .draftFrame .draftTools [data-composer-action='attach'],
@@ -1394,7 +1445,7 @@
 }
 
 .draftModelIcon,
-.draftControls[data-model-compact] .draftModelText {
+.draftControls[data-model-compact] :is(.draftModelName, .draftEffort) {
   display: none;
 }
 
@@ -1411,7 +1462,7 @@
 }
 
 .draftEffort {
-  flex: none;
+  flex-shrink: 1000;
   color: var(--dsw-alias-label-caption);
 }
 
@@ -1433,14 +1484,26 @@
     --dsh-composer-side-clearance: var(--ar-space-3);
   }
 
+  /* Retain the mobile hero's button clearance through the first receipt. */
   .column.draftDock {
-    /* Match the active InputBar's 4px padding and 26px dock with a signed delta. */
     padding-block-end: calc(
-      30px + var(--dsh-content-font-delta-secondary, 0px)
+      30px + max(0px, var(--dsh-content-font-delta-secondary, 0px))
     );
   }
 
   .draftShell:not(.draftOverlay) > .draftDockSeat {
     padding-block-end: env(safe-area-inset-bottom);
   }
+}
+
+.draftTriggerAnchor {
+  position: absolute;
+}
+
+.draftTriggerDescription {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-caption);
 }

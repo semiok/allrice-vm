@@ -1,4 +1,5 @@
 import {
+  DraftSkillCandidateSchema,
   EmployeeSkillCatalogSchema,
   PersonalSkillItemSchema,
   OfficialSkillViewSchema,
@@ -87,21 +88,34 @@ async function request(
   scope: VocationalSkillScope,
   signal: AbortSignal,
   body?: VocationalSkillWrite,
+  projection?: 'invocable',
 ) {
-  const response = await fetch(vocationalUrl(scope), {
-    cache: 'no-store',
-    credentials: 'same-origin',
-    headers: {
-      ...vocationalSkillHeaders(scope),
-      ...(body && { 'Content-Type': 'application/json' }),
+  const response = await fetch(
+    vocationalUrl(scope) + (projection ? '&projection=' + projection : ''),
+    {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: {
+        ...vocationalSkillHeaders(scope),
+        ...(body && { 'Content-Type': 'application/json' }),
+      },
+      signal,
+      ...(body && { method: 'POST', body: JSON.stringify(body) }),
     },
-    signal,
-    ...(body && { method: 'POST', body: JSON.stringify(body) }),
-  });
+  );
   if (!response.ok) throw vocationalRequestError(response);
   const data: unknown = await response.json();
   signal.throwIfAborted();
   return data;
+}
+
+export async function readDraftInvocableSkills(
+  scope: VocationalSkillScope,
+  signal: AbortSignal,
+) {
+  return z
+    .array(DraftSkillCandidateSchema)
+    .parse(await request(scope, signal, undefined, 'invocable'));
 }
 
 function sameWorkspace(item: PersonalSkillItem, scope: VocationalSkillScope) {

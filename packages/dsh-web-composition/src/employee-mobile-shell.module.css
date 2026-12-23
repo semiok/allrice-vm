@@ -12,6 +12,45 @@
   overscroll-behavior: none;
 }
 
+/* Native controls can first measure while the outgoing draft still occupies
+   the seat. Carry the draft's model display until the native input is edited. */
+.workbenchShell
+  :global(
+    [data-composer-card][data-allrice-first-prompt-height]
+      :is(
+        [data-slot='conversation.input.model'] button,
+        button[aria-label^='选择模型，当前']
+      )
+  ) {
+  inline-size: var(--ar-first-prompt-model-width, auto);
+  --dsh-composer-model-text-display: block;
+  --dsh-composer-model-icon-display: none;
+}
+
+.workbenchShell
+  :global(
+    [data-composer-card][data-allrice-first-prompt-model-compact]
+      :is(
+        [data-slot='conversation.input.model'] button,
+        button[aria-label^='选择模型，当前']
+      )
+  ) {
+  --dsh-composer-model-text-display: none;
+  --dsh-composer-model-icon-display: block;
+}
+
+@media (width < 768px) {
+  /* The mobile draft retains its 30px clearance even at small font sizes.
+     Keep that clearance until the pinned native frame is released. */
+  .workbenchShell
+    :global([data-composer-card][data-allrice-first-prompt-height]) {
+    margin-block-end: max(
+      0px,
+      -1 * var(--dsh-content-font-delta-secondary, 0px)
+    );
+  }
+}
+
 .workbenchShell:global(html[data-ar-viewport-shrunk]),
 .workbenchShell:global(html[data-ar-viewport-shrunk] body),
 .workbenchShell:global(html[data-ar-viewport-shrunk])

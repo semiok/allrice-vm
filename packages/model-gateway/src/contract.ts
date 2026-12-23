@@ -130,6 +130,10 @@ export interface ModelGatewayAuthority {
   /** Current membership, managed VM epoch, employee release, root/child tree,
    * Run/call and exact route. Never authorize by parsing this shape alone. */
   assertCall(binding: ModelCallBinding, signal: AbortSignal): Promise<void>;
+  assertPreparedInput?(
+    binding: ModelCallBinding,
+    input: GatewayModelInput,
+  ): void;
   /** Prepare this exact send before opening context or first-write locks.
    * The send still owns its final authorization and socket receipt. */
   withFirstWritePreparation?(

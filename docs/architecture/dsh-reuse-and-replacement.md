@@ -1091,3 +1091,14 @@ DSH rc.2 保留原生收件、轮次、工具执行与结果日志。Host 把团
 门卫使用公开的 `tools/execute`、`tools/result` 和 `agent.cancel`，按原生轮次统计同工具同类错误，保留已开始的调用结果和待处理收件。导出的待核记录与成果版本一起提交。Host 按同一 root 回读旧 Run 的原发布，并用原生工具结果确认回执已到达。旧 Run 缺少待核记录时，用原生未确认调用与正式成果凭证共同恢复。
 
 账号 mux 在保留控制流 `allrice-account-mux-seats-v1` 上用原生 item 帧公布容量，资源清理后发送 `stream-released` 和原流 ID。旧客户端忽略未分配流上的 item。升级时核对 DSH 工具结果提交顺序、取消保留收件语义，以及旧客户端对未分配流的处理行为。
+
+## Account new-session composer
+
+The account draft has no native session before the first send. Its model and
+trigger menus use the public DSH menu primitives. They read the existing
+account model grant and threadless workbench catalogs. The native composer,
+input receipts and skill gestures take over on first send. File mentions
+use the existing immutable reference locators bound to the created AllRice
+thread. The Host gateway matches selected skill versions to native pre-step
+injections and holds the existing skill fence through the first wire write
+(`allrice-host-model-gateway-v1`).

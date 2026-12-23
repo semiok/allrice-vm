@@ -17,6 +17,7 @@ import {
   readAccountModelAuthority,
   resolveAccountModelRoute,
 } from '../../native-web/account-model-selection.js';
+import { hasDraftSkillInvocations } from '../../native-web/account-capabilities/skill-history.js';
 import type { NativeWebModelAdapter } from '../../native-web/launch.js';
 import { createProductionFileMentionContext } from './file-mentions.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
@@ -147,6 +148,9 @@ type Installed = Awaited<
 > & {
   accountWebSearchEnabled: boolean;
   assertCall: ModelGatewayAuthority['assertCall'];
+  assertPreparedInput: NonNullable<
+    ModelGatewayAuthority['assertPreparedInput']
+  >;
   hasAccountAttribution(call: ModelCallBinding): boolean;
   requiresCompleteModelRequest(call: ModelCallBinding): boolean;
   recordsPersonalMemory: NonNullable<
@@ -283,6 +287,10 @@ export function createProductionNativeModelExecution(
       return guestModelAdapter(binding, signal);
     },
     authority: {
+      assertPreparedInput(call, input) {
+        if (!installed) return reject();
+        installed.assertPreparedInput(call, input);
+      },
       hasAccountAttribution(call) {
         return installed?.hasAccountAttribution(call) ?? false;
       },
@@ -3293,6 +3301,19 @@ export function createProductionNativeModelExecution(
       const delivery = createTurnDelivery({ calls, host, run, assertCall });
       let closing: Promise<void> | undefined;
       const owner: Installed = {
+        assertPreparedInput(call, input) {
+          const expected = calls.get(call.native.callId)?.account
+            ?.draftSkillInput;
+          if (
+            expected &&
+            !hasDraftSkillInvocations(
+              input.messages,
+              expected.messageId,
+              expected.skills,
+            )
+          )
+            throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        },
         requiresCompleteModelRequest(call) {
           return (
             calls.get(call.native.callId)?.account
