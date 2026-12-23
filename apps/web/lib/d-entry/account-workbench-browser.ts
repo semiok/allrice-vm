@@ -5263,16 +5263,16 @@ export function createAccountWorkbenchBrowser(
             fields.endpoint === 'session/attachment')
         )
           return trackRpc(readAccountHistory(fields, init.signal));
-        const dispatch = () =>
+        const dispatch = (caller = init.signal) =>
           request(
             'rpc',
             team ? { ...fields, teamThreadId: team.threadId } : fields,
             team
               ? AbortSignal.any([
                   team.signal,
-                  ...(init.signal ? [init.signal] : []),
+                  ...(caller ? [caller] : []),
                 ])
-              : init.signal,
+              : caller,
           );
         if (
           fields.endpoint === 'schedule/edit' ||
@@ -5282,7 +5282,9 @@ export function createAccountWorkbenchBrowser(
           try {
             parsed = JSON.parse(fields.envelope);
           } catch {
-            return trackRpc(dispatch());
+            return trackRpc(
+              Promise.resolve(new Response(null, { status: 403 })),
+            );
           }
           const envelope = dEntryNativeRequestEnvelope.safeParse(parsed);
           const args = envelope.data?.payload.args;
@@ -5315,10 +5317,18 @@ export function createAccountWorkbenchBrowser(
             scheduleRead++;
             invalidateStartupReadRpcEndpoint('schedule/catalog');
           }
+          const operation = write
+            ? runMutatingWrite(dispatch)
+            : dispatch(
+                grant && init.signal
+                  ? AbortSignal.any([grant, init.signal])
+                  : grant ?? init.signal,
+              );
           return trackRpc(
-            (write ? runMutatingWrite(dispatch) : dispatch())
+            operation
               .then(async (reply) => {
-                if (denied()) return new Response(null, { status: 403 });
+                if (denied() || (!write && !ownsCatalog()))
+                  return new Response(null, { status: 403 });
                 if (!reply.ok && ownsCatalog()) invalidateScheduleCatalog();
                 else if (reply.ok && write && ownsCatalog()) {
                   const result = z

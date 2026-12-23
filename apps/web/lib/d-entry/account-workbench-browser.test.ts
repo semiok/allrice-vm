@@ -5594,7 +5594,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     },
   );
 
-  it('fences queued reads and a successful edit readback at native schedule grant withdrawal', async () => {
+  it('fences queued reads, delivery history and a successful edit readback at native schedule grant withdrawal', async () => {
     const f = fixture();
     f.socket();
     const directory = {
@@ -5623,6 +5623,8 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     ];
     let replyToEdit!: (reply: Response) => void;
     let replyToFresh!: (reply: Response) => void;
+    let replyToHistory!: (reply: Response) => void;
+    let historySignal: AbortSignal | null | undefined;
     const requests: string[] = [];
     vi.stubGlobal('fetch', async (_path: string, init: RequestInit) => {
       const { envelope } = JSON.parse(String(init.body));
@@ -5634,12 +5636,23 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       if (rpcId === 'fresh') {
         return new Promise<Response>((resolve) => (replyToFresh = resolve));
       }
+      if (rpcId === 'history') {
+        historySignal = init.signal;
+        return new Promise<Response>((resolve) => (replyToHistory = resolve));
+      }
       return serverOk(rpcId, records, { scheduleDirectory: directory });
     });
     const read = (id: string, args = {}) =>
       f.transport.fetch('api/schedule/catalog', {
         method: 'POST',
         body: rpcEnvelope('schedule/catalog', id, args),
+      });
+    const readHistory = (id: string) =>
+      f.transport.fetch('api/schedule/history', {
+        method: 'POST',
+        body: rpcEnvelope('schedule/history', id, {
+          request: { id: 'fixture-task', limit: 10 },
+        }),
       });
     const bindGrant = () => {
       const grant = new AbortController();
@@ -5662,26 +5675,33 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       const editing = bindGrant();
       await read('before-edit');
       expect(getScheduleSnapshot()?.catalog?.records).toEqual(records);
+      const history = readHistory('history');
+      // Delay the transport independently of its signal so the caller also
+      // has to reject a response that arrives under a later grant.
+      const oldHistory = history.catch((error: unknown) => error);
       const write = f.transport.fetch('api/schedule/edit', {
         method: 'POST',
         body: rpcEnvelope('schedule/edit', 'edit', {
           request: {
             id: 'fixture-task',
-            action: 'update',
+            action: 'delete',
             expectedUpdatedAt: '2090-01-01T00:00:00.000Z',
-            patch: { active: false },
           },
         }),
       });
-      await vi.waitFor(() => expect(replyToEdit).toBeTypeOf('function'));
+      await vi.waitFor(() => {
+        expect(replyToHistory).toBeTypeOf('function');
+        expect(replyToEdit).toBeTypeOf('function');
+      });
       editing.abort();
-      replyToEdit(serverOk('edit', { accepted: true }));
+      replyToEdit(serverOk('edit', { id: 'fixture-task', deleted: true }));
       expect((await (await write).json()).result).toEqual({
         ok: true,
-        value: { accepted: true },
+        value: { id: 'fixture-task', deleted: true },
       });
       expect((await read('readback')).status).toBe(403);
-      expect(requests).toEqual(['warm', 'before-edit', 'edit']);
+      expect((await readHistory('revoked')).status).toBe(403);
+      expect(requests).toEqual(['warm', 'before-edit', 'history', 'edit']);
       expect(getScheduleSnapshot()).toBeNull();
 
       bindGrant();
@@ -5698,7 +5718,26 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         manager: true,
         records: [],
       });
-      expect(requests).toEqual(['warm', 'before-edit', 'edit', 'fresh']);
+      replyToHistory(
+        serverOk('history', {
+          id: 'fixture-task',
+          records: [
+            {
+              messageId: 'old-delivery',
+              targetSessionId: f.first.nativeSessionId,
+              scheduledAt: '2090-01-01T00:00:00.000Z',
+              deliveredAt: '2090-01-01T00:00:00.000Z',
+              prompt: '旧授权下保存的任务指令',
+            },
+          ],
+          earlierRecordsUnavailable: false,
+          earlierRecordsPruned: false,
+          retention: { days: 30, records: 100 },
+        }),
+      );
+      expect(await oldHistory).toMatchObject({ name: 'AbortError' });
+      expect(historySignal?.aborted).toBe(true);
+      expect(requests).toEqual(['warm', 'before-edit', 'history', 'edit', 'fresh']);
     } finally {
       stopManager();
     }
