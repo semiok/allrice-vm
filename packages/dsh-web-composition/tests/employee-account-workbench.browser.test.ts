@@ -3452,6 +3452,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
           } = {};
           const guestStatuses: { method: string; status: number }[] = [];
+          const guestSettingsFaults: { code?: string; message: string }[] = [];
           async function guestRpc(method: string, args: object) {
             const rpcId = randomUUID();
             const result = await fetch(host.origin + '/api/' + method, {
@@ -3468,10 +3469,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'content-type': 'application/json',
               },
               signal: active,
-            });
+            })
+              .catch((error: unknown) => {
+                if (method === 'settings/describe' && error instanceof Error)
+                  guestSettingsFaults.push({
+                    message:
+                      error.message.split('\n', 1)[0]?.slice(0, 160) ??
+                      error.name,
+                  });
+                throw error;
+              });
             guestStatuses.push({ method, status: result.status });
             expect(result.status).toBe(200);
             const response = await result.json();
+            if (method === 'settings/describe' && response.result?.ok === false)
+              guestSettingsFaults.push({
+                code: String(response.result.error?.code),
+                message: String(response.result.error?.message).slice(0, 160),
+              });
             expect(response).toMatchObject({
               type: 'server-response',
               rpcId,
@@ -5509,7 +5524,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             details?: unknown;
             wireOk?: boolean;
             wireFailure?: string;
-            catalogFailure?: string;
+            wireFailureMessage?: string;
           }> = [];
           const recordReply = z.object({
             type: z.literal('server-response'),
@@ -5614,11 +5629,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (!reply.success) call.wireFailure = 'bad-envelope';
             else if (!reply.data.result.ok) {
               call.wireFailure = reply.data.result.error?.code;
-              if (endpoint === 'session/list' || endpoint === 'models/catalog')
-                call.catalogFailure = reply.data.result.error?.message.slice(
-                  0,
-                  160,
-                );
+              if (
+                endpoint === 'session/list' ||
+                endpoint === 'models/catalog' ||
+                endpoint === 'settings/describe'
+              )
+                call.wireFailureMessage =
+                  reply.data.result.error?.message.slice(0, 160);
             }
             call.wireOk =
               reply.success &&
@@ -15774,7 +15791,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   status === 503
                 ),
             ),
-            JSON.stringify({ calls, consoleErrors }),
+            JSON.stringify({ calls, consoleErrors, guestSettingsFaults }),
           ).toEqual([staleTeamReceipt]);
           expect(
             guestStatuses.some(

@@ -12,6 +12,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   BrowserProfileSchema,
   brandMediaRelease,
@@ -93,6 +94,7 @@ import {
   readSkillDispatchFence,
   matchesSkillDispatchFence,
   RuntimePolicyError,
+  revokeBrowserControlGrant,
   revokeSession,
   runtimePolicyDigest,
   setRuntimePolicyControls,
@@ -124,6 +126,7 @@ import {
   runtimeFixtureStorage,
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
+import { verifyDEntryStaticBrowser } from '../browser-control/d-entry-static.js';
 import { createSidebarBrowserWorkerSocket } from '../browser-control/sidebar-socket.js';
 import {
   executeVocationalCall,
@@ -146,7 +149,10 @@ import type { runManagedBrowserTask } from '../managed-browser.js';
 import { officeMediaTypes } from '../office/package.js';
 import { reconciliationWorkbook } from '../reconciliation-workbook.js';
 import { executeRiceTool } from '../tool-broker.js';
-import { prepareDEntryVocationalBackend } from '../tool-broker/d-entry-vocational-backends.js';
+import {
+  dEntryBrowserAdmissionRetry,
+  prepareDEntryVocationalBackend,
+} from '../tool-broker/d-entry-vocational-backends.js';
 import { exportDEntryWorkspaceData } from '../tool-broker/handlers/delivery.js';
 import { readAccountGuestSession } from './account-host/sessions.js';
 import {
@@ -509,6 +515,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['static', 'completed'],
     ['static', 'render_failed'],
     ['static', 'prelaunch_failure'],
+    ['static', 'canceled_before_dispatch'],
+    ['static', 'revoked_before_dispatch'],
+    ['static', 'employee_revoked_before_dispatch'],
+    ['static', 'aborted_replay_with_lease'],
     ['browser', 'revoked'],
     ['browser', 'revoked_before_dispatch'],
     ['browser', 'host_before_run'],
@@ -2376,6 +2386,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             ? withRetryableTransaction(db, transactionWork, {
                 site: 'test_d_entry_sidebar_browser_admission',
                 signal,
+                ...dEntryBrowserAdmissionRetry,
               })
             : db.begin(transactionWork);
         };
@@ -2384,6 +2395,140 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           'base64',
         );
         if (kind === 'static') {
+          if (
+            outcome === 'canceled_before_dispatch' ||
+            outcome === 'revoked_before_dispatch' ||
+            outcome === 'employee_revoked_before_dispatch' ||
+            outcome === 'aborted_replay_with_lease'
+          ) {
+            const created = await db.begin((transaction) =>
+              createDEntryBrowserRun(
+                { ...authority, transaction, workerId },
+                db,
+              ),
+            );
+            const { attempt, task, execution } = created.snapshot.binding;
+            const backend = new CloudRunnerBackend();
+            const launch = vi
+              .spyOn(backend, 'executeStaticBrowser')
+              .mockRejectedValue(Error('Verifier launched unexpectedly'));
+            if (outcome === 'aborted_replay_with_lease') {
+              const lease = await created.ledger.dispatch({
+                scope: task.scope,
+                operationId: attempt.operationId,
+                leaseOwner: workerId,
+                leaseMs: 15_000,
+              });
+              const canceled = Error('Duplicate verifier caller canceled');
+              await expect(
+                verifyDEntryStaticBrowser(
+                  created,
+                  storage,
+                  AbortSignal.abort(canceled),
+                  db,
+                  backend,
+                ),
+              ).rejects.toBe(canceled);
+              expect(launch).not.toHaveBeenCalled();
+              await expect(
+                created.ledger.startOperation({
+                  scope: task.scope,
+                  operationId: attempt.operationId,
+                  attempt,
+                  leaseToken: lease.leaseToken,
+                  receiptId: randomUUID(),
+                }),
+              ).resolves.toMatchObject({ mayExecute: true });
+              return;
+            }
+            const cancel = () =>
+              created.ledger.cancelDEntryOperation(
+                task.scope,
+                attempt.operationId,
+                randomUUID(),
+              );
+            if (outcome !== 'canceled_before_dispatch') {
+              if (outcome === 'revoked_before_dispatch') {
+                await revokeBrowserControlGrant(
+                  f.context,
+                  execution.grantId,
+                  db,
+                );
+                expect(
+                  await db`select state from allrice_browser_workspaces where id=${created.workspaceId}`,
+                ).toEqual([{ state: 'close_pending' }]);
+              } else {
+                await db`update allrice_employee_assignments set active=false
+                  where id=(select assignment_id from allrice_employee_instances
+                    where id=${f.a.employeeInstanceId})`;
+              }
+              await expect(
+                verifyDEntryStaticBrowser(
+                  created,
+                  storage,
+                  signal,
+                  db,
+                  backend,
+                ),
+              ).rejects.toMatchObject({
+                code:
+                  outcome === 'revoked_before_dispatch'
+                    ? 'browser_authority_unavailable'
+                    : 'authorization_denied',
+              });
+              expect(launch).not.toHaveBeenCalled();
+              await expect(
+                created.ledger.readOperation(task.scope, attempt.operationId),
+              ).resolves.toMatchObject({ status: 'canceled' });
+            } else {
+              await expect(cancel()).resolves.toMatchObject({
+                status: 'canceled',
+              });
+            }
+            await expect(cancel()).resolves.toMatchObject({
+              status: 'canceled',
+            });
+            const receipts =
+              await db`select v.state,v.container_id,v.execution_failure,v.completed_at,
+                r.receipt_id,r.payload->'evidence' as evidence
+                from allrice_static_browser_verifications v
+                join allrice_runtime_operation_receipts r on r.operation_id=v.id
+                where v.id=${attempt.operationId}`;
+            expect(receipts).toHaveLength(1);
+            const receipt = receipts[0]!;
+            expect(receipt).toMatchObject({
+              state: 'failed',
+              container_id: null,
+              completed_at: expect.any(Date),
+              execution_failure: {
+                source: 'd-entry-a5',
+                verificationId: attempt.operationId,
+                attemptId: attempt.attemptId,
+                receiptId: receipt.receipt_id,
+                receiptDigest: runtimePolicyDigest(receipt.evidence),
+                reason: 'canceled',
+                physicalState: 'not_started',
+                physicalStopConfirmed: false,
+                containerId: null,
+              },
+              evidence: { output: { notExecuted: true } },
+            });
+            expect(
+              await db`select w.state,w.stopped_at,t.status from allrice_browser_workspaces w
+                join allrice_managed_browser_tasks t on t.id=w.task_id
+                where w.id=${created.workspaceId}`,
+            ).toEqual([
+              {
+                state: 'closed',
+                stopped_at: expect.any(Date),
+                status: 'canceled',
+              },
+            ]);
+            await expect(
+              hasUnfinishedDEntryHostToolOperations(f.initial, db),
+            ).resolves.toBe(false);
+            return;
+          }
           const held = deferred<number>();
           const release = deferred();
           let writer: Promise<void> | undefined;
@@ -3545,26 +3690,50 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               });
               try {
                 await Promise.race([locked.promise, heartbeat]);
-                // Hold Root until the Worker has rolled back its first witness.
-                // Join the blocker before the next attempt takes Host.
                 const account = call.admission.account;
                 const lock = account.lockVocationalAdmission;
-                let attempts = 0;
+                let admissions = 0;
+                let firstAdmission: string | undefined;
                 account.lockVocationalAdmission = async (active, tx) => {
-                  if (++attempts === 2) {
-                    release.resolve();
-                    await heartbeat;
-                    expect(transactionRetryCounts()[key]).toBe(before + 1);
-                    expect(perform).toHaveBeenCalledOnce();
-                  }
                   await lock(active, tx);
+                  if (++admissions === 1) {
+                    const [attempt] = await tx<{ xid: string }[]>`
+                      select pg_current_xact_id()::text as xid`;
+                    firstAdmission = attempt!.xid;
+                  }
                 };
-                const result = await executeVocationalCall({
+                const execute = executeVocationalCall({
                   ...call,
                   fact: { ...call.fact, sequence: ++nextSequence },
                   args: action,
                 });
-                expect(attempts).toBeGreaterThanOrEqual(2);
+                try {
+                  await Promise.race([
+                    expect
+                      .poll(() => transactionRetryCounts()[key] ?? 0, {
+                        interval: 5,
+                      })
+                      .toBeGreaterThan(before),
+                    execute.then(() => {
+                      throw Error(
+                        'Browser admission settled while Root was held',
+                      );
+                    }),
+                  ]);
+                  expect(firstAdmission).toBeDefined();
+                  expect(
+                    await db`select pg_xact_status(${firstAdmission!}::xid8) as status`,
+                  ).toEqual([{ status: 'aborted' }]);
+                  // Model a short Root holder that outlasts the default
+                  // 25ms/50ms backoff while admission runs lock-free.
+                  await delay(125);
+                  expect(perform).toHaveBeenCalledOnce();
+                } finally {
+                  release.resolve();
+                  await Promise.allSettled([heartbeat, execute]);
+                }
+                const result = await execute;
+                expect(admissions).toBeGreaterThanOrEqual(2);
                 expect(result.outcome).toBe('result');
                 expect(JSON.parse(result.text).observation.revision).toBe(
                   opened.observation.revision + 1,
@@ -3612,7 +3781,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               withRetryableTransaction(db, prepareAction(attempt), {
                 site: 'test_d_entry_browser_action',
                 signal,
-                retryLockTimeout: true,
+                ...dEntryBrowserAdmissionRetry,
               });
             if (outcome === 'completed') {
               await db.begin(async (heartbeat) => {
@@ -4914,7 +5083,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         for (const [key, value] of previous) vi.stubEnv(key, value);
       }
     },
-    15_000, // The preview deliberately crosses the original six-second A5 claim.
+    30_000, // Live sidebar coverage starts Chromium and exercises two lock timeouts.
   );
 
   it(

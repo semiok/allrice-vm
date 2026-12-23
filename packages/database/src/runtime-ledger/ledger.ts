@@ -486,13 +486,15 @@ async function cancelOperationRows(
         summary: '取消发生在派发前，动作未执行',
         output: { notExecuted: true },
       };
+      const receiptId = randomUUID();
+      const receiptDigest = runtimeLedgerInputDigest(evidence);
       const signal: RuntimeOperationSignal = {
         type: 'operation.stopped',
         effects: 'none',
         evidence: {
           id: randomUUID(),
           recordedAt: (await now(tx)).toISOString(),
-          digest: runtimeLedgerInputDigest(evidence),
+          digest: receiptDigest,
         },
       };
       await append(tx, row, signal);
@@ -503,14 +505,14 @@ async function cancelOperationRows(
         evidence,
       };
       await tx`insert into allrice_runtime_operation_receipts(receipt_id,operation_id,payload,disposition)
-        values(${randomUUID()},${row.id},${json(tx, payload)},'applied')`;
+        values(${receiptId},${row.id},${json(tx, payload)},'applied')`;
       const { binding } = row.snapshot;
       if (
         binding.policy.source === 'd-entry-a5' &&
         binding.action === 'cloud.browser.act'
       ) {
         // These entries were reserved with the A5 claim, before any lease
-        // could launch Chromium. Close only the original unopened workspace.
+        // could launch Chromium. Revocation may already have requested its close.
         const { organizationId, workspaceId } = binding.task.scope;
         const [closed] = await tx<{ task_id: string }[]>`
           update allrice_browser_workspaces w
@@ -520,7 +522,8 @@ async function cancelOperationRows(
             and i.binding=${json(tx, binding)} and i.lease_token is null and i.started_at is null
             and w.a5_call_id=${binding.policy.snapshotId} and w.run_id=${binding.task.runId}
             and w.organization_id=${organizationId} and w.workspace_id=${workspaceId}
-            and w.state='starting' and w.stopped_at is null
+            and (w.state='starting' or (w.state='close_pending' and w.desired_control='closed'))
+            and w.stopped_at is null
           returning w.task_id`;
         if (closed)
           await tx`update allrice_managed_browser_tasks
@@ -529,10 +532,23 @@ async function cancelOperationRows(
               and a5_call_id=${binding.policy.snapshotId}
               and organization_id=${organizationId} and workspace_id=${workspaceId}
               and status='queued'`;
+        const executionFailure = {
+          version: 1,
+          source: 'd-entry-a5',
+          verificationId: row.id,
+          attemptId: binding.attempt.attemptId,
+          receiptId,
+          receiptDigest,
+          reason: 'canceled',
+          physicalState: 'not_started',
+          physicalStopConfirmed: false,
+          containerId: null,
+        };
         await tx`update allrice_static_browser_verifications
-          set state='failed',completed_at=clock_timestamp()
+          set state='failed',execution_failure=${json(tx, executionFailure)},completed_at=clock_timestamp()
           where id=${row.id} and a5_call_id=${binding.policy.snapshotId}
             and organization_id=${organizationId} and workspace_id=${workspaceId}
+            and run_id=${binding.task.runId} and attempt_id=${binding.attempt.attemptId}
             and state='admitted' and container_id is null`;
       }
       if (
@@ -2323,18 +2339,22 @@ export function createRuntimeOperationLedger(options: {
 
     /** Skill revocation cancels the exact operation, keeping the root and
      * sibling operations available. Only a backend receipt can settle a
-     * previously leased operation. */
+     * previously leased operation. Failed dispatch can limit cleanup to an
+     * unleased operation in the same transaction that checks the lease. */
     async cancelDEntryOperation(
       scope: RuntimeScope,
       operationId: string,
       requestId: string,
       transaction?: Tx,
+      options?: { onlyUnleased: boolean },
     ) {
       UuidSchema.parse(requestId);
       const apply = async (tx: Tx) => {
         const { row } = await lockOperation(tx, scope, operationId);
         if (row.snapshot.binding.policy.source !== 'd-entry-a5')
           throw new RuntimeLedgerError('scope_mismatch');
+        if (options?.onlyUnleased && row.lease_token_hash !== null)
+          return row.snapshot;
         await cancelOperationRows(tx, [row], requestId);
         return row.snapshot;
       };

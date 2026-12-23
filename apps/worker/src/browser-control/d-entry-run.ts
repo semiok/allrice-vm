@@ -144,30 +144,42 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
     );
     lifetime.throwIfAborted();
   });
-  const subscription = await subscribeDEntryScopedChanges(
-    op.claim.session,
-    op.claim.loginSessionId,
-    lifetime,
-    () => {
-      const current = assertCurrent().catch(stop);
-      pending.add(current);
-      void current.finally(() => pending.delete(current));
-    },
-    stop,
-    op.claim.session.threadId,
-    true,
-    false,
-    undefined,
-    undefined,
-    {
-      grantId: binding.execution.grantId,
-      targetId: binding.execution.targetId,
-    },
-  );
-  const cancel = () =>
-    op.ledger.cancelDEntryOperation(scope, operationId, randomUUID());
+  const cancel = (onlyUnleased = false) =>
+    op.ledger.cancelDEntryOperation(
+      scope,
+      operationId,
+      randomUUID(),
+      undefined,
+      {
+        onlyUnleased,
+      },
+    );
+  let subscription:
+    Awaited<ReturnType<typeof subscribeDEntryScopedChanges>> | undefined;
   let unsubscribe: (() => Promise<void>) | undefined;
+  let leaseAcquired = false;
   try {
+    lifetime.throwIfAborted();
+    subscription = await subscribeDEntryScopedChanges(
+      op.claim.session,
+      op.claim.loginSessionId,
+      lifetime,
+      () => {
+        const current = assertCurrent().catch(stop);
+        pending.add(current);
+        void current.finally(() => pending.delete(current));
+      },
+      stop,
+      op.claim.session.threadId,
+      true,
+      false,
+      undefined,
+      undefined,
+      {
+        grantId: binding.execution.grantId,
+        targetId: binding.execution.targetId,
+      },
+    );
     if (op.snapshot.status === 'waiting_user')
       await requestRuntimeActionApproval(
         op.ledger.policyOptions,
@@ -193,14 +205,13 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
             )
           )
             throw error;
-          if (await dEntryBrowserApprovalClosed(db, operationId)) {
-            await cancel();
+          if (await dEntryBrowserApprovalClosed(db, operationId))
             throw Error('BROWSER_APPROVAL_CLOSED');
-          }
           await delay(250, undefined, { signal: lifetime });
         }
       }
     })();
+    leaseAcquired = true;
     const receipt = {
       scope,
       operationId,
@@ -349,10 +360,11 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
       result,
     };
   } catch (error) {
-    if (lifetime.aborted) await cancel();
+    // Before dispatch returns, only an unleased operation can be settled here.
+    if (!leaseAcquired || lifetime.aborted) await cancel(!leaseAcquired);
     throw error;
   } finally {
-    subscription.close();
+    subscription?.close();
     await Promise.all(pending);
     await unsubscribe?.();
   }

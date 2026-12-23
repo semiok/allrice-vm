@@ -88,6 +88,13 @@ import {
 import { validateWechatArticleUrl } from '../wechat-articles.js';
 import { z } from 'zod';
 
+// Root acquisition is NOWAIT while admission holds Host and Run. Leave time
+// between retries for the holder's short transaction to finish.
+export const dEntryBrowserAdmissionRetry = {
+  retryLockTimeout: true,
+  baseDelayMs: 175,
+} as const;
+
 export const dEntryPythonArguments = z.strictObject({
   script: CloudCommandInputSchema.shape.script,
   inputs: CloudCommandInputSchema.shape.inputs,

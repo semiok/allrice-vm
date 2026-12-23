@@ -55,6 +55,7 @@ import {
 } from '../tool-broker/handlers/delivery.js';
 import {
   DEntryVocationalInputError,
+  dEntryBrowserAdmissionRetry,
   dEntryBrowserRunArguments,
   dEntryDocumentReadArguments,
   dEntryReconciliationExportArguments,
@@ -1045,7 +1046,7 @@ export async function executeVocationalCall(input: {
               ? 'd_entry_browser_action'
               : 'd_entry_browser_registration',
           signal,
-          retryLockTimeout: true,
+          ...dEntryBrowserAdmissionRetry,
         })
       : db.begin(prepare);
   const dispatch = await prepared.catch((error: unknown) => {
