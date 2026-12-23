@@ -118,6 +118,7 @@ import { createStageAAccountWorkbenchOwner } from '../d-entry/account-workbench-
 import { DEntryNativeHostReplaced } from '../d-entry/native-owner.js';
 import { createAccountHostCapabilityHandler } from '../native-web/account-host/capabilities.js';
 import * as accountBrandMediaGrants from '../native-web/account-host/brand-media-grant.js';
+import { readNativeProfileActivity } from '../native-web/activity.js';
 import { createAccountHostSupervisor } from '../native-web/account-host-supervisor.js';
 import {
   accountModelReadFailureHeader,
@@ -196,6 +197,38 @@ import {
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
+
+function coldRepeatActivityReads() {
+  const sessionId = SessionId(randomUUID());
+  const reminder = createUserMessage({
+    content: [
+      { type: 'text', text: 'You are repeating the exact same tool call.' },
+    ],
+    source: {
+      kind: 'repeat-tool-reminder',
+      form: 'notice',
+      summary: 'mcp__allrice__lookup × 3',
+    },
+  });
+  return {
+    sessions: async () => [
+      {
+        sessionId,
+        agentAvailable: false,
+        running: false,
+        updatedAt: 1,
+        blank: false,
+      },
+    ],
+    jobs: async () => ({ type: 'rows', jobs: [] }),
+    projections: vi.fn(async () => ({
+      kind: 'sequenced' as const,
+      asOfSeq: 1,
+      values: { inbox: { 'next-turn': [], 'next-step': [reminder] } },
+    })),
+    goal: async () => undefined,
+  } satisfies Parameters<typeof readNativeProfileActivity>[0];
+}
 
 suite('production account idle ownership', () => {
   // Provisioning and the serial SQL barriers share this test budget. Each
@@ -3470,11 +3503,12 @@ suite('production account idle ownership', () => {
       });
       const expected = { host, jobId };
       let preStop: Awaited<ReturnType<typeof store.read>>;
+      const nativeReads = coldRepeatActivityReads();
       const native = {
         readIdleSample: vi.fn(
           async (
             _key: DEntryAccountHostKey,
-            _signal: AbortSignal,
+            active: AbortSignal,
             frozen?: { owner: string; stopId?: string },
           ) => {
             if (frozen) {
@@ -3496,7 +3530,15 @@ suite('production account idle ownership', () => {
                 expect(get).not.toHaveBeenCalled();
               }
             }
-            return { quiet: !frozen?.stopId || allowDispatch, revision };
+            const activity = await readNativeProfileActivity(
+              nativeReads,
+              active,
+            );
+            return {
+              busy: activity.work.size > 0,
+              quiet: activity.complete && (!frozen?.stopId || allowDispatch),
+              revision,
+            };
           },
         ),
         idleSampleCurrent: (_key: DEntryAccountHostKey, observed: number) =>
@@ -3596,6 +3638,8 @@ suite('production account idle ownership', () => {
       await observe(600_000);
       await observe(1_199_000);
       expect(stopped).not.toHaveBeenCalled();
+      expect(nativeReads.projections).toHaveBeenCalledTimes(3);
+      // The unchanged cold inbox must let this window reach its final check.
       preStop = await store.read(host.personId);
       expect(preStop).not.toBeNull();
       await observe(1_200_000);
@@ -5272,6 +5316,36 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       await browser.close();
       await revokeSession(login.token);
     }
+  });
+
+  it('drains after both native samples confirm a cold inbox with a historical repeat notice', async () => {
+    const f = await setup();
+    const nativeReads = coldRepeatActivityReads();
+    f.native.readIdleSample.mockImplementation(async (host, active, frozen) => {
+      expect(host).toEqual(f.host);
+      expect(frozen?.owner).toBeTruthy();
+      expect((await f.store.read(host.personId))?.leaseOwner).toBe(
+        frozen?.owner,
+      );
+      const activity = await readNativeProfileActivity(nativeReads, active);
+      return {
+        quiet: activity.complete,
+        busy: activity.work.size > 0,
+        revision: 0,
+      };
+    });
+
+    await f.drain();
+    expect(f.native.readIdleSample).toHaveBeenCalledTimes(2);
+    expect(nativeReads.projections).toHaveBeenCalledTimes(2);
+    expect(f.h.log.filter((step) => step === 'native:stop')).toHaveLength(1);
+    expect(f.h.states.get(f.host.vmId)).toBe('stopped');
+    expect(f.h.mounts.has(f.host.vmId)).toBe(false);
+    expect(await f.store.read(f.host.personId)).toMatchObject({
+      phase: 'stopped',
+      diskRetained: true,
+      leaseOwner: null,
+    });
   });
 
   it('refuses a once schedule which delivers between native activity and the inactive catalog row', async () => {

@@ -5330,7 +5330,37 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           controller = await mountNativeSession(retainedDisk);
           ctx.llm.registerAdapter(['fixture'], new FixtureModel());
           expect(ctx.agents.get(id)).toBeUndefined();
-          if (!orphan)
+          if (!orphan) {
+            const reads = {
+              sessions: async (active) =>
+                (await controller.list({}, active)).items,
+              jobs: async () => ({ type: 'rows', jobs: [] }),
+              projections: (sessionId, active) =>
+                controller.projections({ sessionId }, active),
+              goal: async () => undefined,
+            } satisfies Parameters<typeof readNativeProfileActivity>[0];
+            expect(await reads.sessions(test.signal)).toEqual(
+              expect.arrayContaining([
+                expect.objectContaining({
+                  sessionId: id,
+                  agentAvailable: false,
+                  running: false,
+                }),
+              ]),
+            );
+            const before = await reads.projections(id, test.signal);
+            expect(before).toMatchObject({
+              kind: 'sequenced',
+              values: { inbox: { 'next-step': reminders } },
+            });
+            await expect(
+              readNativeProfileActivity(reads, test.signal),
+            ).resolves.toEqual({
+              work: new Set(),
+              complete: true,
+            });
+            expect(await reads.projections(id, test.signal)).toEqual(before);
+            expect(ctx.agents.get(id)).toBeUndefined();
             await expect(
               readInbox(
                 id,
@@ -5344,6 +5374,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 test.signal,
               ),
             ).resolves.toMatchObject({ coldReminder: true });
+          }
           host = await f.takeover(true);
           const [candidate] = await f.hostStore.readRecoveryCandidates(host);
           expect(candidate?.executionId).toBe(execution.id);

@@ -62,7 +62,47 @@ function nativeTaskSessions(
     .map(({ session }) => session);
 }
 
-function pendingWork(inbox: unknown): NativeWork | undefined {
+function isNativeRepeatToolNotice(item: unknown): boolean {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const { role, id, content, source } = item as Record<string, unknown>;
+  if (
+    role !== 'user' ||
+    typeof id !== 'string' ||
+    id.length === 0 ||
+    !Array.isArray(content) ||
+    content.length !== 1 ||
+    !source ||
+    typeof source !== 'object' ||
+    Array.isArray(source)
+  )
+    return false;
+  const block: unknown = content[0];
+  return (
+    !!block &&
+    typeof block === 'object' &&
+    !Array.isArray(block) &&
+    'type' in block &&
+    block.type === 'text' &&
+    'text' in block &&
+    typeof block.text === 'string' &&
+    block.text.length > 0 &&
+    'kind' in source &&
+    source.kind === 'repeat-tool-reminder' &&
+    'form' in source &&
+    source.form === 'notice' &&
+    'summary' in source &&
+    typeof source.summary === 'string' &&
+    source.summary.length > 0 &&
+    Object.keys(source).every(
+      (key) => key === 'kind' || key === 'form' || key === 'summary',
+    )
+  );
+}
+
+function pendingWork(
+  inbox: unknown,
+  allowColdRepeatNotice = false,
+): NativeWork | undefined {
   if (!inbox || typeof inbox !== 'object' || Array.isArray(inbox))
     throw new TypeError('Invalid native inbox');
   for (const target of ['next-turn', 'next-step'] as const) {
@@ -77,6 +117,12 @@ function pendingWork(inbox: unknown): NativeWork | undefined {
       )
         throw new TypeError('Invalid native inbox message');
       if (isNativeScheduleChangeNotice(item)) continue;
+      if (
+        allowColdRepeatNotice &&
+        target === 'next-step' &&
+        isNativeRepeatToolNotice(item)
+      )
+        continue;
       const source = item.source;
       if (source && typeof source === 'object' && !Array.isArray(source)) {
         if (source.kind === 'schedule') return 'schedule';
@@ -153,41 +199,71 @@ export async function readNativeProfileActivity(
     ...sessions.filter(({ agentAvailable }) => agentAvailable),
     ...sessions.filter(({ agentAvailable }) => !agentAvailable),
   ];
-  // At most two Sessions (six native reads) per census. A positive fact
-  // cancels and joins the whole batch before any further probes.
-  for (let offset = 0; offset < ordered.length; offset += 2) {
-    signal.throwIfAborted();
-    const settled = new AbortController();
-    using link = createLinkedAbortSignal([signal, settled.signal]);
-    const current = link.signal;
-    function found(kind: NativeWork | undefined) {
-      if (!kind) return;
-      work.add(kind);
-      settled.abort();
-    }
-    const reads = await Promise.allSettled(
-      ordered.slice(offset, offset + 2).flatMap((session) => [
-        read.jobs(session.sessionId, current).then((frame) => {
-          if (hasActiveJob(frame)) found('job');
-        }),
-        read.projections(session.sessionId, current).then((view) => {
-          if (view?.kind !== 'sequenced')
-            throw new TypeError('Native projections unavailable');
-          found(pendingWork(view.values.inbox));
-          if (view.values.subagentTiming?.active) found('subagent');
-        }),
-        session.agentAvailable
-          ? read.goal(session.sessionId, current).then((goal) => {
-              if (goal?.phase === 'active' && goal.activation === 'armed')
-                found('goal');
-            })
-          : undefined,
-      ]),
-    );
-    signal.throwIfAborted();
-    if (work.size) return { work, complete: false };
-    if (reads.some(({ status }) => status === 'rejected')) complete = false;
+  const activityFound = new AbortController();
+  using link = createLinkedAbortSignal([signal, activityFound.signal]);
+  const current = link.signal;
+  function found(kind: NativeWork | undefined) {
+    if (!kind) return;
+    work.add(kind);
+    activityFound.abort();
   }
+
+  async function sampleSession(session: SessionSummary) {
+    const { sessionId, agentAvailable, running } = session;
+    // A cold Agent's next-step reminder waits for a future turn.
+    // Skip it in whole-profile idle, drain and replacement checks for Account
+    // Hosts and Employee Owners. A root or purpose keeps task settlement and
+    // recovery checks strict.
+    const allowColdRepeatNotice =
+      root === undefined &&
+      purpose === undefined &&
+      agentAvailable === false &&
+      running === false;
+    async function sampleJobs() {
+      if (hasActiveJob(await read.jobs(sessionId, current))) found('job');
+    }
+    async function sampleProjections() {
+      const view = await read.projections(sessionId, current);
+      if (view?.kind !== 'sequenced')
+        throw new TypeError('Native projections unavailable');
+      found(pendingWork(view.values.inbox, allowColdRepeatNotice));
+      if (view.values.subagentTiming?.active) found('subagent');
+    }
+    async function sampleGoal() {
+      const goal = await read.goal(sessionId, current);
+      if (goal?.phase === 'active' && goal.activation === 'armed')
+        found('goal');
+    }
+
+    const probes = [sampleJobs(), sampleProjections()];
+    if (agentAvailable) probes.push(sampleGoal());
+    const results = await Promise.allSettled(probes);
+    if (results.some(({ status }) => status === 'rejected')) complete = false;
+  }
+
+  // Reserve each Session's native reads until its last probe settles.
+  // Completed Sessions immediately free capacity for the next in order.
+  const inFlight = new Set<Promise<void>>();
+  let readsInFlight = 0;
+  let next = 0;
+  while (!current.aborted && next < ordered.length) {
+    const session = ordered[next]!;
+    const cost = session.agentAvailable ? 3 : 2;
+    if (readsInFlight + cost > 6) {
+      await Promise.race(inFlight);
+      continue;
+    }
+    next++;
+    readsInFlight += cost;
+    const pending = sampleSession(session).then(() => {
+      readsInFlight -= cost;
+      inFlight.delete(pending);
+    });
+    inFlight.add(pending);
+  }
+  await Promise.all(inFlight);
+  signal.throwIfAborted();
+  if (work.size) return { work, complete: false };
   if (complete) {
     // A Session can attach, disappear or start while the per-session queries
     // run. Bound the observation to unchanged public roster facts.
@@ -205,7 +281,8 @@ export async function readNativeProfileActivity(
       if (
         !before ||
         before.agentAvailable !== session.agentAvailable ||
-        before.updatedAt !== session.updatedAt
+        before.updatedAt !== session.updatedAt ||
+        before.running !== session.running
       )
         complete = false;
       previous.delete(session.sessionId);
