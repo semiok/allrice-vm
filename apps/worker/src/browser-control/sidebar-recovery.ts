@@ -15,13 +15,15 @@ import { z } from 'zod';
 import { sidebarBrowserEnabled, UuidSchema } from '@allrice/contracts';
 import {
   recordRecoveredDEntryBrowserStops,
+  recoverDEntryBrowserStartCancellation,
   type createDEntryBrowserRun,
 } from '@allrice/database';
 
 const run = promisify(execFile);
 const stopProofBatchSize = 64;
 let lastStopProof: string | undefined;
-const proofSchema = z.strictObject({
+let lastStartProof: string | undefined;
+const leaseProofSchema = z.strictObject({
   workspaceId: UuidSchema,
   workerId: UuidSchema,
   operationId: UuidSchema,
@@ -29,18 +31,18 @@ const proofSchema = z.strictObject({
   tenantWorkspaceId: UuidSchema,
   rootRunId: UuidSchema,
   leaseDigest: z.string().regex(/^[a-f0-9]{64}$/),
+});
+const proofSchema = leaseProofSchema.extend({
   namespace: z.string().min(1).max(160),
   ownerPid: z.int().min(2),
   group: z.int().min(2).nullable(),
   stopped: z.boolean(),
 });
 type Proof = z.infer<typeof proofSchema>;
+type OpeningBrowserRun = Awaited<ReturnType<typeof createDEntryBrowserRun>>;
 
-const proofDirectory = () =>
-  resolve(
-    process.env.ALLRICE_EXECUTION_ROOT ?? '.local/executions',
-    'sidebar-browser-stops',
-  );
+const proofDirectory = (directory = 'sidebar-browser-stops') =>
+  resolve(process.env.ALLRICE_EXECUTION_ROOT ?? '.local/executions', directory);
 let namespace: Promise<string> | undefined;
 function browserNamespace() {
   return (namespace ??= (async () => {
@@ -85,15 +87,9 @@ export async function sidebarBrowserProcessGroup(pid: number) {
   return group;
 }
 
-export async function createSidebarBrowserProof(
-  op: Awaited<ReturnType<typeof createDEntryBrowserRun>>,
-  leaseToken: string,
-) {
+function browserLeaseProof(op: OpeningBrowserRun, leaseToken: string) {
   const { attempt, task } = op.snapshot.binding;
-  const root = proofDirectory();
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  const path = join(root, `${op.workspaceId}.json`);
-  let value: Proof = {
+  return {
     workspaceId: op.workspaceId,
     workerId: op.workerId,
     operationId: attempt.operationId,
@@ -101,6 +97,18 @@ export async function createSidebarBrowserProof(
     tenantWorkspaceId: task.scope.workspaceId,
     rootRunId: task.rootRunId,
     leaseDigest: createHash('sha256').update(leaseToken).digest('hex'),
+  };
+}
+
+export async function createSidebarBrowserProof(
+  op: OpeningBrowserRun,
+  leaseToken: string,
+) {
+  const root = proofDirectory();
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const path = join(root, `${op.workspaceId}.json`);
+  let value: Proof = {
+    ...browserLeaseProof(op, leaseToken),
     namespace: await browserNamespace(),
     ownerPid: process.pid,
     group: null,
@@ -123,14 +131,55 @@ export async function createSidebarBrowserProof(
   };
 }
 
-/** A lost DB receipt can be recovered from a proven exited process group on
- * the same node. A PID namespace change or absent launch proof stays charged. */
-export async function recoverSidebarBrowserStops(
-  isOwned: (id: string) => boolean,
+/** Keep the exact lease identity if the database cannot accept cleanup yet. */
+export async function journalDEntryBrowserStartCancellation(
+  op: OpeningBrowserRun,
+  leaseToken: string,
 ) {
-  if (!sidebarBrowserEnabled()) return;
-  const root = proofDirectory();
-  const files = await readdir(root).catch((error: unknown) => {
+  const root = proofDirectory('browser-start-cancellations');
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const path = join(root, `${op.workspaceId}.json`);
+  const temporary = join(root, `${op.workspaceId}.${randomUUID()}.tmp`);
+  try {
+    await writeFile(
+      temporary,
+      JSON.stringify(browserLeaseProof(op, leaseToken)),
+      {
+        mode: 0o600,
+        flag: 'wx',
+      },
+    );
+    await rename(temporary, path);
+  } catch (error) {
+    await unlink(temporary).catch(() => {});
+    throw error;
+  }
+}
+
+/** One exact attempt per sweep. A blocked attempt keeps its proof and the
+ * cursor advances so other attempts can still settle. */
+export async function recoverDEntryBrowserStartCancellations(
+  db?: Parameters<typeof recoverDEntryBrowserStartCancellation>[1],
+) {
+  const root = proofDirectory('browser-start-cancellations');
+  const files = (await readProofDirectory(root))
+    .filter((file) => file.endsWith('.json'))
+    .sort();
+  const file =
+    files.find((name) => !lastStartProof || name > lastStartProof) ?? files[0];
+  if (!file) return;
+  lastStartProof = file;
+  const path = join(root, file);
+  const text = await readFile(path, 'utf8').catch(() => null);
+  if (!text || text.length > 2048) return;
+  const proof = leaseProofSchema.parse(JSON.parse(text));
+  if (file !== `${proof.workspaceId}.json`) return;
+  await recoverDEntryBrowserStartCancellation(proof, db);
+  await unlink(path).catch(() => {});
+}
+
+function readProofDirectory(root: string) {
+  return readdir(root).catch((error: unknown) => {
     if (
       error &&
       typeof error === 'object' &&
@@ -140,6 +189,16 @@ export async function recoverSidebarBrowserStops(
       return [];
     throw error;
   });
+}
+
+/** A lost DB receipt can be recovered from a proven exited process group on
+ * the same node. A PID namespace change or absent launch proof stays charged. */
+export async function recoverSidebarBrowserStops(
+  isOwned: (id: string) => boolean,
+) {
+  if (!sidebarBrowserEnabled()) return;
+  const root = proofDirectory();
+  const files = await readProofDirectory(root);
   files.sort();
   const next = files.findIndex(
     (file) => !lastStopProof || file > lastStopProof,

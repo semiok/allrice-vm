@@ -189,6 +189,8 @@ export {
   requestDEntryBrowserClose,
   reserveDEntryBrowserRun,
   finishDEntryBrowserRun,
+  cancelDEntryBrowserRunBeforeStart,
+  recoverDEntryBrowserStartCancellation,
   recordRecoveredDEntryBrowserStops,
   requestDEntrySidebarControl,
   acknowledgeDEntrySidebarControl,

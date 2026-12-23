@@ -23,6 +23,7 @@ import {
   type BrowserObservation,
   type BrowserProfile,
   type RuntimeActionBinding,
+  type RuntimeOperationSnapshot,
   type RuntimeUsageObservation,
   type BrowserVerificationOutcome,
 } from '@allrice/contracts';
@@ -1366,23 +1367,100 @@ export function reserveDEntryBrowserRun(
   });
 }
 
+type BrowserRunOutcome = 'succeeded' | 'failed' | 'canceled' | 'unknown';
+type BrowserRunReceipt = Parameters<Created['ledger']['recordReceipt']>[0];
+type BrowserRunToSettle = Pick<
+  Created,
+  'snapshot' | 'workspaceId' | 'workerId' | 'taskId' | 'ledger'
+> & { intent: { kind: Created['intent']['kind'] } };
+type PublishBrowserRun = (tx: TransactionSql) => Promise<void | {
+  outcome: BrowserVerificationOutcome;
+  reportId: string;
+  screenshotId: string;
+}>;
+
 /** Record the exact dispatcher’s close proof even after login or Skill
  * withdrawal. Unknown closure leaves the physical resource charged. */
 export function finishDEntryBrowserRun(
   op: Created,
   leaseToken: string,
-  outcome: 'succeeded' | 'failed' | 'canceled' | 'unknown',
-  receipt: Parameters<Created['ledger']['recordReceipt']>[0],
+  outcome: BrowserRunOutcome,
+  receipt: BrowserRunReceipt,
   db: Database = getDatabase(),
-  publish?: (tx: TransactionSql) => Promise<void | {
-    outcome: BrowserVerificationOutcome;
-    reportId: string;
-    screenshotId: string;
-  }>,
+  publish?: PublishBrowserRun,
+) {
+  return settleDEntryBrowserRun(
+    op,
+    leaseToken,
+    { outcome, receipt, publish },
+    db,
+  );
+}
+
+/** The start error may follow COMMIT. Only the original lease with no durable
+ * start can be settled without a physical close proof. A committed start
+ * receives cancellation intent because its dispatcher failed to receive it. */
+export function cancelDEntryBrowserRunBeforeStart(
+  op: BrowserRunToSettle,
+  leaseToken: string,
+  db: Database = getDatabase(),
+) {
+  const { attempt, task } = op.snapshot.binding;
+  const { operationId } = attempt;
+  const outcome = 'canceled';
+  const evidence = {
+    outcome,
+    physicallyStopped: true,
+    output: { notExecuted: true },
+  };
+  return settleDEntryBrowserRun(
+    op,
+    leaseToken,
+    {
+      outcome,
+      beforeStart: true,
+      receipt: {
+        scope: task.scope,
+        attempt,
+        operationId,
+        leaseToken,
+        receiptId: cloudStableId(operationId + ':browser-outcome'),
+        signal: {
+          type: 'operation.stopped',
+          effects: 'none',
+          evidence: {
+            id: cloudStableId(operationId + ':browser-evidence'),
+            recordedAt: new Date().toISOString(),
+            digest: digest(evidence),
+          },
+        },
+        evidence,
+      },
+    },
+    db,
+  );
+}
+
+function settleDEntryBrowserRun(
+  op: BrowserRunToSettle,
+  leaseToken: string,
+  {
+    outcome,
+    receipt,
+    publish,
+    beforeStart,
+  }: {
+    outcome: BrowserRunOutcome;
+    receipt: BrowserRunReceipt;
+    publish?: PublishBrowserRun;
+    beforeStart?: true;
+  },
+  db: Database,
 ) {
   const { binding } = op.snapshot;
-  return db.begin(async (tx) => {
+  const settle = async (tx: TransactionSql) => {
     const { scope } = binding.task;
+    if (beforeStart) await tx`set local lock_timeout='500ms'`;
     if (publish)
       await lockWorkspaceStorageQuota(
         tx,
@@ -1392,6 +1470,41 @@ export function finishDEntryBrowserRun(
     await tx`select root_run_id from allrice_runtime_roots
       where root_run_id=${binding.task.rootRunId} and organization_id=${scope.organizationId}
         and workspace_id=${scope.workspaceId} for update`;
+    if (beforeStart) {
+      const { operationId } = binding.attempt;
+      // startOperation locks the same root and attempt before it appends the
+      // start event. Cancellation may have already changed a running status.
+      const [current] = await tx<
+        { snapshot: RuntimeOperationSnapshot; started: boolean }[]
+      >`
+        select o.snapshot,exists(
+          select 1 from allrice_runtime_operation_events e
+          where e.operation_id=o.id and e.payload#>>'{signal,type}'='operation.started'
+        ) as started
+        from allrice_runtime_operations o
+        where o.id=${operationId} and o.root_run_id=${binding.task.rootRunId}
+          and o.run_id=${binding.task.runId} and o.organization_id=${scope.organizationId}
+          and o.workspace_id=${scope.workspaceId} and o.snapshot->'binding'=${tx.json(binding)}
+          and o.lease_owner=${op.workerId}
+          and o.lease_token_hash=encode(sha256(convert_to(${leaseToken},'UTF8')),'hex')
+        for update of o`;
+      if (!current) throw denied();
+      if (
+        !current.started &&
+        !['dispatched', 'cancel_requested', 'unknown'].includes(
+          current.snapshot.status,
+        )
+      )
+        return { snapshot: current.snapshot, disposition: 'stale' as const };
+      const snapshot = await op.ledger.cancelDEntryOperation(
+        scope,
+        operationId,
+        receipt.receiptId,
+        tx,
+      );
+      // No physical stop is asserted for a committed start.
+      if (current.started) return { snapshot, disposition: 'stale' as const };
+    }
     let verified:
       | Exclude<Awaited<ReturnType<NonNullable<typeof publish>>>, void>
       | undefined;
@@ -1450,6 +1563,11 @@ export function finishDEntryBrowserRun(
         and w.worker_id=${op.workerId} and w.task_id=${op.taskId}
         and i.operation_id=${binding.attempt.operationId}
         and i.binding=${tx.json(binding)} and i.lease_token=${leaseToken}
+        ${
+          beforeStart
+            ? tx`and i.started_at is null and w.state in ('starting','close_pending','closed')`
+            : tx``
+        }
       for update of w`;
     if (!owned) throw denied();
     const json = JSON.parse(JSON.stringify(receipt)) as Parameters<
@@ -1473,7 +1591,7 @@ export function finishDEntryBrowserRun(
           and status in ('queued','running')`;
     if (stopped && sidebarBrowserEnabled())
       await stageDEntryTaskWake(tx, {
-        personId: op.claim.session.personId,
+        personId: binding.requestedBy.id,
         kind: 'settled',
       });
     if (op.intent.kind === 'd-entry-a5-static-browser') {
@@ -1505,6 +1623,7 @@ export function finishDEntryBrowserRun(
       if (!updated) throw denied();
     }
     const recorded = await op.ledger.recordReceipt(receipt, tx);
+    if (beforeStart && recorded.disposition !== 'applied') throw denied();
     if (stopped && recorded.disposition === 'applied') {
       const { operationId } = binding.attempt;
       const [meter] = await tx<
@@ -1560,10 +1679,16 @@ export function finishDEntryBrowserRun(
       }
     }
     return recorded;
-  });
+  };
+  return beforeStart
+    ? withRetryableTransaction(db, settle, {
+        site: 'd-entry-browser-cancel-before-start',
+        retryLockTimeout: true,
+      })
+    : db.begin(settle);
 }
 
-type RecoveredBrowserStop = {
+type BrowserLeaseProof = {
   workspaceId: string;
   workerId: string;
   operationId: string;
@@ -1573,10 +1698,65 @@ type RecoveredBrowserStop = {
   leaseDigest: string;
 };
 
+/** Rehydrate only the originally journaled lease. The settlement transaction
+ * still checks for a committed start under the root and operation locks. */
+export async function recoverDEntryBrowserStartCancellation(
+  proof: BrowserLeaseProof,
+  db: Database = getDatabase(),
+) {
+  const [candidate] = await db<
+    {
+      snapshot: unknown;
+      task_id: string;
+      kind: Created['intent']['kind'];
+      lease_token: string;
+    }[]
+  >`
+    select o.snapshot,w.task_id,w.execution_context->>'kind' as kind,i.lease_token
+    from allrice_runtime_operations o
+    join allrice_browser_operation_inputs i on i.operation_id=o.id
+      and i.binding=o.snapshot->'binding'
+    join allrice_browser_workspaces w on w.id=i.browser_workspace_id and w.id=${proof.workspaceId}
+      and w.organization_id=o.organization_id and w.workspace_id=o.workspace_id and w.run_id=o.run_id
+      and w.a5_call_id::text=o.snapshot#>>'{binding,policy,snapshotId}'
+      and w.execution_context->>'operationId'=o.id::text
+    where o.id=${proof.operationId} and o.root_run_id=${proof.rootRunId}
+      and o.organization_id=${proof.organizationId} and o.workspace_id=${proof.tenantWorkspaceId}
+      and w.worker_id=${proof.workerId} and o.lease_owner=w.worker_id
+      and o.lease_token_hash=${proof.leaseDigest}
+      and encode(sha256(convert_to(i.lease_token,'UTF8')),'hex')=o.lease_token_hash
+      and o.snapshot#>>'{binding,policy,source}'='d-entry-a5'
+      and w.execution_context->>'kind' in ('d-entry-a5-browser-run','d-entry-a5-browser-workspace','d-entry-a5-static-browser')`;
+  if (!candidate) return;
+  const snapshot = RuntimeOperationSnapshotSchema.parse(candidate.snapshot);
+  const { scope } = snapshot.binding.task;
+  const ledger = createBrowserOperationLedger(
+    {
+      organizationId: scope.organizationId,
+      workspaceId: scope.workspaceId,
+      actor: { type: 'user', id: snapshot.binding.requestedBy.id },
+      requestId: proof.operationId,
+    },
+    db,
+  );
+  await cancelDEntryBrowserRunBeforeStart(
+    {
+      snapshot,
+      ledger,
+      workspaceId: proof.workspaceId,
+      workerId: proof.workerId,
+      taskId: candidate.task_id,
+      intent: { kind: candidate.kind },
+    },
+    candidate.lease_token,
+    db,
+  );
+}
+
 /** Same-node stop proofs release only their original expired leases. The
  * native result remains unknown when its original receipt did not survive. */
 export async function recordRecoveredDEntryBrowserStops(
-  proofs: RecoveredBrowserStop[],
+  proofs: BrowserLeaseProof[],
   db: Database = getDatabase(),
 ) {
   if (!proofs.length) return [];

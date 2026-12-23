@@ -127,6 +127,7 @@ import {
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
 import { verifyDEntryStaticBrowser } from '../browser-control/d-entry-static.js';
+import { recoverDEntryBrowserStartCancellations } from '../browser-control/sidebar-recovery.js';
 import { createSidebarBrowserWorkerSocket } from '../browser-control/sidebar-socket.js';
 import {
   executeVocationalCall,
@@ -510,7 +511,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['workspace', 'capacity_admission_retry'],
     ['workspace', 'revoked'],
     ...(process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
-      ? [['workspace', 'sidebar_login'] as const]
+      ? [
+          ['workspace', 'sidebar_login'] as const,
+          ['workspace', 'sidebar_login_revoked_handoff'] as const,
+        ]
       : []),
     ['static', 'completed'],
     ['static', 'render_failed'],
@@ -518,6 +522,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['static', 'canceled_before_dispatch'],
     ['static', 'revoked_before_dispatch'],
     ['static', 'employee_revoked_before_dispatch'],
+    ['static', 'revoked_before_start'],
+    ['static', 'revoked_before_start_contended'],
+    ['static', 'revoked_before_start_aborted_with_root_locked'],
+    ['static', 'start_ack_lost'],
     ['static', 'aborted_replay_with_lease'],
     ['browser', 'revoked'],
     ['browser', 'revoked_before_dispatch'],
@@ -536,18 +544,19 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
   ] as const)(
     'dispatches a witnessed A5 %s call without a legacy Job (%s)',
     async (kind, outcome) => {
-      const sidebarLogin = outcome === 'sidebar_login';
+      const revokeHandoff = outcome === 'sidebar_login_revoked_handoff';
+      const sidebarLogin = outcome === 'sidebar_login' || revokeHandoff;
       const live = sidebarLogin || outcome === 'capacity_admission_retry';
       const vars = {
         DATABASE_URL: process.env.ALLRICE_TEST_DATABASE_URL,
         ALLRICE_BROWSER_CONTROL_ENABLED: '1',
         ALLRICE_CLOUD_RUNNER_ENABLED: '1',
         ALLRICE_RUNTIME_POLICY_ENABLED: '1',
+        ALLRICE_EXECUTION_ROOT: isolated.storageRoot,
         ALLRICE_SIDEBAR_BROWSER_ENABLED: live ? '1' : undefined,
         ...(live
           ? {
               ALLRICE_BROWSER_CONTROL_KEY: '73'.repeat(32),
-              ALLRICE_EXECUTION_ROOT: isolated.storageRoot,
               ALLRICE_BROWSER_QUOTA_SCOPE: 'per_user',
               ALLRICE_BROWSER_QUOTA_LIMIT: '1',
             }
@@ -2382,7 +2391,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             );
           // Match the production admission retry while the live sidebar's
           // heartbeat can own Root. Never retry browser dispatch here.
-          return kind === 'workspace' && outcome === 'sidebar_login'
+          return sidebarLogin
             ? withRetryableTransaction(db, transactionWork, {
                 site: 'test_d_entry_sidebar_browser_admission',
                 signal,
@@ -2395,10 +2404,18 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           'base64',
         );
         if (kind === 'static') {
+          const rootContendedStart =
+            outcome === 'revoked_before_start_aborted_with_root_locked';
+          const contendedStart =
+            outcome === 'revoked_before_start_contended' || rootContendedStart;
+          const revokedStart =
+            outcome === 'revoked_before_start' || contendedStart;
           if (
             outcome === 'canceled_before_dispatch' ||
             outcome === 'revoked_before_dispatch' ||
             outcome === 'employee_revoked_before_dispatch' ||
+            revokedStart ||
+            outcome === 'start_ack_lost' ||
             outcome === 'aborted_replay_with_lease'
           ) {
             const created = await db.begin((transaction) =>
@@ -2412,6 +2429,67 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             const launch = vi
               .spyOn(backend, 'executeStaticBrowser')
               .mockRejectedValue(Error('Verifier launched unexpectedly'));
+            const start = created.ledger.startOperation;
+            if (outcome === 'start_ack_lost') {
+              const lost = Error('Start acknowledgment lost after commit');
+              const releaseRoot = deferred();
+              const abortAfterStart = new AbortController();
+              const site = 'd-entry-browser-cancel-before-start:55P03:retrying';
+              const before = transactionRetryCounts()[site] ?? 0;
+              let holdRoot: Promise<void> | undefined;
+              vi.spyOn(created.ledger, 'startOperation').mockImplementationOnce(
+                async (receipt) => {
+                  expect(await start(receipt)).toMatchObject({
+                    mayExecute: true,
+                  });
+                  const rootLocked = deferred();
+                  holdRoot = db.begin(async (tx) => {
+                    expect(
+                      await tx`select root_run_id from allrice_runtime_roots
+                        where root_run_id=${task.rootRunId} for update`,
+                    ).toHaveLength(1);
+                    rootLocked.resolve();
+                    await releaseRoot.promise;
+                  });
+                  await Promise.race([rootLocked.promise, holdRoot]);
+                  throw lost;
+                },
+              );
+              const verification = verifyDEntryStaticBrowser(
+                created,
+                storage,
+                AbortSignal.any([signal, abortAfterStart.signal]),
+                db,
+                backend,
+              );
+              void verification.catch(() => {});
+              try {
+                await expect
+                  .poll(() => transactionRetryCounts()[site] ?? 0, {
+                    timeout: 5000,
+                  })
+                  .toBeGreaterThan(before);
+                abortAfterStart.abort();
+              } finally {
+                releaseRoot.resolve();
+                await holdRoot;
+              }
+              await expect(verification).rejects.toBe(lost);
+              expect(launch).not.toHaveBeenCalled();
+              await expect(
+                created.ledger.readOperation(task.scope, attempt.operationId),
+              ).resolves.toMatchObject({ status: 'cancel_requested' });
+              expect(
+                await db`select payload->>'kind' as kind
+                  from allrice_runtime_operation_receipts
+                  where operation_id=${attempt.operationId}`,
+              ).toEqual([{ kind: 'execution_preflight' }]);
+              expect(
+                await db`select state,stopped_at from allrice_browser_workspaces
+                  where id=${created.workspaceId}`,
+              ).toEqual([{ state: 'starting', stopped_at: null }]);
+              return;
+            }
             if (outcome === 'aborted_replay_with_lease') {
               const lease = await created.ledger.dispatch({
                 scope: task.scope,
@@ -2447,6 +2525,25 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 attempt.operationId,
                 randomUUID(),
               );
+            const releaseLock = deferred();
+            let holdLock: Promise<void> | undefined;
+            const abortStart = new AbortController();
+            const originalCancel = created.ledger.cancelDEntryOperation;
+            const cancelAfterAbortedStart = rootContendedStart
+              ? vi
+                  .spyOn(created.ledger, 'cancelDEntryOperation')
+                  .mockImplementation((...args) => {
+                    if (abortStart.signal.aborted && !args[3])
+                      throw Error(
+                        'Cancel tried to acquire Root outside the cleanup transaction',
+                      );
+                    return originalCancel(...args);
+                  })
+              : undefined;
+            const exhausted =
+              'd-entry-browser-cancel-before-start:55P03:exhausted';
+            const previousExhaustions =
+              transactionRetryCounts()[exhausted] ?? 0;
             if (outcome !== 'canceled_before_dispatch') {
               if (outcome === 'revoked_before_dispatch') {
                 await revokeBrowserControlGrant(
@@ -2457,25 +2554,91 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 expect(
                   await db`select state from allrice_browser_workspaces where id=${created.workspaceId}`,
                 ).toEqual([{ state: 'close_pending' }]);
+              } else if (revokedStart) {
+                vi.spyOn(
+                  created.ledger,
+                  'startOperation',
+                ).mockImplementationOnce(async (receipt) => {
+                  expect(
+                    await created.ledger.readOperation(
+                      task.scope,
+                      attempt.operationId,
+                    ),
+                  ).toMatchObject({ status: 'dispatched' });
+                  await revokeBrowserControlGrant(
+                    f.context,
+                    execution.grantId,
+                    db,
+                  );
+                  if (rootContendedStart) {
+                    try {
+                      return await start(receipt);
+                    } catch (error) {
+                      const rootLocked = deferred();
+                      holdLock = db.begin(async (tx) => {
+                        expect(
+                          await tx`select root_run_id from allrice_runtime_roots
+                            where root_run_id=${task.rootRunId} for update`,
+                        ).toHaveLength(1);
+                        rootLocked.resolve();
+                        await releaseLock.promise;
+                      });
+                      await Promise.race([rootLocked.promise, holdLock]);
+                      abortStart.abort();
+                      throw error;
+                    }
+                  }
+                  if (contendedStart) {
+                    const workspaceLocked = deferred();
+                    holdLock = db.begin(async (tx) => {
+                      expect(
+                        await tx`select id from allrice_browser_workspaces
+                          where id=${created.workspaceId} for update`,
+                      ).toHaveLength(1);
+                      workspaceLocked.resolve();
+                      await releaseLock.promise;
+                    });
+                    await Promise.race([workspaceLocked.promise, holdLock]);
+                  }
+                  return start(receipt);
+                });
               } else {
                 await db`update allrice_employee_assignments set active=false
                   where id=(select assignment_id from allrice_employee_instances
                     where id=${f.a.employeeInstanceId})`;
               }
-              await expect(
-                verifyDEntryStaticBrowser(
-                  created,
-                  storage,
-                  signal,
-                  db,
-                  backend,
-                ),
-              ).rejects.toMatchObject({
-                code:
-                  outcome === 'revoked_before_dispatch'
-                    ? 'browser_authority_unavailable'
-                    : 'authorization_denied',
-              });
+              try {
+                await expect(
+                  verifyDEntryStaticBrowser(
+                    created,
+                    storage,
+                    AbortSignal.any([signal, abortStart.signal]),
+                    db,
+                    backend,
+                  ),
+                ).rejects.toMatchObject({
+                  code:
+                    outcome === 'revoked_before_dispatch' || revokedStart
+                      ? 'browser_authority_unavailable'
+                      : 'authorization_denied',
+                });
+                if (contendedStart) {
+                  expect(transactionRetryCounts()[exhausted]).toBe(
+                    previousExhaustions + 1,
+                  );
+                  await expect(
+                    hasUnfinishedDEntryHostToolOperations(f.initial, db),
+                  ).resolves.toBe(true);
+                }
+              } finally {
+                releaseLock.resolve();
+                await holdLock;
+                cancelAfterAbortedStart?.mockRestore();
+              }
+              if (contendedStart) {
+                await recoverDEntryBrowserStartCancellations(db);
+                await recoverDEntryBrowserStartCancellations(db);
+              }
               expect(launch).not.toHaveBeenCalled();
               await expect(
                 created.ledger.readOperation(task.scope, attempt.operationId),
@@ -2527,6 +2690,12 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             await expect(
               hasUnfinishedDEntryHostToolOperations(f.initial, db),
             ).resolves.toBe(false);
+            if (revokedStart)
+              expect(
+                await db`select r.settled_amount::int as settled_amount
+                  from allrice_runtime_reservations r
+                  where r.operation_id=${attempt.operationId} and r.metric='tool_calls'`,
+              ).toEqual([{ settled_amount: 0 }]);
             return;
           }
           const held = deferred<number>();
@@ -2695,7 +2864,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           ]);
           return;
         }
-        if (kind === 'workspace' && outcome === 'sidebar_login') {
+        if (sidebarLogin) {
           const firstIdentity = {
             organizationId,
             workspaceId,
@@ -3009,6 +3178,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               const [row] = await db<
                 {
                   id: string;
+                  grant_id: string;
                   profile_id: string;
                   state: string;
                   control_fence: number;
@@ -3016,7 +3186,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   observation: unknown;
                 }[]
               >`
-                select id,profile_id,state,control_fence,stopped_at,observation
+                select id,grant_id,profile_id,state,control_fence,stopped_at,observation
                 from allrice_browser_workspaces where run_id=${runId}`;
               return row;
             };
@@ -3243,17 +3413,34 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             });
             expect(context.pages()[0]).toBe(page);
 
-            function holdWorkspaceShare() {
+            function holdWorkspaceShare(site: string, state: string) {
               const acquired = deferred();
               const release = deferred();
+              const priorRetries = transactionRetryCounts()[site] ?? 0;
+              const retried = () =>
+                (transactionRetryCounts()[site] ?? 0) > priorRetries;
+              const warn = console.warn.bind(console);
+              const retryLog = vi
+                .spyOn(console, 'warn')
+                .mockImplementation((...args) => {
+                  // Release on the first rollback, before the next attempt can
+                  // consume its lock budget on a slow test runner.
+                  if (retried()) release.resolve();
+                  warn(...args);
+                });
               const holding = db.begin(async (tx) => {
-                await tx`select id from allrice_browser_workspaces where id=${safe.id} for share`;
+                expect(
+                  await tx`select state from allrice_browser_workspaces
+                    where id=${safe.id} for share`,
+                ).toEqual([{ state }]);
                 acquired.resolve();
                 await release.promise;
               });
               return {
                 acquired: Promise.race([acquired.promise, holding]),
+                retried,
                 async release() {
+                  retryLog.mockRestore();
                   release.resolve();
                   await holding;
                 },
@@ -3264,8 +3451,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               'sidebar-browser-control-request:55P03:retrying';
             const ackRetry =
               'sidebar-browser-control-acknowledge:55P03:retrying';
-            const requestRetries = transactionRetryCounts()[requestRetry] ?? 0;
-            const ackRetries = transactionRetryCounts()[ackRetry] ?? 0;
             const clearingInput = deferred();
             const clearInput = deferred();
             beforeInputClear = async () => {
@@ -3273,26 +3458,23 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               await clearInput.promise;
             };
             try {
-              const beforeRequest = holdWorkspaceShare();
+              const beforeRequest = holdWorkspaceShare(requestRetry, 'agent');
               try {
                 await beforeRequest.acquired;
                 agentViewer.control('takeover');
-                await expect
-                  .poll(() => transactionRetryCounts()[requestRetry])
-                  .toBe(requestRetries + 1);
-                expect((await workspace())?.state).toBe('agent');
+                await expect.poll(beforeRequest.retried).toBe(true);
               } finally {
                 await beforeRequest.release();
               }
               await clearingInput.promise;
-              const beforeAck = holdWorkspaceShare();
+              const beforeAck = holdWorkspaceShare(
+                ackRetry,
+                'takeover_pending',
+              );
               try {
                 await beforeAck.acquired;
                 clearInput.resolve();
-                await expect
-                  .poll(() => transactionRetryCounts()[ackRetry])
-                  .toBe(ackRetries + 1);
-                expect((await workspace())?.state).toBe('takeover_pending');
+                await expect.poll(beforeAck.retried).toBe(true);
                 expect(browser.isConnected()).toBe(true);
               } finally {
                 await beforeAck.release();
@@ -3317,6 +3499,64 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               returned.observation,
             );
             expect(nextObservation.id).not.toBe(firstObservation.id);
+            const handoff = await prepare(
+              await witness({
+                command: 'act',
+                workspaceId: returned.id,
+                profileId: returned.profile_id,
+                fence: safe.control_fence,
+                observationId: firstObservation.id,
+                action: { type: 'observe' },
+              }),
+            );
+            const retrySite = 'd_entry_sidebar_browser_handoff:55P03:retrying';
+            const priorRetries = transactionRetryCounts()[retrySite] ?? 0;
+            const rootLocked = deferred();
+            const releaseRoot = deferred();
+            const holdRoot = db.begin(async (tx) => {
+              expect(
+                await tx`select root_run_id from allrice_runtime_roots where root_run_id=${runId} for update`,
+              ).toHaveLength(1);
+              rootLocked.resolve();
+              await releaseRoot.promise;
+            });
+            let readHandoff: ReturnType<typeof handoff> | undefined;
+            let handoffSettled = false;
+            try {
+              await Promise.race([rootLocked.promise, holdRoot]);
+              readHandoff = handoff().finally(() => {
+                handoffSettled = true;
+              });
+              void readHandoff.catch(() => {});
+              await expect
+                .poll(() => transactionRetryCounts()[retrySite] ?? 0, {
+                  interval: 5,
+                })
+                .toBeGreaterThan(priorRetries);
+              // Keep the Root locked past the default two backoffs.
+              await delay(125);
+              expect(handoffSettled).toBe(false);
+              if (revokeHandoff)
+                await revokeBrowserControlGrant(
+                  f.context,
+                  returned.grant_id,
+                  db,
+                );
+            } finally {
+              releaseRoot.resolve();
+              await holdRoot;
+              await Promise.allSettled([readHandoff]);
+            }
+            if (revokeHandoff) {
+              await expect(readHandoff).rejects.toThrow(
+                'BROWSER_CONTROL_CHANGED',
+              );
+              return;
+            }
+            await expect(readHandoff).resolves.toMatchObject({
+              fence: returned.control_fence,
+              observation: nextObservation,
+            });
             await expect(
               prepare(
                 await witness(

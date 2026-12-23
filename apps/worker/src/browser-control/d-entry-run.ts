@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  cancelDEntryBrowserRunBeforeStart,
   cloudStableId,
   createRuntimePolicyAdmission,
   finishDEntryBrowserRun,
@@ -21,6 +22,7 @@ import {
 } from '@allrice/contracts';
 import { inFlightHeartbeat } from '../cloud-runner/service-diagnostics.js';
 import { runManagedBrowserTask } from '../managed-browser.js';
+import { journalDEntryBrowserStartCancellation } from './sidebar-recovery.js';
 export async function dEntryBrowserApprovalClosed(
   db: ReturnType<typeof getDatabase>,
   operationId: string,
@@ -158,6 +160,7 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
     Awaited<ReturnType<typeof subscribeDEntryScopedChanges>> | undefined;
   let unsubscribe: (() => Promise<void>) | undefined;
   let leaseAcquired = false;
+  let startCleanupHandled = false;
   try {
     lifetime.throwIfAborted();
     subscription = await subscribeDEntryScopedChanges(
@@ -218,10 +221,28 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
       leaseToken: lease.leaseToken,
       attempt: binding.attempt,
     };
-    const started = await op.ledger.startOperation({
-      ...receipt,
-      receiptId: cloudStableId(operationId + ':start'),
-    });
+    const started = await op.ledger
+      .startOperation({
+        ...receipt,
+        receiptId: cloudStableId(operationId + ':start'),
+      })
+      .catch(async (error: unknown) => {
+        startCleanupHandled = true;
+        try {
+          await cancelDEntryBrowserRunBeforeStart(op, lease.leaseToken, db);
+        } catch (cleanupError) {
+          await journalDEntryBrowserStartCancellation(
+            op,
+            lease.leaseToken,
+          ).catch((journalError: unknown) => {
+            throw new AggregateError(
+              [error, cleanupError, journalError],
+              'BROWSER_START_CANCELLATION_UNAVAILABLE',
+            );
+          });
+        }
+        throw error;
+      });
     if (!started.mayExecute) throw Error('BROWSER_ATTEMPT_ALREADY_STARTED');
     let result: Result | undefined;
     let closed = true;
@@ -361,7 +382,8 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
     };
   } catch (error) {
     // Before dispatch returns, only an unleased operation can be settled here.
-    if (!leaseAcquired || lifetime.aborted) await cancel(!leaseAcquired);
+    if (!startCleanupHandled && (!leaseAcquired || lifetime.aborted))
+      await cancel(!leaseAcquired);
     throw error;
   } finally {
     subscription?.close();

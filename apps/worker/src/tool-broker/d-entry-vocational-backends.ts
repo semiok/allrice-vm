@@ -798,7 +798,11 @@ export async function prepareDEntryVocationalBackend(
             db,
             (transaction) =>
               readDEntryBrowserHandoff({ ...input, transaction }, db),
-            { site: 'd_entry_sidebar_browser_handoff', signal },
+            {
+              site: 'd_entry_sidebar_browser_handoff',
+              signal,
+              ...dEntryBrowserAdmissionRetry,
+            },
           );
           if (!current) throw Error('BROWSER_CONTROL_CHANGED');
           assertSidebarBrowserHandoff(current, input.workerId);
