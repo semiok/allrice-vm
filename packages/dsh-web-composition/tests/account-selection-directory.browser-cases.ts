@@ -1247,12 +1247,17 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const toggle = draft.getByRole('switch', {
           name: '当前会话的团队任务',
         });
-        const colors = ['blue', 'amber', 'coral', 'blue'] as const;
-        const names = ['小蓝哥', '小明哥', '小红妹', '小蓝哥'];
-        for (const [index, color] of colors.entries()) {
+        const choices = [
+          ['小蓝哥', 'blue'],
+          ['小红妹', 'coral'],
+          ['小明哥', 'blue'],
+          ['小红妹', 'coral'],
+          ['小蓝哥', 'blue'],
+        ] as const;
+        for (const [employeeName, color] of choices) {
           await sidebar
             .getByRole('button', {
-              name: '和 ' + names[index] + ' 开新会话',
+              name: '和 ' + employeeName + ' 开新会话',
               exact: true,
             })
             .press('Enter');

@@ -62,7 +62,6 @@ import {
   assertNativeWebEmployeeCapacity,
   hasNativeWebEmployeeRestoreCapacity,
   prepareNativeWebSlots,
-  type PreparedNativeWebSlots,
 } from './native-web-capacity.ts';
 import { frozenPackageSkills } from '../skill-bundles.ts';
 import {
@@ -1268,7 +1267,6 @@ export async function createEmployeeInstance(
   context: RequestContext,
   input: unknown,
   transaction?: Tx,
-  preparedSlots?: PreparedNativeWebSlots,
 ) {
   const value = CreateEmployeeInstanceInputSchema.or(
     CreatePersonalEmployeeInstanceInputSchema,
@@ -1283,7 +1281,7 @@ export async function createEmployeeInstance(
     throw new DataAccessError('authorization_denied');
 
   const defaultSlots =
-    preparedSlots ?? (!assigned ? await prepareNativeWebSlots() : undefined);
+    !assigned && !transaction ? await prepareNativeWebSlots(scope) : undefined;
   const create = async (tx: Tx) => {
     // A personal instance starts from the authenticated member, without a
     // pre-existing assignment. Keep the legacy path's assignment lock.
@@ -1736,7 +1734,9 @@ export async function changeEmployeeInstanceLifecycle(
     id = UuidSchema.parse(idInput),
     context = { ...contextInput, workspaceId: value.workspaceId };
   const defaultSlots =
-    value.operation === 'restore' ? await prepareNativeWebSlots() : undefined;
+    value.operation === 'restore'
+      ? await prepareNativeWebSlots(context)
+      : undefined;
   const database = getDatabase();
   const mutate = async (tx: Tx) => {
     await tx`set local lock_timeout='500ms'`;

@@ -4,6 +4,7 @@ import {
   readEmployeeMarket,
   readEmployeeMarketReceipt,
 } from './employee-market.ts';
+import * as nativeWebCapacity from './native-web-capacity.ts';
 import {
   readNativeWebEmployeeIdsBatch,
   rosterOwnerKey,
@@ -2538,6 +2539,91 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       setPack,
     };
   }
+
+  it('rechecks a verified VM before falling back to the sealed employee capacity', async () => {
+    const f = await employeeMarketFixture();
+    await f.setCapacity(1);
+    const personId = f.owner.user.id;
+    const input = {
+      workspaceId: f.workspaceId,
+      expectedOwnerId: personId,
+      requestId: randomUUID(),
+      profile: { name: 'Capacity check' },
+    };
+    const create = () => createEmployeeInstance(f.context, input);
+    const prepared = gate();
+    const resume = gate();
+    const original = nativeWebCapacity.prepareNativeWebSlots;
+    const preparation = vi
+      .spyOn(nativeWebCapacity, 'prepareNativeWebSlots')
+      .mockImplementationOnce(async (context) => {
+        const slots = await original(context);
+        prepared.resolve();
+        await resume.promise;
+        return slots;
+      });
+    const configured = vi
+      .spyOn(serviceBuildIdentity, 'readServicePersonVmEmployeePortSlots')
+      .mockImplementation(async () => {
+        // File preparation must be able to run while neither admission row
+        // is locked by this request.
+        await f.db.begin(async (tx) => {
+          await tx`select id from allrice_users where id=${personId} for no key update nowait`;
+          await tx`select person_id from person_virtual_machines where person_id=${personId} for update nowait`;
+        });
+        return 2;
+      });
+    const pending = create();
+    void pending.catch(prepared.reject);
+    try {
+      await prepared.promise;
+      await f.db`update person_virtual_machines set verified_web_slot_capacity=null where person_id=${personId}`;
+      resume.resolve();
+      await expect(pending).rejects.toBeInstanceOf(
+        accessCancellation.EmployeeAccessBusyError,
+      );
+      expect(configured).not.toHaveBeenCalled();
+      expect(
+        await f.db`select id from allrice_employee_instances
+          where owner_id=${personId} and creation_request_id=${input.requestId}`,
+      ).toEqual([]);
+      const employee = await create();
+      expect(configured).toHaveBeenCalledOnce();
+      const archived = await changeEmployeeInstanceLifecycle(
+        f.context,
+        employee.id,
+        {
+          workspaceId: f.workspaceId,
+          requestId: randomUUID(),
+          operation: 'archive',
+          expectedRevision: employee.revision,
+        },
+      );
+      const restoreInput = {
+        workspaceId: f.workspaceId,
+        requestId: randomUUID(),
+        operation: 'restore',
+        expectedRevision: archived.revision,
+        sourceRevision: employee.revision,
+      };
+      const restore = () =>
+        changeEmployeeInstanceLifecycle(f.context, employee.id, restoreInput);
+      const restored = await restore();
+      expect(configured).toHaveBeenCalledTimes(2);
+      await f.db.begin(async (blocker) => {
+        await blocker`lock table person_virtual_machines in access exclusive mode`;
+        await expect(create()).resolves.toEqual(employee);
+        await expect(restore()).resolves.toEqual(restored);
+      });
+      expect(configured).toHaveBeenCalledTimes(2);
+    } finally {
+      resume.resolve();
+      await pending.catch(() => undefined);
+      preparation.mockRestore();
+      configured.mockRestore();
+    }
+  });
+
   it('recognizes market recruitment provenance for disk preparation', async () => {
     const f = await employeeMarketFixture();
     const receipt = await f.hire();
