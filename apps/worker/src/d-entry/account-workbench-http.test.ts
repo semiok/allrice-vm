@@ -2634,9 +2634,11 @@ it('publishes batched mux frames through one publishAccount transaction and reje
   await capturedSocket!.sendBatch!(removals, undefined, [], 'access');
   await vi.waitFor(() => expect(received).toHaveLength(initialCount + 3));
   expect(publishSpy).toHaveBeenCalledTimes(1);
-  expect(JSON.parse(received.at(-1)!)).toMatchObject({
+  expect(JSON.parse(received.at(-1)!)).toEqual({
+    peer,
     streamId: 'access',
-    frameBatches: [removals.slice(0, 64), removals.slice(64)],
+    frames: removals,
+    proof: expect.objectContaining({ sources: [] }),
   });
   await expect(
     capturedSocket!.sendBatch!(removals, undefined, [source], 'access'),
@@ -2664,9 +2666,11 @@ it('publishes batched mux frames through one publishAccount transaction and reje
   await capturedSocket!.sendBatch!(upserts, undefined, restored, 'access');
   await vi.waitFor(() => expect(received).toHaveLength(initialCount + 4));
   expect(publishSpy).toHaveBeenCalledTimes(2);
-  expect(JSON.parse(received.at(-1)!)).toMatchObject({
+  expect(JSON.parse(received.at(-1)!)).toEqual({
+    peer,
     streamId: 'access',
-    accessRestorationBatches: [upserts.slice(0, 64), upserts.slice(64)],
+    frames: upserts,
+    proof: expect.objectContaining({ sources: restored }),
   });
   await expect(
     capturedSocket!.sendBatch!(upserts, undefined, restored.slice(1), 'access'),

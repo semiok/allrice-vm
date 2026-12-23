@@ -23,6 +23,7 @@ import {
   DEntryAccountBrowserRevoked,
   DEntryAccountHostLeaseBusy,
   DEntryAccountPublicationSourceDenied,
+  DEntryAccountReadDeadline,
 } from '@allrice/database';
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -1366,7 +1367,7 @@ async function openAccountMuxFixture() {
   const [peer, request] = await joined;
   await opened;
 
-  const makeProof = (sources = []) => ({
+  const identity = {
     personId: f.worker.identity.personId,
     organizationId: query.get('organizationId'),
     workspaceId: query.get('workspaceId'),
@@ -1379,8 +1380,8 @@ async function openAccountMuxFixture() {
       generation: randomUUID(),
       jobId: 'fixture-account-job',
     },
-    sources,
-  });
+  };
+  const makeProof = (sources = []) => ({ ...identity, sources });
 
   const send = (envelope, sources) =>
     peer.send(
@@ -1426,6 +1427,7 @@ async function openAccountMuxFixture() {
     ...f,
     browser,
     send,
+    makeProof,
     sendUplink,
     takeUplink: async () => JSON.parse((await once(peer, 'message'))[0]),
     drainWorkerFrames,
@@ -1569,7 +1571,7 @@ function accessRestorations() {
     sources,
     envelope: {
       streamId: 'access',
-      accessRestorationBatches: [frames.slice(0, 64), frames.slice(64)],
+      frames,
     },
   };
 }
@@ -1590,7 +1592,7 @@ function accessRevocations() {
     sources: [],
     envelope: {
       streamId: 'access',
-      frameBatches: [frames.slice(0, 64), frames.slice(64)],
+      frames,
     },
   };
 }
@@ -1918,6 +1920,112 @@ it.each(['ordinary error', 'protected terminal'])(
   },
 );
 
+it('waits for seat release when the browser reopens as soon as an ordinary access terminal arrives', async () => {
+  const f = await openAccountMuxFixture();
+  const seats = once(f.browser, 'message');
+  f.send(seatFrame({ type: 'mux-seats', limit: accountMuxStreamLimit }));
+  await seats;
+  await f.openAccessWithBaseline();
+
+  const release = deferred();
+  f.publishAccount.mockImplementationOnce(
+    async (_proof, _token, _signal, write) => {
+      write();
+      await release.promise;
+    },
+  );
+  const received = [];
+  f.browser.on('message', (message) => received.push(message.toString()));
+  try {
+    const terminal = once(f.browser, 'message');
+    f.send({ frame: unavailableAccessTerminal });
+    expect((await terminal)[0].toString()).toBe(unavailableAccessTerminal);
+
+    f.browser.send(
+      JSON.stringify({
+        type: 'open',
+        streamId: 'access',
+        endpoint: 'remoteAccess/follow',
+        payload: { args: {} },
+      }),
+    );
+    // A subsequent uplink reaches Worker while the reopen is still local.
+    await f.sendUplink({
+      type: 'open',
+      streamId: 'sibling',
+      endpoint: 'workspace/follow',
+      payload: { args: {} },
+    });
+    const restoration = accessRestorations();
+    f.send(restoration.envelope, restoration.sources);
+    f.send(accessRevocations().envelope);
+    f.send({ frame: f.baseline });
+    f.send({
+      type: 'follow-publication-terminal',
+      frame: unavailableAccessTerminal,
+    });
+    const reopened = f.takeUplink();
+    f.send(seatFrame({ type: 'stream-released', streamId: 'access' }));
+    release.resolve();
+    expect(await reopened).toMatchObject({ type: 'open', streamId: 'access' });
+
+    const alive = '{"type":"item","streamId":"sibling","value":"alive"}';
+    f.send({ frame: f.baseline });
+    f.send({ streamId: 'sibling', frames: [alive] });
+    await vi.waitFor(() =>
+      expect(received).toEqual([unavailableAccessTerminal, f.baseline, alive]),
+    );
+    expect(f.publishAccount).toHaveBeenCalledTimes(6);
+    expect(f.browser.readyState).toBe(WebSocket.OPEN);
+  } finally {
+    release.resolve();
+  }
+});
+
+it.each([
+  ['completes', undefined],
+  [
+    'hits PG contention',
+    Object.assign(Error('fixture row lock'), { code: '55P03' }),
+  ],
+  ['times out after a skipped handoff', new DEntryAccountReadDeadline(), true],
+])(
+  'drops a cancelled protected access terminal when its final publication %s',
+  async (_outcome, failure, afterWrite) => {
+    const f = await openAccountMuxFixture();
+    await f.openAccessWithBaseline();
+    const entered = deferred();
+    const release = deferred();
+    f.publishAccount.mockImplementationOnce(
+      async (_proof, _token, _signal, write) => {
+        entered.resolve();
+        await release.promise;
+        if (!failure || afterWrite) write();
+        if (failure) throw failure;
+      },
+    );
+    try {
+      const terminal = {
+        type: 'follow-publication-terminal',
+        frame: unavailableAccessTerminal,
+      };
+      f.send(terminal);
+      await entered.promise;
+      await f.sendUplink({ type: 'cancel', streamId: 'access' });
+      f.send(terminal);
+      const alive = '{"type":"item","streamId":"sibling","value":"alive"}';
+      const sibling = once(f.browser, 'message');
+      f.send({ streamId: 'sibling', frames: [alive] });
+      release.resolve();
+      expect((await sibling)[0].toString()).toBe(alive);
+      expect(f.publishAccount).toHaveBeenCalledTimes(3);
+      expect(f.browser.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      release.resolve();
+    }
+  },
+);
+
 it('publishes the first seat announcement before the protected terminal and release on an open carrier', async () => {
   const f = await openProductionAccountMuxFixture();
   const entered = deferred();
@@ -2069,11 +2177,33 @@ it.each(['snapshot', 'expired pin'])(
 );
 
 it.each([
-  ['expired login', new DataAccessError('authentication_required'), 4401],
-  ['revoked account', new DEntryAccountBrowserRevoked(), 4403],
+  [
+    'ordinary terminal',
+    'expired login',
+    new DataAccessError('authentication_required'),
+    4401,
+  ],
+  [
+    'ordinary terminal',
+    'revoked account',
+    new DEntryAccountBrowserRevoked(),
+    4403,
+  ],
+  [
+    'protected terminal',
+    'expired login',
+    new DataAccessError('authentication_required'),
+    4401,
+  ],
+  [
+    'protected terminal',
+    'revoked account',
+    new DEntryAccountBrowserRevoked(),
+    4403,
+  ],
 ])(
-  'closes an account with %s even when the publishing access stream was cancelled',
-  async (_why, failure, status) => {
+  'closes the carrier when a cancelled access %s confirms %s',
+  async (terminal, _why, failure, status) => {
     const f = await openAccountMuxFixture();
     await f.openAccess();
     const entered = deferred();
@@ -2085,7 +2215,12 @@ it.each([
     });
     const closed = once(f.browser, 'close');
     try {
-      f.send({ frame: unavailableAccessTerminal });
+      f.send({
+        ...(terminal === 'protected terminal' && {
+          type: 'follow-publication-terminal',
+        }),
+        frame: unavailableAccessTerminal,
+      });
       await entered.promise;
       await f.sendUplink({ type: 'cancel', streamId: 'access' });
       release.resolve();
@@ -2393,11 +2528,8 @@ it.each([
       scenario === 'revocation before baseline'
         ? accessRevocations()
         : accessRestorations();
-    if (
-      scenario === 'mixed' &&
-      'accessRestorationBatches' in restoration.envelope
-    )
-      restoration.envelope.accessRestorationBatches[1][5] = JSON.stringify({
+    if (scenario === 'mixed')
+      restoration.frames[69] = JSON.stringify({
         type: 'item',
         streamId: 'access',
         value: {
@@ -2436,6 +2568,258 @@ it.each([
     expect(f.publishAccount).toHaveBeenCalledTimes(
       scenario === 'mixed' ? 1 : 0,
     );
+  },
+);
+
+it.each([1, 2, 64, 65])(
+  'publishes %i matching session grants and revocations using the flat carrier',
+  async (count) => {
+    const f = await openAccountMuxFixture();
+    await f.openAccessWithBaseline();
+    const restoration = accessRestorations();
+    const revocation = accessRevocations();
+    const received = [];
+    f.browser.on('message', (message) => received.push(message.toString()));
+    const upserts = restoration.frames.slice(0, count);
+    const removals = revocation.frames.slice(0, count);
+    f.send(
+      { streamId: 'access', frames: upserts },
+      restoration.sources.slice(0, count),
+    );
+    f.send({ streamId: 'access', frames: removals });
+    await vi.waitFor(() => expect(received).toEqual([...upserts, ...removals]));
+    expect(f.publishAccount).toHaveBeenCalledTimes(3);
+  },
+);
+
+it.each([1, 2, 64, 65])(
+  'rejects %i session grants with a mismatched proof before or after cancellation',
+  async (count) => {
+    for (const cancelled of [false, true]) {
+      const f = await openAccountMuxFixture();
+      await f.openAccessWithBaseline();
+      if (cancelled) await f.sendUplink({ type: 'cancel', streamId: 'access' });
+      const { frames, sources } = accessRestorations();
+      const batch = { streamId: 'access', frames: frames.slice(0, count) };
+      const proof = sources.slice(0, count);
+      proof[count - 1] = {
+        ...proof[count - 1],
+        nativeSessionId: 'unrelated-root',
+      };
+      const received = vi.fn();
+      f.browser.on('message', received);
+      const closed = once(f.browser, 'close');
+      f.send(batch, proof);
+      expect((await closed)[0]).toBe(1011);
+      expect(received).not.toHaveBeenCalled();
+      expect(f.publishAccount).toHaveBeenCalledOnce();
+    }
+  },
+);
+
+it.each([
+  'unsourced baseline',
+  'unsourced upsert',
+  'malformed grant',
+  'sourced revocation',
+  'sourced terminal',
+])(
+  'rejects an %s even when its access generation is retired',
+  async (scenario) => {
+    const f = await openAccountMuxFixture();
+    await f.openAccessWithBaseline();
+    await f.sendUplink({ type: 'cancel', streamId: 'access' });
+    const restoration = accessRestorations();
+    const source = restoration.sources[0];
+    const grantFrame = JSON.parse(restoration.frames[0]);
+    const samples = {
+      'unsourced baseline': [
+        JSON.stringify({
+          ...JSON.parse(f.baseline),
+          value: {
+            type: 'baseline',
+            owner: false,
+            grants: [grantFrame.value.grant],
+          },
+        }),
+      ],
+      'unsourced upsert': [restoration.frames[0]],
+      'malformed grant': [
+        JSON.stringify({
+          ...grantFrame,
+          value: {
+            type: 'upsert',
+            grant: {
+              ...grantFrame.value.grant,
+              actions: ['schedule/list', null],
+            },
+          },
+        }),
+        [source],
+      ],
+      'sourced revocation': [accessRevocations().frames[0], [source]],
+      'sourced terminal': [unavailableAccessTerminal, [source]],
+    };
+    const [frame, sources] = samples[scenario];
+    const received = vi.fn();
+    f.browser.on('message', received);
+    const closed = once(f.browser, 'close');
+    f.send({ frame }, sources);
+    expect((await closed)[0]).toBe(1011);
+    expect(received).not.toHaveBeenCalled();
+    expect(f.publishAccount).toHaveBeenCalledOnce();
+  },
+);
+
+it('reuses a released access stream ID for terminal attach', async () => {
+  const f = await openAccountMuxFixture();
+  const seats = once(f.browser, 'message');
+  f.send(seatFrame({ type: 'mux-seats', limit: accountMuxStreamLimit }));
+  await seats;
+  await f.openAccessWithBaseline();
+  await f.sendUplink({ type: 'cancel', streamId: 'access' });
+  const receipt = once(f.browser, 'message');
+  const release = seatFrame({ type: 'stream-released', streamId: 'access' });
+  f.send(release);
+  expect((await receipt)[0].toString()).toBe(release.frame);
+  await f.sendUplink({
+    type: 'open',
+    streamId: 'access',
+    endpoint: 'terminal/attach',
+    payload: { args: {} },
+  });
+  const terminalFrame =
+    '{"type":"item","streamId":"access","value":"attached"}';
+  const data = once(f.browser, 'message');
+  f.send({ streamId: 'access', frames: [terminalFrame] });
+  expect((await data)[0].toString()).toBe(terminalFrame);
+  expect(f.browser.readyState).toBe(WebSocket.OPEN);
+});
+
+it.each(['session grant', 'workspace grant', 'retired terminal'])(
+  'rejects a %s following an opaque frame in an unbound batch',
+  async (kind) => {
+    const f = await openAccountMuxFixture();
+    const restoration = accessRestorations();
+    const grant = JSON.parse(restoration.frames[0]);
+    const workspaceGrant = {
+      ...grant,
+      value: {
+        type: 'upsert',
+        grant: {
+          ...grant.value.grant,
+          resource: { kind: 'workspace', id: 'workspace-root' },
+        },
+      },
+    };
+    if (kind === 'retired terminal') {
+      await f.openAccessWithBaseline();
+      await f.sendUplink({ type: 'cancel', streamId: 'access' });
+    }
+    const members = {
+      'session grant': restoration.frames[0],
+      'workspace grant': JSON.stringify(workspaceGrant),
+      'retired terminal': unavailableAccessTerminal,
+    };
+    const received = vi.fn();
+    f.browser.on('message', received);
+    const closed = once(f.browser, 'close');
+    f.send(
+      { frames: ['opaque', members[kind]] },
+      kind === 'session grant' ? restoration.sources.slice(0, 1) : [],
+    );
+    expect((await closed)[0]).toBe(1011);
+    expect(received).not.toHaveBeenCalled();
+    expect(f.publishAccount).toHaveBeenCalledTimes(
+      Number(kind === 'retired terminal'),
+    );
+  },
+);
+
+it.each([
+  ['missing proof', () => ({ proof: undefined })],
+  ['malformed proof', () => ({ proof: { sources: [] } })],
+  ['another connection', () => ({ peer: randomUUID() })],
+  [
+    'another account',
+    (proof) => ({
+      proof: { ...proof, owner: { ...proof.owner, accountId: randomUUID() } },
+    }),
+  ],
+  [
+    'another organization',
+    (proof) => ({ proof: { ...proof, organizationId: randomUUID() } }),
+  ],
+  [
+    'another workspace',
+    (proof) => ({ proof: { ...proof, workspaceId: randomUUID() } }),
+  ],
+  [
+    'another person',
+    (proof) => ({ proof: { ...proof, personId: randomUUID() } }),
+  ],
+  [
+    'another login',
+    (proof) => ({ proof: { ...proof, loginSessionId: randomUUID() } }),
+  ],
+  [
+    'another Host generation',
+    (proof) => ({
+      proof: { ...proof, owner: { ...proof.owner, generation: randomUUID() } },
+    }),
+  ],
+  [
+    'another stream within a batch',
+    (_proof, frames) => ({
+      frames: [
+        ...frames.slice(0, -1),
+        frames.at(-1).replace('"access"', '"other"'),
+      ],
+    }),
+  ],
+  [
+    'restoration without its last source',
+    (proof) => ({
+      proof: { ...proof, sources: proof.sources.slice(0, -1) },
+    }),
+  ],
+  [
+    'malformed terminal',
+    () => ({
+      frames: undefined,
+      streamId: undefined,
+      frame: '{"type":"error","streamId":"access"}',
+    }),
+  ],
+  [
+    'protected terminal with sources',
+    (proof) => ({
+      proof,
+      frames: undefined,
+      streamId: undefined,
+      type: 'follow-publication-terminal',
+      frame: unavailableAccessTerminal,
+    }),
+  ],
+])(
+  'closes the carrier on %s even for a cancelled access generation',
+  async (_why, invalid) => {
+    const f = await openAccountMuxFixture();
+    await f.openAccessWithBaseline();
+    await f.sendUplink({ type: 'cancel', streamId: 'access' });
+    const restoration = accessRestorations();
+    const proof = f.makeProof(restoration.sources);
+    const received = vi.fn();
+    f.browser.on('message', received);
+    const closed = once(f.browser, 'close');
+    f.send({
+      ...restoration.envelope,
+      proof,
+      ...invalid(proof, restoration.frames),
+    });
+    expect((await closed)[0]).toBe(1011);
+    expect(received).not.toHaveBeenCalled();
+    expect(f.publishAccount).toHaveBeenCalledOnce();
   },
 );
 
