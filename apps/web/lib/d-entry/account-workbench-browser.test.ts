@@ -2389,11 +2389,19 @@ it.each(['thread', 'employee', 'workspace', 'account'] as const)(
     );
     if (scope === 'thread') {
       // Renewal wrote its pointer to the backing store before this context switched to memory.
+      const marker = 'allrice:account-draft-handoff:v2';
+      const stale = new Map([[marker, JSON.stringify([pointers[0]])]]);
       vi.stubGlobal('sessionStorage', {
         length: 0,
-        getItem: () => null,
-        setItem() {},
-        removeItem() {},
+        getItem: (key: string) => stale.get(key) ?? null,
+        setItem(key: string, value: string) {
+          tab.set(key, value);
+          stale.delete(key);
+        },
+        removeItem(key: string) {
+          tab.delete(key);
+          stale.delete(key);
+        },
       });
     }
     const original = fetch;
@@ -2590,6 +2598,35 @@ it('requires successful backing-store deletion before acknowledging login cleanu
     true,
   );
   expect(contents.has(native)).toBe(false);
+});
+
+it('removes newly stored attachment bytes if reading their backing pointer fails', async () => {
+  const f = fixture();
+  const pointer = {
+    ...f.first,
+    id: crypto.randomUUID(),
+    loginSessionId: f.workbench.loginSessionId!,
+    unpublished: true,
+  };
+  try {
+    await expect(
+      saveAccountDraftHandoffs(
+        [{ pointer, payload: { files: [new File(['draft'], 'draft.txt')] } }],
+        () => true,
+        {
+          ...captureAccountDraftStorage(),
+          getItem() {
+            throw new Error('Backing pointer unavailable');
+          },
+        },
+      ),
+    ).rejects.toThrow('Backing pointer unavailable');
+    await expect(
+      consumeAccountDraftHandoff(pointer, new AbortController().signal),
+    ).resolves.toBeUndefined();
+  } finally {
+    f.cancel();
+  }
 });
 
 it('renews an authenticated carrier with its own directory revision and preserves the exact root', async () => {

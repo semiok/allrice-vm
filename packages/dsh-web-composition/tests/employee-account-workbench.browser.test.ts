@@ -12048,6 +12048,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const response = await request.response();
                 if (!response) throw Error('Missing selection receipt');
                 expect(response.status()).toBe(200);
+                expect(await response.finished()).toBeNull();
                 expect(brandThread(response.request())).toBe(pendingB.threadId);
                 expect(
                   new URL(response.url()).searchParams.get('workspaceId'),
@@ -12063,10 +12064,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     timezone: expect.any(String),
                   },
                 });
+                await brandWorkspace.waitFor();
               } finally {
                 await hotSelection.close();
               }
-              await brandWorkspace.waitFor();
               await bDetails.waitFor({ state: 'hidden' });
               await brandWorkspace
                 .getByRole('button', { name: '返回聊天' })

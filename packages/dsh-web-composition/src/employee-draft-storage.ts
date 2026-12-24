@@ -306,6 +306,7 @@ export function accountDraftSubmission(
 
 function volatileStorage(
   mapKey: (key: string) => string | undefined = (key) => key,
+  backingFor?: (key: string) => Storage | undefined,
 ): Storage {
   const values = new Map<string, string>();
   return {
@@ -315,15 +316,23 @@ function volatileStorage(
     key: (index) => Array.from(values.keys())[index] ?? null,
     getItem(key) {
       const target = mapKey(key);
-      return target === undefined ? null : (values.get(target) ?? null);
+      if (target === undefined) return null;
+      const backing = backingFor?.(key);
+      return backing ? backing.getItem(target) : (values.get(target) ?? null);
     },
     setItem(key, value) {
       const target = mapKey(key);
-      if (target !== undefined) values.set(target, String(value));
+      if (target === undefined) return;
+      const backing = backingFor?.(key);
+      if (backing) backing.setItem(target, value);
+      else values.set(target, String(value));
     },
     removeItem(key) {
       const target = mapKey(key);
-      if (target !== undefined) values.delete(target);
+      if (target === undefined) return;
+      const backing = backingFor?.(key);
+      if (backing) backing.removeItem(target);
+      else values.delete(target);
     },
     clear: () => values.clear(),
   };
@@ -333,6 +342,7 @@ function browserStorage(
   name: 'localStorage' | 'sessionStorage',
   probe: string | undefined,
   mapKey?: (key: string) => string | undefined,
+  backingFor?: (key: string) => Storage | undefined,
 ) {
   try {
     const storage = window[name];
@@ -342,7 +352,7 @@ function browserStorage(
   } catch {
     Object.defineProperty(window, name, {
       configurable: true,
-      value: volatileStorage(mapKey),
+      value: volatileStorage(mapKey, backingFor),
     });
   }
 }
@@ -678,7 +688,9 @@ export function installAccountWorkbenchDraftStorage(
     }
     return scoped;
   };
-  const local = browserStorage('localStorage', undefined, mapKey);
+  const local = browserStorage('localStorage', undefined, mapKey, (key) =>
+    accountTabKey(key) ? session : undefined,
+  );
   guardStorageMethods(local, session, mapKey, accountTabKey);
   const employeeVersions = () =>
     new Map(

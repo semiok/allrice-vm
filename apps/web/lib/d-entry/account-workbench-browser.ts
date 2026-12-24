@@ -3728,10 +3728,8 @@ export function createAccountWorkbenchBrowser(
       if (reply.status >= 500)
         throw new TemporarySelectionFailure('Session unavailable');
       if (reply.status === 403 || reply.status === 404) {
-        const cleared = await purgeDraftHandoff(target);
+        await purgeDraftHandoff(target);
         active.throwIfAborted();
-        if (cleared === false)
-          throw new TemporarySelectionFailure('Draft cleanup unavailable');
       }
       if (reply.status === 404 && options.draft && target.threadId) {
         const problem = await reply
