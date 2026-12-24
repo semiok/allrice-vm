@@ -3,6 +3,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
+  accountPublicationHeader,
   DataAccessError,
   IdentityError,
   withDEntryAccountHttpPublication,
@@ -237,6 +238,7 @@ it.each([
         headers: {
           origin: 'https://allrice.test',
           'content-type': 'application/json',
+          'x-allrice-expected-session-id': context.sessionId,
           cookie,
         },
         body: JSON.stringify({
@@ -247,11 +249,72 @@ it.each([
         }),
       },
     );
-    requestAccount.mockResolvedValueOnce(new Response(null, { status: 503 }));
-    await controlAccountWorkbench(replay, 'select');
+    const { directory } = admission();
+    const root = directory.roots[0]!;
+    const updatedAt = '2026-11-30T06:00:00Z';
+    const receipt = {
+      threadId: selection.threadId,
+      directory: {
+        ...directory,
+        workspace: {
+          ...directory.workspace,
+          sessions: directory.workspace.sessions.map((session) => ({
+            ...session,
+            awaitingFirstPrompt: true,
+          })),
+        },
+      },
+      nativeDraft: {
+        session: {
+          sessionId: root.nativeSessionId,
+          updatedAt: Date.parse(updatedAt),
+          agentAvailable: true,
+          blank: true,
+          running: false,
+        },
+        workspace: {
+          workspaceId: root.nativeWorkspaceId,
+          title: '小 A',
+          path: '/work/employees/' + selection.employeeInstanceId,
+          createdAt: updatedAt,
+          updatedAt,
+        },
+      },
+    };
+    const proof = {
+      organizationId: context.organizationId,
+      personId: context.actor.id,
+      workspaceId: selection.workspaceId,
+      loginSessionId: context.sessionId,
+      owner: {
+        accountId,
+        vmId,
+        instanceId: vmId,
+        leaseEpoch: 1,
+        generation: vmId,
+        jobId: 'fixture-job',
+      },
+      sources: [],
+      navigation: { ...navigation, accountId, peer: vmId },
+    };
+    requestAccount.mockResolvedValueOnce(
+      Response.json(receipt, {
+        headers: {
+          [accountPublicationHeader]: Buffer.from(
+            JSON.stringify(proof),
+          ).toString('base64url'),
+        },
+      }),
+    );
+    const legacyReplay = matching && !exactRead;
+    const { response, publication } = await withDEntryAccountHttpPublication(
+      async (current) => {
+        const response = await controlAccountWorkbench(replay, 'select');
+        return { response, publication: current() };
+      },
+    );
     expect(requestAccount).toHaveBeenCalledTimes(1);
     const forwarded = requestAccount.mock.calls[0]?.[2];
-    const legacyReplay = matching && !exactRead;
     expect(forwarded).toMatchObject({ accountId, navigation });
     expect(forwarded.operationId).toBe(
       legacyReplay ? selection.threadId : undefined,
@@ -260,6 +323,18 @@ it.each([
     expect(forwarded.selection.threadId).toBe(
       legacyReplay ? undefined : selection.threadId,
     );
+    expect(response.status).toBe(legacyReplay ? 200 : 403);
+    if (legacyReplay) {
+      await expect(response.json()).resolves.toEqual(receipt);
+      expect(publication?.sources).toContainEqual({
+        employeeInstanceId: selection.employeeInstanceId,
+        threadId: selection.threadId,
+        nativeSessionId: root.nativeSessionId,
+        nativeWorkspaceId: root.nativeWorkspaceId,
+      });
+    } else {
+      expect(publication).toBeUndefined();
+    }
   },
 );
 

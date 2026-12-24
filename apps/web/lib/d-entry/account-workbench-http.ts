@@ -1241,9 +1241,13 @@ export async function controlAccountWorkbench(
           input.context,
           fields.selection.workspaceId,
         );
+        const forwarded = accountDraftSelection(
+          fields,
+          request.headers.get('cookie'),
+        );
         measure(fields.timingId, 'forward');
         const upstream = await requestAccountWorkbench(input, operation, {
-          ...accountDraftSelection(fields, request.headers.get('cookie')),
+          ...forwarded,
           portalExpiresAt,
         });
         if (accountRenewal(upstream))
@@ -1268,7 +1272,7 @@ export async function controlAccountWorkbench(
           (fields.selection.threadId &&
             fields.selection.threadId !== receipt.threadId) ||
           (receipt.nativeDraft &&
-            (!fields.draft || fields.operationId !== receipt.threadId))
+            (!forwarded.draft || forwarded.operationId !== receipt.threadId))
         )
           throw new DataAccessError('authorization_denied');
         if (

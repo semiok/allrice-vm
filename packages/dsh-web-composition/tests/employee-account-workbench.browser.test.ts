@@ -31,6 +31,7 @@ import {
 import { resolveAccountModelRoute } from '../../../apps/worker/src/native-web/account-model-selection';
 import { renderEmployeeInstructions } from '../../../apps/worker/src/native-web/employee-instructions';
 import { createProductionAccountCarrier } from '../../../apps/worker/src/native-web/production-account-carrier';
+import { projectAccountCatalog } from '../../../apps/worker/src/native-web/account-carrier/catalog-projection';
 import {
   accountDraftSelection,
   accountPublishedModelRevision,
@@ -4076,7 +4077,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const warmFixtureTiming: { checkpoint: string; elapsedMs: number }[] =
             [];
           let warmDraftCatalog:
-            { sessionId?: string; resume: Promise<void> } | undefined;
+            | {
+                sessionId?: string;
+                resume: Promise<void>;
+                frames: Set<string>;
+                staleWorkspace?: ReturnType<typeof projectAccountCatalog>;
+              }
+            | undefined;
           async function addFixtureRoot(
             target: (typeof directory.roots)[number],
             prepareThread: () => Promise<string>,
@@ -4129,6 +4136,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 },
               }),
             );
+            if (draft && warmDraftCatalog)
+              warmDraftCatalog.sessionId = sessionId;
             measure('native-created');
             const [threadId] = await Promise.all([
               prepareThread(),
@@ -4428,6 +4437,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         );
                         if (!workspace)
                           throw Error('Fixture native draft was not attached');
+                        if (warmDraftCatalog?.sessionId === sessionId) {
+                          warmDraftCatalog.staleWorkspace =
+                            projectAccountCatalog(
+                              'workspace/follow',
+                              { type: 'upsert', workspace },
+                              browserDirectory(),
+                            );
+                        }
                         const { path, title, createdAt, updatedAt } = workspace;
                         nativeDraft = accountNativeDraftCatalogSchema.parse({
                           session: {
@@ -4452,8 +4469,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               const { threadId } = root;
               explicitCreates.push(root);
-              if (warmDraftCatalog && nativeDraft)
-                warmDraftCatalog.sessionId = root.nativeSessionId;
               if (request.draft) await beforeDraftPublication?.(threadId);
               if (request.draft && beforeDraftPublication) {
                 await refreshFixtureTitles!();
@@ -4621,6 +4636,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const eventStreams = new Set<string>();
               const accessStreams = new Set<string>();
               const directoryWatchStreams = new Set<string>();
+              const accessFollows = new Set<string>();
+              let workspaceFollow: string | undefined;
+              function holdDraftAccess(frame: {
+                streamId: string;
+                value?: {
+                  type?: string;
+                  grant?: { resource?: { kind?: string; id?: string } };
+                };
+              }) {
+                const held = warmDraftCatalog;
+                const resource = frame.value?.grant?.resource;
+                if (
+                  held?.sessionId &&
+                  accessFollows.has(frame.streamId) &&
+                  frame.value?.type === 'upsert' &&
+                  resource?.kind === 'session' &&
+                  resource.id === held.sessionId
+                ) {
+                  held.frames.add('remoteAccess/follow');
+                  return whileFixtureOpen(held.resume);
+                }
+              }
               const controlled = carrierFor(this).mux({
                 ...socket,
                 publish,
@@ -4632,14 +4669,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   if (frame.streamId === 'allrice-account-mux-seats-v1') return;
                   const value = frame.value;
                   const held = warmDraftCatalog;
-                  if (
-                    held?.sessionId &&
-                    ((value?.event === 'api-session/added' &&
-                      value.args?.[0]?.sessionId === held.sessionId) ||
-                      (value?.type === 'upsert' &&
-                        value.workspace?.sessionIds?.includes(held.sessionId)))
-                  )
-                    await whileFixtureOpen(held.resume);
+                  if (held?.sessionId) {
+                    const endpoint =
+                      value?.event === 'api-session/added' &&
+                      value.args?.[0]?.sessionId === held.sessionId
+                        ? '$events'
+                        : value?.type === 'upsert' &&
+                            value.workspace?.sessionIds?.includes(
+                              held.sessionId,
+                            )
+                          ? 'workspace/follow'
+                          : undefined;
+                    if (endpoint) {
+                      held.frames.add(endpoint);
+                      await whileFixtureOpen(held.resume);
+                    }
+                    const grant = holdDraftAccess(frame);
+                    if (grant) await grant;
+                  }
                   if (
                     value?.type === 'projection' &&
                     dEntryProjectionChanges
@@ -4686,6 +4733,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     if (frame.type === 'open') {
                       if (frame.endpoint === '$events')
                         eventStreams.add(frame.streamId);
+                      if (frame.endpoint === 'remoteAccess/follow')
+                        accessFollows.add(frame.streamId);
+                      const held = warmDraftCatalog;
+                      if (frame.endpoint === 'workspace/follow')
+                        workspaceFollow = frame.streamId;
+                      if (
+                        held?.sessionId &&
+                        held.staleWorkspace &&
+                        workspaceFollow &&
+                        frame.endpoint === 'session/follow' &&
+                        JSON.stringify(frame.payload).includes(held.sessionId)
+                      ) {
+                        const value = held.staleWorkspace;
+                        delete held.staleWorkspace;
+                        held.frames.add('pre-selection workspace projection');
+                        await send(
+                          JSON.stringify({
+                            type: 'item',
+                            streamId: workspaceFollow,
+                            value,
+                          }),
+                        );
+                      }
                       if (
                         (selectedScenario === 'settings-lifetime' ||
                           selectedScenario === 'automations-navigation') &&
@@ -4720,6 +4790,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     if (binary || !Buffer.isBuffer(bytes))
                       throw Error('Unexpected native frame');
                     const text = bytes.toString('utf8');
+                    if (warmDraftCatalog?.sessionId) {
+                      const grant = holdDraftAccess(JSON.parse(text));
+                      if (grant) {
+                        void grant.then(() => send(text)).catch(() => {});
+                        continue;
+                      }
+                    }
                     if (accessStreams.size) {
                       const frame = JSON.parse(text);
                       if (
@@ -17139,6 +17216,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           )!;
           const durations: number[] = [];
           const cleanRefocus: number[] = [];
+          const heldFrames = new Set<string>();
           for (const prior of measureDistribution ? warmRoots : [foreground]) {
             const address = new URL(createdUrl);
             address.searchParams.set('threadId', prior.threadId);
@@ -17149,11 +17227,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const plus = page.getByRole('button', {
               name: /和 产品策划 开新会话/,
             });
-            // The real Guest still supplies the stream frames. Hold its
-            // duplicate catalog delivery until the new editor receives focus.
+            // Hold the Guest's matching catalog and access updates until
+            // the new native editor receives focus.
             const releaseCatalog = Promise.withResolvers<void>();
             const held: NonNullable<typeof warmDraftCatalog> = {
               resume: releaseCatalog.promise,
+              frames: heldFrames,
             };
             warmDraftCatalog = held;
             try {
@@ -17167,6 +17246,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               console.info('Warm idle new Session timing', {
                 workerFixture: warmFixtureTiming,
                 browser: warmBrowserTiming,
+                heldFrames: [...held.frames],
+                selection: await page.evaluate((nativeSessionId) => {
+                  const view = window.__a6Observed!;
+                  const { active, account, workspaces } = view.inspect();
+                  const port = window.__ALLRICE_ACCOUNT_WORKBENCH__!;
+                  const root = port
+                    .getDirectory()
+                    ?.roots.find(
+                      ({ target }) =>
+                        target.nativeSessionId === nativeSessionId,
+                    );
+                  return {
+                    active,
+                    account,
+                    bound: root && port.isHostSelectionCurrent?.(root.target),
+                    member: workspaces.some(({ sessionIds }) =>
+                      sessionIds.includes(nativeSessionId ?? ''),
+                    ),
+                    catalog:
+                      root &&
+                      view.inspectSidebar(
+                        root.target.threadId,
+                        root.target.nativeSessionId,
+                      ),
+                  };
+                }, held.sessionId),
+                pageErrors: errors.slice(-4),
+                consoleErrors: consoleErrors.slice(-4),
               });
               throw error;
             } finally {
@@ -17202,9 +17309,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             cleanRefocus,
             p50,
             p95,
+            heldFrames: [...heldFrames],
             workerFixture: warmFixtureTiming,
             browser: warmBrowserTiming,
           });
+          expect(heldFrames.has('pre-selection workspace projection')).toBe(
+            true,
+          );
           expect(p50).toBeLessThan(200);
           expect(p95).toBeLessThan(200);
           expect(Math.max(...cleanRefocus)).toBeLessThan(200);

@@ -19,6 +19,7 @@ import {
   accountPreparationResult,
   accountStartupSelectionSchema,
   accountStartupTarget,
+  accountNativeDraftCatalogSchema,
   loginLandingSessionParam,
   type AccountNativeDraftCatalog,
   type AccountStartupSelection,
@@ -1268,6 +1269,7 @@ export function createAccountWorkbenchBrowser(
   let stopOpeningHistory: ((root: AccountWorkbenchRoot) => boolean) | undefined;
   let publishNativeDraft:
     | ((
+        root: AccountWorkbenchRoot,
         draft: AccountNativeDraftCatalog,
         current: AccountNativeDraftView,
       ) => void)
@@ -3800,7 +3802,8 @@ export function createAccountWorkbenchBrowser(
         const liveCatalog = options.readNativeDraftCatalog?.(
           receipt.nativeDraft,
         );
-        if (liveCatalog) publishNativeDraft?.(receipt.nativeDraft, liveCatalog);
+        if (liveCatalog)
+          publishNativeDraft?.(current, receipt.nativeDraft, liveCatalog);
       }
       if (options.draft) staleRenewedDraft = false;
       selectTiming.watchEditable(
@@ -4909,6 +4912,19 @@ export function createAccountWorkbenchBrowser(
       payload: z.object({ args: z.looseObject({}) }),
     })
     .loose();
+  const draftWorkspaceUpdate = z.discriminatedUnion('type', [
+    z.object({
+      type: z.literal('upsert'),
+      workspace: accountNativeDraftCatalogSchema.shape.workspace
+        .extend({ sessionIds: z.array(z.string()) })
+        .loose(),
+    }),
+    z.object({ type: z.literal('remove'), workspaceId: z.string() }),
+    z.object({
+      type: z.literal('archived'),
+      archivedSessionIds: z.array(z.string()),
+    }),
+  ]);
   const projectionStream = z.object({
     endpoint: z.enum([
       '$events',
@@ -6884,7 +6900,14 @@ export function createAccountWorkbenchBrowser(
         }
         const peer = navigationPeer;
         socket = connecting;
-        publishNativeDraft = (draft, current) => {
+        let publishedDraft:
+          | {
+              root: AccountWorkbenchRoot;
+              workspace: AccountNativeDraftCatalog['workspace'];
+              streams: string[];
+            }
+          | undefined;
+        publishNativeDraft = (root, draft, current) => {
           if (
             signal.aborted ||
             socket !== connecting ||
@@ -6917,6 +6940,12 @@ export function createAccountWorkbenchBrowser(
               );
             }
           }
+          const workspaceStreams = [...recoverableStreams].flatMap(
+            ([id, stream]) =>
+              stream.address === 'workspace/follow' && stream.opened
+                ? [JSON.stringify(id)]
+                : [],
+          );
           if (!member)
             feed('workspace/follow', {
               type: 'upsert',
@@ -6931,6 +6960,11 @@ export function createAccountWorkbenchBrowser(
               event: 'api-session/added',
               args: [draft.session],
             });
+          publishedDraft = {
+            root,
+            workspace: draft.workspace,
+            streams: workspaceStreams,
+          };
         };
         stopOpeningHistory = (root) => {
           if (
@@ -6982,8 +7016,21 @@ export function createAccountWorkbenchBrowser(
               peer.controller.signal.aborted
             )
               return;
+            const header = event.data.slice(0, 128);
+            if (publishedDraft?.root !== hostRoot || hostRoot?.signal.aborted)
+              publishedDraft = undefined;
+            const reconcileWorkspace = publishedDraft?.streams.some((stream) =>
+              header.includes(stream),
+            );
             if (
-              event.data.slice(0, 128).includes(accountMuxSeatStream) ||
+              reconcileWorkspace &&
+              publishedDraft &&
+              !isHostSelectionCurrent(publishedDraft.root.target)
+            )
+              publishedDraft = undefined;
+            if (
+              reconcileWorkspace ||
+              header.includes(accountMuxSeatStream) ||
               seats.needsReceipt(event.data) ||
               (peer.history.size > 0 &&
                 (event.data.includes('"turn/start"') ||
@@ -7029,6 +7076,60 @@ export function createAccountWorkbenchBrowser(
                     }
                   }
                   return;
+                }
+                if (
+                  publishedDraft &&
+                  frame.type === 'item' &&
+                  recoverableStreams.get(frame.streamId)?.address ===
+                    'workspace/follow'
+                ) {
+                  const update = draftWorkspaceUpdate.safeParse(
+                    frame.value,
+                  ).data;
+                  const { root, workspace } = publishedDraft;
+                  const { nativeSessionId } = root.target;
+                  if (
+                    (update?.type === 'archived' &&
+                      update.archivedSessionIds.includes(nativeSessionId)) ||
+                    (update?.type === 'remove' &&
+                      update.workspaceId === workspace.workspaceId)
+                  )
+                    publishedDraft = undefined;
+                  if (
+                    update?.type === 'upsert' &&
+                    update.workspace.workspaceId === workspace.workspaceId
+                  ) {
+                    const stamp = Date.parse(update.workspace.updatedAt);
+                    const publishedAt = Date.parse(workspace.updatedAt);
+                    if (stamp > publishedAt) publishedDraft = undefined;
+                    // The Guest timestamp predates the Worker projection. A
+                    // frame queued before select can carry this same workspace
+                    // snapshot with its new root filtered out.
+                    if (
+                      stamp === publishedAt &&
+                      !update.workspace.sessionIds.includes(nativeSessionId)
+                    ) {
+                      event.stopImmediatePropagation();
+                      connecting.dispatchEvent(
+                        new MessageEvent('message', {
+                          data: JSON.stringify({
+                            ...frame,
+                            value: {
+                              ...update,
+                              workspace: {
+                                ...update.workspace,
+                                sessionIds: [
+                                  nativeSessionId,
+                                  ...update.workspace.sessionIds,
+                                ],
+                              },
+                            },
+                          }),
+                        }),
+                      );
+                      return;
+                    }
+                  }
                 }
                 seats.observe(frame.streamId, frame.type);
               } catch {
@@ -7230,6 +7331,7 @@ export function createAccountWorkbenchBrowser(
                     ? readPendingDraftNavigation()
                     : undefined;
                 stopOpeningHistory = undefined;
+                publishNativeDraft = undefined;
                 muxSeats = undefined;
                 clearHistoryCache();
                 notifyMuxBudget();
