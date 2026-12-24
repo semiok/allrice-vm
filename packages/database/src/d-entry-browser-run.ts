@@ -1753,6 +1753,20 @@ export async function recoverDEntryBrowserStartCancellation(
   );
 }
 
+/** A missing row can retire its journal independently of lease settlement. */
+export async function readMissingSidebarBrowserStopWorkspaces(
+  workspaceIds: string[],
+  db: Database = getDatabase(),
+) {
+  if (!workspaceIds.length) return [];
+  const rows = await db<{ id: string }[]>`
+    select pending.id from unnest(${db.array(workspaceIds)}::uuid[]) as pending(id)
+    where not exists (
+      select 1 from allrice_browser_workspaces w where w.id=pending.id
+    )`;
+  return rows.map(({ id }) => id);
+}
+
 /** Same-node stop proofs release only their original expired leases. The
  * native result remains unknown when its original receipt did not survive. */
 export async function recordRecoveredDEntryBrowserStops(

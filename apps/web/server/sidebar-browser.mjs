@@ -1,5 +1,6 @@
-/* global AbortController, AbortSignal, fetch */
+/* global AbortController, AbortSignal */
 import { once } from 'node:events';
+import { request as httpRequest } from 'node:http';
 import process from 'node:process';
 import {
   clearInterval,
@@ -182,28 +183,36 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
           const binding = parseSidebarBrowserTarget(queried.searchParams);
           const token = browserSession(request);
           if (!token) throw Error();
-          const portal = await fetch(
-            `http://127.0.0.1:${port}${sidebarBrowserSocketPath}${queried.search}`,
-            {
-              method: 'HEAD',
-              redirect: 'error',
-              signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
-              headers: {
-                host: request.headers.host,
-                origin: request.headers.origin,
-                cookie: request.headers.cookie,
+          const portal = await new Promise((resolve, reject) => {
+            const portalRequest = httpRequest(
+              {
+                hostname: '127.0.0.1',
+                port,
+                path: sidebarBrowserSocketPath + queried.search,
+                method: 'HEAD',
+                agent: false,
+                signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+                headers: {
+                  host: request.headers.host,
+                  origin: request.headers.origin,
+                  cookie: request.headers.cookie ?? '',
+                },
               },
-            },
-          );
-          if (!portal.ok) throw Error();
-          const kind = portal.headers.get('x-allrice-sidebar-account-kind');
+              (response) => {
+                response.resume();
+                resolve(response);
+              },
+            );
+            portalRequest.once('error', reject);
+            portalRequest.end();
+          });
+          if (portal.statusCode !== 204) throw Error();
+          const kind = portal.headers['x-allrice-sidebar-account-kind'];
           if (kind && kind !== 'employee' && kind !== 'platform_admin')
             throw Error();
-          const subject = portal.headers.get(
-            'x-allrice-sidebar-portal-subject',
-          );
+          const subject = portal.headers['x-allrice-sidebar-portal-subject'];
           const portalDeadline = subject
-            ? Number(portal.headers.get('x-allrice-sidebar-portal-deadline'))
+            ? Number(portal.headers['x-allrice-sidebar-portal-deadline'])
             : Infinity;
           const { id, fence, organizationId, ...selection } = binding;
           const login = await readAuthenticatedStreamSession(

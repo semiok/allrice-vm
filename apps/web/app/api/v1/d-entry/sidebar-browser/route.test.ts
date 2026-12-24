@@ -45,6 +45,19 @@ it('hides sidebar status from an employee without a current browser capability',
   expect(readDEntrySidebarBrowser).not.toHaveBeenCalled();
 });
 
+it('hides a direct browser view after its binding loses authority', async () => {
+  const target = new URL(url);
+  target.searchParams.set('id', randomUUID());
+  target.searchParams.set('fence', '3');
+  vi.mocked(readDEntrySidebarBrowser).mockResolvedValueOnce(null);
+  expect((await GET(new Request(target))).status).toBe(404);
+  expect(readDEntrySidebarBrowser).toHaveBeenCalledWith(
+    expect.anything(),
+    'login',
+    expect.objectContaining({ id: target.searchParams.get('id'), fence: 3 }),
+  );
+});
+
 it('keeps a provisional browser entry hidden until its default grant exists', async () => {
   vi.mocked(readDEntrySidebarBrowserAvailability)
     .mockResolvedValueOnce('unavailable')

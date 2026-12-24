@@ -501,7 +501,8 @@ export async function manageOfficialVocationalSkill(
     await tx`select pg_notify(${dEntryAuthorityChannel}, jsonb_build_object(
       'schema',current_schema(), 'table',${dEntryOfficialSkillChange}::text,
       'id',${args.instanceId ?? null}::text,'organizationId',${context.organizationId}::text,
-      'workspaceId',${args.instanceId ? args.workspaceId : null}::text,'personId',${personId}::text)::text)`;
+      'workspaceId',${args.instanceId ? args.workspaceId : null}::text,'personId',${personId}::text,
+      'officialSkillGrantOnly',${args.operation === 'install' || args.operation === 'enable'}::boolean)::text)`;
     if (beforeCommit) await beforeCommit(tx);
     return result;
   });

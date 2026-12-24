@@ -83,6 +83,7 @@ import {
   readDEntrySidebarBrowser,
   recordManagedCloudEnvironment,
   recordRecoveredDEntryBrowserStops,
+  readMissingSidebarBrowserStopWorkspaces,
   reserveDEntryBrowserRun,
   readDEntryRunInputFile,
   readDEntryVocationalDocumentFile,
@@ -3194,6 +3195,71 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               .poll(async () => (await workspace())?.state, { timeout: 8000 })
               .toBe('paused');
             const paused = (await workspace())!;
+            const pausedIdentity = {
+              organizationId,
+              workspaceId,
+              personId,
+              threadId,
+              employeeInstanceId: f.a.employeeInstanceId,
+              employeeRevision: f.a.preset.employeeRevision,
+              employeeVersionId: f.a.preset.employeeVersionId,
+            };
+            const noWorkspace = randomUUID();
+            await expect(
+              readMissingSidebarBrowserStopWorkspaces(
+                [paused.id, noWorkspace],
+                db,
+              ),
+            ).resolves.toEqual([noWorkspace]);
+            const pausedTarget = { id: paused.id, fence: paused.control_fence };
+            await expect(
+              readDEntrySidebarBrowser(
+                pausedIdentity,
+                f.context.sessionId!,
+                pausedTarget,
+                db,
+              ),
+            ).resolves.toMatchObject({ view: { mode: 'login' } });
+            const rollback = Error('read-only authority fixture rollback');
+            await expect(
+              db.begin(async (tx) => {
+                await tx`update allrice_runs set state='canceled' where id=${runId}`;
+                await expect(
+                  readDEntrySidebarBrowser(
+                    pausedIdentity,
+                    f.context.sessionId!,
+                    pausedTarget,
+                    tx,
+                  ),
+                ).resolves.toBeNull();
+                throw rollback;
+              }),
+            ).rejects.toBe(rollback);
+            await expect(
+              db.begin(async (tx) => {
+                await tx`update allrice_runtime_operations set lease_expires_at=clock_timestamp()-interval '1 second'
+                  where id=(select (execution_context->>'operationId')::uuid from allrice_browser_workspaces where id=${paused.id})`;
+                await expect(
+                  readDEntrySidebarBrowser(
+                    pausedIdentity,
+                    f.context.sessionId!,
+                    pausedTarget,
+                    tx,
+                  ),
+                ).resolves.toBeNull();
+                await expect(
+                  readDEntrySidebarBrowser(
+                    pausedIdentity,
+                    f.context.sessionId!,
+                    undefined,
+                    tx,
+                  ),
+                ).resolves.toMatchObject({
+                  view: { id: paused.id, mode: 'unconfirmed', address: null },
+                });
+                throw rollback;
+              }),
+            ).rejects.toBe(rollback);
             server.listen(0, '127.0.0.1');
             await once(server, 'listening');
             const socketAddress = server.address();
@@ -3646,6 +3712,23 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               id: secondWorkspace.id,
               fence: String(secondWorkspace.control_fence),
             });
+            const sidebarRoute =
+              '../../../web/app/api/v1/d-entry/sidebar-browser/route.ts';
+            const { GET: readDirect } = (await import(sidebarRoute)) as {
+              GET: (request: Request) => Promise<Response>;
+            };
+            const direct = () =>
+              readDirect(
+                new Request(
+                  `http://127.0.0.1:${address.port}/api/v1/d-entry/sidebar-browser?${query}`,
+                  {
+                    headers: {
+                      host: `127.0.0.1:${address.port}`,
+                      cookie: `allrice_session=${f.login.token}`,
+                    },
+                  },
+                ),
+              );
             const offered = vi.spyOn(WebSocket.prototype, 'send');
             const wire = new WebSocket(
               `ws://127.0.0.1:${address.port}/api/v1/d-entry/sidebar-browser?${query}`,
@@ -3687,8 +3770,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 )
                 .toEqual({ state: true, jpeg: true });
               expect(messages).toEqual([]);
+              expect((await direct()).status).toBe(200);
               const disconnected = once(wire, 'close');
               await db`update allrice_execution_targets set state='offline' where id=${targetId}`;
+              expect((await direct()).status).toBe(404);
               allowWitness.resolve();
               await disconnected;
               expect(messages).toEqual([]);

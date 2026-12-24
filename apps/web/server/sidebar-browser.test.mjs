@@ -1,12 +1,19 @@
+/* global Request */
 import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { URLSearchParams } from 'node:url';
+import { URL, URLSearchParams } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sidebarBrowserViewerReplaced } from '@allrice/contracts';
 import { createSidebarBrowserGateway } from './sidebar-browser.mjs';
+import { HEAD } from '../app/api/v1/d-entry/sidebar-browser/route.ts';
+import { resolvePortal } from '../lib/portal/config.ts';
+import {
+  createPortalSession,
+  portalSessionCookieName,
+} from '../lib/portal/session.ts';
 
 const fixture = vi.hoisted(() => ({
   tenant: '',
@@ -15,16 +22,20 @@ const fixture = vi.hoisted(() => ({
   observed: 0,
   expiresAt: Infinity,
   observe: undefined,
+  accountKind: undefined,
 }));
 vi.mock('@allrice/contracts', async (original) => ({
   ...(await original()),
   sidebarBrowserHeartbeatMs: 75,
 }));
-vi.mock('@allrice/database', () => {
+vi.mock('@allrice/database', async (original) => {
   const throughCommit = () => fixture.observe?.() ?? Promise.resolve();
   return {
-    readAuthenticatedStreamSession: async (_token, scope) =>
-      scope.organizationId === fixture.tenant
+    ...(await original()),
+    browserControlEnabled: () => true,
+    readAuthenticatedStreamSession: async (_token, scope, kind) => {
+      fixture.accountKind = kind;
+      return scope.organizationId === fixture.tenant
         ? {
             context: {
               ...scope,
@@ -33,7 +44,8 @@ vi.mock('@allrice/database', () => {
             },
             expiresAt: new Date(fixture.expiresAt),
           }
-        : null,
+        : null;
+    },
     requireDEntryNativeIdentity: async (_context, selection) => selection,
     readDEntrySidebarBrowser: async (_identity, _login, target) =>
       target.fence === fixture.fence ? { watch: {} } : null,
@@ -58,6 +70,112 @@ const closeServer = (server) => new Promise((resolve) => server.close(resolve));
 
 describe('sidebar browser Web host transport', () => {
   afterEach(() => vi.unstubAllEnvs());
+
+  it.each([
+    ['allrice.bplabs.xyz', 'employee'],
+    ['allrice-admin.bplabs.xyz', 'platform_admin'],
+    ['allrice-snow.bplabs.xyz', 'employee'],
+  ])(
+    'keeps portal authentication on the original %s host',
+    async (host, kind) => {
+      vi.stubEnv('ALLRICE_SIDEBAR_BROWSER_ENABLED', '1');
+      vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', '1');
+      vi.stubEnv(
+        'ALLRICE_PORTAL_SESSION_SECRET',
+        'synthetic-sidebar-test-secret'.repeat(2),
+      );
+      vi.stubEnv('ALLRICE_LOCAL_PORTAL', 'unified');
+      fixture.tenant = randomUUID();
+      fixture.expiresAt = Date.now() + 60_000;
+      fixture.accountKind = undefined;
+      fixture.observe = undefined;
+      const workerHttp = createServer();
+      const carrier = new WebSocketServer({ server: workerHttp });
+      const upstream = await listening(workerHttp);
+      vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', `http://127.0.0.1:${upstream}`);
+      const received = [];
+      const web = createServer((request, response) => {
+        received.push({ host: request.headers.host, method: request.method });
+        const access = HEAD(
+          new Request(new URL(request.url, 'http://127.0.0.1'), {
+            method: request.method,
+            headers: {
+              host: request.headers.host,
+              cookie: request.headers.cookie,
+            },
+          }),
+        );
+        response
+          .writeHead(access.status, Object.fromEntries(access.headers))
+          .end();
+      });
+      const port = await listening(web);
+      const gateway = createSidebarBrowserGateway({
+        port,
+        browserSession: () => 'synthetic-login',
+      });
+      web.on(
+        'upgrade',
+        (request, socket, head) => void gateway.upgrade(request, socket, head),
+      );
+      const workspaceId = randomUUID();
+      const query = new URLSearchParams({
+        organizationId: fixture.tenant,
+        workspaceId,
+        employeeInstanceId: randomUUID(),
+        threadId: randomUUID(),
+        id: randomUUID(),
+        fence: String(fixture.fence),
+      });
+      const open = (portalCookie) =>
+        new WebSocket(
+          `ws://127.0.0.1:${port}/api/v1/d-entry/sidebar-browser?${query}`,
+          {
+            origin: `https://${host}`,
+            headers: {
+              host,
+              cookie: `allrice_session=synthetic-login${portalCookie ? `; ${portalSessionCookieName}=${portalCookie}` : ''}`,
+            },
+          },
+        );
+      const portal = resolvePortal(host);
+      try {
+        if (portal) {
+          const denied = open();
+          await new Promise((resolve, reject) => {
+            denied.once('error', resolve);
+            denied.once('open', () =>
+              reject(Error('Restricted portal opened without its session')),
+            );
+          });
+          expect(fixture.accountKind).toBeUndefined();
+          expect(carrier.clients.size).toBe(0);
+        }
+        const cookie =
+          portal &&
+          createPortalSession({
+            portal,
+            subject: 'owner',
+            organizationId: fixture.tenant,
+            workspaceId,
+          }).value;
+        const socket = open(cookie);
+        await once(socket, 'open');
+        expect(fixture.accountKind).toBe(kind);
+        expect(received).toEqual(
+          Array(portal ? 2 : 1).fill({ host, method: 'HEAD' }),
+        );
+        const closed = once(socket, 'close');
+        socket.terminate();
+        await closed;
+      } finally {
+        await gateway.close();
+        for (const socket of carrier.clients) socket.terminate();
+        carrier.close();
+        await Promise.all([closeServer(web), closeServer(workerHttp)]);
+      }
+    },
+  );
   it(
     'proves tenant, fence, authority withdrawal, and both session deadlines',
     { timeout: 12_000 },

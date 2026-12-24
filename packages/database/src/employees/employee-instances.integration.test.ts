@@ -92,6 +92,8 @@ import {
   closeDEntryAuthorityFeeds,
   createDEntryAuthorityFeed,
   subscribeDEntryEmployeeArchive,
+  subscribeDEntryScopedChanges,
+  subscribeDEntrySkillChanges,
   type DEntryAuthorityChange,
 } from '../d-entry-authority.ts';
 import { dEntryOfficialSkillChange } from '../d-entry-authority-channel.ts';
@@ -3338,6 +3340,104 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       expect(active(source, selection, starter.id)).toBe(false);
     } finally {
       await feed.close();
+    }
+  });
+
+  it('delivers official skill grant hints to skills and withdrawal hints to browser viewers', async () => {
+    const f = await employeeMarketFixture();
+    const employee = await f.create('Existing browser user');
+    const source = readSealedOfficialSkillSources(
+      vocationalManagedTools,
+    ).skills.find(({ name }) => name === 'wechat-research')!;
+    const identity = {
+      organizationId: f.owner.organizationId,
+      workspaceId: f.workspaceId,
+      personId: f.owner.user.id,
+      employeeInstanceId: employee.id,
+      threadId: randomUUID(),
+    };
+    const lifetime = new AbortController();
+    const lost = (error: unknown) => lifetime.abort(error);
+    const skillHints = vi.fn();
+    const viewerHints = vi.fn();
+    const skills = await subscribeDEntrySkillChanges(
+      identity,
+      f.context.sessionId,
+      lifetime.signal,
+      skillHints,
+      lost,
+    );
+    try {
+      const viewer = await subscribeDEntryScopedChanges(
+        identity,
+        f.context.sessionId,
+        lifetime.signal,
+        (change) => {
+          if (change?.table === dEntryOfficialSkillChange) viewerHints(change);
+        },
+        lost,
+        identity.threadId,
+        true,
+        false,
+        lifetime.signal,
+        undefined,
+        {
+          browserId: randomUUID(),
+          grantId: randomUUID(),
+          targetId: randomUUID(),
+          ignoreOfficialSkillGrants: true,
+        },
+      );
+      try {
+        const operations = [
+          'uninstall',
+          'install',
+          'enable',
+          'disable',
+          'uninstall',
+        ] as const;
+        for (const [revision, operation] of operations.entries()) {
+          await manageOfficialVocationalSkill(
+            f.context,
+            {
+              source: 'official',
+              installationId: source.id,
+              workspaceId: f.workspaceId,
+              expectedRevision: revision,
+              requestId: randomUUID(),
+              operation,
+              ...(operation === 'enable' || operation === 'disable'
+                ? { instanceId: employee.id }
+                : {}),
+            },
+            async () => {},
+            vocationalManagedTools,
+          );
+          await viewer.throughCommit(lifetime.signal);
+        }
+        const skillChanges = skillHints.mock.calls
+          .map(([change]) => change)
+          .filter((change) => change?.table === dEntryOfficialSkillChange);
+        expect(
+          skillChanges.map(
+            ({ officialSkillGrantOnly }) => officialSkillGrantOnly,
+          ),
+        ).toEqual([false, true, true, false, false]);
+        expect(
+          viewerHints.mock.calls.map(([change]) => [
+            change.id,
+            change.officialSkillGrantOnly,
+          ]),
+        ).toEqual([
+          [null, false],
+          [employee.id, false],
+          [null, false],
+        ]);
+      } finally {
+        viewer.close();
+      }
+    } finally {
+      skills.close();
     }
   });
 

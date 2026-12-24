@@ -5,9 +5,14 @@ import {
   type DEntryIdentity,
   type SidebarBrowserBinding,
 } from '@allrice/contracts';
+import type { Sql, TransactionSql } from 'postgres';
 import { getDatabase } from './core/client.ts';
 import { browserControlEnabled } from './browser-control-authority.ts';
-import { hasVocationalBrowserSkill } from './employees/development-cloud-grants.ts';
+import {
+  hasVocationalBrowserSkill,
+  hasVocationalBrowserSkillFromFacts,
+  vocationalBrowserSkillFactsQuery,
+} from './employees/development-cloud-grants.ts';
 
 export async function readDEntrySidebarBrowserAvailability(
   identity: DEntryIdentity,
@@ -77,26 +82,40 @@ type Row = {
   task_status: string;
   address: string | null;
   occupying_employee: string | null;
+  vocational_skill: Parameters<typeof hasVocationalBrowserSkillFromFacts>[0];
 };
 
-/** The request boundary must supply a current server-resolved DSH identity.
- * An old login, sibling thread, subagent, or stale native owner grants no view. */
-export async function readDEntrySidebarBrowser(
+async function readSidebarBrowserRow(
+  db: Sql | TransactionSql,
   identity: DEntryIdentity,
   loginSessionId: string,
   target?: Pick<SidebarBrowserBinding, 'id' | 'fence'>,
-  db = getDatabase(),
 ) {
-  if (
-    !sidebarBrowserEnabled() ||
-    !browserControlEnabled() ||
-    !identity.threadId
-  )
-    return null;
+  const authority = db`
+    r.state='running' and t.cancel_requested_at is null and w.expires_at>clock_timestamp()
+    and g.version=w.grant_version and g.enabled and g.revoked_at is null and g.transport='cloud'
+    and g.profile->>'network' is distinct from 'local_sites' and execution.id is not null
+    and o.id is not null and o.snapshot->>'cancelRequestId' is null`;
+  const live = db`
+    (${authority}) and t.status='running'
+    and o.snapshot->>'status'='running' and o.lease_expires_at>clock_timestamp()`;
+  const queued = db`
+    (${authority}) and t.status='queued' and w.state='starting'
+    and (o.snapshot->>'status'='ready' or
+      (o.snapshot->>'status' in ('dispatched','running') and o.lease_expires_at>clock_timestamp()))`;
   const [row] = await db<Row[]>`
-    select w.id,w.grant_id,t.target_id,w.control_fence,w.state,t.status task_status,
-      case when w.state='agent' then w.observation->>'url' end address,
-      case when t.status='queued' then (
+    select w.id,w.grant_id,t.target_id,w.control_fence,t.status task_status,
+      case when w.stopped_at is null
+        and (w.state not in ('closed','close_pending','unknown') or (w.state='closed' and t.status='running'))
+        and not coalesce((${live}) or (${queued}),false)
+        then 'unknown' else w.state end state,
+      case when w.state='agent' and (${live}) then w.observation->>'url' end address,
+      ${
+        target
+          ? db`(select row_to_json(facts) from (${vocationalBrowserSkillFactsQuery(db, identity)}) facts)`
+          : db`null`
+      } as vocational_skill,
+      case when (${queued}) then (
         select left(coalesce(employee.profile->>'name',version.name),200)
         from allrice_runs active_run
         join allrice_managed_browser_tasks busy on busy.run_id=active_run.id
@@ -120,8 +139,19 @@ export async function readDEntrySidebarBrowser(
     from allrice_browser_workspaces w
     join allrice_managed_browser_tasks t on t.id=w.task_id and t.a5_call_id=w.a5_call_id
     join allrice_run_events e on e.id=w.a5_call_id and e.run_id=w.run_id
-    join allrice_browser_control_grants g on g.id=w.grant_id and g.version=w.grant_version
-      and g.enabled and g.revoked_at is null and g.transport='cloud'
+    join allrice_runs r on r.id=w.run_id and r.owner_id=w.owner_id
+      and r.organization_id=w.organization_id and r.workspace_id=w.workspace_id
+    join allrice_browser_control_grants g on g.id=w.grant_id
+      and g.organization_id=w.organization_id and g.workspace_id=w.workspace_id
+    left join allrice_execution_targets execution on execution.id=g.target_id and execution.id=t.target_id
+      and execution.organization_id=w.organization_id and execution.workspace_id=w.workspace_id
+      and execution.kind='cloud_sandbox' and execution.state='online'
+      and execution.capabilities ? 'browser.navigate'
+      and (execution.metadata->>'healthManaged' is distinct from 'true'
+        or execution.last_heartbeat_at between clock_timestamp()-interval '120 seconds' and clock_timestamp())
+    left join allrice_runtime_operations o on o.id=(w.execution_context->>'operationId')::uuid
+      and o.run_id=w.run_id and o.organization_id=w.organization_id and o.workspace_id=w.workspace_id
+      and o.snapshot#>>'{binding,policy,snapshotId}'=e.id::text
     where w.organization_id=${identity.organizationId} and w.workspace_id=${identity.workspaceId}
       and w.owner_id=${identity.personId} and w.session_id=${identity.threadId}
       and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
@@ -130,11 +160,38 @@ export async function readDEntrySidebarBrowser(
       and e.payload#>>'{session,preset,employeeRevision}'=${String(identity.employeeRevision)}
       and e.payload#>>'{session,preset,employeeVersionId}'=${identity.employeeVersionId}
       and e.payload#>>'{session,parentNativeSessionId}' is null
-      and (${target?.id ?? null}::uuid is null or (w.id=${target?.id ?? null} and w.control_fence=${target?.fence ?? null}
-        and w.expires_at>clock_timestamp() and t.status='running' and w.state in ('agent','human','paused')))
-    order by (t.status='running' and w.state not in ('closed','unknown')) desc,
+      ${
+        target
+          ? db`and w.id=${target.id} and w.control_fence=${target.fence}
+            and w.state in ('agent','human','paused') and ${live}`
+          : db``
+      }
+    order by (w.stopped_at is null and (w.state<>'closed' or t.status='running')) desc,
+      (t.status='running' and w.state not in ('closed','unknown')) desc,
       (w.state not in ('closed','unknown')) desc,w.created_at desc,w.id desc limit 1`;
-  if (!row) return null;
+  return row;
+}
+
+/** The request boundary supplies a server-resolved DSH identity. Targeted reads
+ * also prove the current execution and browser skill before returning a view. */
+export async function readDEntrySidebarBrowser(
+  identity: DEntryIdentity,
+  loginSessionId: string,
+  target?: Pick<SidebarBrowserBinding, 'id' | 'fence'>,
+  db: Sql | TransactionSql = getDatabase(),
+) {
+  if (
+    !sidebarBrowserEnabled() ||
+    !browserControlEnabled() ||
+    !identity.threadId
+  )
+    return null;
+  const row = await readSidebarBrowserRow(db, identity, loginSessionId, target);
+  if (
+    !row ||
+    (target && !hasVocationalBrowserSkillFromFacts(row.vocational_skill))
+  )
+    return null;
   const mode =
     row.task_status === 'queued' && row.state === 'starting'
       ? 'queued'

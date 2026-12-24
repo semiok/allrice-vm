@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import {
+  lstat,
   mkdir,
   readFile,
   readdir,
@@ -14,6 +15,7 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import { sidebarBrowserEnabled, UuidSchema } from '@allrice/contracts';
 import {
+  readMissingSidebarBrowserStopWorkspaces,
   recordRecoveredDEntryBrowserStops,
   recoverDEntryBrowserStartCancellation,
   type createDEntryBrowserRun,
@@ -21,6 +23,7 @@ import {
 
 const run = promisify(execFile);
 const stopProofBatchSize = 64;
+const stopProofRetentionMs = 7 * 24 * 60 * 60 * 1000;
 let lastStopProof: string | undefined;
 let lastStartProof: string | undefined;
 const leaseProofSchema = z.strictObject({
@@ -206,33 +209,56 @@ export async function recoverSidebarBrowserStops(
   const start = next < 0 ? 0 : next;
   const selected = files.slice(start, start + stopProofBatchSize);
   lastStopProof = selected.at(-1);
-  const paths = new Map<string, string>();
+  const now = Date.now();
+  const filesById = new Map<
+    string,
+    {
+      path: string;
+      stat: Awaited<ReturnType<typeof lstat>>;
+      expired: boolean;
+    }
+  >();
   const proofs: Parameters<typeof recordRecoveredDEntryBrowserStops>[0] = [];
   for (const file of selected) {
     const id = UuidSchema.safeParse(
       file.endsWith('.json') ? file.slice(0, -5) : '',
     );
-    if (!id.success) continue;
+    if (!id.success || isOwned(id.data)) continue;
     const path = join(root, file);
-    const text = await readFile(path, 'utf8').catch(() => null);
-    if (!text || text.length > 2048) continue;
-    let proof: Proof;
-    try {
-      proof = proofSchema.parse(JSON.parse(text));
-    } catch {
+    const stat = await lstat(path).catch(() => null);
+    if (!stat?.isFile()) continue;
+    const old = now - stat.mtimeMs >= stopProofRetentionMs;
+    const entry = { path, stat, expired: false };
+    filesById.set(id.data, entry);
+    if (stat.size > 2048) {
+      entry.expired = old;
       continue;
     }
-    const { group, namespace, stopped, workspaceId } = proof;
-    if (workspaceId !== id.data || isOwned(workspaceId)) continue;
-    if (
-      !stopped &&
-      (group === null ||
-        namespace !== (await browserNamespace()) ||
-        browserProcessPresent(-group))
-    )
+    const text = await readFile(path, 'utf8').catch(() => null);
+    if (text === null) continue;
+    let proof: Proof | undefined;
+    try {
+      if (text && text.length <= 2048)
+        proof = proofSchema.parse(JSON.parse(text));
+    } catch {
+      // A corrupted file cannot prove a physical exit.
+    }
+    if (!proof || proof.workspaceId !== id.data) {
+      entry.expired = old;
       continue;
+    }
+    if (!proof.stopped) {
+      const sameNamespace = proof.namespace === (await browserNamespace());
+      if (!sameNamespace || proof.group === null) {
+        // An unusable aged proof can leave the journal without settling a lease.
+        entry.expired =
+          old && (!sameNamespace || !browserProcessPresent(proof.ownerPid));
+        continue;
+      }
+      if (browserProcessPresent(-proof.group)) continue;
+    }
     proofs.push({
-      workspaceId,
+      workspaceId: proof.workspaceId,
       workerId: proof.workerId,
       operationId: proof.operationId,
       organizationId: proof.organizationId,
@@ -240,10 +266,25 @@ export async function recoverSidebarBrowserStops(
       rootRunId: proof.rootRunId,
       leaseDigest: proof.leaseDigest,
     });
-    paths.set(workspaceId, path);
   }
-  const accepted = await recordRecoveredDEntryBrowserStops(proofs);
+  const [accepted, missing] = await Promise.all([
+    recordRecoveredDEntryBrowserStops(proofs),
+    readMissingSidebarBrowserStopWorkspaces([...filesById.keys()]),
+  ]);
+  const removable = new Set([...accepted, ...missing]);
   await Promise.all(
-    accepted.map((id) => unlink(paths.get(id)!).catch(() => {})),
+    [...filesById].map(async ([id, entry]) => {
+      if (!entry.expired && !removable.has(id)) return;
+      const current = await lstat(entry.path).catch(() => null);
+      if (
+        current?.isFile() &&
+        current.dev === entry.stat.dev &&
+        current.ino === entry.stat.ino &&
+        current.mtimeMs === entry.stat.mtimeMs &&
+        current.size === entry.stat.size &&
+        !isOwned(id)
+      )
+        await unlink(entry.path).catch(() => {});
+    }),
   );
 }

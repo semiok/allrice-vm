@@ -192,6 +192,7 @@ export {
   cancelDEntryBrowserRunBeforeStart,
   recoverDEntryBrowserStartCancellation,
   recordRecoveredDEntryBrowserStops,
+  readMissingSidebarBrowserStopWorkspaces,
   requestDEntrySidebarControl,
   acknowledgeDEntrySidebarControl,
 } from './d-entry-browser-run.ts';
