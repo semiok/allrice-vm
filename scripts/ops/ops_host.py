@@ -230,13 +230,13 @@ class Host:
         else:
             self.invoke('/bin/launchctl', 'kickstart', self.label(role))
 
-    def stop_web(self):
-        old = self.proof('web')
+    def stop(self, role):
+        old = self.proof(role)
         if old:
             if self.kind == 'systemd':
-                self.invoke('/usr/bin/systemctl', 'stop', '--', self.label('web'))
+                self.invoke('/usr/bin/systemctl', 'stop', '--', self.label(role))
             else:
-                self.invoke('/bin/launchctl', 'kill', 'SIGTERM', self.label('web'))
+                self.invoke('/bin/launchctl', 'kill', 'SIGTERM', self.label(role))
             self.wait_stopped(old)
 
     def wait_stopped(self, old):
@@ -313,7 +313,8 @@ class Host:
             require(recovery.get('pid') == process.pid and recovery.get('maintenanceReady') is True
                     and recovery.get('state') in ('host-ready', 'wake-ready', 'drain-required'),
                     'OPS_WORKER_HOST_UNAVAILABLE')
-            identity = {**identity, 'personVmRecovery': recovery['state']}
+            identity = {**identity, 'personVmRecovery': recovery['state'],
+                        'wakeReadyForMs': recovery.get('wakeReadyForMs', 0)}
         return process, identity
 
     def await_healthy(self, role, environment, expected, *, wake_ready=False):

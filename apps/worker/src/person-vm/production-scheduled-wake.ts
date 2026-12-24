@@ -68,10 +68,12 @@ function claimAuthority(
   assertClaim: () => Promise<boolean>,
 ): Parameters<PersonVmService['startRetainedForSchedule']>[2] {
   return {
-    async readStartup(active) {
+    async readStartup(active, transaction) {
       active.throwIfAborted();
       const read = async () =>
-        (await assertClaim()) ? store.readClaimStartup(claim) : null;
+        (transaction || (await assertClaim()))
+          ? store.readClaimStartup(claim, transaction)
+          : null;
       const startup = await read().catch((cause) => {
         throw new PersonVmError('RUNTIME_NOT_READY', { cause });
       });
@@ -104,18 +106,19 @@ export function createProductionRetainedWake(
 > {
   return {
     read: store.readRetainedWake,
-    async claim(binding, digest, ownerToken, signal) {
+    async claim(binding, digest, ownerToken, signal, withTransaction) {
       const claim = await store.claimRetainedWake(
         binding,
         digest,
         ownerToken,
         signal,
+        withTransaction,
       );
       return {
         ...claimAuthority(store, claim, () => store.isCurrent(claim)),
-        async finish(result) {
+        async finish(result, transaction) {
           if (result === 'not-started') {
-            await store.releaseUnusedClaim(claim);
+            await store.releaseUnusedClaim(claim, transaction);
             return;
           }
           const settled = await store.settle(
@@ -123,6 +126,7 @@ export function createProductionRetainedWake(
             result === 'ready'
               ? { state: 'ready' }
               : { state: 'unknown', reason: 'START_UNCONFIRMED' },
+            transaction,
           );
           if (result === 'ready' && !settled)
             throw new PersonVmError('LEASE_LOST');
@@ -240,6 +244,11 @@ export function createProductionScheduledWake(input: {
   let lastCompletedTick: number | undefined;
   let paused = false;
   let closing: Promise<void> | undefined;
+
+  function recoveryReadyForMs() {
+    if (lifetime.aborted || paused || lastCompletedTick === undefined) return 0;
+    return Math.max(0, Math.floor(15_000 - (performance.now() - lastCompletedTick)));
+  }
 
   const sourceLeadMs = input.source.leadMs ?? DEFAULT_SCHEDULE_WAKE_LEAD_MS;
   if (!Number.isSafeInteger(sourceLeadMs) || sourceLeadMs < 0)
@@ -699,14 +708,8 @@ export function createProductionScheduledWake(input: {
       });
       void runner.catch(() => {});
     },
-    readyForRecovery() {
-      return (
-        !lifetime.aborted &&
-        !paused &&
-        lastCompletedTick !== undefined &&
-        performance.now() - lastCompletedTick < 15_000
-      );
-    },
+    readyForRecovery: () => recoveryReadyForMs() > 0,
+    recoveryReadyForMs,
     async pause(signal: AbortSignal) {
       signal.throwIfAborted();
       paused = true;

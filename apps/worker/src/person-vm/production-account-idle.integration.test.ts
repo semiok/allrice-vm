@@ -4389,7 +4389,15 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     };
   }
 
-  it.each(['scheduled', 'foreground', 'revoked employee', 'reauthorized employee', 'denied stop retry'] as const)(
+  it.each([
+    'scheduled',
+    'foreground',
+    'revoked employee',
+    'reauthorized employee',
+    'revoked foreground',
+    'revoked foreground retry',
+    'denied stop retry',
+  ] as const)(
     'drains an Account Host with recurring and once wakes and claims the stopped epoch once (%s)',
     async (scenario) => {
     const f = await setup({ scheduledHandoff: true });
@@ -4442,7 +4450,9 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     return { employee, sessionId };
     }
     const once = await scheduleRoot();
-    const revoked = scenario === 'revoked employee' || scenario === 'reauthorized employee';
+    const foreground = scenario.includes('foreground');
+    const revoked = scenario.startsWith('revoked') || scenario === 'reauthorized employee';
+    let failBeforeDispatch = scenario === 'revoked foreground retry';
     const recurring = revoked ? await scheduleRoot() : once;
     const sessionId = once.sessionId;
     const upcoming = Date.now() + 20 * 60_000;
@@ -4498,8 +4508,8 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       retainedWake: createProductionRetainedWake(scheduleStore),
       nativeWeb: {
         prepare: async () => f.db.begin(async (tx) => {
-          const current = await readAccountScheduleWakeRoster(tx, f.binding, [sessionId]);
-          if (scenario !== 'foreground' || !current) throw Error('requires scheduled authority');
+          const current = await readAccountScheduleWakeRoster(tx, f.binding, [recurring.sessionId]);
+          if (!foreground || !current) throw Error('requires scheduled authority');
           return current.roster;
         }),
       },
@@ -4520,6 +4530,10 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           });
         },
         async prepareWebEndpoints(binding, roster) {
+          if (failBeforeDispatch) {
+            failBeforeDispatch = false;
+            throw new PersonVmError('RUNTIME_NOT_READY');
+          }
           const port = { hostPort: 32840, guestPort: 32841 };
           return {
             binding,
@@ -4589,7 +4603,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       expect(await f.account.read(f.binding.personId)).toMatchObject({
         phase: 'stopped',
       });
-      const [plan] = scenario === 'foreground'
+      const [plan] = foreground
         ? await f.db`select plan_id from person_vm_scheduled_wakes
             where person_id=${f.binding.personId} and state='waiting' order by updated_at desc limit 1`
         : await f.db`update person_vm_scheduled_wakes
@@ -4607,7 +4621,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           .toEqual([{ state: 'blocked' }]);
       }
       expect(plan?.plan_id).toBeDefined();
-      const proof = await scheduleStore.readUpgradeHandoff(vmSignal());
+      const proof = await scheduleStore.readUpgradeHandoff(vmSignal(), 125_000);
       expect(proof.count).toBe(1);
       const restarted = createProductionScheduledWake({
         startup: { activityCatalogs: () => [] },
@@ -4622,7 +4636,15 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       expect(await scheduleStore.readUpgradeHandoff(vmSignal())).toEqual(proof);
       expect(successorOpened).not.toHaveBeenCalled();
       admit = true;
-      if (scenario === 'foreground') {
+      if (failBeforeDispatch) {
+        await expect(successor.start(context, vmSignal())).rejects.toMatchObject({
+          code: 'RUNTIME_NOT_READY',
+        });
+        expect(successorOpened).not.toHaveBeenCalled();
+        expect(await f.db`select state,attempts from person_vm_scheduled_wakes
+          where plan_id=${plan!.plan_id}`).toEqual([{ state: 'waiting', attempts: 0 }]);
+      }
+      if (foreground) {
         await expect(successor.start(context, vmSignal())).resolves.toMatchObject({ phase: 'running' });
       }
       await vi.waitFor(
@@ -4636,7 +4658,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       );
       expect(await f.store.read(f.binding.personId)).toMatchObject({
         phase: 'running',
-        leaseEpoch: f.binding.leaseEpoch + 1,
+        leaseEpoch: f.binding.leaseEpoch + (scenario === 'revoked foreground retry' ? 2 : 1),
       });
       expect(
         await f.db`select state,attempts from person_vm_scheduled_wakes

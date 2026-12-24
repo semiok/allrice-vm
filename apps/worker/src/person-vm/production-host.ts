@@ -2100,7 +2100,9 @@ export function createProductionPersonVmHost(input: {
         });
         accountDiskPool = startProductionAccountDiskPoolRefill({
           lifetime,
-          refill: (signal) => diskPool.refill(signal, { lane: 'account' }),
+          refill: async (signal) => productionAdmissionOpen()
+            ? diskPool.refill(signal, { lane: 'account' })
+            : 'retry',
           inForeground: (work, options) =>
             diskPool.inForeground(work, { ...options, skipCooldown: true }),
           checkRefillSettled: (signal) =>
@@ -2306,6 +2308,10 @@ export function createProductionPersonVmHost(input: {
           upgradeDraining || upgradeDrained !== undefined || gracefulStop,
         resolveLaunchProfile: (organizationId: string) =>
           providers!.resolveLaunchProfile(organizationId),
+        wakeReadyForMs: () =>
+          upgradeDraining || upgradeDrained
+            ? 0
+            : (scheduledWake?.recoveryReadyForMs() ?? 0),
         recoveryState: () =>
           upgradeDraining || upgradeDrained
             ? 'drain-required'

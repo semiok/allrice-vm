@@ -1109,9 +1109,9 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
         poolSource: original.poolSource,
       }),
     };
+    const rebound = isDeepStrictEqual(seen.receipt, next);
     if (
-      (!isDeepStrictEqual(seen.receipt, original) &&
-        !isDeepStrictEqual(seen.receipt, next)) ||
+      (!isDeepStrictEqual(seen.receipt, original) && !rebound) ||
       (prior &&
         (!isDeepStrictEqual(prior.imageReceipt, imageReceipt) ||
           !isDeepStrictEqual(prior.keyReceipt, keyReceipt)))
@@ -1136,6 +1136,7 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
       original,
       imageReceipt,
       keyReceipt,
+      rebound,
       withOriginalMount: <T>(inspect: ReleaseMountOperation<T>) =>
         this.withReleaseMount(
           disk,
@@ -1149,7 +1150,7 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
           },
         ),
       apply: async () => {
-        if (isDeepStrictEqual(seen.receipt, next)) {
+        if (rebound) {
           await check();
           await syncDiskPoolDirectory(dirname(path));
         } else await this.replaceManifest(path, next, signal, check);

@@ -50,11 +50,11 @@ allrice-ops --root /absolute/site doctor
 - `backupDigest` 为备份原始 `backup.json` 文件的 `sha256:` 摘要
 - `sourceInstallationId` 为备份中的安装 ID，`restoreTarget` 为目标机 `doctor` 输出的接管对象
 - `sourceFenceReference` 为源安装持久隔离凭据的编号
-- 如备份缺少源布局，可由接管签名方补充核实后的 `sourceLayout`。恢复包必须通过重绑执行器协议检查。需要移动 DSH 描述符或运行盘候选文件时，源布局必须包含对应的签名制品证明
+- 如备份缺少源布局，可由接管签名方补充核实后的 `sourceLayout`。恢复包必须包含与备份匹配的发布版本，并通过 `allrice-restore-rebind-v2` 执行器协议核验。需要移动 DSH 描述符或运行盘候选文件时，源布局必须包含对应的签名制品证明
 
-使用已验证发布包的 `node scripts/ops/release.mjs seal-disaster-restore /absolute/authorization /absolute/recovery-private-key.pem` 生成授权，然后在 `restore` 命令追加 `--disaster-authorization /absolute/authorization`。同一备份只应签发给一个目标安装。若恢复中断，重试完全相同的 `restore` 命令。恢复使用原操作 UUID，核对 PG 导入标记、目录 inode 和每个 VM 的重签阶段后继续。PG 恢复账号需能创建暂存库并将其改名为目标库。全局 Native Once 和 Recurring 控制分区的绝对 `stateRoot` 属于既有回执身份，目标机需在其本地存储保留同一规范路径。恢复前会核对该路径下的副本和关闭状态。
+使用已验证发布包的 `node scripts/ops/release.mjs seal-disaster-restore /absolute/authorization /absolute/recovery-private-key.pem` 生成授权，然后在 `restore` 命令追加 `--disaster-authorization /absolute/authorization`。同一备份只应签发给一个目标安装。若恢复中断，重试完全相同的 `restore` 命令。恢复使用原操作 UUID，核对 PG 导入标记、目录 inode 和每个 VM 的重签阶段后继续。若服务已启动但准入仍关闭，恢复会停止候选服务并逐盘只读复核，再重新尝试放行。PG 恢复账号需能创建暂存库并将其改名为目标库。全局 Native Once 和 Recurring 控制分区的绝对 `stateRoot` 属于既有回执身份，目标机需在其本地存储保留同一规范路径。恢复前会核对该路径下的副本和关闭状态。
 
-发版在继续关闭准入时由后继 Worker 验证调度账本。放行前要求最近一次定时至少还有两分钟，已经超过窗口的发版保持关闭，进入原有回滚恢复流程。DSH 继续负责定时发生和持久化回执。长时间灾难停机后的周期补跑遵循 DSH 的原生语义。
+发版在继续关闭准入时由后继 Worker 验证调度账本。放行时要求最近一次定时至少还有两分钟，并检查后继 Worker 的调度证明仍然有效。已经超过窗口的发版保持关闭，进入原有回滚恢复流程。DSH 继续负责定时发生和持久化回执。长时间灾难停机后的周期补跑遵循 DSH 的原生语义。
 
 源机已退役但备份目录尚未发布时，用原目标文件和原目的地重试同一条备份命令。运维工具核对原操作回执后发布已加密的备份。
 

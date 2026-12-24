@@ -37,17 +37,21 @@ def durable_state(path):
     sync_directory(path.parent)
 
 
-def atomic_json(path, value, mode=0o600):
+def atomic_json(path, value, mode=0o600, *, before_publish=None):
     staging = path.parent / ('.' + path.name + '-' + uuid.uuid4().hex)
     with os.fdopen(os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode), 'w') as stream:
-        os.fchmod(stream.fileno(), mode)
-        json.dump(value, stream, sort_keys=True)
-        stream.write('\n')
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(staging, path)
+        try:
+            os.fchmod(stream.fileno(), mode)
+            json.dump(value, stream, sort_keys=True)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+            if before_publish is not None:
+                before_publish()
+            os.replace(staging, path)
+        finally:
+            staging.unlink(missing_ok=True)
     sync_directory(path.parent)
-
 
 def load(path):
     return json.loads(path.read_text())
@@ -98,6 +102,7 @@ class Installation:
                 require(directory == directory.resolve() and stat.S_ISDIR(current.st_mode)
                         and current.st_uid == os.geteuid() and not current.st_mode & 0o022,
                         'OPS_ROOT_ALIAS')
+            sync_directory(self.root)
             self.lock = os.open(self.state / 'operation.lock',
                                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
             self._validate_lock(self.lock)
@@ -243,8 +248,8 @@ class Installation:
     def point_at(self, digest, previous=None):
         atomic_json(self.active_path, {'current': digest, 'previous': previous}, 0o644)
 
-    def gate(self, state, release):
+    def gate(self, state, release, *, before_publish=None):
         atomic_json(self.admission, {
             'state': state, 'sourceSha': release['manifest']['sourceSha'],
             'manifestDigest': release['manifestDigest'],
-        }, 0o644)
+        }, 0o644, before_publish=before_publish)

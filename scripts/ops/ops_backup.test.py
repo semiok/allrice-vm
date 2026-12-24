@@ -1,6 +1,7 @@
 import os
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from types import SimpleNamespace
 import shutil
 import subprocess
 import tarfile
@@ -85,15 +86,85 @@ class RestoreTest(unittest.TestCase):
         with patch.object(ops, 'db_command', return_value=wake) as verified:
             with self.assertRaisesRegex(OpsError, 'OPS_SUCCESSOR_SCHEDULER_UNCONFIRMED'):
                 ops.verify_and_open(install, host, release, env, wake, owners, release_window=True)
-            verified.assert_called_once_with(install, release, env, 'wake-window')
+            verified.assert_called_once_with(install, release, env, 'wake-window', '5000')
         install.gate.assert_not_called()
         host.health.side_effect = lambda role, _env, _release: (owners[role][0], {
-            'bootId': owners[role][1], 'personVmRecovery': 'wake-ready',
+            'bootId': owners[role][1], 'personVmRecovery': 'wake-ready', 'wakeReadyForMs': 15000,
         })
         with patch.object(ops, 'db_command', return_value=wake) as verified:
             ops.verify_and_open(install, host, release, env, wake, owners)
             verified.assert_called_once_with(install, release, env, 'wake')
-        install.gate.assert_called_once_with('open', release)
+        self.assertEqual(install.gate.call_args.args, ('open', release))
+        install.gate.call_args.kwargs['before_publish']()
+
+    def test_stale_wake_proof_keeps_the_gate_closed_before_atomic_publication(self):
+        release = {'manifestDigest': 'candidate', 'manifest': {'sourceSha': 'same'}}
+        admission = self.root / 'admission.json'
+        install = SimpleNamespace(admission=admission)
+        install.gate = lambda *args, **kwargs: ops.Installation.gate(install, *args, **kwargs)
+        install.gate('closed', release)
+        host = Mock()
+        owners = {role: (role + '-process', role + '-boot') for role in ops.SERVICE_ROLES}
+        host.health.side_effect = lambda role, *_: (owners[role][0], {
+            'bootId': owners[role][1], 'personVmRecovery': 'wake-ready', 'wakeReadyForMs': 15000,
+        })
+        host.proof.side_effect = lambda role: owners[role][0]
+        wake = {'count': 1}
+        with patch.object(ops, 'db_command', return_value=wake), \
+             patch.object(ops.time, 'monotonic', side_effect=[1, 2, 3, 6]):
+            with self.assertRaisesRegex(OpsError, 'OPS_SCHEDULE_HANDOFF_PROOF_EXPIRED'):
+                ops.verify_and_open(install, host, release, {}, wake, owners, release_window=True)
+        self.assertEqual(ops.load(admission)['state'], 'closed')
+        self.assertEqual(list(self.root.iterdir()), [admission])
+
+    def test_restore_resume_checks_previously_published_disks_before_opening(self):
+        install, host = Mock(), Mock()
+        operation = str(uuid4())
+        install.state = self.root
+        install.admission = self.root / 'admission.json'
+        install.transaction_path = self.root / 'operation.json'
+        install.site = {'runtimeGid': os.getegid(), 'workerUid': os.geteuid(),
+                        'workerUser': 'isolated-fixture', 'scheduleRoot': '/schedules'}
+        journal = self.root / ('restore-' + operation)
+        journal.mkdir(mode=0o750)
+        (journal / 'rebind').mkdir(mode=0o700)
+        env = {'DATABASE_URL': 'postgres://fixture@127.0.0.1/allrice_test_ops_pr1'}
+        release = {'manifestDigest': 'candidate', 'installation': {'installationId': 'target'},
+                   'manifest': {'sourceSha': 'locked'}, 'layout': {}}
+        install.stage.return_value = release, env
+        install.release_dir.return_value = self.root / 'bundle'
+        active = {'current': 'candidate', 'previous': None}
+        install.active.return_value = active
+        ops.atomic_json(install.admission, {'state': 'closed', 'manifestDigest': 'candidate', 'sourceSha': 'locked'})
+        ops.atomic_json(journal / 'layout.json', {})
+        wake = {'count': 1}
+        authority = {'receipt': {'operationId': 'source', 'wake': wake}}
+        pending = {'operationId': operation, 'action': 'restore', 'candidate': 'candidate',
+                   'installationId': 'target', 'backupOperationId': 'source', 'handoff': authority,
+                   'databaseKeysDigest': ops.hashlib.sha256(b'{}').hexdigest(), 'dataRoots': {},
+                   'database': {k: v for k, v in pg_environment(env['DATABASE_URL']).items() if k != 'PGPASSWORD'},
+                   'phase': 'starting-restore'}
+        ops.atomic_json(install.transaction_path, pending)
+        options = SimpleNamespace(bundle='bundle', host_config='host', source='backup', disaster_authorization='grant')
+
+        def invoke(arguments, **_kwargs):
+            if arguments[-1] == '--protocol':
+                return b'allrice-restore-rebind-v2'
+            self.assertEqual(arguments[-1], '--verify-only')
+            self.assertEqual([call.args[0] for call in host.stop.call_args_list], ['web', 'worker'])
+            raise OpsError('OPS_RESTORE_VM_IDENTITY_UNCONFIRMED')
+
+        install.run.side_effect = invoke
+        with patch.object(ops, 'authorize_restore', return_value=authority), \
+             patch.object(ops, 'components', return_value={}), \
+             patch.object(ops, 'database_keys', return_value={}), \
+             patch.object(ops, 'verify_restored_copy'), \
+             patch.object(ops, 'db_command', return_value={'wake': wake}):
+            with self.assertRaisesRegex(OpsError, 'OPS_RESTORE_VM_IDENTITY_UNCONFIRMED'):
+                ops.run_restore(install, host, options, active)
+        self.assertEqual(ops.load(install.transaction_path), pending)
+        self.assertEqual(ops.load(install.admission)['state'], 'closed')
+        host.start.assert_not_called()
 
     @unittest.skipUnless(os.environ.get('ALLRICE_OPS_RESTORE_TEST_DATABASE_URL'), 'isolated PostgreSQL required')
     def test_committed_pg_import_is_published_once_after_interruption(self):

@@ -23,6 +23,7 @@ import {
   rebindRestoredDiskInventory,
   rebindRestoredReadonlyReference,
   recordRestoredDiskJournal,
+  type PersonVmResignRequest,
   type ReadOnlyVolume,
   type SavedWorkDisk,
 } from '@allrice/person-vm';
@@ -64,6 +65,7 @@ async function restore(
   operationId: string,
   journalRoot: string,
   layoutFile: string,
+  verifyOnly: boolean,
 ) {
   const release = await readInstalledRelease(installationRoot);
   const { configuration } = parseProductionHostConfiguration(
@@ -172,6 +174,7 @@ async function restore(
     {
       operationId,
       journalRoot,
+      verifyOnly,
       async prepareFormal({ vmId }, custody) {
         const disk = byId.get(vmId)!;
         await assertPhysicalStopped(vmId);
@@ -261,7 +264,7 @@ async function restore(
     const scope = { vmId, personId, organizationId };
     const candidate = replacement(evidence);
     const verify = verifier(evidence.original);
-    const result = await resign.apply({
+    const request: PersonVmResignRequest = {
       phase: 'stopped',
       transition: 'restore-rebind',
       operationId,
@@ -300,10 +303,16 @@ async function restore(
           });
         },
       },
-    });
+    };
+    const result = verifyOnly
+      ? await resign.prepare(request)
+      : await resign.apply(request);
     if (
-      result.status !== 'applied' &&
-      !isDeepStrictEqual(evidence.original, candidate)
+      ('stagePending' in result && result.stagePending) ||
+      !result.intent ||
+      (result.status !== 'applied' &&
+        (result.status !== 'original' ||
+          !isDeepStrictEqual(result.intent.original, result.intent.candidate)))
     )
       throw Error('OPS_RESTORE_REBIND_UNCONFIRMED');
     rebound++;
@@ -313,15 +322,18 @@ async function restore(
 }
 
 if (process.argv[2] === '--protocol') {
-  console.info('allrice-restore-rebind-v1');
+  console.info('allrice-restore-rebind-v2');
 } else {
   try {
+    if (process.argv.length > 6 || (process.argv[5] && process.argv[5] !== '--verify-only'))
+      throw Error('OPS_RESTORE_ARGUMENT_INVALID');
     console.info(
       JSON.stringify(
         await restore(
           UuidSchema.parse(process.argv.at(2)),
           process.argv[3]!,
           process.argv[4]!,
+          process.argv[5] === '--verify-only',
         ),
       ),
     );

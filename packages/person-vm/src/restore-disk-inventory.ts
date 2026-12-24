@@ -116,10 +116,11 @@ export async function rebindRestoredDiskInventory(
   restore: {
     operationId: string;
     journalRoot: string;
+    verifyOnly?: boolean;
     prepareFormal(disk: PersonDisk, plan: Plan): Promise<void>;
   },
 ) {
-  const { operationId, journalRoot } = restore;
+  const { operationId, journalRoot, verifyOnly } = restore;
   if ((await privatePersonVmDirectory(journalRoot)) !== journalRoot)
     throw invalid();
   const { runtime } = createPersonVmStorageProvider(configuration);
@@ -136,6 +137,7 @@ export async function rebindRestoredDiskInventory(
   };
   const journal = join(journalRoot, 'inventory.json');
   const previous = await readRestoredDiskJournal<Inventory>(journal);
+  if (verifyOnly && !previous) throw invalid();
   if (
     previous &&
     (previous.version !== 1 || !isDeepStrictEqual(previous.scope, scope))
@@ -255,7 +257,18 @@ export async function rebindRestoredDiskInventory(
     )
       throw invalid();
     const current = await readFile(path, 'utf8');
-    if (current !== before && current !== next) throw invalid();
+    if (current !== next && (verifyOnly || current !== before)) throw invalid();
+  }
+  if (verifyOnly) {
+    if ([...formal.values(), ...stockPlans.values()].some((plan) => !plan.rebound))
+      throw invalid();
+    if (ledgerRoot) {
+      if ((await readdir(ledgerRoot)).some((name) => name.startsWith('.stage-')))
+        throw invalid();
+      await new DiskPoolLedger(configuration.root).read(signal, true);
+    }
+    await assertStopped();
+    return { formal, runtime };
   }
   if (!previous) {
     for (const disk of disks)

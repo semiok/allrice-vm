@@ -28,6 +28,7 @@ import {
 } from './native-schedule-observation-ledger.ts';
 
 type WakeLane = 'account' | 'legacy';
+type LeaseTransaction = <T>(work: (tx: TransactionSql) => Promise<T>) => Promise<T>;
 
 /** Receipt provenance comes solely from the owning Worker. */
 export const accountScheduleWakeRef = 'account-schedule:';
@@ -643,7 +644,11 @@ async function readRetainedWake(
   if (!plan?.target_at) return null;
   if (plan.resume_result !== 'succeeded' || plan.state === 'unknown')
     throw new PersonVmError('RUNTIME_NOT_READY');
-  if (plan.revoked_at) return null;
+  if (plan.revoked_at) {
+    if (lane === 'account' && plan.reason === 'STALE_PLAN')
+      throw new PersonVmError('RUNTIME_NOT_READY');
+    return null;
+  }
   // A claim issued before the physical lease still owns the scheduler's
   // attempt. Let it settle or expire without racing the foreground resume.
   if (plan.state === 'claimed') throw new PersonVmError('LEASE_CONFLICT');
@@ -700,17 +705,26 @@ async function audit(
 /** Revocation invalidates the old plan as a unit. On the account lane only,
  * project a fresh authorization for still-current roots on the exact stopped
  * disk. Keep the original snapshots and invalidate audit as historical proof. */
-async function rescopeRevokedAccountWake(tx: TransactionSql) {
+async function rescopeRevokedAccountWake(
+  tx: TransactionSql,
+  owner?: { binding: PersonVmBinding; token: string },
+) {
+  const scope = owner
+    ? tx`vm.person_id=${owner.binding.personId} and vm.organization_id=${owner.binding.organizationId}
+      and vm.vm_id=${owner.binding.vmId} and vm.instance_id=${owner.binding.instanceId}
+      and vm.lease_epoch=${owner.binding.leaseEpoch}
+      and vm.lease_owner=${owner.token} and vm.lease_expires_at>clock_timestamp()`
+    : tx`vm.lease_owner is null and p.wake_at<=clock_timestamp()`;
   const [prior] = await tx<(PlanRow & { revoked_at: Date })[]>`
     select p.* from person_virtual_machines vm
     cross join lateral (${wakeReceipt(tx)}) receipt
     join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
     where vm.phase in ('stopped','cold') and vm.disk_retained and vm.native_created
-      and vm.egress_receipt is null and vm.lease_owner is null
+      and vm.egress_receipt is null and jsonb_array_length(vm.holds)=0
       and receipt.result='succeeded'
       and p.state='blocked' and p.reason='STALE_PLAN' and p.revoked_at is not null
-      and p.wake_at<=clock_timestamp() and ${matchesWakeLane(tx, 'account')}
-    order by p.wake_at,p.person_id limit 1 for update of p for share of vm skip locked`;
+      and ${scope} and ${matchesWakeLane(tx, 'account')}
+    order by p.wake_at,p.person_id limit 1 for update of p skip locked for share of vm skip locked`;
   if (!prior?.target_at || !prior.wake_at) return;
   const binding = planBinding(prior);
   const snapshots = await readNativeScheduleSnapshotReceipts(
@@ -784,7 +798,7 @@ async function rescopeRevokedAccountWake(tx: TransactionSql) {
   if (!Number.isFinite(target)) throw new PersonVmError('ACTIVITY_UNKNOWN');
   const lead = prior.target_at.getTime() - prior.wake_at.getTime();
   await tx`update person_vm_scheduled_wakes set receipt_ids=${ids}::uuid[],
-    target_at=${new Date(target)},wake_at=${new Date(target - lead)},attempts=0,
+    target_at=${new Date(target)},wake_at=${new Date(target - lead)},attempts=0,retry_at=null,
     state='waiting',reason=null,revoked_at=null,updated_at=clock_timestamp()
     where plan_id=${prior.plan_id}`;
   await audit(
@@ -1039,7 +1053,17 @@ export function createPostgresPersonVmScheduledWakeStore(
           await tx`set local lock_timeout = '500ms'`;
           await tx`set local statement_timeout = '2s'`;
           await assertDEntryCutoverAdmission(tx, 'account');
-          await rescopeRevokedAccountWake(tx);
+          try {
+            await tx.savepoint((scope) => rescopeRevokedAccountWake(scope));
+          } catch (error) {
+            // A concurrent authority update for one account leaves its plan
+            // intact and may not prevent the normal due claim below.
+            if (
+              !(error instanceof Error) || !('code' in error) ||
+              !['55P03', '57014', '40001', '40P01'].includes(String(error.code))
+            )
+              throw error;
+          }
         }
         const claimId = randomUUID();
         const [row] = await tx<
@@ -1137,18 +1161,32 @@ export function createPostgresPersonVmScheduledWakeStore(
       return !!row;
     },
 
-    readClaimStartup(claim: ScheduledWakeClaim) {
-      return sql.begin('isolation level repeatable read read only', (tx) =>
-        readClaimStartup(tx, claim, false, lane),
-      );
+    readClaimStartup(claim: ScheduledWakeClaim, transaction?: TransactionSql) {
+      const read = (tx: TransactionSql) => readClaimStartup(tx, claim, false, lane);
+      return transaction ? read(transaction) : sql.begin('isolation level repeatable read read only', read);
     },
 
     async readClaimRoster(claim: ScheduledWakeClaim) {
       return (await this.readClaimStartup(claim))?.roster ?? null;
     },
 
-    async readRetainedWake(binding: PersonVmBinding, signal: AbortSignal) {
+    async readRetainedWake(
+      binding: PersonVmBinding,
+      signal: AbortSignal,
+      ownerToken?: string,
+      withTransaction?: LeaseTransaction,
+    ) {
       signal.throwIfAborted();
+      if (lane === 'account' && ownerToken) {
+        if (!withTransaction) throw new PersonVmError('LEASE_LOST');
+        return withTransaction(async (tx) => {
+          await assertDEntryCutoverAdmission(tx, 'account', signal);
+          await rescopeRevokedAccountWake(tx, { binding, token: ownerToken });
+          const startup = await readRetainedWake(tx, binding, false, lane);
+          signal.throwIfAborted();
+          return startup;
+        });
+      }
       const startup = await sql.begin(
         'isolation level repeatable read read only',
         (tx) => readRetainedWake(tx, binding, false, lane),
@@ -1162,42 +1200,44 @@ export function createPostgresPersonVmScheduledWakeStore(
       digest: string,
       ownerToken: string,
       signal: AbortSignal,
+      withTransaction?: LeaseTransaction,
     ) {
-      return withOwnedPersonVmAuthorityTransaction(
-        sql,
-        'isolation level repeatable read',
-        signal,
-        async (tx, active) => {
-          const startup = await readRetainedWake(tx, binding, true, lane);
-          active.throwIfAborted();
-          if (startup?.digest !== digest)
-            throw new PersonVmError('AUTHORIZATION_DENIED');
-          const claimId = randomUUID();
-          const [row] = await tx<
-            (PlanRow & { previous_retry_at: Date | null })[]
-          >`
-            update person_vm_scheduled_wakes p
-            set state='claimed',claim_id=${claimId},
-              claim_until=clock_timestamp()+${PERSON_VM_WAKE_CLAIM_MS}::double precision * interval '1 millisecond',
-              retry_at=null,attempts=p.attempts+1,reason=null,updated_at=now()
-            from person_virtual_machines vm, person_vm_scheduled_wakes previous
-            where p.plan_id=${startup.planId} and p.state='waiting' and p.revoked_at is null
-              and previous.plan_id=p.plan_id
-              and vm.person_id=${binding.personId} and vm.organization_id=${binding.organizationId}
-              and vm.vm_id=${binding.vmId} and vm.instance_id=${binding.instanceId}
-              and vm.lease_epoch=${binding.leaseEpoch} and vm.phase in ('stopped','cold')
-              and vm.lease_owner=${ownerToken} and vm.lease_expires_at>clock_timestamp()
-              and vm.disk_retained and vm.native_created and vm.egress_receipt is null
-              and jsonb_array_length(vm.holds)=0
-            returning p.*, previous.retry_at as previous_retry_at`;
-          if (!row?.target_at) throw new PersonVmError('LEASE_LOST');
-          await audit(tx, row, claimId, 'claim', 'started');
-          return {
-            ...claimForBinding(row, binding, claimId),
-            retryAtBeforeClaim: row.previous_retry_at,
-          };
-        },
-      );
+      const claim = async (tx: TransactionSql, active: AbortSignal) => {
+        if (lane === 'account') await assertDEntryCutoverAdmission(tx, 'account', active);
+        const startup = await readRetainedWake(tx, binding, true, lane);
+        active.throwIfAborted();
+        if (startup?.digest !== digest)
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        const claimId = randomUUID();
+        const [row] = await tx<
+          (PlanRow & { previous_retry_at: Date | null })[]
+        >`
+          update person_vm_scheduled_wakes p
+          set state='claimed',claim_id=${claimId},
+            claim_until=clock_timestamp()+${PERSON_VM_WAKE_CLAIM_MS}::double precision * interval '1 millisecond',
+            retry_at=null,attempts=p.attempts+1,reason=null,updated_at=now()
+          from person_virtual_machines vm, person_vm_scheduled_wakes previous
+          where p.plan_id=${startup.planId} and p.state='waiting' and p.revoked_at is null
+            and previous.plan_id=p.plan_id
+            and vm.person_id=${binding.personId} and vm.organization_id=${binding.organizationId}
+            and vm.vm_id=${binding.vmId} and vm.instance_id=${binding.instanceId}
+            and vm.lease_epoch=${binding.leaseEpoch} and vm.phase in ('stopped','cold')
+            and vm.lease_owner=${ownerToken} and vm.lease_expires_at>clock_timestamp()
+            and vm.disk_retained and vm.native_created and vm.egress_receipt is null
+            and jsonb_array_length(vm.holds)=0
+          returning p.*, previous.retry_at as previous_retry_at`;
+        if (!row?.target_at) throw new PersonVmError('LEASE_LOST');
+        await audit(tx, row, claimId, 'claim', 'started');
+        return {
+          ...claimForBinding(row, binding, claimId),
+          retryAtBeforeClaim: row.previous_retry_at,
+        };
+      };
+      if (lane === 'account') {
+        if (!withTransaction) throw new PersonVmError('LEASE_LOST');
+        return withTransaction((tx) => claim(tx, signal));
+      }
+      return withOwnedPersonVmAuthorityTransaction(sql, 'isolation level repeatable read', signal, claim);
     },
 
     /** Order native dispatch and running publication against commits that
@@ -1303,8 +1343,8 @@ export function createPostgresPersonVmScheduledWakeStore(
       );
     },
 
-    releaseUnusedClaim(claim: ScheduledWakeClaim): Promise<boolean> {
-      return sql.begin(async (tx) => {
+    releaseUnusedClaim(claim: ScheduledWakeClaim, transaction?: TransactionSql): Promise<boolean> {
+      const release = async (tx: TransactionSql) => {
         const stopped = await stoppedWakeExists(tx, claim);
         const [row] = await tx<
           (PlanRow & { reason: string })[]
@@ -1330,14 +1370,16 @@ export function createPostgresPersonVmScheduledWakeStore(
           row.reason,
         );
         return true;
-      });
+      };
+      return transaction ? release(transaction) : sql.begin(release);
     },
 
     settle(
       claim: ScheduledWakeClaim,
       result: ScheduledWakeOutcome,
+      transaction?: TransactionSql,
     ): Promise<boolean> {
-      return sql.begin(async (tx) => {
+      const settle = async (tx: TransactionSql) => {
         let outcome = result;
         if (
           (outcome.state === 'waiting' ||
@@ -1376,7 +1418,8 @@ export function createPostgresPersonVmScheduledWakeStore(
           row.reason,
         );
         return true;
-      });
+      };
+      return transaction ? settle(transaction) : sql.begin(settle);
     },
   };
 }

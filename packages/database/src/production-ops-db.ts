@@ -118,7 +118,8 @@ async function run(command: string, args: string[]) {
       return createPostgresPersonVmScheduledWakeStore(db).readUpgradeHandoff(
         AbortSignal.timeout(5_000),
         command === 'wake-window'
-          ? PERSON_VM_RELEASE_WAKE_RESERVE_MS
+          ? PERSON_VM_RELEASE_WAKE_RESERVE_MS +
+            z.coerce.number().int().min(0).max(15_000).parse(args[0] ?? '0')
           : undefined,
       );
     default:

@@ -514,6 +514,7 @@ function refreshDshRuntimeInventory() {
 const httpAborter = new AbortController();
 const storageRoot = process.env.ALLRICE_STORAGE_ROOT ?? '.local/storage';
 let personVmRecovery: () => string = () => 'pending';
+let personVmWakeReadyForMs = () => 0;
 let localMaintenanceReady = false;
 const personVmHost = startCurrentDEntryPersonVmHost(
   httpAborter.signal,
@@ -541,6 +542,7 @@ const personVmHost = startCurrentDEntryPersonVmHost(
 ).then(
   (host) => {
     personVmRecovery = () => host.recoveryState();
+    personVmWakeReadyForMs = () => host.wakeReadyForMs();
     return { state: 'installed' as const, host };
   },
   (error: unknown) => {
@@ -756,6 +758,7 @@ const server = createServer(async (request, response) => {
               personVmRecovery: {
                 pid: process.pid,
                 state: personVmRecovery(),
+                wakeReadyForMs: personVmWakeReadyForMs(),
                 maintenanceReady: localMaintenanceReady,
                 upgradeQuiescing: upgradeQuiescing(),
               },

@@ -2212,18 +2212,23 @@ it.skipIf(
       prepareFormal: prepare,
     };
     async function assertOfflineAfterTest() {
-    try {
-      for (const disk of files) {
-        await target.verifyOffline(disk, AbortSignal.timeout(10_000));
-        await source.verifyOffline(disk, AbortSignal.timeout(10_000));
+      try {
+        for (const disk of files) {
+          await target.verifyOffline(disk, AbortSignal.timeout(10_000));
+          await source.verifyOffline(disk, AbortSignal.timeout(10_000));
+        }
+      } catch (cause) {
+        roots.splice(roots.indexOf(f.root), 1);
+        throw Error('Isolated APFS restore cleanup unconfirmed: ' + f.root, {
+          cause,
+        });
       }
-    } catch (cause) {
-      roots.splice(roots.indexOf(f.root), 1);
-      throw Error('Isolated APFS restore cleanup unconfirmed: ' + f.root, {
-        cause,
+    }
+    const verify = () =>
+      rebindRestoredDiskInventory(options, files, signal, assertStopped, {
+        ...restore,
+        verifyOnly: true,
       });
-    }
-    }
     try {
       faults.afterRename = (_from, to) => {
         if (to === target.poolFiles(files[0]!).manifest) {
@@ -2240,6 +2245,7 @@ it.skipIf(
           restore,
         ),
       ).rejects.toThrow('between outer identity publications');
+      await expect(verify()).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
       expect(prepare).toHaveBeenCalledTimes(2);
       const resumed = await rebindRestoredDiskInventory(
         options,
@@ -2248,6 +2254,7 @@ it.skipIf(
         assertStopped,
         restore,
       );
+      await verify();
       expect(prepare).toHaveBeenCalledTimes(2);
       for (const disk of files) {
         expect(await target.inspect(disk.vmId, signal)).toMatchObject({
@@ -2259,6 +2266,15 @@ it.skipIf(
         expect(
           JSON.parse(await readFile(target.poolFiles(disk).manifest, 'utf8')),
         ).toMatchObject(proof.imageReceipt);
+      }
+      const { image } = target.poolFiles(files[0]!);
+      const original = image + '.original';
+      await rename(image, original);
+      try {
+        await copyFile(original, image);
+        await expect(verify()).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+      } finally {
+        await rename(original, image);
       }
     } finally {
       faults.afterRename = undefined;

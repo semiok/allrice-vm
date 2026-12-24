@@ -71,6 +71,7 @@ async function host(options: { detail?: string; arrivals?: number } = {}) {
     process,
     makeHealthResponse,
     personVmRecovery: () => 'wake-ready',
+    personVmWakeReadyForMs: () => 15_000,
     upgradeQuiescing: vi.fn(() => false),
     personVmDeleteHttp: { handle: async () => false },
     dEntryProfile: { handle: async () => false },

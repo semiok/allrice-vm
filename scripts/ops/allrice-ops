@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+import time
 import uuid
 
 sys.dont_write_bytecode = True
@@ -60,21 +61,35 @@ def assert_same_storage(install, active, active_env, candidate, candidate_env):
 
 
 def verify_and_open(install, host, release, env, expected_wake, owners, *, release_window=False):
+    has_wake = bool(expected_wake and expected_wake['count'])
+    deadline = float('inf')
     if expected_wake is not None:
-        received = db_command(install, release, env, 'wake-window' if release_window else 'wake')
+        if release_window and has_wake:
+            publication_ms = 5000
+            deadline = time.monotonic() + publication_ms / 1000
+            received = db_command(install, release, env, 'wake-window', str(publication_ms))
+        else:
+            received = db_command(install, release, env, 'wake-window' if release_window else 'wake')
         require(received == expected_wake, 'OPS_SCHEDULE_HANDOFF_CHANGED')
     for role in reversed(SERVICE_ROLES):
+        probe_started = time.monotonic()
         proof, identity = host.health(role, env, release)
         require((proof, identity['bootId']) == owners[role], 'OPS_SUCCESSOR_OWNER_CHANGED')
         if role == 'worker':
-            require(identity['personVmRecovery'] in ('host-ready', 'wake-ready') and
-                    (not expected_wake or not expected_wake['count'] or
-                     identity['personVmRecovery'] == 'wake-ready'),
+            require(identity['personVmRecovery'] in ('host-ready', 'wake-ready'),
                     'OPS_SUCCESSOR_SCHEDULER_UNCONFIRMED')
+            if has_wake:
+                remaining = identity.get('wakeReadyForMs')
+                require(identity['personVmRecovery'] == 'wake-ready' and type(remaining) is int
+                        and 0 < remaining <= 15_000, 'OPS_SUCCESSOR_SCHEDULER_UNCONFIRMED')
+                deadline = min(deadline, probe_started + remaining / 1000)
     require(all(host.proof(role) == owners[role][0] for role in SERVICE_ROLES),
             'OPS_SUCCESSOR_OWNER_CHANGED')
-    install.gate('open', release)
 
+    def still_current():
+        require(time.monotonic() < deadline, 'OPS_SCHEDULE_HANDOFF_PROOF_EXPIRED')
+
+    install.gate('open', release, before_publish=still_current if has_wake else None)
 
 def start(install, host, release, env, previous, expected_wake=None, *, release_window=False):
     digest = release['manifestDigest']
@@ -144,7 +159,7 @@ def physical_drain(install, host, release, env, result):
             install.gate('open', release)
             finish(install, result, 'drain-declined')
         raise
-    host.stop_web()
+    host.stop('web')
     host.verify_runtime_gone()
     host.verify_storage_offline(release)
     quiet = db_command(install, release, env, 'quiet')
@@ -204,7 +219,7 @@ def recover_rollback(install, host, pending, active, requested):
 
         host.drain(install.release_dir(active['current']), candidate_env, candidate,
                    maintenance_token(install), record_recovery_claim)
-    host.stop_web()
+    host.stop('web')
     host.verify_runtime_gone()
     host.verify_storage_offline(release)
     quiet = db_command(install, release, env, 'quiet')
@@ -282,6 +297,16 @@ def doctor(install):
     ) else 4
 
 
+def restore_gate(install, candidate, active):
+    digest = candidate['manifestDigest']
+    require(active == {'current': digest, 'previous': None}, 'OPS_RESTORE_RELEASE_CHANGED')
+    gate = load(operator_file(install.admission))
+    require(gate['sourceSha'] == candidate['manifest']['sourceSha']
+            and gate['manifestDigest'] == digest and gate['state'] in ('open', 'closed'),
+            'OPS_RESTORE_ADMISSION_CHANGED')
+    return gate['state']
+
+
 def resume_restored_services(install, host, candidate, env, wake):
     digest = candidate['manifestDigest']
     active = install.active()
@@ -290,20 +315,15 @@ def resume_restored_services(install, host, candidate, env, wake):
         host.verify_storage_offline(candidate)
         install.gate('closed', candidate)
         install.point_at(digest)
-    else:
-        require(active == {'current': digest, 'previous': None}, 'OPS_RESTORE_RELEASE_CHANGED')
-    gate = load(operator_file(install.admission))
-    require(gate['sourceSha'] == candidate['manifest']['sourceSha']
-            and gate['manifestDigest'] == digest and gate['state'] in ('open', 'closed'),
-            'OPS_RESTORE_ADMISSION_CHANGED')
+    gate = restore_gate(install, candidate, install.active())
     owners = {}
     for role in SERVICE_ROLES:
         if host.proof(role) is None:
             host.start(role)
         proof, identity = host.await_healthy(role, env, candidate, wake_ready=bool(
-            role == 'worker' and gate['state'] == 'closed' and wake['count']))
+            role == 'worker' and gate == 'closed' and wake['count']))
         owners[role] = (proof, identity['bootId'])
-    if gate['state'] == 'closed':
+    if gate == 'closed':
         verify_and_open(install, host, candidate, env, wake, owners)
 
 
@@ -320,7 +340,7 @@ def run_restore(install, host, options, active):
     bundle = install.release_dir(candidate['manifestDigest'])
     protocol = install.run([bundle / 'native/node/bin/node',
         bundle / 'apps/worker/dist/person-vm/restore-installation.js', '--protocol'])
-    require(protocol.strip() == b'allrice-restore-rebind-v1', 'OPS_RESTORE_EXECUTOR_INCOMPATIBLE')
+    require(protocol.strip() == b'allrice-restore-rebind-v2', 'OPS_RESTORE_EXECUTOR_INCOMPATIBLE')
     source = authority['receipt']
     result = {
         'operationId': pending['operationId'] if pending else str(uuid.uuid4()),
@@ -355,31 +375,45 @@ def run_restore(install, host, options, active):
         host.verify_runtime_gone()
         restore_copy(install, options.source, env, candidate, authority, result['operationId'], journal)
         atomic_json(install.transaction_path, {**result, 'phase': 'restored-offline'})
-    is_open = active is not None and load(operator_file(install.admission))['state'] == 'open'
+    is_open = active is not None and restore_gate(install, candidate, active) == 'open'
     verify_restored_copy(install, env, candidate, authority, result['operationId'], journal,
                          admission_open=is_open)
     if not is_open:
-        db_command(install, candidate, env, 'restored-schedules', install.site['scheduleRoot'])
-    if phase != 'starting-restore':
+        verify_only = phase == 'starting-restore'
+        if verify_only and active is not None:
+            # A restore interrupted after staging services still has a closed
+            # gate. Join them before reopening the restored disks read-only.
+            for role in reversed(SERVICE_ROLES):
+                host.stop(role)
         host.verify_runtime_gone()
+        db_command(install, candidate, env, 'restored-schedules', install.site['scheduleRoot'])
         rebind = journal / 'rebind'
-        rebind.mkdir(mode=0o700, exist_ok=True)
+        if not verify_only:
+            rebind.mkdir(mode=0o700, exist_ok=True)
         custody = rebind.lstat()
         require(stat.S_ISDIR(custody.st_mode) and custody.st_uid in (os.geteuid(), install.site['workerUid'])
                 and not custody.st_mode & 0o077, 'OPS_RESTORE_REBIND_JOURNAL_INVALID')
-        os.chown(rebind, install.site['workerUid'], install.site['runtimeGid'])
         layout = journal / 'layout.json'
-        atomic_json(layout, authority.get('layout', candidate['layout']), 0o640)
-        os.chown(layout, -1, install.site['runtimeGid'])
-        sync_directory(journal)
+        expected_layout = authority.get('layout', candidate['layout'])
+        if verify_only:
+            require(custody.st_uid == install.site['workerUid']
+                    and load(operator_file(layout)) == expected_layout,
+                    'OPS_RESTORE_REBIND_JOURNAL_INVALID')
+        else:
+            os.chown(rebind, install.site['workerUid'], install.site['runtimeGid'])
+            atomic_json(layout, expected_layout, 0o640)
+            os.chown(layout, -1, install.site['runtimeGid'])
+            sync_directory(journal)
         install.run(['/usr/bin/sudo', '-n', '-u', install.site['workerUser'], '--',
                      '/usr/bin/python3', bundle / 'scripts/ops/exec-with-environment.py',
                      bundle / 'native/node/bin/node', bundle / 'apps/worker/dist/person-vm/restore-installation.js',
-                     result['operationId'], rebind, layout], stdin=json.dumps(env).encode(),
+                     result['operationId'], rebind, layout, *(['--verify-only'] if verify_only else [])],
+                    stdin=json.dumps(env).encode(),
                     capture=False, limit=86400)
         quiet = db_command(install, candidate, env, 'quiet')
         require(quiet['wake'] == source['wake'], 'OPS_RESTORE_SCHEDULE_HANDOFF_CHANGED')
-        atomic_json(install.transaction_path, {**result, 'phase': 'starting-restore'})
+        if not verify_only:
+            atomic_json(install.transaction_path, {**result, 'phase': 'starting-restore'})
     resume_restored_services(install, host, candidate, env, source['wake'])
     finish(install, result, 'complete')
     print(json.dumps(result, sort_keys=True))

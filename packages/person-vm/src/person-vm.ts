@@ -189,7 +189,7 @@ type PrepareUpgradeWake = (
 type ScheduledStart = Readonly<{
   purpose: 'scheduled-wake';
   requestId: string;
-  readStartup(signal: AbortSignal): Promise<PersonVmWakeStartup>;
+  readStartup(signal: AbortSignal, transaction?: TransactionSql): Promise<PersonVmWakeStartup>;
   withCurrentAuthority<T>(
     rosterDigest: string,
     signal: AbortSignal,
@@ -201,7 +201,7 @@ type RetainedWakeClaim = Pick<
   ScheduledStart,
   'readStartup' | 'withCurrentAuthority'
 > & {
-  finish(result: 'ready' | 'not-started' | 'unknown'): Promise<void>;
+  finish(result: 'ready' | 'not-started' | 'unknown', transaction?: TransactionSql): Promise<void>;
 };
 
 function sameWebEmployee(
@@ -319,12 +319,15 @@ export class PersonVmService
         read(
           binding: PersonVmBinding,
           signal: AbortSignal,
+          ownerToken: string,
+          withTransaction?: VmLease['withTransaction'],
         ): Promise<PersonVmWakeStartup | null>;
         claim(
           binding: PersonVmBinding,
           digest: string,
           ownerToken: string,
           signal: AbortSignal,
+          withTransaction?: VmLease['withTransaction'],
         ): Promise<RetainedWakeClaim>;
       };
       withLaunchProfile?<T>(
@@ -1550,14 +1553,18 @@ export class PersonVmService
     signal: AbortSignal,
   ) {
     UuidSchema.parse(requestId);
+    let started: PersonVmBinding | undefined;
+    let expected: PersonVmWakeStartup | undefined;
     const intent: ScheduledStart = {
       purpose: 'scheduled-wake',
       requestId,
-      readStartup: authority.readStartup,
+      async readStartup(active, transaction) {
+        const current = await authority.readStartup(active, transaction);
+        expected ??= current;
+        return current;
+      },
       withCurrentAuthority: authority.withCurrentAuthority,
     };
-    let started: PersonVmBinding | undefined;
-    let expected: PersonVmWakeStartup | undefined;
     const run = () =>
       this.options.store.withLease(
         previous.personId,
@@ -1576,8 +1583,6 @@ export class PersonVmService
           )
             throw new PersonVmError('LEASE_LOST');
           await lease.assertAdmissionOpen(true);
-          if (this.options.runtime?.afterAccountPhysicalStart)
-            expected = await authority.readStartup(active);
           const work = (current: AbortSignal) =>
             this.inLeaseFrame(intent, row.personId, lease, async () => {
               const result = await this.startOwned(intent, lease, current);
@@ -1746,7 +1751,12 @@ export class PersonVmService
       (!this.options.nativeWeb || !this.options.runtime.assertScheduledReady)
     )
       throw new PersonVmError('RUNTIME_NOT_READY');
-    const scheduledStartup = await scheduled?.readStartup(signal);
+    const withAccountWakeTransaction = this.options.runtime.afterAccountPhysicalStart
+      ? lease.withTransaction
+      : undefined;
+    const scheduledStartup = scheduled && (withAccountWakeTransaction
+      ? await withAccountWakeTransaction((tx) => scheduled.readStartup(signal, tx))
+      : await scheduled.readStartup(signal));
     const roster = scheduledStartup
       ? checkedWebRoster(scheduledStartup.roster)
       : await this.webRoster(context!, signal, lease, { target });
@@ -1887,7 +1897,7 @@ export class PersonVmService
         : undefined;
     const retainedStartup =
       retained && previousBinding
-        ? await retained.read(previousBinding, signal)
+        ? await retained.read(previousBinding, signal, lease.ownerToken!, withAccountWakeTransaction)
         : undefined;
     const wake = scheduledStartup ?? retainedStartup ?? undefined;
     const accountWake = wake?.accountSchedules !== undefined;
@@ -1933,6 +1943,7 @@ export class PersonVmService
             retainedStartup.digest,
             lease.ownerToken!,
             signal,
+            withAccountWakeTransaction,
           )
         : undefined;
     async function withWakeAuthority<T>(
@@ -2230,9 +2241,10 @@ export class PersonVmService
         await lease.assertAdmissionOpen(true);
         await this.options.egress!.assertActive(receipt, active);
         if (wake) {
-          const current = scheduled
-            ? await scheduled.readStartup(active)
-            : await retainedClaim!.readStartup(active);
+          const source = scheduled ?? retainedClaim!;
+          const current = accountWake && withAccountWakeTransaction
+            ? await withAccountWakeTransaction((tx) => source.readStartup(active, tx))
+            : await source.readStartup(active);
           if (current?.digest !== wake.digest)
             throw new PersonVmError('AUTHORIZATION_DENIED');
         }
@@ -2410,7 +2422,9 @@ export class PersonVmService
         cleanupErrors: unknown[] = [],
       ) => {
         try {
-          await retainedClaim?.finish(result);
+          if (retainedClaim && accountWake && withAccountWakeTransaction)
+            await withAccountWakeTransaction((tx) => retainedClaim.finish(result, tx));
+          else await retainedClaim?.finish(result);
         } catch (settlementError) {
           cleanupErrors.push(settlementError);
         }
