@@ -5823,10 +5823,61 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             const release = Promise.withResolvers<void>();
             const selectUrl = origin + '/api/v1/d-entry/account/select';
+            const resumeCatalog = Promise.withResolvers<void>();
+            const held: NonNullable<typeof warmDraftCatalog> = {
+              resume: resumeCatalog.promise,
+              frames: new Set(),
+            };
+            warmDraftCatalog = held;
+            const readbacks: string[] = [];
             const delayCreation = async (route: Route) => {
-              if (route.request().postDataJSON().operationId)
-                await release.promise;
-              await route.fallback();
+              const { operationId, draft, selection } = route
+                .request()
+                .postDataJSON();
+              if (!operationId) {
+                if (draft && selection.threadId)
+                  readbacks.push(selection.threadId);
+                return route.fallback();
+              }
+              await release.promise;
+              const response = await route.fetch();
+              const receipt = accountSelectReceiptSchema.parse(
+                await response.json(),
+              );
+              if (!receipt.nativeDraft)
+                throw Error('Missing native catalog in creation receipt');
+              // This employee had no workspace members before the first draft.
+              held.staleWorkspace = {
+                type: 'upsert',
+                workspace: { ...receipt.nativeDraft.workspace, sessionIds: [] },
+              };
+              // Send a newer authorized directory while the creation receipt
+              // is still in flight. The real Guest catalog stays suspended.
+              const title = '市场会话准备期间的目录刷新';
+              const source = directory.workspace.sessions[0]!;
+              source.title = title;
+              const admitted = page.waitForFunction(
+                ({ threadId, title }) => {
+                  const published =
+                    window.__ALLRICE_ACCOUNT_WORKBENCH__?.getDirectory();
+                  return (
+                    published?.roots.some(
+                      ({ target }) => target.threadId === threadId,
+                    ) &&
+                    published.workspace.sessions.some(
+                      (row) => row.title === title,
+                    )
+                  );
+                },
+                { threadId: receipt.threadId, title },
+              );
+              void admitted.catch(() => {});
+              directory.revision++;
+              await publishFixtureDirectory!(
+                browserDirectory(receipt.threadId),
+              );
+              await admitted;
+              await route.fulfill({ response });
             };
             await page.route(selectUrl, delayCreation);
             try {
@@ -5847,6 +5898,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(await sessionRow(root.threadId).count()).toBe(0);
               const input = editor(root);
               await input.waitFor();
+              expect(readbacks).toEqual([root.threadId]);
+              expect(held.frames).toContain(
+                'pre-selection workspace projection',
+              );
+              expect(await input.isEditable()).toBe(true);
+              await expect
+                .poll(() =>
+                  input.evaluate((node) => node === document.activeElement),
+                )
+                .toBe(true);
+              warmDraftCatalog = undefined;
+              resumeCatalog.resolve();
               await input.press('@');
               await input.pressSequentially('品牌');
               const candidate = page
@@ -5863,6 +5926,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ).toEqual([]);
             } finally {
               release.resolve();
+              warmDraftCatalog = undefined;
+              resumeCatalog.resolve();
               await page.unroute(selectUrl, delayCreation);
             }
             return;

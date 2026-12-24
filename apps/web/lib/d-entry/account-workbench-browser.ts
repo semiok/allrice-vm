@@ -3783,6 +3783,9 @@ export function createAccountWorkbenchBrowser(
         },
       );
       active.throwIfAborted();
+      // Exact-root readback confirms authority but does not recreate the Guest
+      // session or repeat the native catalog from its creation receipt.
+      const createdNativeDraft = receipt.nativeDraft;
       if (receipt.directory.revision < directoryRevision) {
         // A newer catalog might omit an intervening withdrawal. Ask the Host
         // to confirm this exact root again without repeating session creation.
@@ -3834,12 +3837,15 @@ export function createAccountWorkbenchBrowser(
         }
       }
       hostRoot = current;
-      if (receipt.nativeDraft && createId) {
-        const liveCatalog = options.readNativeDraftCatalog?.(
-          receipt.nativeDraft,
-        );
+      const nativeDraft = receipt.nativeDraft ?? createdNativeDraft;
+      if (
+        nativeDraft &&
+        createId &&
+        awaitingFirstPrompt(current.target.threadId)
+      ) {
+        const liveCatalog = options.readNativeDraftCatalog?.(nativeDraft);
         if (liveCatalog)
-          publishNativeDraft?.(current, receipt.nativeDraft, liveCatalog);
+          publishNativeDraft?.(current, nativeDraft, liveCatalog);
       }
       if (options.draft) staleRenewedDraft = false;
       selectTiming.watchEditable(
@@ -7057,8 +7063,21 @@ export function createAccountWorkbenchBrowser(
             )
               return;
             const header = event.data.slice(0, 128);
-            if (publishedDraft?.root !== hostRoot || hostRoot?.signal.aborted)
-              publishedDraft = undefined;
+            if (publishedDraft) {
+              const publishedRoot = publishedDraft.root;
+              if (
+                !hostRoot ||
+                hostRoot.signal.aborted ||
+                publishedRoot.signal.aborted ||
+                (hostRoot !== publishedRoot &&
+                  !sameAccountWorkbenchRoot(
+                    publishedRoot.target,
+                    hostRoot.target,
+                  ))
+              )
+                publishedDraft = undefined;
+              else publishedDraft.root = hostRoot;
+            }
             const reconcileWorkspace = publishedDraft?.streams.some((stream) =>
               header.includes(stream),
             );

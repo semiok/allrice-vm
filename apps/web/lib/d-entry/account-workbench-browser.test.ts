@@ -1904,6 +1904,155 @@ describe('account workbench browser focus', () => {
     },
   );
 
+  it.each([
+    {
+      outcome: 'exact readback still awaits the first prompt',
+      readback: true,
+      awaitingFirstPrompt: true,
+    },
+    {
+      outcome: 'exact readback confirms the first prompt',
+      readback: true,
+      awaitingFirstPrompt: false,
+    },
+    {
+      outcome: 'a task update confirms the prompt before creation finishes',
+      readback: false,
+      awaitingFirstPrompt: false,
+    },
+  ])(
+    'reconciles the native draft when $outcome',
+    async ({ readback, awaitingFirstPrompt }) => {
+      const f = fixture();
+      const socket = f.socket();
+      const original = fetch;
+      const select = vi.fn();
+      const {
+        workspaceId,
+        employeeInstanceId,
+        nativeWorkspaceId,
+        nativeSessionId,
+      } = f.next;
+      const nativeDraft = {
+        session: {
+          sessionId: nativeSessionId,
+          updatedAt: 0,
+          agentAvailable: true,
+          blank: true,
+          running: false,
+        },
+        workspace: {
+          workspaceId: nativeWorkspaceId,
+          path: '/work',
+          title: 'Workspace',
+          createdAt: '2026-12-04T00:00:00Z',
+          updatedAt: '2026-12-04T00:00:00Z',
+        },
+      };
+      let confirmed: AccountBootstrap['directory'] | undefined;
+      vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+        if (!url.endsWith('/select')) return original(url, init);
+        const request = JSON.parse(String(init.body));
+        select(request);
+        if (!request.operationId) {
+          assert(confirmed);
+          return Promise.resolve(
+            Response.json({
+              threadId: request.selection.threadId,
+              directory: confirmed,
+            }),
+          );
+        }
+        const threadId: string = request.operationId;
+        const directory = {
+          ...f.initialProjection,
+          revision: 2,
+          roots: [
+            ...f.initialProjection.roots.filter((root) => root !== f.next),
+            { ...f.next, threadId },
+          ],
+          workspace: {
+            ...f.initialProjection.workspace,
+            sessions: [
+              f.initialProjection.workspace.sessions[0]!,
+              {
+                ...f.initialProjection.workspace.sessions[1]!,
+                id: threadId,
+                awaitingFirstPrompt: true as const,
+              },
+            ],
+          },
+        };
+        const confirmedWorkspace = {
+          ...directory.workspace,
+          sessions: directory.workspace.sessions.map((row) =>
+            row.id === threadId && !awaitingFirstPrompt
+              ? { ...row, awaitingFirstPrompt: undefined }
+              : row,
+          ),
+        };
+        if (readback) {
+          f.publishMux(socket, f.connectionId, { ...directory, revision: 3 });
+          confirmed = {
+            ...directory,
+            revision: 4,
+            workspace: confirmedWorkspace,
+          };
+        } else {
+          f.publishMux(socket, f.connectionId, {
+            ...directory,
+            workspace: confirmedWorkspace,
+            taskStatusFor: [nativeSessionId],
+          });
+        }
+        return Promise.resolve(
+          Response.json({ threadId, directory, nativeDraft }),
+        );
+      });
+      const readNativeDraftCatalog = vi.fn(() => ({
+        workspace: undefined,
+        hasSession: false,
+      }));
+      const navigation = new AbortController();
+      try {
+        const threadId = await f.workbench.openThread(
+          { workspaceId, employeeInstanceId },
+          {
+            create: true,
+            draft: true,
+            signal: navigation.signal,
+            readNativeDraftCatalog,
+          },
+        );
+        expect(select).toHaveBeenCalledTimes(readback ? 2 : 1);
+        expect(select.mock.calls[0]?.[0]).toMatchObject({
+          operationId: threadId,
+          draft: true,
+        });
+        if (readback) {
+          expect(select.mock.calls[1]?.[0]).not.toHaveProperty('operationId');
+          expect(select.mock.calls[1]?.[0]).toMatchObject({
+            selection: { workspaceId, employeeInstanceId, threadId },
+          });
+        }
+        expect(
+          f.workbench
+            .getDirectory()
+            ?.workspace.sessions.find(({ id }) => id === threadId)
+            ?.awaitingFirstPrompt === true,
+        ).toBe(awaitingFirstPrompt);
+        if (awaitingFirstPrompt)
+          expect(readNativeDraftCatalog).toHaveBeenCalledExactlyOnceWith(
+            nativeDraft,
+          );
+        else expect(readNativeDraftCatalog).not.toHaveBeenCalled();
+      } finally {
+        navigation.abort();
+        f.cancel();
+      }
+    },
+  );
+
   it('never writes native identifiers or a withdrawn selection into browser history', async () => {
     const { first, next, pending, workbench, publishDirectory } = fixture();
     const focused = workbench.onSelectionCommitted!(next, false);
