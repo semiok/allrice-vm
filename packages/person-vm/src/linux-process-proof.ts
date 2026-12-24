@@ -78,7 +78,9 @@ export async function readLinuxProcesses(
       const privilegedStorage =
         !options.allUsers &&
         uid === self &&
-        uids.slice(1).every((id) => id === 0) &&
+        // sudo may temporarily restore the caller's effective UID while
+        // keeping its saved root UID and protected procfs entries.
+        uids.slice(1).some((id) => id === 0) &&
         self !== 0 &&
         isStorageSudo(argv);
       const environment =

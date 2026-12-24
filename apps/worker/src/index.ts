@@ -332,6 +332,10 @@ const stopPressureLog = startExecutionPressureLog(
   capacity,
   startup.bootId,
 );
+// A closed-gate probe does not acknowledge writer or scheduler admission.
+let admittedOnReadyProbe = false;
+const workerAdmissionReady = () =>
+  admittedOnReadyProbe && workerAdmissionOpen();
 const readiness = createWorkerDatabaseReadiness(
   async (signal) => {
     try {
@@ -347,11 +351,14 @@ const readiness = createWorkerDatabaseReadiness(
     signal.throwIfAborted();
     const previouslyAdmitted = workerAdmissionOpen();
     await journalAdmission.activate();
-    if (workerAdmissionOpen()) {
+    const admitted = workerAdmissionOpen();
+    if (admitted) {
       if (!previouslyAdmitted) refreshDshRuntimeInventory();
       for (const control of nativeScheduleControls)
         if (control.enabled) await control.admissionOpen(signal);
     }
+    signal.throwIfAborted();
+    admittedOnReadyProbe = admitted;
   },
   () => queueTicks.request(),
 );
@@ -713,6 +720,8 @@ const server = createServer(async (request, response) => {
   }
 
   if (request.url === '/health/ready') {
+    if (productionAdmissionOpen() && !workerAdmissionReady() && !stopping)
+      void readiness.refresh(true);
     await respondWorkerReadiness(
       response,
       async () => {
@@ -754,9 +763,12 @@ const server = createServer(async (request, response) => {
             nativeRecurringControl.enabled &&
             nativeRecurringStatus.state === 'closed' &&
             (!maintenance || maintenance.state === 'open');
+          const admitted = workerAdmissionReady();
+          const admissionPending = productionAdmissionOpen() && !admitted;
           const ready =
             !stopping &&
             readiness.ready &&
+            !admissionPending &&
             (serviceBuildIdentity?.version !== 2 ||
               (localMaintenanceReady &&
                 ['host-ready', 'wake-ready', 'drain-required'].includes(
@@ -779,7 +791,11 @@ const server = createServer(async (request, response) => {
                     : nativeRecurringRestartRequired
                       ? 'native_recurring_restart_required'
                       : (readiness.lastError ??
-                        (stopping ? 'worker_stopping' : undefined)),
+                        (stopping
+                          ? 'worker_stopping'
+                          : admissionPending
+                            ? 'worker_admission_pending'
+                            : undefined)),
             ),
             ...(serviceBuildIdentity ? { identity: serviceBuildIdentity } : {}),
             ...(['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(
@@ -789,6 +805,7 @@ const server = createServer(async (request, response) => {
                 pid: process.pid,
                 state: personVmRecovery(),
                 wakeReadyForMs: personVmWakeReadyForMs(),
+                admissionReady: admitted && ready,
                 maintenanceReady: localMaintenanceReady,
                 upgradeQuiescing: upgradeQuiescing(),
               },

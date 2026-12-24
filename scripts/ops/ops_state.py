@@ -185,10 +185,11 @@ class Installation:
         return verified, {**env, 'ALLRICE_RELEASE_SHA': verified['manifest']['sourceSha'],
                           'ALLRICE_DSH_NATIVE_ARTIFACT_ID': verified['manifest']['dshNativeArtifactId']}
 
-    def stage(self, source, host_config):
+    def stage(self, source, host_config, *, expected_digest=None):
         origin = sealed_path(source)
         verified = self.control(['verify', origin, self.site['releasePublicKey']])
         digest = verified['manifestDigest']
+        require(expected_digest in (None, digest), 'OPS_RELEASE_RETRY_INPUT_CHANGED')
         bundle = self.release_dir(digest)
         if not bundle.exists():
             stage = self.releases / ('.incoming-' + uuid.uuid4().hex)

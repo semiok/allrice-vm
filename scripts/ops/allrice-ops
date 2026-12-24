@@ -60,6 +60,13 @@ def assert_same_storage(install, active, active_env, candidate, candidate_env):
             'OPS_PERSISTENT_DATABASE_TARGET_CHANGED')
 
 
+def confirm_open(host, release, env, owners):
+    proof, identity = host.await_healthy('worker', env, release, admission_ready=True)
+    require((proof, identity['bootId']) == owners['worker'], 'OPS_SUCCESSOR_OWNER_CHANGED')
+    proof, identity = host.health('web', env, release)
+    require((proof, identity['bootId']) == owners['web'], 'OPS_SUCCESSOR_OWNER_CHANGED')
+
+
 def verify_and_open(install, host, release, env, expected_wake, owners, *, release_window=False):
     has_wake = bool(expected_wake and expected_wake['count'])
     deadline = float('inf')
@@ -90,6 +97,18 @@ def verify_and_open(install, host, release, env, expected_wake, owners, *, relea
         require(time.monotonic() < deadline, 'OPS_SCHEDULE_HANDOFF_PROOF_EXPIRED')
 
     install.gate('open', release, before_publish=still_current if has_wake else None)
+    confirm_open(host, release, env, owners)
+
+def start_service_owners(host, release, env, *, wake_ready=False, resume=False):
+    owners = {}
+    for role in SERVICE_ROLES:
+        if not resume or host.proof(role) is None:
+            host.start(role)
+        proof, identity = host.await_healthy(role, env, release,
+            wake_ready=wake_ready and role == 'worker')
+        owners[role] = (proof, identity['bootId'])
+    return owners
+
 
 def start(install, host, release, env, previous, expected_wake=None, *, release_window=False):
     digest = release['manifestDigest']
@@ -97,13 +116,14 @@ def start(install, host, release, env, previous, expected_wake=None, *, release_
     host.verify_storage_offline(release)
     install.gate('closed', release)
     install.point_at(digest, previous)
-    owners = {}
-    for role in SERVICE_ROLES:
-        host.start(role)
-        proof, identity = host.await_healthy(role, env, release,
-            wake_ready=bool(role == 'worker' and expected_wake and expected_wake['count']))
-        owners[role] = (proof, identity['bootId'])
+    owners = start_service_owners(host, release, env,
+                                  wake_ready=bool(expected_wake and expected_wake['count']))
     verify_and_open(install, host, release, env, expected_wake, owners, release_window=release_window)
+
+
+def record_successor(install, result, phase, current, previous):
+    result['successor'] = {'current': current, 'previous': previous}
+    atomic_json(install.transaction_path, {**result, 'phase': phase})
 
 
 def finish(install, result, phase):
@@ -186,6 +206,7 @@ def recover_rollback(install, host, pending, active, requested):
     db_command(install, release, env, 'compatible', manifest)
     expected = pending.get('handoff', {}).get('wake') or pending.get('shutdownClaim', {}).get('wake')
     require(expected is not None, 'OPS_RECOVERY_SCHEDULE_HANDOFF_UNKNOWN')
+    result = {**pending, 'recovery': 'rollback', 'current': prior}
     if host.proof('worker') is not None and active['current'] == prior:
         require(pending['phase'] == 'worker-shutdown-claimed' and 'sourceOwners' in pending,
                 'OPS_RECOVERY_WORKER_STILL_LIVE')
@@ -200,8 +221,8 @@ def recover_rollback(install, host, pending, active, requested):
                     'OPS_PREVIOUS_OWNER_CHANGED_DURING_DRAIN')
             owners[role] = (proof, identity['bootId'])
         host.verify_storage_offline(release)
+        record_successor(install, result, pending['phase'], prior, active['previous'])
         verify_and_open(install, host, release, env, expected, owners)
-        result = {**pending, 'recovery': 'rollback', 'current': prior}
         finish(install, result, 'rolled-back')
         print(json.dumps(result, sort_keys=True))
         return 0
@@ -225,9 +246,10 @@ def recover_rollback(install, host, pending, active, requested):
     quiet = db_command(install, release, env, 'quiet')
     require(quiet['wake'] == expected,
             'OPS_RECOVERY_SCHEDULE_HANDOFF_CHANGED')
-    start(install, host, release, env, active['previous'] if active['current'] == prior else None,
-          expected)
+    previous = active['previous'] if active['current'] == prior else None
     result = {**pending, 'recovery': 'rollback', 'current': prior}
+    record_successor(install, result, pending['phase'], prior, previous)
+    start(install, host, release, env, previous, expected)
     finish(install, result, 'rolled-back')
     print(json.dumps(result, sort_keys=True))
     return 0
@@ -316,15 +338,12 @@ def resume_restored_services(install, host, candidate, env, wake):
         install.gate('closed', candidate)
         install.point_at(digest)
     gate = restore_gate(install, candidate, install.active())
-    owners = {}
-    for role in SERVICE_ROLES:
-        if host.proof(role) is None:
-            host.start(role)
-        proof, identity = host.await_healthy(role, env, candidate, wake_ready=bool(
-            role == 'worker' and gate == 'closed' and wake['count']))
-        owners[role] = (proof, identity['bootId'])
+    owners = start_service_owners(host, candidate, env,
+                                  wake_ready=bool(gate == 'closed' and wake['count']), resume=True)
     if gate == 'closed':
         verify_and_open(install, host, candidate, env, wake, owners)
+    else:
+        confirm_open(host, candidate, env, owners)
 
 
 def run_restore(install, host, options, active):
@@ -340,7 +359,7 @@ def run_restore(install, host, options, active):
     bundle = install.release_dir(candidate['manifestDigest'])
     protocol = install.run([bundle / 'native/node/bin/node',
         bundle / 'apps/worker/dist/person-vm/restore-installation.js', '--protocol'])
-    require(protocol.strip() == b'allrice-restore-rebind-v3', 'OPS_RESTORE_EXECUTOR_INCOMPATIBLE')
+    require(protocol.strip() == b'allrice-restore-rebind-v4', 'OPS_RESTORE_EXECUTOR_INCOMPATIBLE')
     source = authority['receipt']
     result = {
         'operationId': pending['operationId'] if pending else str(uuid.uuid4()),
@@ -420,6 +439,38 @@ def run_restore(install, host, options, active):
     return 0
 
 
+def resume_open_release(install, host, pending, active, options):
+    successor = pending.get('successor')
+    recovering = pending.get('recovery') == 'rollback'
+    action = 'rollback' if recovering else pending['action']
+    if not (active and successor and options.action == action
+            and (recovering or pending['phase'] == 'starting-candidate')):
+        return False
+    gate = load(operator_file(install.admission))
+    if gate['state'] != 'open':
+        return False
+    digest = successor['current']
+    require(active == successor and gate['manifestDigest'] == digest,
+            'OPS_RELEASE_RETRY_INPUT_CHANGED')
+    if action in ('init', 'deploy'):
+        release, env = install.stage(options.bundle, options.host_config, expected_digest=digest)
+    else:
+        if action == 'rollback':
+            require(options.release in (None, digest), 'OPS_RELEASE_RETRY_INPUT_CHANGED')
+        if action == 'backup':
+            require(not options.retire_source and str(sealed_path(options.destination)) == pending['backupDestination'],
+                    'OPS_BACKUP_PUBLICATION_TARGET_CHANGED')
+        release, env = install.verify_installed(digest)
+    require(gate['sourceSha'] == release['manifest']['sourceSha'],
+            'OPS_RELEASE_RETRY_INPUT_CHANGED')
+    sync_directory(install.admission.parent)
+    owners = start_service_owners(host, release, env, resume=True)
+    confirm_open(host, release, env, owners)
+    finish(install, pending, 'rolled-back' if recovering else 'complete')
+    print(json.dumps(pending, sort_keys=True))
+    return True
+
+
 def run(options):
     install = Installation(options.root, readonly=options.action == 'doctor')
     if options.action == 'doctor':
@@ -448,9 +499,11 @@ def run(options):
     if options.action == 'restore':
         return run_restore(install, host, options, active)
     if install.transaction_path.exists():
+        pending = load(operator_file(install.transaction_path, secret=True))
+        if resume_open_release(install, host, pending, active, options):
+            return 0
         require(options.action == 'rollback', 'OPS_UNFINISHED_OPERATION')
-        return recover_rollback(install, host, load(install.transaction_path), active,
-                                options.release)
+        return recover_rollback(install, host, pending, active, options.release)
     result = {'operationId': str(uuid.uuid4()), 'action': options.action}
     current = current_env = None
     if options.action == 'init':
@@ -513,6 +566,7 @@ def run(options):
         quiet = db_command(install, candidate, env, 'quiet')
         require(quiet['wake']['count'] == 0, 'OPS_INITIAL_SCHEDULE_NOT_EMPTY')
         db_command(install, candidate, env, 'open-initial', scope)
+        record_successor(install, result, 'starting-candidate', result['candidate'], None)
         start(install, host, candidate, env, None, quiet['wake'])
     else:
         quiet = physical_drain(install, host, current, current_env, result)
@@ -522,9 +576,12 @@ def run(options):
             snapshot = backup(install, env, candidate, result['operationId'],
                               options.destination, quiet, target_installation)
             atomic_json(install.state / 'last-backup.json', {'state': 'VERIFIED', **snapshot})
-            if not options.retire_source:
-                start(install, host, current, current_env, active['previous'], quiet['wake'])
             result['backup'] = snapshot
+            if not options.retire_source:
+                result['backupDestination'] = str(sealed_path(options.destination))
+                record_successor(install, result, 'starting-candidate',
+                                 active['current'], active['previous'])
+                start(install, host, current, current_env, active['previous'], quiet['wake'])
         else:
             result['compatibility'] = db_command(install, candidate, env, 'compatible', target_manifest)
             if options.action == 'deploy':
@@ -535,7 +592,8 @@ def run(options):
                 result['preMigrationSnapshot'] = str(snapshot)
                 atomic_json(install.transaction_path, {**result, 'phase': 'before-migration'})
                 prepare_database(install, candidate, env)
-            atomic_json(install.transaction_path, {**result, 'phase': 'starting-candidate'})
+            record_successor(install, result, 'starting-candidate',
+                             result['candidate'], active['current'])
             start(install, host, candidate, env, active['current'], quiet['wake'], release_window=True)
     finish(install, result, 'complete')
     print(json.dumps(result, sort_keys=True))

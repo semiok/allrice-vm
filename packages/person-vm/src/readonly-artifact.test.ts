@@ -379,7 +379,7 @@ it('verifies the original account launch against the candidate probe, tenant pro
   ).rejects.toBeInstanceOf(PersonVmAccountAttestationFailed);
 });
 
-it('removes a previously signed industry attachment after the installation media is gone', async () => {
+it.each([4096, 8192])('retires industry at %i MiB', async (memoryMiB) => {
   const running = await fixture();
   const home = join(running.root, 'retiring-account');
   const artifactRoot = join(running.root, 'volumes');
@@ -393,7 +393,9 @@ it('removes a previously signed industry attachment after the installation media
     const digest = sha(contents);
     const directory = join(root, artifactId, digest);
     await mkdir(directory, { recursive: true });
-    await writeFile(join(directory, 'volume.ext4'), contents, { mode: 0o444 });
+    await writeFile(join(directory, 'volume.ext4'), contents, {
+      mode: 0o444,
+    });
     return digest;
   };
   const probeSha256 = await publish(
@@ -419,7 +421,7 @@ it('removes a previously signed industry attachment after the installation media
     imageRef: image,
     imageDigest: image.slice(image.lastIndexOf('@') + 1),
     platform: 'linux/arm64',
-    memoryMiB: 4096,
+    memoryMiB,
     readOnlyVolumes: [industry],
   };
   const binding = {
@@ -461,11 +463,14 @@ it('removes a previously signed industry attachment after the installation media
   );
   await rm(industryRoot, { recursive: true });
   const base = { ...profile, readOnlyVolumes: [] };
-  const verifier = createRetainedGuestArtifactVerifier({
-    image,
-    directory: running.c,
-    launch: { artifactRoot, probeSha256, resolveProfile: () => base },
-  });
+  const verifierFor = (profile: PersonVmLaunchProfile) =>
+    createRetainedGuestArtifactVerifier({
+      image,
+      directory: running.c,
+      launch: { artifactRoot, probeSha256, resolveProfile: () => profile },
+    });
+  const verifier = verifierFor(base);
+  const candidate = verifierFor({ ...base, memoryMiB: 4096 });
   const storage = {
     reference: {
       hostPath: work.hostPath,
@@ -481,7 +486,7 @@ it('removes a previously signed industry attachment after the installation media
       industry,
     ]),
   ).resolves.toBeDefined();
-  const replacement = await verifier.prepareReplacement(
+  const replacement = await candidate.prepareReplacement(
     original,
     binding,
     signal(),
@@ -490,10 +495,10 @@ it('removes a previously signed industry attachment after the installation media
   );
   expect(replacement).toMatchObject({
     version: 3,
-    launch: { readOnlyVolumes: [] },
+    launch: { memoryMiB: 4096, readOnlyVolumes: [] },
   });
   await expect(
-    verifier(replacement, binding, signal(), storage),
+    candidate(replacement, binding, signal(), storage),
   ).resolves.toBeDefined();
   original.launch.readOnlyVolumes[0].hostPath = '/tampered/volume.ext4';
   await expect(

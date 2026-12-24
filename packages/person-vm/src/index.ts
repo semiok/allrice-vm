@@ -195,7 +195,9 @@ export {
   rebindRestoredDiskInventory,
   observeRestoredRootDisk,
   rebindRestoredRootDisk,
-  type RestoredRootDiskProof,
+  observeRestoredMicrosandboxConfig,
+  rebindRestoredMicrosandboxConfig,
+  type RestoredDiskDocumentProof,
   readRestoredDiskJournal,
   recordRestoredDiskJournal,
 } from './restore-disk-inventory.ts';

@@ -314,16 +314,19 @@ class Host:
                     and recovery.get('state') in ('host-ready', 'wake-ready', 'drain-required'),
                     'OPS_WORKER_HOST_UNAVAILABLE')
             identity = {**identity, 'personVmRecovery': recovery['state'],
-                        'wakeReadyForMs': recovery.get('wakeReadyForMs', 0)}
+                        'wakeReadyForMs': recovery.get('wakeReadyForMs', 0),
+                        'admissionReady': recovery.get('admissionReady') is True}
         return process, identity
 
-    def await_healthy(self, role, environment, expected, *, wake_ready=False):
+    def await_healthy(self, role, environment, expected, *, wake_ready=False, admission_ready=False):
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             try:
                 proof, identity = self.health(role, environment, expected)
                 require(not wake_ready or identity.get('personVmRecovery') == 'wake-ready',
                         'OPS_SUCCESSOR_SCHEDULER_UNCONFIRMED')
+                require(not admission_ready or identity.get('admissionReady') is True,
+                        'OPS_SUCCESSOR_ADMISSION_UNCONFIRMED')
                 return proof, identity
             except (OSError, OpsError):
                 time.sleep(0.5)

@@ -91,11 +91,57 @@ class RestoreTest(unittest.TestCase):
         host.health.side_effect = lambda role, _env, _release: (owners[role][0], {
             'bootId': owners[role][1], 'personVmRecovery': 'wake-ready', 'wakeReadyForMs': 15000,
         })
+        host.await_healthy.return_value = (owners['worker'][0], {
+            'bootId': owners['worker'][1], 'admissionReady': True,
+        })
         with patch.object(ops, 'db_command', return_value=wake) as verified:
             ops.verify_and_open(install, host, release, env, wake, owners)
             verified.assert_called_once_with(install, release, env, 'wake')
         self.assertEqual(install.gate.call_args.args, ('open', release))
         install.gate.call_args.kwargs['before_publish']()
+        host.await_healthy.assert_called_once_with('worker', env, release, admission_ready=True)
+
+    def test_retries_confirmation_after_open_without_replaying_a_deploy(self):
+        install, host = Mock(), Mock()
+        install.state = self.root
+        install.retired = self.root / 'retired.json'
+        install.admission = self.root / 'admission.json'
+        install.transaction_path = self.root / 'operation.json'
+        release = {'manifestDigest': 'candidate', 'manifest': {'sourceSha': 'locked'}}
+        env = {}
+        install.stage.return_value = release, env
+        install.gate.side_effect = lambda *args, **kwargs: ops.Installation.gate(install, *args, **kwargs)
+        install.active.return_value = {'current': 'candidate', 'previous': 'prior'}
+        pending = {'action': 'deploy', 'operationId': str(uuid4()), 'prior': 'prior',
+                   'candidate': 'candidate'}
+        ops.record_successor(install, pending, 'starting-candidate', 'candidate', 'prior')
+        owners = {role: (role + '-process', role + '-boot') for role in ops.SERVICE_ROLES}
+        host.proof.side_effect = lambda role: owners[role][0]
+        host.health.side_effect = lambda role, *_: (owners[role][0], {
+            'bootId': owners[role][1], 'personVmRecovery': 'host-ready',
+        })
+        host.await_healthy.return_value = ('unwitnessed-worker', {
+            'bootId': 'replacement-boot', 'admissionReady': True,
+        })
+        with self.assertRaisesRegex(OpsError, 'OPS_SUCCESSOR_OWNER_CHANGED'):
+            ops.verify_and_open(install, host, release, env, None, owners)
+        self.assertEqual(ops.load(install.admission)['state'], 'open')
+        self.assertEqual(ops.load(install.transaction_path)['phase'], 'starting-candidate')
+
+        host.await_healthy.side_effect = lambda role, *_, **__: (owners[role][0], {
+            'bootId': owners[role][1], 'admissionReady': True,
+        })
+        options = SimpleNamespace(root=self.root, action='deploy', bundle='bundle', host_config='host')
+        with patch.object(ops, 'Installation', return_value=install), \
+             patch.object(ops, 'Host', return_value=host), \
+             patch.object(ops, 'db_command') as database, \
+             patch('builtins.print'):
+            self.assertEqual(ops.run(options), 0)
+            database.assert_not_called()
+        install.stage.assert_called_once_with('bundle', 'host', expected_digest='candidate')
+        host.start.assert_not_called()
+        self.assertFalse(install.transaction_path.exists())
+        self.assertEqual(ops.load(self.root / (pending['operationId'] + '.json'))['phase'], 'complete')
 
     def test_stale_wake_proof_keeps_the_gate_closed_before_atomic_publication(self):
         release = {'manifestDigest': 'candidate', 'manifest': {'sourceSha': 'same'}}
@@ -149,7 +195,7 @@ class RestoreTest(unittest.TestCase):
 
         def invoke(arguments, **_kwargs):
             if arguments[-1] == '--protocol':
-                return b'allrice-restore-rebind-v3'
+                return b'allrice-restore-rebind-v4'
             self.assertEqual(arguments[-1], '--verify-only')
             self.assertEqual([call.args[0] for call in host.stop.call_args_list], ['web', 'worker'])
             raise OpsError('OPS_RESTORE_VM_IDENTITY_UNCONFIRMED')

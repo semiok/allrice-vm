@@ -36,7 +36,6 @@ export async function inspectRetainedRootDisk(
   allowedMounts: readonly string[],
   scope: Pick<PersonVmBinding, 'vmId' | 'personId' | 'organizationId'>,
   signal: AbortSignal,
-  optional = false,
 ) {
   signal.throwIfAborted();
   const native = join(mount, 'microsandbox');
@@ -56,11 +55,7 @@ export async function inspectRetainedRootDisk(
   const fd = await open(
     statePath,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  ).catch((error: NodeJS.ErrnoException) => {
-    if (optional && error.code === 'ENOENT') return;
-    throw error;
-  });
-  if (!fd) return;
+  );
   try {
     const [state, raw, volume] = await Promise.all([
       fd.stat(),
@@ -135,6 +130,5 @@ export async function readRetainedLegacyPersonVmRootDisk(
     scope,
     signal,
   );
-  if (!state) throw new PersonVmAccountAttestationFailed();
   return state.root;
 }

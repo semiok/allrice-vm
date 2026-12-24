@@ -21,7 +21,9 @@ import {
   readPersonVmWorkDiskFile,
   observeRestoredRootDisk,
   rebindRestoredRootDisk,
-  type RestoredRootDiskProof,
+  rebindRestoredMicrosandboxConfig,
+  observeRestoredMicrosandboxConfig,
+  type RestoredDiskDocumentProof,
   readRestoredDiskJournal,
   rebindRestoredDiskInventory,
   rebindRestoredReadonlyReference,
@@ -62,7 +64,8 @@ type Evidence = {
   originalDigest: string;
   workDigest: string;
   restored: SavedWorkDisk;
-  rootDisk: RestoredRootDiskProof;
+  rootDisk: RestoredDiskDocumentProof;
+  microsandbox: RestoredDiskDocumentProof;
 };
 
 async function restore(
@@ -121,12 +124,18 @@ async function restore(
       disk_tier tier,native_created "nativeCreated"
     from person_virtual_machines where disk_retained order by vm_id
   `;
-  const rootDiskLayout = (vmId: string) => ({
-    sourceMount: join(sourceLayout.diskRoot, 'mounts', vmId),
-    targetMount: join(targetLayout.diskRoot, 'mounts', vmId),
-  });
-  const byId = new Map(disks.map((disk) => [disk.vmId, disk]));
   const { native } = configuration;
+  function nativeLayout(vmId: string) {
+    if (!sourceLayout.microsandbox)
+      throw Error('OPS_RESTORE_SOURCE_MICROSANDBOX_LAYOUT_REQUIRED');
+    return {
+      sourceMount: join(sourceLayout.diskRoot, 'mounts', vmId),
+      targetMount: join(targetLayout.diskRoot, 'mounts', vmId),
+      source: sourceLayout.microsandbox,
+      target: native,
+    };
+  }
+  const byId = new Map(disks.map((disk) => [disk.vmId, disk]));
   const verifiers = new Map<
     string,
     ReturnType<typeof createRetainedGuestArtifactVerifier>
@@ -223,6 +232,7 @@ async function restore(
               ))
           )
             throw uncertain();
+          const layout = nativeLayout(vmId);
           const evidence: Evidence = {
             original,
             originalDigest: stoppedDiskDigest(bytes),
@@ -240,7 +250,13 @@ async function restore(
             rootDisk: await observeRestoredRootDisk(
               mount,
               disk,
-              rootDiskLayout(vmId),
+              layout,
+              signal,
+            ),
+            microsandbox: await observeRestoredMicrosandboxConfig(
+              mount,
+              vmId,
+              layout,
               signal,
             ),
           };
@@ -271,16 +287,27 @@ async function restore(
     );
     const custody = formal.get(vmId)!;
     if (
-      !evidence ||
+      !evidence?.rootDisk ||
+      !evidence.microsandbox ||
       !isDeepStrictEqual(evidence.restored.accountImage, custody.imageReceipt)
     )
       throw uncertain();
     const scope = { vmId, personId, organizationId };
-    const layout = rootDiskLayout(vmId);
-    if (evidence.rootDisk === undefined) throw uncertain();
-    const changed =
-      evidence.rootDisk &&
-      evidence.rootDisk.original !== evidence.rootDisk.rebound;
+    const layout = nativeLayout(vmId);
+    const assertStopped = () => assertPhysicalStopped(vmId);
+    const { rootDisk, microsandbox } = evidence;
+    async function rebindDocuments(mount: string, verifyOnly: boolean) {
+      const options = { mount, layout, signal, verifyOnly, assertStopped };
+      await rebindRestoredRootDisk({ ...options, scope, proof: rootDisk });
+      await rebindRestoredMicrosandboxConfig({
+        ...options,
+        vmId,
+        proof: microsandbox,
+      });
+    }
+    const changed = [rootDisk, microsandbox].some(
+      ({ original, rebound }) => original !== rebound,
+    );
     if (changed && !verifyOnly) {
       await assertPhysicalStopped(vmId);
       await runtime.withResignMount(
@@ -294,15 +321,7 @@ async function restore(
             backing.inode !== custody.imageReceipt.inode
           )
             throw uncertain();
-          await rebindRestoredRootDisk({
-            mount,
-            scope,
-            layout,
-            signal,
-            proof: evidence.rootDisk,
-            verifyOnly: false,
-            assertStopped: () => assertPhysicalStopped(vmId),
-          });
+          await rebindDocuments(mount, false);
         },
       );
     }
@@ -317,18 +336,10 @@ async function restore(
       originalDigest: evidence.originalDigest,
       imageInode: custody.imageReceipt.inode,
       signal,
-      assertStopped: () => assertPhysicalStopped(vmId),
+      assertStopped,
       readNativeName: (mount) => readStoppedNativeName(mount, vmId),
       async readStorage(mount) {
-        await rebindRestoredRootDisk({
-          mount,
-          scope,
-          layout,
-          signal,
-          proof: evidence.rootDisk,
-          verifyOnly: true,
-          assertStopped: () => assertPhysicalStopped(vmId),
-        });
+        await rebindDocuments(mount, true);
         const work = await readPersonVmWorkDiskFile(mount, signal);
         const workDigest = await hashStoppedWorkDisk(mount, signal);
         if (
@@ -375,7 +386,7 @@ async function restore(
 }
 
 if (process.argv[2] === '--protocol') {
-  console.info('allrice-restore-rebind-v3');
+  console.info('allrice-restore-rebind-v4');
 } else {
   try {
     if (

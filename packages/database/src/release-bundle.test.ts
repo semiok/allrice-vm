@@ -451,6 +451,11 @@ it('binds restore descriptor and runtime candidate content across verified insta
       return {
         disk: { root: join(root, label, 'disk') },
         native: {
+          binary: join(root, label, 'msb'),
+          libkrunfw: join(root, label, 'libkrunfw'),
+          agentd: join(root, label, 'agentd'),
+          socketRoot: join(root, label, 'sockets'),
+          rootDiskGiB: 8,
           readonlyDshDirectory: {
             hostDirectory: directory,
             descriptorPath,

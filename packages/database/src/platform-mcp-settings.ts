@@ -15,6 +15,7 @@ import {
 import { getDatabase } from './core/client.ts';
 import { requirePlatformAdmin } from './platform-authority.ts';
 import { encryptionKey, seal, unseal } from './mcp-credentials.ts';
+import { mcpDeploymentConfigured } from './mcp-installation.ts';
 
 type Sql = ReturnType<typeof postgres> | postgres.TransactionSql;
 type Stored = {
@@ -23,6 +24,8 @@ type Stored = {
   callbackUrl: string;
   secret: unknown;
 };
+const githubDeploymentConfigured = () =>
+  mcpDeploymentConfigured() && installationAllows('github');
 const settingsKey = 'platform-mcp-oauth:github';
 const associated = (revision: number) =>
   Buffer.from(`${settingsKey}:${revision}`);
@@ -36,7 +39,7 @@ async function read(sql: Sql): Promise<Stored | null> {
 }
 /** Public readiness contains no client credentials; only read after workspace authorization. */
 export async function githubMcpOAuthReady(sql: Sql = getDatabase()) {
-  if (!installationAllows('github')) return false;
+  if (!githubDeploymentConfigured()) return false;
   const installed = await read(sql);
   return !!installed?.secret && approvedGithubCallback(installed.callbackUrl);
 }
@@ -69,7 +72,7 @@ export async function getGithubMcpSettings(
     callbackUrl: configuredGithubCallback() ?? data?.callbackUrl ?? '',
     secretConfigured: !!data?.secret,
     ready:
-      installationAllows('github') &&
+      githubDeploymentConfigured() &&
       !!data?.secret &&
       approvedGithubCallback(data.callbackUrl),
   });

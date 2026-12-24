@@ -103,7 +103,7 @@ auditSources:
   packages/contracts/src/portal-hosts.ts: f4beb3f133b48284971350090f1817d8ef98515f0df543732da92eece4d03ec8
   apps/worker/src/harness/dsh-egress-environment.ts: 315fc969e7e880f139ea06e3be3c8208e0f411fb6fa760e583bbccb6aefa5594
   apps/worker/src/harness/dsh-native-artifact.ts: b2b5d4adb055a2e4d35c4dc550b70569f18cd9fd2eb8e33e9813b85ad2883fa2
-  apps/worker/src/index.ts: e0e73888a8d1dd862b2a85208140751b222ca0cf94829b4ad204250380d78447
+  apps/worker/src/index.ts: f9e0083eebdb5110a6f0055db3a2fc7f8a78632832cded5aa0011392267d6c7f
   packages/dsh-web-composition/build.mjs: 8ebe700b4050b355bd5eff648c76004edfe4126483b101dfb308aeff8529cc29
   packages/dsh-web-composition/build-web-entry.mjs: 80a0c1bd79bc22fb63fadd1196004cb32694d54dbc55717bf70c67c78245ec2e
   packages/contracts/src/project-resolution-script.ts: d4261249ef18115e6293d804a0d14a770e2c0df5b14a5a6db133444dd76ff9ee
@@ -116,5 +116,5 @@ auditSources:
   scripts/dev-environment.mjs: e9daa5931b43ea6c4db01bb91a6295e0caf4000e2682635205b666525efe19d3
   packages/contracts/src/deployment.ts: 63f28264ecc375904cdd230534d4f4fb17d823dfaac9ea682a7822281ca21e68
   packages/database/src/production-admission.ts: 9e492b6b75eeb8d9f9a525c68f02f49244071000abd3dd7936a26b762203d7e1
-  packages/database/src/release-bundle.ts: a538fec9128d70337159be7ed473bcba3e96dfc1afea4a606f5456594223cb79
+  packages/database/src/release-bundle.ts: edad382615351610bb2f4c42511b024258a2a8f9c623de60743db831745ae43f
   packages/database/src/service-build-identity.ts: 6f0129d956dc77b4df9b0c9f0ce78f9df7fab29263292ab791d094ab6f0e61f6

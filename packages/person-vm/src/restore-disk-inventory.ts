@@ -1,6 +1,15 @@
+import { PersonVmLaunchMemoryMiBSchema, UuidSchema } from '@allrice/contracts';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, readFile, readdir, rename, rm } from 'node:fs/promises';
+import {
+  lstat,
+  open,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+} from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { PersonVmError, type PersonVmBinding } from './contract.ts';
@@ -19,6 +28,10 @@ import {
   type PersonVmStoragePlatform,
 } from './storage-provider.ts';
 
+import {
+  retainedMicrosandboxConfigurationBytes,
+  type RetainedMicrosandboxConfiguration,
+} from './microsandbox.ts';
 import { inspectRetainedRootDisk } from './retained-root-disk.ts';
 
 type Plan = Awaited<ReturnType<EncryptedPersonVmDisk['planRestoreIdentity']>>;
@@ -76,7 +89,7 @@ export async function readRestoredDiskJournal<T>(
 async function publish(
   path: string,
   staging: string,
-  contents: string,
+  contents: string | Uint8Array,
   assert?: () => Promise<void>,
 ) {
   await rm(staging, { force: true });
@@ -100,105 +113,197 @@ export function recordRestoredDiskJournal(path: string, value: unknown) {
   return publish(path, path + '.tmp', JSON.stringify(value));
 }
 
-type RootDiskBinding = Pick<
+type RestoreVmScope = Pick<
   PersonVmBinding,
   'vmId' | 'personId' | 'organizationId'
 >;
-type RootDiskLayout = { sourceMount: string; targetMount: string };
-export type RestoredRootDiskProof = Readonly<{
+type MountLayout = { sourceMount: string; targetMount: string };
+type MicrosandboxLayout = MountLayout & {
+  source: RetainedMicrosandboxConfiguration;
+  target: RetainedMicrosandboxConfiguration;
+};
+export type RestoredDiskDocumentProof = Readonly<{
   original: string;
   rebound: string;
-}> | null;
-const rootDiskDigest = (value: Uint8Array | string) =>
+}>;
+type RetainedDiskDocument = {
+  path: string;
+  bytes: Buffer;
+  replacement: string | Uint8Array;
+};
+type RebindDocument = {
+  proof: RestoredDiskDocumentProof;
+  verifyOnly: boolean;
+  assertStopped(): Promise<void>;
+};
+
+const documentDigest = (value: Uint8Array | string) =>
   createHash('sha256').update(value).digest('hex');
 
-function rootDiskReplacement(
-  state: NonNullable<Awaited<ReturnType<typeof inspectRetainedRootDisk>>>,
-  targetMount: string,
+function documentProof({ bytes, replacement }: RetainedDiskDocument) {
+  return {
+    original: documentDigest(bytes),
+    rebound: documentDigest(replacement),
+  };
+}
+
+async function rebindDocument(
+  read: () => Promise<RetainedDiskDocument>,
+  { proof, verifyOnly, assertStopped }: RebindDocument,
 ) {
-  return JSON.stringify({
-    ...state.value,
-    layers: [
-      { ...state.layer, path: join(targetMount, state.relative, 'rootfs.raw') },
-    ],
+  const { path, bytes, replacement } = await read();
+  const current = documentDigest(bytes);
+  if (documentDigest(replacement) !== proof.rebound) throw invalid();
+  if (current === proof.rebound) {
+    if (!verifyOnly) await syncDiskPoolDirectory(dirname(path));
+    return;
+  }
+  if (verifyOnly || current !== proof.original) throw invalid();
+  await publish(path, path + '.allrice-restore.tmp', replacement, async () => {
+    await assertStopped();
+    if (documentDigest((await read()).bytes) !== proof.original)
+      throw invalid();
   });
+  if (documentDigest((await read()).bytes) !== proof.rebound) throw invalid();
+}
+
+async function readRootDisk(
+  mount: string,
+  scope: RestoreVmScope,
+  layout: MountLayout,
+  signal: AbortSignal,
+  allowRebound: boolean,
+): Promise<RetainedDiskDocument> {
+  const { bytes, value, layer, relative, statePath } =
+    await inspectRetainedRootDisk(
+      mount,
+      allowRebound
+        ? [layout.sourceMount, layout.targetMount]
+        : [layout.sourceMount],
+      scope,
+      signal,
+    );
+  return {
+    path: statePath,
+    bytes,
+    replacement:
+      layout.sourceMount === layout.targetMount
+        ? bytes
+        : JSON.stringify({
+            ...value,
+            layers: [
+              {
+                ...layer,
+                path: join(layout.targetMount, relative, 'rootfs.raw'),
+              },
+            ],
+          }),
+  };
 }
 
 export async function observeRestoredRootDisk(
   mount: string,
-  scope: RootDiskBinding,
-  layout: RootDiskLayout,
+  scope: RestoreVmScope,
+  layout: MountLayout,
   signal: AbortSignal,
-): Promise<RestoredRootDiskProof> {
-  const state = await inspectRetainedRootDisk(
-    mount,
-    [layout.sourceMount],
-    scope,
-    signal,
-    true,
-  );
-  if (!state) return null;
-  const original = rootDiskDigest(state.bytes);
-  return {
-    original,
-    rebound:
-      layout.sourceMount === layout.targetMount
-        ? original
-        : rootDiskDigest(rootDiskReplacement(state, layout.targetMount)),
-  };
+) {
+  return documentProof(await readRootDisk(mount, scope, layout, signal, false));
 }
 
-export async function rebindRestoredRootDisk(input: {
-  mount: string;
-  scope: RootDiskBinding;
-  layout: RootDiskLayout;
-  proof: RestoredRootDiskProof;
-  signal: AbortSignal;
-  verifyOnly: boolean;
-  assertStopped(): Promise<void>;
-}) {
-  const { mount, scope, layout, proof, signal } = input;
-  const read = () =>
-    inspectRetainedRootDisk(
-      mount,
-      [layout.sourceMount, layout.targetMount],
-      scope,
-      signal,
-      true,
+export function rebindRestoredRootDisk(
+  input: RebindDocument & {
+    mount: string;
+    scope: RestoreVmScope;
+    layout: MountLayout;
+    signal: AbortSignal;
+  },
+) {
+  const { mount, scope, layout, signal } = input;
+  return rebindDocument(
+    () => readRootDisk(mount, scope, layout, signal, true),
+    input,
+  );
+}
+
+async function readMicrosandboxConfig(
+  mount: string,
+  vmId: string,
+  layout: MicrosandboxLayout,
+  signal: AbortSignal,
+  allowRebound: boolean,
+): Promise<RetainedDiskDocument> {
+  signal.throwIfAborted();
+  if (layout.source.rootDiskGiB !== layout.target.rootDiskGiB) throw invalid();
+  const id = UuidSchema.parse(vmId);
+  const path = join(mount, 'msb-config.json');
+  const file = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const [stat, volume] = await Promise.all([file.stat(), lstat(mount)]);
+    if (
+      !stat.isFile() ||
+      stat.nlink !== 1 ||
+      (stat.mode & 0o7777) !== 0o600 ||
+      stat.uid !== process.getuid?.() ||
+      stat.dev !== volume.dev ||
+      stat.size > 64 * 1024 ||
+      (await realpath(path)) !== path
+    )
+      throw invalid();
+    const bytes = await file.readFile({ signal });
+    if (bytes.length !== stat.size) throw invalid();
+    const memory = PersonVmLaunchMemoryMiBSchema.parse(
+      JSON.parse(bytes.toString())?.sandbox_defaults?.memory_mib,
     );
-  const observed = await read();
-  if (!observed || !proof) {
-    if (observed || proof !== null) throw invalid();
-    return;
+    const original = retainedMicrosandboxConfigurationBytes(
+      layout.source,
+      join(layout.source.socketRoot, id),
+      join(layout.sourceMount, 'microsandbox'),
+      memory,
+    );
+    const replacement = retainedMicrosandboxConfigurationBytes(
+      layout.target,
+      join(layout.target.socketRoot, id),
+      join(layout.targetMount, 'microsandbox'),
+      memory,
+    );
+    if (
+      !bytes.equals(Buffer.from(original)) &&
+      !(allowRebound && bytes.equals(Buffer.from(replacement)))
+    )
+      throw invalid();
+    return { path, bytes, replacement };
+  } finally {
+    await file.close();
   }
-  const current = rootDiskDigest(observed.bytes);
-  if (current === proof.rebound) {
-    if (!input.verifyOnly)
-      await syncDiskPoolDirectory(dirname(observed.statePath));
-    return;
-  }
-  if (input.verifyOnly || current !== proof.original) throw invalid();
-  const replacement = rootDiskReplacement(observed, layout.targetMount);
-  if (rootDiskDigest(replacement) !== proof.rebound) throw invalid();
-  await publish(
-    observed.statePath,
-    observed.statePath + '.allrice-restore.tmp',
-    replacement,
-    async () => {
-      await input.assertStopped();
-      const checked = await read();
-      if (!checked || rootDiskDigest(checked.bytes) !== proof.original)
-        throw invalid();
-    },
+}
+
+export async function observeRestoredMicrosandboxConfig(
+  mount: string,
+  vmId: string,
+  layout: MicrosandboxLayout,
+  signal: AbortSignal,
+) {
+  return documentProof(
+    await readMicrosandboxConfig(mount, vmId, layout, signal, false),
   );
-  const rebound = await inspectRetainedRootDisk(
-    mount,
-    [layout.targetMount],
-    scope,
-    signal,
+}
+
+export function rebindRestoredMicrosandboxConfig(
+  input: RebindDocument & {
+    mount: string;
+    vmId: string;
+    layout: MicrosandboxLayout;
+    signal: AbortSignal;
+  },
+) {
+  const { mount, vmId, layout, signal } = input;
+  return rebindDocument(
+    () => readMicrosandboxConfig(mount, vmId, layout, signal, true),
+    input,
   );
-  if (!rebound || rootDiskDigest(rebound.bytes) !== proof.rebound)
-    throw invalid();
 }
 
 function identity({ original, imageReceipt, keyReceipt }: Plan): Identity {

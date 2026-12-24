@@ -9,15 +9,22 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import {
   observeRestoredRootDisk,
   rebindRestoredRootDisk,
+  observeRestoredMicrosandboxConfig,
+  rebindRestoredMicrosandboxConfig,
 } from './restore-disk-inventory.ts';
+import {
+  readRetainedMicrosandboxConfiguration,
+  retainedMicrosandboxConfigurationBytes,
+} from './microsandbox.ts';
 import { readRetainedLegacyPersonVmRootDisk } from './retained-root-disk.ts';
+import { prepareWebEndpoints } from './web-endpoints.ts';
 
-it('rebinds a restored flat root exactly once and refuses a foreign or partially restored path', async () => {
+it('resumes cross-host root and Microsandbox rebinding after an interrupted publication', async () => {
   const mount = await realpath(
     await mkdtemp(join(tmpdir(), 'allrice-root-rebind-')),
   );
@@ -27,9 +34,18 @@ it('rebinds a restored flat root exactly once and refuses a foreign or partially
       organizationId: randomUUID(),
       personId: randomUUID(),
     };
+    const native = (host: string) => ({
+      binary: '/' + host + '/native/msb',
+      libkrunfw: '/' + host + '/native/libkrunfw',
+      agentd: '/' + host + '/native/agentd',
+      socketRoot: '/tmp/' + host[0] + scope.vmId.slice(0, 3),
+      rootDiskGiB: 8,
+    });
     const layout = {
       sourceMount: '/source/disks/mounts/' + scope.vmId,
       targetMount: '/target/disks/mounts/' + scope.vmId,
+      source: native('source'),
+      target: native('target'),
     };
     const relative = join(
       'microsandbox',
@@ -41,6 +57,16 @@ it('rebinds a restored flat root exactly once and refuses a foreign or partially
     const path = join(dirname(localRoot), 'root-disk.json');
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     await writeFile(localRoot, 'disk bytes', { mode: 0o600 });
+    await mkdir(join(mount, 'host-home'), { mode: 0o700 });
+    const configPath = join(mount, 'msb-config.json');
+    const memoryMiB = 8192;
+    const sourceConfig = retainedMicrosandboxConfigurationBytes(
+      layout.source,
+      join(layout.source.socketRoot, scope.vmId),
+      join(layout.sourceMount, 'microsandbox'),
+      memoryMiB,
+    );
+    await writeFile(configPath, sourceConfig, { mode: 0o600 });
     const original = {
       schema: 'microsandbox.runtime-root-disk/1',
       volume_id: 'vol_' + 'b'.repeat(32),
@@ -56,9 +82,42 @@ it('rebinds a restored flat root exactly once and refuses a foreign or partially
         },
       ],
     };
-    await writeFile(path, JSON.stringify(original, null, 2), { mode: 0o600 });
     const signal = AbortSignal.timeout(5_000);
+    const { personId, organizationId } = scope;
+    const roster = { personId, organizationId, entries: [] };
+    await prepareWebEndpoints({
+      directory: join(mount, 'microsandbox'),
+      binding: { ...scope, instanceId: randomUUID(), leaseEpoch: 1 },
+      roster: {
+        ...roster,
+        digest:
+          'sha256:' +
+          createHash('sha256').update(JSON.stringify(roster)).digest('hex'),
+      },
+      state: 'absent',
+      employeePortSlots: 1,
+      signal,
+    });
+    await expect(
+      observeRestoredRootDisk(mount, scope, layout, signal),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+    await writeFile(path, JSON.stringify(original, null, 2), { mode: 0o600 });
     const proof = await observeRestoredRootDisk(mount, scope, layout, signal);
+    const configProof = await observeRestoredMicrosandboxConfig(
+      mount,
+      scope.vmId,
+      layout,
+      signal,
+    );
+    const configStopped = vi.fn(async () => {});
+    const configArgs = {
+      mount,
+      vmId: scope.vmId,
+      layout,
+      signal,
+      proof: configProof,
+      assertStopped: configStopped,
+    };
     const stopped = vi.fn(async () => {});
     const args = {
       mount,
@@ -79,8 +138,58 @@ it('rebinds a restored flat root exactly once and refuses a foreign or partially
     ).rejects.toThrow('injected interruption');
     expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(original);
     await rebindRestoredRootDisk({ ...args, verifyOnly: false });
+    configStopped.mockRejectedValueOnce(
+      Error('interrupted between the two documents'),
+    );
+    await expect(
+      rebindRestoredMicrosandboxConfig({ ...configArgs, verifyOnly: false }),
+    ).rejects.toThrow('interrupted between the two documents');
+    expect(await readFile(configPath, 'utf8')).toBe(sourceConfig);
+    await expect(
+      rebindRestoredMicrosandboxConfig({ ...configArgs, verifyOnly: true }),
+    ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
     await rebindRestoredRootDisk({ ...args, verifyOnly: false });
+    await rebindRestoredMicrosandboxConfig({
+      ...configArgs,
+      verifyOnly: false,
+    });
+    await rebindRestoredMicrosandboxConfig({
+      ...configArgs,
+      verifyOnly: false,
+    });
     await rebindRestoredRootDisk({ ...args, verifyOnly: true });
+    await rebindRestoredMicrosandboxConfig({ ...configArgs, verifyOnly: true });
+    expect(configStopped).toHaveBeenCalledTimes(2);
+    expect(
+      await readRetainedMicrosandboxConfiguration(
+        scope,
+        mount,
+        layout.targetMount,
+        { ...layout.target, memoryMiB, restartMemoryEnabled: false },
+        true,
+      ),
+    ).toMatchObject({
+      paths: { home: join(layout.target.socketRoot, scope.vmId) },
+    });
+    const reboundConfig = JSON.parse(await readFile(configPath, 'utf8'));
+    expect(reboundConfig.paths).toMatchObject({
+      msb: layout.target.binary,
+      libkrunfw: layout.target.libkrunfw,
+      agentd: layout.target.agentd,
+      sandboxes: join(layout.targetMount, 'microsandbox', 'sandboxes'),
+      cache: join(layout.target.socketRoot, scope.vmId, 'cache'),
+    });
+    expect(reboundConfig.sandbox_defaults.memory_mib).toBe(memoryMiB);
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        ...reboundConfig,
+        paths: { ...reboundConfig.paths, sandboxes: '/foreign/sandboxes' },
+      }),
+    );
+    await expect(
+      rebindRestoredMicrosandboxConfig({ ...configArgs, verifyOnly: false }),
+    ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
     expect(stopped).toHaveBeenCalledTimes(2);
     const target = join(layout.targetMount, relative);
     expect(JSON.parse(await readFile(path, 'utf8'))).toEqual({

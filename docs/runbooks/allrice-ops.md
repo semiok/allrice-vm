@@ -40,7 +40,7 @@ allrice-ops --root /absolute/new-site restore --bundle /absolute/bundle --host-c
 allrice-ops --root /absolute/site doctor
 ```
 
-发版先关闭准入，再向已核对 PID 和 boot ID 的 Worker 领取排空回执。候选通过迁移兼容、物理退出、调度交接及双服务健康核验后开放准入。回滚仍须通过迁移和 Journal 契约门禁。
+发版先关闭准入，再向已核对 PID 和 boot ID 的 Worker 领取排空回执。候选通过迁移兼容、物理退出、调度交接及双服务健康核验后开放准入。收到同一 Worker 的 Journal 与调度准入确认后，操作才记为完成。若开闸后确认中断，用相同参数重试原动作，运维工具会继续核验当前发布。回滚仍须通过迁移和 Journal 契约门禁。
 
 `backup` 在停写后固化数据库、账号盘与库存、对象存储、运行目录、调度和独立封装的密钥。异机交接先从空目标安装的 `doctor` 输出中保存 `restoreTarget` 对象，再在源机执行 `backup --retire-source --restore-target /absolute/target.json`。源机将该目标写入有签名的退役回执，目标机在导入前按回执登记唯一接管。目标端使用同宿主格式、相同的服务 UID/GID、专用空库和隔离数据根。恢复保留原账号和 VM 标识，重绑实际磁盘身份。恢复前后核对同一发布摘要、调度摘要与数据库加密密钥。
 
@@ -50,7 +50,7 @@ allrice-ops --root /absolute/site doctor
 - `backupDigest` 为备份原始 `backup.json` 文件的 `sha256:` 摘要
 - `sourceInstallationId` 为备份中的安装 ID，`restoreTarget` 为目标机 `doctor` 输出的接管对象
 - `sourceFenceReference` 为源安装持久隔离凭据的编号
-- 如备份缺少源布局，可由接管签名方补充核实后的 `sourceLayout`。恢复包必须包含与备份匹配的发布版本，并通过 `allrice-restore-rebind-v3` 执行器协议核验。需要移动 DSH 描述符或运行盘候选文件时，源布局必须包含对应的签名制品证明
+- 如备份缺少源布局，可由接管签名方补充核实后的 `sourceLayout`。恢复包必须包含与备份匹配的发布版本，并通过 `allrice-restore-rebind-v4` 执行器协议核验。需要移动 DSH 描述符或运行盘候选文件时，源布局必须包含对应的签名制品证明。存量原生 VM 还需要源机签名的 Microsandbox 路径和根盘规格，以便恢复后直接核验停机盘
 
 使用已验证发布包的 `node scripts/ops/release.mjs seal-disaster-restore /absolute/authorization /absolute/recovery-private-key.pem` 生成授权，然后在 `restore` 命令追加 `--disaster-authorization /absolute/authorization`。同一备份只应签发给一个目标安装。若恢复中断，重试完全相同的 `restore` 命令。恢复使用原操作 UUID，核对 PG 导入标记、目录 inode 和每个 VM 的重签阶段后继续。若服务已启动但准入仍关闭，恢复会停止候选服务并逐盘只读复核，再重新尝试放行。PG 恢复账号需能创建暂存库并将其改名为目标库。全局 Native Once 和 Recurring 控制分区的绝对 `stateRoot` 属于既有回执身份，目标机需在其本地存储保留同一规范路径。恢复前会核对该路径下的副本和关闭状态。
 

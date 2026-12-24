@@ -1010,6 +1010,15 @@ export const RestoreHostLayoutSchema = z.strictObject({
   artifactRoot: restorePath,
   industryRoot: restorePath,
   artifactProof: artifactRelocationProof.optional(),
+  microsandbox: z
+    .strictObject({
+      binary: restorePath,
+      libkrunfw: restorePath,
+      agentd: restorePath,
+      socketRoot: restorePath,
+      rootDiskGiB: z.number().int().positive(),
+    })
+    .optional(),
   runtimeDisk: z
     .strictObject({ diskPath: restorePath, candidatePath: restorePath })
     .optional(),
@@ -1022,6 +1031,11 @@ export function restoreHostLayout(
   const { disk, native } = raw as {
     disk: { root: string };
     native: {
+      binary: string;
+      libkrunfw: string;
+      agentd: string;
+      socketRoot: string;
+      rootDiskGiB: number;
       readonlyDshDirectory: { descriptorPath: string; hostDirectory: string };
       readonlyCommandMemoryDirectory: { hostDirectory: string };
       accountLaunch: { artifactRoot: string; industryArtifactRoot?: string };
@@ -1035,6 +1049,13 @@ export function restoreHostLayout(
     dshDirectory: native.readonlyDshDirectory.hostDirectory,
     controlsHost: native.readonlyCommandMemoryDirectory.hostDirectory,
     artifactRoot: native.accountLaunch.artifactRoot,
+    microsandbox: {
+      binary: native.binary,
+      libkrunfw: native.libkrunfw,
+      agentd: native.agentd,
+      socketRoot: native.socketRoot,
+      rootDiskGiB: native.rootDiskGiB,
+    },
     industryRoot:
       native.accountLaunch.industryArtifactRoot ??
       native.accountLaunch.artifactRoot,

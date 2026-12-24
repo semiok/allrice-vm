@@ -1824,16 +1824,24 @@ export function createRetainedGuestArtifactVerifier(config: {
         return false;
       });
       if (expected.size) invalid();
-      return verify(
-        {
-          ...saved,
-          version: 3,
-          launch: { ...launch, readOnlyVolumes: retained },
-        },
+      const base = {
+        ...saved,
+        launch: { ...launch, readOnlyVolumes: retained },
+      };
+      const { expected: reference, verified } = await resolveReference(
+        base,
         binding,
         signal,
         work,
       );
+      // The retained tier may itself be v4 above the platform memory cap.
+      // Only strip the retiring volume role from this comparison.
+      assertReadonlyArtifactReferenceMatches(
+        { ...base, version: reference.version },
+        reference,
+        work.legacyDevice,
+      );
+      return verified;
     },
     /** Derive a stopped replacement from sealed Host inputs and keep the exact
      * work disk. The approved base upgrade requires the sealed runtime disk. */

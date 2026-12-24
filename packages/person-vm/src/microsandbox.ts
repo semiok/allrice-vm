@@ -205,7 +205,7 @@ type NativePaths = {
   upgrade?: PersonVmWebEndpointReceipt['upgrade'];
 };
 
-type RetainedMicrosandboxConfiguration = Readonly<{
+export type RetainedMicrosandboxConfiguration = Readonly<{
   binary: string;
   libkrunfw: string;
   agentd: string;
@@ -213,7 +213,7 @@ type RetainedMicrosandboxConfiguration = Readonly<{
   rootDiskGiB: number;
 }>;
 
-function configurationBytes(
+export function retainedMicrosandboxConfigurationBytes(
   options: RetainedMicrosandboxConfiguration,
   home: string,
   target: string,
@@ -301,7 +301,7 @@ export async function readRetainedMicrosandboxConfiguration(
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
   try {
-    const expected = configurationBytes(
+    const expected = retainedMicrosandboxConfigurationBytes(
       options,
       home,
       target,
@@ -313,7 +313,7 @@ export async function readRetainedMicrosandboxConfiguration(
       (stat.mode & 0o777) !== 0o600 ||
       stat.size >
         Buffer.byteLength(
-          configurationBytes(
+          retainedMicrosandboxConfigurationBytes(
             options,
             home,
             target,
@@ -340,7 +340,13 @@ export async function readRetainedMicrosandboxConfiguration(
       const memory = PersonVmLaunchMemoryMiBSchema.safeParse(previous);
       if (
         !memory.success ||
-        saved !== configurationBytes(options, home, target, memory.data)
+        saved !==
+          retainedMicrosandboxConfigurationBytes(
+            options,
+            home,
+            target,
+            memory.data,
+          )
       )
         throw new PersonVmAccountAttestationFailed();
     }
@@ -1445,7 +1451,12 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     const config = join(mount, 'msb-config.json');
     await writeFile(
       config,
-      configurationBytes(this.options, home, target, memoryMiB),
+      retainedMicrosandboxConfigurationBytes(
+        this.options,
+        home,
+        target,
+        memoryMiB,
+      ),
       {
         mode: 0o600,
       },

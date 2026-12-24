@@ -123,7 +123,8 @@ suite('P16 tenant MCP authority — actual isolated PostgreSQL', () => {
     vi.stubEnv('ALLRICE_PORTAL_MODE', 'split');
     vi.stubEnv('ALLRICE_PUBLIC_URL', 'https://app.example.test');
     vi.stubEnv('ALLRICE_ADMIN_PUBLIC_URL', 'https://admin.example.test');
-    vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'github');
+    vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'github,cloudMcp');
+    vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
     vi.stubEnv('ALLRICE_MCP_CREDENTIAL_KEY', key);
     try {
       const previous = await getGithubMcpSettings(f.context, db);
@@ -148,11 +149,21 @@ suite('P16 tenant MCP authority — actual isolated PostgreSQL', () => {
       const saved = await updateGithubMcpSettings(f.context, input, options);
       expect(saved).toMatchObject({ ready: true, callbackUrl });
       expect(await githubMcpOAuthReady(db)).toBe(true);
-      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', '');
+      vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '0');
       expect(await githubMcpOAuthReady(db)).toBe(false);
       expect(await getGithubMcpSettings(f.context, db)).toMatchObject({
+        secretConfigured: true,
         ready: false,
       });
+      vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
+      for (const capabilities of ['github', 'cloudMcp']) {
+        vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', capabilities);
+        expect(await githubMcpOAuthReady(db)).toBe(false);
+        expect(await getGithubMcpSettings(f.context, db)).toMatchObject({
+          secretConfigured: true,
+          ready: false,
+        });
+      }
       await expect(
         updateGithubMcpSettings(
           f.context,

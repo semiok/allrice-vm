@@ -10,7 +10,7 @@ vi.mock('node:fs/promises', () => ({
 
 afterEach(() => vi.restoreAllMocks());
 
-function census(command: string) {
+function census(command: string, privilegedUids = '0\t0\t0') {
   const uid = 1201;
   const sudo = process.pid + 1;
   vi.spyOn(process, 'getuid').mockReturnValue(uid);
@@ -33,7 +33,7 @@ function census(command: string) {
         return 'linux-fixture-boot';
       case 'status':
         return elevated
-          ? 'Uid:\t1201\t0\t0\t0\n'
+          ? `Uid:\t1201\t${privilegedUids}\n`
           : 'Uid:\t1201\t1201\t1201\t1201\n';
       case 'stat':
         return (
@@ -58,9 +58,13 @@ function census(command: string) {
   return sudo;
 }
 
-it('keeps a non-root census usable during authorized setuid storage maintenance', async () => {
+it.each([
+  ['setuid', '0\t0\t0'],
+  ['PERM_USER', '1201\t0\t1201'],
+])('reads a census during sudo %s', async (_state, uids) => {
   const sudo = census(
     '/usr/bin/sudo\0-n\0--\0/usr/local/libexec/allrice-storage-linux\0inventory\0',
+    uids,
   );
   const found = await readLinuxProcesses(AbortSignal.timeout(1_000), {
     environment: true,
@@ -85,6 +89,16 @@ it('keeps a non-root census usable during authorized setuid storage maintenance'
 it('still requires privileged procfs evidence for a different setuid invocation', async () => {
   census(
     '/usr/bin/sudo\0-n\0--\0/usr/bin/node\0/app/apps/worker/dist/index.js\0',
+  );
+  await expect(
+    readLinuxProcesses(AbortSignal.timeout(1_000), { environment: true }),
+  ).rejects.toMatchObject({ code: 'EACCES' });
+});
+
+it('requires procfs evidence when storage argv has no privileged UID', async () => {
+  census(
+    '/usr/bin/sudo\0-n\0--\0/usr/local/libexec/allrice-storage-linux\0inventory\0',
+    '1201\t1201\t1201',
   );
   await expect(
     readLinuxProcesses(AbortSignal.timeout(1_000), { environment: true }),
