@@ -608,8 +608,9 @@ export async function readRestoreArtifactProof(
   const descriptorSha256 = releaseDigest(descriptor).slice(7);
   if (descriptorSha256 !== native.readonlyDshDirectory.sealedManifestSha256)
     invalid('RESTORE_DESCRIPTOR_CHECKSUM');
-  const { hostDirectory, ...content } = JSON.parse(descriptor.toString());
-  if (hostDirectory !== layout.dshDirectory) invalid('RESTORE_DESCRIPTOR_LOCATION');
+  const { hostDirectory, descriptorPath, ...content } = JSON.parse(descriptor.toString());
+  if (hostDirectory !== layout.dshDirectory ||
+      (descriptorPath !== undefined && descriptorPath !== layout.descriptorPath)) invalid('RESTORE_DESCRIPTOR_LOCATION');
   const proof = {
     descriptorSha256,
     descriptorContent: releaseDigest(normalizedRestoreContent(content)),

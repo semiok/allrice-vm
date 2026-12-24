@@ -1414,7 +1414,8 @@ export function assertResignTransition(
       (oldScope.descriptorPath === newScope.descriptorPath &&
         (oldScope.descriptorSha256 !== newScope.descriptorSha256 ||
           oldScope.sealedManifestSha256 !== newScope.sealedManifestSha256)) ||
-      (oldScope.runtimeCandidatePath === newScope.runtimeCandidatePath &&
+      (oldScope.descriptorPath === newScope.descriptorPath &&
+        oldScope.runtimeCandidatePath === newScope.runtimeCandidatePath &&
         oldScope.runtimeCandidateSha256 !== newScope.runtimeCandidateSha256) ||
       !isDeepStrictEqual(
         readonlyContent(previous),

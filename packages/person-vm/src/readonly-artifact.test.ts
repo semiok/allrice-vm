@@ -25,6 +25,8 @@ import {
   createReadonlyDshDiskVerifier,
   createReadonlyVolumeResolver,
   createRetainedGuestArtifactVerifier,
+  rebindRestoredReadonlyReference,
+  ACCOUNT_WORK_DISK_NAME,
   hashCommandMemoryControlFiles,
   readonlyArtifactReference,
   selectedReadonlyRuntimeDisk,
@@ -1018,4 +1020,76 @@ it('pins the existing VM mode and command-memory mount across provisioning chang
   result.active_config.mounts[0]!.options!.readonly = true;
   result.active_config.mounts.push(mounts[0]!);
   expect(assert).toThrow('PROVIDER_FAILED');
+});
+
+
+it.each([false, true])('attests the relocated Account release and runtime transport (disk=%s)', async (useDisk) => {
+  const before = await fixture('shared release content');
+  const after = await fixture('shared release content');
+  const scope = { vmId: randomUUID(), personId: randomUUID(), organizationId: randomUUID() };
+  const profile: PersonVmLaunchProfile = {
+    imageRef: image, imageDigest: image.slice(image.lastIndexOf('@') + 1),
+    platform: 'linux/arm64', memoryMiB: 2048, readOnlyVolumes: [],
+  };
+  const probe = 'relocatable mount probe';
+  const probeSha256 = sha(probe);
+  async function layout(site: typeof before) {
+    const artifactRoot = join(site.root, 'volumes');
+    const mountDirectory = join(artifactRoot, '.mount-probe', probeSha256);
+    await mkdir(mountDirectory, { recursive: true });
+    await writeFile(join(mountDirectory, 'volume.ext4'), probe, { mode: 0o444 });
+    const disk = useDisk ? (await diskFixture(site.root, site.c)).disk : undefined;
+    const descriptor = JSON.parse(await readFile(site.c.descriptorPath, 'utf8'));
+    delete descriptor.hostDirectory;
+    delete descriptor.descriptorPath;
+    const layout = {
+      diskRoot: join(site.root, 'accounts'), descriptorPath: site.c.descriptorPath,
+      dshDirectory: site.c.hostDirectory, controlsHost: join(site.root, 'controls'),
+      artifactRoot, industryRoot: artifactRoot,
+      artifactProof: {
+        descriptorSha256: site.c.sealedManifestSha256,
+        descriptorContent: sha(JSON.stringify(descriptor)),
+        ...(disk && { candidateSha256: disk.candidateSha256, candidateContent: sha('same candidate ABI') }),
+      },
+      runtimeDisk: disk,
+    };
+    const work = {
+      hostPath: join(layout.diskRoot, 'mounts', scope.vmId, ACCOUNT_WORK_DISK_NAME),
+      inode: '42', accountImage: { volumeUuid: randomUUID(), inode: '84' },
+    };
+    const verify = createRetainedGuestArtifactVerifier({
+      directory: site.c, image, disk,
+      launch: { artifactRoot, probeSha256, resolveProfile: () => profile },
+    });
+    return { layout, work, verify, disk };
+  }
+  const source = await layout(before);
+  const target = await layout(after);
+  const original = {
+    version: 3, ...scope, ...before.c, descriptorSha256: before.c.sealedManifestSha256,
+    ...(source.disk && {
+      runtimeDiskPath: source.disk.diskPath,
+      runtimeDiskSha256: source.disk.diskSha256,
+      runtimeCandidatePath: source.disk.candidatePath,
+      runtimeCandidateSha256: source.disk.candidateSha256,
+    }),
+    launch: { ...profile,
+      mountProbe: { hostPath: join(source.layout.artifactRoot, '.mount-probe', probeSha256, 'volume.ext4'),
+        sha256: probeSha256 },
+      workDisk: source.work,
+    },
+  };
+  await expect(source.verify(original, scope, signal(), { reference: source.work }))
+    .resolves.toMatchObject({ descriptorSha256: before.c.sealedManifestSha256 });
+  const next = rebindRestoredReadonlyReference(original, {
+    original: source.work, restored: target.work,
+    layouts: { original: source.layout, restored: target.layout },
+  });
+  await expect(target.verify(next, scope, signal(), { reference: target.work }))
+    .resolves.toMatchObject({ descriptorSha256: after.c.sealedManifestSha256 });
+  expect(() => rebindRestoredReadonlyReference(original, {
+    original: source.work, restored: target.work,
+    layouts: { original: source.layout, restored: { ...target.layout,
+      artifactProof: { ...target.layout.artifactProof, descriptorContent: sha('different content') } } },
+  })).toThrow();
 });
