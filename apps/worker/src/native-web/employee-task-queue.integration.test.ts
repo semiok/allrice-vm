@@ -2091,6 +2091,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         | 'teamHistorySubjects'
         | 'returnFileProofIds'
         | 'brandMediaHistory'
+        | 'mcpHistory'
+        | 'mcpTools'
       >;
       excludeTeamHistory?: Awaited<
         ReturnType<ProductionAccountModelOwner['currentModel']>
@@ -2224,6 +2226,67 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     };
   }
+
+  it('holds MCP scope through A5 first write and publishes zero protected bytes after employee revocation', async (test) => {
+    await openModelGate(test);
+    const f = await setup();
+    const { db } = isolated;
+    const { organizationId, workspaceId, personId, employeeInstanceId } = f.a;
+    await db`insert into allrice_user_mcp_connections
+      (organization_id, workspace_id, person_id, app_key, provider, status,
+        connection_generation, credential_revision, oauth_app_id,
+        oauth_app_revision, external_account_label, composio_connected_account_id)
+      values (${organizationId}, ${workspaceId}, ${personId}, 'gmail',
+        'composio','active',1,1,'fixture',0,'fixture mailbox','ca_fixture')`;
+    const pin = {
+      workspaceId,
+      employeeInstanceId,
+      appKey: 'gmail' as const,
+      generation: 1,
+    };
+    const { admission } = await modelInbox(f, f.a, {
+      active: test.signal,
+      history: { mcpHistory: [pin], mcpTools: [pin] },
+    });
+    await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+      values (${admission.execution.runId}, ${organizationId}, ${workspaceId},
+        ${personId}, 'running', '{"generation":"4.0"}')`;
+    const first = vi.fn(async () => {});
+    await db.begin((tx) =>
+      withDEntryAccountFirstModelDispatch(
+        f.context,
+        f.a,
+        test.signal,
+        first,
+        tx,
+        (locked, active, readPrincipal) =>
+          admission.lockAdmission(active, locked, readPrincipal),
+      ),
+    );
+    expect(first).toHaveBeenCalledOnce();
+    const payload = Buffer.from('fixture protected MCP derivative');
+    const frames: Buffer[] = [];
+    const send = vi.fn(async (active: AbortSignal) => {
+      active.throwIfAborted();
+      frames.push(payload);
+    });
+    expect(admission.withSourceDelivery).toBeDefined();
+    await admission.withSourceDelivery!(test.signal, send);
+    expect(Buffer.concat(frames)).toEqual(payload);
+    frames.length = 0;
+    send.mockClear();
+    await db`insert into allrice_user_mcp_employee_exclusions
+      (organization_id, workspace_id, person_id, employee_instance_id, app_key)
+      values (${organizationId},${workspaceId},${personId},${employeeInstanceId},'gmail')`;
+    await expect(
+      admission.withSourceDelivery!(test.signal, send),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    expect(send).not.toHaveBeenCalled();
+    expect(Buffer.concat(frames)).toHaveLength(0);
+    await expect(
+      db.begin((tx) => admission.lockPluginModelDispatch!(test.signal, tx)),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+  });
 
   it('pins ordinary material history through model delivery and the final Web frame after Brand Media is offline', async (test) => {
     await openModelGate(test);
