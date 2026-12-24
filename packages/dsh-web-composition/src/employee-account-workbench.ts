@@ -618,8 +618,7 @@ export function bindEmployeeAccountWorkbench(
 
       // Conversation readiness can change without changing the sidebar.
       let publishedSidebar:
-        | ReturnType<typeof sidebarStatus.getSnapshot>
-        | undefined;
+        ReturnType<typeof sidebarStatus.getSnapshot> | undefined;
       function publish() {
         if (
           document.documentElement.hasAttribute(

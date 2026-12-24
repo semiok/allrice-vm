@@ -317,9 +317,7 @@ export function EmployeeSidebar({
         employeeCount={workspace?.employees.length}
         onOpenVocationalSkills={openManagement}
         onPrefetchVocationalSkills={port.prefetchVocationalSkills}
-        vocationalSkillsActive={
-          activePanelId === port.vocationalSkillsPanel
-        }
+        vocationalSkillsActive={activePanelId === port.vocationalSkillsPanel}
         employeeTree={
           mobileHidden ? null : (
             <>
