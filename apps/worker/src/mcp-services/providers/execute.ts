@@ -137,7 +137,11 @@ async function matchesFile(
   signal: AbortSignal,
 ) {
   const extension = filename.toLowerCase().split('.').at(-1);
-  if (extension === 'pdf') return bytes.subarray(0, 5).toString() === '%PDF-';
+  if (extension === 'pdf')
+    return (
+      /^%PDF-[12]\.[0-9]/u.test(bytes.subarray(0, 8).toString('ascii')) &&
+      /%%EOF\s*$/u.test(bytes.subarray(-1024).toString('ascii'))
+    );
   if (extension === 'docx' || extension === 'xlsx' || extension === 'pptx') {
     try {
       const archive = await openReferenceArchive(bytes, { signal });
@@ -160,9 +164,19 @@ async function matchesFile(
       return false;
     }
   }
-  return bytes
-    .subarray(0, 8)
-    .equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]));
+  if (
+    !bytes
+      .subarray(0, 8)
+      .equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]))
+  )
+    return false;
+  const stream =
+    extension === 'doc'
+      ? 'WordDocument'
+      : extension === 'xls'
+        ? 'Workbook'
+        : 'PowerPoint Document';
+  return bytes.includes(Buffer.from(stream + '\0', 'utf16le'));
 }
 
 export async function executeFeishuTool(input: {

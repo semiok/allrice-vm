@@ -1,12 +1,18 @@
 import { expect, it, vi } from 'vitest';
 import { feishuTools } from './feishu-tools.js';
+import { feishuAllowsTool } from './feishu-scopes.js';
 import { executeFeishuTool, providerModelText } from './execute.js';
 
 it('resolves a knowledge-base file, rechecks authority and downloads only from the official fixed Feishu path', async () => {
-  const tool = feishuTools.find(({ name }) => name === 'download_attachment')!;
+  const tool = feishuTools.find(
+    ({ name }) => name === 'download_wiki_attachment',
+  )!;
+  expect(feishuAllowsTool(tool.name, 'drive:drive:readonly')).toBe(false);
+  expect(
+    feishuAllowsTool(tool.name, 'drive:drive:readonly wiki:wiki:readonly'),
+  ).toBe(true);
   const input = tool.prepare({
-    kind: 'wiki',
-    token: 'node_fixture',
+    node_token: 'node_fixture',
     filename: '附件资料.pdf',
   });
   if (!('feishu' in input)) throw Error('Expected Feishu attachment plan');
@@ -17,7 +23,7 @@ it('resolves a knowledge-base file, rechecks authority and downloads only from t
     }),
   );
   const fetchDownload = vi.fn<typeof fetch>(
-    async () => new Response('%PDF-1.6 fixture'),
+    async () => new Response('%PDF-1.6\nfixture\n%%EOF\n'),
   );
   const beforeFollowup = vi.fn<() => Promise<void>>(async () => {});
   const signal = AbortSignal.timeout(2_000);
@@ -55,14 +61,19 @@ it('resolves a knowledge-base file, rechecks authority and downloads only from t
   expect(fetchDownload).toHaveBeenCalledOnce();
   expect(
     tool.prepare({
-      kind: 'file',
-      token: 'https://127.0.0.1/demo',
+      node_token: 'https://127.0.0.1/demo',
       filename: 'x.pdf',
     }),
-  ).toEqual({ invalidFields: ['token'] });
-  expect(
-    tool.prepare({ kind: 'file', token: 'valid', filename: '../x.pdf' }),
-  ).toEqual({ invalidFields: ['filename'] });
+  ).toEqual({ invalidFields: ['node_token'] });
+  expect(tool.prepare({ node_token: 'valid', filename: '../x.pdf' })).toEqual({
+    invalidFields: ['filename'],
+  });
+  fetchDownload.mockResolvedValueOnce(
+    new Response(`%PDF-1.6\n${invocation.token}\n%%EOF\n`),
+  );
+  await expect(executeFeishuTool(invocation)).rejects.toThrow(
+    'MCP_PROVIDER_NOT_ACCEPTED',
+  );
 });
 
 it('keeps a bounded, parseable provider result and removes credential fields and echoed secrets', () => {
