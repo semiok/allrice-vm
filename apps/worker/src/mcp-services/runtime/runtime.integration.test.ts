@@ -1037,6 +1037,53 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     }, 20_000);
 
+    it('settles explicit provider refusals without leaking details or blocking subsequent writes', async () => {
+      const provider = vi.fn<typeof fetch>();
+      provider
+        .mockResolvedValueOnce(
+          new Response('private supplier validation', { status: 422 }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            successful: false,
+            log_id: null,
+            error: 'private supplier validation',
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({ successful: true, data: { sent: true } }),
+        );
+      const f = await setup(provider);
+      try {
+        const args = {
+          to: 'foo@example.test',
+          subject: 'status',
+          body: 'fixed message',
+        };
+        for (const callId of ['invalid-http', 'invalid-tool']) {
+          const result = await f.invoke('send_email', callId, args);
+          expect(result.result).toMatchObject({ isError: true });
+          expect(JSON.stringify(result)).not.toContain('private supplier');
+          await expect(
+            readMcpRuntimeReceipt(
+              f.context,
+              'gmail',
+              accountMcpOperationId(f.proof('send_email', callId)),
+              f.db,
+            ),
+          ).resolves.toMatchObject({ outcome: 'rejected' });
+        }
+        await expect(
+          f.invoke('send_email', 'corrected', args),
+        ).resolves.toMatchObject({
+          result: { content: expect.any(Array) },
+        });
+        expect(provider).toHaveBeenCalledTimes(3);
+      } finally {
+        await f.close();
+      }
+    }, 20_000);
+
     it('retains an unknown after the supplier accepted the request transport and blocks later writes', async () => {
       const provider = vi.fn<typeof fetch>(async () => {
         throw Error('fixture downstream connection lost after sending');

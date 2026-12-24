@@ -84,8 +84,8 @@ const wikiNode = z.object({
 });
 const hostedReply = z.object({
   successful: z.boolean(),
-  data: z.unknown(),
-  log_id: z.string().max(256).optional(),
+  data: z.unknown().optional(),
+  log_id: z.unknown().optional(),
 });
 const safeReference = /^[A-Za-z0-9_-]{1,256}$/;
 
@@ -316,7 +316,7 @@ export async function executeHostedTool(input: {
     kind: 'data',
     value: result.data,
     reference:
-      result.log_id && safeReference.test(result.log_id)
+      typeof result.log_id === 'string' && safeReference.test(result.log_id)
         ? result.log_id
         : providerReference(result.data),
   };
