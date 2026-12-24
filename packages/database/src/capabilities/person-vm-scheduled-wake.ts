@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { accountBrandMediaRoot } from '../brand-media/account-root.ts';
 import { accountDelegationPublished } from '../d-entry-delegation.ts';
 import { assertDEntryCutoverAdmission } from '../d-entry-account-cutover.ts';
@@ -144,6 +145,7 @@ async function readWakeRosterEntries(
   allowEmpty = false,
   signal?: AbortSignal,
   allowPartial = false,
+  proofs?: Map<string, string>,
 ): Promise<PersonVmWebRoster | null> {
   signal?.throwIfAborted();
   const { personId, organizationId } = binding;
@@ -156,8 +158,20 @@ async function readWakeRosterEntries(
       instance_id: string;
       revision: number;
       version_id: string;
+      authorization?: unknown;
     }[]
   >`select i.workspace_id,i.id as instance_id,i.revision,a.employee_version_id as version_id
+  ${
+    proofs
+      ? tx`, jsonb_build_array(
+    extract(epoch from i.updated_at)::text,a.id,extract(epoch from a.updated_at)::text,e.id,extract(epoch from e.updated_at)::text,
+    extract(epoch from u.updated_at)::text,membership.id,extract(epoch from membership.updated_at)::text,
+    (select jsonb_agg(jsonb_build_array(d.id,d.revision_id,extract(epoch from d.updated_at)::text) order by d.id)
+       from allrice_platform_employee_tenant_assignments d where d.organization_id=o.id
+         and d.workspace_id=ws.id and d.tenant_employee_id=e.id and d.active)
+  ) as authorization`
+      : tx``
+  }
   from allrice_employee_instances i
   join allrice_employee_assignments a on a.id=i.assignment_id
     and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
@@ -168,7 +182,7 @@ async function readWakeRosterEntries(
   join allrice_organizations o on o.id=i.organization_id and o.archived_at is null
   join allrice_workspaces ws on ws.id=i.workspace_id and ws.organization_id=o.id and ws.archived_at is null
   join lateral (
-    select m.id from allrice_memberships m where m.organization_id=o.id and m.user_id=u.id
+    select m.id,m.updated_at from allrice_memberships m where m.organization_id=o.id and m.user_id=u.id
       and m.active and m.role in ('admin','member')
       and (m.workspace_id is null or m.workspace_id=ws.id)
     order by m.id limit 1 ${lock ? tx`for share of m ${lockWait}` : tx``}
@@ -239,6 +253,16 @@ async function readWakeRosterEntries(
     if (!(allowEmpty && !entries.length && released)) return null;
   }
   const facts = { personId, organizationId, entries: eligible };
+  if (proofs)
+    for (const row of rows) {
+      if (row.authorization && !withdrawn.has(row.instance_id))
+        proofs.set(
+          row.instance_id,
+          createHash('sha256')
+            .update(JSON.stringify([row.authorization, policy.revision]))
+            .digest('hex'),
+        );
+    }
   return {
     ...facts,
     digest: `sha256:${createHash('sha256').update(JSON.stringify(facts)).digest('hex')}`,
@@ -311,6 +335,7 @@ export async function readAccountScheduleWakeRoster(
       and not ${accountBrandMediaRoot(tx)} and ${accountDelegationPublished(tx)}
     order by n.native_session_id ${lock ? tx`for share of n,s nowait` : tx``}`;
   if (!allowPartial && rows.length !== ids.length) return null;
+  const proofs = new Map<string, string>();
   const roster = await readWakeRosterEntries(
     tx,
     binding,
@@ -319,6 +344,7 @@ export async function readAccountScheduleWakeRoster(
     false,
     undefined,
     allowPartial,
+    proofs,
   );
   if (!roster) return null;
   const byEmployee = new Map(
@@ -334,7 +360,7 @@ export async function readAccountScheduleWakeRoster(
   );
   return allowPartial ||
     (roots.size === ids.length && [...roots.values()].every(Boolean))
-    ? { roster, roots }
+    ? { roster, roots, proofs }
     : null;
 }
 
@@ -718,8 +744,11 @@ async function rescopeRevokedAccountWake(tx: TransactionSql) {
   const rejected = new Set(invalidated.map(({ id }) => id));
   const allowed = snapshots.filter((snapshot) => {
     const { origin, receiptId } = snapshot;
+    const proof = current?.proofs.get(origin.employeeInstanceId);
     return (
       !rejected.has(receiptId) &&
+      proof !== undefined &&
+      origin.bindingRef.endsWith(':' + proof) &&
       active(snapshot).every(({ sessionId }) => {
         const root = current?.roots.get(sessionId);
         return (
@@ -1209,7 +1238,10 @@ export function createPostgresPersonVmScheduledWakeStore(
         tx: TransactionSql,
         active: AbortSignal,
       ) => Promise<void>,
-      accountSessions?: readonly string[],
+      account?: {
+        sessions: readonly string[];
+        proofs: ReadonlyMap<string, string>;
+      },
     ): Promise<boolean> {
       // Read deployments after taking the employee key lock so the next
       // statement also sees any deployments inserted before that lock.
@@ -1218,21 +1250,28 @@ export function createPostgresPersonVmScheduledWakeStore(
         'isolation level read committed',
         signal,
         async (tx, active) => {
-          const roster = accountSessions
-            ? (
-                await readAccountScheduleWakeRoster(
-                  tx,
-                  binding,
-                  accountSessions,
-                  true,
-                )
-              )?.roster
-            : await readCompletePersonVmWakeRoster(
-                tx,
-                binding,
-                expected.entries,
-                true,
-              );
+          const accountRoster =
+            account &&
+            (await readAccountScheduleWakeRoster(
+              tx,
+              binding,
+              account.sessions,
+              true,
+            ));
+          if (
+            account &&
+            (!accountRoster ||
+              !isDeepStrictEqual(accountRoster.proofs, account.proofs))
+          )
+            return false;
+          const roster =
+            accountRoster?.roster ??
+            (await readCompletePersonVmWakeRoster(
+              tx,
+              binding,
+              expected.entries,
+              true,
+            ));
           if (roster?.digest !== expected.digest) return false;
           const [plan] = await tx<
             { receipt_ids: string[]; wake_at: Date | null }[]

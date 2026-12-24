@@ -2,6 +2,7 @@
 """Manage one sealed AllRice installation and its durable operation receipts."""
 
 import argparse
+from dataclasses import asdict
 import hashlib
 import json
 import os
@@ -109,8 +110,8 @@ def maintenance_token(install):
 def physical_drain(install, host, release, env, result):
     try:
         token = maintenance_token(install)
-        worker, _identity = host.health('worker', env, release)
-        web, _identity = host.health('web', env, release)
+        worker, worker_identity = host.health('worker', env, release)
+        web, web_identity = host.health('web', env, release)
     except (OpsError, OSError, ValueError, KeyError):
         finish(install, result, 'drain-declined')
         raise
@@ -123,6 +124,10 @@ def physical_drain(install, host, release, env, result):
             require(db_command(install, release, env, 'wake-window') == receipt['wake'],
                     'OPS_SCHEDULE_HANDOFF_CHANGED')
         result['shutdownClaim'] = receipt
+        result['sourceOwners'] = {
+            'worker': {'process': asdict(worker), 'bootId': worker_identity['bootId']},
+            'web': {'process': asdict(web), 'bootId': web_identity['bootId']},
+        }
         atomic_json(install.transaction_path, {**result, 'phase': 'worker-shutdown-claimed'})
         claim_started = True
 
@@ -166,6 +171,25 @@ def recover_rollback(install, host, pending, active, requested):
     db_command(install, release, env, 'compatible', manifest)
     expected = pending.get('handoff', {}).get('wake') or pending.get('shutdownClaim', {}).get('wake')
     require(expected is not None, 'OPS_RECOVERY_SCHEDULE_HANDOFF_UNKNOWN')
+    if host.proof('worker') is not None and active['current'] == prior:
+        require(pending['phase'] == 'worker-shutdown-claimed' and 'sourceOwners' in pending,
+                'OPS_RECOVERY_WORKER_STILL_LIVE')
+        # A timed-out shutdown claim can leave both original owners alive.
+        # Only reopen after the old Worker has left its drain state and the
+        # original generation still owns exactly the same committed wakes.
+        owners = {}
+        for role in SERVICE_ROLES:
+            proof, identity = host.health(role, env, release)
+            saved = pending['sourceOwners'][role]
+            require(asdict(proof) == saved['process'] and identity['bootId'] == saved['bootId'],
+                    'OPS_PREVIOUS_OWNER_CHANGED_DURING_DRAIN')
+            owners[role] = (proof, identity['bootId'])
+        host.verify_storage_offline(release)
+        verify_and_open(install, host, release, env, expected, owners)
+        result = {**pending, 'recovery': 'rollback', 'current': prior}
+        finish(install, result, 'rolled-back')
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if host.proof('worker') is not None:
         # An installed candidate may start its Worker before the Web startup
         # fails. Join that exact owner's drain under the still-closed gate.

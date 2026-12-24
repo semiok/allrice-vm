@@ -4389,7 +4389,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     };
   }
 
-  it.each(['scheduled', 'foreground', 'revoked employee', 'denied stop retry'] as const)(
+  it.each(['scheduled', 'foreground', 'revoked employee', 'reauthorized employee', 'denied stop retry'] as const)(
     'drains an Account Host with recurring and once wakes and claims the stopped epoch once (%s)',
     async (scenario) => {
     const f = await setup({ scheduledHandoff: true });
@@ -4442,7 +4442,8 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     return { employee, sessionId };
     }
     const once = await scheduleRoot();
-    const recurring = scenario === 'revoked employee' ? await scheduleRoot() : once;
+    const revoked = scenario === 'revoked employee' || scenario === 'reauthorized employee';
+    const recurring = revoked ? await scheduleRoot() : once;
     const sessionId = once.sessionId;
     const upcoming = Date.now() + 20 * 60_000;
     const first = {
@@ -4479,7 +4480,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       >
     >(async (_binding, _signal, expected) => {
       expect(expected?.map(({ id }) => id).sort()).toEqual(
-        scenario === 'revoked employee' ? ['recurring'] : ['once', 'recurring'],
+        revoked ? ['recurring'] : ['once', 'recurring'],
       );
     });
     const successorOpened = vi.fn<
@@ -4596,9 +4597,12 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
               select plan_id from person_vm_scheduled_wakes where person_id=${f.binding.personId}
                 and state='waiting' order by updated_at desc limit 1
             ) returning plan_id`;
-      if (scenario === 'revoked employee') {
-        await f.db`update allrice_employee_instances set archived_at=clock_timestamp()
+      if (revoked) {
+        await f.db`update allrice_employee_instances set archived_at=clock_timestamp(),updated_at=clock_timestamp()
           where id=${once.employee.id}`;
+        if (scenario === 'reauthorized employee')
+          await f.db`update allrice_employee_instances set archived_at=null,updated_at=clock_timestamp()
+            where id=${once.employee.id}`;
         expect(await f.db`select state from person_vm_scheduled_wakes where plan_id=${plan!.plan_id}`)
           .toEqual([{ state: 'blocked' }]);
       }

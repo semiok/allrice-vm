@@ -571,17 +571,22 @@ export function createProductionScheduledWake(input: {
     }
     const engine = createPersonVmScheduledWake(
       options(async () => {
-        const profiles = census.roster.entries.map((employee) => ({
-          origin: {
-            ...binding,
-            ...employee,
-            bindingRef: accountScheduleWakeRef + sample.host.generation,
-          },
-          receiptId: receiptId(requestId, employee.employeeInstanceId),
-          schedule: {
-            catalog: async () => grouped.get(employee.employeeInstanceId)!,
-          },
-        }));
+        const profiles = census.roster.entries.map((employee) => {
+          const proof = census.proofs.get(employee.employeeInstanceId);
+          if (!proof) throw uncertain();
+          return {
+            origin: {
+              ...binding,
+              ...employee,
+              bindingRef:
+                accountScheduleWakeRef + sample.host.generation + ':' + proof,
+            },
+            receiptId: receiptId(requestId, employee.employeeInstanceId),
+            schedule: {
+              catalog: async () => grouped.get(employee.employeeInstanceId)!,
+            },
+          };
+        });
         return {
           profiles,
           assertCurrent: request.assertStopCurrent,
@@ -629,7 +634,7 @@ export function createProductionScheduledWake(input: {
               void joined.catch(() => {});
             },
             authorize,
-            sessions,
+            { sessions, proofs: census.proofs },
           );
           if (!dispatched) throw uncertain();
         } finally {
