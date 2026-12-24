@@ -2452,8 +2452,7 @@ it.each(draftCleanupScopes)(
       : scope.endsWith('-account')
         ? 'account'
         : undefined;
-    const statusRequested = Promise.withResolvers<void>();
-    const statusReply = Promise.withResolvers<Response>();
+    let finishStatus: ((reply: Response) => void) | undefined;
     const statusDenial = () =>
       new Response(null, {
         status: 403,
@@ -2479,8 +2478,10 @@ it.each(draftCleanupScopes)(
               headers: { [accountSelectionDeniedHeader]: 'workspace' },
             }),
           );
-        statusRequested.resolve();
-        if (scope.startsWith('ws-')) return statusReply.promise;
+        if (scope.startsWith('ws-'))
+          return new Promise<Response>((resolve) => {
+            finishStatus = resolve;
+          });
         return Promise.resolve(statusDenial());
       }
       if (path.endsWith('/renew'))
@@ -2497,11 +2498,11 @@ it.each(draftCleanupScopes)(
         events.dispatchEvent(new Event('focus'));
       else f.socket().close(1012);
       if (scope.startsWith('ws-')) {
-        await statusRequested.promise;
+        await vi.waitFor(() => expect(finishStatus).toBeTypeOf('function'));
         if (scope === 'ws-unscoped') f.socket().close(4403);
         else revokeSocket();
         expect(f.workbench.signal.reason).toBe('denied');
-        statusReply.resolve(statusDenial());
+        finishStatus?.(statusDenial());
       }
       await vi.waitFor(() => expect(f.workbench.signal.reason).toBe('denied'));
       if (scope.startsWith('status-')) revokeSocket();
