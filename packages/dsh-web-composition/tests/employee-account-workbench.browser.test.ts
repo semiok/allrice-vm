@@ -16383,41 +16383,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 authorizedCatalog.scheduleDirectory.employees.length,
               ).toBeGreaterThan(1);
-              // The mount's receipt can be superseded before the native
-              // catalog settles. The picker uses its own scoped read when needed.
-              await page.waitForFunction(
-                ({ threadId, nativeSessionId }) => {
-                  const catalog = window.__a6Observed?.inspectSidebar(
-                    threadId,
-                    nativeSessionId,
-                  ).schedule;
-                  const snapshot = Reflect.get(
-                    document,
-                    Symbol.for('allrice.d-entry.schedule-directory'),
-                  );
-                  return (
-                    snapshot?.catalog?.manager === true ||
-                    (catalog?.status === 'error' && catalog.settled)
-                  );
-                },
-                {
-                  threadId: created.threadId,
-                  nativeSessionId: created.nativeSessionId,
-                },
-              );
-              await newAutomation.click();
-              await employeePicker.waitFor();
-              await waitForScheduleCatalog(created, {
-                employeeId: employeeInstanceId,
-              });
-              const automationAvatar = employeePicker
-                .getByRole('button', { name: '数据分析', exact: true })
-                .locator('svg[data-employee-avatar]');
-              expect(
-                await automationAvatar.getAttribute('data-employee-avatar'),
-              ).toBe('teal');
-              await page.keyboard.press('Escape');
-              await employeePicker.waitFor({ state: 'detached' });
               await waitForScheduleCatalog(created, {
                 employeeId: employeeInstanceId,
               });
@@ -16462,9 +16427,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 name: '产品策划',
                 exact: true,
               });
-              try {
+              const automationAvatar = employeePicker
+                .getByRole('button', { name: '数据分析', exact: true })
+                .locator('svg[data-employee-avatar]');
+              const chooseEmployeeForAutomation = async () => {
                 await newAutomation.click();
+                expect(
+                  await automationAvatar.getAttribute('data-employee-avatar'),
+                ).toBe('teal');
                 await employee.click();
+              };
+              try {
+                await chooseEmployeeForAutomation();
               } catch (cause) {
                 if (!(cause instanceof playwrightErrors.TimeoutError))
                   throw cause;
@@ -16485,8 +16459,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await waitForScheduleCatalog(created, {
                   employeeId: employeeInstanceId,
                 });
-                await newAutomation.click();
-                await employee.click();
+                await chooseEmployeeForAutomation();
               } finally {
                 await invalidation.evaluate((observer) => observer.stop());
                 await invalidation.dispose();
