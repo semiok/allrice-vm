@@ -9715,17 +9715,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('button', { name: '关闭', exact: true })
             .click();
           await terminalTab.waitFor({ state: 'hidden' });
-          await page.waitForFunction(({ threadId, nativeSessionId }) => {
-            const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
-            const root = port
-              ?.getDirectory()
-              ?.roots.find(({ target }) => target.threadId === threadId);
-            return (
-              root?.target.nativeSessionId === nativeSessionId &&
-              !root.signal.aborted &&
-              port?.isHostSelectionCurrent?.(root.target) === true
-            );
-          }, roots[0]!);
+          await page.waitForFunction(
+            ({ threadId, nativeSessionId }) => {
+              const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+              const root = port
+                ?.getDirectory()
+                ?.roots.find(({ target }) => target.threadId === threadId);
+              return (
+                root?.target.nativeSessionId === nativeSessionId &&
+                !root.signal.aborted &&
+                port?.isHostSelectionCurrent?.(root.target) === true
+              );
+            },
+            { threadId, nativeSessionId: roots[0]!.nativeSessionId },
+          );
           const attachment = page.waitForResponse(
             (reply) =>
               new URL(reply.url()).pathname ===
