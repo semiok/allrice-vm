@@ -368,6 +368,47 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
     type Fixture = Awaited<ReturnType<typeof setup>>;
 
+    it('classifies workbench entry publication loss at the workspace, login and account boundaries', async () => {
+      const f = await setup();
+      const { organizationId, personId } = f.host;
+      const workspaceId = f.fixture.workspace;
+      const loginSessionId = f.context.sessionId!;
+      const output = vi.fn();
+      const publish = () =>
+        publishDEntryAccountOutput(
+          {
+            organizationId,
+            personId,
+            workspaceId,
+            loginSessionId,
+            sources: [
+              {
+                employeeInstanceId: f.root.employeeInstanceId.toUpperCase(),
+                threadId: f.root.threadId.toUpperCase(),
+              },
+            ],
+          },
+          f.login.token,
+          new AbortController().signal,
+          output,
+          f.db,
+        );
+      await publish();
+      expect(output).toHaveBeenCalledTimes(1);
+      await f.db`update allrice_memberships set active=false where id=${f.fixture.membership}`;
+      await expect(publish()).rejects.toMatchObject({
+        draftScope: 'workspace',
+      });
+      await f.db`update allrice_memberships set active=true where id=${f.fixture.membership}`;
+      await f.db`update allrice_sessions set revoked_at=now() where id=${loginSessionId}`;
+      await expect(publish()).rejects.toMatchObject({
+        code: 'authentication_required',
+      });
+      await f.db`update allrice_users set status='disabled',updated_at=now() where id=${personId}`;
+      await expect(publish()).rejects.toMatchObject({ draftScope: 'account' });
+      expect(output).toHaveBeenCalledTimes(1);
+    });
+
     it('publishes batched terminal delegation receipts and team progress through Web and Worker', async () => {
       const f = await setup();
       const { db, host, root, jobId } = f;

@@ -271,19 +271,7 @@ function wrapSchedule(
     const readDirectory = useCallback(() => {
       if (directoryRead.current) return directoryRead.current;
       const pending = Promise.resolve()
-        .then(async () => {
-          const missingDirectory = () =>
-            manager &&
-            mounted.current &&
-            hasAccountScheduleDirectory() &&
-            !panelSchedule(manager);
-          try {
-            await props.onRetry();
-          } catch (error) {
-            if (!missingDirectory()) throw error;
-          }
-          if (missingDirectory()) await props.onRetry();
-        })
+        .then(props.onRetry)
         .finally(() => {
           if (directoryRead.current === pending)
             directoryRead.current = undefined;
@@ -381,11 +369,17 @@ function wrapSchedule(
         complete();
       };
       navigationSignal.addEventListener('abort', superseded, { once: true });
-      const ready = panelSchedule(manager)?.directory
-        ? undefined
-        : readDirectory();
-      if (ready) setReadingEmployees(true);
-      void (ready ?? Promise.resolve())
+      const canRead = () => !intent.signal.aborted && isCurrent();
+      const ready = async () => {
+        if (!canRead() || panelSchedule(manager)?.directory) return;
+        setReadingEmployees(true);
+        await readDirectory().catch(() => {});
+        // A manager mount or directory change can supersede the first read.
+        // Keep the explicit picker intent through one fresh authorized read.
+        if (canRead() && !panelSchedule(manager)?.directory)
+          await readDirectory();
+      };
+      void ready()
         .then(
           () => {
             if (intent.signal.aborted || !isCurrent()) return;

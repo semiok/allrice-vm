@@ -832,15 +832,18 @@ export async function clearAccountDraftHandoff(
       'workspaceId' | 'employeeInstanceId' | 'loginSessionId'
     >,
   ) =>
-    pointer.workspaceId === scope.workspaceId &&
+    pointer.workspaceId.toLowerCase() === scope.workspaceId.toLowerCase() &&
     (!scope.loginSessionId ||
-      pointer.loginSessionId === scope.loginSessionId) &&
+      pointer.loginSessionId.toLowerCase() ===
+        scope.loginSessionId.toLowerCase()) &&
     (!scope.employeeInstanceId ||
-      pointer.employeeInstanceId === scope.employeeInstanceId);
+      pointer.employeeInstanceId.toLowerCase() ===
+        scope.employeeInstanceId.toLowerCase());
   const handoffs = purgeAccountDraftHandoffs(
     (pointer) =>
       !matches(pointer) ||
-      (!!scope.threadId && pointer.threadId !== scope.threadId),
+      (!!scope.threadId &&
+        pointer.threadId.toLowerCase() !== scope.threadId.toLowerCase()),
     storage,
   );
   const pointersInaccessible = storage.accessDenied();
@@ -849,7 +852,8 @@ export async function clearAccountDraftHandoff(
       storage,
       (pointer) =>
         matches(pointer) &&
-        (!scope.threadId || pointer.operationId === scope.threadId),
+        (!scope.threadId ||
+          pointer.operationId.toLowerCase() === scope.threadId.toLowerCase()),
     ),
     scope.loginSessionId
       ? clearNativeDrafts(scope.loginSessionId, storage, scope)

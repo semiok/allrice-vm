@@ -359,7 +359,14 @@ async function lockBrowser(
   // Lock in the content-principal writer order. Each CTE depends on its
   // predecessor, including the stable tenant/workspace/user parents.
   const [authorized] = await tx<
-    { remaining: number | null; all_workspaces: boolean }[]
+    {
+      remaining: number | null;
+      organization_live: boolean;
+      workspace_live: boolean;
+      person_live: boolean;
+      workspace_member: boolean;
+      all_workspaces: boolean;
+    }[]
   >`
     with organization as materialized (
       select id from allrice_organizations where id=${organizationId} and archived_at is null and slug<>'allrice-platform' for share
@@ -383,16 +390,28 @@ async function lockBrowser(
         and (m.workspace_id is null or m.workspace_id=any(${workspaceIds}::uuid[]))
       order by m.id ${workspaceIds.length === 1 ? tx`limit 1` : tx``} for share of m
     )
-    select (1000 * extract(epoch from (login.expires_at - clock_timestamp())))::float8 as remaining,
+    select (select (1000 * extract(epoch from (login.expires_at - clock_timestamp())))::float8 from login) as remaining,
+      exists(select from organization) as organization_live,
+      exists(select from workspace where id=${workspaceId}) as workspace_live,
+      exists(select from person) as person_live,
+      exists(select from member m where m.workspace_id is null or m.workspace_id=${workspaceId}) as workspace_member,
       (select count(*) from workspace w where exists (
         select from member m where m.workspace_id is null or m.workspace_id=w.id
-      ))=${workspaceIds.length} as all_workspaces
-    from login where exists(select from member m where m.workspace_id is null or m.workspace_id=${workspaceId})`;
+      ))=${workspaceIds.length} as all_workspaces`;
   const received = performance.now();
-  if (!authorized) throw new DEntryAccountBrowserRevoked('workspace');
+  if (!authorized) throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
+  if (
+    !authorized.organization_live ||
+    (authorized.workspace_live && !authorized.person_live)
+  )
+    throw new DEntryAccountBrowserRevoked('account');
+  if (!authorized.workspace_live)
+    throw new DEntryAccountBrowserRevoked('workspace');
   const { remaining, all_workspaces } = authorized;
   if (remaining === null || remaining <= 0)
     return { publishBefore: -Infinity, confirmedExpiredAt: -Infinity };
+  if (!authorized.workspace_member)
+    throw new DEntryAccountBrowserRevoked('workspace');
   if (!all_workspaces) throw new DEntryAccountPublicationSourceDenied();
   if (!Number.isFinite(remaining))
     throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
@@ -781,7 +800,9 @@ async function lockSources(
   const { organizationId, workspaceId, personId, sources, owner } = scope;
   if (!sources.length) return;
   const ids = [
-    ...new Set(sources.map((source) => source.employeeInstanceId)),
+    ...new Set(
+      sources.map((source) => source.employeeInstanceId.toLowerCase()),
+    ),
   ].sort();
   const employees = await tx<
     {
@@ -815,9 +836,12 @@ async function lockSources(
     from locked i join assigned a on a.id=i.assignment_id`;
   const current = new Map(employees.map((employee) => [employee.id, employee]));
   for (const source of sources) {
-    const employee = current.get(source.employeeInstanceId);
+    const employee = current.get(source.employeeInstanceId.toLowerCase());
+    if (!employee || (employee.archived && !source.employeeArchived))
+      throw new DEntryAccountPublicationSourceDenied('authorization_denied', {
+        employeeInstanceId: source.employeeInstanceId,
+      });
     if (
-      !employee ||
       employee.archived !== Boolean(source.employeeArchived) ||
       (source.employeeRowVersions !== undefined &&
         (source.employeeRowVersions[0] !== employee.employee_row ||
@@ -827,9 +851,7 @@ async function lockSources(
       (source.employeeRevision !== undefined &&
         source.employeeRevision !== employee.revision)
     )
-      throw new DEntryAccountPublicationSourceDenied('authorization_denied', {
-        employeeInstanceId: source.employeeInstanceId,
-      });
+      return deny();
   }
   const threads = sources.filter((source) => source.threadId !== undefined);
   if (
@@ -841,7 +863,7 @@ async function lockSources(
   )
     return deny();
   const threadIds = [
-    ...new Set(threads.map((source) => source.threadId!)),
+    ...new Set(threads.map((source) => source.threadId!.toLowerCase())),
   ].sort();
   // A catalog writer may already hold the employee or deployment and be
   // about to update the assignment. Take these locks without waiting while
@@ -891,16 +913,18 @@ async function lockSources(
     );
   const bindings = new Map(rows.map((row) => [row.id, row]));
   for (const source of threads) {
-    const binding = bindings.get(source.threadId!);
+    const binding = bindings.get(source.threadId!.toLowerCase());
+    const archivedAt = binding?.archived_at?.toISOString() ?? null;
     if (
-      binding?.employee_instance_id !== source.employeeInstanceId ||
-      (binding.archived_at?.toISOString() ?? null) !==
-        (source.threadArchivedAt ?? null)
+      binding?.employee_instance_id !==
+        source.employeeInstanceId.toLowerCase() ||
+      (archivedAt && !source.threadArchivedAt)
     )
       throw new DEntryAccountPublicationSourceDenied('authorization_denied', {
         employeeInstanceId: source.employeeInstanceId,
         threadId: source.threadId,
       });
+    if (archivedAt !== (source.threadArchivedAt ?? null)) return deny();
   }
   const a2Ids = [
     ...new Set(

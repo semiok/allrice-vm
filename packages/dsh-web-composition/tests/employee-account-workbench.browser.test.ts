@@ -15919,21 +15919,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 authorizedCatalog.scheduleDirectory.employees.length,
               ).toBeGreaterThan(1);
-              // The employee picker uses the manager's published directory.
-              // The passive sidebar read can settle against another directory.
-              await page.waitForFunction((id) => {
-                const snapshot = Reflect.get(
-                  document,
-                  Symbol.for('allrice.d-entry.schedule-directory'),
-                );
-                return (
-                  snapshot?.catalog?.manager === true &&
-                  snapshot.directory.employees.length > 1 &&
-                  snapshot.directory.employees.some(
-                    (employee: { id: string }) => employee.id === id,
-                  )
-                );
-              }, employeeInstanceId);
               const invalidation = await page.evaluateHandle(() => {
                 const presentation = Symbol.for(
                   'allrice.d-entry.schedule-presentation',

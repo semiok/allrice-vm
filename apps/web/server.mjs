@@ -6,6 +6,7 @@ import {
   accountEntryDraftScopeHeader,
   accountEntrySessionHeader,
   accountPreviewMaxBytes,
+  accountSelectionDeniedHeader,
   accountStartupSelectionSchema,
   cloudArchitectureTranslationProblem,
   configuredCloudCommandRuntimeLimits,
@@ -183,10 +184,13 @@ export function handleDEntryBrowserHttp(
   const openingAccount = [
     '/',
     '/chatflow/4.0/account',
+    '/api/v1/d-entry/account/entry',
     '/api/v1/d-entry/account/prepare',
     '/api/v1/d-entry/account/first-entry',
     '/api/v1/d-entry/account/bootstrap',
   ].includes(path);
+  const openingAccountApi =
+    openingAccount && request.method === 'POST' && path.startsWith('/api/');
   return withDEntryAccountHttpPublication((current) => {
     const stop = new globalThis.AbortController();
     response.once('close', () => stop.abort());
@@ -240,12 +244,15 @@ export function handleDEntryBrowserHttp(
           attachmentRequestId,
         );
       let status =
-        accountRenewal || accountEntry || citationRecheck ? 503 : 403;
+        accountRenewal || openingAccountApi || citationRecheck ? 503 : 403;
       let entryDraftScope;
+      let selectionDraftScope;
       let panelAccessLoss;
       let packDisabled = false;
       if (scope && token) {
         if (error instanceof DEntryAccountBrowserRevoked) {
+          if (statusRead || accountRenewal || openingAccountApi)
+            selectionDraftScope = error.draftScope;
           if (accountEntry) {
             status = 403;
             if (error.draftScope)
@@ -266,15 +273,19 @@ export function handleDEntryBrowserHttp(
                 : 403;
           }
         } else if (
-          accountEntry &&
+          openingAccountApi &&
           error instanceof DEntryAccountPublicationSourceDenied &&
           error.draftScope
         ) {
           status = 403;
-          entryDraftScope = {
-            workspaceId: scope.workspaceId,
-            ...error.draftScope,
-          };
+          selectionDraftScope = error.draftScope.threadId
+            ? 'thread'
+            : 'employee';
+          if (accountEntry)
+            entryDraftScope = {
+              workspaceId: scope.workspaceId,
+              ...error.draftScope,
+            };
         } else if (
           citationRecheck &&
           error instanceof ScienceReviewBoardError &&
@@ -319,6 +330,10 @@ export function handleDEntryBrowserHttp(
           ...(entryDraftScope && {
             [accountEntryDraftScopeHeader]: JSON.stringify(entryDraftScope),
           }),
+          ...(!accountEntry &&
+            selectionDraftScope && {
+              [accountSelectionDeniedHeader]: selectionDraftScope,
+            }),
           ...(panelAccessLoss && {
             'x-allrice-panel-access-loss': panelAccessLoss,
           }),

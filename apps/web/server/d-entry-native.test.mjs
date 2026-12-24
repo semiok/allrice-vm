@@ -14,6 +14,7 @@ import {
   accountMuxSeatStream,
   accountMuxStreamLimit,
   accountPortalDeadlineHeader,
+  accountSelectionDeniedHeader,
 } from '@allrice/contracts';
 import {
   accountNavigationClaimPrefix,
@@ -312,6 +313,49 @@ it.each([
     expect(unbound.headers.has(accountEntrySessionHeader)).toBe(false);
     expect(unbound.headers.has(accountEntryDraftScopeHeader)).toBe(false);
     expect(await unbound.text()).toBe('');
+  },
+);
+
+it.each(['prepare', 'first-entry', 'bootstrap'])(
+  'keeps transient %s publication failure retryable and scopes confirmed account withdrawal',
+  async (endpoint) => {
+    const f = await fixture();
+    const { organizationId, workspaceId, personId } = f.worker.identity;
+    const loginSessionId = randomUUID();
+    let failure = new Error('database unavailable');
+    f.server.on('request', (request, response) => {
+      void handleDEntryBrowserHttp(
+        request,
+        response,
+        () => {
+          bindDEntryAccountHttpPublication({
+            organizationId,
+            workspaceId,
+            personId,
+            loginSessionId,
+            sources: [],
+          });
+          response.end('{"preparation":"private"}');
+        },
+        async () => {
+          throw failure;
+        },
+      );
+    });
+    const request = () =>
+      globalThis.fetch(f.origin + '/api/v1/d-entry/account/' + endpoint, {
+        method: 'POST',
+        headers: { cookie: 'allrice_session=original_browser_session_token' },
+      });
+    const unavailable = await request();
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.headers.has(accountSelectionDeniedHeader)).toBe(false);
+    expect(await unavailable.text()).toBe('');
+    failure = new DEntryAccountBrowserRevoked('account');
+    const denied = await request();
+    expect(denied.status).toBe(403);
+    expect(denied.headers.get(accountSelectionDeniedHeader)).toBe('account');
+    expect(await denied.text()).toBe('');
   },
 );
 

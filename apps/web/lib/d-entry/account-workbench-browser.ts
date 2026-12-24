@@ -17,6 +17,7 @@ import {
   accountModelSelectionRevisionHeader,
   accountPromptPendingSchema,
   accountPreparationResult,
+  accountSelectionDeniedHeader,
   accountStartupSelectionSchema,
   accountStartupTarget,
   type AccountStartupSelection,
@@ -2609,7 +2610,13 @@ export function createAccountWorkbenchBrowser(
     const reply = await request('status', { workspaceId, cursor }, caller);
     signal.throwIfAborted();
     caller?.throwIfAborted();
-    if (reply.status === 403) return cancel('denied');
+    if (reply.status === 403)
+      return cancel('denied', {
+        denied:
+          reply.headers.get(accountSelectionDeniedHeader) === 'account'
+            ? undefined
+            : { workspaceId },
+      });
     if (reply.status === 404) return renewAccount();
     if (!reply.ok) return;
     const current = accountDirectorySchema.parse(await reply.json());

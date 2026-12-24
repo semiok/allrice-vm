@@ -12,6 +12,7 @@ import { flushSync } from 'react-dom';
 import { Modal } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   accountEntrySessionHeader,
+  accountSelectionDeniedHeader,
   accountStartupTarget,
   accountFirstEntryResult,
   accountPreparationResult,
@@ -751,7 +752,8 @@ export function EmployeeAccountInitialSetup({
         controller.abort();
         stop();
         await finishAccountDraftCleanup(() =>
-          response.status === 401
+          response.status === 401 ||
+          response.headers.get(accountSelectionDeniedHeader) === 'account'
             ? clearLoginDraftHandoffs(sessionId)
             : clearAccountDraftHandoff({
                 workspaceId,
