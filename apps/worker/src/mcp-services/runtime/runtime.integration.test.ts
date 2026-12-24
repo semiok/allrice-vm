@@ -89,7 +89,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
     }, 30_000);
 
-    async function setup(fetchProvider: typeof fetch) {
+    async function setup(
+      fetchProvider: typeof fetch,
+      source: 'prompt' | 'delegation' = 'prompt',
+    ) {
       const { db } = fixture;
       const f = await createRunAuthorityFixture(db, { configure: false });
       const login = await database.createSession(f.user);
@@ -174,7 +177,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           claim_generation,native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation,
           native_receipt_id,native_message_id,native_cursor)
         values (${taskId},1,1,${f.user},${f.org},${f.workspace},${employee.id},${thread.id},
-          ${host.vmId},${nativeSessionId},'prompt',${taskId},${login.id},'{}','running',${claimId},${host.instanceId},
+          ${host.vmId},${nativeSessionId},${source},${taskId},${login.id},'{}','running',${claimId},${host.instanceId},
           1,${host.generation},${claimId},'dispatch',${host.instanceId},1,${host.generation},${messageId},${messageId},5)`;
       await db`insert into allrice_d_entry_account_execution_fences
         (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
@@ -280,97 +283,129 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       };
     }
 
-    it('projects only the actual executing employee, rejects an unproved call and validates parameters before sending', async () => {
-      const provider = vi.fn<typeof fetch>();
-      const f = await setup(provider);
-      try {
-        const pins = {
-          employeeInstanceId: f.employee.id,
-          appKey: 'gmail',
-          generation: 1,
-        };
-        await expect(f.rpc('allrice/catalog')).resolves.toMatchObject({
-          result: { services: [pins] },
-        });
-        await expect(f.rpc('tools/list')).resolves.toMatchObject({
-          result: {
-            tools: expect.arrayContaining([
-              expect.objectContaining({ name: 'send_email' }),
-            ]),
-          },
-        });
-        await expect(
-          f.rpc('tools/call', { name: 'send_email' }),
-        ).resolves.toEqual({ rejected: 403 });
-        await expect(
-          f.rpc(
-            'tools/call',
-            { name: 'send_email' },
-            {
-              ...f.proof('send_email', 'wrong-claim'),
-              claimId: randomUUID(),
+    it.each(['prompt', 'delegation'] as const)(
+      '%s projects only the actual executing employee, rejects an unproved call and validates parameters before sending',
+      async (source) => {
+        const provider = vi.fn<typeof fetch>();
+        const f = await setup(provider, source);
+        try {
+          const pins = {
+            employeeInstanceId: f.employee.id,
+            appKey: 'gmail',
+            generation: 1,
+          };
+          await expect(f.rpc('allrice/catalog')).resolves.toMatchObject({
+            result: { services: [pins] },
+          });
+          await expect(f.rpc('tools/list')).resolves.toMatchObject({
+            result: {
+              tools: expect.arrayContaining([
+                expect.objectContaining({ name: 'send_email' }),
+              ]),
             },
-          ),
-        ).resolves.toMatchObject({ error: { code: -32001 } });
-        await expect(
-          f.invoke('send_email', 'bad', {
-            to: 'bad-address',
-            subject: 'x',
-            body: 'test',
-          }),
-        ).resolves.toMatchObject({
-          result: {
-            isError: true,
-            content: [
-              expect.objectContaining({ text: expect.stringContaining('to') }),
-            ],
-          },
-        });
-        expect(provider).not.toHaveBeenCalled();
+          });
+          await expect(
+            f.rpc('tools/call', { name: 'send_email' }),
+          ).resolves.toEqual({ rejected: 403 });
+          await expect(
+            f.rpc(
+              'tools/call',
+              { name: 'send_email' },
+              {
+                ...f.proof('send_email', 'wrong-claim'),
+                claimId: randomUUID(),
+              },
+            ),
+          ).resolves.toMatchObject({ error: { code: -32001 } });
+          await expect(
+            f.invoke('send_email', 'bad', {
+              to: 'bad-address',
+              subject: 'x',
+              body: 'test',
+            }),
+          ).resolves.toMatchObject({
+            result: {
+              isError: true,
+              content: [
+                expect.objectContaining({
+                  text: expect.stringContaining('to'),
+                }),
+              ],
+            },
+          });
+          expect(provider).not.toHaveBeenCalled();
 
-        await setMcpServiceEmployees(
-          f.context,
-          'gmail',
-          {
-            enabled: false,
-            scope: 'selected',
-            employeeInstanceIds: [f.other.id],
-          },
-          null,
-          f.db,
-        );
-        await expect(f.rpc('allrice/catalog')).resolves.toMatchObject({
-          result: { services: [pins] },
-        });
-        await setMcpServiceEmployees(
-          f.context,
-          'gmail',
-          {
-            enabled: false,
-            scope: 'selected',
-            employeeInstanceIds: [f.employee.id],
-          },
-          null,
-          f.db,
-        );
-        await expect(f.rpc('allrice/catalog')).resolves.toMatchObject({
-          result: { services: [] },
-        });
-        await expect(
-          f.invoke('send_email', 'after-revoke', {
-            to: 'foo@example.test',
-            subject: 'x',
-            body: 'y',
-          }),
-        ).resolves.toMatchObject({ error: { code: -32001 } });
-        expect(provider).not.toHaveBeenCalled();
-        expect(
-          await f.db`select id from allrice_user_mcp_operation_receipts where person_id=${f.person.personId}`,
-        ).toHaveLength(0);
-      } finally {
-        await f.close();
-      }
-    }, 20_000);
+          await setMcpServiceEmployees(
+            f.context,
+            'gmail',
+            {
+              enabled: false,
+              scope: 'selected',
+              employeeInstanceIds: [f.other.id],
+            },
+            null,
+            f.db,
+          );
+          await expect(f.rpc('allrice/catalog')).resolves.toMatchObject({
+            result: { services: [pins] },
+          });
+          await setMcpServiceEmployees(
+            f.context,
+            'gmail',
+            {
+              enabled: false,
+              scope: 'selected',
+              employeeInstanceIds: [f.employee.id],
+            },
+            null,
+            f.db,
+          );
+          await expect(f.rpc('allrice/catalog')).resolves.toMatchObject({
+            result: { services: [] },
+          });
+          await expect(
+            f.invoke('send_email', 'after-revoke', {
+              to: 'foo@example.test',
+              subject: 'x',
+              body: 'y',
+            }),
+          ).resolves.toMatchObject({ error: { code: -32001 } });
+          expect(provider).not.toHaveBeenCalled();
+          if (source === 'delegation') {
+            await setMcpServiceEmployees(
+              f.context,
+              'gmail',
+              {
+                enabled: true,
+                scope: 'selected',
+                employeeInstanceIds: [f.employee.id],
+              },
+              null,
+              f.db,
+            );
+            await f.db`update allrice_d_entry_task_queue set input=jsonb_build_object('teamReturnToLead',true)
+            where id=${f.proof('send_email', 'fixture-return').taskId}`;
+            await expect(f.rpc('allrice/catalog')).resolves.toMatchObject({
+              result: { services: [] },
+            });
+            await expect(
+              f.invoke('send_email', 'return', {
+                to: 'foo@example.test',
+                subject: 'x',
+                body: 'y',
+              }),
+            ).resolves.toMatchObject({ error: { code: -32001 } });
+          }
+          expect(provider).not.toHaveBeenCalled();
+          expect(
+            await f.db`select id from allrice_user_mcp_operation_receipts where person_id=${f.person.personId}`,
+          ).toHaveLength(0);
+        } finally {
+          await f.close();
+        }
+      },
+      20_000,
+    );
 
     it('commits a single receipt, blocks a concurrent duplicate and withholds a result after revocation', async () => {
       const entered = deferred<void>();

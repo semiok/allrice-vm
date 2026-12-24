@@ -106,7 +106,7 @@ function committedCall(
     assistantId: assistant.data.message.id,
     assistantSequence: assistant.seq,
     sequence: call.seq,
-    depth: agent.session.header.parentSession ? 1 : 0,
+    depth: agent.session.header.origin === 'subagent' ? 1 : 0,
   } satisfies AccountMcpCall;
 }
 
