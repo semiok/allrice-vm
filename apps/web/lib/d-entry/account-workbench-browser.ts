@@ -53,6 +53,7 @@ import {
   openAccountIntentDatabase,
   pruneOtherLoginNativeDrafts,
   purgeAccountDraftHandoffs,
+  purgeDeferredAccountDraftHandoffs,
   purgeLegacyAccountDraftHandoff,
   readAccountDraftContinuation,
   readAccountDraftHandoffs,
@@ -3315,13 +3316,11 @@ export function createAccountWorkbenchBrowser(
   ) {
     if (next === 'accepted') {
       draftSkillCatalogs.delete(root.target.nativeSessionId);
-      void purgeAccountDraftHandoffs(
+      void purgeDeferredAccountDraftHandoffs(
         (pointer) =>
-          !pointer.deferred ||
-          !sameDraftLogin(pointer) ||
-          !sameSelection(pointer, root.target),
+          sameDraftLogin(pointer) && sameSelection(pointer, root.target),
         draftStorage,
-      );
+      ).catch(() => {});
     }
     const scope = blankScope(root.target);
     if (scope && knownRoot(root.target) === root)
@@ -5191,13 +5190,13 @@ export function createAccountWorkbenchBrowser(
       if (!id) return;
       const revision = handoffEpoch(scope);
       const lifetime = AbortSignal.any([active, signal, root.signal]);
-      function canRestore() {
+      function canRestore(deferred = saved?.deferred) {
         const workspace = directory.getDirectory()?.workspace;
         return (
           !lifetime.aborted &&
           handoffAllowed &&
           !!root &&
-          (!saved?.deferred ||
+          (!deferred ||
             (awaitingFirstPrompt(scope.threadId) &&
               !firstPrompt.wasAccepted(root))) &&
           revision === handoffEpoch(scope) &&
@@ -5214,7 +5213,10 @@ export function createAccountWorkbenchBrowser(
             saved,
             lifetime,
             consume,
-            (payload) => canRestore() && (!allow || allow(payload)),
+            (payload) =>
+              canRestore(payload.deferred) &&
+              (!payload.deferred || !!allow) &&
+              (!allow || allow(payload)),
             saved.deferred,
             draftStorage,
           );
@@ -5276,7 +5278,7 @@ export function createAccountWorkbenchBrowser(
           const payload = await readPayload();
           if (
             !payload ||
-            !canRestore() ||
+            !canRestore(payload.deferred) ||
             (!consume && allow && !allow(payload))
           )
             return;
@@ -5287,7 +5289,7 @@ export function createAccountWorkbenchBrowser(
           if (
             !consume &&
             saved &&
-            !saved.deferred &&
+            !payload.deferred &&
             draftStorageBaseline !== undefined &&
             draftStorageBaseline ===
               readDraftStorageBaseline(

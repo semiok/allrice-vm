@@ -2603,7 +2603,7 @@ it('requires successful backing-store deletion before acknowledging login cleanu
   expect(contents.has(native)).toBe(false);
 });
 
-it('removes newly stored attachment bytes if reading their backing pointer fails', async () => {
+it('leaves no new attachment bytes if reading their backing pointer fails', async () => {
   const f = fixture();
   const pointer = {
     ...f.first,
@@ -2627,6 +2627,56 @@ it('removes newly stored attachment bytes if reading their backing pointer fails
     await expect(
       consumeAccountDraftHandoff(pointer, new AbortController().signal),
     ).resolves.toBeUndefined();
+  } finally {
+    f.cancel();
+  }
+});
+
+it('clears the rejected workspace attachments when the tab cannot read its pointers', async () => {
+  const f = fixture();
+  const tab = new Map<string, string>();
+  const session = {
+    getItem: (key: string) => tab.get(key) ?? null,
+    setItem: (key: string, value: string) => tab.set(key, value),
+    removeItem: (key: string) => tab.delete(key),
+  };
+  vi.stubGlobal('sessionStorage', session);
+  const loginSessionId = f.workbench.loginSessionId!;
+  const target = { ...f.first, loginSessionId, unpublished: true };
+  const pointers = [
+    target,
+    { ...target, employeeInstanceId: crypto.randomUUID() },
+    { ...target, workspaceId: crypto.randomUUID() },
+    { ...target, loginSessionId: crypto.randomUUID() },
+  ].map((pointer) => ({ ...pointer, id: crypto.randomUUID() }));
+  try {
+    await saveAccountDraftHandoffs(
+      pointers.map((pointer) => ({
+        pointer,
+        payload: { files: [new File(['附件'], 'scope.txt')] },
+      })),
+      () => true,
+    );
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      get() {
+        throw new DOMException('Storage is disabled', 'SecurityError');
+      },
+    });
+    await expect(
+      clearAccountDraftHandoff({
+        loginSessionId,
+        workspaceId: target.workspaceId,
+      }),
+    ).resolves.toBe(true);
+    vi.stubGlobal('sessionStorage', session);
+    for (const [index, pointer] of pointers.entries()) {
+      const draft = await consumeAccountDraftHandoff(
+        pointer,
+        new AbortController().signal,
+      );
+      expect(draft?.files.length).toBe(index < 2 ? undefined : 1);
+    }
   } finally {
     f.cancel();
   }
@@ -3687,9 +3737,17 @@ it.each([false, true])(
   async (accepted) => {
     const f = fixture();
     const tab = new Map<string, string>();
+    let pointerWriteBlocked = false;
     vi.stubGlobal('sessionStorage', {
       getItem: (key: string) => tab.get(key) ?? null,
-      setItem: (key: string, value: string) => tab.set(key, value),
+      setItem: (key: string, value: string) => {
+        if (pointerWriteBlocked)
+          throw new DOMException(
+            'Pointer quota exceeded',
+            'QuotaExceededError',
+          );
+        tab.set(key, value);
+      },
       removeItem: (key: string) => tab.delete(key),
     });
     const bootstrap = {
@@ -3734,6 +3792,7 @@ it.each([false, true])(
         ],
         () => true,
       );
+      pointerWriteBlocked = true;
       expect(
         await first.workbench.consumeDraftHandoff!(
           scope,
@@ -3742,21 +3801,8 @@ it.each([false, true])(
           () => false,
         ),
       ).toBeUndefined();
-      await saveAccountDraftHandoffs(
-        [
-          {
-            pointer: { ...original, id: crypto.randomUUID() },
-            payload: { files: [], editor: { text: '新正文', references: [] } },
-          },
-        ],
-        () => true,
-      );
-      expect(
-        await next.workbench.consumeDraftHandoff!(scope, signal),
-      ).toMatchObject({
-        files: [],
-        editor: { text: '新正文' },
-      });
+      pointerWriteBlocked = false;
+      expect(readAccountDraftHandoffs()[0]?.deferred).toBeUndefined();
       const recoverOriginal = (payload: { editor?: { text: string } }) =>
         payload.editor?.text === editor.text;
       const reclaim = next.workbench.consumeDraftHandoff!;
@@ -3770,10 +3816,29 @@ it.each([false, true])(
         expect(
           await reclaim(scope, signal, true, recoverOriginal),
         ).toBeUndefined();
+        await vi.waitFor(() => expect(readAccountDraftHandoffs()).toEqual([]));
         expect(
           await consumeAccountDraftHandoff(original, signal),
         ).toBeUndefined();
       } else {
+        await saveAccountDraftHandoffs(
+          [
+            {
+              pointer: { ...original, id: crypto.randomUUID() },
+              payload: {
+                files: [],
+                editor: { text: '新正文', references: [] },
+              },
+            },
+          ],
+          () => true,
+        );
+        expect(
+          await next.workbench.consumeDraftHandoff!(scope, signal),
+        ).toMatchObject({
+          files: [],
+          editor: { text: '新正文' },
+        });
         expect(await reclaim(scope, signal, true, () => false)).toBeUndefined();
         const restored = await reclaim(scope, signal, true, recoverOriginal);
         expect(await restored?.files[0]?.text()).toBe('原始附件');
