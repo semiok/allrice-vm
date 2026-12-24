@@ -198,9 +198,9 @@ MET-308 PR-5 沿用 DSH 的 SessionController 目录、历史分页、follow 和
 
 MET-308 PR-8 修改同一 MET-225 行。A4 同代观察复用 DSH 收件记录。退出原 scope 后，由原 requestId 与 attempt 同时定位已写入的消息。只有 Guest 确认未接收才用原 requestId 重派一次，重派前复核当前登录、员工和委派授权。未确认任务的收口保留真正的外部副作用闸。目录绿点用已授权任务的原生结束轮次与 DSH 轮次投影匹配。已打开的根与祖先通过原生实时头核对 follow，冷读继续走目录。领取等待预算为 4 秒，实际 Guest 发布 pin 仍为 750ms。浏览器将两次以内的已知领取故障交给 DSH 原生续流，已有会话绑定直接打开，快照沿用 DSH Markdown 组件。上游提供等价的现权收件核对和 scoped follow 领取后，可撤下相应的适配分支。
 
-工作台使用 DSH 的公开 Session 绑定、事件窗口与 Conversation 插槽。离开主会话时最多复制最近 12 条消息的文本、滚动位置和已提交序号，内存预算为 1 MiB，默认覆盖 13 个主会话。缓存随登录、目录授权、员工版本与 Host 代际变更作废。实时引用由原生主视图、当前可见的子会话与团队成员视图各自管理。终止的历史引用在重新核权后重开，连接中断由原生 follow 恢复。会话地址及焦点状态留在当前标签页，跨窗口登出仍沿用登录失效广播。新建会话使用缓存引导卡，冷等待时展示等宽骨架。会话准入后显示原生输入框，调用方预置的草稿通过原生输入初始化。引导卡元数据由员工范围的观察共享，具体动作继续复核最新授权。MET-225 更新会话展示、侧栏引用生命周期、标签页状态与新会话引导行。
+工作台使用 DSH 的公开 Session 绑定、事件窗口与 Conversation 插槽。离开主会话时最多复制最近 12 条消息的文本、滚动位置和已提交序号，内存预算为 1 MiB，默认覆盖 13 个主会话。缓存随登录、目录授权、员工版本与 Host 代际变更作废。实时引用由原生主视图、当前可见的子会话与团队成员视图各自管理。终止的历史引用在重新核权后重开，连接中断由原生 follow 恢复。会话地址及焦点状态留在当前标签页，跨窗口登出仍沿用登录失效广播。新建会话沿用缓存引导卡，由真实 DSH Conversation 渲染原生输入框。等待超过 200 ms 时复用「正在启动工作空间」过场。调用方预置的草稿通过原生输入初始化。引导卡元数据由员工范围的观察共享，具体动作继续复核最新授权。MET-225 更新会话展示、侧栏引用生命周期、标签页状态与新会话引导行。
 
-MET-308 PR-15E 将零会话入口接到现有员工草稿。账号门卫先授权员工、启动 VM 并提供业务目录，原生目录订阅等到用户选中确切会话。首发沿用固定操作 ID 和原生 Session、输入及 A4 回执，目录据此发布首条会话。升级 DSH 时复核目录就绪触发的默认恢复、公开导航信号和首条原生输入回执。MET-225 更新账号接入与新会话引导行。
+零会话入口通过账号门卫授权目标员工、准备目标 VM 并打开原生空会话。IndexedDB 记录固定创建操作 ID。恢复本人已编辑的草稿时，按原会话和员工版本向 Host 重新核权。普通空白复用还须经过自动化目录验证。Host 权威受理首发后才把会话发布到侧栏历史。升级 DSH 时复核目录就绪触发的默认恢复、公开导航信号和首条原生输入回执。MET-225 更新账号接入与新会话引导行。
 
 ## 第二批验收后的接线修复（2026-10-01）
 
@@ -1094,11 +1094,20 @@ DSH rc.2 保留原生收件、轮次、工具执行与结果日志。Host 把团
 
 ## Account new-session composer
 
-The account draft has no native session before the first send. Its model and
-trigger menus use the public DSH menu primitives. They read the existing
-account model grant and threadless workbench catalogs. The native composer,
-input receipts and skill gestures take over on first send. File mentions
-use the existing immutable reference locators bound to the created AllRice
-thread. The Host gateway matches selected skill versions to native pre-step
-injections and holds the existing skill fence through the first wire write
-(`allrice-host-model-gateway-v1`).
+New and saved chats use the DSH Conversation composer, including scoped
+references, skills, attachments, model selection and reasoning. AllRice
+authorizes the native root and claims the creation UUID in IndexedDB. A
+`draft_first_prompt` birth keeps the root out of sidebar history until the
+Host records authoritative acceptance. The same composer stays mounted
+through the first prompt. Its draft remains available after rejection,
+and an unknown outcome is checked using the original request ID.
+
+Explicit new actions and confirmed zero-history entry can prepare a root.
+The account opening flow uses the existing workspace-start scene after a
+200 ms display delay while creation proceeds immediately. Same-tab
+restoration claims the original thread again and checks its current grant.
+The document handoff carries browser-owned files for the exact authorized
+root. Native storage owns editor content. The account adapter ties first-prompt
+skill versions to the authorized native catalog and actual editor commits.
+The vocational panel checks availability independently. The Host continues
+to read persisted model and skill fields from tasks created by older clients.

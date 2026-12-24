@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { accountEntrySessionHeader } from '@allrice/contracts';
 import {
   afterAll,
   beforeAll,
@@ -27,6 +28,7 @@ import {
   PATCH as updateTechnicalIssue,
 } from '../../app/api/v1/admin/technical-assistant/issues/[id]/route';
 import { POST as logout } from '../../app/api/v1/auth/logout/route';
+import { GET as session } from '../../app/api/v1/auth/session/route';
 import { POST as password } from '../../app/api/v1/auth/password/route';
 import { getRequestContext } from './session';
 import { resolvePortal } from '../portal/config';
@@ -191,13 +193,23 @@ integration('shared portal HTTP identity with real PostgreSQL', () => {
       (await signIn(credentials(next.name, 'incorrect-password'))).status,
     ).toBe(401);
     expect(jar.get('allrice_session')).toBe(previousCookie);
-    expect(await session()).toMatchObject({ actor: { id: old.user.id } });
+    const previousSession = await session();
+    expect(previousSession).toMatchObject({ actor: { id: old.user.id } });
 
-    expect((await signIn(credentials(next.name))).status).toBe(200);
+    const response = await signIn(credentials(next.name));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      revoked: previousSession!.sessionId,
+    });
     const replacement = jar.get('allrice_session')!;
     expect(await session()).toMatchObject({ actor: { id: next.user.id } });
     jar.set('allrice_session', previousCookie);
     expect(await session()).toBeNull();
+    const afterRevocation = await signIn(credentials(next.name));
+    expect(afterRevocation.status).toBe(200);
+    expect(await afterRevocation.json()).toMatchObject({
+      revoked: previousSession!.sessionId,
+    });
     jar.set('allrice_session', { value: independent.session.token });
     expect(await session()).toMatchObject({ actor: { id: old.user.id } });
     jar.set('allrice_session', replacement);
@@ -452,5 +464,53 @@ integration('shared portal HTTP identity with real PostgreSQL', () => {
         )
       ).status,
     ).toBe(401);
+  });
+
+  it('revokes the exact login after tenant access is withdrawn', async () => {
+    const a = await employee();
+    expect(
+      (
+        await signIn(
+          request('/api/v1/auth/login', {
+            username: a.name,
+            password: 'admin@321',
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    const contextRequest = request('/api/v1/auth/session');
+    const { sessionId } = (await getRequestContext(contextRequest))!;
+    expect(
+      (await session(contextRequest)).headers.has(accountEntrySessionHeader),
+    ).toBe(false);
+    await fixture.db`
+      update allrice_memberships set active = false
+      where user_id = ${a.user.id} and organization_id = ${a.organizationId}
+    `;
+    await expect(getRequestContext(contextRequest)).rejects.toMatchObject({
+      code: 'tenant_context_invalid',
+      loginSessionId: sessionId,
+    });
+    const withdrawn = await session(contextRequest);
+    expect(withdrawn.status).toBe(403);
+    expect(withdrawn.headers.get(accountEntrySessionHeader)).toBe(sessionId);
+    const logoutRequest = (expected: string) => {
+      const base = request('/api/v1/auth/logout');
+      const headers = new Headers(base.headers);
+      headers.set('x-allrice-expected-session-id', expected);
+      return new Request(base, { headers, method: 'POST' });
+    };
+    expect((await logout(logoutRequest(randomUUID()))).status).toBe(401);
+    const originalCookie = jar.get('allrice_session');
+    const response = await logout(logoutRequest(sessionId.toUpperCase()));
+    expect(response.status).toBe(204);
+    expect(response.headers.get('x-allrice-revoked-session-id')).toBe(
+      sessionId,
+    );
+    expect(jar.get('allrice_session')).toBe(originalCookie);
+    expect(await getRequestContext(contextRequest)).toBeNull();
+    const revoked = await session(contextRequest);
+    expect(revoked.status).toBe(401);
+    expect(revoked.headers.has(accountEntrySessionHeader)).toBe(false);
   });
 });

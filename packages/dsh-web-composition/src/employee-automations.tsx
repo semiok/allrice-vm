@@ -35,6 +35,7 @@ import {
   getSchedulePresentation,
   hasAccountScheduleDirectory,
   registerScheduleManager,
+  scheduleManagerHasRequestedCatalog,
   subscribeScheduleDirectory,
 } from '../../../apps/web/lib/d-entry/schedule-directory';
 import {
@@ -320,10 +321,10 @@ function wrapSchedule(
     useEffect(() => {
       if (!manager) return;
       let mounted = true;
-      // The native catalog may already have a passive subscriber. Refresh
-      // once the manager is mounted even when its first response is pending.
+      // The first native subscriber may already have requested a manager
+      // catalog. Only upgrade a read that began before the panel mounted.
       queueMicrotask(() => {
-        if (mounted)
+        if (mounted && !scheduleManagerHasRequestedCatalog())
           void readDirectory().catch(() => {
             if (mounted) setFailure(true);
           });
@@ -331,7 +332,7 @@ function wrapSchedule(
       return () => {
         mounted = false;
       };
-    }, [readDirectory]);
+    }, [manager, readDirectory]);
 
     useEffect(() => {
       if (
@@ -369,11 +370,17 @@ function wrapSchedule(
         complete();
       };
       navigationSignal.addEventListener('abort', superseded, { once: true });
-      const ready = panelSchedule(manager)?.directory
-        ? undefined
-        : readDirectory();
-      if (ready) setReadingEmployees(true);
-      void (ready ?? Promise.resolve())
+      const canRead = () => !intent.signal.aborted && isCurrent();
+      const ready = async () => {
+        if (!canRead() || panelSchedule(manager)?.directory) return;
+        setReadingEmployees(true);
+        await readDirectory().catch(() => {});
+        // A manager mount or directory change can supersede the first read.
+        // Keep the explicit picker intent through one fresh authorized read.
+        if (canRead() && !panelSchedule(manager)?.directory)
+          await readDirectory();
+      };
+      void ready()
         .then(
           () => {
             if (intent.signal.aborted || !isCurrent()) return;
@@ -716,7 +723,7 @@ export function bindEmployeeAutomationNavigation(
   scope: {
     current(): { workspaceId: string; accountId?: string } | undefined;
     subscribe(listener: () => void): () => void;
-    cancelStartupRestore(): void;
+    cancelPendingSessionOpening(): void;
     bindGrant(authority: AbortSignal): void;
   },
 ) {
@@ -753,7 +760,7 @@ export function bindEmployeeAutomationNavigation(
       const target = scope.current();
       if (lifetime.aborted || !isAuthorized() || !target) return;
       cancelPending?.();
-      scope.cancelStartupRestore();
+      scope.cancelPendingSessionOpening();
       if (hasSchedules()) {
         ctx.layout.selectPanel(panel);
         return;

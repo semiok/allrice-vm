@@ -147,43 +147,65 @@ function createHarness(
 }
 
 describe('bindCancelledQueuedPromptConvergence', () => {
-  it('reports only the submission ID created by the observed send', async () => {
+  it('waits for a readable queue before the first native send and checks the restored receipt', async () => {
     const harness = createHarness(async () => ({ ok: true }));
+    Object.assign(harness.session, { getSnapshot: () => ({ blank: true }) });
+    const ready = Promise.withResolvers<boolean>();
     const signal = new AbortController().signal;
-    const report = vi.fn();
+    const read = vi.fn().mockReturnValue(undefined);
+    const begin = vi.fn().mockReturnValue(true);
+    const finish = vi.fn().mockReturnValue(false);
+    const wasAccepted = vi.fn().mockReturnValue(false);
     const tracker = {
-      read: vi
-        .fn()
-        .mockReturnValueOnce({ requestId: 'other', phase: 'checking' }),
+      read,
       readAuthority: () => signal,
+      wasAccepted,
+      begin,
+      finish,
     } as unknown as AccountFirstPromptTracker;
-    const selection = {
-      getSnapshot: () => ({
-        root: { target: { nativeSessionId: harness.session.sessionId } },
-      }),
-    } as unknown as EmployeeAccountSelection;
+    const view = {
+      root: { target: { nativeSessionId: harness.session.sessionId } },
+      signal,
+    } as ReturnType<EmployeeAccountSelection['getSnapshot']>;
+    const selection = { getSnapshot: () => view } as EmployeeAccountSelection;
+    const waitForQueue = vi.fn(() => ready.promise);
     const scope = harness.root.plugin((ctx) =>
-      bindCancelledQueuedPromptConvergence(
-        ctx,
-        undefined,
-        { tracker, selection },
-        new WeakMap([[signal, { begin: report }]]),
-      ),
+      bindCancelledQueuedPromptConvergence(ctx, undefined, {
+        tracker,
+        selection,
+        waitForQueue,
+      }),
     );
     await scope;
     try {
-      const send = () =>
+      const send = harness.conversation.sendSession(
+        harness.session,
+        '我的首问',
+        [],
+        'queue',
+        signal,
+      );
+      await vi.waitFor(() => expect(waitForQueue).toHaveBeenCalledOnce());
+      expect(begin).not.toHaveBeenCalled();
+      read.mockReturnValue({ requestId: 'prior', phase: 'checking' });
+      ready.resolve(true);
+      expect(await send).toEqual({
+        kind: 'error',
+        text: '正在核对首条消息，请稍候。',
+      });
+      expect(begin).not.toHaveBeenCalled();
+      wasAccepted.mockReturnValue(true);
+      await expect(
         harness.conversation.sendSession(
           harness.session,
-          '我的首问',
+          '下一条消息',
           [],
           'queue',
           signal,
-        );
-      expect((await send()).kind).toBe('error');
-      expect(report).not.toHaveBeenCalled();
-      expect((await send()).kind).toBe('success');
-      expect(report.mock.calls).toEqual([['req-1']]);
+        ),
+      ).resolves.toEqual({ kind: 'success' });
+      expect(waitForQueue).toHaveBeenCalledOnce();
+      expect(begin).not.toHaveBeenCalled();
     } finally {
       await scope.dispose();
     }

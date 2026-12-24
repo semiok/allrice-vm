@@ -46,6 +46,7 @@ export function apply(
     keepaliveHistoryCount = 0,
     firstPromptLifecycle = false,
     firstPromptDraftSkill = false,
+    composerGeometry = false,
   } = {},
 ) {
   const isolationRuns = new Map();
@@ -208,6 +209,14 @@ export function apply(
           messages: request.messages,
         });
         const text = '已收到首发材料。';
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+      if (composerGeometry && isAgentLoopRequest(request)) {
+        const text = '已收到几何测试消息。';
         yield { type: 'block-start', index: 0, blockType: 'text' };
         yield { type: 'text-delta', index: 0, text };
         yield { type: 'block-end', index: 0, block: { type: 'text', text } };

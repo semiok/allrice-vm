@@ -32,14 +32,20 @@ export function employeeEntryQuery(query: string, prepare: boolean) {
   const selection = DEntrySelectionInputSchema.safeParse(
     Object.fromEntries(params),
   );
-  const operation = UuidSchema.optional().safeParse(rawOperation ?? undefined);
+  const operation = DEntrySelectionInputSchema.shape.threadId.safeParse(
+    rawOperation ?? undefined,
+  );
   if (
     !selection.success ||
     !operation.success ||
     (operation.data && selection.data.threadId)
   )
     throw new EmployeeEntryError(400);
-  return { params, selection: selection.data, operationId: operation.data };
+  return {
+    params: new URLSearchParams(selection.data),
+    selection: selection.data,
+    operationId: operation.data,
+  };
 }
 
 /** If a proxy strips document headers, the prepared URL can land here again. */
@@ -59,6 +65,71 @@ export function allowAccountDocumentHandoff(
     return true;
   } catch {
     return !atDestination || retry;
+  }
+}
+
+const draftHistoryKey = 'allrice.account-draft-history';
+
+export const openedAccountDraftSchema = DEntrySelectionInputSchema.extend({
+  employeeVersionId: UuidSchema.optional(),
+});
+
+export function rememberAccountDraftHistory(
+  href: string,
+  loginSessionId: string,
+) {
+  const params = new URL(href, location.href).searchParams;
+  if (params.get('mode') !== 'draft') return;
+  try {
+    const workspaceId = params.get('workspaceId')?.toLowerCase();
+    const employeeId = params.get('employeeInstanceId')?.toLowerCase();
+    const opened = openedAccountDraftSchema.safeParse(
+      history.state?.allriceOpenedDraft,
+    );
+    const matching =
+      opened.success &&
+      opened.data.workspaceId === workspaceId &&
+      opened.data.employeeInstanceId === employeeId
+        ? opened.data
+        : undefined;
+    sessionStorage.setItem(
+      draftHistoryKey,
+      JSON.stringify([
+        loginSessionId,
+        workspaceId,
+        employeeId,
+        matching?.threadId,
+        matching?.employeeVersionId,
+      ]),
+    );
+  } catch {
+    // A restricted browser can still use its normal history entry state.
+  }
+}
+
+export function consumeAccountDraftHistory(
+  selection: DEntrySelectionInput,
+  loginSessionId: string,
+) {
+  try {
+    const saved = sessionStorage.getItem(draftHistoryKey);
+    sessionStorage.removeItem(draftHistoryKey);
+    const marker: unknown = JSON.parse(saved ?? 'null');
+    if (
+      Array.isArray(marker) &&
+      marker[0] === loginSessionId &&
+      typeof marker[1] === 'string' &&
+      marker[1].toLowerCase() === selection.workspaceId &&
+      typeof marker[2] === 'string' &&
+      marker[2].toLowerCase() === selection.employeeInstanceId
+    )
+      return {
+        threadId: DEntrySelectionInputSchema.shape.threadId.safeParse(marker[3])
+          .data,
+        employeeVersionId: UuidSchema.safeParse(marker[4]).data,
+      };
+  } catch {
+    // An unavailable marker cannot authorize an historical draft restore.
   }
 }
 

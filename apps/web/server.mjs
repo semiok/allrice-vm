@@ -3,10 +3,12 @@ import { portalEntries } from './server/portal-hosts.mjs';
 import {
   accountAttachmentRequestIdHeader,
   accountDocumentRoutingHeader,
+  accountEntrySessionHeader,
   accountPreviewMaxBytes,
   accountStartupSelectionSchema,
   cloudArchitectureTranslationProblem,
   configuredCloudCommandRuntimeLimits,
+  loginLandingSessionParam,
   runtimeFeatureEnabled,
   projectDEntryModelHistory,
   scienceReviewPackDisabledHeader,
@@ -16,13 +18,14 @@ import console from 'node:console';
 import { once } from 'node:events';
 import { Server } from 'node:http';
 import process from 'node:process';
-import { fileURLToPath, URL } from 'node:url';
+import { fileURLToPath, URL, URLSearchParams } from 'node:url';
 
 import { bridgeSocketPath } from '@allrice/contracts';
 import {
   closeDatabase,
   createBridgeConnectionAuthority,
   DataAccessError,
+  IdentityError,
   DEntryA2WriteFrozenError,
   DEntryAccountBrowserRevoked,
   DEntryAccountPublicationSourceDenied,
@@ -30,6 +33,7 @@ import {
   explainDEntryAccountBrowserDenial,
   resolveProjectPreviewAccess,
   readServicePersonVmEmployeePortSlots,
+  readAuthenticatedSession,
   installDevProducerLifecycle,
   pingDatabase,
   readServiceBuildIdentity,
@@ -160,6 +164,53 @@ function browserSession(request) {
   if (/^[A-Za-z0-9_-]{16,4096}$/.test(token)) return token;
 }
 
+/** Bind the actual document request to the login that finished local cleanup.
+ * @param {import('node:http').IncomingMessage} request
+ * @param {import('node:http').ServerResponse} response
+ * @param {() => void | Promise<void>} handle
+ * @param {(token: string) => Promise<{ sessionId?: string | null } | null>} [authenticate]
+ */
+export async function handleLoginLanding(
+  request,
+  response,
+  handle,
+  authenticate = readAuthenticatedSession,
+) {
+  if (
+    request.method !== 'GET' ||
+    !request.url?.includes(loginLandingSessionParam)
+  )
+    return handle();
+  const origin = 'http://allrice.invalid';
+  const target = new URL(request.url, origin);
+  const expected = target.searchParams.getAll(loginLandingSessionParam);
+  if (!expected.length || target.origin !== origin) return handle();
+  target.searchParams.delete(loginLandingSessionParam);
+  const token = browserSession(request);
+  const context =
+    token && expected.length === 1
+      ? await authenticate(token).catch((error) => {
+          if (
+            error instanceof IdentityError &&
+            error.code === 'tenant_context_invalid'
+          )
+            return { sessionId: error.loginSessionId };
+          throw error;
+        })
+      : null;
+  response.setHeader('cache-control', 'private, no-store');
+  response.setHeader('referrer-policy', 'no-referrer');
+  if (!context?.sessionId || context.sessionId !== expected[0]?.toLowerCase()) {
+    const query = new URLSearchParams({
+      next: target.pathname + target.search,
+    });
+    response.writeHead(303, { location: '/login?' + query }).end();
+    return;
+  }
+  request.url = target.pathname + target.search;
+  return handle();
+}
+
 /** Next can wait for a body read or drain after constructing its Response.
  * The original ServerResponse write/end are the last synchronous handoff. */
 export function handleDEntryBrowserHttp(
@@ -174,15 +225,22 @@ export function handleDEntryBrowserHttp(
     request.method === 'POST' && path === '/api/v1/d-entry/account/status';
   const accountRenewal =
     request.method === 'POST' && path === '/api/v1/d-entry/account/renew';
+  const accountSelection =
+    request.method === 'POST' && path === '/api/v1/d-entry/account/select';
+  const accountEntry =
+    request.method === 'POST' && path === '/api/v1/d-entry/account/entry';
   const citationRecheck = scienceCitationHttpPath(request.method, path);
   const brandMediaPanel = brandMediaPanelHttpPath(request.method, path);
   const openingAccount = [
     '/',
     '/chatflow/4.0/account',
+    '/api/v1/d-entry/account/entry',
     '/api/v1/d-entry/account/prepare',
     '/api/v1/d-entry/account/first-entry',
     '/api/v1/d-entry/account/bootstrap',
   ].includes(path);
+  const openingAccountApi =
+    openingAccount && request.method === 'POST' && path.startsWith('/api/');
   return withDEntryAccountHttpPublication((current) => {
     const stop = new globalThis.AbortController();
     response.once('close', () => stop.abort());
@@ -235,12 +293,21 @@ export function handleDEntryBrowserHttp(
           accountAttachmentRequestIdHeader,
           attachmentRequestId,
         );
-      let status = accountRenewal || citationRecheck ? 503 : 403;
+      let status =
+        accountRenewal ||
+        accountSelection ||
+        openingAccountApi ||
+        (openingAccount && scope) ||
+        citationRecheck
+          ? 503
+          : 403;
       let panelAccessLoss;
       let packDisabled = false;
       if (scope && token) {
         if (error instanceof DEntryAccountBrowserRevoked) {
-          if (citationRecheck) {
+          if (accountEntry) {
+            status = 403;
+          } else if (citationRecheck) {
             status = 403;
             panelAccessLoss = 'workspace';
           } else {
@@ -252,6 +319,18 @@ export function handleDEntryBrowserHttp(
                 ? 410
                 : 403;
           }
+        } else if (
+          error instanceof DEntryAccountPublicationSourceDenied &&
+          error.selection &&
+          (openingAccountApi ||
+            (accountSelection &&
+              scope.selectionTarget?.employeeInstanceId.toLowerCase() ===
+                error.selection.employeeInstanceId.toLowerCase() &&
+              (!error.selection.threadId ||
+                scope.selectionTarget.threadId.toLowerCase() ===
+                  error.selection.threadId.toLowerCase())))
+        ) {
+          status = 403;
         } else if (
           citationRecheck &&
           error instanceof ScienceReviewBoardError &&
@@ -287,6 +366,12 @@ export function handleDEntryBrowserHttp(
         nativeHead(panelProblem?.status ?? status, {
           ...panelProblem?.headers,
           'cache-control': 'private, no-store',
+          ...(accountEntry &&
+            token &&
+            scope?.loginSessionId &&
+            status === 401 && {
+              [accountEntrySessionHeader]: scope.loginSessionId,
+            }),
           ...(panelAccessLoss && {
             'x-allrice-panel-access-loss': panelAccessLoss,
           }),
@@ -615,7 +700,10 @@ export async function startAllRiceWeb({
     });
   }
   server.on('request', (req, res) => {
-    const run = () => handleDEntryBrowserHttp(req, res, () => handle(req, res));
+    const run = () =>
+      handleLoginLanding(req, res, () =>
+        handleDEntryBrowserHttp(req, res, () => handle(req, res)),
+      );
     void (transportServer ? observePreviewHttp(req, res, run) : run()).catch(
       () => {
         if (!res.headersSent) res.writeHead(500);

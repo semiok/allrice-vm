@@ -832,19 +832,21 @@ function accountMuxSource(source) {
 
   // Scope each item after iteration yields. Wrap the whole item so its
   // delivery and title projection retain the same endpoint across awaits.
-  const item =
-    /for await \(const item of stream\) \{\s+if \(item\.scopeId !== scopeId \|\|\s+!isRemoteJsonValue\(item\.value\)\)\s+throw denied\(\);(?=\s+const (?:accessCatalog = endpoint|current = authority))/u.exec(
-      source,
-    )?.[0];
   const itemEnd =
     /\}(\s+\}\s+finally \{\s+scheduleObservers\.delete\(notifySchedule\);)/u.exec(
       source,
     );
-  const first = item === undefined ? -1 : source.indexOf(item);
-  const last = itemEnd?.index ?? -1;
-  if (!item || !itemEnd || first < 0 || last < first)
-    throw Error('BENCH_TRACE_ANCHOR_CHANGED account-mux-item');
-  const itemBody = source.slice(first, last);
+  if (!itemEnd) throw Error('BENCH_TRACE_ANCHOR_CHANGED account-mux-item');
+  const last = itemEnd.index;
+  const item = [
+    ...source
+      .slice(0, last)
+      .matchAll(
+        /for await \(const item of stream\) \{\s+if \(item\.scopeId !== scopeId \|\|\s+!isRemoteJsonValue\(item\.value\)\)\s+throw denied\(\);/gu,
+      ),
+  ].at(-1);
+  if (!item) throw Error('BENCH_TRACE_ANCHOR_CHANGED account-mux-item');
+  const itemBody = source.slice(item.index, last);
   const modelOnly = /if \(!rest\.length\)\s+continue;/u.exec(itemBody)?.[0];
   if (!modelOnly)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED account-mux-model-only');

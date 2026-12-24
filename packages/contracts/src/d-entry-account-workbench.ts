@@ -4,6 +4,7 @@ import {
   DEntryProfileInjectionSchema,
   DEntryPageUnarySchema,
   DEntrySelectionInputSchema,
+  DEntryThreadSelectionInputSchema,
   type DEntrySelectionInput,
   DEntrySessionChangeRequestSchema,
 } from './d-entry.ts';
@@ -108,16 +109,14 @@ export const accountDirectorySchema = z.strictObject({
   taskStatusFor: z.array(z.string().min(1).max(512)).min(1).max(200).optional(),
 });
 
-export const accountThreadStartupSchema = DEntrySelectionInputSchema.extend({
-  threadId: UuidSchema,
-});
+export const accountThreadStartupSchema = DEntryThreadSelectionInputSchema;
 
 export const accountDraftStartupSchema = DEntrySelectionInputSchema.omit({
   threadId: true,
 }).extend({ mode: z.literal('draft') });
 
 /** Exact restores keep their original wire format. An employee-only startup
- * is admitted only as an explicit local draft. */
+ * carries an admitted new-session intent before the native root is known. */
 export const accountStartupSelectionSchema = z.union([
   accountThreadStartupSchema,
   accountDraftStartupSchema,
@@ -129,6 +128,8 @@ export type AccountStartupSelection = z.infer<
 // The Web HTTP server owns this request header. Proxy uses it after Next
 // has normalized the incoming URL and stripped its Flight request metadata.
 export const accountDocumentRoutingHeader = 'x-allrice-account-document-route';
+export const accountEntrySessionHeader = 'x-allrice-entry-session-id';
+export const loginLandingSessionParam = '__allrice_login';
 
 export function accountStartupTarget(
   selection: AccountStartupSelection,
@@ -153,30 +154,68 @@ export const accountBootstrapSchema = z.strictObject({
 /** An opt-in UI orders navigation across both the selection and plugin routes.
  * The Worker authenticates the login and owns the physical connection ID. */
 export const accountNavigationSchema = z.strictObject({
-  connectionId: UuidSchema,
+  connectionId: DEntrySelectionInputSchema.shape.workspaceId,
   sequence: z.int().positive(),
 });
 
+const accountAddressId = DEntrySelectionInputSchema.shape.workspaceId;
+
 export const accountSelectSchema = z.strictObject({
-  accountId: UuidSchema,
+  accountId: accountAddressId,
   selection: DEntrySelectionInputSchema,
-  operationId: UuidSchema.optional(),
+  operationId: DEntrySelectionInputSchema.shape.threadId,
   draft: z.literal(true).optional(),
   navigation: accountNavigationSchema.optional(),
 });
 
-export const accountSelectReceiptSchema = z.strictObject({
-  threadId: UuidSchema,
-  directory: accountDirectorySchema,
+// The Guest confirms the exact membership of a freshly allocated blank.
+export const accountNativeDraftCatalogSchema = z.strictObject({
+  session: z.strictObject({
+    sessionId: z.string().min(1).max(256),
+    updatedAt: z.number().nonnegative(),
+    agentAvailable: z.literal(true),
+    blank: z.literal(true),
+    running: z.literal(false),
+  }),
+  workspace: z.strictObject({
+    workspaceId: z.string().min(1).max(256),
+    path: z.string(),
+    title: z.string(),
+    createdAt: z.iso.datetime(),
+    updatedAt: z.iso.datetime(),
+  }),
 });
+export type AccountNativeDraftCatalog = z.infer<
+  typeof accountNativeDraftCatalogSchema
+>;
+
+export const accountSelectReceiptSchema = z
+  .strictObject({
+    threadId: UuidSchema,
+    directory: accountDirectorySchema,
+    nativeDraft: accountNativeDraftCatalogSchema.optional(),
+  })
+  .refine(
+    ({ threadId, directory, nativeDraft }) =>
+      !nativeDraft ||
+      (directory.roots.some(
+        (root) =>
+          root.threadId === threadId &&
+          root.nativeSessionId === nativeDraft.session.sessionId &&
+          root.nativeWorkspaceId === nativeDraft.workspace.workspaceId,
+      ) &&
+        directory.workspace.sessions.some(
+          (row) => row.id === threadId && row.awaitingFirstPrompt === true,
+        )),
+  );
 
 export const accountPortalDeadlineHeader =
   'x-allrice-account-portal-expires-at';
 
 export const accountSocketQuerySchema = z.strictObject({
-  accountId: UuidSchema,
+  accountId: accountAddressId,
   organizationId: UuidSchema,
-  workspaceId: UuidSchema,
+  workspaceId: DEntrySelectionInputSchema.shape.workspaceId,
 });
 
 /** Web relay to Worker control frame after a verified browser Pong. */
@@ -234,8 +273,8 @@ export const accountModelSelectionRevisionHeader =
 
 export const accountDraftModelCatalogEndpoint = dEntryDraftCatalogEndpoint;
 export const accountDraftModelCatalogInput = z.strictObject({
-  workspaceId: UuidSchema,
-  employeeInstanceId: UuidSchema,
+  workspaceId: DEntrySelectionInputSchema.shape.workspaceId,
+  employeeInstanceId: DEntrySelectionInputSchema.shape.employeeInstanceId,
   employeeVersionId: UuidSchema,
 });
 const accountDraftModel = z.strictObject({
@@ -393,9 +432,9 @@ export const accountPromptPendingSchema = z.strictObject({
 
 export const accountRpcSchema = z
   .strictObject({
-    accountId: UuidSchema,
+    accountId: accountAddressId,
     endpoint: accountRpcEndpointSchema,
-    teamThreadId: UuidSchema.optional(),
+    teamThreadId: DEntrySelectionInputSchema.shape.threadId,
     promptReceipt: z.strictObject({ taskId: UuidSchema.optional() }).optional(),
     draftModel: DEntryDraftModelSchema.optional(),
     draftSkills: DEntryDraftSkillsSchema.optional(),
@@ -454,13 +493,16 @@ export const accountStatusSchema = accountSocketQuerySchema
 
 export const accountSessionChangeSchema =
   DEntrySessionChangeRequestSchema.extend({
-    accountId: UuidSchema,
+    accountId: accountAddressId,
   });
 
-export const accountSteerQueuedSchema = DEntryTaskSteerRequestSchema;
+export const accountSteerQueuedSchema = DEntryTaskSteerRequestSchema.extend({
+  accountId: accountAddressId,
+  threadId: DEntryThreadSelectionInputSchema.shape.threadId,
+});
 
 export const accountBundleSchema = z.strictObject({
-  accountId: UuidSchema,
+  accountId: accountAddressId,
   reference: z.string().startsWith('plugins/').max(16384),
   revision: z.string().min(1).max(160),
 });
@@ -478,7 +520,7 @@ export const accountFrameSchema = z.discriminatedUnion('type', [
     brandMediaConnectionId: UuidSchema.optional(),
     hostGeneration: UuidSchema.optional(),
   }),
-  z.strictObject({ type: z.literal('revoked') }),
+  z.object({ type: z.literal('revoked') }),
 ]);
 
 const accountAccessRevocationFrame = z.strictObject({
@@ -561,7 +603,7 @@ export const accountPreparationResult = z.strictObject({
   state: z.enum(['preparing', 'ready', 'failed']),
 });
 export const accountFirstEntryRequest = z.strictObject({
-  workspaceId: UuidSchema,
+  workspaceId: DEntrySelectionInputSchema.shape.workspaceId,
   phase: z.enum(['prepare', 'create']),
   retry: z.literal(true).optional(),
   proofId: UuidSchema.optional(),

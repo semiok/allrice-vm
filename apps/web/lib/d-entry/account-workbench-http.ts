@@ -18,6 +18,7 @@ import {
   accountDraftModelCatalogEndpoint,
   accountDraftModelCatalogInput,
   accountDraftStartupSchema,
+  accountEntrySessionHeader,
   accountModelSelectionRevisionHeader,
   accountFirstEntryRequest,
   accountFirstEntryResult,
@@ -41,12 +42,15 @@ import {
   bindDEntryAccountHttpPublication,
   hasDEntryAccountHttpPublication,
   type DEntryAccountPublication,
+  type DEntryAccountHttpPublication,
   type DEntryAccountPublicationSource,
   DataAccessError,
   DEntryAccountPublicationSchema,
   EmployeeInstanceError,
   IdentityError,
   requireDEntryAccountStartupIdentity,
+  requireDEntryNativeIdentity,
+  findExistingDEntryAccountThread,
   isDEntryFirstEmployee,
   prepareDEntryEntryAssignments,
 } from '@allrice/database';
@@ -74,7 +78,9 @@ import {
 import {
   accountWorkbenchEntryScript,
   accountWorkbenchLoading,
+  accountWorkspaceStartMarkup,
 } from './account-workbench-loading';
+import { workspaceStartScope } from './account-workbench-timing';
 import {
   accountBootstrapSchema,
   accountDirectorySchema,
@@ -106,7 +112,8 @@ import {
   readStartupProfileAssetUrls,
 } from './released-profile-assets';
 import { publicProfileModules } from './public-profile-warmup';
-import { dEntryErrorResponse } from './responses';
+import { loginLandingScript } from '../portal/login-landing';
+import { dEntryErrorResponse, identityDenialResponse } from './responses';
 
 async function currentAccountRequest(request: Request) {
   const context = await requireRequestContext(request);
@@ -126,7 +133,7 @@ type BrowserRequest = Awaited<ReturnType<typeof currentAccountRequest>>;
 function bindBrowserScope(
   request: Request,
   input: Pick<BrowserRequest, 'context'>,
-  scope: DEntryAccountPublication,
+  scope: DEntryAccountHttpPublication,
 ) {
   const deadline = brandMediaPortalDeadline(
     request,
@@ -171,6 +178,7 @@ export function bindBrowserReply(
     workspaceId?: string | null | undefined;
     accountId?: string | undefined;
     renewing?: true;
+    selectionTarget?: DEntryAccountHttpPublication['selectionTarget'];
     navigation?:
       | Pick<
           NonNullable<DEntryAccountPublication['navigation']>,
@@ -214,6 +222,9 @@ export function bindBrowserReply(
     throw new DataAccessError('authorization_denied');
   bindBrowserScope(request, input, {
     ...receipt,
+    ...(selection.selectionTarget && {
+      selectionTarget: selection.selectionTarget,
+    }),
     sources: directory
       ? [...receipt.sources, ...accountDirectoryPublicationSources(directory)]
       : receipt.sources,
@@ -481,7 +492,7 @@ export function parseAccountEntryQuery(query: URLSearchParams) {
     );
     if (!draft.success || openError === 'missing') return null;
     return {
-      selectors,
+      selectors: new URLSearchParams(draft.data),
       openError,
       proof,
       workspaceId: draft.data.workspaceId,
@@ -492,9 +503,16 @@ export function parseAccountEntryQuery(query: URLSearchParams) {
     return openError === 'missing' ? null : { selectors, openError, proof };
   if (selectors.size === 1 && selectors.has('workspaceId')) {
     if (openError === 'missing') return null;
-    const workspace = UuidSchema.safeParse(selectors.get('workspaceId'));
+    const workspace = DEntrySelectionInputSchema.shape.workspaceId.safeParse(
+      selectors.get('workspaceId'),
+    );
     return workspace.success
-      ? { selectors, openError, proof, workspaceId: workspace.data }
+      ? {
+          selectors: new URLSearchParams({ workspaceId: workspace.data }),
+          openError,
+          proof,
+          workspaceId: workspace.data,
+        }
       : null;
   }
   const selected = DEntrySelectionInputSchema.safeParse(
@@ -502,7 +520,7 @@ export function parseAccountEntryQuery(query: URLSearchParams) {
   );
   return selected.success && (openError !== 'missing' || selected.data.threadId)
     ? {
-        selectors,
+        selectors: new URLSearchParams(selected.data),
         openError,
         proof,
         workspaceId: selected.data.workspaceId,
@@ -548,6 +566,20 @@ export function accountEntryFailureStatus(error: unknown) {
       ...(pg.tableName ? { tableName: pg.tableName } : {}),
     });
   return 'failed';
+}
+
+/** Reauthorize the requested target after an inconclusive Worker refusal. */
+async function accountStartupDenied(
+  context: RequestContext,
+  selection: DEntrySelectionInput,
+) {
+  try {
+    await requireDEntryNativeIdentity(context, selection);
+    return false;
+  } catch (error) {
+    if (accountEntryFailureStatus(error) !== 'denied') throw error;
+    return true;
+  }
 }
 
 function entryProof(token: string, value: string) {
@@ -617,12 +649,16 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
     selectors,
   } = parsed;
   const identity = { organizationId, sessionId };
-  const entryFailure = (status: ReturnType<typeof accountEntryFailureStatus>) =>
-    reply(
+  function entryFailure(status: ReturnType<typeof accountEntryFailureStatus>) {
+    return reply(
       new Response(null, {
         status: status === 'sign-in' ? 401 : status === 'denied' ? 403 : 503,
+        ...(status === 'sign-in' && {
+          headers: { [accountEntrySessionHeader]: sessionId },
+        }),
       }),
     );
+  }
   const attempt = openError && (await cookies()).get(entryAttemptCookie)?.value;
   const reported =
     (openError === 'failed' || openError === 'denied') &&
@@ -638,14 +674,13 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
         (await findDEntryEmployee(context)) ??
         (await findDEntryCreationWorkspace(context));
       signal.throwIfAborted();
-      return found
-        ? reply(
-            new Response(null, {
-              status: 409,
-              headers: { 'x-allrice-entry-recover': '1' },
-            }),
-          )
-        : entryFailure('denied');
+      if (!found) return entryFailure('denied');
+      return reply(
+        new Response(null, {
+          status: 409,
+          headers: { 'x-allrice-entry-recover': '1' },
+        }),
+      );
     } catch (error) {
       return entryFailure(accountEntryFailureStatus(error));
     }
@@ -725,11 +760,12 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
       workspaceId: selection.workspaceId,
       employeeInstanceId: selection.employeeInstanceId,
     };
+    const employeeTarget = accountStartupTarget(draft);
     let startup: AccountStartupSelection = draft;
     let replace: true | undefined;
     if (requested?.threadId) {
       const exact = {
-        ...accountStartupTarget(draft),
+        ...employeeTarget,
         threadId: requested.threadId,
       };
       try {
@@ -745,29 +781,46 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
         startup = exact;
       } catch (error) {
         if (accountEntryFailureStatus(error) !== 'denied') throw error;
-        // Authorize the employee independently. A thread can be missing,
-        // archived or outside this employee's scope without granting access
-        // to its metadata. A foreign employee triggers clean rediscovery.
-        await retryPgConcurrency(
-          () => requireDEntryAccountStartupIdentity(context, draft),
+        // Recover within the same employee. With no usable saved thread,
+        // authorize the employee independently before opening a draft.
+        const threadId = await retryPgConcurrency(
+          () =>
+            findExistingDEntryAccountThread(context, employeeTarget, signal, {
+              excludeThreadId: exact.threadId,
+            }),
           entryLookupRetry,
         );
+        if (threadId) startup = { ...employeeTarget, threadId };
+        else
+          await retryPgConcurrency(
+            () => requireDEntryAccountStartupIdentity(context, draft),
+            entryLookupRetry,
+          );
         replace = true;
       }
-    } else if (requested)
+    } else if (selectors.has('mode')) {
       await retryPgConcurrency(
         () => requireDEntryAccountStartupIdentity(context, draft),
         entryLookupRetry,
       );
+    } else {
+      const threadId = await retryPgConcurrency(
+        () => findExistingDEntryAccountThread(context, employeeTarget, signal),
+        entryLookupRetry,
+      );
+      if (threadId) startup = { ...employeeTarget, threadId };
+    }
     if (reported && !replace) return entryFailure(reported);
 
     signal.throwIfAborted();
     const [startupAssets] = await Promise.all([
       readStartupProfileAssetUrls(undefined, 'account'),
-      primeAccountEntry(
-        { ...context, workspaceId: startup.workspaceId },
-        { selection: startup },
-      ),
+      'mode' in startup
+        ? primeAccountEntry(
+            { ...context, workspaceId: startup.workspaceId },
+            { selection: startup },
+          )
+        : undefined,
     ]);
     return await view(
       {
@@ -794,7 +847,8 @@ export function accountDraftSelection<
   T extends z.infer<typeof accountSelectSchema>,
 >(fields: T, cookie: string | null | undefined): T {
   const { workspaceId, employeeInstanceId, threadId } = fields.selection;
-  if (!fields.navigation || fields.operationId || !threadId) return fields;
+  if (!fields.navigation || fields.operationId || fields.draft || !threadId)
+    return fields;
   const marker = draftReplayCookie(
     fields.accountId,
     workspaceId,
@@ -817,11 +871,27 @@ export function accountDraftSelection<
   };
 }
 
+const accountIdentityDenialStatus = new Map([
+  ['entry', 403],
+  ['status', 403],
+  ['select', 410],
+  ['prepare', 403],
+  ['first-entry', 403],
+  ['renew', 410],
+  ['rpc', 410],
+  ['bundle', 410],
+  ['attachment', 410],
+  ['delegation', 410],
+  ['steer-queued', 410],
+]);
+
 export async function controlAccountWorkbench(
   request: Request,
   operation: string,
 ) {
   const started = performance.now();
+  const expectedSession =
+    request.headers.get('x-allrice-expected-session-id')?.toLowerCase() ?? null;
   let entryToken: string | undefined;
   function measure(timingId: string | undefined, checkpoint: string) {
     if (timingId)
@@ -836,16 +906,19 @@ export async function controlAccountWorkbench(
     if (!sameOriginBrowserWrite(request))
       throw new DataAccessError('authorization_denied');
     const input = await currentAccountRequest(request);
+    if (
+      operation !== 'steer-queued' &&
+      expectedSession &&
+      expectedSession !== input.context.sessionId
+    )
+      throw new DataAccessError('authentication_required');
     switch (operation) {
       case 'entry':
         if (!hasDEntryAccountHttpPublication())
           return reply(new Response(null, { status: 503 }));
         return await renderAccountEntry(request, input);
       case 'renew': {
-        if (
-          request.headers.get('x-allrice-expected-session-id') !==
-          input.context.sessionId
-        )
+        if (expectedSession !== input.context.sessionId)
           throw new DataAccessError('authentication_required');
         const { selection, vmId, manifestSha256 } = z
           .strictObject({
@@ -859,32 +932,23 @@ export async function controlAccountWorkbench(
           input.context.workspaceId &&
           input.context.workspaceId !== selection.workspaceId
         )
-          return reply(new Response(null, { status: 410 }));
+          return reply(
+            new Response(null, {
+              status: 410,
+            }),
+          );
         let upstream: Response;
         try {
           upstream = await requestAccountWorkbench(input, 'bootstrap', {
             selection,
           });
         } catch (error) {
-          if (error instanceof DEntryWorkerProblem && error.status === 404) {
-            // Bootstrap conceals scoped 404s. Only confirmed loss of this
-            // selection retires the displayed document.
-            try {
-              await requireDEntryAccountStartupIdentity(
-                input.context,
-                selection,
-              );
-            } catch (authority) {
-              if (
-                (authority instanceof DataAccessError &&
-                  (authority.code === 'authorization_denied' ||
-                    authority.code === 'not_found')) ||
-                (authority instanceof EmployeeInstanceError &&
-                  authority.code === 'instance_archived')
-              )
-                return reply(new Response(null, { status: 410 }));
-              throw authority;
-            }
+          if (
+            error instanceof DEntryWorkerProblem &&
+            [403, 404].includes(error.status)
+          ) {
+            const denied = await accountStartupDenied(input.context, selection);
+            return reply(new Response(null, { status: denied ? 410 : 503 }));
           }
           throw error;
         }
@@ -929,10 +993,7 @@ export async function controlAccountWorkbench(
       case 'first-entry': {
         entryToken = input.token;
         const fields = accountFirstEntryRequest.parse(await request.json());
-        if (
-          request.headers.get('x-allrice-expected-session-id') !==
-          input.context.sessionId
-        )
+        if (expectedSession !== input.context.sessionId)
           throw new DataAccessError('authentication_required');
         if (
           input.context.workspaceId &&
@@ -972,21 +1033,31 @@ export async function controlAccountWorkbench(
       case 'prepare': {
         entryToken = input.token;
         const fields = accountPreparationRequest.parse(await request.json());
-        if (
-          request.headers.get('x-allrice-expected-session-id') !==
-          input.context.sessionId
-        )
+        if (expectedSession !== input.context.sessionId)
           throw new DataAccessError('authentication_required');
         if (
           input.context.workspaceId &&
           input.context.workspaceId !== fields.selection.workspaceId
         )
           throw new DataAccessError('authorization_denied');
-        const upstream = await requestAccountWorkbench(
-          input,
-          operation,
-          fields,
-        );
+        let upstream: Response;
+        try {
+          upstream = await requestAccountWorkbench(input, operation, fields);
+        } catch (error) {
+          if (
+            error instanceof DEntryWorkerProblem &&
+            [403, 404].includes(error.status)
+          ) {
+            const denied = await accountStartupDenied(
+              input.context,
+              fields.selection,
+            );
+            return reply(
+              new Response(null, { status: denied ? error.status : 503 }),
+            );
+          }
+          throw error;
+        }
         const result = await readDEntryWorkerJson(
           upstream,
           accountPreparationResult.parse,
@@ -1008,7 +1079,7 @@ export async function controlAccountWorkbench(
         )
           throw new DataAccessError('authorization_denied');
         const query = accountAttachmentQuerySchema
-          .extend({ accountId: UuidSchema })
+          .extend({ accountId: accountStatusSchema.shape.accountId })
           .parse(exactProfileQuery(request.url));
         const upload = await requestAccountAttachment(
           input,
@@ -1170,9 +1241,13 @@ export async function controlAccountWorkbench(
           input.context,
           fields.selection.workspaceId,
         );
+        const forwarded = accountDraftSelection(
+          fields,
+          request.headers.get('cookie'),
+        );
         measure(fields.timingId, 'forward');
         const upstream = await requestAccountWorkbench(input, operation, {
-          ...accountDraftSelection(fields, request.headers.get('cookie')),
+          ...forwarded,
           portalExpiresAt,
         });
         if (accountRenewal(upstream))
@@ -1194,8 +1269,10 @@ export async function controlAccountWorkbench(
           fields.selection.workspaceId,
         );
         if (
-          fields.selection.threadId &&
-          fields.selection.threadId !== receipt.threadId
+          (fields.selection.threadId &&
+            fields.selection.threadId !== receipt.threadId) ||
+          (receipt.nativeDraft &&
+            (!forwarded.draft || forwarded.operationId !== receipt.threadId))
         )
           throw new DataAccessError('authorization_denied');
         if (
@@ -1207,6 +1284,10 @@ export async function controlAccountWorkbench(
               accountId: fields.accountId,
               workspaceId: fields.selection.workspaceId,
               navigation: fields.navigation,
+              selectionTarget: {
+                employeeInstanceId: fields.selection.employeeInstanceId,
+                threadId: receipt.threadId,
+              },
             },
             receipt.directory,
           )
@@ -1336,14 +1417,15 @@ export async function controlAccountWorkbench(
       }
       case 'steer-queued': {
         if (
-          request.headers.get('x-allrice-expected-viewer-id') !==
+          request.headers.get('x-allrice-expected-viewer-id')?.toLowerCase() !==
             input.context.actor.id ||
-          request.headers.get('x-allrice-expected-session-id') !==
-            input.context.sessionId ||
-          request.headers.get('x-allrice-expected-organization-id') !==
-            input.context.organizationId ||
-          request.headers.get('x-allrice-expected-workspace-id') !==
-            (input.context.workspaceId ?? '')
+          expectedSession !== input.context.sessionId ||
+          request.headers
+            .get('x-allrice-expected-organization-id')
+            ?.toLowerCase() !== input.context.organizationId ||
+          request.headers
+            .get('x-allrice-expected-workspace-id')
+            ?.toLowerCase() !== (input.context.workspaceId ?? '')
         ) {
           return reply(
             Response.json(
@@ -1460,23 +1542,26 @@ export async function controlAccountWorkbench(
         return reply(new Response(null, { status: 404 }));
     }
   } catch (error) {
+    const denialStatus = accountIdentityDenialStatus.get(operation);
+    if (denialStatus) {
+      const denied = identityDenialResponse(
+        error,
+        expectedSession,
+        denialStatus,
+        operation === 'entry',
+      );
+      if (denied) return reply(denied);
+    }
     if (
-      operation === 'renew' &&
-      error instanceof IdentityError &&
-      (error.code === 'authorization_denied' ||
-        (error.code === 'tenant_context_invalid' &&
-          UuidSchema.safeParse(request.headers.get('x-allrice-organization-id'))
-            .success &&
-          UuidSchema.safeParse(request.headers.get('x-allrice-workspace-id'))
-            .success))
-    )
-      return reply(new Response(null, { status: 410 }));
-    if (
-      operation === 'status' &&
       error instanceof DEntryWorkerProblem &&
-      error.status === 403
+      operation !== 'attachment' &&
+      ((operation === 'status' && error.status === 403) || error.status === 410)
     )
-      return reply(new Response(null, { status: 403 }));
+      return reply(
+        new Response(null, {
+          status: error.status,
+        }),
+      );
     const response = reply(dEntryErrorResponse(error));
     if (entryToken) markAccountEntryAttempt(response, entryToken);
     if (operation === 'attachment' && error instanceof DEntryWorkerProblem)
@@ -1557,6 +1642,10 @@ export async function renderAccountWorkbenchDocument(request: Request) {
         requestedTarget as Record<string, string>,
       );
       if (requestedTarget.threadId) query.set('prepare', '1');
+      else if (parsed.success && 'mode' in parsed.data) {
+        query.set('mode', 'draft');
+        query.set('prepare', '1');
+      }
       return reply(
         new Response(null, {
           status: 307,
@@ -1737,7 +1826,13 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       },
       bootstrap.directory,
     );
-    const html = `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}<title>员工工作区</title>${modules}${styles}${theme.canvas}${accountWorkbenchLoading.styles}</head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div>${accountWorkbenchLoading.overlay}<script type="application/json" id="allrice-account-bootstrap">${state}</script>${entry}</body></html>`;
+    const starting =
+      'mode' in selection
+        ? accountWorkspaceStartMarkup(
+            workspaceStartScope(input.context.sessionId, selection),
+          )
+        : '';
+    const html = `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}<title>员工工作区</title><script>${loginLandingScript}</script>${modules}${styles}${theme.canvas}${accountWorkbenchLoading.styles}</head><body${theme.body}>${theme.beforeApp}${starting}<div id="app" style="height:100%"></div>${accountWorkbenchLoading.overlayFor('mode' in selection)}<script type="application/json" id="allrice-account-bootstrap">${state}</script>${entry}</body></html>`;
     const totalSsrMs = Math.max(
       0,
       Math.round(performance.now() - ssrStartedAt),
@@ -1806,7 +1901,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       // Appending preserves invalid duplicate keys instead of repairing them.
       query.append(
         'openError',
-        [403, 404].includes(response.status) ? 'denied' : 'failed',
+        [403, 404, 410].includes(response.status) ? 'denied' : 'failed',
       );
     }
     const redirect = reply(

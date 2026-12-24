@@ -48,6 +48,7 @@ import {
   readDEntryLoginDispatchDeadline,
 } from '../d-entry-account-model-selection.ts';
 import { hasUnsettledDEntryRootEffects } from '../d-entry-business-authority.ts';
+import { accountDiskPurgeRecorded } from '../d-entry.ts';
 import type { DEntryTeamReturn } from '../d-entry-team-returns.ts';
 import { deny } from './errors.ts';
 import { promptInboxAcceptance, unofferedPromptResume } from './receipts.ts';
@@ -105,16 +106,33 @@ const reservedInputKeys = [
   admittedSteersKey,
 ] as const;
 
-function currentQueueRoot(tx: TransactionSql) {
+function purgedPromptRoot(tx: TransactionSql) {
+  return tx`(v.vm_id<>n.vm_id or (v.phase='deleted' and not v.disk_retained))
+    and ${accountDiskPurgeRecorded(tx, tx`n.vm_id`, tx`n.organization_id`, tx`n.person_id`)}`;
+}
+
+function unconfirmedDispatch(tx: TransactionSql) {
+  return tx`q.state in ('dispatching', 'recovering', 'uncertain', 'failed')
+    and q.native_message_id is null and not q.native_prompt_not_accepted`;
+}
+
+function currentQueueRoot(tx: TransactionSql, allowPurgedReceipt = false) {
   return tx`exists (
-    select 1 from allrice_d_entry_employee_sessions root
-    join person_virtual_machines vm on vm.person_id=root.person_id
-      and vm.organization_id=root.organization_id and vm.vm_id=root.vm_id
-      and vm.disk_retained and vm.phase<>'deleted'
-    where root.thread_id=q.thread_id and root.vm_id=q.vm_id
-      and root.organization_id=q.organization_id and root.person_id=q.person_id
-      and root.workspace_id=q.workspace_id and root.employee_instance_id=q.employee_instance_id
-      and root.native_session_id=q.native_session_id and root.parent_native_session_id is null
+    select 1 from allrice_d_entry_employee_sessions n
+    join person_virtual_machines v on v.person_id=n.person_id
+      and v.organization_id=n.organization_id
+    where n.thread_id=q.thread_id and n.vm_id=q.vm_id
+      and n.organization_id=q.organization_id and n.person_id=q.person_id
+      and n.workspace_id=q.workspace_id and n.employee_instance_id=q.employee_instance_id
+      and n.native_session_id=q.native_session_id and n.parent_native_session_id is null
+      and ((v.vm_id=n.vm_id and v.disk_retained and v.phase<>'deleted')
+        ${
+          allowPurgedReceipt
+            ? tx`or (${purgedPromptRoot(tx)}
+              and (${nativePromptAccepted(tx)} or q.native_prompt_not_accepted
+                or q.state='cancelled' or (${unconfirmedDispatch(tx)})))`
+            : tx``
+        })
   )`;
 }
 
@@ -1221,18 +1239,24 @@ export function createIntakeMethods(
             native_session_id: string;
             employee_instance_id: string;
             lease_owner: string | null;
+            on_current_disk: boolean;
           }[]
         >`
-          select n.vm_id,n.native_session_id,n.employee_instance_id,v.lease_owner
+          select n.vm_id,n.native_session_id,n.employee_instance_id,v.lease_owner,
+            (v.vm_id=n.vm_id and v.disk_retained and v.phase<>'deleted') as on_current_disk
           from allrice_d_entry_employee_sessions n
-          join person_virtual_machines v on v.vm_id=n.vm_id
-            and v.person_id=n.person_id and v.organization_id=n.organization_id
+          join person_virtual_machines v on v.person_id=n.person_id
+            and v.organization_id=n.organization_id
           join allrice_chat_sessions s on s.id=n.thread_id
             and s.employee_instance_id=n.employee_instance_id
           where n.thread_id=${thread} and n.organization_id=${organizationId}
             and n.workspace_id=${workspaceId} and n.person_id=${actor.id}
-            and n.parent_native_session_id is null and v.disk_retained and v.phase<>'deleted'
+            and n.parent_native_session_id is null
+            and ((v.vm_id=n.vm_id and v.disk_retained and v.phase<>'deleted')
+              or (${purgedPromptRoot(tx)}))
             and not ${accountBrandMediaRoot(tx)}
+          order by on_current_disk desc, n.vm_id
+          limit 1
           for share of v`;
         if (
           !root ||
@@ -1241,7 +1265,7 @@ export function createIntakeMethods(
           ).length
         )
           return deny();
-        if (root.lease_owner !== null)
+        if (root.on_current_disk && root.lease_owner !== null)
           throw Error('D_ENTRY_TASK_VM_TRANSITION');
         await tx`insert into allrice_d_entry_task_quotas(person_id)
           values (${actor.id}) on conflict (person_id) do nothing`;
@@ -1289,17 +1313,21 @@ export function createIntakeMethods(
             state: DEntryTaskQueueState | null;
             native_accepted: boolean | null;
             native_prompt_not_accepted: boolean | null;
+            purged_failure: boolean | null;
           }[]
         >`
           select ${authorizedQueueThread(tx, context, thread)} as thread_visible,
-                 admitted.state, admitted.native_accepted, admitted.native_prompt_not_accepted
+                 admitted.state, admitted.native_accepted, admitted.native_prompt_not_accepted,
+                 admitted.purged_failure
           from (select 1) request
           left join lateral (
-            select q.state, ${nativePromptAccepted(tx)} as native_accepted, q.native_prompt_not_accepted
+            select q.state, ${nativePromptAccepted(tx)} as native_accepted, q.native_prompt_not_accepted,
+              case when ${unconfirmedDispatch(tx)}
+                then not ${currentQueueRoot(tx)} else false end as purged_failure
             from allrice_d_entry_task_queue q
             where q.request_id=${requestId} and q.source='prompt'
               and q.thread_id=${thread} and q.login_session_id=${context.sessionId}
-              and ${visible(tx, context)} and ${currentQueueRoot(tx)}
+              and ${visible(tx, context)} and ${currentQueueRoot(tx, true)}
           ) admitted on true
           where exists (select 1 from allrice_sessions login
             join allrice_users person on person.id=login.user_id and person.status='active'
@@ -1316,6 +1344,10 @@ export function createIntakeMethods(
               ...(receipt.native_prompt_not_accepted && {
                 nativeNotAccepted: true,
               }),
+              ...(receipt.purged_failure &&
+                !receipt.native_accepted && {
+                  purgedFailure: true,
+                }),
             });
       });
     },

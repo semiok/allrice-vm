@@ -42,6 +42,7 @@ import {
   DEntryAccountHostFenceError,
   DEntryAccountPublicationSchema,
   DEntryAccountPublicationSourceDenied,
+  explainDEntryAccountBrowserDenial,
   dEntryReleasePolicyKey,
   dEntryDelegationDeliveryIds,
   pinDEntryEmployeeSession,
@@ -367,6 +368,166 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     }
 
     type Fixture = Awaited<ReturnType<typeof setup>>;
+
+    it('classifies workbench entry publication loss at the workspace, login and account boundaries', async () => {
+      const f = await setup(false, true);
+      const { organizationId, personId } = f.host;
+      const workspaceId = f.fixture.workspace;
+      const loginSessionId = f.context.sessionId!;
+      const colleagueId = f.colleague!.id;
+      const directory = (employeeInstanceId: string) =>
+        readDEntryAccountDirectory(
+          f.context,
+          { workspaceId, employeeInstanceId },
+          f.host.vmId,
+          new AbortController().signal,
+          { draftStartup: true },
+        );
+      const output = vi.fn();
+      const publish = () =>
+        publishDEntryAccountOutput(
+          {
+            organizationId,
+            personId,
+            workspaceId,
+            loginSessionId,
+            sources: [
+              {
+                employeeInstanceId: f.root.employeeInstanceId.toUpperCase(),
+                threadId: f.root.threadId.toUpperCase(),
+              },
+            ],
+          },
+          f.login.token,
+          new AbortController().signal,
+          output,
+          f.db,
+        );
+      await publish();
+      expect(output).toHaveBeenCalledTimes(1);
+      await directory(colleagueId);
+      await f.db`update allrice_employee_assignments set active=false
+        where id=(select assignment_id from allrice_employee_instances where id=${colleagueId})`;
+      await expect(directory(colleagueId)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await expect(directory(f.root.employeeInstanceId)).resolves.toMatchObject(
+        {
+          workspace: { workspaceId },
+        },
+      );
+      const survivingWorkspace = randomUUID();
+      const survivingMembership = randomUUID();
+      await f.db`insert into allrice_workspaces(id,organization_id,slug,name)
+        values(${survivingWorkspace},${organizationId},'survivor','Surviving workspace')`;
+      await f.db`insert into allrice_memberships(id,organization_id,workspace_id,user_id,role)
+        values(${survivingMembership},${organizationId},${survivingWorkspace},${personId},'member')`;
+      await f.db`update allrice_memberships set active=false where id=${f.fixture.membership}`;
+      await expect(publish()).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await expect(
+        explainDEntryAccountBrowserDenial(
+          {
+            organizationId,
+            workspaceId,
+            personId,
+            loginSessionId,
+            portalExpiresAt: Date.now() - 1,
+          },
+          f.login.token,
+          new AbortController().signal,
+          f.db,
+        ),
+      ).rejects.toMatchObject({ code: 'authentication_required' });
+      const authenticate = (workspaceId: string) =>
+        authenticateSession(f.login.token, { organizationId, workspaceId });
+      await expect(authenticate(workspaceId)).rejects.toMatchObject({
+        loginSessionId,
+        code: 'tenant_context_invalid',
+      });
+      await expect(authenticate(survivingWorkspace)).resolves.toMatchObject({
+        workspaceId: survivingWorkspace,
+      });
+      await f.db`update allrice_sessions set created_at=clock_timestamp()-interval '2 seconds',
+        expires_at=clock_timestamp()-interval '1 second' where id=${loginSessionId}`;
+      await expect(publish()).rejects.toMatchObject({
+        code: 'authentication_required',
+      });
+      await f.db`update allrice_sessions set expires_at=clock_timestamp()+interval '1 hour' where id=${loginSessionId}`;
+      await f.db`update allrice_memberships set active=false where id=${survivingMembership}`;
+      await expect(publish()).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await expect(authenticate(workspaceId)).rejects.toMatchObject({
+        loginSessionId,
+        code: 'tenant_context_invalid',
+      });
+      const otherOrganization = randomUUID();
+      await f.db`insert into allrice_organizations(id,slug,name)
+        values(${otherOrganization},${'survivor-' + otherOrganization},'Surviving organization')`;
+      await f.db`insert into allrice_memberships(organization_id,user_id,role)
+        values(${otherOrganization},${personId},'member')`;
+      await expect(publish()).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await expect(authenticate(workspaceId)).rejects.toMatchObject({
+        loginSessionId,
+        code: 'tenant_context_invalid',
+      });
+      await expect(
+        authenticateSession(f.login.token, {
+          organizationId: otherOrganization,
+        }),
+      ).resolves.toMatchObject({ organizationId: otherOrganization });
+      await f.db`update allrice_memberships set active=true where id=${f.fixture.membership}`;
+      await f.db`update allrice_memberships set role='viewer' where id=${f.fixture.membership}`;
+      await expect(publish()).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await f.db`update allrice_memberships set role='member',workspace_id=null where id=${f.fixture.membership}`;
+      await f.db`update allrice_workspaces set archived_at=clock_timestamp() where organization_id=${organizationId}`;
+      await expect(publish()).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await expect(authenticate(workspaceId)).rejects.toMatchObject({
+        loginSessionId,
+        code: 'tenant_context_invalid',
+      });
+      await f.db`update allrice_workspaces set archived_at=null where organization_id=${organizationId}`;
+      await f.db`update allrice_memberships set workspace_id=${workspaceId} where id=${f.fixture.membership}`;
+      await f.db`update allrice_workspaces set archived_at=clock_timestamp() where id=${workspaceId}`;
+      await expect(publish()).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await f.db`update allrice_workspaces set archived_at=null where id=${workspaceId}`;
+      const releasePolicy = (
+        allowed: typeof selections,
+      ) => f.db`update allrice_settings
+        set value=${f.db.json({ revision: randomUUID(), defaultGeneration: '3.x', selections: allowed })}
+        where scope_type='system' and key=${dEntryReleasePolicyKey}`;
+      await releasePolicy([
+        ...selections.filter(
+          (selection) =>
+            selection.organizationId !== organizationId ||
+            selection.personId !== personId,
+        ),
+        { organizationId: otherOrganization, personId },
+      ]);
+      await expect(directory(f.root.employeeInstanceId)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await releasePolicy(selections);
+      await f.db`update allrice_sessions set revoked_at=now() where id=${loginSessionId}`;
+      await expect(publish()).rejects.toMatchObject({
+        code: 'authentication_required',
+      });
+      await f.db`update allrice_users set status='disabled',updated_at=now() where id=${personId}`;
+      await expect(publish()).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      expect(output).toHaveBeenCalledTimes(1);
+    });
 
     it('publishes batched terminal delegation receipts and team progress through Web and Worker', async () => {
       const f = await setup();

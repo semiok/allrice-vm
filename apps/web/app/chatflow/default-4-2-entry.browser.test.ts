@@ -4,6 +4,8 @@ import { mkdir } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import type * as NativeWorker from '../../lib/d-entry/native-worker';
@@ -31,6 +33,7 @@ import {
 import { controlAccountWorkbench } from '../../lib/d-entry/account-workbench-http';
 import { portalGate } from '../../proxy';
 import { buildLoginFallbackScript } from '../login/login-fallback-script';
+import { LoginForm } from '../login/login-form';
 import { getRequestContext } from '../../lib/identity/session';
 import { companyAssetsHttp } from '../../lib/organization-administration/company-assets-http';
 import { companyDeliverablesHttp } from '../../lib/organization-administration/deliverables-http';
@@ -39,6 +42,8 @@ import { organizationAssignmentsHttp } from '../../lib/organization-administrati
 import { organizationAiDirectoryHttp } from '../../lib/organization-administration/ai-directory-http';
 import { investmentHttp } from '../../lib/organization-administration/investment-http';
 import { POST as loginPost } from '../api/v1/auth/login/route';
+import { handleLoginLanding } from '../../server.mjs';
+import { loginLandingScript } from '../../lib/portal/login-landing';
 import HomePage from '../page';
 import LegacyWorkbenchPage from './4.0/page';
 import { accountStartupSelectionSchema } from '@allrice/contracts';
@@ -279,356 +284,366 @@ integration(
         state: unknown,
         theme: 'light' | 'dark' = 'light',
       ) =>
-        `<!doctype html><html data-theme="${theme}" style="color-scheme:${theme}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/entry-assets/stdin.css"></head><body${theme === 'dark' ? ' data-ds-dark-theme=""' : ''} style="margin:0"><div id="root"></div><script>window.__ALLRICE_E2E_STATE__=${JSON.stringify(state)};</script><script type="module" src="/entry-assets/stdin.js"></script></body></html>`;
+        `<!doctype html><html data-theme="${theme}" style="color-scheme:${theme}"><head><script>${loginLandingScript}</script><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/entry-assets/stdin.css"></head><body${theme === 'dark' ? ' data-ds-dark-theme=""' : ''} style="margin:0"><div id="root"></div><script>window.__ALLRICE_E2E_STATE__=${JSON.stringify(state)};</script><script type="module" src="/entry-assets/stdin.js"></script></body></html>`;
 
       server = createServer(async (req, res) => {
-        const url = new URL(req.url ?? '/', origin);
-        const headers = new Headers();
-        for (const [key, value] of Object.entries(req.headers)) {
-          if (typeof value === 'string') headers.set(key, value);
-        }
-        const store: RequestStore = {
-          headers,
-          cookies: parseCookieHeader(req.headers.cookie),
-          setCookies: [],
-        };
+        await handleLoginLanding(req, res, async () => {
+          const url = new URL(req.url ?? '/', origin);
+          const headers = new Headers();
+          for (const [key, value] of Object.entries(req.headers)) {
+            if (typeof value === 'string') headers.set(key, value);
+          }
+          const store: RequestStore = {
+            headers,
+            cookies: parseCookieHeader(req.headers.cookie),
+            setCookies: [],
+          };
 
-        await requestStore.run(store, async () => {
-          try {
-            const asset = assets.get(url.pathname);
-            if (asset) {
-              res.writeHead(200, {
-                'content-type': url.pathname.endsWith('.css')
-                  ? 'text/css; charset=utf-8'
-                  : 'application/javascript; charset=utf-8',
-              });
-              res.end(asset);
-              return;
-            }
-
-            const readBody = async () => {
-              const chunks: Buffer[] = [];
-              for await (const chunk of req) chunks.push(Buffer.from(chunk));
-              return chunks.length
-                ? Buffer.concat(chunks).toString('utf8')
-                : undefined;
-            };
-
-            if (
-              url.pathname === '/api/v1/auth/login' &&
-              req.method === 'POST'
-            ) {
-              const body = await readBody();
-              const response = await loginPost(
-                new Request(url, { method: 'POST', headers, body }),
-              );
-              const outHeaders: Record<string, string | string[]> =
-                Object.fromEntries(response.headers);
-              if (store.setCookies.length) {
-                outHeaders['set-cookie'] = store.setCookies;
-              }
-              res.writeHead(response.status, outHeaders);
-              res.end(Buffer.from(await response.arrayBuffer()));
-              return;
-            }
-
-            if (url.pathname.startsWith('/api/v1/admin/')) {
-              const body = await readBody();
-              const request = new Request(url, {
-                method: req.method,
-                headers,
-                ...(body ? { body } : {}),
-              });
-              const parts = url.pathname.split('/');
-              const action =
-                parts[6] === 'departments'
-                  ? 'departments'
-                  : parts[8] === 'status'
-                    ? 'status'
-                    : parts[8] === 'password'
-                      ? 'password'
-                      : parts[6] === 'people' && !parts[7]
-                        ? 'people'
-                        : undefined;
-              const response =
-                parts[6] === 'ai-directory' || parts[8] === 'ai-instances'
-                  ? await organizationAiDirectoryHttp(
-                      request,
-                      parts[5]!,
-                      parts[7],
-                      parts[9],
-                    )
-                  : parts[3] === 'investment'
-                    ? await investmentHttp(request)
-                    : parts[6] === 'investment'
-                      ? await investmentHttp(request, parts[5]!)
-                      : parts[6] === 'deliverables'
-                        ? await companyDeliverablesHttp(request, parts[5]!)
-                        : parts[6] === 'assets'
-                          ? await companyAssetsHttp(request, parts[5]!)
-                          : parts[6] === 'ai-employees'
-                            ? await organizationAssignmentsHttp(
-                                request,
-                                parts[5]!,
-                              )
-                            : await organizationAdministrationHttp(
-                                request,
-                                parts[5],
-                                parts[7],
-                                action,
-                              );
-              res.writeHead(
-                response.status,
-                Object.fromEntries(response.headers),
-              );
-              res.end(Buffer.from(await response.arrayBuffer()));
-              return;
-            }
-
-            if (
-              req.method === 'POST' &&
-              [
-                '/api/v1/d-entry/account/entry',
-                '/api/v1/d-entry/account/prepare',
-              ].includes(url.pathname)
-            ) {
-              const operation = url.pathname.split('/').at(-1)!;
-              const body = await readBody();
-              const signal = new AbortController().signal;
-              await withDEntryAccountHttpPublication(async (publication) => {
-                const response = await controlAccountWorkbench(
-                  new Request(url, {
-                    method: 'POST',
-                    headers,
-                    ...(body && { body }),
-                  }),
-                  operation,
-                );
-                const payload = await response.text();
-                const send = () => {
-                  if (operation === 'entry' && response.ok)
-                    entryDeliveries.push(payload);
-                  res.writeHead(
-                    response.status,
-                    Object.fromEntries(response.headers),
-                  );
-                  res.end(payload);
-                };
-                if (!response.ok) return send();
-                const scope = publication();
-                if (!scope) throw Error('entry publication missing');
-                if (operation === 'entry') await pauseEntryPublication?.();
-                const token = store.cookies.get('allrice_session')!;
-                try {
-                  await publishDEntryAccountOutput(scope, token, signal, send);
-                } catch (error) {
-                  if (
-                    !(error instanceof Error) ||
-                    error.message !== 'authentication_required'
-                  )
-                    throw error;
-                  res
-                    .writeHead(401, { 'cache-control': 'private, no-store' })
-                    .end();
-                }
-              });
-              return;
-            }
-
-            if (
-              url.pathname === '/api/v1/d-entry/account/first-entry' &&
-              req.method === 'POST'
-            ) {
-              const body = JSON.parse((await readBody()) ?? '{}') as {
-                workspaceId: string;
-                phase: 'prepare' | 'create';
-                proofId?: string;
-              };
-              const context = await getRequestContext(
-                new Request(url, { headers }),
-              );
-              if (!context || context.actor.type !== 'user') {
-                res.writeHead(401, { 'content-type': 'application/json' });
-                res.end(JSON.stringify({ error: 'unauthorized' }));
+          await requestStore.run(store, async () => {
+            try {
+              const asset = assets.get(url.pathname);
+              if (asset) {
+                res.writeHead(200, {
+                  'content-type': url.pathname.endsWith('.css')
+                    ? 'text/css; charset=utf-8'
+                    : 'application/javascript; charset=utf-8',
+                });
+                res.end(asset);
                 return;
               }
-              const hostKey = `${context.organizationId}:${context.actor.id}`;
-              if (body.phase === 'prepare') {
-                let ready = readyHosts.get(hostKey);
-                if (!ready) {
-                  const host = {
-                    organizationId: context.organizationId,
-                    personId: context.actor.id,
-                    vmId: randomUUID(),
-                    instanceId: randomUUID(),
-                    leaseEpoch: 1,
-                    generation: randomUUID(),
+
+              const readBody = async () => {
+                const chunks: Buffer[] = [];
+                for await (const chunk of req) chunks.push(Buffer.from(chunk));
+                return chunks.length
+                  ? Buffer.concat(chunks).toString('utf8')
+                  : undefined;
+              };
+
+              if (
+                url.pathname === '/api/v1/auth/login' &&
+                req.method === 'POST'
+              ) {
+                const body = await readBody();
+                const response = await loginPost(
+                  new Request(url, { method: 'POST', headers, body }),
+                );
+                const outHeaders: Record<string, string | string[]> =
+                  Object.fromEntries(response.headers);
+                if (store.setCookies.length) {
+                  outHeaders['set-cookie'] = store.setCookies;
+                }
+                res.writeHead(response.status, outHeaders);
+                res.end(Buffer.from(await response.arrayBuffer()));
+                return;
+              }
+
+              if (url.pathname.startsWith('/api/v1/admin/')) {
+                const body = await readBody();
+                const request = new Request(url, {
+                  method: req.method,
+                  headers,
+                  ...(body ? { body } : {}),
+                });
+                const parts = url.pathname.split('/');
+                const action =
+                  parts[6] === 'departments'
+                    ? 'departments'
+                    : parts[8] === 'status'
+                      ? 'status'
+                      : parts[8] === 'password'
+                        ? 'password'
+                        : parts[6] === 'people' && !parts[7]
+                          ? 'people'
+                          : undefined;
+                const response =
+                  parts[6] === 'ai-directory' || parts[8] === 'ai-instances'
+                    ? await organizationAiDirectoryHttp(
+                        request,
+                        parts[5]!,
+                        parts[7],
+                        parts[9],
+                      )
+                    : parts[3] === 'investment'
+                      ? await investmentHttp(request)
+                      : parts[6] === 'investment'
+                        ? await investmentHttp(request, parts[5]!)
+                        : parts[6] === 'deliverables'
+                          ? await companyDeliverablesHttp(request, parts[5]!)
+                          : parts[6] === 'assets'
+                            ? await companyAssetsHttp(request, parts[5]!)
+                            : parts[6] === 'ai-employees'
+                              ? await organizationAssignmentsHttp(
+                                  request,
+                                  parts[5]!,
+                                )
+                              : await organizationAdministrationHttp(
+                                  request,
+                                  parts[5],
+                                  parts[7],
+                                  action,
+                                );
+                res.writeHead(
+                  response.status,
+                  Object.fromEntries(response.headers),
+                );
+                res.end(Buffer.from(await response.arrayBuffer()));
+                return;
+              }
+
+              if (
+                req.method === 'POST' &&
+                [
+                  '/api/v1/d-entry/account/entry',
+                  '/api/v1/d-entry/account/prepare',
+                ].includes(url.pathname)
+              ) {
+                const operation = url.pathname.split('/').at(-1)!;
+                const body = await readBody();
+                const signal = new AbortController().signal;
+                await withDEntryAccountHttpPublication(async (publication) => {
+                  const response = await controlAccountWorkbench(
+                    new Request(url, {
+                      method: 'POST',
+                      headers,
+                      ...(body && { body }),
+                    }),
+                    operation,
+                  );
+                  const payload = await response.text();
+                  const send = () => {
+                    if (operation === 'entry' && response.ok)
+                      entryDeliveries.push(payload);
+                    res.writeHead(
+                      response.status,
+                      Object.fromEntries(response.headers),
+                    );
+                    res.end(payload);
                   };
-                  const jobId = `e2e-ready-${randomUUID()}`;
-                  const proofId = randomUUID();
-                  await fixture.db`insert into person_virtual_machines
+                  if (!response.ok) return send();
+                  const scope = publication();
+                  if (!scope) throw Error('entry publication missing');
+                  if (operation === 'entry') await pauseEntryPublication?.();
+                  const token = store.cookies.get('allrice_session')!;
+                  try {
+                    await publishDEntryAccountOutput(
+                      scope,
+                      token,
+                      signal,
+                      send,
+                    );
+                  } catch (error) {
+                    if (
+                      !(error instanceof Error) ||
+                      error.message !== 'authentication_required'
+                    )
+                      throw error;
+                    res
+                      .writeHead(401, { 'cache-control': 'private, no-store' })
+                      .end();
+                  }
+                });
+                return;
+              }
+
+              if (
+                url.pathname === '/api/v1/d-entry/account/first-entry' &&
+                req.method === 'POST'
+              ) {
+                const body = JSON.parse((await readBody()) ?? '{}') as {
+                  workspaceId: string;
+                  phase: 'prepare' | 'create';
+                  proofId?: string;
+                };
+                const context = await getRequestContext(
+                  new Request(url, { headers }),
+                );
+                if (!context || context.actor.type !== 'user') {
+                  res.writeHead(401, { 'content-type': 'application/json' });
+                  res.end(JSON.stringify({ error: 'unauthorized' }));
+                  return;
+                }
+                const hostKey = `${context.organizationId}:${context.actor.id}`;
+                if (body.phase === 'prepare') {
+                  let ready = readyHosts.get(hostKey);
+                  if (!ready) {
+                    const host = {
+                      organizationId: context.organizationId,
+                      personId: context.actor.id,
+                      vmId: randomUUID(),
+                      instanceId: randomUUID(),
+                      leaseEpoch: 1,
+                      generation: randomUUID(),
+                    };
+                    const jobId = `e2e-ready-${randomUUID()}`;
+                    const proofId = randomUUID();
+                    await fixture.db`insert into person_virtual_machines
                     (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,verified_web_slot_capacity,egress_receipt)
                     values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,20,${fixture.db.json({ binding: host, bindingId: randomUUID(), gatewayPorts: [18205] })})`;
-                  await fixture.db`insert into allrice_d_entry_account_hosts
+                    await fixture.db`insert into allrice_d_entry_account_hosts
                     (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
                     values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},1,${host.generation},'running',${jobId},now())`;
-                  ready = { host, jobId, proofId };
-                  readyHosts.set(hostKey, ready);
+                    ready = { host, jobId, proofId };
+                    readyHosts.set(hostKey, ready);
+                  }
+                  res.writeHead(200, { 'content-type': 'application/json' });
+                  res.end(
+                    JSON.stringify({ state: 'ready', proofId: ready.proofId }),
+                  );
+                  return;
                 }
+                const ready = readyHosts.get(hostKey);
+                if (!ready || ready.proofId !== body.proofId) {
+                  res.writeHead(200, { 'content-type': 'application/json' });
+                  res.end(JSON.stringify({ state: 'failed' }));
+                  return;
+                }
+                const created = await createDEntryFirstEmployee(
+                  context,
+                  body.workspaceId,
+                  ready.host,
+                  ready.jobId,
+                  new AbortController().signal,
+                );
                 res.writeHead(200, { 'content-type': 'application/json' });
                 res.end(
-                  JSON.stringify({ state: 'ready', proofId: ready.proofId }),
+                  JSON.stringify(
+                    created
+                      ? { state: 'created', selection: created }
+                      : { state: 'existing' },
+                  ),
                 );
                 return;
               }
-              const ready = readyHosts.get(hostKey);
-              if (!ready || ready.proofId !== body.proofId) {
-                res.writeHead(200, { 'content-type': 'application/json' });
-                res.end(JSON.stringify({ state: 'failed' }));
-                return;
-              }
-              const created = await createDEntryFirstEmployee(
-                context,
-                body.workspaceId,
-                ready.host,
-                ready.jobId,
-                new AbortController().signal,
-              );
-              res.writeHead(200, { 'content-type': 'application/json' });
-              res.end(
-                JSON.stringify(
-                  created
-                    ? { state: 'created', selection: created }
-                    : { state: 'existing' },
-                ),
-              );
-              return;
-            }
 
-            if (url.pathname === '/runtime-console') {
-              const theme =
-                url.searchParams.get('theme') === 'light' ? 'light' : 'dark';
-              const bg = theme === 'dark' ? '#101216' : '#ffffff';
-              res.writeHead(200, {
-                'content-type': 'text/html; charset=utf-8',
-              });
-              res.end(
-                `<!doctype html><html data-theme="${theme}" style="color-scheme:${theme}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/admin-assets/organization-administration-page.css"></head><body${theme === 'dark' ? ' data-ds-dark-theme=""' : ''} style="margin:0;background:${bg}"><div id="root"></div><script type="module" src="/admin-assets/organization-administration-page.js"></script></body></html>`,
-              );
-              return;
-            }
-
-            if (url.pathname === '/login') {
-              res.writeHead(200, {
-                'content-type': 'text/html; charset=utf-8',
-              });
-              res.end(
-                fallbackLogin
-                  ? `<!doctype html><form data-allrice-login-form><input name="username"><input name="password" type="password"><button type="submit" disabled>登录</button></form><script>${buildLoginFallbackScript({ timeoutMs: 0 })}</script>`
-                  : renderEntryHtml({ view: 'login' }, 'light'),
-              );
-              return;
-            }
-
-            const searchParams = Promise.resolve(searchParamsRecord(url));
-            const nativeDocument =
-              url.pathname === '/' &&
-              url.searchParams.size === new Set(url.searchParams.keys()).size &&
-              accountStartupSelectionSchema.safeParse(
-                Object.fromEntries(url.searchParams),
-              ).success;
-            if (url.pathname === '/') await HomePage({ searchParams });
-            if (url.pathname === '/chatflow/4.0')
-              await LegacyWorkbenchPage({ searchParams });
-            if (url.pathname === '/chatflow') {
-              await ChatFlowPage({
-                searchParams: Promise.resolve(searchParamsRecord(url)),
-              });
-            }
-            if (url.pathname === '/chatflow/employees') {
-              ChatFlowEmployeesPage();
-            }
-            if (url.pathname === '/chatflow/governance') {
-              ChatFlowGovernancePage();
-            }
-            if (url.pathname === '/' && !nativeDocument) {
-              const element = await EmployeeNativeEntryPage({
-                searchParams: Promise.resolve(searchParamsRecord(url)),
-              });
-              res.writeHead(200, {
-                'content-type': 'text/html; charset=utf-8',
-              });
-              if (element.type === EmployeeAccountEntry) {
+              if (url.pathname === '/runtime-console') {
+                const theme =
+                  url.searchParams.get('theme') === 'light' ? 'light' : 'dark';
+                const bg = theme === 'dark' ? '#101216' : '#ffffff';
+                res.writeHead(200, {
+                  'content-type': 'text/html; charset=utf-8',
+                });
                 res.end(
-                  renderEntryHtml({ view: 'entry', props: element.props }),
+                  `<!doctype html><html data-theme="${theme}" style="color-scheme:${theme}"><head><script>${loginLandingScript}</script><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/admin-assets/organization-administration-page.css"></head><body${theme === 'dark' ? ' data-ds-dark-theme=""' : ''} style="margin:0;background:${bg}"><div id="root"></div><script type="module" src="/admin-assets/organization-administration-page.js"></script></body></html>`,
                 );
                 return;
               }
-              if (element.type === EmployeeAccountUnavailable) {
+
+              if (url.pathname === '/login') {
+                res.writeHead(200, {
+                  'content-type': 'text/html; charset=utf-8',
+                });
                 res.end(
-                  renderEntryHtml({
-                    view: 'unavailable',
-                    props: element.props,
-                  }),
+                  fallbackLogin
+                    ? `<!doctype html>${renderToStaticMarkup(createElement(LoginForm))}<script>${buildLoginFallbackScript({ timeoutMs: 0 })}</script>`
+                    : renderEntryHtml({ view: 'login' }, 'light'),
                 );
                 return;
               }
-              throw Error('Unexpected entry shell');
-            }
-            if (nativeDocument) {
-              const context = await getRequestContext(
-                new Request(url, { headers }),
-              );
-              if (!context) {
-                res.writeHead(307, { location: '/login' });
-                res.end();
-                return;
+
+              const searchParams = Promise.resolve(searchParamsRecord(url));
+              const nativeDocument =
+                url.pathname === '/' &&
+                url.searchParams.size ===
+                  new Set(url.searchParams.keys()).size &&
+                accountStartupSelectionSchema.safeParse(
+                  Object.fromEntries(url.searchParams),
+                ).success;
+              if (url.pathname === '/') await HomePage({ searchParams });
+              if (url.pathname === '/chatflow/4.0')
+                await LegacyWorkbenchPage({ searchParams });
+              if (url.pathname === '/chatflow') {
+                await ChatFlowPage({
+                  searchParams: Promise.resolve(searchParamsRecord(url)),
+                });
               }
-              const employee = {
-                workspaceId: url.searchParams.get('workspaceId') ?? '',
-                employeeInstanceId:
-                  url.searchParams.get('employeeInstanceId') ?? '',
-              };
-              const threadId = url.searchParams.get('threadId');
-              const selection = threadId
-                ? { ...employee, threadId }
-                : { mode: 'draft' as const, ...employee };
-              const identity = await requireDEntryAccountStartupIdentity(
-                context,
-                selection,
-              ).catch(() => null);
-              if (!identity) {
-                url.searchParams.set('openError', 'denied');
-                res.writeHead(307, { location: '/' + url.search });
-                return res.end();
+              if (url.pathname === '/chatflow/employees') {
+                ChatFlowEmployeesPage();
               }
-              const [document] = await fixture.db<
-                { employee: string; thread: string; workspace: string }[]
-              >`select i.profile->>'name' as employee, s.title as thread, w.name as workspace
+              if (url.pathname === '/chatflow/governance') {
+                ChatFlowGovernancePage();
+              }
+              if (url.pathname === '/' && !nativeDocument) {
+                const element = await EmployeeNativeEntryPage({
+                  searchParams: Promise.resolve(searchParamsRecord(url)),
+                });
+                res.writeHead(200, {
+                  'content-type': 'text/html; charset=utf-8',
+                });
+                if (element.type === EmployeeAccountEntry) {
+                  res.end(
+                    renderEntryHtml({ view: 'entry', props: element.props }),
+                  );
+                  return;
+                }
+                if (element.type === EmployeeAccountUnavailable) {
+                  res.end(
+                    renderEntryHtml({
+                      view: 'unavailable',
+                      props: element.props,
+                    }),
+                  );
+                  return;
+                }
+                throw Error('Unexpected entry shell');
+              }
+              if (nativeDocument) {
+                const context = await getRequestContext(
+                  new Request(url, { headers }),
+                );
+                if (!context) {
+                  res.writeHead(307, { location: '/login' });
+                  res.end();
+                  return;
+                }
+                const employee = {
+                  workspaceId: url.searchParams.get('workspaceId') ?? '',
+                  employeeInstanceId:
+                    url.searchParams.get('employeeInstanceId') ?? '',
+                };
+                const threadId = url.searchParams.get('threadId');
+                const selection = threadId
+                  ? { ...employee, threadId }
+                  : { mode: 'draft' as const, ...employee };
+                const identity = await requireDEntryAccountStartupIdentity(
+                  context,
+                  selection,
+                ).catch(() => null);
+                if (!identity) {
+                  url.searchParams.set('openError', 'denied');
+                  res.writeHead(307, { location: '/' + url.search });
+                  return res.end();
+                }
+                const [document] = await fixture.db<
+                  { employee: string; thread: string; workspace: string }[]
+                >`select i.profile->>'name' as employee, s.title as thread, w.name as workspace
                 from allrice_employee_instances i
                 join allrice_workspaces w on w.id=i.workspace_id
                 left join allrice_chat_sessions s on s.id=${identity.threadId} and s.employee_instance_id=i.id
                 where i.id=${identity.employeeInstanceId}`;
-              res.writeHead(200, {
-                'content-type': 'text/html; charset=utf-8',
-              });
-              res.end(
-                `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;font-family:system-ui,sans-serif;padding:24px"><main data-e2e-surface="4.2-account"><h1>${document?.employee ?? ''}</h1><p>${document?.thread ?? ''}</p><p>${document?.workspace ?? ''}</p><p data-employee-id="${identity.employeeInstanceId}">AllRice 4.2 原生工作台已就绪</p></main></body></html>`,
-              );
-              return;
-            }
+                res.writeHead(200, {
+                  'content-type': 'text/html; charset=utf-8',
+                });
+                res.end(
+                  `<!doctype html><html data-theme="light"><head><script>${loginLandingScript}</script><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;font-family:system-ui,sans-serif;padding:24px"><main data-e2e-surface="4.2-account"><h1>${document?.employee ?? ''}</h1><p>${document?.thread ?? ''}</p><p>${document?.workspace ?? ''}</p><p data-employee-id="${identity.employeeInstanceId}">AllRice 4.2 原生工作台已就绪</p></main></body></html>`,
+                );
+                return;
+              }
 
-            res.writeHead(404);
-            res.end('Not Found');
-          } catch (error) {
-            if (error instanceof RedirectSignal) {
-              res.writeHead(307, { location: error.location });
-              res.end();
-              return;
+              res.writeHead(404);
+              res.end('Not Found');
+            } catch (error) {
+              if (error instanceof RedirectSignal) {
+                res.writeHead(307, { location: error.location });
+                res.end();
+                return;
+              }
+              res.writeHead(500, {
+                'content-type': 'text/plain; charset=utf-8',
+              });
+              res.end(String(error));
             }
-            res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
-            res.end(String(error));
-          }
+          });
         });
       });
 
@@ -824,7 +839,8 @@ integration(
           });
         }
 
-        // Opening the default employee commits no chat session.
+        // This fixture stops at the document entry, before the native client
+        // claims its hidden root. The account workbench suite drives that claim.
         const [employeeRow] = await fixture.db<
           {
             id: string;
@@ -876,12 +892,13 @@ integration(
           await memberPage.goto(`${origin}${legacyPath}`);
           await memberPage.waitForURL(
             (url) =>
-              url.pathname === '/' && url.searchParams.get('mode') === 'draft',
+              url.pathname === '/' &&
+              url.searchParams.get('threadId') === ownSelection.threadId,
           );
           expect(
             new URL(memberPage.url()).searchParams.get('employeeInstanceId'),
           ).toBe(employeeRow!.id);
-          expect(new URL(memberPage.url()).searchParams.has('threadId')).toBe(
+          expect(new URL(memberPage.url()).searchParams.has('mode')).toBe(
             false,
           );
           const text = await memberPage.locator('body').innerText();
@@ -894,8 +911,6 @@ integration(
         const entry = '/';
         const ownQuery = new URLSearchParams(ownSelection);
         const ownHref = entry + '?' + ownQuery;
-        const ownDraftHref =
-          entry + '?' + new URLSearchParams({ mode: 'draft', ...ownEmployee });
         await memberPage.goto(origin + entry + '?' + ownQuery);
         await memberPage.waitForURL(origin + ownHref);
 
@@ -989,7 +1004,7 @@ integration(
             documents.push(new URL(response.url()).pathname);
         });
         await signInAs(username);
-        await memberPage.waitForURL(origin + ownDraftHref);
+        await memberPage.waitForURL(origin + ownHref);
         expect(documents).toEqual([entry, entry, entry, entry]);
         expect(
           await memberPage
@@ -1033,7 +1048,7 @@ integration(
         await memberPage.goto(
           `${origin}/chatflow?workspaceId=${foreignWorkspace}`,
         );
-        await memberPage.waitForURL(origin + ownDraftHref);
+        await memberPage.waitForURL(origin + ownHref);
 
         await memberPage.goto(
           origin + foreignHref + '&openError=denied&openError=failed',
@@ -1054,7 +1069,7 @@ integration(
         for (const name of Object.values(privateNames))
           expect(unavailableHtml).not.toContain(name);
         await openWorkbench.click();
-        await memberPage.waitForURL(origin + ownDraftHref);
+        await memberPage.waitForURL(origin + ownHref);
         expect(
           await memberPage
             .locator('[data-employee-id]')

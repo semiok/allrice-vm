@@ -1,20 +1,42 @@
+import { UuidSchema } from '@allrice/contracts';
+
 /**
  * Cross-window zero-secret authentication epoch broadcast (CARBON-REVIEW P0-1).
  *
- * Broadcasts only an opaque non-secret epoch token on login/logout via both
+ * Broadcasts an opaque epoch and the non-credential ID of any revoked login via
  * BroadcastChannel and localStorage `storage` events so sibling windows on the
  * same origin immediately cancel active sessions and wipe in-memory QueryClient
  * caches in <50ms, even when `document.visibilityState === 'visible'`.
  */
 
 export const AUTH_AUTHORITY_CHANNEL = 'allrice:auth-authority';
-export const AUTH_AUTHORITY_STORAGE_KEY = 'allrice:auth-authority:epoch';
+const authorityStoragePrefix = AUTH_AUTHORITY_CHANNEL + ':';
+export const AUTH_AUTHORITY_STORAGE_KEY = authorityStoragePrefix + 'epoch';
+export const authLoginPath = '/api/v1/auth/login';
+export const revokedLoginSessionHeader = 'x-allrice-revoked-session-id';
+export const authStorageAreas = ['sessionStorage', 'localStorage'] as const;
+export const authRevocationLifetimeMs = 7 * 24 * 60 * 60 * 1_000;
 
 export interface AuthEpochMessage {
   readonly epoch: string;
   readonly kind: 'login' | 'logout';
   readonly sourceId: string;
   readonly at: number;
+  readonly revokedLoginSessionId?: string;
+}
+
+export function authEpochRetiresDocument(
+  message: AuthEpochMessage,
+  loginSessionId?: string,
+) {
+  // A login writes the browser cookie even when the previous login was
+  // already revoked by another response. A logout names only its own login.
+  return (
+    message.kind === 'login' ||
+    !message.revokedLoginSessionId ||
+    !loginSessionId ||
+    message.revokedLoginSessionId === loginSessionId
+  );
 }
 
 function generateId() {
@@ -59,22 +81,74 @@ function parseAuthEpochMessage(raw: unknown): AuthEpochMessage | null {
         typeof value.at === 'number' && Number.isFinite(value.at)
           ? value.at
           : 0,
+      revokedLoginSessionId: UuidSchema.safeParse(
+        value.revoked,
+      ).data?.toLowerCase(),
     };
   } catch {
     return null;
   }
 }
 
+function withAuthStorage(access: (storage: Storage) => void) {
+  for (const name of authStorageAreas) {
+    try {
+      const storage = globalThis[name];
+      if (storage) access(storage);
+    } catch {
+      // The other store and the current tab's pending set can still be used.
+    }
+  }
+}
+
+/** A login can finish before any account application is running. */
+export async function finishFallbackLoginDraftCleanup(
+  clear: (loginSessionId: string) => Promise<boolean>,
+  pending = new Set<string>(),
+) {
+  withAuthStorage((storage) => {
+    const expired: string[] = [];
+    for (let index = 0; index < storage.length; index++) {
+      const key = storage.key(index);
+      if (!key?.startsWith(authorityStoragePrefix)) continue;
+      const login = UuidSchema.safeParse(
+        key.slice(authorityStoragePrefix.length),
+      );
+      if (!login.success) continue;
+      const message = parseAuthEpochMessage(storage.getItem(key));
+      if (message?.revokedLoginSessionId !== login.data) continue;
+      if (message.at && Date.now() - message.at >= authRevocationLifetimeMs)
+        expired.push(key);
+      else pending.add(login.data);
+    }
+    for (const key of expired) storage.removeItem(key);
+  });
+  for (const id of pending) {
+    if (!(await clear(id).catch(() => false))) return false;
+    pending.delete(id);
+    // A reopened tab still needs the receipt for its private sessionStorage.
+    try {
+      globalThis.sessionStorage?.removeItem(authorityStoragePrefix + id);
+    } catch {
+      // The durable notice remains available on the next attempt.
+    }
+  }
+  return true;
+}
+
 export function broadcastAuthEpoch(
   kind: 'login' | 'logout',
   sourceId = createAuthAuthoritySourceId(),
+  revokedLoginSessionId?: string,
 ): string {
   const epoch = generateId();
-  const message: AuthEpochMessage = {
+  const revoked = revokedLoginSessionId?.toLowerCase();
+  const message = {
     epoch,
     kind,
     sourceId,
     at: Date.now(),
+    revoked,
   };
   const serialized = JSON.stringify(message);
   try {
@@ -86,6 +160,10 @@ export function broadcastAuthEpoch(
   } catch {
     // BroadcastChannel may be blocked in restricted contexts; localStorage below backs it up.
   }
+  if (revoked)
+    withAuthStorage((storage) =>
+      storage.setItem(authorityStoragePrefix + revoked, serialized),
+    );
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(AUTH_AUTHORITY_STORAGE_KEY, serialized);
@@ -129,7 +207,10 @@ export function subscribeAuthEpoch(options: {
   }
 
   const onStorage = (event: StorageEvent) => {
-    if (event.key !== AUTH_AUTHORITY_STORAGE_KEY || event.newValue === null)
+    if (
+      !event.key?.startsWith(authorityStoragePrefix) ||
+      event.newValue === null
+    )
       return;
     handle(event.newValue);
   };

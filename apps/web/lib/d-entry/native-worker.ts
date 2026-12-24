@@ -396,8 +396,9 @@ async function requestWorker(
   ) {
     const problem = await readDEntryWorkerJson(response, (value) => value);
     const parsed = ApiErrorSchema.safeParse(problem);
-    if (parsed.success)
+    if (parsed.success) {
       throw new DEntryWorkerProblem(response.status, parsed.data);
+    }
     throw new DEntryDependencyUnavailable('native-route');
   }
   return response;

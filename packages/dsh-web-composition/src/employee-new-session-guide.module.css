@@ -31,12 +31,12 @@
 }
 
 @media (width < 768px) {
-  :global(
-      body:has([data-allrice-session-draft]:not([data-allrice-draft-overlay]))
-    )
+  :global([data-sidebar-drawer][data-sidebar-collapsed])
     .header
     .guideBack[data-slot='workbench-button'] {
-    margin-inline-start: calc(44px + var(--guide-detail-inset));
+    margin-inline-start: calc(
+      var(--dsh-frame-leading-clearance, 44px) + var(--guide-detail-inset)
+    );
   }
 }
 
@@ -69,6 +69,17 @@
   min-block-size: 100%;
   padding: var(--ar-space-5);
   text-align: center;
+}
+
+.workspaceStartAnchor {
+  position: relative;
+}
+
+.workspaceStarting {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: auto;
 }
 
 @property --allrice-guide-fade-top {
@@ -187,18 +198,7 @@
   grid-area: apps;
 }
 
-.draftGuideCatalog {
-  --draft-guide-height: 478px;
-  min-block-size: var(--draft-guide-height);
-}
-
-.draftGuideSkeleton {
-  block-size: var(--draft-guide-height);
-  border-radius: var(--dsw-radius-lg);
-  background: var(--ar-surface-hover);
-}
-
-.grid .card {
+.card {
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -800,10 +800,6 @@
 }
 
 @container new-session-guide (max-width: 560px) {
-  .draftGuideCatalog {
-    --draft-guide-height: 346px;
-  }
-
   .details[data-guide-detail='guide'] .list {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1106,374 +1102,4 @@
   .details[data-guide-detail='industry'] .list {
     grid-template-columns: minmax(0, 1fr);
   }
-}
-
-.pendingShell,
-.draftShell {
-  container-type: inline-size;
-}
-
-/* Keep the guide on the native Conversation width contract even
-   when the workspace panel temporarily owns the main seat. */
-.pendingShell .column,
-.draftShell:not(.draftOverlay) .column {
-  --dsh-composer-card-max-width: calc(
-    var(
-        --ar-draft-content-width,
-        clamp(680px, calc(round(nearest, 100cqi, 1px) * 0.64), 880px)
-      ) +
-      32px
-  );
-}
-
-.pendingCard {
-  border: 1px solid var(--ar-border-subtle);
-}
-
-.skeletonGreeting > span:first-child {
-  inline-size: min(55%, 210px);
-  block-size: 30px;
-}
-
-.skeletonGreeting > span:last-child {
-  inline-size: min(82%, 300px);
-  block-size: 22px;
-}
-
-.pendingCard .visualField {
-  background: var(--ar-surface-hover);
-}
-
-.skeletonCardText > span:first-child {
-  inline-size: 40%;
-  block-size: 20px;
-}
-
-.skeletonCardText > span:last-child {
-  inline-size: 82%;
-  block-size: 20px;
-}
-
-.pendingDock {
-  flex: none;
-  padding-block-start: 0;
-}
-
-.preparingDraftFrame {
-  block-size: 88px;
-  border-radius: var(--dsw-radius-xl);
-  background: var(--ar-surface-hover);
-}
-
-.draftShell > .shell {
-  overflow: hidden;
-}
-
-.draftDockSeat {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  flex: none;
-  margin-block-start: auto;
-  min-inline-size: 0;
-  padding-inline: var(--dsh-composer-side-clearance, 16px);
-}
-
-.draftShell:not(.draftOverlay) > :is(.draftDockSeat, .scroll),
-.draftShell:not(.draftOverlay) > .shell > .scroll {
-  /* The guide and dock are siblings. Give both the native scrollBody inset
-     so their content columns align even when one can scroll. */
-  margin-right: 2px;
-  padding-inline-end: var(--dsh-chat-end-inset, 0px);
-  overflow-y: auto;
-  scrollbar-gutter: stable;
-
-  @supports selector(::-webkit-scrollbar) {
-    scrollbar-width: auto;
-  }
-}
-
-.draftShell:not(.draftOverlay) > :is(.shell, .scroll) {
-  margin-block-end: calc(-1 * var(--ar-space-10));
-}
-
-.draftShell:not(.draftOverlay) > .draftDockSeat {
-  padding-block-start: var(--ar-space-10);
-  padding-inline-end: calc(
-    var(--dsh-composer-side-clearance, 16px) + var(--dsh-chat-end-inset, 0px)
-  );
-  pointer-events: none;
-}
-
-.draftShell:not(.draftOverlay) > .draftDockSeat > .draftDock {
-  pointer-events: auto;
-}
-
-.column.draftDock {
-  flex: none;
-  inline-size: 100%;
-  max-inline-size: var(--dsh-composer-card-max-width);
-  margin-inline: 0;
-  margin-block-start: auto;
-  padding-block: 0
-    calc(
-      var(--ar-space-1) +
-        var(
-          --ar-conversation-dock-height,
-          calc(26px + var(--dsh-content-font-delta-secondary, 0px))
-        )
-    );
-}
-
-.draftOverlay {
-  background: var(--dsw-alias-bg-base);
-  visibility: visible;
-}
-
-.draftPending {
-  display: grid;
-  justify-items: end;
-  gap: var(--ar-space-2);
-}
-
-.draftPendingText,
-.draftPendingFile {
-  max-inline-size: 80%;
-  overflow-wrap: anywhere;
-}
-
-.draftPendingText {
-  margin: 0;
-}
-
-.draftPendingFile {
-  display: flex;
-  align-items: center;
-  gap: var(--ar-space-2);
-  padding: var(--ar-space-2);
-  border-radius: var(--dsw-radius-md);
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-layer-1);
-  font: var(--dsw-font-s-14);
-}
-
-.draftPendingStatus {
-  color: var(--dsw-alias-label-secondary);
-  font: var(--ar-font-caption);
-}
-
-.draftEditor {
-  max-block-size: var(--dsh-composer-text-max-height, 336px);
-  margin-inline-end: var(--ar-space-1);
-  overflow-y: auto;
-  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
-  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
-}
-
-.draftEditor::-webkit-scrollbar-track {
-  margin-block-start: var(--ar-space-2);
-}
-
-.draftGrow {
-  position: relative;
-}
-
-.draftFrame {
-  box-sizing: border-box;
-}
-
-.draftFrame[aria-busy='true'] .draftEditor {
-  margin-block-end: auto;
-}
-
-.draftFrame .draftEditor [data-composer-input] {
-  display: block;
-  min-block-size: 36px;
-  max-block-size: none;
-  border-radius: 0;
-  overflow-wrap: anywhere;
-}
-
-.draftFrame .draftEditor [data-composer-input]::placeholder {
-  color: transparent;
-}
-
-.draftPlaceholder {
-  position: absolute;
-  inset: 4px 8px auto 14px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  pointer-events: none;
-  user-select: none;
-  color: var(--dsw-alias-label-caption);
-  visibility: hidden;
-}
-
-.draftFrame [data-composer-input]:placeholder-shown + .draftPlaceholder {
-  visibility: visible;
-}
-
-.draftControls,
-.draftTools,
-.draftTrailing,
-.draftFiles {
-  display: flex;
-  align-items: center;
-  min-inline-size: 0;
-  gap: var(--ar-space-3);
-}
-
-.draftControls {
-  --ar-draft-control-gap: var(--ar-space-3);
-  flex-wrap: wrap;
-  justify-content: space-between;
-  padding: var(--ar-space-1) var(--ar-space-2) var(--ar-space-2);
-  container-type: inline-size;
-}
-
-.draftTrailing {
-  flex: none;
-  max-inline-size: 100%;
-  margin-inline-start: auto;
-}
-
-.draftModelAnchor {
-  /* Match the native input row's gap on both sides of the activity slot. */
-  margin-inline-end: var(--ar-draft-control-gap);
-  min-inline-size: 0;
-}
-
-.draftModelTrigger {
-  min-inline-size: 0;
-  max-inline-size: 360px;
-}
-
-.draftModelTrigger:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
-}
-
-.draftModelTrigger:focus-visible {
-  outline: 2px solid
-    var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-}
-
-.draftModelName,
-.draftEffort {
-  min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.draftModelChevron {
-  flex: none;
-  color: var(--dsw-alias-label-caption);
-}
-
-.draftModelRow {
-  width: 100%;
-  text-align: start;
-}
-
-.draftModelRow span {
-  margin-inline-start: auto;
-}
-
-.draftModelRow[role='menuitemradio'] span {
-  margin-inline-start: 0;
-  margin-inline-end: auto;
-}
-
-.draftModelRow:is(:hover, :focus-visible) {
-  background: var(--dsw-alias-interactive-bg-hover);
-}
-
-.draftModelMenu {
-  min-inline-size: min(240px, calc(100vw - 24px));
-}
-
-.draftFrame .draftTools [data-composer-action='attach'],
-.draftFrame .draftTrailing [data-composer-action='send'] {
-  inline-size: var(--ar-space-8);
-  block-size: var(--ar-space-8);
-}
-
-.draftFrame .draftTrailing [data-composer-action='send'] {
-  color: var(--dsw-alias-label-on-color);
-  transform: none;
-}
-
-.draftFrame .draftTrailing [data-composer-action='send']:disabled {
-  opacity: 0.4;
-}
-
-.draftFrame
-  :is([data-composer-action='attach'], [data-composer-action='send']) {
-  border: 0;
-  border-radius: var(--ar-radius-pill);
-}
-
-.draftModelIcon,
-.draftControls[data-model-compact] :is(.draftModelName, .draftEffort) {
-  display: none;
-}
-
-.draftControls[data-model-compact] .draftModelIcon {
-  display: block;
-}
-
-@container (width <= 560px) {
-  .draftTools,
-  .draftTrailing {
-    --ar-draft-control-gap: var(--ar-space-2);
-    gap: var(--ar-space-2);
-  }
-}
-
-.draftEffort {
-  flex-shrink: 1000;
-  color: var(--dsw-alias-label-caption);
-}
-
-.draftFiles {
-  margin: 0;
-  gap: var(--ar-space-2);
-  padding: 10px var(--ar-space-3) 0;
-  flex-wrap: wrap;
-  list-style: none;
-}
-
-.draftFiles li {
-  max-inline-size: 100%;
-  overflow-wrap: anywhere;
-}
-
-@media (width < 768px) {
-  .draftShell:not(.draftOverlay) {
-    --dsh-composer-side-clearance: var(--ar-space-3);
-  }
-
-  /* Retain the mobile hero's button clearance through the first receipt. */
-  .column.draftDock {
-    padding-block-end: calc(
-      30px + max(0px, var(--dsh-content-font-delta-secondary, 0px))
-    );
-  }
-
-  .draftShell:not(.draftOverlay) > .draftDockSeat {
-    padding-block-end: env(safe-area-inset-bottom);
-  }
-}
-
-.draftTriggerAnchor {
-  position: absolute;
-}
-
-.draftTriggerDescription {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--dsw-alias-label-caption);
 }

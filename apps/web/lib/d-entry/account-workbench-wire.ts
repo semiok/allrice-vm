@@ -1,6 +1,6 @@
-import type {
-  DEntryAccountBootstrap,
-  DEntryAccountDirectory,
+import {
+  type DEntryAccountBootstrap,
+  type DEntryAccountDirectory,
 } from '@allrice/contracts';
 
 export {

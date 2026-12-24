@@ -9,6 +9,8 @@ import {
   Input,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
+import { clearLoginOnLogout } from '../../lib/d-entry/account-draft-handoff';
+import { finishAccountDraftCleanup } from '../../../../packages/dsh-web-composition/src/employee-draft-cleanup';
 import styles from './account-password-settings.module.css';
 
 // The server may have changed the password and ended this session before the
@@ -75,7 +77,10 @@ export function AccountPasswordSettings({
         return;
       }
       if (scope) await scope.onChanged();
-      else window.location.assign('/login');
+      else {
+        await finishAccountDraftCleanup(() => clearLoginOnLogout(response));
+        window.location.assign('/login');
+      }
       confirmed = true;
     } catch {
       if (!scope?.signal.aborted) setError(resultUnknown);

@@ -59,11 +59,26 @@ import {
 } from '@allrice/database';
 import { createPendingWork } from './pending-work.mjs';
 
-const accountRevocation = Buffer.from(
-  accountFramePrefix + JSON.stringify({ type: 'revoked' }),
+const accountRevocationPrefix = Buffer.from(
+  accountFramePrefix + '{"type":"revoked"',
 );
+function readAccountRevocation(message, binary) {
+  if (
+    binary ||
+    !Buffer.isBuffer(message) ||
+    message.length > 512 ||
+    !message
+      .subarray(0, accountRevocationPrefix.length)
+      .equals(accountRevocationPrefix)
+  )
+    return;
+  const frame = accountFrameSchema.safeParse(
+    peekAccountStreamFrame(message.toString('utf8', accountFramePrefix.length)),
+  ).data;
+  if (frame?.type === 'revoked') return frame;
+}
 const isAccountRevocation = (message, binary) =>
-  !binary && Buffer.isBuffer(message) && message.equals(accountRevocation);
+  !!readAccountRevocation(message, binary);
 const connectWorkerSocket = (url, options) => new WebSocket(url, options);
 const webPublicationHeader = 'x-allrice-account-web-publication-v1';
 class FollowPinExpired extends Error {}
@@ -858,12 +873,26 @@ export function createDEntryNativeGateway({
           const retiredAccessStreams = new Map();
           let managedSeats = false;
           const closeAccountFrames = () => accountFrames.emit('close');
+          let pendingRevocation;
+          const deliverRevocation = () => {
+            if (!pendingRevocation || peer?.readyState !== WebSocket.OPEN)
+              return;
+            const terminal = pendingRevocation;
+            pendingRevocation = undefined;
+            peer.send(terminal, { binary: false });
+            closeAccountPeer(4403);
+          };
           const receiveAccountFrame = (message, binary) => {
             if (abort.signal.aborted) return;
-            const revoked = isAccountRevocation(message, binary);
+            const revoked = readAccountRevocation(message, binary);
             if (revoked) {
+              if (accountCloseCode === 4401) return;
               noteClose('worker-revoked');
               accountCloseCode = 4403;
+              pendingRevocation =
+                accountFramePrefix + JSON.stringify({ type: 'revoked' });
+              deliverRevocation();
+              return;
             }
             try {
               if (
@@ -1133,6 +1162,7 @@ export function createDEntryNativeGateway({
             }
             peer.once('close', stop);
             peer.on('error', stop);
+            deliverRevocation();
             if (brandMedia && publicationPeer && !abort.signal.aborted)
               registerNavigationRelay(
                 publicationPeer,
@@ -2116,10 +2146,10 @@ export function createDEntryNativeGateway({
                   noteClose('downlink');
                   noteDownlinkFailure(error, false);
                   const accessClose = accountAccessFailureCloseCode(error);
-                  if (accountCloseCode === 4403 || accessClose === 4403)
-                    closeAccountPeer(4403);
-                  else if (accountCloseCode === 4401 || accessClose === 4401)
+                  if (accountCloseCode === 4401 || accessClose === 4401)
                     closeAccountPeer(4401);
+                  else if (accountCloseCode === 4403 || accessClose === 4403)
+                    closeAccountPeer(4403);
                   else if (accountCloseCode === 1012) closeAccountPeer(1012);
                   else closeAccountPeer(1011);
                   await browserClosed;

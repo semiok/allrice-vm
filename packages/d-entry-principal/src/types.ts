@@ -223,6 +223,7 @@ export interface DEntryPrincipalControlScope {
   readonly revoked: AbortSignal;
   subscribeSkillChanges?(changed: () => void): () => void;
   pinSkillPublication?(observation: PrincipalSkillObservation): {
+    readonly catalog?: readonly PrincipalSkillSummary[];
     verify(signal: AbortSignal): Promise<void>;
     assertCurrent(): void;
   };

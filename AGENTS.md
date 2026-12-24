@@ -13,7 +13,7 @@
 ### 1.1 底线红线（`R1–R9`）
 
 - **`R1` 禁碰区与发布红线**：严禁触碰 `~/.codex`（仅按[命令手册](docs/runbooks/m1-agent-commands.md)使用已授权的 Desktop 控制 socket）、codex-runtimes、CodexOpenAIFailover、nvm Node 18、微信/飞书数据、桌面「snow照片备份」、Clash Verge、Tailscale、3.x Dev/库/旧仓。**Prod 每次单独请示**；共享 Dev 仅唯一发布负责人部署且部署后必实测。`deploy-dev`/`scripts/m1/install` 自带部署锁，严禁套 `deploy-lock run`；拿不到锁（退出码 `3`）立即停下不重试。
-- **`R2` 设计确认、草稿与界面稳态**：统一用 DSH 公开原语与语义 token（[UI 规范](docs/development/allrice-4.0-dsh-ui.md)、[前端规范](.agents/skills/allrice-frontend/SKILL.md)）。改用户可见界面先给预览，用户本人确认后才写产品界面代码；删可见元素同查授权，纯后端免。真人新建对话/任务（侧栏 `+`、新会话、零会话落地、自动化新建任务等）统一纯前端草稿，首发前禁预建空会话，失败保留草稿可恢复；代理/草稿界面与原生组件共享样式并保持稳态。
+- **`R2` 设计确认、草稿与界面稳态**：统一用 DSH 公开原语与语义 token（[UI 规范](docs/development/allrice-4.0-dsh-ui.md)、[前端规范](.agents/skills/allrice-frontend/SKILL.md)）。改用户可见界面先给预览，用户本人确认后才写产品界面代码；删可见元素同查授权，纯后端免。真人新建对话/任务（侧栏 `+`、新会话、零会话落地、自动化新建任务等）统一使用真实 DSH 原生会话框。原生空会话在 Host 权威受理首发前对侧栏历史隐藏，失败保留草稿与附件；冷启动复用「正在启动工作空间」过场，输入与首发布局保持稳态。
 - **`R3` DSH 只用一代**：每个 `@deepseek-ai/dsh-*` 包在工作区与锁文件只能有当前一代；升级一次性换代，不留旧包、不打物理补丁（`packageExtensions` 只补当前代依赖元数据，`pnpm dsh:verify` 拦下）；不可迁移旧测试数据直接删；扩展只走公开接缝。
   - 现存例外只减不增：Worker 4 种私有事件注入 `KNOWN_SESSION_EVENT_TYPES`；Web 两份 0.1.1 拷贝（`apps/web/app/dsh-upstream/`、`apps/web/app/chatflow/dsh-upstream/`）及直读 `lib/client.*.js`（`next.config.mjs`、`app/api/dsh-ui/pdf`、`lib/chatflow/native-document-asset.ts`）；`allrice-assistant-runtime.mjs` 导入 `@deepseek-ai/dsh-subagent/internal`。
 - **`R4` Agent 能力复用与只加四类**：子代理/提问卡/技能/插件直接用 DSH 原生（Skill/Workflow 唯一入口见 [workflow-skills.md](docs/development/workflow-skills.md)；插件优先官方→第三方[引入前报 MET 审批、锁精确版本、过复核]→最后才自建 DSH 插件；DSH 无接缝则整理上游需求，不自补包装层）。写代码前必做 DSH 对照三问（原生怎么做 / 照搬哪些 / SaaS 自补哪些，并注明属对齐、删除或四类哪一类；无关写“不涉及 DSH 原生能力；无”）并附 PR。

@@ -249,7 +249,10 @@ window.fetch = async (input, init) => {
     });
   const catalog = catalogs[url.searchParams.get('workspaceId') ?? ''];
   // The password may have changed before the reply was lost.
-  if (url.pathname === '/api/v1/auth/password')
+  if (
+    url.pathname === '/api/v1/auth/password' &&
+    !new URLSearchParams(location.search).has('passwordReceipt')
+  )
     throw new TypeError('Failed to fetch');
   return url.pathname === '/api/v1/scheduled-tasks' && catalog
     ? catalog(

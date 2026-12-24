@@ -38,8 +38,10 @@ async function replaceBrowserSession() {
   const store = await cookies();
   const previous = store.get(sessionCookieName)?.value;
   // Replacing a browser login must also fence live pages in its other tabs.
-  if (previous) await revokeSession(previous);
-  return store;
+  const revokedLoginSessionId = previous
+    ? await revokeSession(previous)
+    : undefined;
+  return { store, revokedLoginSessionId };
 }
 
 export async function POST(request: Request) {
@@ -89,7 +91,8 @@ export async function POST(request: Request) {
         organizationId: account.organization_id,
         workspaceId: account.workspace_id,
       });
-      const cookieStore = await replaceBrowserSession();
+      const { store: cookieStore, revokedLoginSessionId } =
+        await replaceBrowserSession();
       cookieStore.set(sessionCookieName, databaseSession.token, {
         ...sessionCookieOptions,
         sameSite: 'lax',
@@ -102,24 +105,25 @@ export async function POST(request: Request) {
       return Response.json({
         user: result.user,
         portal: { key: portal.key, kind: portal.kind },
+        sessionId: databaseSession.id,
         homePath: portal.homePath,
+        revoked: revokedLoginSessionId,
       });
     }
     const result = await login(await request.json(), undefined, accountKind);
     const admin = await isPlatformAdmin({
       actor: { type: 'user', id: result.user.id },
     });
-    (await replaceBrowserSession()).set(
-      sessionCookieName,
-      result.session.token,
-      {
-        ...sessionCookieOptions,
-        expires: new Date(result.session.expiresAt),
-      },
-    );
+    const { store, revokedLoginSessionId } = await replaceBrowserSession();
+    store.set(sessionCookieName, result.session.token, {
+      ...sessionCookieOptions,
+      expires: new Date(result.session.expiresAt),
+    });
     return Response.json({
       user: result.user,
+      sessionId: result.session.id,
       homePath: admin ? '/runtime-console' : '/',
+      revoked: revokedLoginSessionId,
     });
   } catch (error) {
     return identityErrorResponse(error);

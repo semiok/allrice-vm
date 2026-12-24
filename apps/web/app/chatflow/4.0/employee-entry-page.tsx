@@ -46,7 +46,11 @@ export default async function EmployeeNativeEntryPage({
     const status = accountEntryFailureStatus(error);
     if (status === 'failed') return <EmployeeAccountEntry initiallyFailed />;
     if (status === 'denied')
-      return <EmployeeAccountUnavailable status={status} />;
+      return parsed ? (
+        <EmployeeAccountEntry />
+      ) : (
+        <EmployeeAccountUnavailable status={status} />
+      );
   }
   return signIn();
 }

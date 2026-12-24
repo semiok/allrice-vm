@@ -2,6 +2,7 @@
 import { createRequire } from 'node:module';
 import { createServer, type Server } from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { revokedLoginSessionHeader } from '../../lib/d-entry/auth-authority-broadcast';
 import type {
   Browser,
   Locator,
@@ -124,6 +125,104 @@ suite('plain words in settings and automation for ordinary employees', () => {
     });
   const caseOf = (page: Page, name: string) =>
     page.locator(`[data-case="${name}"]`);
+
+  it('clears the retired login bucket after a password change', async () => {
+    const page = await browser.newPage();
+    const retired = '11111111-1111-4111-8111-111111111111';
+    const current = '22222222-2222-4222-8222-222222222222';
+    const handoff = 'allrice:account-draft-handoff:v2:';
+    const native = 'allrice:d-entry:conversation:v1:';
+    try {
+      await page.route('**/api/v1/auth/password', (route) =>
+        route.fulfill({
+          status: 204,
+          headers: { [revokedLoginSessionHeader]: retired },
+        }),
+      );
+      await page.route(origin + '/login', (route) =>
+        route.fulfill({ contentType: 'text/html', body: '<p>请重新登录</p>' }),
+      );
+      await page.goto(origin + '/?passwordReceipt');
+      await page.evaluate(
+        async ({ retired, current, handoff, native }) => {
+          await new Promise<void>((resolve) => {
+            const open = indexedDB.open('allrice-account-new', 1);
+            open.onupgradeneeded = () =>
+              open.result.createObjectStore('intents');
+            open.onsuccess = () => {
+              const db = open.result;
+              const tx = db.transaction('intents', 'readwrite');
+              for (const login of [retired, current]) {
+                tx.objectStore('intents').put(
+                  {
+                    storedAt: Date.now(),
+                    files: [new File([login], 'draft.txt')],
+                  },
+                  handoff + login + ':orphan',
+                );
+                sessionStorage.setItem(native + login + '/dsh.saved', login);
+              }
+              tx.oncomplete = () => {
+                db.close();
+                resolve();
+              };
+            };
+          });
+        },
+        { retired, current, handoff, native },
+      );
+      await page
+        .getByRole('button', { name: '修改登录密码', exact: true })
+        .click();
+      const password = caseOf(page, 'account').locator('form');
+      await password.getByLabel('当前密码').fill('synthetic-old-1');
+      await password
+        .getByLabel('新密码', { exact: true })
+        .fill('synthetic-new-1');
+      await password.getByLabel('确认新密码').fill('synthetic-new-1');
+      await password
+        .getByRole('button', { name: '修改密码并重新登录' })
+        .click();
+      await page.waitForURL(origin + '/login');
+      const state = await page.evaluate(
+        async ({ retired, current, handoff, native }) => {
+          const keys = await new Promise<IDBValidKey[]>((resolve) => {
+            const open = indexedDB.open('allrice-account-new', 1);
+            open.onsuccess = () => {
+              const db = open.result;
+              const request = db
+                .transaction('intents')
+                .objectStore('intents')
+                .getAllKeys();
+              request.onsuccess = () => {
+                db.close();
+                resolve(request.result);
+              };
+            };
+          });
+          return {
+            keys: keys.filter(
+              (id) => typeof id === 'string' && id.startsWith(handoff),
+            ),
+            retiredDraft: sessionStorage.getItem(
+              native + retired + '/dsh.saved',
+            ),
+            currentDraft: sessionStorage.getItem(
+              native + current + '/dsh.saved',
+            ),
+          };
+        },
+        { retired, current, handoff, native },
+      );
+      expect(state).toEqual({
+        keys: [handoff + current + ':orphan'],
+        retiredDraft: null,
+        currentDraft: current,
+      });
+    } finally {
+      await page.close();
+    }
+  });
 
   for (const width of [1440, 390])
     for (const theme of ['light', 'dark'] as const)

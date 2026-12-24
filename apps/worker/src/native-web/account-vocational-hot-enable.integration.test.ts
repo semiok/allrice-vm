@@ -2199,6 +2199,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           throw Error('Missing scoped native catalog observation');
         const publication = page.pinSkillPublication(catalog.skillObservation);
         await publication.verify(signal);
+        expect(publication.catalog).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              name: market.name,
+              revision: cold.find(({ name }) => name === market.name)!.revision,
+            }),
+          ]),
+        );
         const fence = catalog.skillObservation.fence;
         const waiting = deferred<void>();
         const providerWrite = vi.fn();

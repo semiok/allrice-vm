@@ -62,9 +62,38 @@ export class IdentityError extends Error {
       | 'authorization_denied'
       | 'portal_account_mismatch'
       | 'tenant_context_invalid',
+    public readonly loginSessionId?: string,
   ) {
     super(code);
   }
+}
+
+export async function findWritableOrganizationWorkspace(
+  context: Pick<
+    RequestContext,
+    'actor' | 'organizationId' | 'workspaceId' | 'sessionId'
+  >,
+) {
+  if (context.actor.type !== 'user') return null;
+  const { workspaceId } = context;
+  const sessionId = context.sessionId ?? null;
+  const sql = getDatabase();
+  const [workspace] = await sql<{ id: string }[]>`
+    select w.id from allrice_workspaces w
+    join allrice_organizations o
+      on o.id=w.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
+    join allrice_users u on u.id=${context.actor.id} and u.status='active'
+    where w.organization_id=${context.organizationId} and w.archived_at is null
+      and (${workspaceId}::uuid is null or w.id=${workspaceId})
+      and (${sessionId}::uuid is null or exists(select 1 from allrice_sessions s
+        where s.id=${sessionId} and s.user_id=u.id and s.revoked_at is null
+          and s.expires_at>clock_timestamp()))
+      and exists (select 1 from allrice_memberships m
+        where m.organization_id=w.organization_id and m.user_id=u.id
+          and m.active and m.role in ('admin','member')
+          and (m.workspace_id is null or m.workspace_id=w.id))
+    order by (w.id=${context.workspaceId}) desc nulls last,w.created_at,w.id limit 1`;
+  return workspace?.id ?? null;
 }
 
 function derivePassword(password: string, salt: Buffer) {
@@ -512,7 +541,7 @@ async function resolveSessionContext(
     join allrice_organizations o on o.id=m.organization_id and o.archived_at is null
     where m.user_id = ${session.user_id} and m.active = true
       and (m.workspace_id is null or exists (select 1 from allrice_workspaces w
-        where w.id=m.workspace_id and w.archived_at is null))
+        where w.id=m.workspace_id and w.organization_id=m.organization_id and w.archived_at is null))
     order by m.created_at, m.id
   `;
   const organizationId = tenant.organizationId
@@ -535,7 +564,7 @@ async function resolveSessionContext(
     throw new IdentityError('tenant_context_invalid');
   }
   const selectedOrganization =
-    organizationId?.data ?? memberships[0]?.organization_id;
+    organizationId?.data.toLowerCase() ?? memberships[0]?.organization_id;
   if (
     !selectedOrganization ||
     !memberships.some(
@@ -555,7 +584,7 @@ async function resolveSessionContext(
         requestId: null,
       });
     }
-    throw new IdentityError('tenant_context_invalid');
+    throw new IdentityError('tenant_context_invalid', session.id);
   }
   let selectedWorkspace: string | null = null;
   if (tenant.workspaceId) {
@@ -575,19 +604,20 @@ async function resolveSessionContext(
         });
       throw new IdentityError('tenant_context_invalid');
     }
-    const workspaces = await sql<{ id: string }[]>`
-      select id from allrice_workspaces
-      where id = ${workspaceId.data}
-        and organization_id = ${selectedOrganization}
-        and archived_at is null
-    `;
+    const selected = workspaceId.data.toLowerCase();
     const permitted = memberships.some(
       (membership) =>
         membership.organization_id === selectedOrganization &&
         (membership.workspace_id === null ||
-          membership.workspace_id === workspaceId.data),
+          membership.workspace_id === selected),
     );
-    if (!workspaces[0] || !permitted) {
+    const [workspace] = permitted
+      ? await sql<{ archived: boolean }[]>`
+          select archived_at is not null as archived from allrice_workspaces
+          where id=${selected} and organization_id=${selectedOrganization}
+        `
+      : [];
+    if (!workspace || workspace.archived) {
       if (options?.auditTenantDenials)
         await recordAudit({
           organizationId: selectedOrganization,
@@ -600,9 +630,9 @@ async function resolveSessionContext(
           reason: 'workspace_membership_missing',
           requestId: null,
         });
-      throw new IdentityError('tenant_context_invalid');
+      throw new IdentityError('tenant_context_invalid', session.id);
     }
-    selectedWorkspace = workspaceId.data;
+    selectedWorkspace = selected;
   }
   const contractMemberships: Membership[] = memberships.map((membership) => ({
     id: membership.id,
@@ -664,10 +694,12 @@ export async function authenticateSession(
 
 export async function revokeSession(token: string) {
   const sql = getDatabase();
-  await sql`
-    update allrice_sessions set revoked_at = now()
-    where token_hash = ${hashOpaqueToken(token)} and revoked_at is null
+  const [revoked] = await sql<{ id: string }[]>`
+    update allrice_sessions set revoked_at = coalesce(revoked_at, now())
+    where token_hash = ${hashOpaqueToken(token)}
+    returning id
   `;
+  return revoked?.id;
 }
 
 async function readCurrentWorkspaceWriters(

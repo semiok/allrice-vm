@@ -63,9 +63,9 @@ describe('workbench style policy', () => {
     expect(
       graph.resolveLocal(
         prefix + 'employee-account-workbench.ts',
-        './employee-session-draft.js',
+        './employee-account-navigation-panels',
       ),
-    ).toBe(prefix + 'employee-session-draft.tsx');
+    ).toBe(prefix + 'employee-account-navigation-panels.tsx');
   });
 
   it('checks CSS keys on the expanded production graph and allows style-free rest props', () => {

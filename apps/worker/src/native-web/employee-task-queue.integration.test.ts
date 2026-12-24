@@ -293,6 +293,7 @@ import {
 } from './account-employee-tool-guard.js';
 import { accountCapabilityCorrection } from './account-tool-failure-budget.js';
 import {
+  accountDraftSkillRevision,
   projectSkillHistory,
   readSkillHistory,
   returnFileHistoryPrefix,
@@ -2835,6 +2836,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     report?: () => Promise<void>,
     pool?: typeof isolated.db,
     options: {
+      beforePeerWrite?(signal: AbortSignal): Promise<void>;
       beforePayload?(signal: AbortSignal): Promise<void>;
       beforeTerminal?(signal: AbortSignal): Promise<void>;
       messages?: GenerateOptions['messages'];
@@ -2845,6 +2847,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const writerBackends = new Set<number>();
     const providerReceived = deferred();
     const peerWriteCommitted = deferred();
+    let providerWrites = 0;
     const resources: (() => Promise<void>)[] = [];
     async function close() {
       const failures: unknown[] = [];
@@ -2901,6 +2904,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const server = createServer((request, reply) => {
         request.on('data', (chunk: Buffer) => body.push(chunk));
         request.once('end', () => {
+          providerWrites++;
           providerReceived.resolve();
           reply.writeHead(200, { 'content-type': 'text/event-stream' });
           reply.end(
@@ -2930,6 +2934,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ) => {
         expect(database.getDatabase()).toBe(pool);
         expect(transaction).toBeUndefined();
+        await options.beforePeerWrite?.(active);
+        let committedBackend: number | undefined;
         await withAccountModelDispatchTransaction(
           true,
           active,
@@ -2951,7 +2957,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               effort,
               (current, assertCurrent, lifetime) => {
                 expect(current).toBe(borrowed);
-                writerBackends.add(backend!.pid);
                 return send(
                   current,
                   () => {
@@ -2963,8 +2968,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               },
               borrowed as Parameters<typeof withRoute>[5],
             );
+            committedBackend = backend!.pid;
           },
         );
+        if (committedBackend === undefined)
+          throw Error('Missing committed writer');
+        // A stale proof can retry on a different backend before any payload is sent.
+        writerBackends.add(committedBackend);
         peerWriteCommitted.resolve();
       };
       const gateway = await gatewayFixture({
@@ -3042,6 +3052,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         wire,
         body,
         writerBackends,
+        get providerWrites() {
+          return providerWrites;
+        },
         firstWrite: Promise.all([
           providerReceived.promise,
           peerWriteCommitted.promise,
@@ -3241,22 +3254,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const operations: Promise<unknown>[] = [];
       const startup = new AbortController();
       const active = AbortSignal.any([caller, startup.signal]);
-      let completed: Promise<unknown> | undefined;
+      const ready = deferred();
+      const release = deferred();
+      let arrived = 0;
+      const beforePeerWrite = (checking: AbortSignal) => {
+        if (++arrived === 2) ready.resolve();
+        return waitForPromptFact(release.promise, checking);
+      };
       try {
         const siblingGateway = await openModelInboxGateway(
           sibling,
           undefined,
           pool,
+          { beforePeerWrite },
         );
         peers.push(siblingGateway);
         const otherGateway = await openModelInboxGateway(
           other,
           undefined,
           pool,
+          { beforePeerWrite },
         );
         peers.push(otherGateway);
-        // Reference issuance and server startup are fixture preparation.
-        // Sending through the real shared-pool writer starts inside the barrier.
+        // Arm both transports through pre-connect observation before starting
+        // the contention window. Each peer still borrows its business
+        // connection and commits the real provider write inside that window.
         active.throwIfAborted();
         const preparation = peers.map((peer) => peer.prepare(active));
         operations.push(...preparation);
@@ -3264,22 +3286,40 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           Promise.all(preparation),
           AbortSignal.any([active, AbortSignal.timeout(8_000)]),
         );
-        for (const peer of peers) expect(peer.body).toHaveLength(0);
-        await scenario(async (active) => {
-          const writes = peers.map((peer) => peer.collect(false, active));
-          operations.push(...writes);
-          completed = Promise.all(writes);
+        const writes = peers.map((peer) => peer.collect(false, active));
+        operations.push(...writes);
+        const completed = Promise.all(writes);
+        const premature = completed.then(() => {
+          throw Error(
+            'The peer writes finished before the barrier was released',
+          );
+        });
+        await waitForPromptFact(
+          Promise.race([ready.promise, premature]),
+          AbortSignal.any([active, AbortSignal.timeout(8_000)]),
+        );
+        for (const peer of peers) {
+          expect(peer.body).toHaveLength(0);
+          expect(peer.writerBackends.size).toBe(0);
+        }
+        await scenario(async (checking) => {
+          checking.throwIfAborted();
+          release.resolve();
           // Wait for the provider body and the committed PostgreSQL write
           // inside the barrier. Join the full streams after the Guest resumes.
           const firstWrites = Promise.all(peers.map((peer) => peer.firstWrite));
-          await Promise.race([firstWrites, completed.then(() => firstWrites)]);
+          await waitForPromptFact(
+            Promise.race([firstWrites, completed.then(() => firstWrites)]),
+            checking,
+          );
           for (const peer of peers) {
             expect(peer.body.length).toBeGreaterThan(0);
             expect(peer.writerBackends.size).toBe(1);
+            expect(peer.providerWrites).toBe(1);
           }
         });
-        if (!completed) throw Error('The peer streams did not start');
         await completed;
+        for (const peer of peers) expect(peer.providerWrites).toBe(1);
       } finally {
         startup.abort();
         const closing = peers.map((peer) => peer.close());
@@ -3459,48 +3499,51 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
   });
 
-  it('binds the draft skill expectation to the first prompt and its exact replay', async () => {
-    const f = await setup();
-    const skills = [{ name: 'office', revision: 'revision-a' }];
-    const enqueue = (requestId: string, expected = skills) =>
-      f.queue.enqueuePrompt(
-        f.context,
-        f.a,
-        {
-          requestId,
-          input: {
-            request: {
-              sessionId: f.a.nativeSessionId,
-              requestId,
-              content: [{ type: 'text', text: '/office 核对原件。' }],
+  it.each(['revision-a', accountDraftSkillRevision('revision-a')])(
+    'binds the draft skill expectation to the first prompt and its exact replay (%s)',
+    async (revision) => {
+      const f = await setup();
+      const skills = [{ name: 'office', revision }];
+      const enqueue = (requestId: string, expected = skills) =>
+        f.queue.enqueuePrompt(
+          f.context,
+          f.a,
+          {
+            requestId,
+            input: {
+              request: {
+                sessionId: f.a.nativeSessionId,
+                requestId,
+                content: [{ type: 'text', text: '/office 核对原件。' }],
+              },
             },
           },
-        },
-        signal,
-        undefined,
-        { guardFirstPrompt: true, draft: { skills: expected } },
+          signal,
+          undefined,
+          { guardFirstPrompt: true, draft: { skills: expected } },
+        );
+      const first = await enqueue('draft-skill-first');
+      await expect(enqueue('draft-skill-first')).resolves.toEqual(first);
+      await expect(
+        enqueue('draft-skill-first', [
+          { name: 'office', revision: 'revision-b' },
+        ]),
+      ).rejects.toThrow('D_ENTRY_TASK_REQUEST_CONFLICT');
+      const reserved = (await f.queue.reserve(f.initial))!;
+      expect(reserved.id).toBe(first.id);
+      expect(reserved.input.draftSkillsExpectation).toEqual(skills);
+      const armed = (await f.queue.arm(f.initial, reserved, 'dispatch'))!;
+      expect(await f.queue.accepted(f.initial, armed, acceptance(armed))).toBe(
+        true,
       );
-    const first = await enqueue('draft-skill-first');
-    await expect(enqueue('draft-skill-first')).resolves.toEqual(first);
-    await expect(
-      enqueue('draft-skill-first', [
-        { name: 'office', revision: 'revision-b' },
-      ]),
-    ).rejects.toThrow('D_ENTRY_TASK_REQUEST_CONFLICT');
-    const reserved = (await f.queue.reserve(f.initial))!;
-    expect(reserved.id).toBe(first.id);
-    expect(reserved.input.draftSkillsExpectation).toEqual(skills);
-    const armed = (await f.queue.arm(f.initial, reserved, 'dispatch'))!;
-    expect(await f.queue.accepted(f.initial, armed, acceptance(armed))).toBe(
-      true,
-    );
-    await expect(enqueue('draft-skill-after-first')).rejects.toBeInstanceOf(
-      DEntryDraftPromptConflict,
-    );
-    expect(
-      await isolated.db`select request_id from allrice_d_entry_task_queue where thread_id=${f.a.threadId}`,
-    ).toEqual([{ request_id: 'draft-skill-first' }]);
-  });
+      await expect(enqueue('draft-skill-after-first')).rejects.toBeInstanceOf(
+        DEntryDraftPromptConflict,
+      );
+      expect(
+        await isolated.db`select request_id from allrice_d_entry_task_queue where thread_id=${f.a.threadId}`,
+      ).toEqual([{ request_id: 'draft-skill-first' }]);
+    },
+  );
 
   it('definitively rejects a new draft before enqueue on a competing model selection lock', async () => {
     const f = await setup();
@@ -9751,7 +9794,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     async (source) => {
       const f = await setup();
       await f.queue.configureAccount(f.initial.personId, 1);
-      const old = await f.prompt(f.a);
+      const oldRequestId = randomUUID();
+      const old = await f.prompt(f.a, oldRequestId);
       const oldReservation = await f.queue.reserve(f.initial);
       expect(oldReservation?.id).toBe(old.id);
       if (source === 'goal') {
@@ -9768,12 +9812,36 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       const replacement = await f.takeover(false, true);
       expect(replacement.vmId).not.toBe(f.initial.vmId);
+      if (source === 'prompt') {
+        const { organizationId, personId, vmId } = f.initial;
+        await isolated.db`insert into allrice_audit_events
+          (organization_id,actor_id,action,resource_type,resource_id,decision,reason,request_id,metadata)
+          values (${organizationId},${personId},'person_vm.platform.purge-disk.succeeded',
+            'person_vm',${vmId},'recorded','explicit_platform_vm_deletion',
+            ${randomUUID()},${isolated.db.json({ personId })})`;
+      }
       const next = await f.prompt(await f.employeeA());
       await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
       expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([next.id]);
       expect(await f.state(old.id)).toBe(
         source === 'goal' ? 'reserved' : 'failed',
       );
+      if (source === 'prompt') {
+        const receipt = () =>
+          f.queue.readPromptReceipt(f.context, f.a.threadId, oldRequestId);
+        const rejected = {
+          state: 'failed',
+          nativeAccepted: false,
+          nativeNotAccepted: true,
+        };
+        await expect(receipt()).resolves.toMatchObject(rejected);
+        await f.queue.retireUnrecordedPrompt(
+          f.context,
+          f.a.threadId,
+          oldRequestId,
+        );
+        await expect(receipt()).resolves.toMatchObject(rejected);
+      }
       await expect(
         f.queue.arm(f.initial, oldReservation!, 'dispatch'),
       ).resolves.toBeNull();
@@ -10607,6 +10675,33 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ).rejects.toMatchObject({ code: 'not_found' });
     }
     await expectUnpublished();
+    const otherEmployee = await readDEntryAccountDirectory(
+      f.context,
+      f.b,
+      f.initial.vmId,
+      signal,
+      { requireActiveAnchor: true },
+    );
+    expect(otherEmployee.workspace.sessions.map(({ id }) => id)).not.toContain(
+      thread.threadId,
+    );
+    const whileOpening = await readDEntryAccountDirectory(
+      f.context,
+      f.b,
+      f.initial.vmId,
+      signal,
+      { requireActiveAnchor: true, retainThreadId: thread.threadId },
+    );
+    expect(whileOpening.workspace.sessions).toContainEqual(
+      expect.objectContaining({
+        id: thread.threadId,
+        awaitingFirstPrompt: true,
+      }),
+    );
+    expect(whileOpening.roots).toContainEqual(
+      expect.objectContaining({ threadId: thread.threadId }),
+    );
+    await expectUnpublished();
     const readback = (login = f.context, target = thread) =>
       openDEntryAccountThread(
         login,
@@ -10628,6 +10723,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await isolated.db`select id from allrice_chat_sessions where id=${missing.threadId}`,
     ).toEqual([]);
     await expect(open()).resolves.toEqual(thread);
+    expect((await directory(thread.threadId)).roots).toContainEqual(
+      expect.objectContaining({
+        threadId: thread.threadId,
+        nativeSessionId: binding.nativeSessionId,
+      }),
+    );
     const retry = await send();
     const task = (await f.queue.reserve(f.initial))!;
     expect(task.id).toBe(retry.id);
@@ -10643,11 +10744,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await f.queue.accepted(f.initial, armed, acceptance(armed))).toBe(
       true,
     );
-    const publicRow = (await directory()).workspace.sessions.find(
+    const publicRows = (await directory()).workspace.sessions.filter(
       ({ id }) => id === thread.threadId,
     );
-    expect(publicRow?.id).toBe(thread.threadId);
-    expect(publicRow?.awaitingFirstPrompt).toBeUndefined();
+    expect(publicRows).toHaveLength(1);
+    expect(publicRows[0]?.awaitingFirstPrompt).toBeUndefined();
     await expect(
       requireDEntryAccountStartupIdentity(f.context, thread),
     ).resolves.toMatchObject({ threadId: thread.threadId });
@@ -10705,6 +10806,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(
       findExistingDEntryAccountThread(f.context, blank),
     ).resolves.toBe(explicit);
+    await expect(
+      findExistingDEntryAccountThread(f.context, blank, signal, {
+        excludeThreadId: explicit,
+      }),
+    ).resolves.toBeNull();
     const [first, retry] = await Promise.all([
       openDEntryAccountThread(f.context, selection, operationId, signal),
       openDEntryAccountThread(f.context, selection, operationId, signal),
@@ -13894,13 +14000,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     },
   );
 
-  it('commits BrandMedia AI results only on the hidden accepted account Run', async (test) => {
-    brandFixture.published = true;
-    test.onTestFinished(() => {
-      brandFixture.published = false;
-    });
+  it(
+    'commits BrandMedia AI results only on the hidden accepted account Run',
+    // Five sequential native Host startups each have a 20 s startup budget.
+    { timeout: 120_000 },
+    (test) =>
+      joinTestWork(test, async (active, openGate) => {
+        brandFixture.published = true;
+        try {
+          await openGate();
+          await verifyBrandMediaAcceptedRun(active);
+        } finally {
+          brandFixture.published = false;
+        }
+      }),
+  );
 
-    await openModelGate(test);
+  async function verifyBrandMediaAcceptedRun(signal: AbortSignal) {
     const f = await setup({ productionFence: true, historicalEmployee: true });
     const { a: root, context, initial: host, queue } = f;
     const { db, storageRoot } = isolated;
@@ -14693,7 +14809,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         else process.env.ALLRICE_STORAGE_ROOT = oldStorageRoot;
       }
     }
-  }, 75_000);
+  }
 
   it('requires exact A3/A4 native acceptance and applies A5 to the production account model', async (test) => {
     const f = await setup();
@@ -18520,16 +18636,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const entered = deferred();
         const release = deferred();
         const backends = new Set<number>();
-        const readers = Array.from({ length: poolSize }, () =>
-          pool.begin(async (tx) => {
-            const [row] = await tx<
+        // Prove every business connection can be leased without having the
+        // probe itself open the transactions the Guest barrier is checking.
+        const readers = Array.from({ length: poolSize }, async () => {
+          const reader = await pool.reserve();
+          try {
+            const [row] = await reader<
               { pid: number }[]
             >`select pg_backend_pid() as pid`;
             backends.add(row!.pid);
             if (backends.size === poolSize) entered.resolve();
             await release.promise;
-          }),
-        );
+          } finally {
+            reader.release();
+          }
+        });
         try {
           await waitForPromptFact(
             Promise.race([entered.promise, Promise.all(readers)]),
@@ -18584,14 +18705,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           String(db.options.connection.application_name),
           String(pool.options.connection.application_name),
         ];
-        const [txStats] = await db<{ idle_in_tx: string }[]>`
-          select count(*)::text as idle_in_tx
+        const idleTransactions = await db<{ pid: number; query: string }[]>`
+          select pid, query
           from pg_stat_activity
           where datname = current_database()
             and application_name = any(${appNames}::text[])
             and state = 'idle in transaction'
             and pid <> pg_backend_pid()`;
-        expect(Number(txStats!.idle_in_tx)).toBe(0);
+        expect(idleTransactions).toEqual([]);
         const [lockStats] = await db<{ advisory: string }[]>`
           select count(*)::text as advisory
           from pg_locks l

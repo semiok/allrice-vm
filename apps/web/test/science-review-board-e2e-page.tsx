@@ -383,7 +383,6 @@ function bindPackPane(
       signal,
       selection: selection as never,
       queryDocument: documentQueries,
-      draft: () => undefined,
     });
     featureHost.mount(scienceFeature, {
       queryHub: queryHub as never,

@@ -77,7 +77,7 @@ import {
   requestAccountWorkbench,
 } from './native-worker';
 import { DEntryDependencyUnavailable } from './release-policy';
-import { dEntryErrorResponse } from './responses';
+import { dEntryErrorResponse, identityDenialResponse } from './responses';
 import type { PanelRoute } from './employee-panels-http';
 
 const bindingRevisionHeader = 'x-allrice-module-binding-revision';
@@ -488,7 +488,13 @@ async function bootstrapEmployeeBrandMedia(
     const token = new NextRequest(request.url, {
       headers: request.headers,
     }).cookies.get(sessionCookieName)?.value;
-    if (!context || !context.sessionId || !token)
+    if (
+      !context ||
+      !context.sessionId ||
+      !token ||
+      request.headers.get('x-allrice-expected-session-id')?.toLowerCase() !==
+        context.sessionId
+    )
       throw new DataAccessError('authentication_required');
     const { panelEmployeeInstanceId } = await route.params;
     const selection = DEntrySelectionInputSchema.parse({
@@ -498,9 +504,7 @@ async function bootstrapEmployeeBrandMedia(
     });
     if (
       context.actor.type !== 'user' ||
-      request.headers.get('x-allrice-expected-session-id') !==
-        context.sessionId ||
-      request.headers.get('x-allrice-expected-viewer-id') !==
+      request.headers.get('x-allrice-expected-viewer-id')?.toLowerCase() !==
         context.actor.id ||
       (context.workspaceId && context.workspaceId !== selection.workspaceId)
     )
@@ -604,6 +608,13 @@ async function bootstrapEmployeeBrandMedia(
       },
     });
   } catch (error) {
+    const denied = identityDenialResponse(
+      error,
+      request.headers.get('x-allrice-expected-session-id')?.toLowerCase() ??
+        null,
+      410,
+    );
+    if (denied) return denied;
     if (error instanceof DEntryWorkerProblem) {
       if (error.status === 403 || error.status === 409)
         return errorResponse(new DataAccessError('authorization_denied'));

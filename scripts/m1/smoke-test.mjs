@@ -28,7 +28,8 @@ import {
   openSmokeThread,
   smokeConversation,
   smokeNativeConversation,
-  smokeDraftLabel,
+  smokeAttachmentInput,
+  smokeEditor,
   smokeSendLabel,
   smokeThread,
   startSmokeWork,
@@ -204,17 +205,12 @@ const replyAfter = (prompt, marker) =>
   page.locator(smokeConversation).evaluate(readSmokeReply, { prompt, marker });
 
 async function ask(prompt, expectedNativeSessionId) {
-  const existing = smokeThread(page);
   const surface = page.locator(
     expectedNativeSessionId
       ? smokeNativeConversation(expectedNativeSessionId)
-      : existing
-        ? smokeConversation
-        : '[data-allrice-session-draft]',
+      : smokeConversation,
   );
-  const editor = existing
-    ? surface.locator('[data-composer-input][contenteditable="true"]')
-    : surface.getByRole('textbox', { name: smokeDraftLabel, exact: true });
+  const editor = surface.locator(smokeEditor);
   const send = surface.getByRole('button', {
     name: smokeSendLabel,
     exact: true,
@@ -387,11 +383,13 @@ try {
       '日期,渠道,曝光,点击,下单\n2026-10-01,微信,1200,80,9\n2026-10-01,抖音,1500,95,7\n2026-10-02,微信,1100,70,8\n2026-10-02,抖音,1600,99,6\n2026-10-03,小红书,900,60,5\n',
     );
     await page
-      .locator('[data-allrice-session-draft] input[type="file"]')
+      .locator(smokeConversation)
+      .locator(smokeAttachmentInput)
       .setInputFiles(file);
     await page
+      .locator(smokeConversation)
       .getByRole('button', {
-        name: '移除附件 ' + path.basename(file),
+        name: '移除文件 ' + path.basename(file),
         exact: true,
       })
       .waitFor();

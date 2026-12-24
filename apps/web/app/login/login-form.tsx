@@ -1,10 +1,24 @@
 'use client';
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { broadcastAuthEpoch } from '../../lib/d-entry/auth-authority-broadcast';
+import { loginLandingSessionParam, UuidSchema } from '@allrice/contracts';
+import {
+  accountDraftStorageLayout,
+  clearLoginDraftHandoffs,
+} from '../../lib/d-entry/account-draft-handoff';
+import {
+  authLoginPath,
+  broadcastAuthEpoch,
+  finishFallbackLoginDraftCleanup,
+} from '../../lib/d-entry/auth-authority-broadcast';
 import { loginDestination } from '../../lib/portal/login-destination';
+import { portalNavigationPatterns } from '../../lib/portal/navigation-query';
 import type { LoginFormElementWithFallback } from './login-fallback-script';
-import { loginFailure, loginUnavailable } from './login-failure';
+import {
+  loginFailure,
+  loginFallbackCopy,
+  loginUnavailable,
+} from './login-failure';
 
 /** Without `entry` the form acts as an employee entry of the shared deployment. */
 export function LoginForm(props: {
@@ -17,6 +31,7 @@ export function LoginForm(props: {
     adminHost: 'allrice-admin.bplabs.xyz',
   };
   const formRef = useRef<LoginFormElementWithFallback | null>(null);
+  const ownRevokedLogins = useRef(new Set<string>());
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
@@ -50,7 +65,7 @@ export function LoginForm(props: {
     const data = new FormData(event.currentTarget);
     try {
       const account = String(data.get('username') ?? '').trim();
-      const response = await fetch('/api/v1/auth/login', {
+      const response = await fetch(authLoginPath, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -61,16 +76,41 @@ export function LoginForm(props: {
         }),
       });
       if (response.ok) {
-        const result = (await response.json()) as { homePath?: string };
-        broadcastAuthEpoch('login');
-        window.location.assign(
+        const result = (await response.json()) as {
+          homePath?: string;
+          revoked?: string;
+          sessionId?: string;
+        };
+        const revokedLoginSessionId = UuidSchema.safeParse(
+          result.revoked,
+        ).data?.toLowerCase();
+        const pendingRevokedLogins =
+          formRef.current?.__allriceLoginFallback?.pendingRevokedLogins ??
+          ownRevokedLogins.current;
+        if (revokedLoginSessionId)
+          pendingRevokedLogins.add(revokedLoginSessionId);
+        broadcastAuthEpoch('login', undefined, revokedLoginSessionId);
+        if (
+          !(await finishFallbackLoginDraftCleanup(
+            clearLoginDraftHandoffs,
+            pendingRevokedLogins,
+          ))
+        )
+          throw Error(loginUnavailable);
+        const destination = new URL(
           loginDestination(
             new URLSearchParams(window.location.search).get('next'),
             result.homePath ?? props.bootstrap?.homePath ?? '/',
             window.location.origin,
             entry.employee || result.homePath === '/',
           ),
+          window.location.origin,
         );
+        destination.searchParams.set(
+          loginLandingSessionParam,
+          UuidSchema.parse(result.sessionId),
+        );
+        window.location.assign(destination.href);
       } else {
         const body = await response.json().catch(() => null);
         setError(loginFailure(response.status, body?.error?.code, entry));
@@ -90,6 +130,9 @@ export function LoginForm(props: {
       onSubmit={submit}
       className="auth-form"
       data-allrice-login-form=""
+      data-lf-copy={loginFallbackCopy(entry)}
+      data-lf-nav={portalNavigationPatterns}
+      data-lf-storage={accountDraftStorageLayout}
       suppressHydrationWarning
     >
       <label>

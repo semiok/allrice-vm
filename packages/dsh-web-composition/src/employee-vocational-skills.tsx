@@ -55,6 +55,7 @@ import type {
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
 import {
+  readVocationalCatalog,
   vocationalSkillHeaders,
   vocationalWriteSchema,
   VocationalSkillRequestError,
@@ -163,6 +164,11 @@ export function bindEmployeeVocationalSkills(
   selection: EmployeeAccountSelection,
   options?: {
     onPrefetchReady?: (prefetch: (() => void) | undefined) => void;
+    initializeSkillDraft?(
+      view: EmployeeAccountActiveRoot,
+      prompt: string,
+      skill: { name: string; revision?: string | null },
+    ): DraftInitializationResult | 'session-not-ready';
     onNavigateReady?: (
       navigate?: (root: EmployeeAccountActiveRoot, packId: string) => boolean,
     ) => void;
@@ -402,17 +408,18 @@ export function bindEmployeeVocationalSkills(
     };
     function initializeDraft(
       text: string,
+      skill?: { name: string; revision?: string | null },
     ): DraftInitializationResult | 'session-not-ready' {
       const binding = currentBinding();
       if (!binding) return 'session-not-ready';
       try {
-        const written = ctx.conversation.input.requestDraftInitialization(
-          binding,
-          {
-            prompt: text,
-            clearPreviousDraft: false,
-          },
-        );
+        const written =
+          skill && owned && options?.initializeSkillDraft
+            ? options.initializeSkillDraft(owned, text, skill)
+            : ctx.conversation.input.requestDraftInitialization(binding, {
+                prompt: text,
+                clearPreviousDraft: false,
+              });
         if (written === 'applied') back();
         return written;
       } catch (error) {
@@ -463,18 +470,32 @@ export function bindEmployeeVocationalSkills(
         stageDraft={owned ? writeDraft : undefined}
         useNativeSkill={
           sessionId
-            ? async (name, signal, prompt) => {
+            ? async (name, signal, prompt, confirmVersion) => {
                 const binding = currentBinding();
-                if (!binding) return 'session-not-ready';
-                const catalog = await ctx.remote.skills
-                  .list({ sessionId }, signal)
-                  .catch(() => undefined);
+                if (!owned || !binding) return 'session-not-ready';
+                const choice = workbench.readNativeSkillChoice
+                  ? await workbench
+                      .readNativeSkillChoice(owned.root, name, signal)
+                      .catch(() => undefined)
+                  : await ctx.remote.skills.list({ sessionId }, signal).then(
+                      (catalog) =>
+                        catalog.ok
+                          ? catalog.value.skills.some(
+                              ({ name: skill }) => skill === name,
+                            )
+                            ? {}
+                            : null
+                          : undefined,
+                      () => undefined,
+                    );
                 signal.throwIfAborted();
                 if (currentBinding() !== binding) return 'session-not-ready';
-                if (!catalog?.ok) return 'catalog-failed';
-                if (!catalog.value.skills.some((entry) => entry.name === name))
-                  return 'not-enabled';
-                return initializeDraft(prompt);
+                if (choice === undefined) return 'catalog-failed';
+                if (choice === null) return 'not-enabled';
+                if (!(await confirmVersion())) return 'version-changed';
+                signal.throwIfAborted();
+                if (currentBinding() !== binding) return 'session-not-ready';
+                return initializeDraft(prompt, { name, ...choice });
               }
             : undefined
         }
@@ -743,10 +764,20 @@ type CardDetail = Readonly<{
   state?: ShelfSkill['state'];
   category?: string;
   version?: string | number | null;
+  invocationRevision?: string;
   installationId?: string;
   official?: OfficialSkillView;
   examples?: string[];
 }>;
+
+function invocationRevision(
+  item: ShelfSkill | VocationalCatalog['platform'][number],
+) {
+  if ('versionId' in item)
+    return JSON.stringify([item.versionId, item.revision]);
+  if ('tier' in item) return JSON.stringify([item.version, item.revision]);
+  return item.checksum;
+}
 
 function enabledEmployeesFor(item: ShelfSkill) {
   return 'tier' in item
@@ -798,6 +829,7 @@ type BringSkillResult =
   | DraftInitializationResult
   | 'session-not-ready'
   | 'catalog-failed'
+  | 'version-changed'
   | 'not-enabled';
 
 const bringSkillNotice: Record<Exclude<BringSkillResult, 'applied'>, string> = {
@@ -805,6 +837,7 @@ const bringSkillNotice: Record<Exclude<BringSkillResult, 'applied'>, string> = {
   blocked: '当前对话输入框正忙，请稍后再带入。',
   'session-not-ready': '当前会话尚未就绪，请打开会话后重试。',
   'catalog-failed': '暂时无法读取当前员工的技能目录，请重试。',
+  'version-changed': '技能版本已变化，请核对详情后重新带入。',
   'not-enabled': '当前会话的员工尚未启用此技能，启用后可带入。',
 };
 
@@ -849,6 +882,7 @@ function VocationalView({
     name: string,
     signal: AbortSignal,
     prompt: string,
+    confirmVersion: () => Promise<boolean>,
   ) => Promise<BringSkillResult>;
 }) {
   const employees = useMemo(
@@ -1441,11 +1475,12 @@ function VocationalView({
     );
   }
 
-  async function bringIntoConversation(name: string, prompt: string) {
+  async function bringIntoConversation(item: CardDetail, prompt: string) {
     const owned = abort.current;
     if (
       !owned ||
       !useNativeSkill ||
+      !item.slug ||
       actionInFlight.current ||
       scopeSignal.aborted ||
       owned.signal.aborted
@@ -1456,11 +1491,33 @@ function VocationalView({
     setPending(true);
     setNotice('');
     try {
-      const result = await useNativeSkill(name, signal, prompt);
+      const result = await useNativeSkill(
+        item.slug,
+        signal,
+        prompt,
+        async () => {
+          const fresh = await readVocationalCatalog(scope, signal);
+          const current = item.official
+            ? fresh.official.find(({ id }) => id === item.official?.id)
+            : item.installationId
+              ? fresh.library.find(({ id }) => id === item.installationId)
+              : fresh.platform.find(({ id }) => 'platform:' + id === item.id);
+          if (
+            current &&
+            item.invocationRevision === invocationRevision(current)
+          )
+            return true;
+          if (!signal.aborted) setCatalog(fresh);
+          return false;
+        },
+      );
       if (result !== 'applied' && !signal.aborted)
         setNotice(bringSkillNotice[result]);
-    } catch {
-      if (!signal.aborted) setNotice('技能带入未完成，请重试。');
+    } catch (error) {
+      if (!signal.aborted) {
+        cache.readFailed(scope, 'skills', error);
+        if (!cache.blocked(scope)) setNotice('技能带入未完成，请重试。');
+      }
     } finally {
       actionInFlight.current = false;
       if (!signal.aborted) setPending(false);
@@ -1479,6 +1536,7 @@ function VocationalView({
           ? 'GitHub 导入'
           : 'ZIP 上传',
     version: item.card?.version ?? item.version,
+    invocationRevision: invocationRevision(item),
     examples: item.card?.examples,
     category: item.card?.category,
     installationId: item.id,
@@ -1497,6 +1555,7 @@ function VocationalView({
         category: '平台技能',
         state: 'builtin' as const,
         version: item.version,
+        invocationRevision: invocationRevision(item),
       })),
       ...personalSkills,
     ],
@@ -1599,6 +1658,7 @@ function VocationalView({
       category: item.category,
       ...(item.state !== 'builtin' && { installationId: item.id }),
       version: item.version,
+      invocationRevision: invocationRevision(item),
       official: item,
     };
   }
@@ -2621,7 +2681,7 @@ function VocationalView({
         !enabledEmployeesFor(skill).includes(scope.employeeInstanceId)
       )
         setNotice(bringSkillNotice['not-enabled']);
-      else void bringIntoConversation(slug, `@${slug} `);
+      else void bringIntoConversation(item, `/${slug} `);
     }
     return (
       <EmployeeVocationalDialog
@@ -2645,7 +2705,7 @@ function VocationalView({
               }
               onClick={bring}
             >
-              @ 带入
+              / 带入
             </Button>
           </>
         }
@@ -2654,7 +2714,7 @@ function VocationalView({
           {item.description}{' '}
           <span className={css.muted}>
             为员工启用后，可以直接交代任务，也可以在对话里用{' '}
-            <code>@{slug}</code> 引用。
+            <code>/{slug}</code> 调用。
           </span>
         </p>
         {unsupported && (
@@ -2702,7 +2762,7 @@ function VocationalView({
         if (current.state === 'uninstalled') configureSkill(current);
         return;
       }
-      void bringIntoConversation(current.name, `/${current.name} ${example}`);
+      void bringIntoConversation(detail, `/${current.name} ${example}`);
     }
     return (
       <EmployeeVocationalDialog

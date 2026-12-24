@@ -167,11 +167,13 @@ function StatusSurface({
   status,
   presentation,
   descriptionPrefix,
+  embedded,
   children,
 }: {
   status: Exclude<EmployeeEntryStatus, 'ready'> | 'no-employees';
   presentation: Presentation;
   descriptionPrefix?: string;
+  embedded?: boolean;
   children?: ReactNode;
 }) {
   const surface = useRef<HTMLDivElement>(null);
@@ -189,6 +191,7 @@ function StatusSurface({
       ref={surface}
       className={styles.status}
       data-employee-entry-status={status}
+      data-entry-embedded={embedded || undefined}
     >
       <section className={styles.panel}>
         <div role={presentation.alert ? 'alert' : 'status'} aria-atomic="true">
@@ -214,6 +217,7 @@ export function EntryStatus({
   status,
   activeLimit,
   settled,
+  embedded,
   stop,
   retry,
   logout,
@@ -221,6 +225,7 @@ export function EntryStatus({
   status: Exclude<EmployeeEntryStatus, 'ready'>;
   activeLimit?: number;
   settled: boolean;
+  embedded?: boolean;
   stop?(): void;
   retry?(): void;
   logout?: { pending: boolean; failed: boolean; run(): Promise<void> };
@@ -232,6 +237,7 @@ export function EntryStatus({
     <StatusSurface
       status={status}
       presentation={presentation}
+      embedded={embedded}
       descriptionPrefix={
         status === 'waiting-for-capacity' && activeLimit !== undefined
           ? `当前工作台的 ${activeLimit} 个运行名额已占用。`

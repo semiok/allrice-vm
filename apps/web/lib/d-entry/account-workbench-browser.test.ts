@@ -1,19 +1,37 @@
 import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import {
   accountDraftModelCatalogEndpoint,
+  accountDraftSkillRevisionsKey,
+  accountModelSelectionRevisionHeader,
   accountMuxSeatStream,
   brandMediaRelease,
+  loginLandingSessionParam,
+  type RequestContext,
 } from '@allrice/contracts';
 import { IdentityError } from '@allrice/database';
 import { pluginCarrierFixture } from '../../../../packages/dsh-web-composition/tests/fixtures/employee-plugin-carrier';
 import { createAccountReadLifetime } from '../../../../packages/dsh-web-composition/src/employee-account-read-lifetime';
+import {
+  readDraftCheckpoint,
+  readDraftModelSelection,
+  readDraftStorageBaseline,
+  writeDraftCheckpoint,
+} from '../../../../packages/dsh-web-composition/src/employee-draft-storage';
 import {
   createBrandMediaReads,
   prefetchBrandMediaReads,
   brandMediaInitialCalendar,
 } from '../../../../packages/dsh-web-composition/src/employee-brand-media-reads';
 import { createEmployeeBrandMediaClient } from '../../../../packages/dsh-web-composition/src/employee-brand-media-client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  assert,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import {
   parseRemoteStreamClientMessage,
   parseRemoteStreamServerMessage,
@@ -23,12 +41,28 @@ import {
   createAccountMuxSeats,
   createAccountWorkbenchBrowser,
 } from './account-workbench-browser';
-import { AccountThreadDataUnavailable } from './account-workbench';
+import {
+  AccountPreviousDraftPending,
+  AccountThreadDataUnavailable,
+} from './account-workbench';
+import {
+  accountIntentStore,
+  accountNativeDraftPrefix,
+  captureAccountDraftStorage,
+  clearLoginDraftHandoffs,
+  consumeAccountDraftHandoff,
+  openAccountIntentDatabase,
+  readAccountDraftContinuation,
+  readAccountDraftHandoffs,
+  readLegacyAccountDraftHandoff,
+  saveAccountDraftHandoffs,
+} from './account-draft-handoff';
 import { createAccountSessionHistoryCache } from './account-session-history-cache';
 import {
   AUTH_AUTHORITY_CHANNEL,
   AUTH_AUTHORITY_STORAGE_KEY,
   broadcastAuthEpoch,
+  finishFallbackLoginDraftCleanup,
 } from './auth-authority-broadcast';
 import {
   accountAttachmentUploadPath,
@@ -46,70 +80,122 @@ import {
   subscribeScheduleDirectory,
 } from './schedule-directory';
 import { createAccountWorkbenchTiming } from './account-workbench-timing';
+import { controlAccountWorkbench } from './account-workbench-http';
+import * as sessionIdentity from '../identity/session';
+
+vi.mock('next/headers', () => ({
+  cookies: async () => ({ get: () => ({ value: 'draft-withdrawal-fixture' }) }),
+}));
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+let blockDeferredWrites = false;
+let heldDraftCommit: (() => Promise<void>) | undefined;
 
 beforeEach(() => {
   // Auth broadcast tests install a channel they own. Node's channel can
   // deliver a previous fixture's logout after the next test has started.
   vi.stubGlobal('BroadcastChannel', undefined);
+  blockDeferredWrites = false;
+  heldDraftCommit = undefined;
   const records = new Map<string, unknown>();
   let tail = Promise.resolve();
   const database = {
     close() {},
     transaction() {
       let aborted = false;
-      let readIssued = false;
-      let commit: (() => void) | undefined;
+      const reads: (() => void)[] = [];
+      const writes: (() => void)[] = [];
       const transaction = {
         onabort: undefined as (() => void) | undefined,
         oncomplete: undefined as (() => void) | undefined,
         abort() {
           aborted = true;
+          transaction.error = new DOMException(
+            'Draft transaction aborted',
+            'AbortError',
+          );
           queueMicrotask(() => transaction.onabort?.());
         },
+        error: null as DOMException | null,
         objectStore() {
           return {
+            transaction,
             get(key: string) {
-              readIssued = true;
               const read = {
                 result: undefined as unknown,
                 onsuccess: undefined as (() => void) | undefined,
               };
-              tail = tail.then(() => {
-                if (aborted) return;
+              reads.push(() => {
                 read.result = records.get(key);
                 read.onsuccess?.();
-                if (aborted) return;
-                commit?.();
-                transaction.oncomplete?.();
+              });
+              return read;
+            },
+            openCursor(range: { lower: string; upper: string }) {
+              const read = {
+                result: undefined as
+                  | { value: unknown; continue(): void; delete(): void }
+                  | undefined,
+                onsuccess: undefined as (() => void) | undefined,
+              };
+              reads.push(() => {
+                for (const [key, value] of records) {
+                  if (key < range.lower || key > range.upper) continue;
+                  read.result = {
+                    value,
+                    continue() {},
+                    delete: () => {
+                      writes.push(() => records.delete(key));
+                    },
+                  };
+                  read.onsuccess?.();
+                }
+                read.result = undefined;
+                read.onsuccess?.();
               });
               return read;
             },
             put(value: unknown, key: string) {
-              if (key.startsWith('allrice:account-draft-handoff:')) {
-                tail = tail.then(() => {
-                  records.set(key, value);
-                  transaction.oncomplete?.();
-                });
-              } else commit = () => records.set(key, value);
+              if (
+                blockDeferredWrites &&
+                (value as { deferred?: boolean })?.deferred
+              )
+                throw new DOMException(
+                  'Attachment quota exceeded',
+                  'QuotaExceededError',
+                );
+              writes.push(() => records.set(key, value));
             },
             delete(key: string | { lower: string; upper: string }) {
-              commit = () => {
+              writes.push(() => {
                 if (typeof key === 'string') records.delete(key);
                 else
                   for (const record of records.keys())
                     if (record >= key.lower && record <= key.upper)
                       records.delete(record);
-              };
-              if (!readIssued)
-                tail = tail.then(() => {
-                  if (aborted) return;
-                  commit?.();
-                  transaction.oncomplete?.();
-                });
+              });
             },
           };
         },
       };
+      tail = tail.then(async () => {
+        for (const read of reads) {
+          if (aborted) return;
+          read();
+        }
+        if (aborted) return;
+        if (writes.length && heldDraftCommit) await heldDraftCommit();
+        if (aborted) return;
+        for (const write of writes) write();
+        transaction.oncomplete?.();
+      });
       return transaction;
     },
   };
@@ -420,11 +506,8 @@ function fixture(
       result: { ok: true, value: state },
     });
   });
-  const { workbench, profileTransport } = createAccountWorkbenchBrowser(
-    bootstrap,
-    login,
-    { root: '', bundles: [] },
-  );
+  const { workbench, profileTransport, draftCleanup } =
+    createAccountWorkbenchBrowser(bootstrap, login, { root: '', bundles: [] });
   const brandCalendar = { month: '2026-12', timezone: 'UTC' };
   const connectionId = crypto.randomUUID();
   function mux() {
@@ -479,6 +562,7 @@ function fixture(
 
   return {
     workbench,
+    draftCleanup,
     socketUrls,
     bootstrap,
     cancel: profileTransport.cancel,
@@ -2322,6 +2406,688 @@ it.each([
   },
 );
 
+it.each([
+  'status-401',
+  'status-403',
+  'status-organization-mismatch',
+  'status-viewer-mismatch',
+  'renew-410',
+  'rpc-410',
+  'ws-4403',
+  'ws-4403-then-logout',
+  'ws-terminal',
+] as const)(
+  'fences the document on %s and clears drafts only for the expired login',
+  async (mode) => {
+    const events = new EventTarget();
+    vi.stubGlobal('window', events);
+    const tab = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      get length() {
+        return tab.size;
+      },
+      key: (index: number) => [...tab.keys()][index] ?? null,
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, value: string) => tab.set(key, value),
+      removeItem: (key: string) => tab.delete(key),
+    });
+    const f = fixture();
+    Object.defineProperty(document, 'visibilityState', { value: 'visible' });
+    const loginSessionId = f.workbench.loginSessionId!;
+    const pointers = [
+      { ...f.first, loginSessionId },
+      { ...f.first, loginSessionId, workspaceId: crypto.randomUUID() },
+      { ...f.first, loginSessionId: crypto.randomUUID() },
+    ].map((scope) => ({
+      ...scope,
+      id: crypto.randomUUID(),
+      unpublished: true,
+    }));
+    await saveAccountDraftHandoffs(
+      pointers.map((pointer) => ({
+        pointer,
+        payload: { files: [new File(['draft attachment'], 'draft.txt')] },
+      })),
+      () => true,
+    );
+    const nativeKeys = pointers.map(
+      (pointer) =>
+        accountNativeDraftPrefix +
+        pointer.loginSessionId +
+        '/' +
+        pointer.workspaceId +
+        '/dsh.sidebar',
+    );
+    for (const key of nativeKeys) tab.set(key, 'native draft');
+    const db = await openAccountIntentDatabase();
+    const orphan =
+      'allrice:account-draft-handoff:v2:' + loginSessionId + ':orphan';
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(accountIntentStore, 'readwrite');
+      tx.objectStore(accountIntentStore).put(
+        { files: [], storedAt: Date.now() },
+        orphan,
+      );
+      tx.oncomplete = () => resolve();
+    });
+    const original = fetch;
+    const admitted = deferred<void>();
+    const workerReply = deferred<Response>();
+    const identity =
+      mode === 'rpc-410'
+        ? vi.spyOn(sessionIdentity, 'requireRequestContext').mockResolvedValue({
+            sessionId: loginSessionId,
+            actor: { type: 'user', id: f.first.personId },
+            organizationId: f.first.organizationId,
+            workspaceId: f.first.workspaceId,
+          } as RequestContext)
+        : undefined;
+    vi.stubGlobal('fetch', async (input: string | URL, init: RequestInit) => {
+      const path = String(input);
+      if (
+        path.endsWith('/status') &&
+        (mode === 'status-organization-mismatch' ||
+          mode === 'status-viewer-mismatch')
+      )
+        return Response.json({
+          ...f.bootstrap.directory,
+          workspace: {
+            ...f.bootstrap.directory.workspace,
+            [mode === 'status-organization-mismatch'
+              ? 'organizationId'
+              : 'viewerId']: crypto.randomUUID(),
+          },
+        });
+      if (path.endsWith('/status') && mode.startsWith('status-'))
+        return new Response(null, {
+          status: mode === 'status-401' ? 401 : 403,
+        });
+      if (path.endsWith('/renew') && mode === 'renew-410')
+        return new Response(null, { status: 410 });
+      if (path.endsWith('/rpc') && mode === 'rpc-410') {
+        if (path.includes('/internal/d-entry/account/')) {
+          admitted.resolve();
+          return workerReply.promise;
+        }
+        const headers = new Headers(init.headers);
+        headers.set('origin', location.origin);
+        const response = await controlAccountWorkbench(
+          new Request(new URL(path, location.origin), { ...init, headers }),
+          'rpc',
+        );
+        expect(response.status).toBe(410);
+        expect(response.headers.has('x-allrice-entry-draft-scope')).toBe(false);
+        return response;
+      }
+      return original(path, init);
+    });
+    const writing = deferred<void>();
+    const resolveWrite = deferred<void>();
+    if (mode === 'ws-4403-then-logout') {
+      f.workbench.bindDraftHandoff!(() => [
+        {
+          scope: { ...f.first, unpublished: true },
+          files: [new File(['a late local change'], 'late.txt')],
+        },
+      ]);
+      heldDraftCommit = () => {
+        writing.resolve();
+        return resolveWrite.promise;
+      };
+    }
+    try {
+      const socket = f.socket();
+      if (mode === 'rpc-410') {
+        const request = f.transport.fetch('api/session/events', {
+          method: 'POST',
+          body: rpcEnvelope('session/events', 'rpc-first', {}),
+        });
+        const rejected = expect(request).rejects.toBeDefined();
+        await admitted.promise;
+        expect(socket.readyState).toBe(WebSocket.OPEN);
+        workerReply.resolve(new Response(null, { status: 410 }));
+        await rejected;
+        expect(socket.readyState).toBe(WebSocket.CLOSED);
+      } else if (mode === 'ws-terminal')
+        socket.dispatchEvent(
+          new MessageEvent('message', {
+            data: accountFramePrefix + JSON.stringify({ type: 'revoked' }),
+          }),
+        );
+      else if (mode === 'ws-4403' || mode === 'ws-4403-then-logout')
+        socket.close(4403);
+      else if (mode === 'renew-410') socket.close(1012);
+      else events.dispatchEvent(new Event('focus'));
+      const expired = mode === 'status-401' || mode === 'ws-4403-then-logout';
+      const needsSignIn =
+        mode === 'status-401' || mode === 'status-viewer-mismatch';
+      await vi.waitFor(() =>
+        expect(f.workbench.signal.reason).toBe(
+          needsSignIn ? 'sign-in' : 'denied',
+        ),
+      );
+      expect(f.workbench.getDirectory()).toBeNull();
+      const cleanup = f.draftCleanup();
+      if (mode === 'ws-4403-then-logout') {
+        await writing.promise;
+        events.dispatchEvent(
+          Object.assign(new Event('storage'), {
+            key: AUTH_AUTHORITY_STORAGE_KEY,
+            newValue: JSON.stringify({
+              epoch: 'logout-during-save',
+              kind: 'logout',
+              sourceId: 'different-tab',
+              revoked: loginSessionId,
+            }),
+          }),
+        );
+        heldDraftCommit = undefined;
+        resolveWrite.resolve();
+      }
+      await expect(cleanup).resolves.toBe(true);
+      const payload = await new Promise<unknown>((resolve) => {
+        const read = db
+          .transaction(accountIntentStore)
+          .objectStore(accountIntentStore)
+          .get(orphan);
+        read.onsuccess = () => resolve(read.result);
+      });
+      expect(payload !== undefined).toBe(!expired);
+      for (const [index, pointer] of pointers.entries()) {
+        const present = !expired || index === 2;
+        expect(tab.has(nativeKeys[index]!)).toBe(present);
+        const handoff = await consumeAccountDraftHandoff(
+          pointer,
+          new AbortController().signal,
+          false,
+        );
+        expect(await handoff?.files[0]?.text()).toBe(
+          present ? 'draft attachment' : undefined,
+        );
+      }
+      expect(readAccountDraftHandoffs().map(({ id }) => id)).toEqual(
+        (expired ? pointers.slice(2) : pointers).map(({ id }) => id),
+      );
+    } finally {
+      heldDraftCommit = undefined;
+      resolveWrite.resolve();
+      identity?.mockRestore();
+      f.cancel();
+      db.close();
+    }
+  },
+);
+
+it('clears fallback login attachments and each tab’s old drafts when tabs reopen in reverse order', async () => {
+  const f = fixture();
+  const oldLogin = crypto.randomUUID();
+  const prefix = 'allrice:account-draft-handoff:v2:';
+  const oldKey = prefix + oldLogin + ':orphan';
+  const currentKey = prefix + f.workbench.loginSessionId + ':orphan';
+  const pendingKey = AUTH_AUTHORITY_CHANNEL + ':' + oldLogin;
+  const storage = new Map([
+    [
+      pendingKey,
+      JSON.stringify({
+        epoch: 'fallback-login',
+        kind: 'login',
+        sourceId: 'fb',
+        revoked: oldLogin,
+      }),
+    ],
+  ]);
+  vi.stubGlobal('localStorage', {
+    get length() {
+      return storage.size;
+    },
+    key: (index: number) => [...storage.keys()][index] ?? null,
+    getItem: (key: string) => storage.get(key) ?? null,
+    removeItem: (key: string) => storage.delete(key),
+  });
+  const {
+    organizationId,
+    personId,
+    workspaceId,
+    employeeInstanceId,
+    threadId,
+  } = f.first;
+  const suffix = [
+    organizationId,
+    personId,
+    workspaceId,
+    employeeInstanceId,
+    threadId,
+    f.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+    'editor-checkpoint',
+  ].join('/');
+  const oldCheckpoint = accountNativeDraftPrefix + oldLogin + '/' + suffix;
+  const currentCheckpoint =
+    accountNativeDraftPrefix + f.workbench.loginSessionId + '/' + suffix;
+  const oldTab = new Map([
+    [oldCheckpoint, '旧草稿'],
+    [currentCheckpoint, '新草稿'],
+  ]);
+  const newTab = new Map([[currentCheckpoint, '另一标签页草稿']]);
+  const openTab = (drafts: Map<string, string>) =>
+    vi.stubGlobal('sessionStorage', {
+      get length() {
+        return drafts.size;
+      },
+      key: (index: number) => [...drafts.keys()][index] ?? null,
+      getItem: (key: string) => drafts.get(key) ?? null,
+      removeItem: (key: string) => drafts.delete(key),
+    });
+  openTab(newTab);
+  const db = await openAccountIntentDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(accountIntentStore, 'readwrite');
+      const store = tx.objectStore(accountIntentStore);
+      for (const key of [oldKey, currentKey]) store.put({ files: [] }, key);
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+    await finishFallbackLoginDraftCleanup(async () => false);
+    expect(storage.has(pendingKey)).toBe(true);
+    const next = createAccountWorkbenchBrowser(
+      f.bootstrap,
+      f.workbench.loginSessionId!,
+      { root: '', bundles: [] },
+    );
+    try {
+      await vi.waitFor(async () => {
+        const read = db
+          .transaction(accountIntentStore)
+          .objectStore(accountIntentStore)
+          .get(oldKey);
+        await new Promise<void>((resolve) => {
+          read.onsuccess = () => resolve();
+        });
+        expect(read.result).toBeUndefined();
+      });
+      expect(storage.has(pendingKey)).toBe(true);
+      const read = (key: string) =>
+        new Promise<unknown>((resolve, reject) => {
+          const request = db
+            .transaction(accountIntentStore)
+            .objectStore(accountIntentStore)
+            .get(key);
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+      await expect(read(oldKey)).resolves.toBeUndefined();
+      await expect(read(currentKey)).resolves.toMatchObject({ files: [] });
+      expect(newTab.get(currentCheckpoint)).toBe('另一标签页草稿');
+      expect(oldTab.get(oldCheckpoint)).toBe('旧草稿');
+    } finally {
+      next.retire();
+    }
+    openTab(oldTab);
+    const reopened = createAccountWorkbenchBrowser(
+      f.bootstrap,
+      f.workbench.loginSessionId!,
+      { root: '', bundles: [] },
+    );
+    try {
+      await vi.waitFor(() =>
+        expect([...oldTab]).toEqual([[currentCheckpoint, '新草稿']]),
+      );
+    } finally {
+      reopened.retire();
+    }
+  } finally {
+    db.close();
+    f.cancel();
+  }
+});
+
+it('requires successful backing-store deletion before acknowledging login cleanup', async () => {
+  const login = crypto.randomUUID();
+  const native = accountNativeDraftPrefix + login + '/editor-checkpoint';
+  const contents = new Map([[native, '待清理']]);
+  let protectedStorage = true;
+  class TabStorage {
+    get length() {
+      return contents.size;
+    }
+    key(index: number) {
+      return [...contents.keys()][index] ?? null;
+    }
+    getItem(key: string) {
+      return contents.get(key) ?? null;
+    }
+    removeItem(key: string) {
+      if (protectedStorage)
+        throw new DOMException('Storage cannot be written', 'SecurityError');
+      contents.delete(key);
+    }
+  }
+  vi.stubGlobal('Storage', TabStorage);
+  vi.stubGlobal('sessionStorage', new TabStorage());
+  const backing = captureAccountDraftStorage();
+  const overlay = new Map([[native, '内存覆盖']]);
+  vi.stubGlobal('sessionStorage', {
+    get length() {
+      return overlay.size;
+    },
+    key: (index: number) => [...overlay.keys()][index] ?? null,
+    getItem: (key: string) => overlay.get(key) ?? null,
+    removeItem: (key: string) => overlay.delete(key),
+  });
+  await expect(clearLoginDraftHandoffs(login, backing)).resolves.toBe(false);
+  expect(contents.get(native)).toBe('待清理');
+  expect(overlay.has(native)).toBe(false);
+  protectedStorage = false;
+  await expect(clearLoginDraftHandoffs(login, backing)).resolves.toBe(true);
+  expect(contents.has(native)).toBe(false);
+});
+
+it('expires only the old IndexedDB handoff records during a draft read', async () => {
+  const f = fixture();
+  const db = await openAccountIntentDatabase();
+  const now = Date.now() + 60_001;
+  const time = vi.spyOn(Date, 'now').mockReturnValue(now);
+  const pointer = {
+    ...f.first,
+    id: crypto.randomUUID(),
+    loginSessionId: f.workbench.loginSessionId!,
+    unpublished: true,
+  };
+  const prefix =
+    'allrice:account-draft-handoff:v2:' + pointer.loginSessionId + ':';
+  const key = (id: string) =>
+    prefix +
+    [
+      pointer.workspaceId,
+      pointer.employeeInstanceId,
+      pointer.threadId,
+      id,
+    ].join(':');
+  const fresh = { ...pointer, id: crypto.randomUUID() };
+  const orphan = prefix + 'closed-tab';
+  const intent = 'allrice:account-new:unrelated';
+  const expired = { files: [], storedAt: now - 24 * 60 * 60 * 1000 };
+  try {
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(accountIntentStore, 'readwrite');
+      const store = tx.objectStore(accountIntentStore);
+      for (const id of [key(pointer.id), orphan, intent])
+        store.put(expired, id);
+      store.put(
+        { files: [new File(['keep'], 'draft.txt')], storedAt: now },
+        key(fresh.id),
+      );
+      tx.oncomplete = () => resolve();
+    });
+    const active = new AbortController().signal;
+    await expect(
+      consumeAccountDraftHandoff(pointer, active, false),
+    ).resolves.toBeUndefined();
+    const retained = await consumeAccountDraftHandoff(fresh, active, false);
+    expect(await retained?.files[0]?.text()).toBe('keep');
+    const readKey = (key: string) =>
+      new Promise<unknown>((resolve) => {
+        const read = db
+          .transaction(accountIntentStore)
+          .objectStore(accountIntentStore)
+          .get(key);
+        read.onsuccess = () => resolve(read.result);
+      });
+    await expect(readKey(orphan)).resolves.toBeUndefined();
+    await expect(readKey(intent)).resolves.toEqual(expired);
+  } finally {
+    time.mockRestore();
+    f.cancel();
+    db.close();
+  }
+});
+
+it('preserves and restores the same login’s other organization draft across directory publications', async () => {
+  const tab = new Map<string, string>();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => tab.get(key) ?? null,
+    setItem: (key: string, value: string) => tab.set(key, value),
+    removeItem: (key: string) => tab.delete(key),
+  });
+  const source = fixture();
+  const f = fixture();
+  const loginSessionId = source.workbench.loginSessionId!;
+  const pointer = {
+    ...source.first,
+    id: crypto.randomUUID(),
+    employeeVersionId:
+      source.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+    loginSessionId,
+    unpublished: true,
+  };
+  await saveAccountDraftHandoffs(
+    [
+      {
+        pointer,
+        payload: { files: [new File(['other organization'], 'scope.txt')] },
+      },
+    ],
+    () => true,
+  );
+  const legacy = { ...pointer, id: crypto.randomUUID() };
+  const legacyKey = 'allrice:account-draft-handoff:v1';
+  tab.set(legacyKey, JSON.stringify(legacy));
+  const db = await openAccountIntentDatabase();
+  const writing = db.transaction(accountIntentStore, 'readwrite');
+  writing
+    .objectStore(accountIntentStore)
+    .put(
+      { files: [new File(['legacy attachment'], 'legacy.txt')], text: '' },
+      legacyKey + ':' + legacy.id,
+    );
+  await new Promise<void>((resolve) => {
+    writing.oncomplete = () => resolve();
+  });
+  const reopened = createAccountWorkbenchBrowser(f.bootstrap, loginSessionId, {
+    root: '',
+    bundles: [],
+  });
+  try {
+    const mux = reopened.profileTransport.transport.createWebSocket(
+      'wss://example.test/api/remote.mux',
+    );
+    if (!(mux instanceof WebSocket)) throw Error('Missing browser socket');
+    f.publishMux(mux);
+    f.publishMux(mux, f.connectionId, {
+      ...f.initialProjection,
+      revision: f.initialProjection.revision + 1,
+    });
+    const signal = new AbortController().signal;
+    expect(
+      reopened.workbench.consumeDraftHandoff?.(pointer, signal),
+    ).toBeUndefined();
+    expect(readAccountDraftHandoffs().map(({ id }) => id)).toEqual([
+      pointer.id,
+    ]);
+    expect(readLegacyAccountDraftHandoff()).toMatchObject({ id: legacy.id });
+    const legacyRead = db
+      .transaction(accountIntentStore)
+      .objectStore(accountIntentStore)
+      .get(legacyKey + ':' + legacy.id);
+    await expect(
+      new Promise<{ files: File[] }>((resolve) => {
+        legacyRead.onsuccess = () => resolve(legacyRead.result);
+      }),
+    ).resolves.toMatchObject({
+      files: [expect.objectContaining({ name: 'legacy.txt' })],
+    });
+    const returned = createAccountWorkbenchBrowser(
+      source.bootstrap,
+      loginSessionId,
+      { root: '', bundles: [] },
+    );
+    try {
+      const handoff = await returned.workbench.consumeDraftHandoff?.(
+        pointer,
+        signal,
+      );
+      expect(
+        handoff && 'files' in handoff && (await handoff.files[0]?.text()),
+      ).toBe('other organization');
+    } finally {
+      returned.profileTransport.cancel();
+    }
+  } finally {
+    db.close();
+    reopened.profileTransport.cancel();
+    f.cancel();
+    source.cancel();
+  }
+});
+
+it.each([false, true])(
+  'keeps a withdrawn employee’s orphan attachments after a directory refresh (task delta first: %s)',
+  async (earlyDelta) => {
+    vi.stubGlobal('window', new EventTarget());
+    const f = fixture();
+    const login = f.workbench.loginSessionId!;
+    const before = f.initialProjection;
+    const worker = before.workspace.employees[0]!;
+    const withdrawn = {
+      ...worker,
+      instanceId: crypto.randomUUID(),
+      isDefault: false,
+    };
+    const versionChanged = {
+      ...worker,
+      instanceId: crypto.randomUUID(),
+      isDefault: false,
+    };
+    const withdrawnRoot = {
+      ...f.next,
+      employeeInstanceId: withdrawn.instanceId,
+    };
+    f.publishMux(f.socket(), f.connectionId, {
+      ...before,
+      revision: before.revision + 1,
+      roots: [f.first, withdrawnRoot],
+      workspace: {
+        ...before.workspace,
+        employees: [worker, withdrawn, versionChanged],
+        sessions: before.workspace.sessions.map((row) =>
+          row.id === withdrawnRoot.threadId
+            ? {
+                ...row,
+                employeeInstanceId: withdrawn.instanceId,
+                employeeAssignmentId: withdrawn.instanceId,
+              }
+            : row,
+        ),
+      },
+    });
+    const prefix = `allrice:account-draft-handoff:v2:${login}:${f.first.workspaceId}:`;
+    const keys = [worker, withdrawn, versionChanged].map(
+      ({ instanceId }) => prefix + instanceId + ':orphan',
+    );
+    const db = await openAccountIntentDatabase();
+    try {
+      const seed = db.transaction(accountIntentStore, 'readwrite');
+      for (const key of keys)
+        seed.objectStore(accountIntentStore).put('closed tab attachment', key);
+      await new Promise<void>((resolve) => {
+        seed.oncomplete = () => resolve();
+      });
+      const after = {
+        ...before,
+        revision: before.revision + 2,
+        workspace: {
+          ...before.workspace,
+          employees: [
+            worker,
+            {
+              ...versionChanged,
+              currentVersion: {
+                ...versionChanged.currentVersion,
+                id: crypto.randomUUID(),
+              },
+            },
+          ],
+        },
+      };
+      const original = fetch;
+      vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
+        path.endsWith('/status')
+          ? Promise.resolve(Response.json(after))
+          : original(path, init),
+      );
+      if (earlyDelta) {
+        f.publishMux(f.socket(), f.connectionId, {
+          ...after,
+          roots: [f.first],
+          workspace: {
+            ...after.workspace,
+            sessions: [before.workspace.sessions[0]!],
+          },
+          taskStatusFor: [withdrawnRoot.nativeSessionId],
+        });
+        expect(
+          f.workbench
+            .getDirectory()
+            ?.workspace.employees.some(
+              ({ instanceId }) => instanceId === withdrawn.instanceId,
+            ),
+        ).toBe(false);
+      }
+      Object.defineProperty(document, 'visibilityState', { value: 'visible' });
+      window.dispatchEvent(new Event('focus'));
+      const read = (key: string) =>
+        new Promise<unknown>((resolve) => {
+          const lookup = db
+            .transaction(accountIntentStore)
+            .objectStore(accountIntentStore)
+            .get(key);
+          lookup.onsuccess = () => resolve(lookup.result);
+        });
+      await vi.waitFor(() =>
+        expect(f.workbench.getDirectory()?.workspace.employees).toHaveLength(2),
+      );
+      expect(await Promise.all(keys.map(read))).toEqual([
+        'closed tab attachment',
+        'closed tab attachment',
+        'closed tab attachment',
+      ]);
+      expect(f.workbench.signal.aborted).toBe(false);
+    } finally {
+      f.cancel();
+      db.close();
+    }
+  },
+);
+
+it('leaves no new attachment bytes if reading their backing pointer fails', async () => {
+  const f = fixture();
+  const pointer = {
+    ...f.first,
+    id: crypto.randomUUID(),
+    loginSessionId: f.workbench.loginSessionId!,
+    unpublished: true,
+  };
+  try {
+    await expect(
+      saveAccountDraftHandoffs(
+        [{ pointer, payload: { files: [new File(['draft'], 'draft.txt')] } }],
+        () => true,
+        {
+          ...captureAccountDraftStorage(),
+          getItem() {
+            throw new Error('Backing pointer unavailable');
+          },
+        },
+      ),
+    ).rejects.toThrow('Backing pointer unavailable');
+    await expect(
+      consumeAccountDraftHandoff(pointer, new AbortController().signal),
+    ).resolves.toBeUndefined();
+  } finally {
+    f.cancel();
+  }
+});
+
 it('renews an authenticated carrier with its own directory revision and preserves the exact root', async () => {
   const f = fixture();
   const original = fetch;
@@ -2385,16 +3151,25 @@ it('keeps a read-only draft catalog from renewing a retired account carrier', as
   });
   const current = f.bootstrap.initial;
   try {
-    await expect(
-      f.workbench.readDraftModelCatalog!(
-        {
-          workspaceId: current.workspaceId,
-          employeeInstanceId: current.employeeInstanceId,
-          employeeVersionId: crypto.randomUUID(),
-        },
-        new AbortController().signal,
-      ),
-    ).rejects.toThrow('Draft model catalog unavailable');
+    const response = await f.transport.fetch(
+      'api/' + accountDraftModelCatalogEndpoint,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'client-request',
+          method: accountDraftModelCatalogEndpoint,
+          rpcId: 'legacy-catalog',
+          payload: {
+            args: {
+              workspaceId: current.workspaceId,
+              employeeInstanceId: current.employeeInstanceId,
+              employeeVersionId: crypto.randomUUID(),
+            },
+          },
+        }),
+      },
+    );
+    expect(response.status).toBe(409);
     expect(rpc).toHaveBeenCalledOnce();
     expect(renew).not.toHaveBeenCalled();
     expect(f.workbench.signal.aborted).toBe(false);
@@ -2432,9 +3207,669 @@ it('renews the authenticated draft without an exact Session or a navigation', as
 });
 
 it.each([
+  { exact: false, via: 'HTTP', prefill: undefined },
+  { exact: true, via: 'HTTP', prefill: undefined },
+  { exact: false, via: 'WebSocket', prefill: undefined },
+  { exact: true, via: 'WebSocket', prefill: '保留原先的预填内容' },
+  {
+    exact: false,
+    via: 'WebSocket after select',
+    prefill: '等待原生编辑器挂载',
+  },
+  {
+    exact: false,
+    via: 'replacement mux after select',
+    prefill: 'Host 换代时保留的预填内容',
+  },
+  { exact: false, via: 'status', prefill: '焦点核验先返回' },
+])(
+  'resumes the same draft UUID after $via renewal (exact: $exact)',
+  async ({ exact, via, prefill }) => {
+    const events = new EventTarget();
+    if (via === 'status') vi.stubGlobal('window', events);
+    const direct = via === 'replacement mux after select';
+    const afterSelect = direct || via === 'WebSocket after select';
+    const fromSocket = direct || via.startsWith('WebSocket');
+    const f = fixture(true, true, !fromSocket);
+    if (via === 'status')
+      Object.defineProperty(document, 'visibilityState', { value: 'visible' });
+    const oldSocket = fromSocket ? f.mux() : undefined;
+    if (oldSocket)
+      f.publishMux(
+        oldSocket,
+        f.connectionId,
+        f.initialProjection,
+        crypto.randomUUID(),
+      );
+    const tab = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, data: string) => tab.set(key, data),
+      removeItem: (key: string) => tab.delete(key),
+    });
+    const { workspaceId, employeeInstanceId } = f.first;
+    const login = f.workbench.loginSessionId!;
+    const version =
+      f.bootstrap.directory.workspace.employees[0]!.currentVersion.id;
+    const target = { workspaceId, employeeInstanceId };
+    const signal = new AbortController().signal;
+    const intents = createAccountBlankIntents();
+    const scope = JSON.stringify([
+      login,
+      f.first.personId,
+      f.first.organizationId,
+      workspaceId,
+      employeeInstanceId,
+      'draft-first-prompt',
+    ]);
+    const id = await intents.claim(
+      scope,
+      f.first.threadId,
+      false,
+      signal,
+      () => 'unpublished',
+      undefined,
+      undefined,
+      { employeeVersionId: version },
+    );
+    assert.isDefined(id);
+    if (exact) {
+      const oldLease = crypto.randomUUID();
+      await intents.occupy(scope, id, oldLease, true, signal);
+      await intents.occupy(scope, id, oldLease, false, signal);
+    }
+    f.workbench.bindDraftHandoff!(() => [
+      {
+        scope: {
+          ...target,
+          threadId: f.first.threadId,
+          nativeSessionId: f.first.nativeSessionId,
+          employeeVersionId: version,
+          unpublished: false,
+        },
+        files: [new File(['history attachment'], 'history.txt')],
+      },
+    ]);
+    const next: AccountBootstrap = {
+      ...f.bootstrap,
+      accountId: crypto.randomUUID(),
+      initial: { ...target, mode: 'draft' },
+    };
+    const replace = vi.fn();
+    Object.assign(location, { replace });
+    const original = fetch;
+    const select = vi.fn();
+    const renew = vi.fn();
+    let releaseRenewal!: () => void;
+    const renewalReleased = new Promise<void>((resolve) => {
+      releaseRenewal = resolve;
+    });
+    let renewed!: () => void;
+    const renewalStarted = new Promise<void>((resolve) => {
+      renewed = resolve;
+    });
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      if (url.endsWith('/renew')) {
+        renew(body.selection);
+        renewed();
+        if (via === 'WebSocket after select') await renewalReleased;
+        return Response.json(next);
+      }
+      if (via === 'status' && url.endsWith('/status'))
+        return new Response(null, {
+          status: 409,
+          headers: { 'x-allrice-account-renew': '1' },
+        });
+      if (url.endsWith('/select')) {
+        select(body);
+        if (body.accountId === f.bootstrap.accountId && !afterSelect) {
+          oldSocket?.close(1012);
+          if (via === 'status') {
+            events.dispatchEvent(new Event('focus'));
+            await renewalStarted;
+          }
+          return new Response(null, {
+            status: 409,
+            headers: { 'x-allrice-account-renew': '1' },
+          });
+        }
+        return Response.json({
+          threadId: id,
+          directory: {
+            ...f.bootstrap.directory,
+            revision: f.bootstrap.directory.revision + 1,
+            roots: [
+              ...f.bootstrap.directory.roots,
+              { ...f.first, threadId: id, nativeSessionId: 'native-draft' },
+            ],
+            workspace: {
+              ...f.bootstrap.directory.workspace,
+              sessions: [
+                ...f.bootstrap.directory.workspace.sessions,
+                {
+                  ...f.bootstrap.directory.workspace.sessions[0]!,
+                  id,
+                  awaitingFirstPrompt: true,
+                },
+              ],
+            },
+          },
+        });
+      }
+      return original(url, init);
+    });
+    try {
+      const opening = f.workbench.openThread(target, {
+        create: true,
+        draft: true,
+        signal,
+        prefill: () => prefill,
+      });
+      if (direct) {
+        await expect(opening).resolves.toBe(id);
+        oldSocket!.close(1000);
+        f.publishMux(
+          f.mux(),
+          f.connectionId,
+          f.initialProjection,
+          crypto.randomUUID(),
+        );
+      } else if (afterSelect) {
+        await expect(opening).resolves.toBe(id);
+        oldSocket!.close(1012);
+        await renewalStarted;
+        await expect(
+          f.workbench.onSelectionFocused!(f.first),
+        ).rejects.toMatchObject({
+          name: 'AbortError',
+        });
+        expect(replace).not.toHaveBeenCalled();
+        releaseRenewal();
+      } else await expect(opening).rejects.toThrow();
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
+      if (direct) expect(renew).not.toHaveBeenCalled();
+      else expect(renew).toHaveBeenCalledExactlyOnceWith(next.initial);
+      expect(
+        Object.fromEntries(new URL(replace.mock.calls[0]![0]).searchParams),
+      ).toEqual(next.initial);
+      const reopened = createAccountWorkbenchBrowser(next, login, {
+        root: '',
+        bundles: [],
+      });
+      try {
+        const { workbench } = reopened;
+        expect(workbench.restoringDraftHistory).toBe(exact);
+        expect(workbench.initialPrefill).toBe(prefill);
+        const socket = reopened.profileTransport.transport.createWebSocket(
+          'wss://example.test/api/remote.mux',
+        ) as WebSocket;
+        f.publishMux(socket, f.connectionId, next.directory);
+        await expect(
+          workbench.openThread(target, {
+            create: true,
+            draft: true,
+            restoreOnly: exact,
+            signal,
+            reusableBlank: (root) => root.target.threadId === id,
+          }),
+        ).resolves.toBe(id);
+        for (const [index, [request]] of select.mock.calls.entries()) {
+          expect(request.draft).toBe(true);
+          if (exact || (afterSelect && index === 1)) {
+            expect(request.selection).toEqual({ ...target, threadId: id });
+            expect(request.operationId).toBeUndefined();
+          } else {
+            expect(request.selection).toEqual(target);
+            expect(request.operationId).toBe(id);
+          }
+        }
+        expect(select).toHaveBeenCalledTimes(2);
+        expect(readAccountDraftHandoffs()).toEqual([
+          expect.objectContaining({
+            threadId: f.first.threadId,
+            unpublished: false,
+          }),
+        ]);
+      } finally {
+        reopened.retire();
+      }
+    } finally {
+      f.cancel();
+    }
+  },
+);
+
+it.each([
+  { store: 'IndexedDB', files: true },
+  { store: 'sessionStorage', files: true },
+  { store: 'sessionStorage', files: false },
+  { store: 'sessionStorage', files: true, renew: true },
+  { store: 'sessionStorage', files: true, back: true },
+  { store: 'sessionStorage', files: true, back: 'twice' },
+  { store: 'sessionStorage', files: true, back: 'twice', direct: true },
+  { store: 'sessionStorage', files: true, back: 'twice', fromHidden: true },
+  { store: 'sessionStorage', files: true, back: 'twice', cachedTarget: true },
+  { store: 'sessionStorage', files: true, back: 'twice', unattested: true },
+])(
+  'retains the live draft when $store cannot save a controlled handoff (Files: $files; back: $back)',
+  async ({
+    store,
+    files,
+    back,
+    renew,
+    direct,
+    fromHidden,
+    cachedTarget,
+    unattested,
+  }) => {
+    const tab = new Map<string, string>();
+    const marker = 'allrice:account-draft-handoff:v2';
+    let writable = false;
+    const volatile = new Map<string, string>();
+    class TabStorage {
+      getItem(key: string) {
+        return volatile.get(key) ?? tab.get(key) ?? null;
+      }
+      setItem(key: string, data: string) {
+        if (store === 'sessionStorage' && key === marker && !writable)
+          throw new DOMException('Storage is full', 'QuotaExceededError');
+        tab.set(key, data);
+      }
+      removeItem(key: string) {
+        tab.delete(key);
+        volatile.delete(key);
+      }
+    }
+    vi.stubGlobal('Storage', TabStorage);
+    vi.stubGlobal('sessionStorage', new TabStorage());
+    const events = new EventTarget();
+    const duringRenewal = back || renew;
+    if (duringRenewal) vi.stubGlobal('window', events);
+    const f = duringRenewal ? fixture(true, true, false) : fixture();
+    const backingWrite = TabStorage.prototype.setItem;
+    TabStorage.prototype.setItem = function (key, value) {
+      try {
+        backingWrite.call(this, key, value);
+      } catch {
+        // The native storage guard keeps the failed write in memory.
+        volatile.set(key, value);
+      }
+    };
+    const open = indexedDB.open.bind(indexedDB);
+    vi.stubGlobal('indexedDB', {
+      open(name: string) {
+        if (store === 'IndexedDB' && !writable)
+          throw new DOMException('Storage is full', 'QuotaExceededError');
+        return open(name);
+      },
+    });
+    const elements: Array<EventTarget & { textContent?: string }> = [];
+    Object.assign(document, {
+      createElement() {
+        const element = Object.assign(new EventTarget(), {
+          setAttribute() {},
+          remove() {},
+          replaceChildren() {},
+        });
+        elements.push(element);
+        return element;
+      },
+    });
+    const replace = vi.fn();
+    Object.assign(location, { replace });
+    const login = f.workbench.loginSessionId!;
+    const draft = {
+      scope: {
+        ...f.first,
+        employeeVersionId:
+          f.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+        unpublished: fromHidden === true,
+      },
+      files: files ? [new File(['unsent bytes'], 'draft.txt')] : [],
+      editor: { text: '还未发送的草稿', references: [] },
+    };
+    f.workbench.bindDraftHandoff!(() => [draft]);
+    let finishRenewal!: (response: Response) => void;
+    const renewed = new Promise<Response>((resolve) => {
+      finishRenewal = resolve;
+    });
+    let startRenewal!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startRenewal = resolve;
+    });
+    try {
+      if (duringRenewal) {
+        if (back === 'twice') {
+          // The composition listener registers before the renewal listener.
+          events.addEventListener('popstate', () => {
+            const selection = {
+              ...f.next,
+              threadId: new URLSearchParams(location.search).get('threadId')!,
+            };
+            void f.workbench
+              .openThread(selection, {
+                create: false,
+                signal: new AbortController().signal,
+              })
+              .catch(() => {});
+          });
+        }
+        const original = fetch;
+        vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+          if (!url.endsWith('/renew')) return original(url, init);
+          startRenewal();
+          return renewed;
+        });
+        if (direct) f.workbench.replaceNativeDocument!(f.first);
+        else {
+          const socket = f.mux();
+          const projection = fromHidden
+            ? {
+                ...f.initialProjection,
+                workspace: {
+                  ...f.initialProjection.workspace,
+                  sessions: f.initialProjection.workspace.sessions.map((row) =>
+                    row.id === f.first.threadId
+                      ? { ...row, awaitingFirstPrompt: true as const }
+                      : row,
+                  ),
+                },
+              }
+            : f.initialProjection;
+          f.publishMux(
+            socket,
+            f.connectionId,
+            projection,
+            unattested ? undefined : crypto.randomUUID(),
+          );
+          socket.close(1012);
+          if (!fromHidden) await started;
+        }
+        if (!back || unattested)
+          finishRenewal(
+            Response.json({
+              ...f.bootstrap,
+              accountId: crypto.randomUUID(),
+              ...(unattested && {
+                profile: {
+                  ...f.bootstrap.profile,
+                  manifestSha256: 'b'.repeat(64),
+                },
+              }),
+            }),
+          );
+        if (back) {
+          if (unattested)
+            await vi.waitFor(() =>
+              expect(
+                elements.some(({ textContent }) => textContent === '重试'),
+              ).toBe(true),
+            );
+          location.search = new URLSearchParams({
+            workspaceId: f.next.workspaceId,
+            employeeInstanceId: f.next.employeeInstanceId,
+            threadId: f.next.threadId,
+          }).toString();
+          events.dispatchEvent(new Event('popstate'));
+          if (back === 'twice') {
+            if (cachedTarget)
+              f.workbench.onSelectionStarted!(
+                new AbortController().signal,
+                f.bootstrap.initial,
+              );
+            else {
+              location.search = new URLSearchParams(
+                f.bootstrap.initial as Record<string, string>,
+              ).toString();
+              events.dispatchEvent(new Event('popstate'));
+            }
+          }
+        }
+      } else f.workbench.replaceNativeDocument!(f.first);
+      await vi.waitFor(() =>
+        expect(elements.some(({ textContent }) => textContent === '重试')).toBe(
+          true,
+        ),
+      );
+      expect(f.workbench.signal.aborted).toBe(false);
+      expect(replace).not.toHaveBeenCalled();
+      expect(tab.has(marker)).toBe(false);
+      expect(volatile.has(marker)).toBe(false);
+      writable = true;
+      elements
+        .findLast(({ textContent }) => textContent === '重试')!
+        .dispatchEvent(new Event('click'));
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
+      if (back)
+        expect(
+          new URL(replace.mock.calls[0]![0]).searchParams.get('threadId'),
+        ).toBe(back === 'twice' ? f.first.threadId : f.next.threadId);
+      const [saved] = readAccountDraftHandoffs();
+      expect(saved?.loginSessionId).toBe(login);
+      const payload = await consumeAccountDraftHandoff(
+        saved!,
+        new AbortController().signal,
+      );
+      expect(payload?.editor).toEqual(draft.editor);
+      if (files) expect(await payload?.files[0]?.text()).toBe('unsent bytes');
+    } finally {
+      finishRenewal(new Response(null, { status: 503 }));
+      f.cancel();
+    }
+  },
+);
+
+it.each([false, true])(
+  'compares transferred draft text with the backing editor checkpoint (edited again: %s)',
+  async (edited) => {
+    const f = fixture();
+    const tab = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, data: string) => tab.set(key, data),
+      removeItem: (key: string) => tab.delete(key),
+    };
+    vi.stubGlobal('sessionStorage', storage);
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: async (
+          _name: string,
+          _options: unknown,
+          acquire: (lock: unknown) => unknown,
+        ) => acquire({}),
+      },
+    });
+    const scope = {
+      ...f.first,
+      employeeVersionId:
+        f.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+      unpublished: false,
+    };
+    const login = f.workbench.loginSessionId!;
+    writeDraftCheckpoint(
+      login,
+      scope,
+      JSON.stringify({ text: '原来落盘的内容' }),
+    );
+    const baseline = readDraftStorageBaseline(login, scope, storage);
+    const editor = { text: '交接前尚未落盘的完整草稿', references: [] };
+    await saveAccountDraftHandoffs(
+      [
+        {
+          pointer: { id: crypto.randomUUID(), loginSessionId: login, ...scope },
+          payload: { files: [], editor, draftStorageBaseline: baseline },
+        },
+      ],
+      () => true,
+    );
+    if (edited)
+      writeDraftCheckpoint(
+        login,
+        scope,
+        JSON.stringify({ text: '在新页面输入的内容' }),
+      );
+    const reopened = createAccountWorkbenchBrowser(f.bootstrap, login, {
+      root: '',
+      bundles: [],
+    });
+    try {
+      await expect(
+        reopened.workbench.consumeDraftHandoff!(
+          scope,
+          reopened.workbench.signal,
+          false,
+        ),
+      ).resolves.toEqual({
+        files: [],
+        editor,
+        ...(!edited && { replacePersistedDraft: true }),
+      });
+    } finally {
+      reopened.retire();
+      f.cancel();
+    }
+  },
+);
+
+it('retires the replaced login without clearing another login’s drafts', async () => {
+  const f = fixture();
+  const tab = new Map<string, string>();
+  const broadcast = vi.fn();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => tab.get(key) ?? null,
+    setItem: (key: string, data: string) => tab.set(key, data),
+    removeItem: (key: string) => tab.delete(key),
+  });
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: broadcast });
+  const login = f.workbench.loginSessionId!;
+  const opened = createAccountWorkbenchBrowser(f.bootstrap, login, {
+    root: '',
+    bundles: [],
+  });
+  const old = {
+    ...f.first,
+    id: crypto.randomUUID(),
+    loginSessionId: login,
+    unpublished: true,
+  };
+  const replacement = {
+    ...f.next,
+    id: crypto.randomUUID(),
+    loginSessionId: crypto.randomUUID(),
+    unpublished: true,
+  };
+  await saveAccountDraftHandoffs(
+    [old, replacement].map((pointer) => ({
+      pointer,
+      payload: { files: [new File(['draft bytes'], 'draft.txt')] },
+    })),
+    () => true,
+  );
+  try {
+    expect(opened.workbench.confirmLogout!(login)).toBe(true);
+    expect(opened.workbench.signal.reason).toBe('sign-in');
+    await expect(opened.draftCleanup()).resolves.toBe(true);
+    expect(broadcast).not.toHaveBeenCalledWith(
+      AUTH_AUTHORITY_STORAGE_KEY,
+      expect.anything(),
+    );
+    const signal = new AbortController().signal;
+    expect(await consumeAccountDraftHandoff(old, signal)).toBeUndefined();
+    expect(
+      (await consumeAccountDraftHandoff(replacement, signal))?.files,
+    ).toHaveLength(1);
+  } finally {
+    opened.retire();
+    f.cancel();
+  }
+});
+
+it('retains an earlier employee version handoff without treating it as draft history', async () => {
+  const f = fixture();
+  const tab = new Map<string, string>();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => tab.get(key) ?? null,
+    setItem: (key: string, data: string) => tab.set(key, data),
+    removeItem: (key: string) => tab.delete(key),
+  });
+  const { workspaceId, employeeInstanceId } = f.first;
+  const old = {
+    ...f.first,
+    id: crypto.randomUUID(),
+    loginSessionId: f.workbench.loginSessionId!,
+    employeeVersionId: crypto.randomUUID(),
+    unpublished: true,
+  };
+  const history = {
+    ...f.next,
+    id: crypto.randomUUID(),
+    loginSessionId: old.loginSessionId,
+    employeeVersionId:
+      f.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+    unpublished: false,
+  };
+  await saveAccountDraftHandoffs(
+    [old, history].map((pointer) => ({
+      pointer,
+      payload: { files: [new File(['draft bytes'], 'draft.txt')] },
+    })),
+    () => true,
+  );
+  const current = {
+    ...old,
+    id: crypto.randomUUID(),
+    employeeVersionId: history.employeeVersionId,
+    unpublished: false,
+  };
+  await saveAccountDraftHandoffs(
+    [
+      {
+        pointer: current,
+        payload: { files: [new File(['current'], 'new.txt')] },
+      },
+    ],
+    () => true,
+  );
+  const recovered = createAccountWorkbenchBrowser(
+    {
+      ...f.bootstrap,
+      initial: { workspaceId, employeeInstanceId, mode: 'draft' },
+    },
+    old.loginSessionId,
+    { root: '', bundles: [] },
+  );
+  try {
+    expect(recovered.workbench.restoringDraftHistory).toBe(false);
+    expect(readAccountDraftHandoffs()).toEqual([
+      expect.objectContaining({ id: old.id }),
+      expect.objectContaining({
+        threadId: history.threadId,
+        unpublished: false,
+      }),
+      expect.objectContaining({ id: current.id }),
+    ]);
+    const signal = recovered.workbench.signal;
+    expect(await consumeAccountDraftHandoff(old, signal)).toMatchObject({
+      files: [expect.any(File)],
+    });
+    expect(
+      (await consumeAccountDraftHandoff(history, signal))?.files,
+    ).toHaveLength(1);
+    expect(
+      await (
+        await consumeAccountDraftHandoff(current, signal)
+      )?.files[0]?.text(),
+    ).toBe('current');
+  } finally {
+    recovered.retire();
+    f.cancel();
+  }
+});
+
+it.each([
   'same-route',
   'history-plus',
-  'other-visible-employee',
   'directory-404',
   'missing-thread-404',
   'other-login',
@@ -2442,10 +3877,13 @@ it.each([
   'other-employee',
   '403',
   '404',
+  'thread-403',
+  'thread-410',
   'logout',
 ] as const)(
   'fences a document renewal with one-shot draft custody (%s)',
   async (scenario) => {
+    vi.stubGlobal('navigator', {});
     const values = new Map<string, string>();
     const events = new EventTarget();
     if (scenario === 'directory-404') vi.stubGlobal('window', events);
@@ -2454,67 +3892,57 @@ it.each([
       setItem: (key: string, data: string) => values.set(key, data),
       removeItem: (key: string) => values.delete(key),
     });
-    const f =
-      scenario === 'history-plus'
+    const scopedDenial = scenario === 'thread-403' || scenario === 'thread-410';
+    const f = scopedDenial
+      ? fixture(true, true, false)
+      : scenario === 'history-plus'
         ? fixture(true, true, false)
         : fixture(false, false, false, 'draft');
     const draftScope = {
       workspaceId: f.bootstrap.initial.workspaceId,
-      employeeInstanceId:
-        scenario === 'other-visible-employee'
-          ? crypto.randomUUID()
-          : f.bootstrap.initial.employeeInstanceId,
+      employeeInstanceId: f.bootstrap.initial.employeeInstanceId,
     };
     const login = f.workbench.loginSessionId!;
     const replace = vi.fn();
     Object.assign(location, { replace });
+    class Editor {
+      inert = false;
+      style = {
+        display: '',
+        getPropertyPriority: () => '',
+        setProperty: vi.fn(),
+      };
+    }
+    const editor = new Editor();
+    vi.stubGlobal('HTMLElement', Editor);
+    Object.assign(document.body, { children: [editor] });
     const readAuthority = f.workbench.queryReadAuthority!();
-    const text = '原始草稿 @企业资料\n第二行 /office ';
-    const saved = {
-      text,
-      references: [
-        {
-          start: text.indexOf('@'),
-          end: text.indexOf('\n'),
-          target: {
-            fileName: '企业资料',
-            pin: {
-              kind: 'deliverable' as const,
-              objectId: crypto.randomUUID(),
-              checksum: 'sha256:' + 'd'.repeat(64),
-            },
-          },
-        },
-      ],
-      skills: [
-        {
-          start: text.indexOf('/office'),
-          end: text.trimEnd().length,
-          name: 'office',
-          revision: 'fixture-revision',
-        },
-      ],
-      files: [
-        new File(['原始附件'], 'reference.csv', {
-          type: 'text/csv',
-          lastModified: 123,
-        }),
-      ],
-      model: {
-        key: 'openai/high',
-        model: 'gpt-6.2-sol',
-        label: 'OpenAI API',
-        provider: 'openai',
-        reasoningEffort: 'high',
-      },
-      operationId: crypto.randomUUID(),
-      requestId: crypto.randomUUID(),
-      receivedCreation: true as const,
-      checkingReceipt: true as const,
+    const files = [
+      new File(['原始附件'], 'reference.csv', {
+        type: 'text/csv',
+        lastModified: 123,
+      }),
+    ];
+    const nativeScope = {
+      ...draftScope,
+      threadId: f.first.threadId,
+      nativeSessionId: f.first.nativeSessionId,
+      employeeVersionId:
+        f.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+      unpublished: scenario !== 'history-plus' && !scopedDenial,
+    };
+    const siblingScope = {
+      ...nativeScope,
+      threadId: f.next.threadId,
+      nativeSessionId: f.next.nativeSessionId,
     };
     const readDraft = vi.fn(() => {
+      expect(editor.inert).toBe(true);
       expect(readAuthority.aborted).toBe(false);
-      return { scope: draftScope, draft: saved };
+      return [
+        { scope: nativeScope, files },
+        ...(scopedDenial ? [{ scope: siblingScope, files }] : []),
+      ];
     });
     f.workbench.bindDraftHandoff!(readDraft);
     let finishRenewal!: (reply: Response) => void;
@@ -2524,34 +3952,26 @@ it.each([
     const next: AccountBootstrap = {
       ...f.bootstrap,
       accountId: crypto.randomUUID(),
-      initial: { ...draftScope, mode: 'draft' },
+      initial: f.bootstrap.initial,
       profile: { ...f.bootstrap.profile, manifestSha256: 'b'.repeat(64) },
-      directory:
-        scenario === 'other-visible-employee'
-          ? {
-              ...f.bootstrap.directory,
-              workspace: {
-                ...f.bootstrap.directory.workspace,
-                employees: [
-                  ...f.bootstrap.directory.workspace.employees,
-                  {
-                    ...f.bootstrap.directory.workspace.employees[0]!,
-                    id: draftScope.employeeInstanceId,
-                    instanceId: draftScope.employeeInstanceId,
-                    isDefault: false,
-                  },
-                ],
-              },
-            }
-          : f.bootstrap.directory,
     };
+    const writeBegan = deferred<void>();
+    const resumeWrite = deferred<void>();
+    if (scenario === 'same-route') {
+      heldDraftCommit = () => {
+        writeBegan.resolve();
+        return resumeWrite.promise;
+      };
+    }
     const original = fetch;
     const receipt = vi.fn(async (_url: string, init: RequestInit) => {
       expect(init.method).toBe('GET');
       return Response.json({ receipt: null });
     });
     const renew = vi.fn(async (_url: string, init: RequestInit) => {
-      expect(JSON.parse(String(init.body)).selection).toEqual(next.initial);
+      expect(JSON.parse(String(init.body)).selection).toEqual(
+        f.bootstrap.initial,
+      );
       return pending;
     });
     vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
@@ -2594,28 +4014,70 @@ it.each([
     } else socket.close(1012);
     await vi.waitFor(() => expect(readAuthority.aborted).toBe(true));
     expect(readDraft).toHaveBeenCalledOnce();
-    const marker = 'allrice:account-draft-handoff:v1';
-    await vi.waitFor(() => expect(values.has(marker)).toBe(true));
-    expect(values.get(marker)).not.toContain(saved.text);
+    const marker = 'allrice:account-draft-handoff:v2';
+    if (scenario === 'same-route') await writeBegan.promise;
+    else {
+      await vi.waitFor(() => expect(values.has(marker)).toBe(true));
+      expect(values.get(marker)).not.toContain('原始附件');
+    }
     if (scenario === 'logout') {
       expect(f.workbench.confirmLogout!(login)).toBe(true);
     }
-    const denied = scenario === '403' || scenario === '404';
+    const denied = scenario === 'thread-410';
+    const unconfirmed =
+      scenario === '403' || scenario === '404' || scenario === 'thread-403';
     finishRenewal(
-      denied
-        ? new Response(null, { status: Number(scenario) })
+      denied || unconfirmed
+        ? new Response(null, {
+            status: scopedDenial ? Number(scenario.slice(7)) : Number(scenario),
+            ...(scenario === 'thread-410' && {}),
+          })
         : Response.json(next),
     );
+    if (scenario === 'same-route') {
+      try {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(replace).not.toHaveBeenCalled();
+        expect(values.get(marker)).not.toContain('原始附件');
+      } finally {
+        heldDraftCommit = undefined;
+        resumeWrite.resolve();
+      }
+    }
+    if (unconfirmed) {
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
+      expect(f.workbench.signal.reason).not.toBe('denied');
+      const saved = readAccountDraftHandoffs();
+      expect(saved).toEqual([
+        expect.objectContaining(nativeScope),
+        ...(scopedDenial ? [expect.objectContaining(siblingScope)] : []),
+      ]);
+      for (const pointer of saved) {
+        const retained = await consumeAccountDraftHandoff(
+          pointer,
+          new AbortController().signal,
+          false,
+        );
+        expect(await retained?.files[0]?.text()).toBe('原始附件');
+      }
+      return;
+    }
     if (denied || scenario === 'logout') {
       await vi.waitFor(() => expect(f.workbench.signal.aborted).toBe(true));
-      expect(values.has(marker)).toBe(false);
+      await expect(f.draftCleanup()).resolves.toBe(true);
+      if (denied) {
+        expect(readAccountDraftHandoffs()).toEqual([
+          expect.objectContaining(nativeScope),
+          ...(scopedDenial ? [expect.objectContaining(siblingScope)] : []),
+        ]);
+      } else expect(values.has(marker)).toBe(false);
       expect(replace).not.toHaveBeenCalled();
       return;
     }
     await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
     expect(
       Object.fromEntries(new URL(replace.mock.calls[0]![0]).searchParams),
-    ).toEqual(next.initial);
+    ).toMatchObject(f.bootstrap.initial);
     expect(renew).toHaveBeenCalledOnce();
     const scope = {
       ...next.initial,
@@ -2627,49 +4089,56 @@ it.each([
         : {}),
     };
     const reopened = createAccountWorkbenchBrowser(
-      { ...next, initial: scope },
+      {
+        ...next,
+        initial: {
+          workspaceId: scope.workspaceId,
+          employeeInstanceId: scope.employeeInstanceId,
+          threadId: f.first.threadId,
+        },
+        directory: { ...next.directory, roots: [f.first] },
+      },
       scenario === 'other-login' ? crypto.randomUUID() : login,
       { root: '', bundles: [] },
     );
     try {
       const signal = new AbortController().signal;
+      const nativeSelection = {
+        ...scope,
+        ...nativeScope,
+        workspaceId: scope.workspaceId,
+        employeeInstanceId: scope.employeeInstanceId,
+      };
+      const preview = await reopened.workbench.consumeDraftHandoff!(
+        nativeSelection,
+        signal,
+        false,
+      );
+      expect(preview).toBeUndefined();
       const restored = await reopened.workbench.consumeDraftHandoff!(
-        scope,
+        nativeSelection,
         signal,
       );
-      expect(values.has(marker)).toBe(false);
-      expect(
-        reopened.workbench.consumeDraftHandoff!(scope, signal),
-      ).toBeUndefined();
-      if (
+      const differentScope =
         scenario === 'other-login' ||
         scenario === 'other-workspace' ||
-        scenario === 'other-employee'
-      ) {
+        scenario === 'other-employee';
+      expect(values.has(marker)).toBe(differentScope);
+      expect(
+        reopened.workbench.consumeDraftHandoff!(nativeScope, signal),
+      ).toBeUndefined();
+      if (differentScope) {
         expect(restored).toBeUndefined();
         expect(receipt).not.toHaveBeenCalled();
         return;
       }
-      expect(restored).toEqual(saved);
-      expect(await restored!.files[0]!.text()).toBe('原始附件');
+      expect(restored).toEqual({ files });
       expect(
-        await reopened.workbench.readDraftReceipt!(
-          scope,
-          signal,
-          restored!.operationId,
-          false,
-          restored!.requestId,
-        ),
-      ).toEqual({
-        threadId: saved.operationId,
-        requestId: saved.requestId,
-        state: 'checking',
-      });
-      expect(receipt).toHaveBeenCalledOnce();
-      const query = new URL(receipt.mock.calls[0]![0], location.origin)
-        .searchParams;
-      expect(query.get('threadId')).toBe(saved.operationId);
-      expect(query.get('requestId')).toBe(saved.requestId);
+        await (restored && 'files' in restored
+          ? restored.files[0]?.text()
+          : undefined),
+      ).toBe('原始附件');
+      expect(receipt).not.toHaveBeenCalled();
       expect(
         f.requests.filter(({ body }) => body.endpoint === 'session/prompt'),
       ).toEqual([]);
@@ -2679,217 +4148,395 @@ it.each([
   },
 );
 
-it.each([
-  ['reload', 'checking'],
-  ['renew', 'checking'],
-  ['reload', 'rejected'],
-  ['reload', 'accepted'],
-  ['reload', 'withdrawn'],
-] as const)(
-  'reads the original first-prompt receipt after %s with result %s',
-  async (resume, expected) => {
-    const f = fixture(true, false, true, 'draft');
-    const login = f.workbench.loginSessionId!;
-    const root = f.workbench.getDirectory()!.roots[0]!;
-    const requestId = crypto.randomUUID();
-    f.workbench.prepareDraftPrompt!(root, requestId);
-    const tracker = f.workbench.firstPrompt!;
-    expect(tracker.begin(root, requestId, '未确认的首问')).toBe(true);
-    const dispatch = vi.fn(async () => new Response(null, { status: 202 }));
-    await tracker.dispatch(root, requestId, 'prompt-rpc', dispatch);
-    const directory = {
-      ...f.bootstrap.directory,
-      revision: 0,
-      roots: [],
-      workspace: { ...f.bootstrap.directory.workspace, sessions: [] },
-    };
-    const next = { ...f.bootstrap, accountId: crypto.randomUUID(), directory };
-    const fetchOriginal = fetch;
-    const receipt = vi.fn<
-      (url: string, init: RequestInit) => Promise<Response>
-    >(async () =>
-      expected === 'withdrawn'
-        ? new Response(null, { status: 403 })
-        : Response.json({
-            receipt: {
-              requestId,
-              state:
-                expected === 'accepted'
-                  ? 'running'
-                  : expected === 'rejected'
-                    ? 'failed'
-                    : 'queued',
-              nativeAccepted: expected === 'accepted',
-              ...(expected === 'rejected' && { nativeNotAccepted: true }),
-            },
-          }),
+it('clears only the confirmed login in shared IndexedDB', async () => {
+  const f = fixture();
+  const firstTab = new Map<string, string>();
+  const secondTab = new Map<string, string>();
+  const useTab = (tab: Map<string, string>) =>
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, value: string) => tab.set(key, value),
+      removeItem: (key: string) => tab.delete(key),
+    });
+  const pointer = {
+    id: crypto.randomUUID(),
+    ...f.first,
+    loginSessionId: f.workbench.loginSessionId!,
+    employeeVersionId:
+      f.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+    unpublished: true,
+  };
+  try {
+    useTab(firstTab);
+    await saveAccountDraftHandoffs(
+      [{ pointer, payload: { files: [new File(['保留 A'], 'a.txt')] } }],
+      () => true,
     );
-    vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
-      if (url.startsWith('/api/v1/me/native-task-queue?'))
-        return receipt(url, init);
-      if (url.endsWith('/renew')) return Promise.resolve(Response.json(next));
-      if (url.endsWith('/status'))
-        return Promise.resolve(Response.json(directory));
-      return fetchOriginal(url, init);
-    });
-    const unrelated = createAccountWorkbenchBrowser(next, crypto.randomUUID(), {
-      root: '',
-      bundles: [],
-    });
-    const checking = new AbortController().signal;
-    expect(
-      await unrelated.workbench.readDraftReceipt!(next.initial, checking),
-    ).toBeUndefined();
-    expect(receipt).not.toHaveBeenCalled();
-    unrelated.profileTransport.cancel();
-
-    const reopened =
-      resume === 'reload'
-        ? createAccountWorkbenchBrowser(next, login, { root: '', bundles: [] })
-        : undefined;
-    if (reopened) f.cancel();
-    else {
-      f.socket().close(1012);
-      await vi.waitFor(() =>
-        expect(f.workbench.accountId).toBe(next.accountId),
-      );
-    }
-    const workbench = reopened?.workbench ?? f.workbench;
-    try {
-      expect(workbench.getDirectory()?.roots).toEqual([]);
-      expect(await workbench.readDraftReceipt!(next.initial, checking)).toEqual(
+    useTab(secondTab);
+    const second = {
+      ...pointer,
+      loginSessionId: crypto.randomUUID(),
+      id: crypto.randomUUID(),
+    };
+    await saveAccountDraftHandoffs(
+      [
         {
-          threadId: root.target.threadId,
-          requestId,
-          state: expected,
+          pointer: second,
+          payload: { files: [new File(['清除 B'], 'b.txt')] },
         },
+      ],
+      () => true,
+    );
+    await clearLoginDraftHandoffs(second.loginSessionId);
+    const signal = new AbortController().signal;
+    expect(await consumeAccountDraftHandoff(second, signal)).toBeUndefined();
+    useTab(firstTab);
+    const retained = await consumeAccountDraftHandoff(pointer, signal);
+    expect(await retained?.files[0]?.text()).toBe('保留 A');
+    await clearLoginDraftHandoffs(pointer.loginSessionId);
+    expect(await consumeAccountDraftHandoff(pointer, signal)).toBeUndefined();
+  } finally {
+    f.cancel();
+  }
+});
+
+it.each([
+  { accepted: false, blocked: 'pointer' },
+  { accepted: true, blocked: 'pointer' },
+  { accepted: false, blocked: 'attachment' },
+  { accepted: true, blocked: 'attachment' },
+] as const)(
+  'keeps a deferred attachment scoped to a matching unpublished native draft (accepted=$accepted, blocked=$blocked)',
+  async ({ accepted, blocked }) => {
+    const f = fixture();
+    const tab = new Map<string, string>();
+    let pointerWriteBlocked = false;
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (pointerWriteBlocked)
+          throw new DOMException(
+            'Pointer quota exceeded',
+            'QuotaExceededError',
+          );
+        tab.set(key, value);
+      },
+      removeItem: (key: string) => tab.delete(key),
+    });
+    const bootstrap = {
+      ...f.bootstrap,
+      directory: {
+        ...f.bootstrap.directory,
+        workspace: {
+          ...f.bootstrap.directory.workspace,
+          sessions: f.bootstrap.directory.workspace.sessions.map((row) => ({
+            ...row,
+            ...(row.id === f.first.threadId && {
+              awaitingFirstPrompt: true as const,
+            }),
+          })),
+        },
+      },
+    };
+    const login = f.workbench.loginSessionId!;
+    const assets = { root: '', bundles: [] };
+    const first = createAccountWorkbenchBrowser(bootstrap, login, assets);
+    const next = createAccountWorkbenchBrowser(bootstrap, login, assets);
+    const scope = {
+      ...f.first,
+      employeeVersionId:
+        bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+      unpublished: true,
+    };
+    const original = {
+      ...scope,
+      id: crypto.randomUUID(),
+      loginSessionId: login,
+    };
+    const signal = new AbortController().signal;
+    const editor = { text: '原始正文', references: [] };
+    const requestId = crypto.randomUUID();
+    try {
+      await saveAccountDraftHandoffs(
+        [
+          {
+            pointer: original,
+            payload: {
+              editor,
+              files: [new File(['原始附件'], 'a.txt')],
+              ...(accepted && {
+                submission: {
+                  requestId,
+                  editor: editor.text,
+                  attachments: [0],
+                },
+              }),
+            },
+          },
+        ],
+        () => true,
       );
-      expect(receipt).toHaveBeenCalledOnce();
-      const [url, init] = receipt.mock.calls[0]!;
+      pointerWriteBlocked = blocked === 'pointer';
+      blockDeferredWrites = blocked === 'attachment';
       expect(
-        Object.fromEntries(new URL(url, location.origin).searchParams),
-      ).toEqual({
-        threadId: root.target.threadId,
-        requestId,
-      });
-      expect(
-        new Headers(init.headers).get('x-allrice-expected-session-id'),
-      ).toBe(login);
-      if (expected !== 'checking')
+        await first.workbench.consumeDraftHandoff!(
+          scope,
+          signal,
+          true,
+          () => false,
+        ),
+      ).toBeUndefined();
+      pointerWriteBlocked = false;
+      blockDeferredWrites = false;
+      expect(readAccountDraftHandoffs()[0]?.deferred).toBe(
+        blocked === 'attachment' ? true : undefined,
+      );
+      const recoverOriginal = (payload: { editor?: { text: string } }) =>
+        payload.editor?.text === editor.text;
+      const reclaim = next.workbench.consumeDraftHandoff!;
+      if (accepted) {
+        const root = next.workbench.getDirectory()!.roots[0]!;
+        const prompt = next.workbench.firstPrompt!;
+        expect(prompt.begin(root, requestId, '新正文')).toBe(true);
+        prompt.observed(root, requestId);
+        expect(prompt.wasAccepted(root)).toBe(true);
         expect(
-          await workbench.readDraftReceipt!(next.initial, checking),
+          await reclaim(scope, signal, true, recoverOriginal),
         ).toBeUndefined();
-      expect(dispatch).toHaveBeenCalledOnce();
-      expect(f.requests.some(({ path }) => path.endsWith('/select'))).toBe(
-        false,
-      );
+        await vi.waitFor(() => expect(readAccountDraftHandoffs()).toEqual([]));
+        expect(
+          await consumeAccountDraftHandoff(original, signal),
+        ).toBeUndefined();
+      } else {
+        await saveAccountDraftHandoffs(
+          [
+            {
+              pointer: { ...original, id: crypto.randomUUID() },
+              payload: {
+                files: [],
+                editor: { text: '新正文', references: [] },
+              },
+            },
+          ],
+          () => true,
+        );
+        expect(
+          await next.workbench.consumeDraftHandoff!(scope, signal),
+        ).toMatchObject({
+          files: [],
+          editor: { text: '新正文' },
+        });
+        expect(await reclaim(scope, signal, true, () => false)).toBeUndefined();
+        const restored = await reclaim(scope, signal, true, recoverOriginal);
+        expect(await restored?.files[0]?.text()).toBe('原始附件');
+        expect(
+          await reclaim(scope, signal, true, recoverOriginal),
+        ).toBeUndefined();
+      }
     } finally {
-      (reopened?.profileTransport.cancel ?? f.cancel)();
+      first.profileTransport.cancel();
+      next.profileTransport.cancel();
+      f.cancel();
     }
   },
 );
 
-it('keeps a second browser on the receipt it recovered when the first browser submits again', async () => {
+it('keeps a draft handoff when a task delta withdraws and restores its employee', async () => {
+  const f = fixture();
+  const values = new Map<string, string>();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => values.delete(key),
+  });
+  const directory = f.initialProjection;
+  const scope = {
+    ...f.first,
+    employeeVersionId: directory.workspace.employees[0]!.currentVersion.id,
+    unpublished: false,
+  };
+  const pointer = {
+    ...scope,
+    id: crypto.randomUUID(),
+    loginSessionId: f.workbench.loginSessionId!,
+  };
+  try {
+    await saveAccountDraftHandoffs(
+      [
+        {
+          pointer,
+          payload: { files: [new File(['撤权前附件'], 'private.txt')] },
+        },
+      ],
+      () => true,
+    );
+    expect(f.workbench.hasDraftHandoff!(scope)).toBe(true);
+    f.publishMux(f.socket(), f.connectionId, {
+      ...directory,
+      taskStatusFor: [f.first.nativeSessionId],
+      roots: [],
+      workspace: { ...directory.workspace, employees: [], sessions: [] },
+    });
+    await vi.waitFor(() =>
+      expect(f.workbench.getDirectory()?.workspace.employees).toEqual([]),
+    );
+    expect(f.workbench.hasDraftHandoff!(scope)).toBe(false);
+    f.publishMux(f.socket(), f.connectionId, {
+      ...directory,
+      revision: directory.revision + 1,
+    });
+    await vi.waitFor(() =>
+      expect(f.workbench.getDirectory()?.workspace.employees).toEqual(
+        directory.workspace.employees,
+      ),
+    );
+    expect(f.workbench.hasDraftHandoff!(scope)).toBe(true);
+    expect(
+      await consumeAccountDraftHandoff(pointer, new AbortController().signal),
+    ).toMatchObject({ files: [expect.any(File)] });
+  } finally {
+    f.cancel();
+  }
+});
+
+it.each(['checking', 'rejected', 'accepted', 'withdrawn'] as const)(
+  'reconciles the original first prompt on its rebound native root (%s)',
+  async (expected) => {
+    const first = fixture(true, false, true, 'draft');
+    const login = first.workbench.loginSessionId!;
+    const root = first.workbench.getDirectory()!.roots[0]!;
+    const id = crypto.randomUUID();
+    const tracker = first.workbench.firstPrompt!;
+    expect(tracker.begin(root, id, '未确认的首问')).toBe(true);
+    const dispatch = vi.fn(async () => new Response(null, { status: 202 }));
+    await tracker.dispatch(root, id, 'prompt-rpc', dispatch);
+    const original = fetch;
+    const reply = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(
+      async () =>
+        expected === 'withdrawn'
+          ? new Response(null, { status: 403 })
+          : Response.json({
+              receipt: {
+                requestId: id,
+                state:
+                  expected === 'accepted'
+                    ? 'running'
+                    : expected === 'rejected'
+                      ? 'failed'
+                      : 'queued',
+                nativeAccepted: expected === 'accepted',
+                ...(expected === 'rejected' && { nativeNotAccepted: true }),
+              },
+            }),
+    );
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) =>
+      url.startsWith('/api/v1/me/native-task-queue?')
+        ? reply(url, init)
+        : original(url, init),
+    );
+    const next = { ...first.bootstrap, accountId: crypto.randomUUID() };
+    const unrelated = createAccountWorkbenchBrowser(next, crypto.randomUUID(), {
+      root: '',
+      bundles: [],
+    });
+    const reloaded = createAccountWorkbenchBrowser(next, login, {
+      root: '',
+      bundles: [],
+    });
+    first.cancel();
+    try {
+      const wrong = unrelated.workbench.getDirectory()!.roots[0]!;
+      expect(
+        await unrelated.workbench.blankCreationIntent!(wrong),
+      ).toBeUndefined();
+      expect(reply).not.toHaveBeenCalled();
+
+      const rebound = reloaded.workbench.getDirectory()!.roots[0]!;
+      const resumed = reloaded.workbench.firstPrompt!;
+      expect(await reloaded.workbench.blankCreationIntent!(rebound)).toBe(
+        'sending',
+      );
+      await vi.waitFor(() => {
+        expect(reply).toHaveBeenCalledOnce();
+        if (expected === 'withdrawn')
+          expect(resumed.readAuthority(rebound).aborted).toBe(true);
+        else if (expected === 'accepted')
+          expect(resumed.wasAccepted(rebound)).toBe(true);
+        else if (expected === 'rejected')
+          expect(resumed.draftReceipt(rebound, id)).toBe('rejected');
+        else expect(resumed.read(rebound)?.phase).toBe('checking');
+      });
+      const [url, init] = reply.mock.calls[0]!;
+      expect(
+        Object.fromEntries(new URL(url, location.origin).searchParams),
+      ).toEqual({
+        threadId: root.target.threadId,
+        requestId: id,
+      });
+      expect(
+        new Headers(init.headers).get('x-allrice-expected-session-id'),
+      ).toBe(login);
+      expect(dispatch).toHaveBeenCalledOnce();
+    } finally {
+      unrelated.profileTransport.cancel();
+      reloaded.profileTransport.cancel();
+    }
+  },
+);
+
+it('holds the original receipt identity after another tab retries', async () => {
   const first = fixture(true, false, true, 'draft');
   const login = first.workbench.loginSessionId!;
-  const root = first.workbench.getDirectory()!.roots[0]!;
-  const { threadId } = root.target;
   const second = createAccountWorkbenchBrowser(first.bootstrap, login, {
     root: '',
     bundles: [],
   });
+  const root = first.workbench.getDirectory()!.roots[0]!;
+  const rebound = second.workbench.getDirectory()!.roots[0]!;
+  const originalId = crypto.randomUUID();
+  const retryId = crypto.randomUUID();
   const tracker = first.workbench.firstPrompt!;
-  const original = crypto.randomUUID();
-  const retry = crypto.randomUUID();
-  const submit = async (requestId: string) => {
-    first.workbench.prepareDraftPrompt!(root, requestId);
-    expect(tracker.begin(root, requestId, '保留原始问题')).toBe(true);
-    await tracker.dispatch(
-      root,
-      requestId,
-      'prompt-rpc',
-      async () => new Response(null, { status: 503 }),
-    );
-    tracker.finish(root, requestId);
-  };
-  const fetchOriginal = fetch;
-  let retired = false;
-  let receiptUnavailable = false;
-  const receipt = vi.fn(async (path: string, init: RequestInit) => {
-    const query = new URL(path, location.origin).searchParams;
-    const id = query.get('requestId');
-    expect(query.get('threadId')).toBe(threadId);
-    expect(new Headers(init.headers).get('x-allrice-expected-session-id')).toBe(
-      login,
-    );
-    if (receiptUnavailable) return new Response(null, { status: 503 });
+  const scoped = second.workbench.firstPrompt!;
+  const sent = vi.fn(async () => new Response(null, { status: 503 }));
+  const original = fetch;
+  let cancelled = false;
+  const read = vi.fn(async (url: string, init: RequestInit) => {
+    const query = new URL(url, location.origin).searchParams;
+    expect(query.get('threadId')).toBe(root.target.threadId);
+    expect(query.get('requestId')).toBe(originalId);
     if (init.method === 'POST') {
-      expect(id).toBe(original);
       expect(query.get('action')).toBe('retire-unrecorded');
-      retired = true;
+      cancelled = true;
     }
     return Response.json({
-      receipt:
-        retired && id === original
-          ? {
-              requestId: original,
-              state: 'cancelled',
-              nativeAccepted: false,
-              nativeNotAccepted: true,
-            }
-          : null,
+      receipt: cancelled
+        ? {
+            requestId: originalId,
+            state: 'cancelled',
+            nativeAccepted: false,
+            nativeNotAccepted: true,
+          }
+        : null,
     });
   });
-  vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
-    path.startsWith('/api/v1/me/native-task-queue?')
-      ? receipt(path, init)
-      : fetchOriginal(path, init),
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) =>
+    url.startsWith('/api/v1/me/native-task-queue?')
+      ? read(url, init)
+      : original(url, init),
   );
   try {
-    await submit(original);
-    const signal = second.workbench.signal;
-    const read = second.workbench.readDraftReceipt!;
-    const recovered = await read(first.bootstrap.initial, signal);
-    expect(recovered).toEqual({
-      threadId,
-      requestId: original,
-      state: 'checking',
-    });
-
+    expect(tracker.begin(root, originalId, '保留原始问题')).toBe(true);
+    await tracker.dispatch(root, originalId, 'prompt-rpc', sent);
+    await second.workbench.blankCreationIntent!(rebound);
+    expect(scoped.read(rebound)?.requestId).toBe(originalId);
     await tracker.reconcile(root, first.workbench.signal, true);
-    await submit(retry);
-    expect(tracker.read(root)?.requestId).toBe(retry);
-    receipt.mockClear();
-    receiptUnavailable = true;
-    await expect(
-      read(first.bootstrap.initial, signal, threadId, true, original),
-    ).rejects.toThrow('prompt_retirement_unavailable');
-    expect(receipt).toHaveBeenCalledExactlyOnceWith(
-      '/api/v1/me/native-task-queue?' +
-        new URLSearchParams({ threadId, requestId: original }),
-      expect.objectContaining({ method: 'GET' }),
-    );
-    receiptUnavailable = false;
-    receipt.mockClear();
-    expect(
-      await read(
-        first.bootstrap.initial,
-        signal,
-        recovered!.threadId,
-        true,
-        recovered!.requestId,
-      ),
-    ).toEqual({ threadId, requestId: original, state: 'rejected' });
-    expect(receipt).toHaveBeenCalledExactlyOnceWith(
-      '/api/v1/me/native-task-queue?' +
-        new URLSearchParams({ threadId, requestId: original }),
-      expect.objectContaining({ method: 'GET' }),
-    );
-    expect(await read(first.bootstrap.initial, signal)).toEqual({
-      threadId,
-      requestId: retry,
-      state: 'checking',
-    });
+    expect(tracker.begin(root, retryId, '新的问题')).toBe(true);
+    await tracker.dispatch(root, retryId, 'prompt-rpc', sent);
+    await scoped.reconcile(rebound, second.workbench.signal);
+    expect(scoped.draftReceipt(rebound, originalId)).toBe('rejected');
+    expect(scoped.read(rebound)?.requestId).not.toBe(retryId);
+    expect(tracker.read(root)?.requestId).toBe(retryId);
+    expect(sent).toHaveBeenCalledTimes(2);
   } finally {
     second.profileTransport.cancel();
     first.cancel();
@@ -2939,11 +4586,11 @@ it.each(['authorization_denied', 'tenant_context_invalid'] as const)(
       import('../identity/session'),
       import('./account-workbench-http'),
     ]);
+    const f = fixture();
     const principal = vi
       .spyOn(identity, 'requireRequestContext')
-      .mockRejectedValue(new IdentityError(code));
+      .mockRejectedValue(new IdentityError(code, f.workbench.loginSessionId!));
     try {
-      const f = fixture();
       const original = fetch;
       const reads = f.workbench.queryReadAuthority!();
       const renew = vi.fn(async (path: string, init: RequestInit) => {
@@ -3582,6 +5229,234 @@ function rpcEnvelope(
     payload: { args },
   });
 }
+
+it.each([false, true])(
+  'records model acknowledgements across navigation (hidden: %s)',
+  async (hidden) => {
+    const f = fixture();
+    if (hidden) {
+      f.bootstrap.directory.workspace.sessions[0]!.awaitingFirstPrompt = true;
+      f.publishMux(f.socket(), f.connectionId, {
+        ...f.bootstrap.directory,
+        revision: 2,
+      });
+    }
+    const tab = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, value: string) => tab.set(key, value),
+    });
+    const scope = {
+      ...f.first,
+      employeeVersionId:
+        f.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+    };
+    const selection = {
+      provider: 'openai',
+      model: 'gpt-6.2-sol',
+      reasoningEffort: 'high',
+    };
+    const read = () =>
+      readDraftModelSelection(f.workbench.loginSessionId, scope);
+    const original = fetch;
+    let finishModel!: (value: Response) => void;
+    const modelReply = new Promise<Response>((resolve) => {
+      finishModel = resolve;
+    });
+    const rpc = vi.fn((rpcId: string) => {
+      if (rpcId === 'model-2') return modelReply;
+      return Response.json(
+        {
+          type: 'server-response',
+          rpcId: rpcId === 'wrong-id' ? 'different-request' : rpcId,
+          result: { ok: rpcId !== 'rejected', value: { selected: selection } },
+        },
+        {
+          headers: {
+            [accountModelSelectionRevisionHeader]:
+              rpcId === 'model-1' ? '1' : '3',
+          },
+        },
+      );
+    });
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      if (body.endpoint === 'session/selectModel')
+        return rpc(JSON.parse(body.envelope).rpcId);
+      return original(url, init);
+    });
+    const send = (rpcId: string) =>
+      f.transport.fetch('api/session/selectModel', {
+        method: 'POST',
+        body: rpcEnvelope('session/selectModel', rpcId, {
+          request: { sessionId: f.first.nativeSessionId, ...selection },
+        }),
+      });
+    try {
+      expect((await send('model-1')).status).toBe(200);
+      expect(read()).toEqual({ ...selection, revision: 1 });
+      const pending = send('model-2');
+      await vi.waitFor(() => expect(rpc).toHaveBeenCalledWith('model-2'));
+      const focus = f.workbench.onSelectionFocused!(f.next);
+      await vi.waitFor(() => expect(f.pending).toHaveLength(1));
+      if (hidden) f.pending[0]!.acknowledge(f.next.threadId, 3, [f.next]);
+      else f.pending[0]!.acknowledge();
+      await focus;
+      expect(f.workbench.isHostSelectionCurrent!(f.next)).toBe(true);
+      finishModel(
+        Response.json(
+          {
+            type: 'server-response',
+            rpcId: 'model-2',
+            result: { ok: true, value: { selected: selection } },
+          },
+          { headers: { [accountModelSelectionRevisionHeader]: '2' } },
+        ),
+      );
+      await pending;
+      expect(read()).toEqual({ ...selection, revision: 2 });
+      const back = f.workbench.onSelectionFocused!(f.first);
+      await vi.waitFor(() => expect(f.pending).toHaveLength(2));
+      f.pending[1]!.acknowledge(f.first.threadId, 4);
+      await back;
+      await send('wrong-id');
+      await send('rejected');
+      await send('model-1');
+      expect(read()).toEqual({ ...selection, revision: 2 });
+      const invalid = await f.transport.fetch('api/session/selectModel', {
+        method: 'POST',
+        body: '{',
+      });
+      expect(invalid.status).toBe(403);
+      expect(rpc).toHaveBeenCalledTimes(5);
+    } finally {
+      f.cancel();
+    }
+  },
+);
+
+it('pins a native skill choice until the user explicitly reselects after a catalog change', async () => {
+  const f = fixture();
+  const original = globalThis.fetch;
+  let revision = 'report-v1';
+  let includeEvidence = true;
+  let reportEnabled = true;
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+    if (!path.endsWith('/rpc')) return original(path, init);
+    const body = JSON.parse(String(init.body));
+    if (body.endpoint !== 'skills/list') return original(path, init);
+    const { rpcId } = JSON.parse(body.envelope);
+    return Promise.resolve(
+      Response.json({
+        type: 'server-response',
+        rpcId,
+        result: {
+          ok: true,
+          value: {
+            skills: [
+              { name: 'office' },
+              ...(reportEnabled ? [{ name: 'report' }] : []),
+            ],
+            ...(includeEvidence && {
+              [accountDraftSkillRevisionsKey]: reportEnabled
+                ? [{ name: 'report', revision }]
+                : [],
+            }),
+          },
+        },
+      }),
+    );
+  });
+  const browser = createAccountWorkbenchBrowser(
+    {
+      ...f.bootstrap,
+      directory: {
+        ...f.bootstrap.directory,
+        workspace: {
+          ...f.bootstrap.directory.workspace,
+          sessions: f.bootstrap.directory.workspace.sessions.map((row) => ({
+            ...row,
+            ...(row.id === f.first.threadId && {
+              awaitingFirstPrompt: true as const,
+            }),
+          })),
+        },
+      },
+    },
+    f.workbench.loginSessionId!,
+    { root: '', bundles: [] },
+  );
+  const { workbench, profileTransport } = browser;
+  const [root, other] = workbench.getDirectory()!.roots;
+  const signal = new AbortController().signal;
+  const menu = (sessionId: string) =>
+    profileTransport.transport.fetch('api/skills/list', {
+      method: 'POST',
+      body: rpcEnvelope('skills/list', crypto.randomUUID(), {
+        request: { sessionId },
+      }),
+    });
+  try {
+    const verify = workbench.verifyDraftSkillChoices!;
+    expect(workbench.readDraftSkillChoice!(root!, 'report')).toEqual({});
+    await expect(verify(root!, [{ name: 'report' }], signal)).resolves.toBe(
+      false,
+    );
+    expect(workbench.readDraftSkillChoice!(root!, 'report')).toEqual({
+      revision: 'report-v1',
+    });
+    expect(workbench.readDraftSkillChoice!(root!, 'office')).toEqual({});
+    const reply = await menu(root!.target.nativeSessionId);
+    expect((await reply.json()).result.value).toEqual({
+      skills: [{ name: 'office' }, { name: 'report' }],
+    });
+    const first = workbench.readDraftSkillChoice!(root!, 'report');
+    expect(first).toEqual({ revision: 'report-v1' });
+    expect(workbench.readDraftSkillChoice!(root!, 'office')).toEqual({
+      revision: null,
+    });
+    expect(workbench.readDraftSkillChoice!(other!, 'report')).toBeUndefined();
+    expect(workbench.readDraftSkillChoice!(root!, 'settings')).toBeUndefined();
+
+    reportEnabled = false;
+    await expect(
+      workbench.readNativeSkillChoice!(root!, 'office', signal),
+    ).resolves.toEqual({ revision: null });
+    await expect(
+      workbench.readNativeSkillChoice!(root!, 'report', signal),
+    ).resolves.toBeNull();
+    reportEnabled = true;
+    revision = 'report-v2';
+    expect(workbench.readDraftSkillChoice!(root!, 'report')).toEqual(first);
+    await expect(
+      workbench.readNativeSkillChoice!(root!, 'report', signal),
+    ).resolves.toEqual({ revision: 'report-v2' });
+    expect(workbench.readDraftSkillChoice!(root!, 'report')).toEqual(first);
+    await expect(
+      verify(root!, [{ name: 'report', ...first }], signal),
+    ).resolves.toBe(false);
+    const reselected = workbench.readDraftSkillChoice!(root!, 'report');
+    expect(reselected).toEqual({ revision: 'report-v2' });
+    await expect(
+      verify(root!, [{ name: 'report', ...reselected }], signal),
+    ).resolves.toBe(true);
+
+    includeEvidence = false;
+    await menu(root!.target.nativeSessionId);
+    const unconfirmed = workbench.readDraftSkillChoice!(root!, 'report');
+    expect(unconfirmed).toEqual({ revision: undefined });
+    includeEvidence = true;
+    await expect(
+      verify(root!, [{ name: 'report', ...unconfirmed }], signal),
+    ).resolves.toBe(false);
+    expect(workbench.readDraftSkillChoice!(root!, 'report')).toEqual(
+      reselected,
+    );
+  } finally {
+    profileTransport.cancel();
+    f.cancel();
+  }
+});
 
 describe('startup read-only RPC deduplication and post-nav client timing', () => {
   function serverOk(
@@ -6001,7 +7876,17 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
 });
 
 describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)', () => {
-  it('cancels a visible sibling window immediately on BroadcastChannel login/logout and localStorage fallback', () => {
+  it('revokes only the named login on BroadcastChannel and still fences an unscoped epoch', async () => {
+    const tab = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      get length() {
+        return tab.size;
+      },
+      key: (index: number) => [...tab.keys()][index] ?? null,
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, value: string) => tab.set(key, value),
+      removeItem: (key: string) => tab.delete(key),
+    });
     const channels = new Map<string, Set<EventTarget & { close(): void }>>();
     class FakeBroadcastChannel extends EventTarget {
       constructor(readonly name: string) {
@@ -6039,20 +7924,85 @@ describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)',
     expect(readsA.aborted).toBe(false);
 
     // Sibling Window B logs in while Window A stays completely visible.
-    broadcastAuthEpoch('login');
+    broadcastAuthEpoch(
+      'login',
+      undefined,
+      a.workbench.loginSessionId!.toUpperCase(),
+    );
     expect(a.workbench.signal.aborted).toBe(true);
     expect(a.workbench.signal.reason).toBe('sign-in');
     expect(readsA.aborted).toBe(true);
 
-    // Sibling Window B logs out via confirmLogout -> Window C cancels too.
-    const c = fixture();
+    // An old logout received after another account has opened must leave its
+    // workbench and shared attachment bytes intact.
     const b = fixture();
+    const c = createAccountWorkbenchBrowser(
+      b.bootstrap,
+      b.workbench.loginSessionId!,
+      {
+        root: '',
+        bundles: [],
+      },
+    );
+    const newer = fixture();
+    const newPointer = {
+      ...newer.first,
+      id: crypto.randomUUID(),
+      loginSessionId: newer.workbench.loginSessionId!,
+      unpublished: true,
+    };
+    const nativeScope =
+      accountNativeDraftPrefix +
+      newPointer.loginSessionId +
+      '/' +
+      [
+        newPointer.organizationId,
+        newPointer.personId,
+        newPointer.workspaceId,
+        newPointer.employeeInstanceId,
+        newPointer.threadId,
+        newer.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+      ].join('/') +
+      '/';
+    const nativeComposer =
+      nativeScope + 'dsh.conversation.' + newPointer.threadId;
+    const nativeCheckpoint = nativeScope + 'editor-checkpoint';
+    tab.set(nativeComposer, JSON.stringify({ draft: '现有输入' }));
+    tab.set(nativeCheckpoint, '现有检查点');
+    await saveAccountDraftHandoffs(
+      [
+        {
+          pointer: newPointer,
+          payload: { files: [new File(['新登录'], 'new.txt')] },
+        },
+      ],
+      () => true,
+    );
     const readsC = c.workbench.queryReadAuthority!();
-    expect(b.workbench.confirmLogout!(b.workbench.loginSessionId!)).toBe(true);
+    expect(b.workbench.confirmLogout!(b.workbench.loginSessionId!, true)).toBe(
+      true,
+    );
     expect(b.workbench.signal.reason).toBe('sign-in');
     expect(c.workbench.signal.aborted).toBe(true);
     expect(c.workbench.signal.reason).toBe('sign-in');
     expect(readsC.aborted).toBe(true);
+    await expect(c.draftCleanup()).resolves.toBe(true);
+    expect(newer.workbench.signal.aborted).toBe(false);
+    // A late successful login can replace the cookie even when its request
+    // only knew the old login. Fence the workbench that opened in between.
+    const readsNewer = newer.workbench.queryReadAuthority!();
+    broadcastAuthEpoch('login', undefined, b.workbench.loginSessionId!);
+    expect(newer.workbench.signal.reason).toBe('sign-in');
+    expect(readsNewer.aborted).toBe(true);
+    await expect(newer.draftCleanup()).resolves.toBe(true);
+    const incoming = await consumeAccountDraftHandoff(
+      newPointer,
+      new AbortController().signal,
+    );
+    expect(await incoming?.files[0]?.text()).toBe('新登录');
+    expect(tab.get(nativeComposer)).toBe(JSON.stringify({ draft: '现有输入' }));
+    expect(tab.get(nativeCheckpoint)).toBe('现有检查点');
+    newer.cancel();
 
     // Fallback when BroadcastChannel is unavailable: localStorage `storage` event.
     vi.stubGlobal('BroadcastChannel', undefined);
@@ -6060,6 +8010,21 @@ describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)',
     vi.stubGlobal('window', fallbackWin);
     const d = fixture();
     const readsD = d.workbench.queryReadAuthority!();
+    const fallbackPointer = {
+      ...d.first,
+      id: crypto.randomUUID(),
+      loginSessionId: d.workbench.loginSessionId!,
+      unpublished: true,
+    };
+    await saveAccountDraftHandoffs(
+      [
+        {
+          pointer: fallbackPointer,
+          payload: { files: [new File(['旧登录'], 'old.txt')] },
+        },
+      ],
+      () => true,
+    );
     fallbackWin.dispatchEvent(
       Object.assign(new Event('storage'), {
         key: AUTH_AUTHORITY_STORAGE_KEY,
@@ -6074,6 +8039,13 @@ describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)',
     expect(d.workbench.signal.aborted).toBe(true);
     expect(d.workbench.signal.reason).toBe('sign-in');
     expect(readsD.aborted).toBe(true);
+    await expect(d.draftCleanup()).resolves.toBe(true);
+    expect(
+      await consumeAccountDraftHandoff(
+        fallbackPointer,
+        new AbortController().signal,
+      ),
+    ).toMatchObject({ files: [expect.any(File)] });
     expect(AUTH_AUTHORITY_CHANNEL).toBe('allrice:auth-authority');
   });
 
@@ -6788,6 +8760,61 @@ it('routes only a bounded team stop while any authorized history hold remains', 
   }
 });
 
+it('restores the current tab’s edited draft ahead of a newer blank released by another tab', async () => {
+  const firstTab = createAccountBlankIntents();
+  const secondTab = createAccountBlankIntents();
+  const scope = crypto.randomUUID();
+  const employeeVersionId = crypto.randomUUID();
+  const firstLease = crypto.randomUUID();
+  const otherLease = crypto.randomUUID();
+  const signal = new AbortController().signal;
+  const first = await firstTab.claim(
+    scope,
+    'history-a',
+    false,
+    signal,
+    () => true,
+    undefined,
+    firstLease,
+    { employeeVersionId },
+  );
+  assert.isDefined(first);
+  assert.notEqual(first, 'checking');
+  await firstTab.occupy(scope, first, firstLease, true, signal);
+  await firstTab.change(scope, first, 'draft', signal);
+  await firstTab.occupy(scope, first, firstLease, false, signal);
+
+  const other = await secondTab.claim(
+    scope,
+    'history-b',
+    false,
+    signal,
+    () => true,
+    undefined,
+    otherLease,
+    { employeeVersionId },
+  );
+  assert.isDefined(other);
+  assert.notEqual(other, 'checking');
+  expect(other).not.toBe(first);
+  await secondTab.occupy(scope, other, otherLease, true, signal);
+  await secondTab.occupy(scope, other, otherLease, false, signal);
+
+  const onPublished = vi.fn();
+  const recalled = await firstTab.claim(
+    scope,
+    'another-employee',
+    false,
+    signal,
+    (_id, _crossAnchor, ownsDraft) => ownsDraft || 'checking',
+    undefined,
+    crypto.randomUUID(),
+    { employeeVersionId, onPublished },
+  );
+  expect(recalled).toBe(first);
+  expect(onPublished).toHaveBeenCalledExactlyOnceWith(first, true);
+});
+
 it('uses one exact creation ID for the same blank intent across documents', async () => {
   const shared = new Map<string, string>();
   vi.stubGlobal('localStorage', {
@@ -6797,7 +8824,7 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
   const a = createAccountBlankIntents();
   const b = createAccountBlankIntents();
   const signal = new AbortController().signal;
-  const first = await Promise.all([
+  const [firstId, matchingId] = await Promise.all([
     a.claim(
       'same-login/workspace/employee/version',
       'prior',
@@ -6813,33 +8840,35 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
       () => true,
     ),
   ]);
-  expect(first[0]).toBe(first[1]);
+  assert.isDefined(firstId);
+  expect(firstId).toBe(matchingId);
   expect(
     await b.claim(
       'same-login/workspace/employee/version',
-      first[0],
+      firstId,
       false,
       signal,
       () => true,
     ),
-  ).toBe(first[0]);
+  ).toBe(firstId);
   const scope = 'same-login/workspace/employee/version';
-  await a.change(scope, first[0], 'draft', signal);
-  expect((await b.readIntent(scope, first[0], signal))?.phase).toBe('draft');
+  await a.change(scope, firstId, 'draft', signal);
+  expect((await b.readIntent(scope, firstId, signal))?.phase).toBe('draft');
   const originalRequest = 'original-request';
-  await a.change(scope, first[0], 'sending', signal, originalRequest);
+  await a.change(scope, firstId, 'sending', signal, originalRequest);
   const refreshedTab = createAccountBlankIntents();
-  const read = (id = first[0]) => refreshedTab.readIntent(scope, id, signal);
+  const read = (id = firstId) => refreshedTab.readIntent(scope, id, signal);
   expect((await read())?.phase).toBe('sending');
   const afterHistory = await Promise.all(
     [a, b].map((tab) =>
-      tab.claim(scope, first[0], false, signal, () => true, first[0]),
+      tab.claim(scope, firstId, false, signal, () => true, firstId),
     ),
   );
-  expect(afterHistory[0]).not.toBe(first[0]);
+  expect(afterHistory[0]).not.toBe(firstId);
   expect(afterHistory[1]).toBe(afterHistory[0]);
   const other = await b.claim(scope, 'other-anchor', false, signal, () => true);
-  expect(other).not.toBe(first[0]);
+  assert.isDefined(other);
+  expect(other).not.toBe(firstId);
   expect((await read())?.requestId).toBe(originalRequest);
   const nextFromSameAnchor = await refreshedTab.claim(
     scope,
@@ -6848,34 +8877,34 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
     signal,
     () => true,
   );
-  expect(nextFromSameAnchor).not.toBe(first[0]);
+  expect(nextFromSameAnchor).not.toBe(firstId);
   expect((await read())?.requestId).toBe(originalRequest);
-  await a.change(scope, first[0], 'retired', signal, 'unrelated-request');
+  await a.change(scope, firstId, 'retired', signal, 'unrelated-request');
   expect((await read())?.phase).toBe('sending');
-  await a.change(scope, first[0], 'retired', signal, originalRequest);
+  await a.change(scope, firstId, 'retired', signal, originalRequest);
   expect(await read()).toBeUndefined();
   expect(
-    await refreshedTab.readIntent(scope, first[0], signal, true),
+    await refreshedTab.readIntent(scope, firstId, signal, true),
   ).toMatchObject({
     phase: 'retired',
     requestId: originalRequest,
   });
-  await a.change(scope, first[0], 'sending', signal, originalRequest);
+  await a.change(scope, firstId, 'sending', signal, originalRequest);
   expect(await read()).toBeUndefined();
   expect(await b.claim(scope, 'prior', false, signal, () => true)).toBe(
     nextFromSameAnchor,
   );
   const retryRequest = 'retry-request';
-  await a.change(scope, first[0], 'sending', signal, retryRequest);
-  await a.change(scope, first[0], 'retired', signal, originalRequest);
+  await a.change(scope, firstId, 'sending', signal, retryRequest);
+  await a.change(scope, firstId, 'retired', signal, originalRequest);
   expect(await read()).toMatchObject({
     phase: 'sending',
     requestId: retryRequest,
   });
   expect(
-    await refreshedTab.claim(scope, first[0], false, signal, () => true),
+    await refreshedTab.claim(scope, firstId, false, signal, () => true),
   ).toBe(afterHistory[0]);
-  await a.change(scope, first[0], 'accepted', signal, retryRequest);
+  await a.change(scope, firstId, 'accepted', signal, retryRequest);
   expect((await read(other))?.phase).toBe('empty');
   expect(await b.claim(scope, 'prior', false, signal, () => true)).toBe(
     nextFromSameAnchor,
@@ -6888,7 +8917,7 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
       signal,
       () => true,
     ),
-  ).not.toBe(first[0]);
+  ).not.toBe(firstId);
 });
 
 it('retires the exact unused creation after open fails and preserves in-flight prompts', async () => {
@@ -6899,10 +8928,12 @@ it('retires the exact unused creation after open fails and preserves in-flight p
   const claim = (anchor: string) =>
     registry.claim(scope, anchor, false, signal, () => true);
   const failed = await claim('history');
+  assert.isDefined(failed);
   const other = await claim('other-history');
   await registry.change(scope, failed, 'retire-empty', signal);
   expect(await otherTab.readIntent(scope, failed, signal)).toBeUndefined();
   const retried = await claim('history');
+  assert.isDefined(retried);
   expect(retried).not.toBe(failed);
   expect(
     await otherTab.claim(scope, 'history', false, signal, () => true),
@@ -6950,6 +8981,7 @@ it('claims a confirmed empty root across anchors only after the other view relea
     undefined,
     held,
   );
+  assert.isDefined(old);
   const claimedWhileHeld = await b.claim(
     scope,
     'different',
@@ -7006,6 +9038,7 @@ it('keeps the lost creation UUID shareable only before its view is published', a
     undefined,
     firstLease,
   );
+  assert.isDefined(id);
   expect(await stale.claim(scope, oldAnchor, false, signal, unpublished)).toBe(
     id,
   );
@@ -7023,6 +9056,128 @@ it('keeps the lost creation UUID shareable only before its view is published', a
   expect(other).not.toBe(id);
 });
 
+it.each([
+  { denied: false, purged: false },
+  { denied: true, purged: false },
+  { denied: false, purged: true },
+])(
+  'retires a previous submission only on explicit confirmation (denied: $denied; purged: $purged)',
+  async ({ denied, purged }) => {
+    const values = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+      removeItem: (key: string) => values.delete(key),
+    });
+    const f = fixture();
+    const intents = createAccountBlankIntents(true);
+    const { workspaceId, employeeInstanceId, personId, organizationId } =
+      f.first;
+    const scope = JSON.stringify([
+      f.workbench.loginSessionId,
+      personId,
+      organizationId,
+      workspaceId,
+      employeeInstanceId,
+      'draft-first-prompt',
+    ]);
+    const currentVersion =
+      f.bootstrap.directory.workspace.employees[0]!.currentVersion.id;
+    const signal = new AbortController().signal;
+    const requestId = crypto.randomUUID();
+    const old = await intents.claim(
+      scope,
+      undefined,
+      false,
+      signal,
+      () => true,
+      undefined,
+      undefined,
+      { employeeVersionId: crypto.randomUUID() },
+    );
+    assert.isDefined(old);
+    await intents.change(scope, old, 'draft', signal);
+    await intents.change(scope, old, 'sending', signal, requestId);
+    if (denied || purged)
+      await intents.change(scope, old, 'retire-unavailable', signal);
+    const calls: string[] = [];
+    const original = fetch;
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+      if (!url.startsWith('/api/v1/me/native-task-queue?'))
+        return original(url, init);
+      const params = new URL(url, 'https://example.test/').searchParams;
+      expect(params.get('threadId')).toBe(old);
+      expect(params.get('requestId')).toBe(requestId);
+      calls.push(init.method!);
+      if (init.method === 'GET')
+        return Promise.resolve(
+          Response.json({
+            receipt: purged
+              ? {
+                  requestId,
+                  state: 'failed',
+                  nativeAccepted: false,
+                  purgedFailure: true,
+                }
+              : null,
+          }),
+        );
+      expect(params.get('action')).toBe('retire-unrecorded');
+      if (denied) return Promise.resolve(new Response(null, { status: 403 }));
+      return Promise.resolve(
+        Response.json({
+          receipt: {
+            requestId,
+            state: 'cancelled',
+            nativeAccepted: false,
+            nativeNotAccepted: true,
+          },
+        }),
+      );
+    });
+    try {
+      const pending = await f.workbench
+        .openThread(
+          { workspaceId, employeeInstanceId },
+          { create: true, draft: true, signal },
+        )
+        .catch((error: unknown) => error);
+      expect(pending).toBeInstanceOf(AccountPreviousDraftPending);
+      expect(pending).toMatchObject({ abandonUnconfirmed: purged });
+      expect(calls).toEqual(['GET']);
+      expect(
+        await intents.readUnavailablePrompt(scope, currentVersion, signal),
+      ).toMatchObject({ id: old, requestId });
+      const withdraw = (pending as AccountPreviousDraftPending).withdraw!(
+        signal,
+      );
+      if (denied) {
+        await expect(withdraw).rejects.toThrow('首条消息仍在核对');
+        await expect(
+          intents.readUnavailablePrompt(scope, currentVersion, signal),
+        ).resolves.toMatchObject({ id: old, requestId, phase: 'sending' });
+        await expect(
+          f.workbench.openThread(
+            { workspaceId, employeeInstanceId },
+            { create: true, draft: true, signal },
+          ),
+        ).rejects.toBeInstanceOf(AccountPreviousDraftPending);
+        expect(calls).toEqual(['GET', 'POST', 'GET']);
+        expect(f.pending).toHaveLength(0);
+        return;
+      }
+      await withdraw;
+      expect(calls).toEqual(['GET', purged ? 'GET' : 'POST']);
+      await expect(
+        intents.readUnavailablePrompt(scope, currentVersion, signal),
+      ).resolves.toBeUndefined();
+      expect(f.pending).toHaveLength(0);
+    } finally {
+      f.cancel();
+    }
+  },
+);
+
 it('requires transactional storage before claiming a blank creation ID', async () => {
   vi.stubGlobal('indexedDB', undefined);
   const setItem = vi.fn();
@@ -7037,6 +9192,72 @@ it('requires transactional storage before claiming a blank creation ID', async (
   ).rejects.toMatchObject({ name: 'NotSupportedError' });
   expect(setItem).not.toHaveBeenCalled();
 });
+
+it('restores a history address only after its exact conversation was opened', async () => {
+  const intents = createAccountBlankIntents();
+  const signal = new AbortController().signal;
+  const scope = 'history-restore';
+  const lease = crypto.randomUUID();
+  const employeeVersionId = crypto.randomUUID();
+  const claim = (restoreOnly: boolean) =>
+    intents.claim(
+      scope,
+      'prior',
+      false,
+      signal,
+      () => 'unpublished',
+      undefined,
+      lease,
+      { restoreOnly, employeeVersionId },
+    );
+  const threadId = await claim(false);
+  assert.isDefined(threadId);
+  expect(await claim(true)).toBeUndefined();
+  await intents.occupy(scope, threadId, lease, true, signal);
+  await expect(claim(true)).resolves.toBe(threadId);
+});
+
+it.each([false, true])(
+  'retires a permanently unavailable draft only after its first send is settled (pending: %s)',
+  async (pending) => {
+    const intents = createAccountBlankIntents();
+    const signal = new AbortController().signal;
+    const employeeVersionId = crypto.randomUUID();
+    const scope = 'purged-draft';
+    const claim = () =>
+      intents.claim(
+        scope,
+        undefined,
+        false,
+        signal,
+        () => 'unpublished',
+        undefined,
+        undefined,
+        { employeeVersionId },
+      );
+    const original = await claim();
+    assert.isDefined(original);
+    await intents.change(scope, original, 'draft', signal);
+    if (pending)
+      await intents.change(
+        scope,
+        original,
+        'sending',
+        signal,
+        crypto.randomUUID(),
+      );
+    await intents.change(scope, original, 'retire-unavailable', signal);
+    if (pending)
+      expect(
+        await intents.readUnavailablePrompt(scope, employeeVersionId, signal),
+      ).toMatchObject({ id: original, phase: 'sending', unavailable: true });
+    else {
+      const retry = await claim();
+      expect(retry).toBeTypeOf('string');
+      expect(retry).not.toBe(original);
+    }
+  },
+);
 
 it('blocks a first prompt encoded after queue authority was withdrawn', async () => {
   const account = fixture();
@@ -7273,5 +9494,149 @@ it('withdraws the native document when a replacement mux attests a different Hos
     expect(account.workbench.getDirectory()).toBeNull();
   } finally {
     account.cancel();
+  }
+});
+
+it('drops the warm login marker and preserves the rest of the history entry', () => {
+  const f = fixture();
+  try {
+    const replaceState = vi.fn();
+    vi.stubGlobal('history', {
+      replaceState,
+      state: {
+        [loginLandingSessionParam]: f.workbench.loginSessionId,
+        allriceOpenedThread: 'saved selection',
+      },
+    });
+    const next = createAccountWorkbenchBrowser(
+      f.bootstrap,
+      f.workbench.loginSessionId!,
+      { root: '', bundles: [] },
+    );
+    try {
+      expect(replaceState).toHaveBeenCalledExactlyOnceWith(
+        { allriceOpenedThread: 'saved selection' },
+        '',
+      );
+    } finally {
+      next.retire();
+    }
+  } finally {
+    f.cancel();
+  }
+});
+
+it('carries cold-start prefill into the replacement and consumes it after the native draft is saved', async () => {
+  const f = fixture(true, true, false);
+  const tab = new Map<string, string>();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => tab.get(key) ?? null,
+    setItem: (key: string, value: string) => tab.set(key, value),
+    removeItem: (key: string) => tab.delete(key),
+  });
+  const replace = vi.fn();
+  Object.assign(location, { replace });
+  const projection = {
+    ...f.initialProjection,
+    revision: f.initialProjection.revision + 1,
+    workspace: {
+      ...f.initialProjection.workspace,
+      sessions: f.initialProjection.workspace.sessions.map((row) =>
+        row.id === f.first.threadId
+          ? { ...row, awaitingFirstPrompt: true as const }
+          : row,
+      ),
+    },
+  };
+  const current = f.mux();
+  f.publishMux(current, f.connectionId, projection, crypto.randomUUID());
+  const prompt = '目录等待期间尚未应用的推荐文本';
+  const workspaceStartedAt = Date.now();
+  const readHandoff = vi.fn(() => {
+    expect(f.workbench.isHostSelectionCurrent!(f.first)).toBe(false);
+    return [
+      {
+        scope: {
+          ...f.first,
+          unpublished: true,
+          employeeVersionId:
+            projection.workspace.employees[0]!.currentVersion.id,
+        },
+        files: [],
+        pendingPrefill: { prompt, workspaceStartedAt },
+      },
+    ];
+  });
+  f.workbench.bindDraftHandoff!(readHandoff);
+  try {
+    await f.workbench.onSelectionCommitted!(f.first, true);
+    expect(
+      f.workbench
+        .getDirectory()
+        ?.workspace.sessions.find(({ id }) => id === f.first.threadId)
+        ?.awaitingFirstPrompt,
+    ).toBe(true);
+    current.close(1000);
+    f.publishMux(f.mux(), f.connectionId, projection, crypto.randomUUID());
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
+    expect(readHandoff).toHaveBeenCalledOnce();
+    expect(readAccountDraftContinuation()).toMatchObject({
+      exact: true,
+      operationId: f.first.threadId,
+      prompt,
+      workspaceStartedAt,
+    });
+    const { workspaceId, employeeInstanceId } = f.first;
+    const reload = () =>
+      createAccountWorkbenchBrowser(
+        {
+          ...f.bootstrap,
+          initial: { workspaceId, employeeInstanceId, mode: 'draft' },
+        },
+        f.workbench.loginSessionId!,
+        { root: '', bundles: [] },
+      );
+    const next = reload();
+    try {
+      expect(next.workbench.initialPrefill).toBe(prompt);
+      const root = next.workbench
+        .getDirectory()!
+        .roots.find(({ target }) => target.threadId === f.first.threadId)!;
+      const scope = {
+        ...root.target,
+        employeeVersionId: projection.workspace.employees[0]!.currentVersion.id,
+      };
+      const login = f.workbench.loginSessionId!;
+      const appended = '原有草稿\n' + prompt;
+      next.workbench.consumeInitialPrefill!(root, prompt, appended);
+      expect(readAccountDraftContinuation()).toMatchObject({
+        loginSessionId: login,
+        operationId: f.first.threadId,
+        prompt,
+      });
+      writeDraftCheckpoint(login, scope, JSON.stringify(appended));
+      next.workbench.consumeInitialPrefill!(root, prompt, appended);
+      const pointer = readAccountDraftContinuation();
+      expect(pointer).toMatchObject({
+        exact: true,
+        operationId: f.first.threadId,
+        loginSessionId: login,
+      });
+      expect(pointer?.prompt).toBeUndefined();
+      const edited = '用户修改后仍未发送的草稿';
+      writeDraftCheckpoint(login, scope, JSON.stringify(edited));
+      const afterEdit = reload();
+      try {
+        expect(afterEdit.workbench.initialPrefill).toBeUndefined();
+        expect(readDraftCheckpoint(login, scope)).toBe(edited);
+        expect(readAccountDraftContinuation()).toEqual(pointer);
+      } finally {
+        afterEdit.retire();
+      }
+    } finally {
+      next.retire();
+    }
+  } finally {
+    f.cancel();
   }
 });

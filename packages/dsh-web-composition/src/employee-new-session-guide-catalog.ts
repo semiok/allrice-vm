@@ -429,22 +429,6 @@ export const emptyGuideCatalog: GuideCatalog = {
   subagentAllowed: false,
 };
 
-export function draftGuideCatalogState(catalog: GuideCatalog) {
-  const status = [
-    catalog.industryStatus,
-    catalog.brandStatus,
-    catalog.subagentStatus,
-  ];
-  if (status.some((value) => value === undefined)) return 'loading';
-  if (status.includes('unavailable')) return 'unavailable';
-  if (status.includes('denied')) return 'denied';
-  return catalog.industry.length ||
-    catalog.brandInstalled ||
-    catalog.subagentInstalled
-    ? 'ready'
-    : 'empty';
-}
-
 /** Owned by the signed-in document. Watch each occupied employee scope once,
  * publishing warm data across blank views and revalidating on existing grant,
  * roster, and visibility signals. */

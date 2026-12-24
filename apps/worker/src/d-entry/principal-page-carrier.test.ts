@@ -3699,9 +3699,11 @@ it(
   },
 );
 
+const releaseBuildTimeoutMs = 20_000;
 it(
   'publishes the released graph and bytes, and waits for all queued HTTP writers to settle',
-  { timeout: 30_000 },
+  // Allow the release builder its own budget before exercising the writers.
+  { timeout: releaseBuildTimeoutMs + 30_000 },
   async () => {
     const root = await mkdtemp(join(tmpdir(), 'allrice-profile-release-'));
     closes.push(() => rm(root, { recursive: true, force: true }));
@@ -3709,7 +3711,7 @@ it(
     await promisify(execFile)(
       process.execPath,
       ['packages/dsh-web-composition/build-web-entry.mjs', directory],
-      { timeout: 20_000 },
+      { timeout: releaseBuildTimeoutMs },
     );
     const raw = JSON.parse(
       await readFile(join(directory, 'artifact.json'), 'utf8'),

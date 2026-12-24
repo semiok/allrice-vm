@@ -35,6 +35,7 @@ import {
   DEntryAccountPublicationSourceDenied,
   DEntryAccountPublicationStale,
   publishDEntryAccountOutput,
+  type DEntryAccountPublicationSource,
 } from './d-entry-account-publication.ts';
 import { createEmployeeAdministrationFixture } from './employee-administration.fixture.ts';
 import {
@@ -497,6 +498,93 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     expect(portalEnqueue).toHaveBeenCalledOnce();
   });
 
+  it('pins a selection roster in a constant number of PostgreSQL statements', async () => {
+    const { db, f, login, context, host, jobId, employeeSession } =
+      await setup();
+    const store = createDEntryCutoverGateStore(db);
+    await db`update person_virtual_machines set verified_web_slot_capacity = 64
+      where person_id = ${f.user} and vm_id = ${host.vmId}`;
+    if (!(await store.read()).gate) {
+      const plan = {
+        cutoverId: randomUUID(),
+        fence: randomUUID(),
+        generation: '41',
+        plan: '1'.repeat(64),
+      };
+      await store.freeze(plan);
+      await store.openOnce(plan, '2'.repeat(64), async () => '2'.repeat(64));
+    }
+    const proof = {
+      organizationId: f.org,
+      workspaceId: f.workspace,
+      personId: f.user,
+      loginSessionId: context.sessionId,
+      owner: {
+        accountId: randomUUID(),
+        vmId: host.vmId,
+        instanceId: host.instanceId,
+        generation: host.generation,
+        leaseEpoch: host.leaseEpoch,
+        jobId,
+      },
+    };
+    const sources: DEntryAccountPublicationSource[] = [];
+    const counts: number[] = [];
+    const enqueue = vi.fn();
+    const publish = () =>
+      publishDEntryAccountOutput(
+        { ...proof, sources },
+        login.token,
+        new AbortController().signal,
+        enqueue,
+        db,
+      );
+    for (const size of [1, 8, 50]) {
+      while (sources.length < size) {
+        const { binding } = await employeeSession('Roster ' + sources.length);
+        const {
+          employeeInstanceId,
+          threadId,
+          nativeSessionId,
+          nativeWorkspaceId,
+        } = binding;
+        sources.push({
+          employeeInstanceId,
+          threadId,
+          nativeSessionId,
+          nativeWorkspaceId,
+        });
+      }
+      const previous = db.options.debug;
+      const statements: string[] = [];
+      db.options.debug = (_connection, sql) => statements.push(sql);
+      try {
+        await publish();
+      } finally {
+        db.options.debug = previous;
+      }
+      expect(
+        statements.filter((sql) =>
+          sql.includes('from allrice_d_entry_employee_sessions'),
+        ),
+      ).toEqual([expect.stringContaining('from allrice_chat_sessions')]);
+      counts.push(statements.length);
+    }
+    expect(counts).toEqual([counts[0], counts[0], counts[0]]);
+    expect(enqueue).toHaveBeenCalledTimes(3);
+
+    const last = sources.at(-1)!;
+    await db`update allrice_chat_sessions set archived_at = now() where id = ${last.threadId!}`;
+    await expect(publish()).rejects.toMatchObject({
+      code: 'authorization_denied',
+      selection: {
+        threadId: last.threadId,
+        employeeInstanceId: last.employeeInstanceId,
+      },
+    });
+    expect(enqueue).toHaveBeenCalledTimes(3);
+  }, 30_000);
+
   it('orders publication with deployment-only revocation and yields to a pending catalog withdrawal', async () => {
     const { db, f, context, login, host, jobId, employeeSession } =
       await setup();
@@ -566,7 +654,7 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
         async () => {
           const [waiting] = await db`select pid from pg_stat_activity
           where usename=current_user and ${holder!.pid}=any(pg_blocking_pids(pid))
-            and query like '%from allrice_d_entry_employee_sessions%'`;
+            and query like '%with catalog as materialized%'`;
           expect(waiting).toBeDefined();
         },
         { timeout: 400, interval: 10 },

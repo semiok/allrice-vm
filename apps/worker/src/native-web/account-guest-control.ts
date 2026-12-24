@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 import { timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import type {
+  AccountNativeDraftCatalog,
   DEntryAccountHostKey,
   DEntryEmployeePresetSnapshot,
   DEntryEmployeeSessionBinding,
@@ -27,6 +28,7 @@ import type * as NativeScope from '@deepseek-ai/dsh-scope';
 import type * as NativeStore from '@deepseek-ai/dsh-session-store';
 import type * as NativeSession from '@deepseek-ai/dsh-session';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace';
 import { skillHistoryRecord } from './account-capabilities/skill-history.js';
 import type * as NativeSystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import type * as NativeLlm from '@deepseek-ai/dsh-llm';
@@ -1583,7 +1585,33 @@ export async function apply(ctx: Context, config: Configuration) {
         signal,
       );
       signal.throwIfAborted();
-      return { ...created, observation };
+      const workspace =
+        created.freshBirth &&
+        !observation.started &&
+        observation.nativeWorkspaceId === args.workspaceId
+          ? ctx.workspaceRegistry.get(args.workspaceId as WorkspaceId)
+          : undefined;
+      const nativeDraft: AccountNativeDraftCatalog | undefined =
+        workspace &&
+        workspace.sessionIds.includes(created.sessionId as SessionId)
+          ? {
+              session: {
+                sessionId: created.sessionId,
+                updatedAt: Date.parse(workspace.updatedAt),
+                agentAvailable: true,
+                blank: true,
+                running: false,
+              },
+              workspace: {
+                workspaceId: workspace.id,
+                path: workspace.path,
+                title: workspace.title,
+                createdAt: workspace.createdAt,
+                updatedAt: workspace.updatedAt,
+              },
+            }
+          : undefined;
+      return { ...created, observation, ...(nativeDraft && { nativeDraft }) };
     },
     'inspect-session': (
       args: { id: string; workspaceId: string; liveModel?: true },

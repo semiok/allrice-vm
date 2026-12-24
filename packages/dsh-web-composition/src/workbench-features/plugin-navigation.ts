@@ -31,6 +31,7 @@ type SelectionOptions = {
   admission?: EmployeePluginSelectionAdmission;
   expectedRoot?: AccountWorkbenchRoot;
   restoreAddress?: string;
+  focusComposer?: false;
   opening?: WorkbenchThreadOpening;
 };
 
@@ -40,8 +41,7 @@ export function createPluginNavigation({
   active,
   getSelected,
   cancelStartupRestore,
-  suspendDraft,
-  retirePendingPanel,
+  cancelPendingCreation,
   selectionOrder,
   navigationPending,
   requestController,
@@ -63,15 +63,14 @@ export function createPluginNavigation({
   active: AbortSignal;
   getSelected(): EmployeeAccountActiveRoot | null;
   cancelStartupRestore(): void;
-  suspendDraft(): void;
-  retirePendingPanel(): void;
+  cancelPendingCreation(): void;
   selectionOrder(): number;
   navigationPending(): boolean;
   requestController(): AbortController | undefined;
   getSidebar(): EmployeeSidebarSnapshot | null;
   select(
     selection: DEntrySelectionInput,
-    create: false,
+    create: boolean,
     source: 'plugin' | 'user' | 'restore',
     signal: AbortSignal | undefined,
     options: SelectionOptions,
@@ -108,14 +107,11 @@ export function createPluginNavigation({
   ) {
     signal.throwIfAborted();
     cancelStartupRestore();
-    suspendDraft();
     const brandAuthority = brandMedia && port.brandMediaReadAuthority?.();
     const restoreAddress =
       brandMedia && typeof location !== 'undefined' ? location.href : undefined;
     const retainedBeforePreflight = brandMedia ? getSelected() : null;
-    // Retire the pending view before the plugin owns a navigation. The
-    // abandoned history's panel cleanup would otherwise cancel preflight.
-    retirePendingPanel();
+    cancelPendingCreation();
     const panelBeforePreflight =
       native.layout.panelInfo.getSnapshot().activePanelId;
     const orderBeforePreflight = selectionOrder();
@@ -247,12 +243,13 @@ export function createPluginNavigation({
     let brandMediaNavigation: AbortSignal | undefined;
     const pending = select(
       { workspaceId, employeeInstanceId, threadId },
-      false,
+      !threadId && !brandMedia,
       admission ? 'plugin' : 'user',
       AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
       {
         admission,
         restoreAddress,
+        focusComposer: false,
         ...(brandMedia && {
           opening: {
             authority: brandAuthority,

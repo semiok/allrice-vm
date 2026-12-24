@@ -24,6 +24,10 @@
   background: var(--ar-entry-canvas);
 }
 
+.status[data-entry-embedded] {
+  min-block-size: 100%;
+}
+
 /* Follow the system through the server-paint / hydrated-theme handoff. */
 :global(html[data-appearance='system']) .status {
   --ar-entry-canvas: var(--dsw-static-neutral-bluish-00);

@@ -130,6 +130,10 @@ const readManagedName = (message: Pick<Message, 'content'>) => {
   return managedInstructions.exec(block.text)?.[1];
 };
 
+export function accountDraftSkillRevision(revision: string) {
+  return 'catalog-v1:' + createHash('sha256').update(revision).digest('hex');
+}
+
 /** For the admitted first prompt, disclose a selected skill only if the
  * native pre-step actually injected that exact version into this turn. */
 export function hasDraftSkillInvocations(
@@ -160,9 +164,13 @@ export function hasDraftSkillInvocations(
     )
       injected.set(name, source.allriceSkillRevision);
   }
-  return expected.every(
-    ({ name, revision }) => injected.get(name) === revision,
-  );
+  return expected.every(({ name, revision }) => {
+    const actual = injected.get(name);
+    return (
+      actual !== undefined &&
+      (revision === actual || revision === accountDraftSkillRevision(actual))
+    );
+  });
 }
 
 const noSources: readonly string[] = [];

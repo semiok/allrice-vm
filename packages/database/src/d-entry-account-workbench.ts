@@ -211,6 +211,10 @@ export async function createDEntryFirstEmployee(
   return created;
 }
 
+type ExistingAccountThreadOptions = {
+  excludeThreadId?: string;
+};
+
 function readExistingAccountThread(
   tx: TransactionSql,
   identity: Pick<
@@ -220,6 +224,7 @@ function readExistingAccountThread(
   operationId?: string,
   brandMedia = false,
   draftLoginId?: string,
+  { excludeThreadId }: ExistingAccountThreadOptions = {},
 ) {
   // A fixed operation can be retried only within its original creation scope.
   return tx<{ id: string; draft: boolean; owns_draft: boolean }[]>`
@@ -236,11 +241,13 @@ function readExistingAccountThread(
         operationId
           ? tx`and s.id=${operationId}`
           : tx`and not ${accountDelegationPrepared(tx)}
-            and not ${accountThreadAwaitingFirstPrompt(tx)} and (
-            v.vm_id is null
-            or ${accountThreadRootOnDisk(tx)}
-            or (${explicitAccountThreadBirth(tx)} and not ${accountThreadRootRecorded(tx)})
-          )`
+            and not ${accountThreadAwaitingFirstPrompt(tx)}
+            ${excludeThreadId ? tx`and s.id<>${excludeThreadId}` : tx``}
+            and (
+              v.vm_id is null
+              or ${accountThreadRootOnDisk(tx)}
+              or (${explicitAccountThreadBirth(tx)} and not ${accountThreadRootRecorded(tx)})
+            )`
       }
     order by s.pinned_at desc nulls last,s.updated_at desc,s.id desc limit 1`;
 }
@@ -249,6 +256,7 @@ export async function findExistingDEntryAccountThread(
   context: RequestContext,
   selection: DEntrySelectionInput,
   signal?: AbortSignal,
+  options: ExistingAccountThreadOptions = {},
 ) {
   const identify = () => requireDEntryNativeIdentity(context, selection);
   const identity = signal
@@ -261,7 +269,14 @@ export async function findExistingDEntryAccountThread(
       if (signal) await tx`set local lock_timeout = '400ms'`;
       await assertDEntryCutoverAdmission(tx, 'account');
       signal?.throwIfAborted();
-      const [thread] = await readExistingAccountThread(tx, identity);
+      const [thread] = await readExistingAccountThread(
+        tx,
+        identity,
+        undefined,
+        false,
+        undefined,
+        options,
+      );
       signal?.throwIfAborted();
       return thread?.id ?? null;
     });

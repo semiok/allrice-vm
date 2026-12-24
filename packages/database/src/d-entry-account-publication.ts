@@ -159,6 +159,9 @@ type BrandMediaPanelRead = (
 // Worker header or native socket frame.
 const DEntryAccountHttpPublicationSchema =
   DEntryAccountPublicationSchema.extend({
+    selectionTarget: z
+      .strictObject({ employeeInstanceId: UuidSchema, threadId: UuidSchema })
+      .optional(),
     pageHistory: DEntryPageHistoryPublicationSchema.optional(),
     brandMediaPanel: z
       .strictObject({
@@ -186,7 +189,7 @@ const DEntryAccountHttpPublicationSchema =
 export type DEntryAccountPublication = Readonly<
   z.infer<typeof DEntryAccountPublicationSchema>
 >;
-type DEntryAccountHttpPublication = Readonly<
+export type DEntryAccountHttpPublication = Readonly<
   z.infer<typeof DEntryAccountHttpPublicationSchema>
 >;
 export type DEntryAccountPublicationSource = Readonly<
@@ -344,6 +347,23 @@ function monotonicPortalDeadline(expiresAt?: number) {
   };
 }
 
+async function requireLiveTenant(
+  tx: TransactionSql,
+  personId: string,
+  excludedOrganization?: string,
+) {
+  const [allowed] = await tx`select 1 from allrice_memberships m
+    join allrice_organizations o on o.id=m.organization_id and o.archived_at is null
+    where m.user_id=${personId} and m.active
+      and (${excludedOrganization ?? null}::uuid is null or o.id<>${excludedOrganization ?? null}::uuid)
+      and (m.workspace_id is null or exists (
+        select from allrice_workspaces w
+        where w.id=m.workspace_id and w.organization_id=o.id and w.archived_at is null
+      ))
+    limit 1`;
+  if (!allowed) throw new DEntryAccountAuthorityRevoked();
+}
+
 async function lockBrowser(
   tx: TransactionSql,
   scope: Pick<
@@ -359,7 +379,13 @@ async function lockBrowser(
   // Lock in the content-principal writer order. Each CTE depends on its
   // predecessor, including the stable tenant/workspace/user parents.
   const [authorized] = await tx<
-    { remaining: number | null; all_workspaces: boolean }[]
+    {
+      remaining: number | null;
+      workspace_live: boolean;
+      person_live: boolean;
+      workspace_member: boolean;
+      all_workspaces: boolean;
+    }[]
   >`
     with organization as materialized (
       select id from allrice_organizations where id=${organizationId} and archived_at is null and slug<>'allrice-platform' for share
@@ -368,8 +394,10 @@ async function lockBrowser(
       where w.id=any(${workspaceIds}::uuid[]) and w.archived_at is null
       order by w.id for share of w
     ), person as materialized (
+      -- Keep the workspace lock ahead of the login lock even when the
+      -- bound workspace is gone and only the login can still be checked.
       select u.id from allrice_users u where u.id=${personId} and u.status='active'
-        and exists(select from workspace where id=${workspaceId}) for share of u
+        and (select count(*) from workspace)>=0 for share of u
     ), login as materialized (
       select authenticated.expires_at from person u left join lateral (
         select s.expires_at from allrice_sessions s
@@ -383,16 +411,23 @@ async function lockBrowser(
         and (m.workspace_id is null or m.workspace_id=any(${workspaceIds}::uuid[]))
       order by m.id ${workspaceIds.length === 1 ? tx`limit 1` : tx``} for share of m
     )
-    select (1000 * extract(epoch from (login.expires_at - clock_timestamp())))::float8 as remaining,
+    select (select (1000 * extract(epoch from (login.expires_at - clock_timestamp())))::float8 from login) as remaining,
+      exists(select from workspace where id=${workspaceId}) as workspace_live,
+      exists(select from person) as person_live,
+      exists(select from member m where m.workspace_id is null or m.workspace_id=${workspaceId}) as workspace_member,
       (select count(*) from workspace w where exists (
         select from member m where m.workspace_id is null or m.workspace_id=w.id
-      ))=${workspaceIds.length} as all_workspaces
-    from login where exists(select from member m where m.workspace_id is null or m.workspace_id=${workspaceId})`;
+      ))=${workspaceIds.length} as all_workspaces`;
   const received = performance.now();
-  if (!authorized) throw new DEntryAccountBrowserRevoked();
+  if (!authorized) throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
+  if (!authorized.person_live) throw new DEntryAccountAuthorityRevoked();
   const { remaining, all_workspaces } = authorized;
+  const bound = authorized.workspace_live && authorized.workspace_member;
+  // A trusted account refusal takes precedence over a coincident expiry.
+  if (!bound) await requireLiveTenant(tx, personId);
   if (remaining === null || remaining <= 0)
     return { publishBefore: -Infinity, confirmedExpiredAt: -Infinity };
+  if (!bound) throw new DEntryAccountBrowserRevoked();
   if (!all_workspaces) throw new DEntryAccountPublicationSourceDenied();
   if (!Number.isFinite(remaining))
     throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
@@ -411,9 +446,12 @@ export class DEntryAccountBrowserRevoked extends DataAccessError {
   }
 }
 
+class DEntryAccountAuthorityRevoked extends DEntryAccountBrowserRevoked {}
+
 export class DEntryAccountPublicationSourceDenied extends DataAccessError {
   constructor(
     code: 'authorization_denied' | 'not_found' = 'authorization_denied',
+    readonly selection?: { employeeInstanceId: string; threadId?: string },
   ) {
     super(code);
   }
@@ -433,15 +471,17 @@ async function lockBrowserRelease(
       tx,
     );
     if (admin !== (scope.accountKind === 'platform_admin'))
-      throw new DEntryAccountBrowserRevoked();
+      throw new DEntryAccountAuthorityRevoked();
   }
   if (
     !hasDEntryPersonRelease(
       await readDEntryReleasePolicy(tx, true, signal),
       scope,
     )
-  )
+  ) {
+    await requireLiveTenant(tx, scope.personId, scope.organizationId);
     throw new DEntryAccountBrowserRevoked();
+  }
 }
 
 /** Classify a refusal for an already-bound document or peer. This read
@@ -460,20 +500,25 @@ export async function explainDEntryAccountBrowserDenial(
   signal: AbortSignal,
   sql = getDatabase(),
 ): Promise<never> {
+  const portalExpired = () =>
+    identity.portalExpiresAt !== undefined &&
+    Date.now() >= identity.portalExpiresAt;
   const login = await withDEntryAccountReadPublication(
     sql,
     signal,
     async (tx, publication) => {
       const login = await lockBrowser(tx, identity, token);
+      if (performance.now() >= login.confirmedExpiredAt || portalExpired())
+        throw new DataAccessError('authentication_required');
       await lockBrowserRelease(tx, identity, publication.signal);
       return login;
     },
-  );
-  if (
-    performance.now() >= login.confirmedExpiredAt ||
-    (identity.portalExpiresAt !== undefined &&
-      Date.now() >= identity.portalExpiresAt)
-  )
+  ).catch((error: unknown) => {
+    if (error instanceof DEntryAccountAuthorityRevoked) throw error;
+    if (portalExpired()) throw new DataAccessError('authentication_required');
+    throw error;
+  });
+  if (performance.now() >= login.confirmedExpiredAt || portalExpired())
     throw new DataAccessError('authentication_required');
   throw Error('D_ENTRY_ACCOUNT_BROWSER_DENIAL_UNCONFIRMED');
 }
@@ -780,7 +825,9 @@ async function lockSources(
   const { organizationId, workspaceId, personId, sources, owner } = scope;
   if (!sources.length) return;
   const ids = [
-    ...new Set(sources.map((source) => source.employeeInstanceId)),
+    ...new Set(
+      sources.map((source) => source.employeeInstanceId.toLowerCase()),
+    ),
   ].sort();
   const employees = await tx<
     {
@@ -814,9 +861,12 @@ async function lockSources(
     from locked i join assigned a on a.id=i.assignment_id`;
   const current = new Map(employees.map((employee) => [employee.id, employee]));
   for (const source of sources) {
-    const employee = current.get(source.employeeInstanceId);
+    const employee = current.get(source.employeeInstanceId.toLowerCase());
+    if (!employee || (employee.archived && !source.employeeArchived))
+      throw new DEntryAccountPublicationSourceDenied('authorization_denied', {
+        employeeInstanceId: source.employeeInstanceId,
+      });
     if (
-      !employee ||
       employee.archived !== Boolean(source.employeeArchived) ||
       (source.employeeRowVersions !== undefined &&
         (source.employeeRowVersions[0] !== employee.employee_row ||
@@ -838,18 +888,43 @@ async function lockSources(
   )
     return deny();
   const threadIds = [
-    ...new Set(threads.map((source) => source.threadId!)),
+    ...new Set(threads.map((source) => source.threadId!.toLowerCase())),
   ].sort();
+  const roots = threads.filter(
+    (source) => source.nativeSessionId !== undefined,
+  );
+  if (roots.length && !owner) return deny();
+  const a2Ids = [
+    ...new Set(
+      sources
+        .filter((source) => source.a2WriteOpen)
+        .map((source) => source.employeeInstanceId),
+    ),
+  ].sort();
+  // A2 still runs between the thread and native locks for write proofs.
+  const batchedRoots = roots.length > 0 && a2Ids.length === 0;
+  const nativeRows = batchedRoots
+    ? readLockedNativeSources(
+        tx,
+        scope,
+        owner!.vmId,
+        roots,
+        tx`and (select count(*) from bindings)=${threadIds.length}`,
+      )
+    : undefined;
   // A catalog writer may already hold the employee or deployment and be
   // about to update the assignment. Take these locks without waiting while
   // we hold the assignment. The publication budget retries a lock conflict
   // in a fresh transaction. A deployment-only write also orders with enqueue.
-  const rows = await tx<
+  const [locked] = await tx<
     {
       eligible: boolean;
-      id: string | null;
-      employee_instance_id: string | null;
-      archived_at: Date | null;
+      threads: {
+        id: string;
+        employee_instance_id: string | null;
+        archived_at: string | null;
+      }[];
+      native: NativeSourceRow[] | null;
     }[]
   >`
     with catalog as materialized (
@@ -879,26 +954,37 @@ async function lockSources(
         and (${pageHistory} or s.visibility='private') and s.execution_generation='4.0'
       order by s.id for share of s
     )
-    select admission.eligible,bindings.id,bindings.employee_instance_id,bindings.archived_at
-    from admission left join bindings on true`;
-  if (!rows[0]?.eligible) return deny();
-  const bindings = new Map(rows.map((row) => [row.id, row]));
+    ${nativeRows ? tx`, native as materialized (${nativeRows})` : tx``}
+    select admission.eligible,
+      coalesce((select jsonb_agg(to_jsonb(b)) from bindings b), '[]'::jsonb) as threads,
+      ${
+        nativeRows
+          ? tx`coalesce((select jsonb_agg(to_jsonb(n)) from native n), '[]'::jsonb)`
+          : tx`null`
+      } as native
+    from admission`;
+  if (!locked?.eligible)
+    throw new DEntryAccountPublicationSourceDenied(
+      'authorization_denied',
+      ids.length === 1 ? { employeeInstanceId: ids[0]! } : undefined,
+    );
+  const bindings = new Map(locked.threads.map((row) => [row.id, row]));
   for (const source of threads) {
-    const binding = bindings.get(source.threadId!);
+    const binding = bindings.get(source.threadId!.toLowerCase());
+    const archivedAt = binding?.archived_at
+      ? new Date(binding.archived_at).toISOString()
+      : null;
     if (
-      binding?.employee_instance_id !== source.employeeInstanceId ||
-      (binding.archived_at?.toISOString() ?? null) !==
-        (source.threadArchivedAt ?? null)
+      binding?.employee_instance_id !==
+        source.employeeInstanceId.toLowerCase() ||
+      (archivedAt && !source.threadArchivedAt)
     )
-      return deny();
+      throw new DEntryAccountPublicationSourceDenied('authorization_denied', {
+        employeeInstanceId: source.employeeInstanceId,
+        threadId: source.threadId,
+      });
+    if (archivedAt !== (source.threadArchivedAt ?? null)) return deny();
   }
-  const a2Ids = [
-    ...new Set(
-      sources
-        .filter((source) => source.a2WriteOpen)
-        .map((source) => source.employeeInstanceId),
-    ),
-  ].sort();
   if (
     a2Ids.length &&
     (await hasDEntryAccountSourcesA2Freeze(
@@ -908,13 +994,12 @@ async function lockSources(
     ))
   )
     return deny();
-  const roots = threads.filter(
-    (source) => source.nativeSessionId !== undefined,
-  );
-  if (roots.length) {
-    if (!owner) return deny();
-    await lockNativeSources(tx, scope, owner.vmId, roots);
-  }
+  if (roots.length)
+    assertNativeSources(
+      locked.native ??
+        (await readLockedNativeSources(tx, scope, owner!.vmId, roots)),
+      roots,
+    );
   let issue:
     DEntryAccountModelPolicyBusy | DEntryAccountPublicationStale | undefined;
   for (const source of sources) {
@@ -976,31 +1061,41 @@ async function lockSources(
   return issue;
 }
 
-async function lockNativeSources(
+type NativeSourceRow = {
+  thread_id: string;
+  employee_instance_id: string;
+  native_session_id: string;
+  native_workspace_id: string;
+  native_row: string;
+  parent_native_session_id: string | null;
+};
+
+function readLockedNativeSources(
   tx: TransactionSql,
   { organizationId, workspaceId, personId }: DEntryAccountPublication,
   vmId: string,
   roots: DEntryAccountPublicationSource[],
+  afterThreads = tx``,
 ) {
   const children = [
     ...new Set(roots.flatMap((root) => root.directSubagentIds ?? [])),
   ];
-  const native = await tx<
-    {
-      thread_id: string;
-      employee_instance_id: string;
-      native_session_id: string;
-      native_workspace_id: string;
-      native_row: string;
-      parent_native_session_id: string | null;
-    }[]
+  return tx<
+    NativeSourceRow[]
   >`select thread_id,employee_instance_id,native_session_id,native_workspace_id,
       xmin::text as native_row,parent_native_session_id
     from allrice_d_entry_employee_sessions
     where thread_id=any(${roots.map((root) => root.threadId!)}::uuid[]) and vm_id=${vmId}
       and organization_id=${organizationId} and person_id=${personId} and workspace_id=${workspaceId}
       and (parent_native_session_id is null or native_session_id=any(${children}::text[]))
+      ${afterThreads}
     order by thread_id,parent_native_session_id nulls first,native_session_id for share`;
+}
+
+function assertNativeSources(
+  native: NativeSourceRow[],
+  roots: DEntryAccountPublicationSource[],
+) {
   const byThread = new Map(
     native
       .filter(
@@ -1011,10 +1106,12 @@ async function lockNativeSources(
   const byId = new Map(native.map((row) => [row.native_session_id, row]));
   if (
     roots.some((root) => {
-      const row = byThread.get(root.threadId!);
+      const threadId = root.threadId!.toLowerCase();
+      const employeeInstanceId = root.employeeInstanceId.toLowerCase();
+      const row = byThread.get(threadId);
       return (
         row?.native_session_id !== root.nativeSessionId ||
-        row?.employee_instance_id !== root.employeeInstanceId ||
+        row?.employee_instance_id !== employeeInstanceId ||
         (root.nativeRowVersion !== undefined &&
           row?.native_row !== root.nativeRowVersion) ||
         (root.nativeWorkspaceId !== undefined &&
@@ -1023,8 +1120,8 @@ async function lockNativeSources(
           const child = byId.get(id);
           return (
             child?.parent_native_session_id !== root.nativeSessionId ||
-            child?.thread_id !== root.threadId ||
-            child?.employee_instance_id !== root.employeeInstanceId ||
+            child?.thread_id !== threadId ||
+            child?.employee_instance_id !== employeeInstanceId ||
             child?.native_workspace_id !== row.native_workspace_id
           );
         })
@@ -1443,6 +1540,7 @@ export async function publishDEntryAccountOutput(
             )
           : lockSources(tx, scope, pageHistory !== undefined);
       const issue = await pins.catch((error: unknown) => {
+        if (error instanceof DEntryAccountPublicationSourceDenied) throw error;
         if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
         throw error;
       });
@@ -1751,9 +1849,9 @@ export async function publishDEntryAccountOutput(
   } catch (error) {
     // A disconnect can reject BEGIN before its callback returns. Use the
     // facts already established for this frame to decide its close reason.
-    if (confirmedDenial instanceof DEntryAccountBrowserRevoked)
+    if (confirmedDenial instanceof DEntryAccountAuthorityRevoked)
       throw confirmedDenial;
-    if (error instanceof DEntryAccountBrowserRevoked) throw error;
+    if (error instanceof DEntryAccountAuthorityRevoked) throw error;
     if (
       portalExpired() ||
       performance.now() >=

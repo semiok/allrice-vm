@@ -326,10 +326,14 @@ export function createExecutionMethods(
     limit: number,
   ) {
     // Under A3's exact current VM fence, an old VM identifier cannot
-    // write on this account. Retire only work that never reached intake.
+    // write on this account. Record the lack of dispatch for unarmed prompts.
     const retired =
       await tx`update allrice_d_entry_task_queue set state=${queueTransitions.retireReplacedVm.to},
       claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,
+      native_prompt_not_accepted=native_prompt_not_accepted or (
+        source='prompt' and native_operation is null and native_attempt_id is null
+        and not (input ? ${steerAttemptKey})
+        and native_message_id is null and native_receipt_id is null and native_cursor is null),
       updated_at=clock_timestamp()
       where person_id=${host.personId} and organization_id=${host.organizationId}
         and vm_id<>${host.vmId} and source<>'goal'

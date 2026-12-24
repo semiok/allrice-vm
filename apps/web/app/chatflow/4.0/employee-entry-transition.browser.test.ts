@@ -3,15 +3,30 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
+import { renderToString } from 'react-dom/server';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  accountEntrySessionHeader,
+  loginLandingSessionParam,
+} from '@allrice/contracts';
 import type * as Database from '@allrice/database';
 import type {
   Browser,
   chromium as Chromium,
 } from '../../../../worker/node_modules/playwright-core/index.js';
 import { AUTH_AUTHORITY_CHANNEL } from '../../../lib/d-entry/auth-authority-broadcast';
+import { accountNativeDraftPrefix } from '../../../lib/d-entry/account-draft-handoff';
 import { controlAccountWorkbench } from '../../../lib/d-entry/account-workbench-http';
+import {
+  accountWorkbenchLoading,
+  accountWorkspaceStartMarkup,
+} from '../../../lib/d-entry/account-workbench-loading';
+import {
+  workspaceStartHandoffKey,
+  workspaceStartScope,
+} from '../../../lib/d-entry/account-workbench-timing';
 import { appearanceScript } from '../../../lib/theme/theme-script';
+import { loginLandingScript } from '../../../lib/portal/login-landing';
 import { GET as account } from './account/route';
 import EmployeeNativeEntryPage from './employee-entry-page';
 import { EmployeeAccountEntry } from './employee-entry-transition';
@@ -42,7 +57,7 @@ const renderedStates = {
   readonly [string, 'status' | 'alert']
 >;
 
-const { coldContext, coldSelection } = vi.hoisted(() => {
+const { coldContext, coldSelection, entryIdentity } = vi.hoisted(() => {
   const selection = {
     mode: 'draft' as const,
     workspaceId: '11111111-1111-4111-8111-111111111111',
@@ -50,6 +65,7 @@ const { coldContext, coldSelection } = vi.hoisted(() => {
   };
   return {
     coldSelection: selection,
+    entryIdentity: { denied: false },
     coldContext: {
       actor: { type: 'user', id: '44444444-4444-4444-8444-444444444444' },
       organizationId: '55555555-5555-4555-8555-555555555555',
@@ -62,15 +78,24 @@ vi.mock('next/headers', () => ({
   headers: async () => new Headers(),
   cookies: async () => ({ get: () => ({ value: 'fixture-login' }) }),
 }));
-vi.mock('../../../lib/identity/session', async (original) => ({
-  ...(await original<object>()),
-  getRequestContext: async () => coldContext,
-  requireRequestContext: async () => coldContext,
-}));
+vi.mock('../../../lib/identity/session', async (original) => {
+  const { IdentityError } = await import('@allrice/database');
+  async function current() {
+    if (entryIdentity.denied)
+      throw new IdentityError('tenant_context_invalid', coldContext.sessionId);
+    return coldContext;
+  }
+  return {
+    ...(await original<object>()),
+    getRequestContext: current,
+    requireRequestContext: current,
+  };
+});
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
   requireDEntryAccountStartupIdentity: async () => undefined,
   hasDEntryAccountHttpPublication: () => true,
+  findExistingDEntryAccountThread: async () => null,
 }));
 vi.mock('../../../lib/d-entry/entry-threads', async (original) => ({
   ...(await original<object>()),
@@ -131,7 +156,9 @@ suite('4.1 single-document workbench entry', () => {
           } else if (path === '/onboarding') {
             createRoot(root).render(<EmployeeEntryTransition><EmployeeAccountInitialSetup organizationId="org" workspaceId="11111111-1111-4111-8111-111111111111" sessionId="login" startupAssets={[]} /></EmployeeEntryTransition>);
           } else if (window.resolveEntry) {
-            createRoot(root).render(<EmployeeAccountEntry initiallyFailed={window.initiallyFailed} />);
+            const view = <EmployeeAccountEntry initiallyFailed={window.initiallyFailed} />;
+            if (window.hydrateResolvedEntry) hydrateRoot(root, view);
+            else createRoot(root).render(view);
           } else if (path === '/empty') {
             createRoot(root).render(<EmployeeFirstStart organizationId="org" workspaceId="workspace" viewerId="viewer" />);
           } else if (path === '/portal' || path === '/creating' || path === '/failed') {
@@ -177,19 +204,51 @@ suite('4.1 single-document workbench entry', () => {
     ['entry', 401],
     ['entry', 403],
     ['entry', 404],
+    ['entry-no-storage', 403],
+    ['entry-without-login-proof', 403],
+    ['ssr-account-withdrawn', 403],
+    ['ssr-organization-withdrawn', 403],
     ['prepare', 401],
     ['prepare', 403],
     ['prepare', 404],
-    ['logout', 200],
+    ['prepare-replaced-login', 401],
+    ['logout-broadcast', 200],
+    ['explicit-logout', 200],
   ] as const)(
-    'purges draft handoff files at the transition on %s %i',
+    'keeps local drafts unless the original login is retired on %s %i',
     async (phase, status) => {
       const page = await browser.newPage();
-      const origin = 'http://entry-draft.test';
-      const entryUrl = origin + '/';
+      const origin = 'https://entry-draft.test';
+      const blockedStorage = phase === 'entry-no-storage';
+      const unknownLogin = phase === 'entry-without-login-proof';
+      const accountWithdrawn = phase === 'ssr-account-withdrawn';
+      const organizationWithdrawn = phase === 'ssr-organization-withdrawn';
+      const ssrWithdrawn = accountWithdrawn || organizationWithdrawn;
+      const entryUrl =
+        origin +
+        (ssrWithdrawn ? '/' : '/?' + new URLSearchParams(coldSelection));
+      const currentThread = crypto.randomUUID();
+      const explicitLogout = phase === 'explicit-logout';
+      const broadcast = phase === 'logout-broadcast';
+      const replaced =
+        phase === 'prepare-replaced-login' || broadcast || explicitLogout;
+      const clearsLogin = status === 401 || broadcast || explicitLogout;
+      const otherLogin =
+        replaced || blockedStorage || unknownLogin
+          ? crypto.randomUUID()
+          : coldContext.sessionId;
+      const otherWorkspace =
+        organizationWithdrawn || (phase === 'prepare' && status === 403)
+          ? crypto.randomUUID()
+          : coldSelection.workspaceId;
+      const otherOrganization = organizationWithdrawn
+        ? crypto.randomUUID()
+        : coldContext.organizationId;
+      let entryPosts = 0;
       let returned = false;
       try {
-        await page.route(origin + '/**', (route) => {
+        if (ssrWithdrawn) entryIdentity.denied = true;
+        await page.route(origin + '/**', async (route) => {
           const url = new URL(route.request().url());
           if (url.pathname === '/entry.js')
             return route.fulfill({
@@ -197,7 +256,32 @@ suite('4.1 single-document workbench entry', () => {
               contentType: 'text/javascript',
             });
           if (url.pathname.endsWith('/account/entry')) {
-            if (phase === 'entry') return route.fulfill({ status });
+            if (ssrWithdrawn) {
+              expect(route.request().method()).toBe('POST');
+              entryPosts++;
+              const reply = await controlAccountWorkbench(
+                new Request(url, { method: 'POST', headers: { origin } }),
+                'entry',
+              );
+              expect(reply.status).toBe(403);
+              expect(reply.headers.get(accountEntrySessionHeader)).toBe(
+                coldContext.sessionId,
+              );
+              expect(reply.headers.has('x-allrice-entry-draft-scope')).toBe(
+                false,
+              );
+              return route.fulfill({
+                status: reply.status,
+                headers: Object.fromEntries(reply.headers),
+                body: await reply.text(),
+              });
+            }
+            if (unknownLogin) return route.fulfill({ status });
+            if (phase === 'entry' || blockedStorage)
+              return route.fulfill({
+                status,
+                headers: { [accountEntrySessionHeader]: coldContext.sessionId },
+              });
             return route.fulfill({
               json: {
                 kind: 'opening',
@@ -209,22 +293,77 @@ suite('4.1 single-document workbench entry', () => {
             });
           }
           if (url.pathname.endsWith('/account/prepare'))
-            return phase === 'logout'
+            return broadcast
               ? route.fulfill({ json: { state: 'preparing' } })
-              : route.fulfill({ status });
+              : explicitLogout
+                ? route.fulfill({ json: { state: 'failed' } })
+                : route.fulfill({ status });
+          if (url.pathname === '/api/v1/auth/logout')
+            return route.fulfill({ status: 204 });
           const open = url.pathname === '/' && !returned;
           returned ||= open;
+          if (open && ssrWithdrawn) {
+            const entry = await EmployeeNativeEntryPage({
+              searchParams: Promise.resolve({}),
+            });
+            expect(entry.type).toBe(EmployeeAccountEntry);
+            expect(entry.props).toEqual({});
+            const html = renderToString(entry);
+            expect(html).not.toContain(coldContext.sessionId);
+            expect(html).not.toContain(coldContext.organizationId);
+            return route.fulfill({
+              contentType: 'text/html; charset=utf-8',
+              body: `<style>${entryStyles}</style><div id="root">${html}</div><script>window.resolveEntry=true;window.hydrateResolvedEntry=true</script><script type="module" src="/entry.js"></script>`,
+            });
+          }
           return route.fulfill({
             contentType: 'text/html; charset=utf-8',
             body: open
-              ? '<div id="root"></div><script>window.resolveEntry = true</script><script type="module" src="/entry.js"></script>'
+              ? `<style>${entryStyles}</style><div id="root"></div><script>window.resolveEntry = true</script><script type="module" src="/entry.js"></script>`
               : '<h1>已离开中转页</h1>',
           });
         });
         await page.goto(origin + '/seed');
-        const marker = 'allrice:account-draft-handoff:v1';
+        const marker = 'allrice:account-draft-handoff:v2';
+        const current = crypto.randomUUID();
+        const other = crypto.randomUUID();
+        const otherThread = crypto.randomUUID();
+        const otherEmployee =
+          blockedStorage || unknownLogin
+            ? coldSelection.employeeInstanceId
+            : crypto.randomUUID();
+        const currentKey = [
+          marker,
+          coldContext.sessionId,
+          coldSelection.workspaceId,
+          coldSelection.employeeInstanceId,
+          currentThread,
+          current,
+        ].join(':');
+        const otherKey = [
+          marker,
+          otherLogin,
+          otherWorkspace,
+          otherEmployee,
+          otherThread,
+          other,
+        ].join(':');
         await page.evaluate(
-          async ({ marker, withPointer }) => {
+          async ({
+            marker,
+            current,
+            currentKey,
+            other,
+            otherKey,
+            otherLogin,
+            otherWorkspace,
+            otherOrganization,
+            currentThread,
+            otherThread,
+            otherEmployee,
+            selection,
+            login,
+          }) => {
             const db = await new Promise<IDBDatabase>((resolve, reject) => {
               const request = indexedDB.open('allrice-account-new', 1);
               request.onupgradeneeded = () =>
@@ -237,13 +376,30 @@ suite('4.1 single-document workbench entry', () => {
                 const tx = db.transaction('intents', 'readwrite');
                 const store = tx.objectStore('intents');
                 store.put(
-                  { files: [new File(['old bytes'], 'private.txt')] },
-                  marker + ':current',
+                  {
+                    organizationId: login.organizationId,
+                    files: [new File(['old bytes'], 'private.txt')],
+                  },
+                  currentKey,
                 );
                 store.put(
-                  { files: [new File(['orphan bytes'], 'orphan.txt')] },
-                  marker + ':orphan',
+                  {
+                    organizationId: otherOrganization,
+                    files: [new File(['other employee bytes'], 'other.txt')],
+                  },
+                  otherKey,
                 );
+                for (const key of [
+                  marker + ':' + login.sessionId,
+                  'allrice:account-draft-handoff:v1',
+                ])
+                  store.put(
+                    {
+                      organizationId: login.organizationId,
+                      files: [new File(['orphaned bytes'], 'orphan.txt')],
+                    },
+                    key + ':orphan',
+                  );
                 store.put(
                   { requestId: 'receipt' },
                   'allrice:account-new:unrelated',
@@ -251,32 +407,114 @@ suite('4.1 single-document workbench entry', () => {
                 tx.oncomplete = () => resolve();
                 tx.onabort = () => reject(tx.error);
               });
-              if (withPointer)
-                sessionStorage.setItem(marker, '{"id":"current"}');
+              const scope = {
+                workspaceId: selection.workspaceId,
+                employeeInstanceId: selection.employeeInstanceId,
+                loginSessionId: login.sessionId,
+                organizationId: login.organizationId,
+                personId: login.actor.id,
+                unpublished: true,
+              };
+              sessionStorage.setItem(
+                marker,
+                JSON.stringify([
+                  {
+                    ...scope,
+                    id: current,
+                    threadId: currentThread,
+                    nativeSessionId: 'current',
+                  },
+                  {
+                    ...scope,
+                    id: other,
+                    loginSessionId: otherLogin,
+                    workspaceId: otherWorkspace,
+                    organizationId: otherOrganization,
+                    threadId: otherThread,
+                    nativeSessionId: 'other',
+                    employeeInstanceId: otherEmployee,
+                  },
+                ]),
+              );
             } finally {
               db.close();
             }
           },
-          { marker, withPointer: phase !== 'logout' },
+          {
+            marker,
+            current,
+            currentKey,
+            other,
+            otherKey,
+            otherLogin,
+            otherWorkspace,
+            otherOrganization,
+            currentThread,
+            otherThread,
+            otherEmployee,
+            selection: coldSelection,
+            login: coldContext,
+          },
         );
-        if (phase === 'logout') {
+        if (broadcast) {
           const preparing = page.waitForRequest((request) =>
             request.url().endsWith('/account/prepare'),
           );
           await page.goto(entryUrl);
           await preparing;
           const reload = page.waitForNavigation();
-          await page.evaluate((channelName) => {
-            const channel = new BroadcastChannel(channelName);
-            channel.postMessage({
-              epoch: 'new-login-epoch',
-              kind: 'logout',
-              sourceId: 'sibling',
-            });
-            channel.close();
-          }, AUTH_AUTHORITY_CHANNEL);
+          await page.evaluate(
+            ({ channelName, revokedLoginSessionId }) => {
+              const bound = IDBKeyRange.bound;
+              IDBKeyRange.bound = () => {
+                IDBKeyRange.bound = bound;
+                throw new DOMException(
+                  'Storage is temporarily unavailable',
+                  'UnknownError',
+                );
+              };
+              const channel = new BroadcastChannel(channelName);
+              channel.postMessage({
+                epoch: 'new-login-epoch',
+                kind: 'logout',
+                sourceId: 'sibling',
+                revoked: revokedLoginSessionId,
+              });
+              channel.close();
+            },
+            {
+              channelName: AUTH_AUTHORITY_CHANNEL,
+              revokedLoginSessionId: coldContext.sessionId,
+            },
+          );
+          const blocked = page.getByRole('alert').filter({
+            hasText: '暂时无法清理本地会话草稿，请重试。',
+          });
+          await blocked.waitFor();
+          expect(page.url()).toBe(entryUrl);
+          await blocked
+            .getByRole('button', { name: '重试', exact: true })
+            .click();
           await reload;
+        } else if (explicitLogout) {
+          await page.goto(entryUrl);
+          await page
+            .getByRole('button', { name: '退出登录', exact: true })
+            .click();
+          await page.waitForURL(origin + '/login?**');
         } else {
+          if (blockedStorage)
+            await page.addInitScript(() => {
+              Object.defineProperty(window, 'sessionStorage', {
+                configurable: true,
+                get() {
+                  throw new DOMException(
+                    'Storage is disabled',
+                    'SecurityError',
+                  );
+                },
+              });
+            });
           await page.goto(entryUrl);
           if (status === 401) await page.waitForURL(origin + '/login?**');
           else if (phase === 'prepare')
@@ -288,31 +526,58 @@ suite('4.1 single-document workbench entry', () => {
               .locator('[data-employee-entry-status="denied"]')
               .waitFor();
         }
-        const remaining = await page.evaluate(async (key) => {
-          const db = await new Promise<IDBDatabase>((resolve, reject) => {
-            const request = indexedDB.open('allrice-account-new', 1);
-            request.onsuccess = () => resolve(request.result);
-            request.onerror = () => reject(request.error);
-          });
-          try {
-            const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
-              const request = db
-                .transaction('intents')
-                .objectStore('intents')
-                .getAllKeys();
+        const remaining = await page.evaluate(
+          async ({ key, blockedStorage }) => {
+            const db = await new Promise<IDBDatabase>((resolve, reject) => {
+              const request = indexedDB.open('allrice-account-new', 1);
               request.onsuccess = () => resolve(request.result);
               request.onerror = () => reject(request.error);
             });
-            return { pointer: sessionStorage.getItem(key), keys };
-          } finally {
-            db.close();
-          }
-        }, marker);
-        expect(remaining).toEqual({
-          pointer: null,
-          keys: ['allrice:account-new:unrelated'],
-        });
+            try {
+              const keys = await new Promise<IDBValidKey[]>(
+                (resolve, reject) => {
+                  const request = db
+                    .transaction('intents')
+                    .objectStore('intents')
+                    .getAllKeys();
+                  request.onsuccess = () => resolve(request.result);
+                  request.onerror = () => reject(request.error);
+                },
+              );
+              const pointers = blockedStorage
+                ? []
+                : (JSON.parse(sessionStorage.getItem(key) ?? '[]') as {
+                    id: string;
+                  }[]);
+              return { pointers: pointers.map(({ id }) => id), keys };
+            } finally {
+              db.close();
+            }
+          },
+          { key: marker, blockedStorage },
+        );
+        if (ssrWithdrawn) expect(entryPosts).toBe(1);
+        const preserveSibling = !clearsLogin || replaced;
+        expect(remaining.pointers).toEqual(
+          blockedStorage
+            ? []
+            : [
+                ...(!clearsLogin ? [current] : []),
+                ...(preserveSibling ? [other] : []),
+              ],
+        );
+        expect(remaining.keys.toSorted()).toEqual(
+          [
+            ...(!clearsLogin
+              ? [currentKey, marker + ':' + coldContext.sessionId + ':orphan']
+              : []),
+            ...(preserveSibling ? [otherKey] : []),
+            'allrice:account-draft-handoff:v1:orphan',
+            'allrice:account-new:unrelated',
+          ].toSorted(),
+        );
       } finally {
+        entryIdentity.denied = false;
         await page.close();
       }
     },
@@ -1032,6 +1297,118 @@ suite('4.1 single-document workbench entry', () => {
     15_000,
   );
 
+  it('consumes the login landing marker and binds denied logout despite a sibling login', async () => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5_000);
+    const origin = 'http://entry.test';
+    const sent: (string | undefined)[] = [];
+    const logoutCalls: (string | undefined)[] = [];
+    const old = coldContext.sessionId;
+    const current = crypto.randomUUID();
+    const oldDraft = accountNativeDraftPrefix + old + '/scope';
+    const currentDraft = accountNativeDraftPrefix + current + '/scope';
+    try {
+      await page
+        .context()
+        .addCookies([
+          { name: 'allrice_session', value: old, url: origin, httpOnly: true },
+        ]);
+      await page.route(origin + '/**', async (route) => {
+        const request = route.request();
+        switch (new URL(request.url()).pathname) {
+          case '/entry.js':
+            return route.fulfill({
+              contentType: 'text/javascript',
+              body: entryScript,
+            });
+          case '/api/v1/d-entry/account/entry':
+            sent.push(request.headers()['x-allrice-expected-session-id']);
+            return route.fulfill({ status: 403 });
+          case '/api/v1/auth/session':
+            return route.fulfill({
+              status: 403,
+              headers: { [accountEntrySessionHeader]: old },
+            });
+          case '/api/v1/auth/logout': {
+            expect(request.method()).toBe('POST');
+            const bound = request.headers()['x-allrice-expected-session-id'];
+            logoutCalls.push(bound);
+            // A sibling login sets the replacement cookie while the verified
+            // logout response is still in transit.
+            await page.context().addCookies([
+              {
+                name: 'allrice_session',
+                value: current,
+                url: origin,
+                httpOnly: true,
+              },
+            ]);
+            return route.fulfill({
+              status: 204,
+              headers:
+                bound === old
+                  ? { 'x-allrice-revoked-session-id': old }
+                  : { 'set-cookie': 'allrice_session=; Max-Age=0; Path=/' },
+            });
+          }
+          case '/login':
+            return route.fulfill({
+              contentType: 'text/html',
+              body: '<h1>登录</h1>',
+            });
+          default:
+            return route.fulfill({
+              contentType: 'text/html',
+              body: `<script>${loginLandingScript}</script><div id="root"></div><script>window.resolveEntry=true</script><script type="module" src="/entry.js"></script>`,
+            });
+        }
+      });
+      await page.goto(
+        origin +
+          '/?' +
+          new URLSearchParams({ [loginLandingSessionParam]: old }),
+      );
+      const logout = page.getByRole('button', {
+        name: '退出登录',
+        exact: true,
+      });
+      await logout.waitFor();
+      expect(page.url()).toBe(origin + '/');
+      expect(
+        await page.evaluate(
+          (key) => history.state?.[key],
+          loginLandingSessionParam,
+        ),
+      ).toBeUndefined();
+      await page.evaluate(
+        ([first, second]) => {
+          sessionStorage.setItem(first, 'old draft');
+          sessionStorage.setItem(second, 'new draft');
+        },
+        [oldDraft, currentDraft] as const,
+      );
+      await page.reload();
+      await logout.click();
+      await page.waitForURL((url) => url.pathname === '/login');
+      expect(sent).toEqual([old, undefined]);
+      expect(logoutCalls).toEqual([old]);
+      expect(await page.context().cookies(origin)).toContainEqual(
+        expect.objectContaining({ name: 'allrice_session', value: current }),
+      );
+      expect(
+        await page.evaluate(
+          ([first, second]) => [
+            sessionStorage.getItem(first),
+            sessionStorage.getItem(second),
+          ],
+          [oldDraft, currentDraft] as const,
+        ),
+      ).toEqual([null, 'new draft']);
+    } finally {
+      await page.close();
+    }
+  }, 15_000);
+
   it.each(['opening', 'initial-setup'] as const)(
     'can retry or revoke the current login after VM preparation fails for %s',
     async (kind) => {
@@ -1310,7 +1687,15 @@ suite('4.1 single-document workbench entry', () => {
             expect(url.pathname + url.search).toBe(target);
             expect(ready).toBe(true);
             outgoing.setHeader('content-type', 'text/html; charset=utf-8');
-            return outgoing.end('<!doctype html><h1>员工工作台</h1>');
+            return outgoing.end(
+              '<!doctype html>' +
+                accountWorkbenchLoading.styles +
+                accountWorkspaceStartMarkup(
+                  workspaceStartScope(coldContext.sessionId, coldSelection),
+                ) +
+                '<main id="app"></main>' +
+                accountWorkbenchLoading.overlayFor(true),
+            );
           }
           if (url.pathname === '/') {
             expect(url.search).toBe('');
@@ -1372,12 +1757,33 @@ suite('4.1 single-document workbench entry', () => {
         origin = `http://127.0.0.1:${address.port}`;
         await page.goto(origin + '/chatflow/4.0/account');
         expect(bareRedirect).toBe('/');
-        await page.getByRole('heading', { name: '正在加载工作台' }).waitFor();
+        await page.getByRole('heading', { name: '正在启动工作空间' }).waitFor();
         await expect.poll(() => prepareCalls).toBeGreaterThan(0);
         expect(page.url()).toBe(origin + '/');
         ready = true;
-        await page.getByRole('heading', { name: '员工工作台' }).waitFor();
-        expect(page.url()).toBe(origin + target);
+        await page.waitForURL(origin + target);
+        await page
+          .locator('#allrice-workbench-loading')
+          .getByRole('heading', { name: '正在启动工作空间' })
+          .waitFor();
+        const resumed = await page.evaluate(
+          (key) => ({
+            delay: document.documentElement.style.getPropertyValue(
+              '--ar-workspace-start-delay',
+            ),
+            initialDocument:
+              Number(
+                document.documentElement.dataset.allriceWorkspaceStartedAt,
+              ) < performance.timeOrigin,
+            pendingMarker: sessionStorage.getItem(key),
+          }),
+          workspaceStartHandoffKey,
+        );
+        expect(resumed).toEqual({
+          delay: '0ms',
+          initialDocument: true,
+          pendingMarker: null,
+        });
         expect(await page.getByRole('alert').count()).toBe(0);
       } finally {
         await page.close();

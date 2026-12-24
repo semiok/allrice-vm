@@ -29,6 +29,8 @@ import { SidebarSettingsTrigger } from './sidebar-settings-trigger';
 import { MonthlyQuota } from './monthly-quota';
 import { StorageUsage } from './storage-usage';
 import { AccountPasswordSettings } from './account-password-settings';
+import { clearLoginOnLogout } from '../../lib/d-entry/account-draft-handoff';
+import { finishAccountDraftCleanup } from '../../../../packages/dsh-web-composition/src/employee-draft-cleanup';
 import { ComputerSettings } from './computer-settings';
 import { BridgeSettings } from './bridge-dialog';
 import type { useBridge } from './use-bridge';
@@ -467,6 +469,7 @@ export function SidebarSettings({
         credentials: 'same-origin',
       });
       if (!response.ok) throw new Error('logout_failed');
+      await finishAccountDraftCleanup(() => clearLoginOnLogout(response));
       window.location.replace('/login');
     } catch {
       setLogoutError('退出登录失败，请重试。');

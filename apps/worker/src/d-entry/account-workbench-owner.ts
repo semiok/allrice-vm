@@ -5,6 +5,7 @@ import {
   sameDEntryAccountHost,
   DEntryAccountWorkbenchRootSchema,
   DEntryPageRpcRequestSchema,
+  type AccountNativeDraftCatalog,
   type DEntryAccountBootstrap,
   type DEntryAccountDirectory,
   type DEntryAccountWorkbenchRoot,
@@ -99,6 +100,7 @@ type NativeCarrier = Pick<
       selection: DEntryAccountWorkbenchRoot,
       directoryRevision?: number,
       activeDraftThreadId?: string,
+      admittedDirectory?: DEntryAccountDirectory,
     ): void;
     publishedDirectoryRootIds?(): string[];
     didPublishDirectory?(
@@ -1274,8 +1276,19 @@ export function createStageAAccountWorkbenchOwner(input: {
           };
           // The native root authority rechecks the login, employee preset,
           // cutover and exact Host in SQL before creating or pinning the root.
+          const sessions = checked.sessions;
+          let nativeDraft: AccountNativeDraftCatalog | undefined;
           const stored = await createEmployeeSessionAuthority(
-            checked.sessions,
+            draft && operationId
+              ? {
+                  ...sessions,
+                  async create(args) {
+                    const created = await sessions.create(args);
+                    nativeDraft = created.nativeDraft;
+                    return created;
+                  },
+                }
+              : sessions,
             checked.host,
             true,
           ).open(
@@ -1298,6 +1311,7 @@ export function createStageAAccountWorkbenchOwner(input: {
               ...address,
               nativeSessionId: stored.nativeSessionId,
             }),
+            nativeDraft,
             enrollment: {
               employee,
               nativeWorkspaceId,
@@ -1316,6 +1330,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         return {
           chosen,
           root,
+          nativeDraft: undefined,
           ...(checked?.revoked && {
             enrollment: {
               employee,
@@ -1330,6 +1345,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         mark = publishedRevision,
         retainThreadId?: string,
         draftThreadId?: string,
+        admittedDirectory?: DEntryAccountDirectory,
       ) {
         if (prepared.chosen.threadId !== activeSelection.threadId)
           creationSourceThread = retainThreadId;
@@ -1337,7 +1353,14 @@ export function createStageAAccountWorkbenchOwner(input: {
         activeRoot = prepared.root;
         activeDraftThreadId = draftThreadId;
         if (prepared.enrollment) enrollment = prepared.enrollment;
-        if (draftThreadId)
+        if (admittedDirectory)
+          carrier.setSelection?.(
+            prepared.root,
+            mark,
+            draftThreadId,
+            admittedDirectory,
+          );
+        else if (draftThreadId)
           carrier.setSelection?.(prepared.root, mark, draftThreadId);
         else carrier.setSelection?.(prepared.root, mark);
       }
@@ -1532,12 +1555,15 @@ export function createStageAAccountWorkbenchOwner(input: {
             // Reserve before reading so a newer directory publication wins.
             using reserved = reserveDirectoryRevision();
             const { mark } = reserved;
-            // Keep the source of a creation in first-page refreshes. The
+            // Keep the source of a new conversation in first-page refreshes. The
             // browser can still be handing off the previous native view.
             const retainThreadId =
               prepared.chosen.threadId === activeSelection.threadId
                 ? creationSourceThread
-                : operationId
+                : draft ||
+                    (operationId &&
+                      (!activeDraftThreadId ||
+                        publishedThreadIds.has(activeDraftThreadId)))
                   ? activeSelection.threadId
                   : undefined;
             const read = (
@@ -1582,11 +1608,20 @@ export function createStageAAccountWorkbenchOwner(input: {
             const receipt = {
               threadId: prepared.chosen.threadId,
               directory: { revision: mark, ...snapshot },
+              ...(prepared.nativeDraft && {
+                nativeDraft: prepared.nativeDraft,
+              }),
             };
             const commit = () => {
               signal.throwIfAborted();
               if (retiring || order !== selectionOrder) throw denied();
-              selectPrepared(prepared, mark, retainThreadId, draftThreadId);
+              selectPrepared(
+                prepared,
+                mark,
+                retainThreadId,
+                draftThreadId,
+                draft && operationId ? receipt.directory : undefined,
+              );
             };
             if (publish) await publish(receipt, commit);
             else commit();

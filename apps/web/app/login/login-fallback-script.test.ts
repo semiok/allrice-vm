@@ -1,13 +1,28 @@
 import vm from 'node:vm';
 import { gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
+import { accountDraftStorageLayout } from '../../lib/d-entry/account-draft-handoff';
+import { loginLandingSessionParam } from '@allrice/contracts';
 import { loginDestination } from '../../lib/portal/login-destination';
-import { loginFailure, loginUnavailable } from './login-failure';
+import { portalNavigationPatterns } from '../../lib/portal/navigation-query';
+import {
+  loginFailure,
+  loginFallbackCopy,
+  loginUnavailable,
+} from './login-failure';
 import {
   LOGIN_FALLBACK_TIMEOUT_MS,
   buildLoginFallbackScript,
   type LoginFallbackOptions,
 } from './login-fallback-script';
+
+const fixtureSessionId = '22897e57-b840-4bcc-b612-1563eb0f5ad0';
+
+function boundDestination(path: string, origin: string) {
+  const url = new URL(path, origin);
+  url.searchParams.set(loginLandingSessionParam, fixtureSessionId);
+  return url.href;
+}
 
 interface MockElement {
   attributes: Map<string, string>;
@@ -67,6 +82,7 @@ async function runFallbackSubmit(params: {
   password: string;
   fetchImpl: (url: string, init?: RequestInit) => Promise<unknown>;
   assignThrows?: boolean;
+  failDraftCleanup?: boolean;
 }) {
   const submitBtn = createMockElement();
   submitBtn.disabled = true;
@@ -100,6 +116,17 @@ async function runFallbackSubmit(params: {
       return selectors[sel] ?? null;
     },
   });
+  form.setAttribute(
+    'data-lf-copy',
+    loginFallbackCopy(
+      params.options?.entry ?? {
+        employeeHost: 'allrice.bplabs.xyz',
+        adminHost: 'allrice-admin.bplabs.xyz',
+      },
+    ),
+  );
+  form.setAttribute('data-lf-nav', portalNavigationPatterns);
+  form.setAttribute('data-lf-storage', accountDraftStorageLayout);
 
   const parsedUrl = new URL(params.pageUrl);
   const assigned: string[] = [];
@@ -115,6 +142,14 @@ async function runFallbackSubmit(params: {
   }
 
   const sandboxWindow = {
+    localStorage: new Map<string, string>(),
+    ...(params.failDraftCleanup && {
+      indexedDB: {
+        open() {
+          throw Error('Attachment cleanup is blocked');
+        },
+      },
+    }),
     addEventListener(name: string, fn: (ev: unknown) => void) {
       const list = winListeners.get(name) ?? [];
       list.push(fn);
@@ -134,6 +169,10 @@ async function runFallbackSubmit(params: {
       timers.length = 0;
     },
   };
+  Object.assign(sandboxWindow.localStorage, {
+    setItem: (key: string, value: string) =>
+      sandboxWindow.localStorage.set(key, value),
+  });
 
   const script = buildLoginFallbackScript(params.options);
   vm.runInNewContext(script, {
@@ -158,8 +197,21 @@ async function runFallbackSubmit(params: {
     },
     URL,
     URLSearchParams,
+    AbortController,
     FormData: MockFormData,
-    fetch: params.fetchImpl,
+    async fetch(url: string, init?: RequestInit) {
+      const response = (await params.fetchImpl(url, init)) as Response;
+      return {
+        ok: response.ok,
+        status: response.status,
+        async json() {
+          const value = await response.json();
+          return response.ok
+            ? { ...value, sessionId: fixtureSessionId }
+            : value;
+        },
+      };
+    },
     clearTimeout: sandboxWindow.clearTimeout,
     performance: { getEntriesByType: () => [] },
   });
@@ -168,14 +220,35 @@ async function runFallbackSubmit(params: {
   timers.shift()?.();
   form.emit('submit', { preventDefault() {} });
   // Drain microtask queue for fetch().then().catch() chain.
-  for (let i = 0; i < 10; i += 1) {
-    await Promise.resolve();
-  }
+  await new Promise<void>((resolve) => setImmediate(resolve));
 
-  return { assigned, errEl, submitBtn, label, statusEl, msgEl };
+  return {
+    assigned,
+    errEl,
+    submitBtn,
+    label,
+    statusEl,
+    msgEl,
+    storage: sandboxWindow.localStorage,
+  };
 }
 
 describe('buildLoginFallbackScript', () => {
+  it('retains the login-scoped cleanup marker when cleanup fails', async () => {
+    const revoked = '8ef6c754-7ecf-4002-86ea-0621c081b695';
+    const { assigned, storage } = await runFallbackSubmit({
+      pageUrl: 'https://example.test/login',
+      username: 'test-user',
+      password: 'fixture-password',
+      failDraftCleanup: true,
+      fetchImpl: async () => Response.json({ homePath: '/', revoked }),
+    });
+    expect(assigned).toEqual([]);
+    expect(
+      JSON.parse(storage.get('allrice:auth-authority:' + revoked)!),
+    ).toMatchObject({ kind: 'login', revoked });
+  });
+
   it('emits valid zero-dependency browser JS within the lightweight inline budget', () => {
     const script = buildLoginFallbackScript();
     expect(() => new Function(script)).not.toThrow();
@@ -247,7 +320,7 @@ describe('buildLoginFallbackScript', () => {
           }),
         });
         expect(result.assigned, `employee=${employee} next=${next}`).toEqual([
-          expected,
+          boundDestination(expected, origin),
         ]);
       }
     }
@@ -256,7 +329,7 @@ describe('buildLoginFallbackScript', () => {
     for (const [homePath, destination] of [
       ['/', deepLink],
       ['/runtime-console', '/runtime-console'],
-    ]) {
+    ] as const) {
       const result = await runFallbackSubmit({
         options: {
           entry: {
@@ -274,7 +347,9 @@ describe('buildLoginFallbackScript', () => {
           json: async () => ({ homePath }),
         }),
       });
-      expect(result.assigned).toEqual([destination]);
+      expect(result.assigned).toEqual([
+        boundDestination(destination, 'http://localhost'),
+      ]);
     }
 
     // Defense-in-depth: tampered server homePath cannot redirect off-origin.
@@ -288,7 +363,7 @@ describe('buildLoginFallbackScript', () => {
         json: async () => ({ homePath: 'https://evil.test/phish' }),
       }),
     });
-    expect(tampered.assigned).toEqual(['/']);
+    expect(tampered.assigned).toEqual([boundDestination('/', origin)]);
   });
 
   it('matches loginFailure 1:1, preserves bootstrap username payload, and unlocks if navigation throws', async () => {
@@ -348,7 +423,9 @@ describe('buildLoginFallbackScript', () => {
       username: 'admin@corp.test',
       password: 'synthetic-password',
     });
-    expect(bootstrapResult.assigned).toEqual(['/runtime-console']);
+    expect(bootstrapResult.assigned).toEqual([
+      boundDestination('/runtime-console', 'https://allrice-admin.bplabs.xyz'),
+    ]);
 
     // If location.assign throws after 200 JSON, fallback catches and unlocks submit cleanly.
     const throwResult = await runFallbackSubmit({

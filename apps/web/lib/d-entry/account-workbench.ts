@@ -78,7 +78,50 @@ export function findAccountWorkbenchRoot(
   return root;
 }
 export class AccountThreadDataUnavailable extends Error {
+  readonly code = 'account/saved-thread-unavailable';
+
   constructor(readonly threadId: string) {
     super('The saved conversation data is unavailable');
   }
+}
+
+export function isAccountThreadDataUnavailable(
+  error: unknown,
+): error is AccountThreadDataUnavailable {
+  return (
+    !!error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    error.code === 'account/saved-thread-unavailable' &&
+    'threadId' in error &&
+    typeof error.threadId === 'string'
+  );
+}
+
+export class AccountPreviousDraftPending extends Error {
+  readonly code = 'account/previous-draft-pending';
+
+  constructor(
+    message: string,
+    readonly withdraw?: (signal: AbortSignal) => Promise<void>,
+    readonly abandonUnconfirmed = false,
+  ) {
+    super(message);
+  }
+}
+
+export function isAccountPreviousDraftPending(
+  error: unknown,
+): error is AccountPreviousDraftPending {
+  return (
+    !!error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    error.code === 'account/previous-draft-pending' &&
+    'message' in error &&
+    typeof error.message === 'string' &&
+    (!('withdraw' in error) ||
+      error.withdraw === undefined ||
+      typeof error.withdraw === 'function')
+  );
 }

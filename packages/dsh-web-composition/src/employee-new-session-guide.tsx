@@ -8,7 +8,7 @@ import {
   type DEntrySelectionInput,
 } from '@allrice/contracts';
 import { subagentPlugin } from '@allrice/contracts/employee-application-plugin';
-import { BackButton, Button, StatusNotice } from '@allrice/ui/workbench';
+import { BackButton, Button } from '@allrice/ui/workbench';
 import { noteAccountGuidePreparation } from '../../../apps/web/lib/d-entry/account-workbench-timing';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
@@ -39,7 +39,6 @@ import {
   canUseGuidePlugin,
   canShowNewSessionGuide,
   createGuideCatalogCache,
-  draftGuideCatalogState,
   newSessionGuidePages,
   watchGuideBrandMedia,
   watchGuidePluginInstallation,
@@ -137,13 +136,6 @@ type GuideSources = Omit<NewSessionGuideSources, 'watchIndustry'> & {
     signal: AbortSignal,
   ): { key: string; signal: AbortSignal } | undefined;
 };
-export interface DraftGuideInput {
-  target: VocationalSkillScope;
-  name: string;
-  signal: AbortSignal;
-  current(): boolean;
-  insert(text: string): void;
-}
 const brandExample: Example = {
   kind: 'brand',
   title: brandMediaModule.displayName,
@@ -264,19 +256,6 @@ export function bindEmployeeNewSessionGuide(
     ),
   );
   return {
-    renderDraft(draft: DraftGuideInput) {
-      return (
-        <NewSessionGuide
-          ctx={ctx}
-          draft={draft}
-          selection={selection}
-          employeeName={employeeName}
-          sources={sources}
-          cache={cache}
-          releasePreload={releasePreload}
-        />
-      );
-    },
     async prepare(
       root: EmployeeAccountActiveRoot['root'],
       signal: AbortSignal,
@@ -351,19 +330,8 @@ function NewSessionGuide({
   releasePreload,
   sessionId,
   inputActions,
-  draft,
-}: (
-  | ({ root: EmployeeAccountActiveRoot; draft?: undefined } & Pick<
-      InputDock,
-      'sessionId' | 'inputActions'
-    >)
-  | {
-      draft: DraftGuideInput;
-      root?: undefined;
-      sessionId?: undefined;
-      inputActions?: undefined;
-    }
-) & {
+}: Pick<InputDock, 'sessionId' | 'inputActions'> & {
+  root: EmployeeAccountActiveRoot;
   ctx: Context;
   selection: EmployeeAccountSelection;
   employeeName: (employeeId: string) => string | undefined;
@@ -371,11 +339,10 @@ function NewSessionGuide({
   cache: ReturnType<typeof createGuideCatalogCache>;
   releasePreload(root: AbortSignal): void;
 }) {
-  const target = draft?.target ?? root!.root.target;
-  const lifetime = draft?.signal ?? root!.signal;
-  const name = useSyncExternalStore(
-    selection.subscribe,
-    () => draft?.name ?? employeeName(target.employeeInstanceId),
+  const target = root.root.target;
+  const lifetime = root.signal;
+  const name = useSyncExternalStore(selection.subscribe, () =>
+    employeeName(target.employeeInstanceId),
   );
   const catalogScope = sources.catalogScope(target, lifetime);
   const catalogKey = catalogScope?.key;
@@ -383,17 +350,11 @@ function NewSessionGuide({
   const firstCatalog = useSyncExternalStore(cache.subscribe, () =>
     cache.get(catalogKey, catalogAuthority),
   );
-  const {
-    industry,
-    brandMedia: boundBrandMedia,
-    subagentAllowed,
-  } = firstCatalog;
-  const brandMedia = !draft && boundBrandMedia;
-  const draftCatalogState = draft && draftGuideCatalogState(firstCatalog);
+  const { industry, brandMedia, subagentAllowed } = firstCatalog;
   useEffect(() => {
     if (!catalogKey || !catalogAuthority) return;
     const stop = cache.watch(catalogKey, catalogAuthority, target);
-    if (root) releasePreload(root.root.signal);
+    releasePreload(root.root.signal);
     return stop;
   }, [cache, catalogKey, catalogAuthority, releasePreload, root, target]);
   const [page, setPage] = useState<NewSessionGuidePage>();
@@ -504,7 +465,7 @@ function NewSessionGuide({
       if (
         !removed.isConnected &&
         document.activeElement === document.body &&
-        (draft?.current() ?? current())
+        current()
       )
         (backButton.current ?? buttons.current.get('guide'))?.focus();
     });
@@ -515,20 +476,20 @@ function NewSessionGuide({
       document.activeElement instanceof HTMLElement &&
       document.activeElement.isContentEditable
     )
-      draftSpan.current = inputActions?.captureInsertion();
+      draftSpan.current = inputActions.captureInsertion();
   }
 
   function showPage(next: NewSessionGuidePage) {
-    if (!(draft?.current() ?? current())) return;
-    draftSpan.current ??= inputActions?.captureInsertion();
+    if (!current()) return;
+    draftSpan.current ??= inputActions.captureInsertion();
     setNotice('');
     returnTo.current = { page: next, top: scroll.current?.scrollTop ?? 0 };
     setPage(next);
   }
 
   function showExample(example: Example, launcher: HTMLElement) {
-    if (!(draft?.current() ?? current())) return;
-    const span = inputActions?.captureInsertion();
+    if (!current()) return;
+    const span = inputActions.captureInsertion();
     if (
       span &&
       (!draftSpan.current || draftSpan.current.draftRev !== span.draftRev)
@@ -546,47 +507,6 @@ function NewSessionGuide({
 
   async function insertExample(example: Example) {
     if (detailRequest.current) return;
-    if (draft) {
-      if (!draft.current()) return;
-      let text = example.example;
-      if (example.kind === 'science' || example.kind === 'subagent') {
-        const operation = new AbortController();
-        detailRequest.current = operation;
-        setOpening(true);
-        const signal = AbortSignal.any([draft.signal, operation.signal]);
-        try {
-          const confirmed =
-            example.kind === 'science'
-              ? await example.pack.confirmEntry(example.entry.id, signal)
-              : await subagentPluginClient
-                  .request(
-                    { ...draft.target, loginSessionId: sources.loginSessionId },
-                    signal,
-                  )
-                  .then((plugin) =>
-                    canUseGuidePlugin(plugin, draft.target.employeeInstanceId)
-                      ? text
-                      : undefined,
-                  );
-          if (signal.aborted || !draft.current()) return;
-          if (!confirmed) throw Error('Example unavailable');
-          text = confirmed;
-        } catch {
-          if (!signal.aborted && draft.current()) {
-            setDetail(undefined);
-            setNotice('此示例暂时无法带入对话。');
-          }
-          return;
-        } finally {
-          finishDetailRequest(operation);
-        }
-      }
-      draft.insert(text);
-      setDetail(undefined);
-      if (example.kind === 'science') setPage(undefined);
-      return;
-    }
-    if (!root || !inputActions) return;
     const binding = current();
     const span = draftSpan.current;
     let prompt = example.example;
@@ -901,29 +821,8 @@ function NewSessionGuide({
             </div>
           ) : (
             <>
-              <GuideGreeting name={name} pageCount={draft ? 2 : pages.length} />
-              {draft ? (
-                <div
-                  className={css.draftGuideCatalog}
-                  data-guide-catalog-state={draftCatalogState}
-                >
-                  {draftCatalogState === 'loading' ? (
-                    <div
-                      className={css.draftGuideSkeleton}
-                      role="status"
-                      aria-label="正在加载工作台引导"
-                    />
-                  ) : draftCatalogState === 'unavailable' ? (
-                    <StatusNotice tone="neutral">
-                      暂时无法加载工作台引导。
-                    </StatusNotice>
-                  ) : (
-                    grid
-                  )}
-                </div>
-              ) : (
-                grid
-              )}
+              <GuideGreeting name={name} pageCount={pages.length} />
+              {grid}
             </>
           )}
         </div>
@@ -936,9 +835,9 @@ function NewSessionGuide({
           if (shownDetail) void insertExample(shownDetail);
         }}
         action={
-          !draft && shownDetail?.kind === 'brand'
+          shownDetail?.kind === 'brand'
             ? { label: '打开品牌自媒体', run: openBrandMedia }
-            : !draft && actionItem
+            : actionItem
               ? {
                   label: actionItem.action,
                   run: () => openGuideItem(actionItem.id),

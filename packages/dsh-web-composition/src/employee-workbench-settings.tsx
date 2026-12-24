@@ -11,6 +11,9 @@ import {
   sendPageMessage,
 } from '../../../apps/web/lib/d-entry/page-messages';
 import { beginEmployeePageWrite } from '../../../apps/web/lib/d-entry/page-write-safety';
+import { clearLoginDraftHandoffs } from '../../../apps/web/lib/d-entry/account-draft-handoff';
+import { broadcastAuthEpoch } from '../../../apps/web/lib/d-entry/auth-authority-broadcast';
+import { finishAccountDraftCleanup } from './employee-draft-cleanup';
 import styles from './employee-settings.module.css';
 
 async function goToLogin(signal: AbortSignal) {
@@ -52,15 +55,22 @@ function AccountActions({
         headers: { 'x-allrice-expected-session-id': loginSessionId },
         signal: owner?.signal ?? signal,
       });
-      if (response.status === 204 && owner?.confirmLogout?.(loginSessionId)) {
+      if (
+        (response.status === 204 || response.status === 401) &&
+        owner?.confirmLogout?.(loginSessionId, response.status === 204)
+      ) {
         confirmed = true;
         return;
       }
       if (signal.aborted) return;
-      if (!response.ok) {
-        confirmed = response.status === 401;
+      if (!response.ok && response.status !== 401) {
         throw Error('Logout failed');
       }
+      if (response.status === 204)
+        broadcastAuthEpoch('logout', undefined, loginSessionId);
+      await finishAccountDraftCleanup(() =>
+        clearLoginDraftHandoffs(loginSessionId),
+      );
       await goToLogin(signal);
       confirmed = true;
     } catch {
@@ -78,7 +88,20 @@ function AccountActions({
         scope={{
           sessionId: loginSessionId,
           signal,
-          onChanged: () => goToLogin(signal),
+          async onChanged() {
+            if (
+              window.__ALLRICE_ACCOUNT_WORKBENCH__?.confirmLogout?.(
+                loginSessionId,
+                true,
+              )
+            )
+              return;
+            broadcastAuthEpoch('logout', undefined, loginSessionId);
+            await finishAccountDraftCleanup(() =>
+              clearLoginDraftHandoffs(loginSessionId),
+            );
+            if (!signal.aborted) window.top?.location.replace('/');
+          },
         }}
       />
       <div className={styles.logoutRow}>

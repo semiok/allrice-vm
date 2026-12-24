@@ -6,6 +6,9 @@ import { renderToString } from 'react-dom/server';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Browser } from '../../../worker/node_modules/playwright-core/index.js';
 import { buildLoginFallbackScript } from './login-fallback-script';
+import { loginLandingSessionParam } from '@allrice/contracts';
+import { handleLoginLanding } from '../../server.mjs';
+import { loginLandingScript } from '../../lib/portal/login-landing';
 import { LoginForm } from './login-form';
 import { LoginWorkspace } from './login-workspace';
 
@@ -14,6 +17,7 @@ const suite =
     ? describe
     : describe.skip;
 const password = 'synthetic-test-password';
+const fixtureSession = 'd4a82dbb-d16d-4f71-98da-f0ff5bdb0ae5';
 const assetLoaders = {
   '.svg': 'dataurl',
   '.woff2': 'dataurl',
@@ -30,32 +34,35 @@ suite('auth submission before and after hydration', () => {
     const built = await build({
       absWorkingDir: process.cwd(),
       stdin: {
-        contents: `import {createElement} from 'react'; import {hydrateRoot} from 'react-dom/client'; import {LoginForm} from './app/login/login-form'; hydrateRoot(document.getElementById('root'),createElement(LoginForm));`,
+        contents: `
+          import './app/dsh-upstream/design-platform.css';
+          import './app/dsh-upstream/base.css';
+          import '@allrice/ui/tokens.css';
+          import './app/styles/base.css';
+          import './app/styles/auth.css';
+          import './app/login/login-v1.css';
+          import { createElement } from 'react';
+          import { hydrateRoot } from 'react-dom/client';
+          import { LoginForm } from './app/login/login-form';
+          hydrateRoot(document.getElementById('root'), createElement(LoginForm));
+        `,
         resolveDir: resolve('apps/web'),
         loader: 'tsx',
       },
       bundle: true,
       write: false,
+      outdir: '/auth-submit',
       format: 'iife',
       platform: 'browser',
       jsx: 'automatic',
+      loader: assetLoaders,
       define: { 'process.env.NODE_ENV': '"development"' },
     });
-    const cssBuilt = await build({
-      absWorkingDir: process.cwd(),
-      stdin: {
-        contents: `import './app/dsh-upstream/design-platform.css'; import './app/dsh-upstream/base.css'; import '@allrice/ui/tokens.css'; import './app/styles/base.css'; import './app/styles/auth.css'; import './app/login/login-v1.css';`,
-        resolveDir: resolve('apps/web'),
-        loader: 'ts',
-      },
-      bundle: true,
-      write: false,
-      outdir: '/auth-css',
-      loader: assetLoaders,
-    });
-    const cssFile = cssBuilt.outputFiles.find((file: { path: string }) =>
-      file.path.endsWith('.css'),
+    const script = built.outputFiles.find(({ path }) => path.endsWith('.js'));
+    const stylesheet = built.outputFiles.find(({ path }) =>
+      path.endsWith('.css'),
     );
+    if (!script || !stylesheet) throw Error('Missing login fixture assets');
     server = createServer(async (request, response) => {
       const parsed = new URL(request.url!, 'http://127.0.0.1');
       const path = parsed.pathname;
@@ -64,22 +71,39 @@ suite('auth submission before and after hydration', () => {
         for await (const chunk of request) body += chunk;
         submitted.push({ method: request.method, url: request.url!, body });
         response.writeHead(200, { 'content-type': 'application/json' });
-        response.end(JSON.stringify({ homePath: '/' }));
+        response.end(
+          JSON.stringify({ homePath: '/', sessionId: fixtureSession }),
+        );
         return;
       }
       if (path === '/app.js') {
         response.writeHead(200, { 'content-type': 'application/javascript' });
-        response.end(built.outputFiles[0]!.contents);
+        response.end(script.contents);
         return;
       }
       if (path === '/app.css') {
         response.writeHead(200, { 'content-type': 'text/css' });
-        response.end(cssFile?.contents ?? '');
+        response.end(stylesheet.contents);
         return;
       }
-      if (path === '/chatflow' || path === '/') {
-        response.writeHead(200, { 'content-type': 'text/html' });
-        response.end('<p>Logged in</p>');
+      if (
+        ['/', '/chatflow', '/automation', '/runtime-console'].includes(path)
+      ) {
+        const cookies = request.headers.cookie ?? '';
+        if (!cookies.includes('allrice_session='))
+          request.headers.cookie =
+            cookies + '; allrice_session=' + fixtureSession;
+        await handleLoginLanding(
+          request,
+          response,
+          () => {
+            response.writeHead(200, { 'content-type': 'text/html' });
+            response.end(
+              '<script>' + loginLandingScript + '</script><p>Logged in</p>',
+            );
+          },
+          async (token: string) => ({ sessionId: token }),
+        );
         return;
       }
       const scriptSrc = parsed.searchParams.get('script') ?? '/app.js';
@@ -88,8 +112,15 @@ suite('auth submission before and after hydration', () => {
           ? ' data-ds-dark-theme=""'
           : '';
       const extraScript = parsed.searchParams.get('extraScript');
-      const form = createElement(LoginForm);
-      const fallbackScript = buildLoginFallbackScript();
+      const entry = parsed.searchParams.has('admin')
+        ? {
+            employee: false,
+            employeeHost: 'employee.test',
+            adminHost: 'admin.test',
+          }
+        : undefined;
+      const form = createElement(LoginForm, { entry });
+      const fallbackScript = buildLoginFallbackScript({ entry });
       const workspace = createElement(LoginWorkspace, {
         title: '登录工作台',
         subtitle: '欢迎回来，使用你的账号继续。',
@@ -185,6 +216,384 @@ suite('auth submission before and after hydration', () => {
         expect(request.url).toBe(endpoint);
         expect(JSON.parse(request.body).password).toBe(password);
         expect(page.url()).not.toContain(password);
+      } finally {
+        await context.close();
+      }
+    },
+  );
+
+  it.each([
+    { destination: '/automation', blocked: false, changed: '' },
+    {
+      destination: '/runtime-console',
+      blocked: true,
+      changed: 'same-fallback',
+    },
+    { destination: '/runtime-console', blocked: true, changed: 'fallback' },
+    { destination: '/automation', blocked: true, changed: 'hydrated' },
+    { destination: '/automation', blocked: true, changed: 'reload-hydrated' },
+  ])(
+    'clears the revoked login before fallback navigation to $destination ($changed)',
+    async ({ destination, blocked, changed }) => {
+      const context = await browser.newContext();
+      const revoked = '61468671-380e-427e-b12a-39250a5708d6';
+      const switched = 'f9c22211-29c6-4734-9b59-ce98b507490d';
+      const current = 'ad660f3c-abe2-41f9-9a3f-ce2326eb27b4';
+      const handoff = 'allrice:account-draft-handoff:v2';
+      const oldKey = `${handoff}:${revoked}:orphan`;
+      const switchedKey = `${handoff}:${switched}:orphan`;
+      const currentKey = `${handoff}:${current}:current`;
+      const unrelated = 'allrice:account-new:unrelated';
+      const draftKey = 'allrice:d-entry:conversation:v1:';
+      try {
+        const closed = await context.newPage();
+        await closed.goto(origin + '/automation');
+        await closed.evaluate(
+          ({ oldKey, switchedKey, currentKey, unrelated }) =>
+            new Promise<void>((done, fail) => {
+              const open = indexedDB.open('allrice-account-new', 1);
+              open.onupgradeneeded = () =>
+                open.result.createObjectStore('intents');
+              open.onerror = () => fail(open.error);
+              open.onsuccess = () => {
+                const db = open.result;
+                const tx = db.transaction('intents', 'readwrite');
+                for (const key of [oldKey, switchedKey, currentKey, unrelated])
+                  tx.objectStore('intents').put(
+                    new File(['draft'], 'fixture.txt'),
+                    key,
+                  );
+                tx.onabort = () => fail(tx.error);
+                tx.oncomplete = () => {
+                  db.close();
+                  done();
+                };
+              };
+            }),
+          { oldKey, switchedKey, currentKey, unrelated },
+        );
+        await closed.close();
+        const page = await context.newPage();
+        if (blocked)
+          await page.addInitScript(() =>
+            Object.defineProperty(window, 'localStorage', {
+              get() {
+                throw new DOMException(
+                  'Blocked by browser policy',
+                  'SecurityError',
+                );
+              },
+            }),
+          );
+        await page.route('**/app.js', (route) => route.abort());
+        const accounts: string[] = [];
+        const admin = destination === '/runtime-console';
+        await page.route('**/api/v1/auth/login', (route) => {
+          const account = route.request().postDataJSON().username;
+          accounts.push(account);
+          return route.fulfill({
+            headers: { 'set-cookie': 'fixture-login=' + account + '; Path=/' },
+            json: {
+              sessionId: fixtureSession,
+              homePath:
+                admin && !(changed === 'fallback' && accounts.length === 1)
+                  ? '/runtime-console'
+                  : '/',
+              revoked: (accounts.length === 1
+                ? revoked
+                : switched
+              ).toUpperCase(),
+            },
+          });
+        });
+        await page.goto(
+          `${origin}/login?${new URLSearchParams({ next: destination, ...(admin && { admin: '1' }) })}`,
+        );
+        await page.evaluate(
+          ({
+            revoked,
+            switched,
+            current,
+            handoff,
+            draftKey,
+            blocked,
+            changed,
+          }) => {
+            if (changed === 'hydrated') {
+              const remove = Storage.prototype.removeItem;
+              Storage.prototype.removeItem = function (key) {
+                if (key.startsWith(draftKey + revoked)) {
+                  Storage.prototype.removeItem = remove;
+                  throw new DOMException(
+                    'Draft write temporarily failed',
+                    'UnknownError',
+                  );
+                }
+                remove.call(this, key);
+              };
+            } else if (blocked) {
+              const bound = IDBKeyRange.bound;
+              IDBKeyRange.bound = () => {
+                IDBKeyRange.bound = bound;
+                throw new DOMException(
+                  'Storage temporarily unavailable',
+                  'UnknownError',
+                );
+              };
+            }
+            const pointers = [revoked, current].map((loginSessionId) => ({
+              loginSessionId,
+              id: loginSessionId,
+              workspaceId: current,
+              employeeInstanceId: current,
+              threadId: current,
+              organizationId: current,
+              personId: current,
+              nativeSessionId: 'fixture',
+              unpublished: true,
+            }));
+            sessionStorage.setItem(handoff, JSON.stringify(pointers));
+            sessionStorage.setItem(
+              draftKey + revoked + '/workspace/dsh.saved',
+              'old',
+            );
+            sessionStorage.setItem(
+              draftKey + current + '/workspace/dsh.saved',
+              'current',
+            );
+            sessionStorage.setItem(
+              draftKey + switched + '/workspace/dsh.saved',
+              'switched',
+            );
+          },
+          { revoked, switched, current, handoff, draftKey, blocked, changed },
+        );
+        const form = page.locator('form');
+        await expect
+          .poll(() => form.getAttribute('data-allrice-login-fallback'))
+          .toMatch(/slow|degraded/);
+        await form.locator('[name="username"]').fill('synthetic-user');
+        await form.locator('[name="password"]').fill(password);
+        await form.locator('[type="submit"]').click();
+        if (blocked) {
+          await expect
+            .poll(() => form.getByRole('alert').textContent())
+            .toBe('暂时登录不了，请稍后再试。');
+          expect(new URL(page.url()).pathname).toBe('/login');
+          expect(
+            await page.evaluate((key) => sessionStorage.getItem(key), handoff),
+          ).toContain(revoked);
+          const sibling = await context.newPage();
+          await sibling.goto(origin + '/automation');
+          await sibling.route('**/api/v1/auth/login', (route) =>
+            route.fulfill({
+              headers: { 'set-cookie': 'fixture-login=switched-tab; Path=/' },
+              json: { homePath: '/automation' },
+            }),
+          );
+          expect(
+            await sibling.evaluate(async () => {
+              const reply = await fetch('/api/v1/auth/login', {
+                method: 'POST',
+                body: JSON.stringify({ username: 'switched-tab' }),
+              });
+              return reply.status;
+            }),
+          ).toBe(200);
+          await sibling.close();
+          expect(
+            (await context.cookies(origin)).find(
+              ({ name }) => name === 'fixture-login',
+            )?.value,
+          ).toBe('switched-tab');
+          if (changed === 'hydrated') {
+            await page.unroute('**/app.js');
+            await page.addScriptTag({ url: origin + '/app.js' });
+            await expect
+              .poll(() => form.getAttribute('data-allrice-login-fallback'))
+              .toBeNull();
+          }
+          if (changed === 'reload-hydrated') {
+            await page.unroute('**/app.js');
+            await page.reload();
+            await form.locator('[name="username"]').fill('synthetic-user');
+            await form.locator('[name="password"]').fill(password);
+          }
+          if (changed === 'fallback')
+            await form.locator('[name="username"]').fill('synthetic-other');
+          await form.locator('[type="submit"]').click();
+        }
+        await page.waitForURL(origin + destination);
+        const finalAccount =
+          changed === 'fallback' ? 'synthetic-other' : 'synthetic-user';
+        expect(accounts).toEqual(
+          blocked ? ['synthetic-user', finalAccount] : [finalAccount],
+        );
+        expect(
+          (await context.cookies(origin)).find(
+            ({ name }) => name === 'fixture-login',
+          )?.value,
+        ).toBe(finalAccount);
+        const state = await page.evaluate(
+          async ({
+            revoked,
+            switched,
+            current,
+            handoff,
+            draftKey,
+            blocked,
+          }) => ({
+            keys: await new Promise<IDBValidKey[]>((done, fail) => {
+              const open = indexedDB.open('allrice-account-new', 1);
+              open.onerror = () => fail(open.error);
+              open.onsuccess = () => {
+                const db = open.result;
+                const request = db
+                  .transaction('intents')
+                  .objectStore('intents')
+                  .getAllKeys();
+                request.onerror = () => {
+                  db.close();
+                  fail(request.error);
+                };
+                request.onsuccess = () => {
+                  db.close();
+                  done(request.result);
+                };
+              };
+            }),
+            pointers: JSON.parse(sessionStorage.getItem(handoff) ?? '[]'),
+            revoked: sessionStorage.getItem(
+              draftKey + revoked + '/workspace/dsh.saved',
+            ),
+            current: sessionStorage.getItem(
+              draftKey + current + '/workspace/dsh.saved',
+            ),
+            switched: sessionStorage.getItem(
+              draftKey + switched + '/workspace/dsh.saved',
+            ),
+            marker: blocked
+              ? undefined
+              : JSON.parse(
+                  localStorage.getItem('allrice:auth-authority:' + revoked) ??
+                    'null',
+                ),
+          }),
+          { revoked, switched, current, handoff, draftKey, blocked },
+        );
+        expect(state).toMatchObject({
+          keys: [
+            unrelated,
+            currentKey,
+            ...(!blocked ? [switchedKey] : []),
+          ].sort(),
+          pointers: [{ loginSessionId: current }],
+          revoked: null,
+          current: 'current',
+          switched: blocked ? null : 'switched',
+        });
+        if (!blocked)
+          expect(state.marker).toMatchObject({ kind: 'login', revoked });
+      } finally {
+        await context.close();
+      }
+    },
+  );
+
+  it.each(['ordinary', 'fallback', 'hydrated'] as const)(
+    'keeps the sign-in page when a sibling changes the cookie during draft cleanup (%s)',
+    async (mode) => {
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      const revoked = '61468671-380e-427e-b12a-39250a5708d6';
+      const siblingSession = '3fb5cffc-1751-44f3-a540-27d41fc95eb4';
+      try {
+        await context.route('**/api/v1/auth/login', (route) => {
+          const other = route.request().postDataJSON().username === 'sibling';
+          const sessionId = other ? siblingSession : fixtureSession;
+          return route.fulfill({
+            json: {
+              sessionId,
+              revoked: other ? fixtureSession : revoked,
+              homePath: '/',
+            },
+            headers: { 'set-cookie': `allrice_session=${sessionId}; Path=/` },
+          });
+        });
+        if (mode !== 'ordinary')
+          await page.route('**/app.js', (route) => route.abort());
+        await page.goto(origin + '/login');
+        const form = page.locator('form');
+        const submit = form.locator('button[type="submit"]');
+        await page.evaluate(
+          () =>
+            new Promise<void>((ready, failed) => {
+              const open = indexedDB.open('allrice-account-new', 1);
+              open.onupgradeneeded = () =>
+                open.result.createObjectStore('intents');
+              open.onerror = () => failed(open.error);
+              open.onsuccess = () => {
+                const db = open.result;
+                const tx = db.transaction('intents', 'readwrite');
+                const store = tx.objectStore('intents');
+                let held = true;
+                Object.assign(window, {
+                  releaseDraftCleanup: () => {
+                    held = false;
+                  },
+                });
+                tx.oncomplete = () => db.close();
+                const keepActive = () => {
+                  if (held)
+                    store.get('transaction-gate').onsuccess = keepActive;
+                };
+                keepActive();
+                ready();
+              };
+            }),
+        );
+        await form.locator('[name="username"]').fill('original');
+        await form.locator('[name="password"]').fill(password);
+        const login = page.waitForResponse('**/api/v1/auth/login');
+        await submit.click();
+        expect((await login).ok()).toBe(true);
+        if (mode === 'hydrated') {
+          await page.unroute('**/app.js');
+          await page.addScriptTag({ url: origin + '/app.js' });
+          await expect
+            .poll(() => form.getAttribute('data-allrice-login-fallback'))
+            .toBeNull();
+          expect(await submit.isEnabled()).toBe(false);
+        }
+        const sibling = await context.newPage();
+        await sibling.goto(origin + '/automation');
+        expect(
+          await sibling.evaluate(async () => {
+            const response = await fetch('/api/v1/auth/login', {
+              method: 'POST',
+              body: JSON.stringify({ username: 'sibling' }),
+            });
+            return response.ok;
+          }),
+        ).toBe(true);
+        await sibling.close();
+        const confirmation = page.waitForResponse(
+          (response) =>
+            new URL(response.url()).searchParams.get(
+              loginLandingSessionParam,
+            ) === fixtureSession,
+        );
+        await page.evaluate(() =>
+          (
+            window as unknown as { releaseDraftCleanup(): void }
+          ).releaseDraftCleanup(),
+        );
+        expect((await confirmation).status()).toBe(303);
+        await page.waitForURL(
+          (url) =>
+            url.pathname === '/login' && url.searchParams.get('next') === '/',
+        );
+        expect(await page.getByText('Logged in').count()).toBe(0);
       } finally {
         await context.close();
       }
@@ -302,7 +711,7 @@ suite('auth submission before and after hydration', () => {
           }
           await route.fulfill({
             status: 200,
-            json: { homePath: '/' },
+            json: { homePath: '/', sessionId: fixtureSession },
           });
         });
 
@@ -413,7 +822,7 @@ suite('auth submission before and after hydration', () => {
         apiHits += 1;
         await route.fulfill({
           status: 200,
-          json: { homePath: '/' },
+          json: { homePath: '/', sessionId: fixtureSession },
         });
       });
 

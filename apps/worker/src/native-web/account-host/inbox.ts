@@ -1,5 +1,9 @@
 import { isFixedSessionSchedule } from '../../d-entry/schedule-snapshot.js';
-import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
+import {
+  accountNativeDraftCatalogSchema,
+  type DEntryIdentity,
+  type RequestContext,
+} from '@allrice/contracts';
 import { randomUUID } from 'node:crypto';
 import {
   readContentPrincipal,
@@ -70,6 +74,7 @@ export function createAccountHostInbox(
       agentPreset: nativeId.optional(),
       freshBirth: z.literal(true).optional(),
       observation: observation.optional(),
+      nativeDraft: accountNativeDraftCatalogSchema.optional(),
     });
     const sessions: EmployeeSessionNativePort = {
       runtimeArtifact: entry.runtimeArtifact,

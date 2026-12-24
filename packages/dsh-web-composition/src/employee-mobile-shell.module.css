@@ -12,48 +12,6 @@
   overscroll-behavior: none;
 }
 
-/* Native controls can first measure while the outgoing draft still occupies
-   the seat. Keep the draft's model display through the transition. */
-.workbenchShell
-  :global(
-    [data-composer-card][data-allrice-first-prompt-model]
-      :is(
-        [data-slot='conversation.input.model'] button,
-        button[aria-label^='选择模型，当前']
-      )
-  ) {
-  inline-size: var(--ar-first-prompt-model-width, auto);
-  --dsh-composer-model-text-display: block;
-  --dsh-composer-model-icon-display: none;
-}
-
-.workbenchShell
-  :global(
-    [data-composer-card][data-allrice-first-prompt-model-compact]
-      :is(
-        [data-slot='conversation.input.model'] button,
-        button[aria-label^='选择模型，当前']
-      )
-  ) {
-  --dsh-composer-model-text-display: none;
-  --dsh-composer-model-icon-display: block;
-}
-
-@media (width < 768px) {
-  /* The mobile draft retains its 30px clearance even at small font sizes.
-     Keep that clearance until the pinned native frame is released. */
-  .workbenchShell
-    :global(
-      [data-conversation-content][data-content-phase='active']
-        [data-composer-card][data-allrice-first-prompt-height]
-    ) {
-    margin-block-end: max(
-      0px,
-      -1 * var(--dsh-content-font-delta-secondary, 0px)
-    );
-  }
-}
-
 .workbenchShell:global(html[data-ar-viewport-shrunk]),
 .workbenchShell:global(html[data-ar-viewport-shrunk] body),
 .workbenchShell:global(html[data-ar-viewport-shrunk])
@@ -83,46 +41,6 @@
   :global([data-composer-seat] [role='status']:has(+ [data-composer-card])) {
   box-sizing: border-box;
   overflow-wrap: anywhere;
-}
-
-/* The draft receipt bridges into the native seat while the first send settles. */
-.workbenchShell
-  :global(
-    [data-conversation-scroll]
-      > [data-composer-seat]:has([data-allrice-draft-overlay])
-  ) {
-  position: relative;
-  inset: auto;
-  flex: 1 1 0;
-  min-block-size: 0;
-  min-inline-size: 0;
-  align-self: stretch;
-  margin: 0;
-  visibility: visible;
-  z-index: 7;
-}
-
-.workbenchShell
-  :global(
-    [data-conversation-scroll]:has(
-        > [data-composer-seat] [data-allrice-draft-overlay]
-      )
-      > :not([data-composer-seat])
-  ) {
-  /* The slot outlet normally supplies display: contents inline. */
-  display: none !important;
-}
-
-.workbenchShell
-  :global([data-composer-card][data-allrice-first-prompt-height]) {
-  min-block-size: var(--ar-first-prompt-composer-height);
-}
-
-.workbenchShell
-  :global(
-    [data-composer-card][data-allrice-first-prompt-height] > [data-input-scroll]
-  ) {
-  margin-block-end: auto;
 }
 
 .workbenchShell:global(html[data-ar-viewport-shrunk])
@@ -506,14 +424,6 @@
 
   .panelMenuBar[hidden] {
     display: none;
-  }
-
-  :global(
-      body:has([data-allrice-session-draft]:not([data-allrice-draft-overlay]))
-    )
-    .panelMenuBar {
-    top: calc(var(--ar-space-4) + env(safe-area-inset-top));
-    bottom: auto;
   }
 
   .panelMenuBar .menuButton.menuButton {

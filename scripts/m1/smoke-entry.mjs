@@ -1,8 +1,9 @@
 import { URLSearchParams } from 'node:url';
 
-// The 4.x entry resolves the smoke account's employee and opens a local draft.
+// Discovery may open published history. Start a new native conversation explicitly.
 const entry = '/';
-export const smokeDraftLabel = '写下第一条消息';
+export const smokeEditor = '[data-composer-input][contenteditable="true"]';
+export const smokeAttachmentInput = 'input[type="file"]';
 export const smokeSendLabel = '发送消息';
 export const smokeConversation =
   '[data-conversation-content][data-conversation-variant="main"][data-conversation-session]';
@@ -15,11 +16,60 @@ export const smokeNativeConversation = (sessionId) =>
 
 export async function startSmokeWork(page, base) {
   await page.goto(base + entry, { waitUntil: 'domcontentloaded' });
-  await page
-    .getByRole('textbox', { name: smokeDraftLabel, exact: true })
-    .waitFor({
-      timeout: 120_000,
+  const conversation = page.locator(smokeConversation);
+  const editor = conversation.locator(smokeEditor);
+  const sidebar = page.locator('#chat-sidebar');
+  await editor
+    .or(sidebar)
+    .first()
+    .waitFor({ state: 'attached', timeout: 120_000 });
+  const selected = smokeThread(page);
+  if (selected) {
+    const previousNativeId = await conversation
+      .first()
+      .getAttribute('data-conversation-session', { timeout: 120_000 });
+    const expand = page.getByRole('button', {
+      name: '展开侧边栏',
+      exact: true,
     });
+    if (await expand.isVisible()) await expand.click();
+    const row = page.locator(
+      '[data-row-key=' +
+        JSON.stringify('workspace:' + selected.employeeInstanceId) +
+        ']',
+    );
+    await sidebar
+      .getByRole('region')
+      .filter({ has: row })
+      .getByRole('button', { name: /^和 .+ 开新会话$/ })
+      .click();
+    await page.waitForFunction(
+      ({ selected, selector, previousNativeId }) => {
+        const params = new URL(globalThis.location.href).searchParams;
+        if (
+          params.get('employeeInstanceId') !== selected.employeeInstanceId ||
+          params.get('workspaceId') !== selected.workspaceId
+        )
+          return false;
+        const focused = globalThis.document.activeElement;
+        if (!focused?.matches(selector)) return false;
+        const panel = focused.closest('[data-conversation-content]');
+        if (panel?.getAttribute('data-content-phase') !== 'hero') return false;
+        if (params.get('mode') === 'draft')
+          return (
+            panel.getAttribute('data-conversation-session') !== previousNativeId
+          );
+        return params.get('threadId') === selected.threadId;
+      },
+      {
+        selected,
+        selector: `${smokeConversation} ${smokeEditor}`,
+        previousNativeId,
+      },
+      { timeout: 120_000 },
+    );
+  }
+  await editor.waitFor({ timeout: 120_000 });
 }
 
 export async function openSmokeThread(
@@ -42,7 +92,7 @@ export async function openSmokeThread(
   );
   await page
     .locator(smokeNativeConversation(expectedNativeSessionId))
-    .locator('[data-composer-input][contenteditable="true"]')
+    .locator(smokeEditor)
     .waitFor({
       timeout: 120_000,
     });

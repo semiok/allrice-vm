@@ -51,6 +51,7 @@ export function fixtureSkillPageAuthority(
           throw new SkillAuthorityError('catalog_changed');
       };
       return {
+        catalog: [],
         assertCurrent,
         async verify(active: AbortSignal) {
           assertCurrent();

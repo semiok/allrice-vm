@@ -19,6 +19,7 @@ import {
   DataAccessError,
   DEntryA2WriteFrozenError,
   DEntryAccountBrowserRevoked,
+  DEntryAccountDirectoryDenied,
   IdentityError,
   type authenticateSession,
 } from '@allrice/database';
@@ -901,11 +902,27 @@ it('keeps the original cutover check for a legacy select without a navigation ti
     return receipt;
   };
 
-  const response = await f.post('select', { selection });
+  const response = await f.post('select', {
+    selection: {
+      workspaceId: selection.workspaceId.toUpperCase(),
+      employeeInstanceId: selection.employeeInstanceId.toUpperCase(),
+      threadId: selection.threadId.toUpperCase(),
+    },
+  });
   expect(response.status).toBe(200);
   expect(await response.json()).toEqual(receipt);
   expect(f.assertOpen.mock.calls).toEqual([[undefined], [undefined]]);
   expect(committed).toHaveBeenCalledOnce();
+
+  const retry = await f.post('select', {
+    selection: {
+      workspaceId: selection.workspaceId,
+      employeeInstanceId: selection.employeeInstanceId,
+    },
+    operationId: receipt.threadId.toUpperCase(),
+  });
+  expect(retry.status).toBe(200);
+  expect(await retry.json()).toEqual(receipt);
 });
 
 it('rejects a select from the previous legacy peer at focus commit after the new carrier attaches', async (t) => {
@@ -1452,6 +1469,7 @@ it('only renews recently lost documents for the original authenticated login', a
   expect(status.status).toBe(409);
   expect(await status.json()).toEqual({ state: 'renew' });
   const settings = await f.post('rpc', {
+    workspaceId: f.scope.workspaceId.toUpperCase(),
     endpoint: 'settings/describe',
     envelope: JSON.stringify({
       type: 'client-request',
@@ -1561,6 +1579,112 @@ it.for([
     expect(f.rpc).toHaveBeenCalledOnce();
   },
 );
+
+it.for(['account', 'organization', 'workspace'] as const)(
+  'refuses %s access through Worker status and RPC admission',
+  async (kind, t) => {
+    const f = await fixture(t);
+    f.authenticate.mockImplementation(async (_token, target) => {
+      if (
+        kind === 'account' ||
+        (kind === 'organization' &&
+          target?.organizationId === f.scope.organizationId) ||
+        target?.workspaceId === f.scope.workspaceId
+      )
+        throw new IdentityError(
+          'tenant_context_invalid',
+          f.original.sessionId!,
+        );
+      return f.original;
+    });
+    const reply = await f.post('status', { workspaceId: f.scope.workspaceId });
+    expect(reply.status).toBe(403);
+    expect(reply.headers.has('x-allrice-entry-draft-scope')).toBe(false);
+    expect(f.authenticate.mock.calls.map(([, target]) => target)).toEqual([
+      undefined,
+      { organizationId: f.scope.organizationId },
+      ...(kind === 'workspace'
+        ? [
+            {
+              organizationId: f.scope.organizationId,
+              workspaceId: f.scope.workspaceId,
+            },
+          ]
+        : []),
+    ]);
+    if (kind !== 'workspace') {
+      f.owner.lookup = () => undefined;
+      f.owner.expired = (id) =>
+        id === f.scope.accountId ? f.document : undefined;
+    }
+    const rpc = await f.post('rpc', {
+      endpoint: 'settings/describe',
+      envelope: JSON.stringify({
+        type: 'client-request',
+        method: 'settings/describe',
+        rpcId: 'withdrawn-before-admission',
+        payload: { args: {} },
+      }),
+    });
+    expect(rpc.status).toBe(410);
+    expect(rpc.headers.has('x-allrice-entry-draft-scope')).toBe(false);
+    expect(f.rpc).not.toHaveBeenCalled();
+    const wrongAddress = await f.post('status', {
+      workspaceId: randomUUID(),
+    });
+    expect(wrongAddress.status).toBe(404);
+    expect(wrongAddress.headers.has('x-allrice-account-selection-denied')).toBe(
+      false,
+    );
+    expect(wrongAddress.headers.has('x-allrice-entry-draft-scope')).toBe(false);
+  },
+);
+
+it('cannot use one login’s first-hop withdrawal to disclose another owner', async (t) => {
+  const f = await fixture(t);
+  f.authenticate.mockRejectedValue(
+    new IdentityError('tenant_context_invalid', randomUUID()),
+  );
+  const reply = await f.post('status', { workspaceId: f.scope.workspaceId });
+  expect(reply.status).toBe(404);
+  expect(reply.headers.has('x-allrice-account-selection-denied')).toBe(false);
+  expect(reply.headers.has('x-allrice-entry-draft-scope')).toBe(false);
+});
+
+it('delivers the same employee withdrawal on the initial mux and on /status', async (t) => {
+  const f = await fixture(t);
+  f.readDirectory.mockRejectedValue(new DEntryAccountDirectoryDenied());
+  const peer = f.connect();
+  const closed = once(peer, 'close');
+  const frame = once(peer, 'message');
+  await expect(frame.then(([message]) => String(message))).resolves.toBe(
+    accountFramePrefix + JSON.stringify({ type: 'revoked' }),
+  );
+  expect((await closed)[0]).toBe(4403);
+  const reply = await f.post('status', { workspaceId: f.scope.workspaceId });
+  expect(reply.status).toBe(403);
+  expect(reply.headers.has('x-allrice-entry-draft-scope')).toBe(false);
+});
+
+it('rechecks a heartbeat denial before closing the document', async (t) => {
+  const f = await fixture(t);
+  const peer = f.connect();
+  await once(peer, 'message');
+  f.assertBrowserEligible.mockRejectedValueOnce(
+    new DataAccessError('authorization_denied'),
+  );
+  f.explainBrowserDenial.mockRejectedValueOnce(
+    new DEntryAccountBrowserRevoked(),
+  );
+  const frame = once(peer, 'message');
+  const closed = once(peer, 'close');
+  peer.ping(accountBrowserPresencePing);
+  expect(String((await frame)[0])).toBe(
+    accountFramePrefix + JSON.stringify({ type: 'revoked' }),
+  );
+  expect((await closed)[0]).toBe(4403);
+  expect(f.explainBrowserDenial).toHaveBeenCalledOnce();
+});
 
 it('reads terminal uplink in order without a login activity write per key', async (t) => {
   const f = await fixture(t);
@@ -4151,9 +4275,13 @@ it('handles /steer-queued outcomes, unconfirmed 503, and maps PG SQLSTATE errors
   f.document.steerQueued = steerQueued;
 
   steerQueued.mockResolvedValueOnce({ outcome: 'steered' });
-  const ok = await f.post('steer-queued', { taskId, threadId });
+  const ok = await f.post('steer-queued', {
+    taskId,
+    threadId: threadId.toUpperCase(),
+  });
   expect(ok.status).toBe(200);
   expect(await ok.json()).toEqual({ outcome: 'steered' });
+  expect(steerQueued.mock.calls[0]?.[1]).toMatchObject({ taskId, threadId });
 
   steerQueued.mockRejectedValueOnce(new DataAccessError('not_found'));
   const missing = await f.post('steer-queued', { taskId, threadId });

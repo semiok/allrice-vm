@@ -143,11 +143,18 @@
 }
 
 @media (width < 768px) {
-  /* Use the hero's existing bottom clearance for the 28px button and its border. */
+  /* Keep the native dock clear of the mobile opener at every text size. */
   .allrice-account-workbench
     [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero'] {
     --ar-conversation-dock-height: calc(
       30px + max(0px, var(--dsh-content-font-delta-secondary, 0px))
+    );
+  }
+
+  .allrice-account-workbench
+    [data-conversation-content][data-conversation-region='chat'][data-content-phase='active'] {
+    --ar-conversation-dock-height: calc(
+      26px + max(0px, var(--dsh-content-font-delta-secondary, 0px))
     );
   }
 
@@ -159,7 +166,10 @@
   }
 
   .allrice-account-workbench
-    [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
+    [data-conversation-content][data-conversation-region='chat']:is(
+      [data-content-phase='hero'],
+      [data-content-phase='active']
+    )
     [data-slot='conversation.composer.bar']
     [data-composer-dock] {
     box-sizing: border-box;

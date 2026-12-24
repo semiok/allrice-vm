@@ -1064,16 +1064,29 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       const signal = new AbortController().signal;
       const n = nativeFixture();
       const allocate = n.create.getMockImplementation()!;
-      const makeThread = async (title: string) => {
-        const root = await createChatSession(
+      const selection = {
+        workspaceId: f.workspace,
+        employeeInstanceId: emp.id,
+      };
+      const reopenDraft = (operationId: string) =>
+        openDEntryAccountThread(
           context,
-          {
-            workspaceId: f.workspace,
-            employeeInstanceId: emp.id,
-            title,
-          },
-          { executionGeneration: '4.0' },
+          selection,
+          operationId,
+          signal,
+          undefined,
+          'draft',
         );
+      const makeThread = async (title: string, operationId?: string) => {
+        const threadId = operationId
+          ? (await reopenDraft(operationId)).threadId
+          : (
+              await createChatSession(
+                context,
+                { ...selection, title },
+                { executionGeneration: '4.0' },
+              )
+            ).id;
         const wsId = randomUUID();
         const target = {
           organizationId: f.org,
@@ -1081,7 +1094,7 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
           vmId: host.vmId,
           workspaceId: f.workspace,
           employeeInstanceId: emp.id,
-          threadId: root.id,
+          threadId,
           nativeWorkspaceId: wsId,
           cwd: '/work/employees/' + emp.id,
         };
@@ -1215,12 +1228,26 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         }
       }
 
+      const cutover = createDEntryCutoverGateStore(db);
+      const plan = {
+        cutoverId: randomUUID(),
+        generation: '41',
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+      };
+      await cutover.freeze(plan);
+      await cutover.openOnce(plan, 'b'.repeat(64), async () => 'b'.repeat(64));
+
       // Case 1 (P1-1): Two SEPARATE authority instances (as in openWorkbenchRoot) race BEFORE
       // the first Guest create dispatch! Gate request 1 in ensurePreset before native.create runs,
       // launch request 2 concurrently on authority2 -> request 2 is immediately rejected by PG's
       // unique (thread_id, vm_id) claim without invoking Guest create; request 1 finishes ->
       // total native creates === 1 and total PG root pins === 1!
-      const racedThread = await makeThread('Two-authority pre-dispatch race');
+      const racedOperationId = randomUUID();
+      const racedThread = await makeThread(
+        'Two-authority pre-dispatch race',
+        racedOperationId,
+      );
       const req1BeforeDispatch = gate();
       const releaseReq1 = gate();
       let racedCreates = 0;
@@ -1248,6 +1275,10 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       let res1: Awaited<typeof p1>;
       try {
         await req1BeforeDispatch.promise;
+        await expect(reopenDraft(racedOperationId)).resolves.toEqual({
+          ...selection,
+          threadId: racedThread.threadId,
+        });
         // Request 2 arrives via a SEPARATE authority instance BEFORE Request 1 dispatches create!
         await expect(
           authority2.open(context, host, racedThread, signal),
@@ -1265,6 +1296,13 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       expect(pinnedRaced).toEqual([
         { native_session_id: res1.nativeSessionId },
       ]);
+      await expect(
+        authority2.open(context, host, racedThread, signal),
+      ).resolves.toMatchObject({ nativeSessionId: res1.nativeSessionId });
+      expect(racedCreates).toBe(1);
+      expect(
+        await db`select id from allrice_chat_sessions where id=${racedOperationId}`,
+      ).toEqual([{ id: racedThread.threadId }]);
 
       // Case 2 (P1-2): Pre-0283 unpinned ordinary claim (random UUID operation_id) where old
       // Guest may already have created a session and ACK was lost -> new code MUST fail closed,
@@ -1487,15 +1525,6 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         (await readDEntryEmployeeSessionOrigin(v2Recovered))?.binding,
       ).toEqual(v2Recovered);
 
-      const cutover = createDEntryCutoverGateStore(db);
-      const plan = {
-        cutoverId: randomUUID(),
-        generation: '41',
-        fence: randomUUID(),
-        plan: 'a'.repeat(64),
-      };
-      await cutover.freeze(plan);
-      await cutover.openOnce(plan, 'b'.repeat(64), async () => 'b'.repeat(64));
       const operationId = randomUUID();
       const chosen = await openDEntryAccountThread(
         context,

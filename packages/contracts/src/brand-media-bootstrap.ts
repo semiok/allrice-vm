@@ -6,11 +6,14 @@ import {
 } from './brand-media.ts';
 import { UuidSchema } from './common.ts';
 import { DEntryIdentitySchema } from './d-entry.ts';
-import { accountNavigationSchema } from './d-entry-account-workbench.ts';
+import {
+  accountNavigationSchema,
+  accountSocketQuerySchema,
+} from './d-entry-account-workbench.ts';
 import { DEntryAccountWorkbenchRootSchema } from './d-entry-employee-session.ts';
 
 export const BrandMediaWorkspaceBootstrapInputSchema = z.strictObject({
-  accountId: UuidSchema,
+  accountId: accountSocketQuerySchema.shape.accountId,
   navigation: accountNavigationSchema,
   calendar: BrandMediaCalendarInputSchema.pick({ month: true, timezone: true }),
 });

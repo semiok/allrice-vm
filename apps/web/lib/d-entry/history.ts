@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import {
   ChecksumSchema,
-  DEntrySelectionInputSchema,
+  DEntryThreadSelectionInputSchema,
   HostHistoryBindingSchema,
   HostHistoryPageSchema,
   UuidSchema,
@@ -30,8 +30,7 @@ export type {
   DEntryHistoryAttachmentPort,
 } from './history-download';
 
-const selection = DEntrySelectionInputSchema.extend({
-  threadId: UuidSchema,
+const selection = DEntryThreadSelectionInputSchema.extend({
   nativeSessionId: z.string().min(1),
 });
 const pageInput = selection

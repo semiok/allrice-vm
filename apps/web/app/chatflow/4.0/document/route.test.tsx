@@ -2,8 +2,15 @@ import { renderAccountWorkbenchDocument } from '../../../../lib/d-entry/account-
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { DataAccessError } from '@allrice/database';
 import {
+  accountPublicationHeader,
+  DataAccessError,
+  IdentityError,
+  withDEntryAccountHttpPublication,
+} from '@allrice/database';
+import type * as Database from '@allrice/database';
+import {
+  accountEntrySessionHeader,
   dEntrySavedThreadUnavailable,
   DSH_INSTALLED_DISTRIBUTION,
 } from '@allrice/contracts';
@@ -31,10 +38,18 @@ import {
 } from '../../../../lib/d-entry/native-worker';
 import type * as NativeWorker from '../../../../lib/d-entry/native-worker';
 import type * as SessionIdentity from '../../../../lib/identity/session';
+import { loginLandingScript } from '../../../../lib/portal/login-landing';
 
 const authenticated = vi.hoisted(() => vi.fn());
 const requestAccount = vi.hoisted(() => vi.fn());
 const releasedAssets = vi.hoisted(() => vi.fn());
+const authorizeStartup = vi.hoisted(() => vi.fn());
+const authorizeNative = vi.hoisted(() => vi.fn());
+vi.mock('@allrice/database', async (importOriginal) => ({
+  ...(await importOriginal<typeof Database>()),
+  requireDEntryAccountStartupIdentity: authorizeStartup,
+  requireDEntryNativeIdentity: authorizeNative,
+}));
 vi.mock('next/headers', () => ({
   headers: async () => new Headers(),
   cookies: async () => ({
@@ -70,9 +85,150 @@ const stamp = '1'.repeat(64);
 const accountId = '00000000-0000-4000-8000-000000000007';
 const vmId = '00000000-0000-4000-8000-000000000008';
 
-it.each([true, false])(
-  'forwards an exact draft replay only with its scoped marker (%s)',
-  async (matching) => {
+it.each(['renew', 'prepare'] as const)(
+  'keeps a still-authorized startup retryable after a rejected directory (%s)',
+  async (operation) => {
+    authorizeNative.mockResolvedValueOnce(undefined);
+    requestAccount.mockRejectedValueOnce(
+      new DEntryWorkerProblem(404, {
+        error: {
+          code: 'RESOURCE_NOT_FOUND',
+          message: 'The selected entry is not available',
+          requestId: accountId,
+          retryable: false,
+        },
+      }),
+    );
+    const request = new Request(
+      'https://allrice.test/api/v1/d-entry/account/' + operation,
+      {
+        method: 'POST',
+        headers: {
+          origin: 'https://allrice.test',
+          'content-type': 'application/json',
+          'x-allrice-expected-session-id': context.sessionId,
+        },
+        body: JSON.stringify(
+          operation === 'renew'
+            ? { selection, vmId, manifestSha256: stamp }
+            : { selection },
+        ),
+      },
+    );
+    const response = await controlAccountWorkbench(request, operation);
+    expect(authorizeNative).toHaveBeenCalledExactlyOnceWith(context, selection);
+    expect(response.status).toBe(503);
+    expect(response.headers.has('x-allrice-account-selection-denied')).toBe(
+      false,
+    );
+  },
+);
+
+it.each([false, true])(
+  'returns a body-free account denial without draft cleanup instructions (bound login: %s)',
+  async (bound) => {
+    for (const operation of [
+      'entry',
+      'status',
+      'select',
+      'renew',
+      'rpc',
+      'bundle',
+      'attachment',
+      'delegation',
+    ]) {
+      authenticated.mockRejectedValueOnce(
+        new IdentityError('tenant_context_invalid', context.sessionId),
+      );
+      const request = new Request(
+        'https://allrice.test/api/v1/d-entry/account/' + operation,
+        {
+          method: 'POST',
+          headers: {
+            origin: 'https://allrice.test',
+            ...(bound && {
+              'x-allrice-expected-session-id': context.sessionId,
+            }),
+          },
+        },
+      );
+      const response = await withDEntryAccountHttpPublication(() =>
+        controlAccountWorkbench(request, operation),
+      );
+      expect(response.status).toBe(
+        !bound || ['entry', 'status'].includes(operation) ? 403 : 410,
+      );
+      expect(await response.text()).toBe('');
+      expect(response.headers.has('x-allrice-entry-draft-scope')).toBe(false);
+      expect(response.headers.has('x-allrice-account-selection-denied')).toBe(
+        false,
+      );
+      if (operation === 'entry')
+        expect(response.headers.get(accountEntrySessionHeader)).toBe(
+          context.sessionId,
+        );
+    }
+  },
+);
+
+it('scopes renewal to its requested workspace when the bound workspace differs', async () => {
+  const requested = { ...selection, workspaceId: vmId };
+  const response = await controlAccountWorkbench(
+    new Request('https://allrice.test/api/v1/d-entry/account/renew', {
+      method: 'POST',
+      headers: {
+        origin: 'https://allrice.test',
+        'x-allrice-expected-session-id': context.sessionId,
+      },
+      body: JSON.stringify({
+        selection: requested,
+        vmId,
+        manifestSha256: stamp,
+      }),
+    }),
+    'renew',
+  );
+  expect(response.status).toBe(410);
+  expect(response.headers.has('x-allrice-entry-draft-scope')).toBe(false);
+  expect(requestAccount).not.toHaveBeenCalled();
+});
+
+it('preserves confirmed account withdrawal from the Worker status response', async () => {
+  requestAccount.mockRejectedValueOnce(
+    new DEntryWorkerProblem(403, {
+      error: {
+        code: 'RESOURCE_NOT_FOUND',
+        message: 'The selected entry is not available',
+        requestId: accountId,
+        retryable: false,
+      },
+    }),
+  );
+  const request = new Request(
+    'https://allrice.test/api/v1/d-entry/account/status',
+    {
+      method: 'POST',
+      headers: {
+        origin: 'https://allrice.test',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ accountId, workspaceId: selection.workspaceId }),
+    },
+  );
+  const response = await controlAccountWorkbench(request, 'status');
+  expect(response.status).toBe(403);
+  expect(response.headers.has('x-allrice-account-selection-denied')).toBe(
+    false,
+  );
+});
+
+it.each([
+  [true, false],
+  [false, false],
+  [true, true],
+])(
+  'forwards a legacy replay only with its scoped marker (matching=%s exactRead=%s)',
+  async (matching, exactRead) => {
     const cookie = `allrice-draft-replay-${selection.threadId}=${matching ? accountId : vmId}.${selection.workspaceId}.${selection.employeeInstanceId}`;
     const navigation = { connectionId: vmId, sequence: 3 };
     const replay = new Request(
@@ -82,23 +238,103 @@ it.each([true, false])(
         headers: {
           origin: 'https://allrice.test',
           'content-type': 'application/json',
+          'x-allrice-expected-session-id': context.sessionId,
           cookie,
         },
-        body: JSON.stringify({ accountId, navigation, selection }),
+        body: JSON.stringify({
+          accountId,
+          navigation,
+          selection,
+          ...(exactRead && { draft: true }),
+        }),
       },
     );
-    requestAccount.mockResolvedValueOnce(new Response(null, { status: 503 }));
-    await controlAccountWorkbench(replay, 'select');
+    const { directory } = admission();
+    const root = directory.roots[0]!;
+    const updatedAt = '2026-11-30T06:00:00Z';
+    const receipt = {
+      threadId: selection.threadId,
+      directory: {
+        ...directory,
+        workspace: {
+          ...directory.workspace,
+          sessions: directory.workspace.sessions.map((session) => ({
+            ...session,
+            awaitingFirstPrompt: true,
+          })),
+        },
+      },
+      nativeDraft: {
+        session: {
+          sessionId: root.nativeSessionId,
+          updatedAt: Date.parse(updatedAt),
+          agentAvailable: true,
+          blank: true,
+          running: false,
+        },
+        workspace: {
+          workspaceId: root.nativeWorkspaceId,
+          title: '小 A',
+          path: '/work/employees/' + selection.employeeInstanceId,
+          createdAt: updatedAt,
+          updatedAt,
+        },
+      },
+    };
+    const proof = {
+      organizationId: context.organizationId,
+      personId: context.actor.id,
+      workspaceId: selection.workspaceId,
+      loginSessionId: context.sessionId,
+      owner: {
+        accountId,
+        vmId,
+        instanceId: vmId,
+        leaseEpoch: 1,
+        generation: vmId,
+        jobId: 'fixture-job',
+      },
+      sources: [],
+      navigation: { ...navigation, accountId, peer: vmId },
+    };
+    requestAccount.mockResolvedValueOnce(
+      Response.json(receipt, {
+        headers: {
+          [accountPublicationHeader]: Buffer.from(
+            JSON.stringify(proof),
+          ).toString('base64url'),
+        },
+      }),
+    );
+    const legacyReplay = matching && !exactRead;
+    const { response, publication } = await withDEntryAccountHttpPublication(
+      async (current) => {
+        const response = await controlAccountWorkbench(replay, 'select');
+        return { response, publication: current() };
+      },
+    );
     expect(requestAccount).toHaveBeenCalledTimes(1);
     const forwarded = requestAccount.mock.calls[0]?.[2];
     expect(forwarded).toMatchObject({ accountId, navigation });
     expect(forwarded.operationId).toBe(
-      matching ? selection.threadId : undefined,
+      legacyReplay ? selection.threadId : undefined,
     );
-    expect(forwarded.draft).toBe(matching ? true : undefined);
+    expect(forwarded.draft).toBe(legacyReplay || exactRead ? true : undefined);
     expect(forwarded.selection.threadId).toBe(
-      matching ? undefined : selection.threadId,
+      legacyReplay ? undefined : selection.threadId,
     );
+    expect(response.status).toBe(legacyReplay ? 200 : 403);
+    if (legacyReplay) {
+      await expect(response.json()).resolves.toEqual(receipt);
+      expect(publication?.sources).toContainEqual({
+        employeeInstanceId: selection.employeeInstanceId,
+        threadId: selection.threadId,
+        nativeSessionId: root.nativeSessionId,
+        nativeWorkspaceId: root.nativeWorkspaceId,
+      });
+    } else {
+      expect(publication).toBeUndefined();
+    }
   },
 );
 
@@ -217,6 +453,8 @@ function settingsReply(rpcId: string, preference: unknown) {
 
 beforeEach(() => {
   authenticated.mockReset().mockResolvedValue(context);
+  authorizeStartup.mockReset();
+  authorizeNative.mockReset();
   requestAccount
     .mockReset()
     .mockImplementation(async (_input, operation, fields) => {
@@ -690,7 +928,7 @@ it('requires the current login scope and sealed assets before publishing the top
   expect(html).not.toMatch(/<body\b[^>]*\sdata-ds-dark-theme(?:[\s=>])/);
   expect(html).not.toContain('only for the native settings UI');
   expect(html).toContain(
-    '<div id="app" style="height:100%"></div><div id="allrice-workbench-loading" class="allrice-entry-status" data-allrice-account-wait-surface>',
+    '<div id="app" style="height:100%"></div><div id="allrice-workbench-loading" class="allrice-entry-status" data-allrice-account-wait-surface data-entry-loading-scene="workbench-load">',
   );
   expect(html).toContain('<h1>正在加载工作台</h1><p>准备好后会自动打开</p>');
   expect(html).toContain('<h1>正在重新连接</h1><p>连接恢复后会自动继续</p>');
@@ -699,7 +937,9 @@ it('requires the current login scope and sealed assets before publishing the top
     /allrice-loading-spinner|data-allrice-account-wait-indicator/,
   );
   expect(html).not.toMatch(/HARNESS|Loading plugins/);
-  expect(html.split('</head>')[0]).toContain(accountWorkbenchLoading.styles);
+  const head = html.split('</head>')[0];
+  expect(head).toContain(accountWorkbenchLoading.styles);
+  expect(head).toContain(`<script>${loginLandingScript}</script>`);
   expect(html).toContain(
     accountWorkbenchEntryScript(
       '/_next/static/dsh-profile/' +
@@ -804,6 +1044,8 @@ it('publishes a draft document without reading or pinning a native Session', asy
     ],
   ]);
   const html = await response.text();
+  expect(html).toContain('data-entry-loading-scene="workspace-start"');
+  expect(html).toContain('正在启动工作空间');
   const state = html.match(
     /id="allrice-account-bootstrap">([^<]+)<\/script>/,
   )?.[1];
