@@ -589,7 +589,7 @@ export function pruneOtherLoginNativeDrafts(
     const accountDraft =
       (path.length === 7 || path.length === 8) &&
       UuidSchema.safeParse(path[5]).success;
-    const tabView = path.length === 3 && path[2]?.startsWith('dsh.');
+    const tabView = path.length === 3 && path[2]?.startsWith('dsh.') === true;
     return (
       (accountDraft || tabView) &&
       path[0] !== login &&
