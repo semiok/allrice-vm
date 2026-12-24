@@ -199,6 +199,7 @@ suite('4.1 single-document workbench entry', () => {
     ['prepare', 401],
     ['prepare', 403],
     ['prepare', 404],
+    ['prepare-without-scope-proof', 403],
     ['prepare-replaced-login', 401],
     ['logout-broadcast', 200],
     ['explicit-logout', 200],
@@ -210,6 +211,7 @@ suite('4.1 single-document workbench entry', () => {
       const blockedStorage = phase === 'entry-no-storage';
       const unknownLogin = phase === 'entry-without-login-proof';
       const unknownScope = phase === 'entry-without-scope-proof';
+      const unconfirmedPrepare = phase === 'prepare-without-scope-proof';
       const workspaceProof = phase === 'entry-workspace-proof';
       const threadProof = phase === 'entry-thread-proof';
       const entryUrl =
@@ -286,7 +288,19 @@ suite('4.1 single-document workbench entry', () => {
               ? route.fulfill({ json: { state: 'preparing' } })
               : explicitLogout
                 ? route.fulfill({ json: { state: 'failed' } })
-                : route.fulfill({ status });
+                : route.fulfill({
+                    status,
+                    ...(phase === 'prepare' &&
+                      status !== 401 && {
+                        headers: {
+                          [accountEntryDraftScopeHeader]: JSON.stringify(
+                            status === 403
+                              ? { workspaceId: coldSelection.workspaceId }
+                              : entryDraftScope,
+                          ),
+                        },
+                      }),
+                  });
           if (url.pathname === '/api/v1/auth/logout')
             return route.fulfill({ status: 204 });
           const open = url.pathname === '/' && !returned;
@@ -503,7 +517,7 @@ suite('4.1 single-document workbench entry', () => {
               .getByRole('button', { name: '重试', exact: true })
               .click();
           if (status === 401) await page.waitForURL(origin + '/login?**');
-          else if (phase === 'prepare')
+          else if (phase === 'prepare' || unconfirmedPrepare)
             await page.waitForURL(
               (url) => url.searchParams.get('openError') === 'denied',
             );
@@ -543,7 +557,7 @@ suite('4.1 single-document workbench entry', () => {
           { key: marker, blockedStorage },
         );
         const preserveSibling = !clearsLogin || replaced;
-        const preserveAll = unknownLogin || unknownScope;
+        const preserveAll = unknownLogin || unknownScope || unconfirmedPrepare;
         expect(remaining.pointers).toEqual(
           preserveAll
             ? [current, other]

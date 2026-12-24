@@ -414,12 +414,7 @@ function fixture(
           operationId: body.operationId as string | undefined,
           signal: init.signal!,
           deny() {
-            resolve(
-              new Response(null, {
-                status: 403,
-                headers: { [accountSelectionDeniedHeader]: 'thread' },
-              }),
-            );
+            resolve(new Response(null, { status: 403 }));
           },
           loseReceipt() {
             resolve(new Response(null, { status: 503 }));

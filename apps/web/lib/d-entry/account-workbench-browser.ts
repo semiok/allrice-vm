@@ -3812,9 +3812,9 @@ export function createAccountWorkbenchBrowser(
         reply.status === 403 ||
         (reply.status === 404 && options.create && target.threadId)
       ) {
-        if (!targetDenied)
+        if (reply.status === 404 && !targetDenied)
           throw new TemporarySelectionFailure('Session unavailable');
-        await retireRejectedBlank();
+        if (targetDenied) await retireRejectedBlank();
         throw new DOMException('Session unavailable', 'NotAllowedError');
       }
       if (reply.status === 404 && !createId && target.threadId) {
