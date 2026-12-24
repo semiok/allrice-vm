@@ -247,7 +247,7 @@ export function bindEmployeeVocationalSkills(
       workspace &&
       priorWorkspace.employees.length !== workspace.employees.length
     ) {
-      cache.invalidate('skills', 'industry-packs');
+      cache.invalidate('skills', 'industry-packs', 'mcp-employees');
     }
     priorWorkspace = workspace;
     if (workspace?.workspaceId !== watchedWorkspace) {

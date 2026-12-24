@@ -247,6 +247,35 @@ it('retires a reduced MCP roster while keeping a sibling write fenced', async ()
   expect(revalidate).toHaveBeenCalledOnce();
 });
 
+it('publishes roster invalidation and prevents a pending MCP read from restoring the old roster', async () => {
+  const cache = new VocationalPanelCache();
+  const resource = 'mcp-employees';
+  const variant = 'notion';
+  const started = Promise.withResolvers<void>();
+  const oldRoster = Promise.withResolvers<readonly string[]>();
+  const oldRead = cache.load(
+    scope,
+    resource,
+    signal,
+    () => {
+      started.resolve();
+      return oldRoster.promise;
+    },
+    { variant },
+  );
+  const retired = expect(oldRead).rejects.toMatchObject({ name: 'AbortError' });
+  await started.promise;
+
+  const revision = cache.workspaceRevision();
+  cache.invalidate('skills', 'industry-packs', resource);
+  expect(cache.workspaceRevision()).toBeGreaterThan(revision);
+  const current = ['employee', 'new-employee'];
+  await cache.load(scope, resource, signal, async () => current, { variant });
+  oldRoster.resolve(['employee']);
+  await retired;
+  expect(cache.get(scope, resource, variant)).toBe(current);
+});
+
 it('fences a PUT across a same-workspace directory reset until its outcome can be read', async () => {
   const cache = new VocationalPanelCache();
   const resource = 'mcp-employees';

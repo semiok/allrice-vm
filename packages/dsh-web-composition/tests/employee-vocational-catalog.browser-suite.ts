@@ -572,6 +572,11 @@ export function registerVocationalCatalogTests() {
                     event as CustomEvent<{
                       writable?: boolean;
                       extraThread?: boolean;
+                      hired?: {
+                        employeeInstanceId: string;
+                        displayName: string;
+                      };
+                      removedEmployeeId?: string;
                     }>
                   ).detail;
                   const workspace = directory.workspace!;
@@ -589,10 +594,34 @@ export function registerVocationalCatalogTests() {
                       : change.extraThread === false
                         ? workspace.sessions.filter(({ id }) => id !== extraId)
                         : workspace.sessions;
+                  const employees = change.removedEmployeeId
+                    ? workspace.employees.filter(
+                        ({ instanceId }) =>
+                          instanceId !== change.removedEmployeeId,
+                      )
+                    : [...workspace.employees];
+                  if (change.hired) {
+                    const { employeeInstanceId: id, displayName: name } =
+                      change.hired;
+                    const template = employees[0]!;
+                    employees.push({
+                      ...template,
+                      id,
+                      instanceId: id,
+                      employeeId: id,
+                      isDefault: false,
+                      currentVersion: {
+                        ...template.currentVersion,
+                        id,
+                        manifest: { ...template.currentVersion.manifest, name },
+                      },
+                    });
+                  }
                   directory = {
                     ...directory,
                     workspace: {
                       ...workspace,
+                      employees,
                       sessions,
                       writable: change.writable ?? workspace.writable,
                     },

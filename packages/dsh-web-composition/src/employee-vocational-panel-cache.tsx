@@ -949,10 +949,17 @@ export class VocationalPanelCache {
         else this.#entries.delete(key);
       }
     }
+    let retiredWorkspaceRead = false;
     for (const request of this.#requests) {
-      if (resources.length && !resources.includes(request.resource)) continue;
+      if (
+        request.controller.signal.aborted ||
+        (resources.length && !resources.includes(request.resource))
+      )
+        continue;
       request.controller.abort();
+      retiredWorkspaceRead ||= isWorkspaceRead(request.resource);
     }
+    if (retiredWorkspaceRead) this.#publishWorkspaceChange();
     if (this.#queryHub && !this.#queryHub.document.signal.aborted) {
       if (!resources.length) {
         this.#queryHub.document.evictModule('vocational');

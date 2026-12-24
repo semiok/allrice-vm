@@ -15,6 +15,8 @@ import { expect } from 'vitest';
 type OAuthBehavior =
   'completed' | 'cancelled' | 'closed' | 'insecure' | 'unchanged' | 'failed';
 
+type FixtureEmployee = { employeeInstanceId: string; displayName: string };
+
 export async function installVocationalMcpFixture(
   page: Page,
   scope: {
@@ -24,7 +26,7 @@ export async function installVocationalMcpFixture(
     workspaceId: string;
     loginSessionId: string;
   },
-  employees: readonly { employeeInstanceId: string; displayName: string }[],
+  employees: readonly FixtureEmployee[],
 ) {
   const path = '/api/v1/me/mcp-services';
   const provider = 'https://mcp-oauth.invalid/authorize';
@@ -33,8 +35,9 @@ export async function installVocationalMcpFixture(
   const generations = new Map<McpServiceAppKey, number>();
   const active = new Set<McpServiceAppKey>();
   const labels = new Map<McpServiceAppKey, string>();
+  const roster = [...employees];
   const eligible = new Set(
-    employees.map(({ employeeInstanceId }) => employeeInstanceId),
+    roster.map(({ employeeInstanceId }) => employeeInstanceId),
   );
   const exclusions = new Map<McpServiceAppKey, Set<string>>();
   const puts: { app: McpServiceAppKey; body: McpServiceEmployeesRequest }[] =
@@ -252,7 +255,7 @@ document.getElementById('complete').onclick = () => {
         json: McpServiceEmployeesResponseSchema.parse({
           appKey: app,
           status: active.has(app) ? 'active' : 'revoked',
-          employees: employees
+          employees: roster
             .filter(({ employeeInstanceId }) =>
               eligible.has(employeeInstanceId),
             )
@@ -288,6 +291,10 @@ document.getElementById('complete').onclick = () => {
     replaceConnection(app: McpServiceAppKey, label: string) {
       generations.set(app, generations.get(app)! + 1);
       labels.set(app, label);
+    },
+    addEmployee(employee: FixtureEmployee) {
+      roster.push(employee);
+      eligible.add(employee.employeeInstanceId);
     },
     removeEmployee(employeeId: string) {
       eligible.delete(employeeId);
@@ -348,6 +355,8 @@ export async function exerciseVocationalMcp(
   const updateWorkspace = (detail: {
     writable?: boolean;
     extraThread?: boolean;
+    hired?: FixtureEmployee;
+    removedEmployeeId?: string;
   }) =>
     page.evaluate((detail) => {
       window.dispatchEvent(
@@ -732,8 +741,44 @@ export async function exerciseVocationalMcp(
     .getByText('当前员工暂无可分配的 MCP 服务。', { exact: true })
     .waitFor();
 
+  const recruited = {
+    employeeInstanceId: 'd3020000-0000-4000-8000-000000000099',
+    displayName: '新招募员工',
+  };
+  const readsBeforeHire = fixture.employeeReads('notion');
+  fixture.addEmployee(recruited);
+  await updateWorkspace({ hired: recruited });
+  await shelf
+    .getByRole('tablist', { name: '员工列表' })
+    .getByRole('tab', { name: /^新招募员工 / })
+    .click();
+  const recruitedSwitch = employeeGroup.getByRole('switch', {
+    name: '新招募员工 · Notion',
+    exact: true,
+  });
+  await recruitedSwitch.waitFor();
+  expect(fixture.employeeReads('notion')).toBeGreaterThan(readsBeforeHire);
+  expect(await recruitedSwitch.getAttribute('aria-checked')).toBe('true');
+  await recruitedSwitch.click();
+  await expect
+    .poll(() => fixture.puts.at(-1))
+    .toEqual({
+      app: 'notion',
+      body: {
+        scope: 'selected',
+        employeeInstanceIds: [recruited.employeeInstanceId],
+        enabled: false,
+      },
+    });
+  await expect.poll(() => recruitedSwitch.isEnabled()).toBe(true);
+
   await mcp.click();
   await notion.getByRole('button', { name: '已连接', exact: true }).click();
+  expect(
+    await details
+      .getByRole('switch', { name: recruited.displayName, exact: true })
+      .getAttribute('aria-checked'),
+  ).toBe('false');
   await disconnect('Notion');
   await employees.click();
   await selectOwner();
@@ -897,4 +942,6 @@ export async function exerciseVocationalMcp(
   await employees.click();
   expect(await employeeGroup.count()).toBe(0);
   await selectOwner();
+  fixture.removeEmployee(recruited.employeeInstanceId);
+  await updateWorkspace({ removedEmployeeId: recruited.employeeInstanceId });
 }
