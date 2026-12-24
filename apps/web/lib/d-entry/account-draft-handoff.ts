@@ -239,23 +239,39 @@ export function captureAccountDraftStorage() {
   const prototype: Partial<Storage> = globalThis.Storage?.prototype ?? {};
   const { getItem, setItem, removeItem, key } = prototype;
   const length = Object.getOwnPropertyDescriptor(prototype, 'length')?.get;
+  const readOriginal = Object.getOwnPropertyDescriptor(
+    globalThis,
+    'sessionStorage',
+  )?.get;
+  let storage: Storage | undefined;
+  const backing = () =>
+    (storage ??= (
+      readOriginal ? readOriginal.call(globalThis) : globalThis.sessionStorage
+    ) as Storage | undefined);
+  try {
+    backing();
+  } catch {
+    // The original accessor can become available after an in-memory adapter is installed.
+  }
   return {
     getItem: (key: string) =>
-      getItem ? getItem.call(sessionStorage, key) : sessionStorage.getItem(key),
+      getItem
+        ? getItem.call(backing(), key)
+        : (backing()?.getItem(key) ?? null),
     setItem: (key: string, value: string) =>
       setItem
-        ? setItem.call(sessionStorage, key, value)
-        : sessionStorage.setItem(key, value),
+        ? setItem.call(backing(), key, value)
+        : backing()!.setItem(key, value),
     removeItem: (key: string) =>
-      removeItem
-        ? removeItem.call(sessionStorage, key)
-        : sessionStorage.removeItem(key),
+      removeItem ? removeItem.call(backing(), key) : backing()?.removeItem(key),
     key: (index: number) =>
-      key ? key.call(sessionStorage, index) : sessionStorage.key(index),
-    length: () =>
-      length
-        ? (length.call(sessionStorage) as number)
-        : (globalThis.sessionStorage?.length ?? 0),
+      key ? key.call(backing(), index) : (backing()?.key(index) ?? null),
+    get length() {
+      const store = backing();
+      return store && length
+        ? (length.call(store) as number)
+        : (store?.length ?? 0);
+    },
   };
 }
 
@@ -564,15 +580,26 @@ function removeNativeDrafts(
   storage: AccountDraftStorage,
   matches: (key: string) => boolean,
 ) {
-  try {
-    for (let index = storage.length() - 1; index >= 0; index--) {
-      const key = storage.key(index);
-      if (key && matches(key)) storage.removeItem(key);
+  const remove = (store?: Pick<Storage, 'length' | 'key' | 'removeItem'>) => {
+    if (!store) return;
+    for (let index = store.length - 1; index >= 0; index--) {
+      const key = store.key(index);
+      if (key && matches(key)) store.removeItem(key);
     }
-    return true;
+  };
+  let persisted = true;
+  try {
+    remove(storage);
+  } catch {
+    persisted = false;
+  }
+  try {
+    // Also remove the native adapter's overlay, which can hide a failed backing write.
+    remove(globalThis.sessionStorage);
   } catch {
     return false;
   }
+  return persisted;
 }
 
 /** Each reopened tab checks its own account draft namespaces independently. */

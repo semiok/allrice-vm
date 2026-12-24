@@ -2561,11 +2561,20 @@ it('requires successful backing-store deletion before acknowledging login cleanu
   vi.stubGlobal('Storage', TabStorage);
   vi.stubGlobal('sessionStorage', new TabStorage());
   const backing = captureAccountDraftStorage();
-  TabStorage.prototype.removeItem = vi.fn();
+  const overlay = new Map([[native, '内存覆盖']]);
+  vi.stubGlobal('sessionStorage', {
+    get length() {
+      return overlay.size;
+    },
+    key: (index: number) => [...overlay.keys()][index] ?? null,
+    getItem: (key: string) => overlay.get(key) ?? null,
+    removeItem: (key: string) => overlay.delete(key),
+  });
   await expect(clearLoginDraftHandoffs(login, false, backing)).resolves.toBe(
     false,
   );
   expect(contents.get(native)).toBe('待清理');
+  expect(overlay.has(native)).toBe(false);
   protectedStorage = false;
   await expect(clearLoginDraftHandoffs(login, false, backing)).resolves.toBe(
     true,

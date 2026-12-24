@@ -2965,6 +2965,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const browserEventFrames: unknown[] = [];
           const directoryWatchErrors: string[] = [];
           let terminalOutput = '';
+          const terminalClosed = Promise.withResolvers<void>();
           assertOpen();
           await (webListening = listen(listener));
           assertOpen();
@@ -3342,6 +3343,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             cursor: 1,
           });
           const pendingB = directory.roots[1]!;
+          let attachmentStage = 'before-authority';
           let nativeAttachmentResponse:
             { status: number; error?: unknown } | undefined;
           const queued = await taskQueue.enqueuePrompt(
@@ -3830,6 +3832,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     id: string,
                     signal: AbortSignal,
                   ) {
+                    attachmentStage = 'checking-authority';
                     signal.throwIfAborted();
                     await db.begin(async (tx) => {
                       const origin = await readDEntryEmployeeSessionOrigin(
@@ -3844,6 +3847,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       await assertDEntryA2WriteOpen(tx, origin.binding);
                     });
                     signal.throwIfAborted();
+                    attachmentStage = 'authority-checked';
                   },
                   async uploadAttachment(
                     _login: typeof context,
@@ -3859,6 +3863,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     data: (intake: AbortSignal) => AsyncIterable<Uint8Array>,
                     signal: AbortSignal,
                   ) {
+                    attachmentStage = 'reading-body';
                     const chunks: Uint8Array[] = [];
                     for await (const chunk of data(signal)) chunks.push(chunk);
                     signal.throwIfAborted();
@@ -3870,6 +3875,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     if (name !== undefined) url.searchParams.set('name', name);
                     if (mediaType !== undefined)
                       url.searchParams.set('mediaType', mediaType);
+                    attachmentStage = 'native-upload';
                     const reply = await page.request.post(url.toString(), {
                       headers: {
                         'content-type': 'application/octet-stream',
@@ -3877,6 +3883,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       },
                       data: Buffer.concat(chunks),
                     });
+                    attachmentStage = 'native-receipt';
                     nativeAttachmentResponse = {
                       status: reply.status(),
                       ...(reply.ok()
@@ -3997,7 +4004,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                                     }
                                   } finally {
                                     signal.removeEventListener('abort', stop);
-                                    native.terminate();
+                                    if (
+                                      native.readyState !== nativeConnect.CLOSED
+                                    ) {
+                                      const closed = once(native, 'close');
+                                      native.terminate();
+                                      await closed.catch(() => {});
+                                    }
+                                    terminalClosed.resolve();
                                   }
                                 },
                               };
@@ -9715,6 +9729,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('button', { name: '关闭', exact: true })
             .click();
           await terminalTab.waitFor({ state: 'hidden' });
+          await waitForAccountFixture(
+            'the native terminal stream closes',
+            terminalClosed.promise,
+          );
           await page.waitForFunction(
             ({ threadId, nativeSessionId }) => {
               const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
@@ -9746,9 +9764,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               mimeType: 'text/plain',
               buffer: Buffer.from('Native Composer through the account Worker'),
             });
+          const uploaded = await attachment;
           expect(
-            (await attachment).status(),
-            JSON.stringify(nativeAttachmentResponse),
+            uploaded.status(),
+            uploaded.ok()
+              ? undefined
+              : JSON.stringify({
+                  attachmentStage,
+                  native: nativeAttachmentResponse,
+                  worker: await uploaded.json().catch(() => undefined),
+                }),
           ).toBe(200);
           await visibleText(page, 'account-transport.txt');
           const foreign = new URL(
