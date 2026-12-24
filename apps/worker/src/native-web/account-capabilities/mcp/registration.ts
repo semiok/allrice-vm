@@ -245,17 +245,19 @@ export function registerAccountMcp(input: {
         pending!.delete(exact.proof.sequence);
         void ctx.sessions
           .flush(session)
-          .then(() =>
-            request(
-              session.id,
-              'allrice/ack',
-              AbortSignal.timeout(2_000),
-              {
-                name: exact.rawName,
-                _meta: { [accountMcpCallKey]: exact.proof },
-              },
-              exact.mount,
-            ),
+          .then((flushed) =>
+            flushed
+              ? request(
+                  session.id,
+                  'allrice/ack',
+                  AbortSignal.timeout(2_000),
+                  {
+                    name: exact.rawName,
+                    _meta: { [accountMcpCallKey]: exact.proof },
+                  },
+                  exact.mount,
+                )
+              : undefined,
           )
           .catch(() => {
             // The app slot stays reserved until the original recipient confirms

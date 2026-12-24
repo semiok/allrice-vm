@@ -17,6 +17,7 @@ import {
   readMcpRuntimeReceipt,
   withMcpServiceTransaction,
   type McpRuntimePrincipal,
+  type McpServiceAppScope,
   settleMcpRuntimeOperation,
 } from '@allrice/database/mcp-services';
 import type { McpServiceAppKey } from '@allrice/contracts/mcp-services';
@@ -296,7 +297,7 @@ export function createAccountMcpGateway(options: {
     const send = (result: object) =>
       responseResult(response, signal, encode(result));
     const admission = createMcpRuntimeAdmission(db(), config);
-    let registration: string | undefined;
+    let registration: { id: string; scope: McpServiceAppScope } | undefined;
     let mayHaveDispatched = false;
     try {
       switch (rpc.method) {
@@ -581,7 +582,7 @@ export function createAccountMcpGateway(options: {
               request.origin!.binding,
               id,
             );
-            registration = id;
+            registration = { id, scope: { ...scope, appKey } };
           }
           return receipt;
         },
@@ -726,6 +727,14 @@ export function createAccountMcpGateway(options: {
         upstream.kind === 'download',
       );
     } catch (error) {
+      if (!mayHaveDispatched && registration)
+        await settleMcpRuntimeOperation(
+          db(),
+          registration.scope,
+          registration.id,
+          'rejected',
+          null,
+        ).catch(() => {});
       if (signal.aborted || response.headersSent || response.destroyed)
         throw error;
       const { code, status } = mcpServiceProblem(error);
@@ -741,11 +750,11 @@ export function createAccountMcpGateway(options: {
         denied
           ? '当前员工或连接无权使用该应用。'
           : '应用暂不可用。请核对连接后再试。',
-        mayHaveDispatched || registration ? undefined : true,
+        mayHaveDispatched ? undefined : true,
       );
     } finally {
       if (registration) {
-        const id = registration;
+        const { id } = registration;
         await withMcpServiceTransaction(
           db(),
           (tx) =>
