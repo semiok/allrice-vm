@@ -54,6 +54,8 @@ import {
   sessionEmployeeKey,
 } from './employee-instances';
 
+const emptyNativeReads: Record<string, NativeSubagentRead> = {};
+
 const terminalStatus = {
   failed: { label: '失败', state: 'error' },
   cancelled: { label: '已取消', state: 'idle' },
@@ -82,7 +84,7 @@ export function EmployeeSidebarView({
   activeEmployeeAssignmentId,
   pendingEmployeeAssignmentId,
   onNewSession,
-  nativeReads = {},
+  nativeReads = emptyNativeReads,
   onVisibleSessionsChange,
   collapsed,
   onSelectSession,
@@ -129,9 +131,15 @@ export function EmployeeSidebarView({
   const visibleIds = useRef<string[]>([]);
   const requestedDirectoryPreviews = useRef(new Set<string>());
   const activeSession = sessions.find((session) => session.id === activeId);
-  const outcomes = new Map(
-    sessions.map(({ id, completionOutcome }) => [id, completionOutcome]),
-  );
+  const { outcomes, foreignSessionIds } = useMemo(() => {
+    const outcomes = new Map<string, Session['completionOutcome']>();
+    const foreignSessionIds = new Set<string>();
+    for (const { id, completionOutcome, ownerId } of sessions) {
+      outcomes.set(id, completionOutcome);
+      if (ownerId && ownerId !== workspace.viewerId) foreignSessionIds.add(id);
+    }
+    return { outcomes, foreignSessionIds };
+  }, [sessions, workspace.viewerId]);
   const reads = nativeReads;
   const [expansion, setExpansion] = useState(() => readEmployeeExpansion(key));
   const [all, setAll] = useState<Record<string, boolean>>({});
@@ -207,7 +215,10 @@ export function EmployeeSidebarView({
   useEffect(() => {
     const target =
       onlyEmployeeInstanceId ?? activeGroup ?? pendingEmployeeAssignmentId;
-    if (target) setExpansion((current) => ({ ...current, [target]: true }));
+    if (target)
+      setExpansion((current) =>
+        current[target] ? current : { ...current, [target]: true },
+      );
   }, [
     activeId,
     activeGroup,
@@ -650,10 +661,11 @@ export function EmployeeSidebarView({
                       className={css.action}
                       aria-label={`和 ${group.label} 开新会话`}
                       onClick={() => {
-                        setExpansion((current) => ({
-                          ...current,
-                          [group.key]: true,
-                        }));
+                        setExpansion((current) =>
+                          current[group.key]
+                            ? current
+                            : { ...current, [group.key]: true },
+                        );
                         onNewSession(group.key);
                       }}
                     >
@@ -765,12 +777,7 @@ export function EmployeeSidebarView({
                       now={Date.now()}
                       onOpen={selectSession}
                       renderSlot={
-                        sessions.some(
-                          (s) =>
-                            s.id === node.id &&
-                            s.ownerId &&
-                            s.ownerId !== workspace.viewerId,
-                        )
+                        foreignSessionIds.has(node.id)
                           ? undefined
                           : archive?.renderActions
                       }

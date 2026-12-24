@@ -616,6 +616,10 @@ export function bindEmployeeAccountWorkbench(
           listeners.forEach((listener) => listener());
       }
 
+      // Conversation readiness can change without changing the sidebar.
+      let publishedSidebar:
+        | ReturnType<typeof sidebarStatus.getSnapshot>
+        | undefined;
       function publish() {
         if (
           document.documentElement.hasAttribute(
@@ -645,9 +649,6 @@ export function bindEmployeeAccountWorkbench(
         const workspace = port.getDirectory()?.workspace;
         const sidebar = sidebarStatus.getSnapshot();
         const { nativeSessionIds } = sidebar;
-        const sessions = sidebar.sessions.filter(
-          (row) => !row.awaitingFirstPrompt,
-        );
         const creating = request?.signal.aborted
           ? undefined
           : request?.creating;
@@ -656,64 +657,88 @@ export function bindEmployeeAccountWorkbench(
         const activeId = creating
           ? ''
           : expired?.threadId || target?.threadId || '';
-        sidebarSnapshot =
+        const activeEmployeeAssignmentId =
+          !creating && current && isUnpublished(current)
+            ? current.target.employeeInstanceId
+            : undefined;
+        const pendingEmployeeAssignmentId = creating?.employeeInstanceId;
+        const activeNativeTarget =
+          target?.threadId === activeId ? target : undefined;
+        const previous = sidebarSnapshot;
+        if (
           active.aborted ||
           !workspace ||
           workspace.organizationId !== port.principal.organizationId ||
           workspace.viewerId !== port.principal.personId
-            ? null
-            : {
-                settingsOpen: false,
-                error,
-                nativeSessionIds,
-                activeNativeEmployee:
-                  target && target.threadId === activeId
-                    ? {
-                        sessionId: target.nativeSessionId,
-                        employeeInstanceId: target.employeeInstanceId,
-                      }
-                    : undefined,
-                tree: {
-                  workspace,
-                  sessions,
-                  activeId,
-                  activeEmployeeAssignmentId:
-                    !creating && current && isUnpublished(current)
-                      ? current.target.employeeInstanceId
-                      : undefined,
-                  pendingEmployeeAssignmentId: creating?.employeeInstanceId,
-                  onSelectSession(threadId, keepMobileSidebarOpen) {
-                    automations?.cancel();
-                    const thread = sessions.find(
-                      (thread) => thread.id === threadId,
-                    );
-                    if (thread)
-                      return choose(
-                        sessionEmployeeKey(thread),
-                        threadId,
-                        false,
-                        keepMobileSidebarOpen,
-                      )?.then(Boolean);
-                  },
-                  onEmployeeNavigate(employeeInstanceId) {
-                    automations?.cancel();
-                    const candidates = sessions.filter(
-                      (thread) =>
-                        sessionEmployeeKey(thread) === employeeInstanceId &&
-                        isEmployeeSessionVisible(thread, activeId),
-                    );
-                    const thread =
-                      candidates.find(
-                        ({ id }) => id === selected?.root.target.threadId,
-                      ) ?? candidates[0];
-                    if (thread) choose(employeeInstanceId, thread.id, false);
-                  },
-                  onNewSession(employeeInstanceId) {
-                    automations?.cancel();
-                    startNewSession(employeeInstanceId);
-                  },
-                },
-              };
+        ) {
+          sidebarSnapshot = null;
+          publishedSidebar = undefined;
+        } else if (
+          !previous ||
+          publishedSidebar !== sidebar ||
+          previous.tree.workspace !== workspace ||
+          previous.error !== error ||
+          previous.tree.activeId !== activeId ||
+          previous.tree.activeEmployeeAssignmentId !==
+            activeEmployeeAssignmentId ||
+          previous.tree.pendingEmployeeAssignmentId !==
+            pendingEmployeeAssignmentId ||
+          previous.activeNativeEmployee?.sessionId !==
+            activeNativeTarget?.nativeSessionId ||
+          previous.activeNativeEmployee?.employeeInstanceId !==
+            activeNativeTarget?.employeeInstanceId
+        ) {
+          publishedSidebar = sidebar;
+          const sessions = sidebar.sessions.filter(
+            (row) => !row.awaitingFirstPrompt,
+          );
+          sidebarSnapshot = {
+            settingsOpen: false,
+            error,
+            nativeSessionIds,
+            activeNativeEmployee: activeNativeTarget && {
+              sessionId: activeNativeTarget.nativeSessionId,
+              employeeInstanceId: activeNativeTarget.employeeInstanceId,
+            },
+            tree: {
+              workspace,
+              sessions,
+              activeId,
+              activeEmployeeAssignmentId,
+              pendingEmployeeAssignmentId,
+              onSelectSession(threadId, keepMobileSidebarOpen) {
+                automations?.cancel();
+                const thread = sessions.find(
+                  (thread) => thread.id === threadId,
+                );
+                if (thread)
+                  return choose(
+                    sessionEmployeeKey(thread),
+                    threadId,
+                    false,
+                    keepMobileSidebarOpen,
+                  )?.then(Boolean);
+              },
+              onEmployeeNavigate(employeeInstanceId) {
+                automations?.cancel();
+                const candidates = sessions.filter(
+                  (thread) =>
+                    sessionEmployeeKey(thread) === employeeInstanceId &&
+                    isEmployeeSessionVisible(thread, activeId),
+                );
+                const thread =
+                  candidates.find(
+                    ({ id }) => id === selected?.root.target.threadId,
+                  ) ?? candidates[0];
+                if (thread) choose(employeeInstanceId, thread.id, false);
+              },
+              onNewSession(employeeInstanceId) {
+                automations?.cancel();
+                startNewSession(employeeInstanceId);
+              },
+            },
+          };
+        }
         notify();
 
         function choose(

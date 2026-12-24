@@ -130,9 +130,9 @@ export function EmployeeSidebar({
 }: SidebarOwnerProps & PropsRenderSlots<SidebarSlots> & { ctx: Context }) {
   const port = ctx.allriceEmployeeSidebar;
   const snapshot = useSyncExternalStore(port.subscribe, port.getSnapshot);
-  const panel = useSyncExternalStore(
+  const activePanelId = useSyncExternalStore(
     ctx.layout.panelInfo.subscribe,
-    ctx.layout.panelInfo.getSnapshot,
+    () => ctx.layout.panelInfo.getSnapshot().activePanelId,
   );
   const hasSchedules = () =>
     ctx.slots
@@ -253,10 +253,10 @@ export function EmployeeSidebar({
   useEffect(() => {
     if (!mobilePage && openedFromPanelMenu.current) {
       openedFromPanelMenu.current = false;
-      if (mobileHidden && panel.activePanelId !== null)
+      if (mobileHidden && activePanelId !== null)
         panelMenuTriggerRef.current?.focus();
     }
-  }, [mobilePage, mobileHidden, panel.activePanelId]);
+  }, [mobilePage, mobileHidden, activePanelId]);
   if (!snapshot) return null;
   const archive = management?.archive ?? snapshot.archive;
   const creation = port.createEmployee;
@@ -303,7 +303,7 @@ export function EmployeeSidebar({
               }
             : undefined)
         }
-        automationsActive={panel.activePanelId === 'schedules'}
+        automationsActive={activePanelId === 'schedules'}
         onOpenEmployeeMarket={
           port.employeeMarket && port.management
             ? () => {
@@ -313,12 +313,12 @@ export function EmployeeSidebar({
               }
             : undefined
         }
-        employeeMarketActive={panel.activePanelId === employeeMarketPanel}
+        employeeMarketActive={activePanelId === employeeMarketPanel}
         employeeCount={workspace?.employees.length}
         onOpenVocationalSkills={openManagement}
         onPrefetchVocationalSkills={port.prefetchVocationalSkills}
         vocationalSkillsActive={
-          panel.activePanelId === port.vocationalSkillsPanel
+          activePanelId === port.vocationalSkillsPanel
         }
         employeeTree={
           mobileHidden ? null : (
@@ -349,8 +349,8 @@ export function EmployeeSidebar({
                     });
                 }}
                 showSelection={
-                  panel.activePanelId === null ||
-                  panel.activePanelId === employeeHistoryLoadingPanel ||
+                  activePanelId === null ||
+                  activePanelId === employeeHistoryLoadingPanel ||
                   !!snapshot.tree.pendingEmployeeAssignmentId
                 }
                 onDetails={
@@ -406,7 +406,7 @@ export function EmployeeSidebar({
         settings={renderSlot('sidebar.settings', { wide: !collapsed })}
       />
       {compact &&
-        panel.activePanelId !== null &&
+        activePanelId !== null &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
