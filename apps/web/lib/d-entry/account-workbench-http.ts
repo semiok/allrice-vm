@@ -83,6 +83,7 @@ import { workspaceStartScope } from './account-workbench-timing';
 import {
   accountBootstrapSchema,
   accountDirectorySchema,
+  accountEntrySessionHeader,
   accountBundleSchema,
   accountRpcSchema,
   accountSelectReceiptSchema,
@@ -674,6 +675,9 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
     reply(
       new Response(null, {
         status: status === 'sign-in' ? 401 : status === 'denied' ? 403 : 503,
+        ...(status === 'denied' && {
+          headers: { [accountEntrySessionHeader]: sessionId },
+        }),
       }),
     );
   const attempt = openError && (await cookies()).get(entryAttemptCookie)?.value;

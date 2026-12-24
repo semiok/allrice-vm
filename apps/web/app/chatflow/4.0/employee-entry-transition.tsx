@@ -37,7 +37,10 @@ import {
   waitForPrewarmPoll,
 } from '../../../lib/d-entry/entry-client';
 import type { AccountEntryView } from '../../../lib/d-entry/account-workbench-http';
-import { accountDeniedDraftScope } from '../../../lib/d-entry/account-workbench-wire';
+import {
+  accountDeniedDraftScope,
+  accountEntrySessionHeader,
+} from '../../../lib/d-entry/account-workbench-wire';
 import {
   accountLongPollObservedThresholdMs,
   accountPrepareRequestTimeoutMs,
@@ -340,6 +343,10 @@ export function EmployeeAccountEntry({
             : purgeAccountDraftHandoffs(),
         );
       } else if (response.status === 403 || response.status === 404) {
+        const deniedSession = UuidSchema.safeParse(
+          response.headers.get(accountEntrySessionHeader),
+        );
+        if (deniedSession.success) session.current = deniedSession.data;
         const workspaceId = UuidSchema.safeParse(query.get('workspaceId'));
         const employeeId = UuidSchema.safeParse(
           query.get('employeeInstanceId'),

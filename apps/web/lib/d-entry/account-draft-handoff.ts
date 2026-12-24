@@ -161,6 +161,7 @@ type DraftAttachmentKey = Pick<
 >;
 const pendingDraftDeletes = new Map<string, AccountDraftHandoffPointer>();
 const pendingLegacyDeletes = new Map<string, LegacyAccountDraftPointer>();
+const deferredDrafts = new Set<string>();
 
 function loginDraftPrefix(loginSessionId: string) {
   return handoffPrefix + loginSessionId.toLowerCase() + ':';
@@ -185,14 +186,6 @@ function scopeDraftPrefix(
 
 function draftAttachmentKey(pointer: DraftAttachmentKey) {
   return scopeDraftPrefix(pointer) + pointer.id;
-}
-
-function draftAttachmentKeys(pointer: DraftAttachmentKey) {
-  return [
-    draftAttachmentKey(pointer),
-    loginDraftPrefix(pointer.loginSessionId) + pointer.id,
-    handoffPrefix + pointer.id,
-  ];
 }
 
 export function openAccountIntentDatabase() {
@@ -423,10 +416,12 @@ async function discardDrafts(keys: readonly string[]) {
 async function discardHandoffPointers(
   pointers: readonly AccountDraftHandoffPointer[],
 ) {
-  const cleared = await discardDrafts(pointers.flatMap(draftAttachmentKeys));
+  const cleared = await discardDrafts(pointers.map(draftAttachmentKey));
   for (const pointer of pointers) {
-    if (cleared) pendingDraftDeletes.delete(pointer.id);
-    else pendingDraftDeletes.set(pointer.id, pointer);
+    if (cleared) {
+      pendingDraftDeletes.delete(pointer.id);
+      deferredDrafts.delete(pointer.id);
+    } else pendingDraftDeletes.set(pointer.id, pointer);
   }
   return cleared;
 }
@@ -437,7 +432,9 @@ function readDeferredDrafts(
   ready: (deferred: ReadonlySet<string>) => void,
 ) {
   const deferred = new Set(
-    pointers.filter(({ deferred }) => deferred).map(({ id }) => id),
+    pointers
+      .filter(({ id, deferred }) => deferred || deferredDrafts.has(id))
+      .map(({ id }) => id),
   );
   const unread = pointers.filter(({ id }) => !deferred.has(id));
   let remaining = unread.length;
@@ -492,7 +489,7 @@ export async function saveAccountDraftHandoffs(
                 !replaced.has(scopeDraftPrefix(pointer))
               )
                 return true;
-              for (const key of draftAttachmentKeys(pointer)) store.delete(key);
+              store.delete(draftAttachmentKey(pointer));
               return false;
             })
             .map((pointer) =>
@@ -530,7 +527,7 @@ async function readDraft(
   signal: AbortSignal,
   consume: boolean,
   allow?: (value: unknown) => boolean,
-  deferTo?: string,
+  defer?: (store: IDBObjectStore, payload: unknown) => void,
 ) {
   let retained = false;
   const value = await updateDraftStore((store) => {
@@ -541,9 +538,10 @@ async function readDraft(
         if (read.result === undefined) return;
         if (allow && !allow(read.result)) {
           retained = true;
-          if (deferTo) {
-            store.put({ ...read.result, deferred: true }, deferTo);
-            if (key !== deferTo) store.delete(key);
+          try {
+            defer?.(store, read.result);
+          } catch {
+            store.transaction.abort();
           }
         } else store.delete(key);
       };
@@ -581,43 +579,60 @@ export async function consumeAccountDraftHandoff(
   backing = captureAccountDraftStorage(),
 ) {
   const { id } = pointer;
+  const isDeferred = deferred || deferredDrafts.has(id);
   const permitted =
     allow &&
     ((stored: unknown) => {
       const parsed = payloadSchema.safeParse(stored);
       return (
         !parsed.success ||
-        allow({ ...parsed.data, ...(deferred && { deferred }) })
+        allow({ ...parsed.data, ...(isDeferred && { deferred: true }) })
       );
     });
   const attachmentKey = draftAttachmentKey(pointer);
   let value: unknown;
   let retained = false;
-  for (const key of draftAttachmentKeys(pointer)) {
+  let deferRequested = false;
+  try {
     ({ value, retained } = await readDraft(
-      key,
+      attachmentKey,
       signal,
       consume,
       permitted,
-      attachmentKey,
+      (store, payload) => {
+        deferRequested = true;
+        deferredDrafts.add(id);
+        updateDraftPointer(backing, handoffKey, (raw) => {
+          const pointers = parsePointer(raw, z.array(pointerSchema));
+          if (!pointers?.some((pointer) => pointer.id === id)) return raw;
+          return JSON.stringify(
+            pointers.map((pointer) =>
+              pointer.id === id ? { ...pointer, deferred: true } : pointer,
+            ),
+          );
+        });
+        store.put(
+          { ...payloadSchema.parse(payload), deferred: true },
+          attachmentKey,
+        );
+      },
     ));
-    if (value !== undefined) break;
+  } catch (error) {
+    if (deferRequested && !signal.aborted) return;
+    throw error;
   }
-  if (consume) {
+  if (consume && !retained) {
+    deferredDrafts.delete(id);
     updateDraftPointer(backing, handoffKey, (raw) => {
       const pointers = parsePointer(raw, z.array(pointerSchema)) ?? [];
-      const remaining = retained
-        ? pointers.map((pointer) =>
-            pointer.id === id ? { ...pointer, deferred: true } : pointer,
-          )
-        : pointers.filter((pointer) => pointer.id !== id);
+      const remaining = pointers.filter((pointer) => pointer.id !== id);
       return remaining.length ? JSON.stringify(remaining) : null;
     });
   }
   if (retained) return;
   const payload = payloadSchema.safeParse(value);
   return payload.success
-    ? { ...payload.data, ...(deferred && { deferred }) }
+    ? { ...payload.data, ...(isDeferred && { deferred: true }) }
     : undefined;
 }
 
@@ -802,6 +817,7 @@ export async function clearAccountDraftHandoff(
       () => {
         pendingDraftDeletes.clear();
         pendingLegacyDeletes.clear();
+        deferredDrafts.clear();
         return tabCleared;
       },
       () => false,
@@ -838,8 +854,7 @@ export async function clearAccountDraftHandoff(
     handoffs,
     scope.threadId ? true : purgeLegacyAccountDraftHandoff(matches, storage),
   ]);
-  if (pointersInaccessible) {
-    if (!scope.loginSessionId) return false;
+  if (pointersInaccessible && scope.loginSessionId) {
     const prefix = scopeDraftPrefix({
       ...scope,
       loginSessionId: scope.loginSessionId,

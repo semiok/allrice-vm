@@ -79,59 +79,60 @@ import {
 } from './schedule-directory';
 import { createAccountWorkbenchTiming } from './account-workbench-timing';
 
+let blockDeferredWrites = false;
+
 beforeEach(() => {
   // Auth broadcast tests install a channel they own. Node's channel can
   // deliver a previous fixture's logout after the next test has started.
   vi.stubGlobal('BroadcastChannel', undefined);
+  blockDeferredWrites = false;
   const records = new Map<string, unknown>();
   let tail = Promise.resolve();
   const database = {
     close() {},
     transaction() {
       let aborted = false;
-      let readIssued = false;
-      let scheduled = false;
+      const reads: (() => void)[] = [];
       const writes: (() => void)[] = [];
-      const complete = () => {
-        if (aborted) return;
-        for (const write of writes) write();
-        transaction.oncomplete?.();
-      };
-      const enqueue = (write: () => void) => {
-        writes.push(write);
-        if (!readIssued && !scheduled) {
-          scheduled = true;
-          tail = tail.then(complete);
-        }
-      };
       const transaction = {
         onabort: undefined as (() => void) | undefined,
         oncomplete: undefined as (() => void) | undefined,
         abort() {
           aborted = true;
+          transaction.error = new DOMException(
+            'Draft transaction aborted',
+            'AbortError',
+          );
           queueMicrotask(() => transaction.onabort?.());
         },
+        error: null as DOMException | null,
         objectStore() {
           return {
+            transaction,
             get(key: string) {
-              readIssued = true;
               const read = {
                 result: undefined as unknown,
                 onsuccess: undefined as (() => void) | undefined,
               };
-              tail = tail.then(() => {
-                if (aborted) return;
+              reads.push(() => {
                 read.result = records.get(key);
                 read.onsuccess?.();
-                complete();
               });
               return read;
             },
             put(value: unknown, key: string) {
-              enqueue(() => records.set(key, value));
+              if (
+                blockDeferredWrites &&
+                (value as { deferred?: boolean })?.deferred
+              )
+                throw new DOMException(
+                  'Attachment quota exceeded',
+                  'QuotaExceededError',
+                );
+              writes.push(() => records.set(key, value));
             },
             delete(key: string | { lower: string; upper: string }) {
-              enqueue(() => {
+              writes.push(() => {
                 if (typeof key === 'string') records.delete(key);
                 else
                   for (const record of records.keys())
@@ -142,6 +143,15 @@ beforeEach(() => {
           };
         },
       };
+      tail = tail.then(() => {
+        for (const read of reads) {
+          if (aborted) return;
+          read();
+        }
+        if (aborted) return;
+        for (const write of writes) write();
+        transaction.oncomplete?.();
+      });
       return transaction;
     },
   };
@@ -3732,9 +3742,14 @@ it('clears only the document’s own draft handoff in shared IndexedDB', async (
   }
 });
 
-it.each([false, true])(
-  'keeps a deferred attachment scoped to a matching unpublished native draft (accepted=%s)',
-  async (accepted) => {
+it.each([
+  { accepted: false, blocked: 'pointer' },
+  { accepted: true, blocked: 'pointer' },
+  { accepted: false, blocked: 'attachment' },
+  { accepted: true, blocked: 'attachment' },
+] as const)(
+  'keeps a deferred attachment scoped to a matching unpublished native draft (accepted=$accepted, blocked=$blocked)',
+  async ({ accepted, blocked }) => {
     const f = fixture();
     const tab = new Map<string, string>();
     let pointerWriteBlocked = false;
@@ -3792,7 +3807,8 @@ it.each([false, true])(
         ],
         () => true,
       );
-      pointerWriteBlocked = true;
+      pointerWriteBlocked = blocked === 'pointer';
+      blockDeferredWrites = blocked === 'attachment';
       expect(
         await first.workbench.consumeDraftHandoff!(
           scope,
@@ -3802,7 +3818,10 @@ it.each([false, true])(
         ),
       ).toBeUndefined();
       pointerWriteBlocked = false;
-      expect(readAccountDraftHandoffs()[0]?.deferred).toBeUndefined();
+      blockDeferredWrites = false;
+      expect(readAccountDraftHandoffs()[0]?.deferred).toBe(
+        blocked === 'attachment' ? true : undefined,
+      );
       const recoverOriginal = (payload: { editor?: { text: string } }) =>
         payload.editor?.text === editor.text;
       const reclaim = next.workbench.consumeDraftHandoff!;

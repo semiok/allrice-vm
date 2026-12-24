@@ -186,6 +186,7 @@ suite('4.1 single-document workbench entry', () => {
     ['entry', 401],
     ['entry', 403],
     ['entry', 404],
+    ['entry-no-storage', 403],
     ['prepare', 401],
     ['prepare', 403],
     ['prepare', 404],
@@ -198,6 +199,7 @@ suite('4.1 single-document workbench entry', () => {
       const page = await browser.newPage();
       const origin = 'http://entry-draft.test';
       const entryUrl = origin + '/?' + new URLSearchParams(coldSelection);
+      const blockedStorage = phase === 'entry-no-storage';
       const explicitLogout = phase === 'explicit-logout';
       const broadcast = phase === 'logout-broadcast';
       const replaced =
@@ -220,6 +222,13 @@ suite('4.1 single-document workbench entry', () => {
             });
           if (url.pathname.endsWith('/account/entry')) {
             if (phase === 'entry') return route.fulfill({ status });
+            if (blockedStorage)
+              return route.fulfill({
+                status,
+                headers: {
+                  'x-allrice-entry-session-id': coldContext.sessionId,
+                },
+              });
             return route.fulfill({
               json: {
                 kind: 'opening',
@@ -251,11 +260,32 @@ suite('4.1 single-document workbench entry', () => {
         const marker = 'allrice:account-draft-handoff:v2';
         const current = crypto.randomUUID();
         const other = crypto.randomUUID();
+        const currentThread = crypto.randomUUID();
+        const otherThread = crypto.randomUUID();
+        const otherEmployee = crypto.randomUUID();
+        const currentKey = [
+          marker,
+          coldContext.sessionId,
+          coldSelection.workspaceId,
+          coldSelection.employeeInstanceId,
+          currentThread,
+          current,
+        ].join(':');
+        const otherKey = [
+          marker,
+          otherLogin,
+          otherWorkspace,
+          otherEmployee,
+          otherThread,
+          other,
+        ].join(':');
         await page.evaluate(
           async ({
             marker,
             current,
+            currentKey,
             other,
+            otherKey,
             otherLogin,
             otherWorkspace,
             currentThread,
@@ -277,11 +307,11 @@ suite('4.1 single-document workbench entry', () => {
                 const store = tx.objectStore('intents');
                 store.put(
                   { files: [new File(['old bytes'], 'private.txt')] },
-                  marker + ':' + login.sessionId + ':' + current,
+                  currentKey,
                 );
                 store.put(
                   { files: [new File(['other employee bytes'], 'other.txt')] },
-                  marker + ':' + otherLogin + ':' + other,
+                  otherKey,
                 );
                 for (const key of [
                   marker + ':' + login.sessionId,
@@ -333,12 +363,14 @@ suite('4.1 single-document workbench entry', () => {
           {
             marker,
             current,
+            currentKey,
             other,
+            otherKey,
             otherLogin,
             otherWorkspace,
-            currentThread: crypto.randomUUID(),
-            otherThread: crypto.randomUUID(),
-            otherEmployee: crypto.randomUUID(),
+            currentThread,
+            otherThread,
+            otherEmployee,
             selection: coldSelection,
             login: coldContext,
           },
@@ -391,6 +423,18 @@ suite('4.1 single-document workbench entry', () => {
           await page.waitForURL(origin + '/login?**');
         } else {
           const retryScopedCleanup = phase === 'entry' && status === 403;
+          if (blockedStorage)
+            await page.addInitScript(() => {
+              Object.defineProperty(window, 'sessionStorage', {
+                configurable: true,
+                get() {
+                  throw new DOMException(
+                    'Storage is disabled',
+                    'SecurityError',
+                  );
+                },
+              });
+            });
           if (retryScopedCleanup)
             await page.addInitScript(() => {
               const remove = IDBObjectStore.prototype.delete;
@@ -424,39 +468,44 @@ suite('4.1 single-document workbench entry', () => {
               .locator('[data-employee-entry-status="denied"]')
               .waitFor();
         }
-        const remaining = await page.evaluate(async (key) => {
-          const db = await new Promise<IDBDatabase>((resolve, reject) => {
-            const request = indexedDB.open('allrice-account-new', 1);
-            request.onsuccess = () => resolve(request.result);
-            request.onerror = () => reject(request.error);
-          });
-          try {
-            const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
-              const request = db
-                .transaction('intents')
-                .objectStore('intents')
-                .getAllKeys();
+        const remaining = await page.evaluate(
+          async ({ key, blockedStorage }) => {
+            const db = await new Promise<IDBDatabase>((resolve, reject) => {
+              const request = indexedDB.open('allrice-account-new', 1);
               request.onsuccess = () => resolve(request.result);
               request.onerror = () => reject(request.error);
             });
-            const pointers = JSON.parse(
-              sessionStorage.getItem(key) ?? '[]',
-            ) as { id: string }[];
-            return { pointers: pointers.map(({ id }) => id), keys };
-          } finally {
-            db.close();
-          }
-        }, marker);
+            try {
+              const keys = await new Promise<IDBValidKey[]>(
+                (resolve, reject) => {
+                  const request = db
+                    .transaction('intents')
+                    .objectStore('intents')
+                    .getAllKeys();
+                  request.onsuccess = () => resolve(request.result);
+                  request.onerror = () => reject(request.error);
+                },
+              );
+              const pointers = blockedStorage
+                ? []
+                : (JSON.parse(sessionStorage.getItem(key) ?? '[]') as {
+                    id: string;
+                  }[]);
+              return { pointers: pointers.map(({ id }) => id), keys };
+            } finally {
+              db.close();
+            }
+          },
+          { key: marker, blockedStorage },
+        );
         const preserveSibling = !clearsLogin || replaced;
         const removedLocalTab = status === 401 && phase === 'entry';
         expect(remaining.pointers).toEqual(
-          preserveSibling && !removedLocalTab ? [other] : [],
+          preserveSibling && !removedLocalTab && !blockedStorage ? [other] : [],
         );
         expect(remaining.keys.toSorted()).toEqual(
           [
-            ...(preserveSibling && !removedLocalTab
-              ? [marker + ':' + otherLogin + ':' + other]
-              : []),
+            ...(preserveSibling && !removedLocalTab ? [otherKey] : []),
             ...(!clearsLogin
               ? [marker + ':' + coldContext.sessionId + ':orphan']
               : []),
