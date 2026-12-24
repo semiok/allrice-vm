@@ -301,7 +301,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         (server.address() as AddressInfo).port +
         accountMcpPath;
       const scope = { id: nativeSessionId, hostGeneration: host.generation };
-      const mount = { ...scope, mount: { appKey: 'gmail', generation: 1 } };
+      const mount = {
+        ...scope,
+        mount: { appKey: 'gmail' as const, generation: 1 },
+      };
       const proof = (
         name: string,
         callId: string,
@@ -626,7 +629,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           provider_reference: 'log_fixture',
         });
         const history = await readMcpRuntimeDisclosure(f.db, f.person, [
-          { employeeInstanceId: f.employee.id, appKey: 'gmail', generation: 1 },
+          {
+            workspaceId: f.person.workspaceId,
+            employeeInstanceId: f.employee.id,
+            appKey: 'gmail',
+            generation: 1,
+          },
         ]);
         expect(history.size).toBe(0);
       } finally {

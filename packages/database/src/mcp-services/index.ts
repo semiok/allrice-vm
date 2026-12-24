@@ -7,6 +7,7 @@ export {
   isConfirmedMcpPublicationRollback,
   mcpServiceScope,
   type Envelope,
+  type McpServiceAppScope,
   type McpServiceScope,
   type McpOAuthAppBinding,
   type McpOAuthProvider,

@@ -2259,8 +2259,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         test.signal,
         first,
         tx,
-        (locked, active, readPrincipal) =>
-          admission.lockAdmission(active, locked, readPrincipal),
+        (locked, active, readPrincipal) => {
+          expect(locked).toBe(tx);
+          return admission.lockAdmission(active, tx, readPrincipal);
+        },
       ),
     );
     expect(first).toHaveBeenCalledOnce();
