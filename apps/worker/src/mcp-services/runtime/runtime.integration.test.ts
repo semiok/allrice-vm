@@ -1,3 +1,4 @@
+import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
 import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -227,15 +228,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
         values (${f.user},${f.org},${taskId},${host.generation},${host.vmId},${nativeSessionId},'streaming',${messageId},5)`;
       await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
-        values (${taskId},${f.org},${f.workspace},${f.user},'running',${db.json(
-          {
-            rootSessionId: nativeSessionId,
-            employeeInstanceId: employee.id,
-            vmId: host.vmId,
-          },
-        )})`;
+        values (${runId},${f.org},${f.workspace},${f.user},'running',${db.json({
+          rootSessionId: nativeSessionId,
+          employeeInstanceId: employee.id,
+          vmId: host.vmId,
+        })})`;
       await db`insert into allrice_run_events (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
-        values (${modelExecutionId},${f.org},${f.workspace},${taskId},1,'step.started',${db.json(
+        values (${modelExecutionId},${f.org},${f.workspace},${runId},1,'step.started',${db.json(
           {
             source: 'dsh-native-attempt',
             kind: 'assistant',
@@ -367,6 +366,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       return {
         db,
         context,
+        host,
+        jobId,
+        goal,
         person,
         root: {
           ...person,
@@ -787,6 +789,132 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     }, 20_000);
 
+    it('binds a native Goal tool occurrence to the current recorded round', async () => {
+      const provider = vi.fn<typeof fetch>(async () =>
+        Response.json({ successful: true, data: { sent: true } }),
+      );
+      const f = await setup(provider, 'goal');
+      try {
+        const args = {
+          to: 'foo@example.test',
+          subject: 'goal',
+          body: 'fixture',
+        };
+        const proof = f.proof('send_email', 'goal-before-pause');
+        await expect(
+          f.rpc('tools/call', { name: 'send_email', arguments: args }, proof),
+        ).resolves.toMatchObject({ result: { content: expect.any(Array) } });
+        await f.db`update allrice_d_entry_task_queue
+          set input=${f.db.json({
+            goal: {
+              ...f.goal,
+              pause: {
+                scope: f.goal.rounds[0]!.scope,
+                expected: { id: 'fixture-goal', revision: 1 },
+              },
+            },
+          })} where id=${proof.taskId}`;
+        await expect(
+          f.invoke('send_email', 'goal-after-pause', args),
+        ).resolves.toMatchObject({ error: { code: -32001 } });
+        expect(provider).toHaveBeenCalledOnce();
+      } finally {
+        await f.close();
+      }
+    }, 20_000);
+
+    it('uses the adopted parent Run and exact permission epoch for a subagent', async () => {
+      const provider = vi.fn<typeof fetch>(async () =>
+        Response.json({ successful: true, data: { messages: [] } }),
+      );
+      const f = await setup(provider);
+      const childId = randomUUID();
+      const childRun = randomUUID();
+      const modelExecutionId = randomUUID();
+      const modelAttemptId = randomUUID();
+      try {
+        const proof = f.proof('search_messages', 'subagent-call');
+        const { organizationId, workspaceId, personId } = f.person;
+        const employeeInstanceId = f.employee.id;
+        const parent = proof.nativeSessionId;
+        await f.db`insert into allrice_d_entry_employee_sessions
+          (vm_id, native_session_id, organization_id, workspace_id, person_id,
+            employee_instance_id, thread_id, native_workspace_id, cwd, preset_id,
+            parent_native_session_id)
+          select vm_id, ${childId}, organization_id, workspace_id, person_id,
+            employee_instance_id, thread_id, native_workspace_id, cwd, preset_id, native_session_id
+          from allrice_d_entry_employee_sessions where vm_id=${f.host.vmId} and native_session_id=${parent}`;
+        await f.db`insert into allrice_runs (id, organization_id, workspace_id, owner_id, state, execution_spec)
+          values (${childRun}, ${organizationId}, ${workspaceId}, ${personId}, 'running',
+            ${f.db.json({ rootSessionId: parent, employeeInstanceId, vmId: f.host.vmId })})`;
+        const employee = {
+          session: { ...f.root, employeeInstanceId },
+          rootNativeSessionId: parent,
+        };
+        await f.db`insert into allrice_d_entry_business_run_origins (run_id, origin)
+          values (${proof.taskId}, ${f.db.json({ employee, source: { kind: 'human' } })}),
+            (${childRun}, ${f.db.json({
+              employee: {
+                ...employee,
+                session: { ...employee.session, nativeSessionId: childId },
+              },
+              source: {
+                kind: 'child',
+                parentSessionId: parent,
+                parentRunId: proof.taskId,
+                inheritedRequestIds: [proof.taskId],
+              },
+            })})`;
+        await f.db`insert into allrice_run_events
+          (id, organization_id, workspace_id, run_id, sequence, event_type, payload)
+          values (${modelExecutionId}, ${organizationId}, ${workspaceId}, ${childRun}, 1, 'step.started',
+            ${f.db.json({
+              source: 'dsh-native-attempt',
+              kind: 'assistant',
+              sessionId: childId,
+              parentSessionId: parent,
+              vmInstanceId: f.host.instanceId,
+              nativeInstanceId: f.jobId,
+              leaseEpoch: f.host.leaseEpoch,
+              turn: 1,
+              cursor: 7,
+              attemptId: modelAttemptId,
+            })})`;
+        const epoch = await f.db.begin((tx) =>
+          readSubagentPluginGrant(tx, { ...f.person, employeeInstanceId }),
+        );
+        if (!epoch) throw Error('Fixture subagent grant missing');
+        const child = {
+          ...proof,
+          nativeSessionId: childId,
+          parentNativeSessionId: parent,
+          depth: 1,
+          modelExecutionId,
+          modelAttemptId,
+          subagentEpoch: epoch,
+        };
+        const mount = { ...f.mount, id: childId };
+        const args = {
+          name: 'search_messages',
+          arguments: { query: 'fixture' },
+        };
+        await expect(
+          f.rpc(
+            'tools/call',
+            args,
+            { ...child, subagentEpoch: randomUUID() },
+            mount,
+          ),
+        ).resolves.toMatchObject({ error: { code: -32001 } });
+        await expect(
+          f.rpc('tools/call', args, child, mount),
+        ).resolves.toMatchObject({ result: { content: expect.any(Array) } });
+        expect(provider).toHaveBeenCalledOnce();
+      } finally {
+        await f.close();
+      }
+    }, 20_000);
+
     it('rejects an exact tool occurrence when an A2 freeze commits before dispatch', async () => {
       const provider = vi.fn<typeof fetch>();
       const f = await setup(provider);
@@ -802,7 +930,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             subject: 'status',
             body: 'fixture',
           }),
-        ).resolves.toHaveProperty('error');
+        ).resolves.toMatchObject({ error: { data: { notDispatched: true } } });
         expect(provider).not.toHaveBeenCalled();
         await expect(
           readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
