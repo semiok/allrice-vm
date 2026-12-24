@@ -208,7 +208,7 @@ export function createAccountMcpGateway(options: {
         }
         case 'ping':
           return send({});
-        case 'allrice/catalog':
+        case 'allrice/catalog': {
           if (mount || call) throw new EgressError('DENIED');
           const grant = await admission.catalog(
             request,
@@ -224,6 +224,7 @@ export function createAccountMcpGateway(options: {
                 .map(({ name }) => name),
             })),
           });
+        }
         case 'tools/list': {
           if (!mount) throw new EgressError('DENIED');
           const { services } = await admission.catalog(
