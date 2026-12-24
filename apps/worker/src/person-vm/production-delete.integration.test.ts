@@ -1631,15 +1631,28 @@ suite(
           expiredTicket,
         );
         expect(f.dispatch).not.toHaveBeenCalled();
+        const replacement = f.pauseDispatch();
         const next = await f.openTicket();
+        const startupWait = { timeout: 5_000 };
+        await vi.waitFor(() => replacement.entered.promise, startupWait);
+        expect(await f.status(next)).toEqual({
+          status: 200,
+          json: { state: 'starting' },
+        });
+        replacement.resume.resolve();
+        // Join the replacement start before timing its HTTP publication.
+        expect(
+          await vi.waitFor(() => replacement.finished.promise, startupWait),
+        ).toBe(true);
         expect(await f.ready(next)).toMatchObject({
           vmId: expect.not.stringContaining(prior.vmId),
           leaseEpoch: 1,
         });
+        expect(f.dispatch).toHaveBeenCalledOnce();
       } finally {
         await f.close();
       }
-    });
+    }, 15_000);
     it('retains the complete image when an administrator is revoked or detach cannot be confirmed', async () => {
       const owner = await createTarget();
       const personId = owner.actor.id;
