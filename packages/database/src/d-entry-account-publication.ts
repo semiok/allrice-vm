@@ -347,6 +347,23 @@ function monotonicPortalDeadline(expiresAt?: number) {
   };
 }
 
+async function requireLiveTenant(
+  tx: TransactionSql,
+  personId: string,
+  excludedOrganization?: string,
+) {
+  const [allowed] = await tx`select 1 from allrice_memberships m
+    join allrice_organizations o on o.id=m.organization_id and o.archived_at is null
+    where m.user_id=${personId} and m.active
+      and (${excludedOrganization ?? null}::uuid is null or o.id<>${excludedOrganization ?? null}::uuid)
+      and (m.workspace_id is null or exists (
+        select from allrice_workspaces w
+        where w.id=m.workspace_id and w.organization_id=o.id and w.archived_at is null
+      ))
+    limit 1`;
+  if (!allowed) throw new DEntryAccountAuthorityRevoked();
+}
+
 async function lockBrowser(
   tx: TransactionSql,
   scope: Pick<
@@ -403,12 +420,14 @@ async function lockBrowser(
       ))=${workspaceIds.length} as all_workspaces`;
   const received = performance.now();
   if (!authorized) throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
-  if (!authorized.person_live) throw new DEntryAccountBrowserRevoked();
+  if (!authorized.person_live) throw new DEntryAccountAuthorityRevoked();
   const { remaining, all_workspaces } = authorized;
+  const bound = authorized.workspace_live && authorized.workspace_member;
+  // A trusted account refusal takes precedence over a coincident expiry.
+  if (!bound) await requireLiveTenant(tx, personId);
   if (remaining === null || remaining <= 0)
     return { publishBefore: -Infinity, confirmedExpiredAt: -Infinity };
-  if (!authorized.workspace_live || !authorized.workspace_member)
-    throw new DEntryAccountBrowserRevoked();
+  if (!bound) throw new DEntryAccountBrowserRevoked();
   if (!all_workspaces) throw new DEntryAccountPublicationSourceDenied();
   if (!Number.isFinite(remaining))
     throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
@@ -426,6 +445,8 @@ export class DEntryAccountBrowserRevoked extends DataAccessError {
     super('authorization_denied');
   }
 }
+
+class DEntryAccountAuthorityRevoked extends DEntryAccountBrowserRevoked {}
 
 export class DEntryAccountPublicationSourceDenied extends DataAccessError {
   constructor(
@@ -450,15 +471,17 @@ async function lockBrowserRelease(
       tx,
     );
     if (admin !== (scope.accountKind === 'platform_admin'))
-      throw new DEntryAccountBrowserRevoked();
+      throw new DEntryAccountAuthorityRevoked();
   }
   if (
     !hasDEntryPersonRelease(
       await readDEntryReleasePolicy(tx, true, signal),
       scope,
     )
-  )
+  ) {
+    await requireLiveTenant(tx, scope.personId, scope.organizationId);
     throw new DEntryAccountBrowserRevoked();
+  }
 }
 
 /** Classify a refusal for an already-bound document or peer. This read
@@ -491,6 +514,7 @@ export async function explainDEntryAccountBrowserDenial(
       return login;
     },
   ).catch((error: unknown) => {
+    if (error instanceof DEntryAccountAuthorityRevoked) throw error;
     if (portalExpired()) throw new DataAccessError('authentication_required');
     throw error;
   });
@@ -866,16 +890,41 @@ async function lockSources(
   const threadIds = [
     ...new Set(threads.map((source) => source.threadId!.toLowerCase())),
   ].sort();
+  const roots = threads.filter(
+    (source) => source.nativeSessionId !== undefined,
+  );
+  if (roots.length && !owner) return deny();
+  const a2Ids = [
+    ...new Set(
+      sources
+        .filter((source) => source.a2WriteOpen)
+        .map((source) => source.employeeInstanceId),
+    ),
+  ].sort();
+  // A2 still runs between the thread and native locks for write proofs.
+  const batchedRoots = roots.length > 0 && a2Ids.length === 0;
+  const nativeRows = batchedRoots
+    ? readLockedNativeSources(
+        tx,
+        scope,
+        owner!.vmId,
+        roots,
+        tx`and (select count(*) from bindings)=${threadIds.length}`,
+      )
+    : undefined;
   // A catalog writer may already hold the employee or deployment and be
   // about to update the assignment. Take these locks without waiting while
   // we hold the assignment. The publication budget retries a lock conflict
   // in a fresh transaction. A deployment-only write also orders with enqueue.
-  const rows = await tx<
+  const [locked] = await tx<
     {
       eligible: boolean;
-      id: string | null;
-      employee_instance_id: string | null;
-      archived_at: Date | null;
+      threads: {
+        id: string;
+        employee_instance_id: string | null;
+        archived_at: string | null;
+      }[];
+      native: NativeSourceRow[] | null;
     }[]
   >`
     with catalog as materialized (
@@ -905,17 +954,26 @@ async function lockSources(
         and (${pageHistory} or s.visibility='private') and s.execution_generation='4.0'
       order by s.id for share of s
     )
-    select admission.eligible,bindings.id,bindings.employee_instance_id,bindings.archived_at
-    from admission left join bindings on true`;
-  if (!rows[0]?.eligible)
+    ${nativeRows ? tx`, native as materialized (${nativeRows})` : tx``}
+    select admission.eligible,
+      coalesce((select jsonb_agg(to_jsonb(b)) from bindings b), '[]'::jsonb) as threads,
+      ${
+        nativeRows
+          ? tx`coalesce((select jsonb_agg(to_jsonb(n)) from native n), '[]'::jsonb)`
+          : tx`null`
+      } as native
+    from admission`;
+  if (!locked?.eligible)
     throw new DEntryAccountPublicationSourceDenied(
       'authorization_denied',
       ids.length === 1 ? { employeeInstanceId: ids[0]! } : undefined,
     );
-  const bindings = new Map(rows.map((row) => [row.id, row]));
+  const bindings = new Map(locked.threads.map((row) => [row.id, row]));
   for (const source of threads) {
     const binding = bindings.get(source.threadId!.toLowerCase());
-    const archivedAt = binding?.archived_at?.toISOString() ?? null;
+    const archivedAt = binding?.archived_at
+      ? new Date(binding.archived_at).toISOString()
+      : null;
     if (
       binding?.employee_instance_id !==
         source.employeeInstanceId.toLowerCase() ||
@@ -927,13 +985,6 @@ async function lockSources(
       });
     if (archivedAt !== (source.threadArchivedAt ?? null)) return deny();
   }
-  const a2Ids = [
-    ...new Set(
-      sources
-        .filter((source) => source.a2WriteOpen)
-        .map((source) => source.employeeInstanceId),
-    ),
-  ].sort();
   if (
     a2Ids.length &&
     (await hasDEntryAccountSourcesA2Freeze(
@@ -943,13 +994,12 @@ async function lockSources(
     ))
   )
     return deny();
-  const roots = threads.filter(
-    (source) => source.nativeSessionId !== undefined,
-  );
-  if (roots.length) {
-    if (!owner) return deny();
-    await lockNativeSources(tx, scope, owner.vmId, roots);
-  }
+  if (roots.length)
+    assertNativeSources(
+      locked.native ??
+        (await readLockedNativeSources(tx, scope, owner!.vmId, roots)),
+      roots,
+    );
   let issue:
     DEntryAccountModelPolicyBusy | DEntryAccountPublicationStale | undefined;
   for (const source of sources) {
@@ -1011,31 +1061,41 @@ async function lockSources(
   return issue;
 }
 
-async function lockNativeSources(
+type NativeSourceRow = {
+  thread_id: string;
+  employee_instance_id: string;
+  native_session_id: string;
+  native_workspace_id: string;
+  native_row: string;
+  parent_native_session_id: string | null;
+};
+
+function readLockedNativeSources(
   tx: TransactionSql,
   { organizationId, workspaceId, personId }: DEntryAccountPublication,
   vmId: string,
   roots: DEntryAccountPublicationSource[],
+  afterThreads = tx``,
 ) {
   const children = [
     ...new Set(roots.flatMap((root) => root.directSubagentIds ?? [])),
   ];
-  const native = await tx<
-    {
-      thread_id: string;
-      employee_instance_id: string;
-      native_session_id: string;
-      native_workspace_id: string;
-      native_row: string;
-      parent_native_session_id: string | null;
-    }[]
+  return tx<
+    NativeSourceRow[]
   >`select thread_id,employee_instance_id,native_session_id,native_workspace_id,
       xmin::text as native_row,parent_native_session_id
     from allrice_d_entry_employee_sessions
     where thread_id=any(${roots.map((root) => root.threadId!)}::uuid[]) and vm_id=${vmId}
       and organization_id=${organizationId} and person_id=${personId} and workspace_id=${workspaceId}
       and (parent_native_session_id is null or native_session_id=any(${children}::text[]))
+      ${afterThreads}
     order by thread_id,parent_native_session_id nulls first,native_session_id for share`;
+}
+
+function assertNativeSources(
+  native: NativeSourceRow[],
+  roots: DEntryAccountPublicationSource[],
+) {
   const byThread = new Map(
     native
       .filter(
@@ -1789,6 +1849,9 @@ export async function publishDEntryAccountOutput(
   } catch (error) {
     // A disconnect can reject BEGIN before its callback returns. Use the
     // facts already established for this frame to decide its close reason.
+    if (confirmedDenial instanceof DEntryAccountAuthorityRevoked)
+      throw confirmedDenial;
+    if (error instanceof DEntryAccountAuthorityRevoked) throw error;
     if (
       portalExpired() ||
       performance.now() >=

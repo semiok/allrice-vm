@@ -11,6 +11,7 @@ import { IdentityError } from '@allrice/database';
 import { pluginCarrierFixture } from '../../../../packages/dsh-web-composition/tests/fixtures/employee-plugin-carrier';
 import { createAccountReadLifetime } from '../../../../packages/dsh-web-composition/src/employee-account-read-lifetime';
 import {
+  readDraftCheckpoint,
   readDraftModelSelection,
   readDraftStorageBaseline,
   writeDraftCheckpoint,
@@ -7922,7 +7923,11 @@ describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)',
     expect(readsA.aborted).toBe(false);
 
     // Sibling Window B logs in while Window A stays completely visible.
-    broadcastAuthEpoch('login', undefined, a.workbench.loginSessionId!);
+    broadcastAuthEpoch(
+      'login',
+      undefined,
+      a.workbench.loginSessionId!.toUpperCase(),
+    );
     expect(a.workbench.signal.aborted).toBe(true);
     expect(a.workbench.signal.reason).toBe('sign-in');
     expect(readsA.aborted).toBe(true);
@@ -9491,7 +9496,7 @@ it('withdraws the native document when a replacement mux attests a different Hos
   }
 });
 
-it('carries unconsumed prefill from a committed native draft into its replacement', async () => {
+it('carries cold-start prefill into the replacement and consumes it after the native draft is saved', async () => {
   const f = fixture(true, true, false);
   const tab = new Map<string, string>();
   vi.stubGlobal('sessionStorage', {
@@ -9552,21 +9557,52 @@ it('carries unconsumed prefill from a committed native draft into its replacemen
       workspaceStartedAt,
     });
     const { workspaceId, employeeInstanceId } = f.first;
-    const next = createAccountWorkbenchBrowser(
-      {
-        ...f.bootstrap,
-        initial: { workspaceId, employeeInstanceId, mode: 'draft' },
-      },
-      f.workbench.loginSessionId!,
-      { root: '', bundles: [] },
-    );
+    const reload = () =>
+      createAccountWorkbenchBrowser(
+        {
+          ...f.bootstrap,
+          initial: { workspaceId, employeeInstanceId, mode: 'draft' },
+        },
+        f.workbench.loginSessionId!,
+        { root: '', bundles: [] },
+      );
+    const next = reload();
     try {
       expect(next.workbench.initialPrefill).toBe(prompt);
+      const root = next.workbench
+        .getDirectory()!
+        .roots.find(({ target }) => target.threadId === f.first.threadId)!;
+      const scope = {
+        ...root.target,
+        employeeVersionId: projection.workspace.employees[0]!.currentVersion.id,
+      };
+      const login = f.workbench.loginSessionId!;
+      const appended = '原有草稿\n' + prompt;
+      next.workbench.consumeInitialPrefill!(root, prompt, appended);
       expect(readAccountDraftContinuation()).toMatchObject({
-        loginSessionId: f.workbench.loginSessionId,
+        loginSessionId: login,
         operationId: f.first.threadId,
         prompt,
       });
+      writeDraftCheckpoint(login, scope, JSON.stringify(appended));
+      next.workbench.consumeInitialPrefill!(root, prompt, appended);
+      const pointer = readAccountDraftContinuation();
+      expect(pointer).toMatchObject({
+        exact: true,
+        operationId: f.first.threadId,
+        loginSessionId: login,
+      });
+      expect(pointer?.prompt).toBeUndefined();
+      const edited = '用户修改后仍未发送的草稿';
+      writeDraftCheckpoint(login, scope, JSON.stringify(edited));
+      const afterEdit = reload();
+      try {
+        expect(afterEdit.workbench.initialPrefill).toBeUndefined();
+        expect(readDraftCheckpoint(login, scope)).toBe(edited);
+        expect(readAccountDraftContinuation()).toEqual(pointer);
+      } finally {
+        afterEdit.retire();
+      }
     } finally {
       next.retire();
     }

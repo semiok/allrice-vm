@@ -1370,6 +1370,62 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       }
     }, 25_000);
 
+    it.each([401, 403])(
+      'resolves a task queue authority failure in the originating login (%s)',
+      async (status) => {
+        let reject = false;
+        const { page, loginSessionId } = await open((route) =>
+          route.fulfill({ status: reject ? status : 503 }),
+        );
+        try {
+          const current = crypto.randomUUID();
+          const keys = [loginSessionId, current].map(
+            (id) => 'allrice:d-entry:conversation:v1:' + id + '/queue-test',
+          );
+          await page.evaluate((draftKeys) => {
+            for (const key of draftKeys) sessionStorage.setItem(key, 'draft');
+          }, keys);
+          const queue = page.getByRole('group', {
+            name: '任务队列',
+            exact: true,
+          });
+          await queue.getByText('任务队列读取失败', { exact: true }).waitFor();
+          reject = true;
+          await queue
+            .getByRole('button', { name: '重试', exact: true })
+            .click();
+          if (status === 401) {
+            await expect
+              .poll(() =>
+                page.evaluate(
+                  () => window.__ALLRICE_ACCOUNT_WORKBENCH__?.signal.reason,
+                ),
+              )
+              .toBe('sign-in');
+          } else {
+            await queue
+              .getByText('登录或权限已变化，请刷新工作台。', { exact: true })
+              .waitFor();
+            expect(
+              await page.evaluate(() => window.__f0Document.hasAuthority()),
+            ).toBe(true);
+          }
+          await expect
+            .poll(() =>
+              page.evaluate(
+                (draftKeys) =>
+                  draftKeys.map((key) => sessionStorage.getItem(key)),
+                keys,
+              ),
+            )
+            .toEqual([status === 401 ? null : 'draft', 'draft']);
+        } finally {
+          await page.close();
+        }
+      },
+      20_000,
+    );
+
     it(
       'keeps the confirmed session and paints the plugin shell before held receipts',
       { timeout: 50_000 },

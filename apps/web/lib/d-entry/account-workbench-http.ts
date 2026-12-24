@@ -112,6 +112,7 @@ import {
   readStartupProfileAssetUrls,
 } from './released-profile-assets';
 import { publicProfileModules } from './public-profile-warmup';
+import { loginLandingScript } from '../portal/login-landing';
 import { dEntryErrorResponse, identityDenialResponse } from './responses';
 
 async function currentAccountRequest(request: Request) {
@@ -873,7 +874,7 @@ export function accountDraftSelection<
 const accountIdentityDenialStatus = new Map([
   ['entry', 403],
   ['status', 403],
-  ['select', 403],
+  ['select', 410],
   ['prepare', 403],
   ['first-entry', 403],
   ['renew', 410],
@@ -1825,7 +1826,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
             workspaceStartScope(input.context.sessionId, selection),
           )
         : '';
-    const html = `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}<title>员工工作区</title>${modules}${styles}${theme.canvas}${accountWorkbenchLoading.styles}</head><body${theme.body}>${theme.beforeApp}${starting}<div id="app" style="height:100%"></div>${accountWorkbenchLoading.overlayFor('mode' in selection)}<script type="application/json" id="allrice-account-bootstrap">${state}</script>${entry}</body></html>`;
+    const html = `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}<title>员工工作区</title><script>${loginLandingScript}</script>${modules}${styles}${theme.canvas}${accountWorkbenchLoading.styles}</head><body${theme.body}>${theme.beforeApp}${starting}<div id="app" style="height:100%"></div>${accountWorkbenchLoading.overlayFor('mode' in selection)}<script type="application/json" id="allrice-account-bootstrap">${state}</script>${entry}</body></html>`;
     const totalSsrMs = Math.max(
       0,
       Math.round(performance.now() - ssrStartedAt),

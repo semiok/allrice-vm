@@ -80,7 +80,12 @@ export async function readAccountPromptReceipt(
   requestId: string,
   signal: AbortSignal,
   retireUnrecorded = false,
-) {
+): Promise<{
+  withdrawn: boolean;
+  loginRequired?: true;
+  empty?: true;
+  receipt?: PromptReceipt;
+}> {
   const response = await fetch(
     '/api/v1/me/native-task-queue?' +
       new URLSearchParams({
@@ -104,8 +109,9 @@ export async function readAccountPromptReceipt(
     },
   );
   signal.throwIfAborted();
+  if (response.status === 401) return { withdrawn: false, loginRequired: true };
   if (!response.ok) {
-    const withdrawn = [401, 403, 404, 409, 410].includes(response.status);
+    const withdrawn = [403, 404, 409, 410].includes(response.status);
     if (!withdrawn && retireUnrecorded)
       throw Error('prompt_retirement_unavailable');
     return { withdrawn };
@@ -130,6 +136,7 @@ export function createAccountFirstPromptTracker(
     requestId: string,
     replacedRequestId?: string,
   ) => void | Promise<void>,
+  onLoginRequired?: () => void,
 ) {
   const records = new Map<AbortSignal, Pending>();
   const confirmed = new WeakMap<AbortSignal, string>();
@@ -236,9 +243,15 @@ export function createAccountFirstPromptTracker(
       requestId,
       signal,
       retireUnrecorded,
-    );
+    ).then((result) => {
+      if (result.loginRequired && !signal.aborted) tracker.retireLogin();
+      return result;
+    });
   }
   const tracker = {
+    retireLogin() {
+      onLoginRequired?.();
+    },
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => listeners.delete(listener);

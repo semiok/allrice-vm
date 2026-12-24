@@ -173,11 +173,14 @@ export function readDraftStorageBaseline(
 export function readDraftCheckpoint(
   login: string | undefined,
   scope: StoredDraftScope,
+  storage?: Pick<Storage, 'getItem'>,
 ): DraftInput | undefined {
   const key = accountDraftKey(login, scope, 'editor-checkpoint');
   if (!key) return;
   try {
-    return storedNativeDraft(JSON.parse(sessionStorage.getItem(key) ?? 'null'));
+    return storedNativeDraft(
+      JSON.parse((storage ?? sessionStorage).getItem(key) ?? 'null'),
+    );
   } catch {
     // Draft storage can be blocked.
   }

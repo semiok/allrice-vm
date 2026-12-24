@@ -24,13 +24,13 @@ export const DEntryThreadSelectionInputSchema =
 
 export const DEntryIdentitySchema = z
   .object({
-    organizationId: UuidSchema,
-    workspaceId: UuidSchema,
-    personId: UuidSchema,
-    employeeInstanceId: UuidSchema,
+    organizationId: selectorUuid,
+    workspaceId: selectorUuid,
+    personId: selectorUuid,
+    employeeInstanceId: selectorUuid,
     employeeRevision: z.number().int().positive(),
-    employeeVersionId: UuidSchema,
-    threadId: UuidSchema.nullable(),
+    employeeVersionId: selectorUuid,
+    threadId: selectorUuid.nullable(),
   })
   .strict();
 export type DEntryIdentity = z.infer<typeof DEntryIdentitySchema>;

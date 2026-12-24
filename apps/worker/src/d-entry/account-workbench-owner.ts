@@ -99,6 +99,7 @@ type NativeCarrier = Pick<
       selection: DEntryAccountWorkbenchRoot,
       directoryRevision?: number,
       activeDraftThreadId?: string,
+      admittedDirectory?: DEntryAccountDirectory,
     ): void;
     publishedDirectoryRootIds?(): string[];
     didPublishDirectory?(
@@ -1330,6 +1331,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         mark = publishedRevision,
         retainThreadId?: string,
         draftThreadId?: string,
+        admittedDirectory?: DEntryAccountDirectory,
       ) {
         if (prepared.chosen.threadId !== activeSelection.threadId)
           creationSourceThread = retainThreadId;
@@ -1337,7 +1339,14 @@ export function createStageAAccountWorkbenchOwner(input: {
         activeRoot = prepared.root;
         activeDraftThreadId = draftThreadId;
         if (prepared.enrollment) enrollment = prepared.enrollment;
-        if (draftThreadId)
+        if (admittedDirectory)
+          carrier.setSelection?.(
+            prepared.root,
+            mark,
+            draftThreadId,
+            admittedDirectory,
+          );
+        else if (draftThreadId)
           carrier.setSelection?.(prepared.root, mark, draftThreadId);
         else carrier.setSelection?.(prepared.root, mark);
       }
@@ -1589,7 +1598,13 @@ export function createStageAAccountWorkbenchOwner(input: {
             const commit = () => {
               signal.throwIfAborted();
               if (retiring || order !== selectionOrder) throw denied();
-              selectPrepared(prepared, mark, retainThreadId, draftThreadId);
+              selectPrepared(
+                prepared,
+                mark,
+                retainThreadId,
+                draftThreadId,
+                draft && operationId ? receipt.directory : undefined,
+              );
             };
             if (publish) await publish(receipt, commit);
             else commit();

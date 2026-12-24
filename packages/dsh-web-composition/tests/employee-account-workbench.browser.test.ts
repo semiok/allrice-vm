@@ -168,6 +168,7 @@ import {
   renameAccountSessionFromConversation,
 } from './account-presentation.browser-cases';
 import { createBrowserArtifacts } from './browser-artifacts';
+import { accountDraftContinuationKey } from '../../../apps/web/lib/d-entry/account-draft-handoff';
 import {
   blankSessionGuide,
   captureNewSessionGuide,
@@ -3437,20 +3438,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const guestStatuses: { method: string; status: number }[] = [];
           async function guestRpc(method: string, args: object) {
             const rpcId = randomUUID();
-            const result = await page.request.post(
-              host.origin + '/api/' + method,
-              {
-                data: {
-                  type: 'client-request',
-                  rpcId,
-                  method,
-                  payload: { args },
-                },
-                headers: { origin: host.origin },
+            const result = await fetch(host.origin + '/api/' + method, {
+              method: 'POST',
+              body: JSON.stringify({
+                type: 'client-request',
+                rpcId,
+                method,
+                payload: { args },
+              }),
+              headers: {
+                origin: host.origin,
+                cookie: cookies,
+                'content-type': 'application/json',
               },
-            );
-            guestStatuses.push({ method, status: result.status() });
-            expect(result.status()).toBe(200);
+              signal: active,
+            });
+            guestStatuses.push({ method, status: result.status });
+            expect(result.status).toBe(200);
             const response = await result.json();
             expect(response).toMatchObject({
               type: 'server-response',
@@ -4067,14 +4071,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             seal.mockRestore();
           }
           const explicitCreates: Array<(typeof directory.roots)[number]> = [];
+          const warmFixtureTiming: { checkpoint: string; elapsedMs: number }[] =
+            [];
           async function addFixtureRoot(
             target: (typeof directory.roots)[number],
             prepareThread: () => Promise<string>,
             draft = false,
             targetEmployee = target.employeeInstanceId,
           ) {
+            const startedAt = performance.now();
+            const measure = (checkpoint: string) => {
+              if (phase === 'warm-idle-new-session')
+                warmFixtureTiming.push({
+                  checkpoint,
+                  elapsedMs: Math.round(performance.now() - startedAt),
+                });
+            };
             const source = await readDEntryEmployeeSessionOrigin(target);
             if (!source) throw Error('Missing fixture root binding');
+            measure('source');
             const sameEmployee = targetEmployee === target.employeeInstanceId;
             const employee = sameEmployee
               ? undefined
@@ -4106,7 +4121,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 },
               }),
             );
+            measure('native-created');
             const threadId = await prepareThread();
+            measure('thread-prepared');
             const root = {
               ...target,
               threadId,
@@ -4152,6 +4169,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 parentNativeSessionId: null,
               });
             });
+            measure('root-pinned');
             directory.workspace.sessions.push({
               id: threadId,
               ownerId: viewerId,
@@ -4217,6 +4235,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const focusFixtureRoot = (
             root: (typeof directory.roots)[number],
             document?: DEntryAccountDocument,
+            admittedDirectory?: AccountDirectory,
           ) => {
             const carrier = carrierFor(document);
             if (carrier === modelCarrier) fixtureHostThread = root.threadId;
@@ -4224,7 +4243,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               (row) => row.id === root.threadId && row.awaitingFirstPrompt,
             );
             if (draft)
-              carrier.setSelection?.(root, directory.revision, root.threadId);
+              carrier.setSelection?.(
+                root,
+                directory.revision,
+                root.threadId,
+                admittedDirectory,
+              );
             else carrier.setSelection?.(root, directory.revision);
           };
           const fixtureAnchors = new WeakMap<DEntryAccountDocument, string>();
@@ -4394,7 +4418,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 );
                 if (fixtureAnchors.has(this))
                   fixtureAnchors.set(this, root.threadId);
-                focusFixtureRoot(root, this);
+                focusFixtureRoot(
+                  root,
+                  this,
+                  request.draft ? receipt.directory : undefined,
+                );
               });
               return receipt;
             },
@@ -5381,6 +5409,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           page.on('pageerror', (error) => errors.push(error.message));
           const failedResponses: { status: number; path: string }[] = [];
           const bootWarnings: string[] = [];
+          const warmBrowserTiming: {
+            checkpoint: string;
+            elapsedMs: number;
+            longTaskMs?: number;
+          }[] = [];
           page.on('response', (response) => {
             if (response.status() >= 400)
               failedResponses.push({
@@ -5389,6 +5422,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
           });
           page.on('console', (message) => {
+            if (
+              phase === 'warm-idle-new-session' &&
+              message.text().startsWith('[d-entry.client-timing]')
+            ) {
+              const entry = JSON.parse(
+                message.text().slice('[d-entry.client-timing]'.length),
+              );
+              if (entry.phase === 'action' && entry.stage === 'browser') {
+                const { checkpoint, elapsedMs, longTaskMs } = entry;
+                warmBrowserTiming.push({ checkpoint, elapsedMs, longTaskMs });
+              }
+            }
             if (message.type() === 'error') consoleErrors.push(message.text());
             if (
               message.type() === 'warning' &&
@@ -7062,6 +7107,44 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
           if (selectedScenario === 'cold-draft') {
             phase = 'cold-draft';
+            const coldContinuation = {
+              loginSessionId: context.sessionId,
+              organizationId,
+              personId: viewerId,
+              workspaceId,
+              employeeInstanceId,
+              employeeVersionId: directory.workspace.employees.find(
+                ({ instanceId }) => instanceId === employeeInstanceId,
+              )!.currentVersion.id,
+              operationId: randomUUID(),
+              prompt: '冷启动时选中的推荐内容',
+            };
+            await page.addInitScript(
+              ({ key, continuation }) => {
+                if (sessionStorage.getItem(key)) return;
+                sessionStorage.setItem(key, JSON.stringify(continuation));
+                const scope = [
+                  continuation.loginSessionId,
+                  continuation.personId,
+                  continuation.organizationId,
+                  continuation.workspaceId,
+                  continuation.employeeInstanceId,
+                  'draft-first-prompt',
+                ];
+                localStorage.setItem(
+                  'allrice:account-new:' + JSON.stringify(scope),
+                  JSON.stringify({
+                    id: continuation.operationId,
+                    employeeVersionId: continuation.employeeVersionId,
+                    phase: 'empty',
+                  }),
+                );
+              },
+              {
+                key: accountDraftContinuationKey,
+                continuation: coldContinuation,
+              },
+            );
             await page.addInitScript(() => {
               localStorage.setItem('dsh.sessionPanel.pinned', 'true');
             });
@@ -7090,6 +7173,37 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(target?.employeeInstanceId).toBe(employeeInstanceId);
             await waitForFocusedRoot(target!);
             await expect.poll(() => browserEventFrames.length).toBe(1);
+            expect(target?.threadId).toBe(coldContinuation.operationId);
+            await expect
+              .poll(() => draftEditor.innerText())
+              .toContain(coldContinuation.prompt);
+            const readContinuation = () =>
+              page.evaluate(
+                (key) =>
+                  JSON.parse(sessionStorage.getItem(key) ?? 'null') as
+                    typeof coldContinuation | null,
+                accountDraftContinuationKey,
+              );
+            await expect
+              .poll(async () => {
+                const pointer = await readContinuation();
+                return (
+                  pointer && {
+                    operationId: pointer.operationId,
+                    prompt: pointer.prompt,
+                  }
+                );
+              })
+              .toEqual({
+                operationId: coldContinuation.operationId,
+                prompt: undefined,
+              });
+            const edited = '恢复推荐词后由用户改写的草稿';
+            await draftEditor.fill(edited);
+            await page.reload({ waitUntil: 'domcontentloaded' });
+            await draftEditor.waitFor();
+            await expect.poll(() => draftEditor.innerText()).toBe(edited);
+            await expect.poll(() => browserEventFrames.length).toBe(2);
             const settings = page.getByRole('button', {
               name: '设置',
               exact: true,
@@ -16973,6 +17087,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await timeIdleNewSessionClick(page, plus, {
                 differentFrom: prior.nativeSessionId,
                 measureDistribution,
+              }).catch((error: unknown) => {
+                console.info('Warm idle new Session timing', {
+                  workerFixture: warmFixtureTiming,
+                  browser: warmBrowserTiming,
+                });
+                throw error;
               }),
             );
             const focused = await page.evaluate(
@@ -17003,6 +17123,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             cleanRefocus,
             p50,
             p95,
+            workerFixture: warmFixtureTiming,
+            browser: warmBrowserTiming,
           });
           expect(p50).toBeLessThan(200);
           expect(p95).toBeLessThan(200);

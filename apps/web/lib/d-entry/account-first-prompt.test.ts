@@ -7,6 +7,7 @@ import type { AccountWorkbenchRoot } from './account-workbench';
 
 function fixture(
   blankState?: Parameters<typeof createAccountFirstPromptTracker>[2],
+  onLoginRequired?: () => void,
 ) {
   const grant = new AbortController();
   const login = new AbortController();
@@ -27,10 +28,34 @@ function fixture(
     'current-login',
     login.signal,
     blankState,
+    onLoginRequired,
   );
   return { tracker, root, grant, login };
 }
 afterEach(() => vi.unstubAllGlobals());
+
+it.each([401, 403, 404, 410])(
+  'distinguishes login expiry from withdrawal while reading a receipt (%s)',
+  async (status) => {
+    const signIn = vi.fn();
+    const { tracker, root, login } = fixture(undefined, () => {
+      signIn();
+      login.abort('sign-in');
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(null, { status })),
+    );
+    tracker.restoreIntent(root, 'original');
+    await tracker.reconcile(root, root.signal);
+    expect(signIn).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+    if (status === 401) expect(login.signal.reason).toBe('sign-in');
+    else {
+      expect(login.signal.aborted).toBe(false);
+      expect(tracker.readAuthority(root).aborted).toBe(true);
+    }
+  },
+);
 
 it('keeps the four-second notice deadline separate from receipt checking', async () => {
   const { tracker, root } = fixture();

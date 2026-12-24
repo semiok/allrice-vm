@@ -187,6 +187,11 @@ export interface EmployeeAccountWorkbenchPort {
   readonly restoringOpenedThread?: boolean;
   readonly restoringDraftHistory?: boolean;
   readonly initialPrefill?: string;
+  consumeInitialPrefill?(
+    root: AccountWorkbenchRoot,
+    prompt: string,
+    draft: string,
+  ): void;
   readonly initialWorkspaceStartedAt?: number;
   markSessionOpened?(root: AccountWorkbenchRoot): void;
   stopOpeningHistory?(root: AccountWorkbenchRoot): boolean;
@@ -1474,7 +1479,7 @@ export function bindEmployeeAccountWorkbench(
           const scope = draftScope(root);
           if (!draftScopeCurrent(scope)) return;
           const key = parkedDraftKey(scope);
-          if (tracker?.wasAccepted(root) && checkpoint !== undefined) {
+          if (checkpoint !== undefined && tracker?.wasAccepted(root)) {
             checkpoint = undefined;
             writeDraftCheckpoint(port.loginSessionId, storedScope);
           }
@@ -2032,8 +2037,13 @@ export function bindEmployeeAccountWorkbench(
               prompt: prefill,
               whenDraftExists: 'append',
             });
-          if (result !== 'applied')
-            input.notify('info', '暂时无法填入推荐内容，请稍后重试。');
+          if (result === 'applied') {
+            const text = input.state.getSnapshot().draft;
+            queueMicrotask(() => {
+              if (!view.signal.aborted)
+                port.consumeInitialPrefill?.(view.root, prefill, text);
+            });
+          } else input.notify('info', '暂时无法填入推荐内容，请稍后重试。');
         }
         if (!focus) return;
         const order = selectionOrder;

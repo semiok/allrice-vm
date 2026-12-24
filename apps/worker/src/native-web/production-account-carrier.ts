@@ -332,6 +332,7 @@ export function createProductionAccountCarrier(
     let notifiedPublicationVersion = -1;
     let publishedCursor: string | null | undefined;
     let selectionDirectoryRevision = -1;
+    let selectedDirectory: DEntryAccountDirectory | undefined;
     const modelOwner = native.host.generation;
     const localModelObservers = new Set<(id: string) => void>();
     // Keep Worker projections ahead of the native cursor across stream opens.
@@ -931,8 +932,14 @@ export function createProductionAccountCarrier(
       delegationStatus: team.delegationStatus,
       delegationTeam: team.delegationTeam,
 
-      setSelection(next, directoryRevision = publishedRevision, draftThreadId) {
+      setSelection(
+        next,
+        directoryRevision = publishedRevision,
+        draftThreadId,
+        admittedDirectory,
+      ) {
         activeDraftThreadId = draftThreadId;
+        selectedDirectory = admittedDirectory;
         const same =
           selection &&
           sameActivityParent(selection, next) &&
@@ -2212,13 +2219,18 @@ export function createProductionAccountCarrier(
             const signal = signalLink.signal;
             let deliverChildTerminal:
               ((frame: unknown) => Promise<void>) | undefined;
+            type CatalogView = {
+              context: RequestContext;
+              visible: Pick<DEntryAccountDirectory, 'roots' | 'workspace'>;
+            };
             let catalogView:
               | {
                   root: AccountRoot;
                   focus: AbortSignal;
                   revision: number;
                   version: number;
-                  read(): ReturnType<typeof muxDirectory>;
+                  admitted: boolean;
+                  read(): Promise<CatalogView>;
                 }
               | undefined;
             function selectionCatalog() {
@@ -2235,25 +2247,44 @@ export function createProductionAccountCarrier(
               const ids = [
                 ...new Set([root.nativeSessionId, ...publishedRoots.keys()]),
               ];
-              let reading: ReturnType<typeof muxDirectory> | undefined;
+              const admitted =
+                selectedDirectory?.revision === revision &&
+                revision >= publishedRevision &&
+                selectedDirectory.roots.some((candidate) =>
+                  sameActivityParent(candidate, root),
+                )
+                  ? selectedDirectory
+                  : undefined;
+              let reading: Promise<CatalogView> | undefined;
               return (catalogView = {
                 root,
                 focus,
                 revision,
                 version,
+                admitted: admitted !== undefined,
                 // Both native streams share the SQL snapshot for this focus.
                 // Each projected frame still goes through its live send gate.
                 read: () =>
                   (reading ??= withLinkedAbortSignal(
                     [signal, focus],
-                    (active) =>
-                      muxDirectory(
+                    async (active) => {
+                      if (admitted && socket.publication) {
+                        // The selection already published this roster. Each
+                        // native frame still rechecks its exact sources.
+                        const context = await socket.current(active, {
+                          observe: true,
+                        });
+                        active.throwIfAborted();
+                        return { context, visible: admitted };
+                      }
+                      return muxDirectory(
                         socket,
                         active,
                         { observe: true },
                         ids,
                         root,
-                      ),
+                      );
+                    },
                   )),
               });
             }
@@ -3502,6 +3533,10 @@ export function createProductionAccountCarrier(
                         ReturnType<typeof selectionCatalog> | undefined;
                       let deliveredCatalog:
                         ReturnType<typeof selectionCatalog> | undefined;
+                      let latestWorkspaceUpdate:
+                        Record<string, JsonValue> | undefined;
+                      let latestSessionAdded:
+                        Record<string, JsonValue> | undefined;
                       const advertisedAccess = new Set<string>();
                       let accessRevision = 0;
                       let accessSent = Promise.resolve();
@@ -3586,8 +3621,11 @@ export function createProductionAccountCarrier(
                           queuedCatalog !== catalog;
                         if (refreshCatalog) queuedCatalog = catalog;
                         if (!refreshCatalog && !catalogChanged) return;
-                        const currentFocus = () =>
-                          !catalog.focus.aborted && !active.aborted;
+                        const focused = AbortSignal.any([
+                          active,
+                          catalog.focus,
+                        ]);
+                        const currentFocus = () => !focused.aborted;
                         const run = async () => {
                           if (refreshCatalog && queuedCatalog === catalog)
                             queuedCatalog = undefined;
@@ -3595,12 +3633,84 @@ export function createProductionAccountCarrier(
                             refreshCatalog && deliveredCatalog !== catalog;
                           if (!refresh && !catalogChanged) return;
                           if (!currentFocus()) return;
-                          const view = await catalog
-                            .read()
-                            .catch((error: unknown) => {
-                              if (currentFocus()) throw error;
-                            });
-                          if (!view || !currentFocus()) return;
+                          const readSessionList = async () => {
+                            const added = latestSessionAdded;
+                            if (
+                              catalog.admitted &&
+                              added &&
+                              Array.isArray(added.args) &&
+                              catalogEventSession(added) ===
+                                expected.nativeSessionId
+                            )
+                              return {
+                                value: { items: [added.args[0]] },
+                                fromEvent: added,
+                              };
+                            return {
+                              value: (
+                                await scope.invokePage(
+                                  {
+                                    kind: 'page',
+                                    scopeId,
+                                    endpoint: 'session/list',
+                                    args: { _request: {} },
+                                  },
+                                  focused,
+                                )
+                              ).value,
+                              fromEvent: undefined,
+                            };
+                          };
+                          const readWorkspaceBaseline = async () => {
+                            const update = latestWorkspaceUpdate;
+                            if (catalog.admitted && update) {
+                              const workspace = jsonObject.parse(
+                                update.workspace,
+                              );
+                              if (
+                                workspace.workspaceId ===
+                                  expected.nativeWorkspaceId &&
+                                ids
+                                  .parse(workspace.sessionIds)
+                                  .includes(expected.nativeSessionId)
+                              )
+                                return { value: update, update };
+                            }
+                            const frames = scope.streamPage(
+                              {
+                                kind: 'page',
+                                scopeId,
+                                endpoint: 'workspace/follow',
+                                args: {},
+                              },
+                              focused,
+                            );
+                            for await (const frame of frames) {
+                              if (
+                                frame.scopeId !== scopeId ||
+                                jsonObject.parse(frame.value).type !==
+                                  'baseline'
+                              )
+                                throw denied();
+                              return { value: frame.value, update: undefined };
+                            }
+                          };
+                          const catalogAtRead = liveCatalogChange;
+                          const [view, sessionList, workspaceBaseline] =
+                            await Promise.all([
+                              catalog.read(),
+                              refresh &&
+                              catalog.admitted &&
+                              endpoint === '$events'
+                                ? readSessionList()
+                                : undefined,
+                              refresh &&
+                              catalog.admitted &&
+                              endpoint === 'workspace/follow'
+                                ? readWorkspaceBaseline()
+                                : undefined,
+                            ]);
+                          if (!currentFocus()) return;
                           const { context, visible: current } = view;
                           const publish = async (
                             render: () => JsonValue | undefined,
@@ -3608,7 +3718,7 @@ export function createProductionAccountCarrier(
                           ) => {
                             if (!currentFocus()) return false;
                             // Recheck the selected root after the native read.
-                            await pin(context, expected, active);
+                            await pin(context, expected, focused);
                             if (!currentFocus()) return false;
                             if (endpoint === '$events') {
                               await sendEvent(
@@ -3642,27 +3752,12 @@ export function createProductionAccountCarrier(
                             )
                               return;
                             if (refresh) {
-                              const catalogAtRead = liveCatalogChange;
-                              const { value } = await scope.invokePage(
-                                {
-                                  kind: 'page',
-                                  scopeId,
-                                  endpoint: 'session/list',
-                                  args: { _request: {} },
-                                },
-                                active,
-                              );
-                              if (socket.publication)
-                                await publishSubagentActivity(
-                                  socket,
-                                  context,
-                                  'session/list',
-                                  value,
-                                  scope,
-                                  scopeId,
-                                  streamId,
-                                  delivery,
-                                );
+                              const started =
+                                sessionList === undefined
+                                  ? liveCatalogChange
+                                  : catalogAtRead;
+                              const { value, fromEvent } =
+                                sessionList ?? (await readSessionList());
                               const list = jsonObject.parse(
                                 projectAccountCatalog(
                                   'session/list',
@@ -3679,7 +3774,14 @@ export function createProductionAccountCarrier(
                               if (row)
                                 await publish(() => {
                                   if (
-                                    liveCatalogChange !== catalogAtRead &&
+                                    fromEvent &&
+                                    fromEvent !== latestSessionAdded
+                                  ) {
+                                    notify(false);
+                                    return;
+                                  }
+                                  if (
+                                    liveCatalogChange !== started &&
                                     liveCatalogChange?.root === expected
                                   )
                                     return;
@@ -3705,6 +3807,21 @@ export function createProductionAccountCarrier(
                                     ],
                                   };
                                 });
+                              if (
+                                socket.publication &&
+                                !fromEvent &&
+                                currentFocus()
+                              )
+                                await publishSubagentActivity(
+                                  socket,
+                                  context,
+                                  'session/list',
+                                  value,
+                                  scope,
+                                  scopeId,
+                                  streamId,
+                                  focused,
+                                );
                             }
                             // rc.2 caches the catalog per Host generation. Its
                             // standard adapter event refreshes a changed view.
@@ -3727,7 +3844,7 @@ export function createProductionAccountCarrier(
                               selectionCatalog() === catalog;
                             const view = scope.streamPage(
                               { kind: 'page', scopeId, endpoint, args: {} },
-                              active,
+                              focused,
                             );
                             for await (const item of view) {
                               const baseline = jsonObject.parse(
@@ -3820,45 +3937,47 @@ export function createProductionAccountCarrier(
                             if (currentFocus() && !snapshotCurrent())
                               notify(false);
                           } else if (refresh) {
-                            const view = scope.streamPage(
-                              {
-                                kind: 'page',
-                                scopeId,
-                                endpoint: 'workspace/follow',
-                                args: {},
-                              },
-                              active,
-                            );
-                            for await (const item of view) {
-                              const value = jsonObject.parse(
-                                projectAccountCatalog(
-                                  'workspace/follow',
-                                  item.value,
-                                  current,
-                                ),
+                            const item =
+                              workspaceBaseline ??
+                              (await readWorkspaceBaseline());
+                            if (item) {
+                              const projected = projectAccountCatalog(
+                                'workspace/follow',
+                                item.value,
+                                current,
                               );
-                              if (
-                                item.scopeId !== scopeId ||
-                                value.type !== 'baseline'
-                              )
-                                throw denied();
-                              // Merge only admitted Workspaces; a read that was
-                              // queued behind a newer stream update cannot reset it.
-                              const baseline = jsonObject.parse(value.value);
-                              const workspace = jsonRows
-                                .parse(baseline.items)
-                                .find(
-                                  (row) =>
-                                    row.workspaceId ===
-                                    expected.nativeWorkspaceId,
-                                );
-                              if (!workspace) break;
+                              if (projected === undefined) return;
+                              const value = jsonObject.parse(projected);
+                              const workspace =
+                                value.type === 'upsert'
+                                  ? jsonObject.parse(value.workspace)
+                                  : value.type === 'baseline'
+                                    ? jsonRows
+                                        .parse(
+                                          jsonObject.parse(value.value).items,
+                                        )
+                                        .find(
+                                          (row) =>
+                                            row.workspaceId ===
+                                            expected.nativeWorkspaceId,
+                                        )
+                                    : undefined;
+                              if (!workspace) return;
                               const frame = {
                                 type: 'upsert',
                                 workspace,
                               } as const;
-                              await publish(
-                                () => frame,
+                              const sent = await publish(
+                                () => {
+                                  if (
+                                    item.update &&
+                                    item.update !== latestWorkspaceUpdate
+                                  ) {
+                                    notify(false);
+                                    return;
+                                  }
+                                  return frame;
+                                },
                                 workspacePublicationSources(
                                   frame,
                                   current.roots,
@@ -3868,16 +3987,20 @@ export function createProductionAccountCarrier(
                               // it contains the new root. A later focus receipt
                               // can retry that native pull using the same SQL view.
                               if (
+                                sent &&
                                 ids
                                   .parse(workspace.sessionIds)
                                   .includes(expected.nativeSessionId)
                               )
                                 deliveredCatalog = catalog;
-                              break;
                             }
                           }
                         };
-                        queueRefresh(run);
+                        queueRefresh(() =>
+                          run().catch((error: unknown) => {
+                            if (currentFocus()) throw error;
+                          }),
+                        );
                       };
                       try {
                         for await (const item of stream) {
@@ -3886,6 +4009,21 @@ export function createProductionAccountCarrier(
                             !isRemoteJsonValue(item.value)
                           )
                             throw denied();
+                          if (endpoint === 'workspace/follow') {
+                            const frame = jsonObject.parse(item.value);
+                            latestWorkspaceUpdate =
+                              frame.type === 'upsert' ? frame : undefined;
+                          } else if (endpoint === '$events') {
+                            const frame = jsonObject.parse(item.value);
+                            if (frame.event === 'api-session/added')
+                              latestSessionAdded = frame;
+                            else if (
+                              latestSessionAdded &&
+                              catalogEventSession(frame) ===
+                                catalogEventSession(latestSessionAdded)
+                            )
+                              latestSessionAdded = undefined;
+                          }
                           const accessCatalog =
                             endpoint === 'remoteAccess/follow' &&
                             selection &&

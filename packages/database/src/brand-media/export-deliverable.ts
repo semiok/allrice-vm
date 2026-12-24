@@ -1210,15 +1210,22 @@ export async function exportBrandMediaArticle(
   context: BrandContentIdentity,
   raw: unknown,
   storage: StoragePort,
-  access: DEntryBrandMediaAccess,
+  callerAccess: DEntryBrandMediaAccess,
   db: Db = getDatabase(),
 ): Promise<BrandMediaExportResult> {
   if (!brandMediaPluginPublished)
     throw new EmployeeModuleError('module_unavailable');
-  const input = BrandMediaExportInputSchema.parse(raw);
-  const threadId = access.identity.threadId
-    ? normId(access.identity.threadId)
-    : null;
+  const access = {
+    ...callerAccess,
+    identity: DEntryIdentitySchema.parse(callerAccess.identity),
+  };
+  const fields = BrandMediaExportInputSchema.parse(raw);
+  const input = {
+    ...fields,
+    workspaceId: normId(fields.workspaceId),
+    instanceId: normId(fields.instanceId),
+  };
+  const { threadId } = access.identity;
   if (
     !threadId ||
     input.workspaceId !== access.identity.workspaceId ||

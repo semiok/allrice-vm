@@ -587,9 +587,13 @@ export function bindEmployeeAccountTaskQueue(
         : null;
     const root = active?.root;
     const target = root?.target;
-    const onAccessLost = useCallback(() => {
-      if (root && firstPrompt) firstPrompt.withdraw(root);
-    }, [root, firstPrompt]);
+    const onAccessLost = useCallback(
+      (status?: number) => {
+        if (status === 401) firstPrompt?.retireLogin?.();
+        else if (root && firstPrompt) firstPrompt.withdraw(root);
+      },
+      [root, firstPrompt],
+    );
     const accountId = readAccountId?.();
     const pendingSubmissions = useSession((s) => s.pendingSubmissions);
     const running = useSession((s) => s.running);

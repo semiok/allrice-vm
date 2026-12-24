@@ -81,7 +81,9 @@ function parseAuthEpochMessage(raw: unknown): AuthEpochMessage | null {
         typeof value.at === 'number' && Number.isFinite(value.at)
           ? value.at
           : 0,
-      revokedLoginSessionId: UuidSchema.safeParse(value.revoked).data,
+      revokedLoginSessionId: UuidSchema.safeParse(
+        value.revoked,
+      ).data?.toLowerCase(),
     };
   } catch {
     return null;
@@ -140,12 +142,13 @@ export function broadcastAuthEpoch(
   revokedLoginSessionId?: string,
 ): string {
   const epoch = generateId();
+  const revoked = revokedLoginSessionId?.toLowerCase();
   const message = {
     epoch,
     kind,
     sourceId,
     at: Date.now(),
-    revoked: revokedLoginSessionId,
+    revoked,
   };
   const serialized = JSON.stringify(message);
   try {
@@ -157,12 +160,9 @@ export function broadcastAuthEpoch(
   } catch {
     // BroadcastChannel may be blocked in restricted contexts; localStorage below backs it up.
   }
-  if (revokedLoginSessionId)
+  if (revoked)
     withAuthStorage((storage) =>
-      storage.setItem(
-        authorityStoragePrefix + revokedLoginSessionId,
-        serialized,
-      ),
+      storage.setItem(authorityStoragePrefix + revoked, serialized),
     );
   try {
     if (typeof window !== 'undefined' && window.localStorage) {

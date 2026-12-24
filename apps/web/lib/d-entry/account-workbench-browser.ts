@@ -39,6 +39,7 @@ import {
 import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
 import {
   readDraftModelSelection,
+  readDraftCheckpoint,
   readDraftStorageBaseline,
   writeDraftModelSelection,
 } from '../../../../packages/dsh-web-composition/src/employee-draft-storage';
@@ -1380,6 +1381,7 @@ export function createAccountWorkbenchBrowser(
       else staleRenewedDraft = true;
     }
   }
+  const initialContinuation = continuedDraft;
   const blankIntents = createAccountBlankIntents(
     handoffs.some(currentDraftPointer) ||
       Boolean(
@@ -1452,6 +1454,7 @@ export function createAccountWorkbenchBrowser(
     loginSessionId,
     AbortSignal.any([signal, businessReads.signal]),
     updateBlankIntent,
+    () => cancel('sign-in'),
   );
   const selectedDraftModels = new WeakMap<AbortSignal, DEntryDraftModel>();
   const draftSkillCatalogs = new Map<
@@ -3314,6 +3317,10 @@ export function createAccountWorkbenchBrowser(
           outcome: Awaited<ReturnType<typeof readAccountPromptReceipt>>,
           signal: AbortSignal,
         ) => {
+          if (outcome.loginRequired) {
+            cancel('sign-in');
+            signal.throwIfAborted();
+          }
           const phase = outcome.receipt?.nativeAccepted
             ? 'accepted'
             : outcome.receipt?.nativeNotAccepted ||
@@ -4935,7 +4942,38 @@ export function createAccountWorkbenchBrowser(
     },
     signal,
     initial: bootstrap.initial,
-    initialPrefill: continuedDraft?.prompt,
+    initialPrefill: initialContinuation?.prompt,
+    consumeInitialPrefill(root, prompt, text) {
+      if (
+        initialContinuation?.prompt !== prompt ||
+        initialContinuation.operationId !== root.target.threadId
+      )
+        return;
+      const stored = readAccountDraftContinuation(draftStorage);
+      if (
+        !stored ||
+        JSON.stringify(stored) !== JSON.stringify(initialContinuation)
+      )
+        return;
+      const checkpoint = readDraftCheckpoint(
+        loginSessionId,
+        modelScope(root),
+        draftStorage,
+      );
+      if (
+        (typeof checkpoint === 'string' ? checkpoint : checkpoint?.text) !==
+        text
+      )
+        return;
+      try {
+        draftStorage.setItem(
+          accountDraftContinuationKey,
+          JSON.stringify({ ...stored, prompt: undefined }),
+        );
+      } catch {
+        // Keep the operation and its hint recoverable if storage is blocked.
+      }
+    },
     initialWorkspaceStartedAt:
       (typeof document !== 'undefined' &&
         Number(document.documentElement?.dataset?.allriceWorkspaceStartedAt)) ||

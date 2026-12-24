@@ -37,6 +37,7 @@ import {
 } from '../../../../lib/d-entry/native-worker';
 import type * as NativeWorker from '../../../../lib/d-entry/native-worker';
 import type * as SessionIdentity from '../../../../lib/identity/session';
+import { loginLandingScript } from '../../../../lib/portal/login-landing';
 
 const authenticated = vi.hoisted(() => vi.fn());
 const requestAccount = vi.hoisted(() => vi.fn());
@@ -128,6 +129,7 @@ it.each([false, true])(
     for (const operation of [
       'entry',
       'status',
+      'select',
       'renew',
       'rpc',
       'bundle',
@@ -860,7 +862,9 @@ it('requires the current login scope and sealed assets before publishing the top
     /allrice-loading-spinner|data-allrice-account-wait-indicator/,
   );
   expect(html).not.toMatch(/HARNESS|Loading plugins/);
-  expect(html.split('</head>')[0]).toContain(accountWorkbenchLoading.styles);
+  const head = html.split('</head>')[0];
+  expect(head).toContain(accountWorkbenchLoading.styles);
+  expect(head).toContain(`<script>${loginLandingScript}</script>`);
   expect(html).toContain(
     accountWorkbenchEntryScript(
       '/_next/static/dsh-profile/' +

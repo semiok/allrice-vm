@@ -21,7 +21,10 @@ import {
 } from '@allrice/contracts';
 import { finishAccountDraftCleanup } from '../../../../../packages/dsh-web-composition/src/employee-draft-cleanup';
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
-import { clearLoginDraftHandoffs } from '../../../lib/d-entry/account-draft-handoff';
+import {
+  clearLoginDraftHandoffs,
+  clearLoginOnLogout,
+} from '../../../lib/d-entry/account-draft-handoff';
 import {
   authEpochRetiresDocument,
   broadcastAuthEpoch,
@@ -216,39 +219,49 @@ function useEntryLogout(
       setFailed(false);
       try {
         let sessionId = knownSessionId;
-        let revoked = false;
+        let tenantDenied = false;
         if (!sessionId) {
           const current = await fetch('/api/v1/auth/session', {
             credentials: 'same-origin',
             cache: 'no-store',
             signal,
           });
-          if (current.status !== 401) {
+          tenantDenied = current.status === 403;
+          if (!tenantDenied && current.status !== 401) {
             if (!current.ok) throw Error('Login check failed');
             sessionId = UuidSchema.parse(
               (await current.json()).context?.sessionId,
             );
           }
         }
-        if (sessionId) {
+        if (sessionId || tenantDenied) {
           const response = await fetch('/api/v1/auth/logout', {
             method: 'POST',
             credentials: 'same-origin',
             redirect: 'error',
-            headers: { 'x-allrice-expected-session-id': sessionId },
+            ...(sessionId && {
+              headers: { 'x-allrice-expected-session-id': sessionId },
+            }),
             signal,
           });
+          signal.throwIfAborted();
           if (response.status !== 204 && response.status !== 401)
             throw Error('Logout failed');
-          revoked = response.status === 204;
+          const boundSessionId = sessionId;
+          if (boundSessionId) {
+            await finishAccountDraftCleanup(() =>
+              clearLoginDraftHandoffs(boundSessionId),
+            );
+            signal.throwIfAborted();
+            if (response.status === 204)
+              broadcastAuthEpoch('logout', entryAuthSourceId, boundSessionId);
+          } else {
+            await finishAccountDraftCleanup(() =>
+              clearLoginOnLogout(response, entryAuthSourceId),
+            );
+          }
         }
         signal.throwIfAborted();
-        if (sessionId)
-          await finishAccountDraftCleanup(() =>
-            clearLoginDraftHandoffs(sessionId),
-          );
-        signal.throwIfAborted();
-        if (revoked) broadcastAuthEpoch('logout', entryAuthSourceId, sessionId);
         window.location.replace(
           '/login?' + new URLSearchParams({ next: accountEntryPath }),
         );
@@ -286,13 +299,14 @@ export function EmployeeAccountEntry({
     setFailure(undefined);
   }, []);
   const session = useRef<string | undefined>(undefined);
+  const landingSession = useRef<string | null | undefined>(undefined);
   const readLoginSessionId = useCallback(() => session.current, []);
   const { authority } = useAccountEntryLifetime(
     undefined,
     clear,
     readLoginSessionId,
   );
-  const logout = useEntryLogout(authority);
+  const logout = useEntryLogout(authority, session.current);
 
   function retryFromEntry() {
     logout.reset();
@@ -312,10 +326,24 @@ export function EmployeeAccountEntry({
     const controller = new AbortController();
     const signal = AbortSignal.any([login, controller.signal]);
     const query = new URLSearchParams(window.location.search);
-    const expected = UuidSchema.safeParse(
-      window.history.state?.[loginLandingSessionParam] ??
-        query.get(loginLandingSessionParam),
-    ).data;
+    if (landingSession.current === undefined) {
+      const state = window.history.state;
+      landingSession.current =
+        UuidSchema.safeParse(
+          state?.[loginLandingSessionParam] ??
+            query.get(loginLandingSessionParam),
+        ).data ?? null;
+      if (
+        state &&
+        typeof state === 'object' &&
+        loginLandingSessionParam in state
+      ) {
+        const next = { ...state };
+        delete next[loginLandingSessionParam];
+        window.history.replaceState(next, '');
+      }
+    }
+    const expected = landingSession.current;
     query.delete(loginLandingSessionParam);
     query.delete('prepare', '1');
     const search = query.toString();
@@ -337,11 +365,10 @@ export function EmployeeAccountEntry({
         },
       );
       signal.throwIfAborted();
-      const deniedLogin =
-        UuidSchema.safeParse(response.headers.get(accountEntrySessionHeader))
-          .data ??
-        session.current ??
-        expected;
+      const responseLogin = UuidSchema.safeParse(
+        response.headers.get(accountEntrySessionHeader),
+      ).data;
+      const deniedLogin = responseLogin ?? session.current ?? expected;
       if (response.status === 401) {
         if (deniedLogin)
           await finishAccountDraftCleanup(() =>
@@ -360,6 +387,7 @@ export function EmployeeAccountEntry({
       ) {
         window.location.replace(accountEntryPath);
       } else if (response.status === 403 || response.status === 404) {
+        session.current = responseLogin ?? session.current;
         setFailure('denied');
       } else if (response.status === 400) {
         setFailure('selection-unavailable');
@@ -397,7 +425,7 @@ export function EmployeeAccountEntry({
         status={failure}
         settled
         retry={retryFromEntry}
-        logout={failure === 'failed' ? logout : undefined}
+        logout={failure !== 'selection-unavailable' ? logout : undefined}
       />
     );
   if (view?.kind === 'first-employee') return <EmployeeFirstStart {...view} />;

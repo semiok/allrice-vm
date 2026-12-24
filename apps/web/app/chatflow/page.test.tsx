@@ -37,7 +37,6 @@ const entry = vi.hoisted(() => ({
   assertNative: vi.fn(),
   releasedOrganization: vi.fn(),
   writableWorkspace: vi.fn(),
-  organizationDenial: vi.fn(),
   startup: vi.fn(),
   prime: vi.fn(),
 }));
@@ -49,7 +48,6 @@ vi.mock('@allrice/database', async (importOriginal) => ({
   requireDEntryNativeIdentity: entry.assertNative,
   readDEntryOrganizationRelease: entry.releasedOrganization,
   findWritableOrganizationWorkspace: entry.writableWorkspace,
-  readOrganizationDraftDenial: entry.organizationDenial,
   findExistingDEntryAccountThread: (
     context: Parameters<typeof Database.findExistingDEntryAccountThread>[0],
     selection: Parameters<typeof Database.findExistingDEntryAccountThread>[1],
@@ -161,7 +159,6 @@ async function openEntry(selectors: Record<string, string | string[]> = {}) {
 describe('ChatFlow 4.2 default entry routing', () => {
   beforeEach(() => {
     entry.releasedOrganization.mockResolvedValue({ released: true });
-    entry.organizationDenial.mockResolvedValue('account');
     entry.writableWorkspace.mockResolvedValue(null);
     entry.assertNative.mockResolvedValue(undefined);
   });

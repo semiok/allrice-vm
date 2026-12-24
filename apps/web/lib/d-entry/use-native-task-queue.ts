@@ -40,7 +40,7 @@ export type NativeTaskQueueSteerResult =
 export type UseNativeTaskQueueOptions = Readonly<{
   accountId?: string;
   accessSignal?: AbortSignal;
-  onAccessLost?(): void;
+  onAccessLost?(status?: number): void;
   onNotify?: (level: 'info' | 'error', text: string) => void;
 }>;
 
@@ -223,7 +223,7 @@ export function useNativeTaskQueue(
       if (!extra?.dismissible) onNotifyRef.current?.('error', message);
     }
 
-    function loseAccess() {
+    function loseAccess(status?: number) {
       if (!permitted || signal.aborted) return;
       permitted = false;
       version++;
@@ -238,7 +238,7 @@ export function useNativeTaskQueue(
           message: '登录或权限已变化，请刷新工作台。',
         },
       });
-      onAccessLost?.();
+      onAccessLost?.(status);
       controller.abort();
     }
 
@@ -246,7 +246,7 @@ export function useNativeTaskQueue(
       const lost =
         [401, 403, 409, 410].includes(response.status) ||
         (missingIsWithdrawal && response.status === 404);
-      if (lost) loseAccess();
+      if (lost) loseAccess(response.status);
       return lost;
     }
 
@@ -742,7 +742,7 @@ export function useNativeTaskQueue(
     };
     if (accessSignal?.aborted) loseAccess();
     else
-      accessSignal?.addEventListener('abort', loseAccess, {
+      accessSignal?.addEventListener('abort', () => loseAccess(), {
         once: true,
         signal,
       });

@@ -463,4 +463,43 @@ integration('shared portal HTTP identity with real PostgreSQL', () => {
       ).status,
     ).toBe(401);
   });
+
+  it('revokes the exact login after tenant access is withdrawn', async () => {
+    const a = await employee();
+    expect(
+      (
+        await signIn(
+          request('/api/v1/auth/login', {
+            username: a.name,
+            password: 'admin@321',
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    const contextRequest = request('/api/v1/auth/session');
+    const { sessionId } = (await getRequestContext(contextRequest))!;
+    await fixture.db`
+      update allrice_memberships set active = false
+      where user_id = ${a.user.id} and organization_id = ${a.organizationId}
+    `;
+    await expect(getRequestContext(contextRequest)).rejects.toMatchObject({
+      code: 'tenant_context_invalid',
+      loginSessionId: sessionId,
+    });
+    const logoutRequest = (expected: string) => {
+      const base = request('/api/v1/auth/logout');
+      const headers = new Headers(base.headers);
+      headers.set('x-allrice-expected-session-id', expected);
+      return new Request(base, { headers, method: 'POST' });
+    };
+    expect((await logout(logoutRequest(randomUUID()))).status).toBe(401);
+    const originalCookie = jar.get('allrice_session');
+    const response = await logout(logoutRequest(sessionId.toUpperCase()));
+    expect(response.status).toBe(204);
+    expect(response.headers.get('x-allrice-revoked-session-id')).toBe(
+      sessionId,
+    );
+    expect(jar.get('allrice_session')).toBe(originalCookie);
+    expect(await getRequestContext(contextRequest)).toBeNull();
+  });
 });

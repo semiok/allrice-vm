@@ -764,11 +764,11 @@ export async function clearLoginDraftHandoffs(
   return handoffs && legacyCleared && continuation && native;
 }
 
-export async function clearLoginOnLogout(reply: Response) {
+export async function clearLoginOnLogout(reply: Response, sourceId?: string) {
   const login = UuidSchema.safeParse(
     reply.headers.get(revokedLoginSessionHeader),
   ).data;
   if (!reply.ok || !login) return true;
-  broadcastAuthEpoch('logout', undefined, login);
+  broadcastAuthEpoch('logout', sourceId, login);
   return clearLoginDraftHandoffs(login);
 }

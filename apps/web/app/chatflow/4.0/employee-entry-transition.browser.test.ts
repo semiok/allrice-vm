@@ -5,13 +5,17 @@ import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { renderToString } from 'react-dom/server';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { accountEntrySessionHeader } from '@allrice/contracts';
+import {
+  accountEntrySessionHeader,
+  loginLandingSessionParam,
+} from '@allrice/contracts';
 import type * as Database from '@allrice/database';
 import type {
   Browser,
   chromium as Chromium,
 } from '../../../../worker/node_modules/playwright-core/index.js';
 import { AUTH_AUTHORITY_CHANNEL } from '../../../lib/d-entry/auth-authority-broadcast';
+import { accountNativeDraftPrefix } from '../../../lib/d-entry/account-draft-handoff';
 import { controlAccountWorkbench } from '../../../lib/d-entry/account-workbench-http';
 import {
   accountWorkbenchLoading,
@@ -22,6 +26,7 @@ import {
   workspaceStartScope,
 } from '../../../lib/d-entry/account-workbench-timing';
 import { appearanceScript } from '../../../lib/theme/theme-script';
+import { loginLandingScript } from '../../../lib/portal/login-landing';
 import { GET as account } from './account/route';
 import EmployeeNativeEntryPage from './employee-entry-page';
 import { EmployeeAccountEntry } from './employee-entry-transition';
@@ -1291,6 +1296,94 @@ suite('4.1 single-document workbench entry', () => {
     },
     15_000,
   );
+
+  it('consumes the login landing marker once and can log out from an unbound tenant denial', async () => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5_000);
+    const origin = 'http://entry.test';
+    const sent: (string | undefined)[] = [];
+    const logoutCalls: (string | undefined)[] = [];
+    const old = coldContext.sessionId;
+    const current = crypto.randomUUID();
+    const oldDraft = accountNativeDraftPrefix + old + '/scope';
+    const currentDraft = accountNativeDraftPrefix + current + '/scope';
+    try {
+      await page.route(origin + '/**', async (route) => {
+        const request = route.request();
+        switch (new URL(request.url()).pathname) {
+          case '/entry.js':
+            return route.fulfill({
+              contentType: 'text/javascript',
+              body: entryScript,
+            });
+          case '/api/v1/d-entry/account/entry':
+            sent.push(request.headers()['x-allrice-expected-session-id']);
+            return route.fulfill({ status: 403 });
+          case '/api/v1/auth/session':
+            return route.fulfill({ status: 403 });
+          case '/api/v1/auth/logout':
+            expect(request.method()).toBe('POST');
+            logoutCalls.push(
+              request.headers()['x-allrice-expected-session-id'],
+            );
+            return route.fulfill({
+              status: 204,
+              headers: { 'x-allrice-revoked-session-id': old },
+            });
+          case '/login':
+            return route.fulfill({
+              contentType: 'text/html',
+              body: '<h1>登录</h1>',
+            });
+          default:
+            return route.fulfill({
+              contentType: 'text/html',
+              body: `<script>${loginLandingScript}</script><div id="root"></div><script>window.resolveEntry=true</script><script type="module" src="/entry.js"></script>`,
+            });
+        }
+      });
+      await page.goto(
+        origin +
+          '/?' +
+          new URLSearchParams({ [loginLandingSessionParam]: old }),
+      );
+      const logout = page.getByRole('button', {
+        name: '退出登录',
+        exact: true,
+      });
+      await logout.waitFor();
+      expect(page.url()).toBe(origin + '/');
+      expect(
+        await page.evaluate(
+          (key) => history.state?.[key],
+          loginLandingSessionParam,
+        ),
+      ).toBeUndefined();
+      await page.evaluate(
+        ([first, second]) => {
+          sessionStorage.setItem(first, 'old draft');
+          sessionStorage.setItem(second, 'new draft');
+        },
+        [oldDraft, currentDraft] as const,
+      );
+      await page.reload();
+      await logout.click();
+      await page.waitForURL((url) => url.pathname === '/login');
+      expect(sent).toEqual([old, undefined]);
+      expect(logoutCalls).toEqual([undefined]);
+      expect(
+        await page.evaluate(
+          ([first, second]) => [
+            sessionStorage.getItem(first),
+            sessionStorage.getItem(second),
+          ],
+          [oldDraft, currentDraft] as const,
+        ),
+      ).toEqual([null, 'new draft']);
+    } finally {
+      await page.close();
+    }
+  }, 15_000);
 
   it.each(['opening', 'initial-setup'] as const)(
     'can retry or revoke the current login after VM preparation fails for %s',
