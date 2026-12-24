@@ -4400,17 +4400,18 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       workspaceId,
     });
     if (!context) throw Error('Missing fixture login');
+    const caller = context;
     await f.db`update person_virtual_machines set verified_web_slot_capacity=2
       where person_id=${f.binding.personId}`;
     async function scheduleRoot() {
-      const employee = await createEmployeeInstance(context, {
+      const employee = await createEmployeeInstance(caller, {
         workspaceId,
         expectedOwnerId: f.binding.personId,
         requestId: randomUUID(),
         profile: { name: 'Schedule handoff' },
       });
       const thread = await createChatSession(
-        context,
+        caller,
         {
           workspaceId,
           employeeInstanceId: employee.id,
