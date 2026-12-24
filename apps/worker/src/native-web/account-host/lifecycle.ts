@@ -745,7 +745,7 @@ export function createAccountHostLifecycle(
           adapter,
           secret: recovered.data.secret,
           stop: new AbortController(),
-          ...(configuration.nativeMcpServices && {
+          ...(input.configuration.nativeMcpServices && {
             mcpServices: true as const,
           }),
           profiles: new Map(

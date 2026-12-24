@@ -152,7 +152,7 @@ export function createMcpRuntimeAdmission(
     request: AccountHostReverseCall,
     binding: Binding,
     proof?: AccountMcpCall,
-  ): Promise<Task | undefined> {
+  ): Promise<(Task & { root: Binding }) | undefined> {
     const { host } = request.entry;
     const root =
       binding.parentNativeSessionId === null
