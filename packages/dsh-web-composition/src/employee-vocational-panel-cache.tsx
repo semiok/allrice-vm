@@ -559,6 +559,8 @@ export class VocationalPanelCache {
       if (this.#updates.get(key) !== update) return false;
       this.#updates.delete(key);
       if (!this.#entries.has(key)) {
+        if (roster && !this.blocked(scope))
+          this.#reconcileMcpRoster(scope, variant, roster);
         // A roster change retired the projection. Read only after the PUT settles.
         this.#publishWorkspaceChange();
         return false;
@@ -590,6 +592,17 @@ export class VocationalPanelCache {
       !!scope.loginSessionId &&
       !this.blocked(scope) &&
       this.#freshEntry(readKey(scope, resource, variant)) !== undefined
+    );
+  }
+
+  needsMcpRefresh(
+    scope: VocationalSkillScope,
+    resource: 'mcp-services' | 'mcp-employees',
+    variant?: string,
+  ) {
+    return (
+      this.#entries.get(readKey(scope, resource, variant))?.needsRefresh ===
+      true
     );
   }
 
@@ -1180,6 +1193,7 @@ export class VocationalPanelCache {
         ) {
           retryMcpRoster = true;
           request.discard = true;
+          this.#evictEntry(key, request);
           throw new DOMException('Employee roster changed', 'AbortError');
         }
         this.#entries.delete(key);
@@ -1237,11 +1251,19 @@ export class VocationalPanelCache {
           (resource === 'industry-packs' || isWorkspaceRead(resource)) &&
           error instanceof DOMException &&
           error.name === 'AbortError';
+        const retryable = panelReadRetryable(error);
+        const previous = this.#entries.get(key);
         if (
           !request.discard &&
-          !cancelledSharedRead &&
-          !panelReadRetryable(error)
+          retryable &&
+          isWorkspaceRead(resource) &&
+          previous &&
+          !previous.needsRefresh
         ) {
+          this.#entries.set(key, { ...previous, needsRefresh: true });
+          this.#publishWorkspaceChange();
+        }
+        if (!request.discard && !cancelledSharedRead && !retryable) {
           const hadIndustry =
             resource === 'industry-packs' && this.#entries.has(key);
           this.#evictEntry(key, request);

@@ -271,51 +271,101 @@ it('fences a PUT across a same-workspace directory reset until its outcome can b
     cache.load(sibling, resource, signal, read, { variant }),
   ).rejects.toMatchObject({ name: 'AbortError' });
   expect(read).not.toHaveBeenCalled();
-  expect(settle!(confirmed)).toBe(false);
+  await cache.load(sibling, resource, signal, async () => ['owner', 'peer'], {
+    variant: 'feishu',
+    project: (roster) => ({ value: roster, roster }),
+  });
+  expect(settle!(confirmed, ['owner'])).toBe(false);
+  expect(cache.get(sibling, resource, 'feishu')).toBeUndefined();
   await expect(
     cache.load(sibling, resource, signal, read, { variant }),
   ).resolves.toBe(confirmed);
   expect(cache.get(scope, resource, variant)).toBe(confirmed);
 });
 
-it('rejects a late concurrent MCP roster expansion until a new request confirms it', async () => {
-  const cache = new VocationalPanelCache();
-  const project = (roster: string[]) => ({ value: roster, roster });
-  const snapshot = ['owner', 'peer'];
-  const started = Promise.withResolvers<void>();
-  const late = Promise.withResolvers<string[]>();
-  const resource = 'mcp-employees';
-  const earlier = cache.load(
-    scope,
-    resource,
-    signal,
-    () => {
-      started.resolve();
-      return late.promise;
-    },
-    { variant: 'notion', project },
-  );
-  const retired = expect(earlier).rejects.toMatchObject({ name: 'AbortError' });
-  await started.promise;
-  const reduced = await cache.load(
-    scope,
-    resource,
-    signal,
-    async () => ['owner'],
-    { variant: 'feishu', project },
-  );
-  late.resolve(snapshot);
-  await retired;
-  expect(cache.get(scope, resource, 'notion')).toBeUndefined();
-  expect(cache.get(scope, resource, 'feishu')).toBe(reduced);
-  // A new read can confirm a legitimate regrant.
-  await expect(
-    cache.load(scope, resource, signal, async () => snapshot, {
-      variant: 'notion',
-      project,
-    }),
-  ).resolves.toBe(snapshot);
-});
+it.each([false, true])(
+  'revalidates a conflicting concurrent MCP roster when cache was present (%s)',
+  async (warm) => {
+    const cache = new VocationalPanelCache();
+    const project = (roster: string[]) => ({ value: roster, roster });
+    const snapshot = ['owner', 'peer'];
+    const started = Promise.withResolvers<void>();
+    const late = Promise.withResolvers<string[]>();
+    const resource = 'mcp-employees';
+    if (warm)
+      await cache.load(scope, resource, signal, async () => ['owner'], {
+        variant: 'notion',
+        project,
+      });
+    const earlier = cache.load(
+      scope,
+      resource,
+      signal,
+      () => {
+        started.resolve();
+        return late.promise;
+      },
+      { variant: 'notion', project, revalidate: true },
+    );
+    const retired = expect(earlier).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await started.promise;
+    const reduced = await cache.load(
+      scope,
+      resource,
+      signal,
+      async () => ['owner'],
+      { variant: 'feishu', project },
+    );
+    late.resolve(snapshot);
+    await retired;
+    expect(cache.get(scope, resource, 'notion')).toBeUndefined();
+    expect(cache.hasFresh(scope, resource, 'notion')).toBe(false);
+    expect(cache.get(scope, resource, 'feishu')).toBe(reduced);
+    // A new read can confirm a legitimate regrant.
+    await expect(
+      cache.load(scope, resource, signal, async () => snapshot, {
+        variant: 'notion',
+        project,
+      }),
+    ).resolves.toBe(snapshot);
+  },
+);
+
+it.each(['mcp-services', 'mcp-employees'] as const)(
+  'revalidates retained %s after a transient check fails in another chat',
+  async (resource) => {
+    const cache = new VocationalPanelCache();
+    const scopeAfterReopen = { ...scope, threadId: 'other-thread' };
+    const previous = await cache.load(
+      scope,
+      resource,
+      signal,
+      async () => 'confirmed before error',
+    );
+    await expect(
+      cache.load(
+        scope,
+        resource,
+        signal,
+        async () => {
+          throw new VocationalSkillRequestError(503);
+        },
+        { revalidate: true },
+      ),
+    ).rejects.toMatchObject({ status: 503 });
+    expect(cache.get(scopeAfterReopen, resource)).toBe(previous);
+    expect(cache.hasFresh(scopeAfterReopen, resource)).toBe(false);
+    expect(cache.needsMcpRefresh(scopeAfterReopen, resource)).toBe(true);
+    const revalidate = vi.fn(async () => 'checked again');
+    await expect(
+      cache.load(scopeAfterReopen, resource, signal, revalidate),
+    ).resolves.toBe('checked again');
+    expect(revalidate).toHaveBeenCalledOnce();
+    expect(cache.needsMcpRefresh(scope, resource)).toBe(false);
+  },
+);
 
 it('does not evict an unresolved MCP update when the document cache reaches capacity', async () => {
   const cache = new VocationalPanelCache();

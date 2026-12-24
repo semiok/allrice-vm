@@ -1909,9 +1909,11 @@ function VocationalView({
     const mcpReady =
       mcp.directory !== undefined &&
       !mcp.directoryError &&
+      !mcp.directoryNeedsRefresh &&
       mcp.activeServices.every(
         (service) =>
           !mcp.matrixFailed(service) &&
+          !mcp.matrixNeedsRefresh(service) &&
           mcp.matrix(service)?.status === 'active',
       );
 

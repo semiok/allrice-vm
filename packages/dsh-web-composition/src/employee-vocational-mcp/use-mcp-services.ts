@@ -480,6 +480,7 @@ export function useVocationalMcpServices({
     filter,
     setFilter,
     directoryError: directoryError || !scope.loginSessionId,
+    directoryNeedsRefresh: cache.needsMcpRefresh(scope, directoryResource),
     unavailable,
     activeServices,
     selected,
@@ -488,6 +489,8 @@ export function useVocationalMcpServices({
     canManage,
     matrix,
     matrixFailed: (service: McpService) => matrixErrors.has(service.appKey),
+    matrixNeedsRefresh: (service: McpService) =>
+      cache.needsMcpRefresh(scope, employeeResource, service.appKey),
     refresh: scope.loginSessionId
       ? () => {
           void readDirectory(true).then(async (current) => {
