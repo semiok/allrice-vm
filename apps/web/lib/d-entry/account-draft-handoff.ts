@@ -454,6 +454,7 @@ export async function readLegacyAccountDraft(
 export async function purgeAccountDraftHandoffs(
   keep?: (pointer: AccountDraftHandoffPointer) => boolean,
 ) {
+  if (!keep) removePointer(accountDraftContinuationKey);
   const pointers = readAccountDraftHandoffs();
   const retained = keep ? pointers.filter(keep) : [];
   try {
@@ -510,12 +511,15 @@ export async function clearLoginDraftHandoffs(
   return results.every(Boolean);
 }
 
-export async function clearAccountDraftHandoff(scope?: {
+export type AccountDraftCleanupScope = {
   workspaceId: string;
-  loginSessionId?: string;
   employeeInstanceId?: string;
   threadId?: string;
-}) {
+};
+
+export async function clearAccountDraftHandoff(
+  scope?: AccountDraftCleanupScope & { loginSessionId?: string },
+) {
   if (!scope) {
     removePointer(handoffKey);
     removePointer(legacyKey);

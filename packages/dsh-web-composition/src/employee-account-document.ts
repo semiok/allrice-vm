@@ -52,7 +52,7 @@ export function startAccountDocument(
         reason === 'failed'
           ? query
           : new URLSearchParams(
-              denied && {
+              denied?.employeeInstanceId && {
                 workspaceId: denied.workspaceId,
                 employeeInstanceId: denied.employeeInstanceId,
                 ...(denied.threadId

@@ -742,8 +742,9 @@ export function installAccountWorkbenchDraftStorage(
             .split('/');
           if (
             workspace?.toLowerCase() !== scope.workspaceId.toLowerCase() ||
-            employee?.toLowerCase() !==
-              scope.employeeInstanceId.toLowerCase() ||
+            (scope.employeeInstanceId &&
+              employee?.toLowerCase() !==
+                scope.employeeInstanceId.toLowerCase()) ||
             (scope.threadId &&
               thread?.toLowerCase() !== scope.threadId.toLowerCase())
           )

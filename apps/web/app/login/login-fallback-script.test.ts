@@ -115,6 +115,7 @@ async function runFallbackSubmit(params: {
   }
 
   const sandboxWindow = {
+    localStorage: new Map<string, string>(),
     addEventListener(name: string, fn: (ev: unknown) => void) {
       const list = winListeners.get(name) ?? [];
       list.push(fn);
@@ -134,6 +135,10 @@ async function runFallbackSubmit(params: {
       timers.length = 0;
     },
   };
+  Object.assign(sandboxWindow.localStorage, {
+    setItem: (key: string, value: string) =>
+      sandboxWindow.localStorage.set(key, value),
+  });
 
   const script = buildLoginFallbackScript(params.options);
   vm.runInNewContext(script, {
@@ -172,10 +177,32 @@ async function runFallbackSubmit(params: {
     await Promise.resolve();
   }
 
-  return { assigned, errEl, submitBtn, label, statusEl, msgEl };
+  return {
+    assigned,
+    errEl,
+    submitBtn,
+    label,
+    statusEl,
+    msgEl,
+    storage: sandboxWindow.localStorage,
+  };
 }
 
 describe('buildLoginFallbackScript', () => {
+  it('leaves a login-scoped cleanup marker for the next account document', async () => {
+    const revoked = '8ef6c754-7ecf-4002-86ea-0621c081b695';
+    const { assigned, storage } = await runFallbackSubmit({
+      pageUrl: 'https://example.test/login',
+      username: 'test-user',
+      password: 'fixture-password',
+      fetchImpl: async () => Response.json({ homePath: '/', revoked }),
+    });
+    expect(assigned).toEqual(['/']);
+    expect(
+      JSON.parse(storage.get('allrice:auth-authority:' + revoked)!),
+    ).toMatchObject({ kind: 'login', revoked });
+  });
+
   it('emits valid zero-dependency browser JS within the lightweight inline budget', () => {
     const script = buildLoginFallbackScript();
     expect(() => new Function(script)).not.toThrow();

@@ -58,6 +58,7 @@ import {
   readLegacyAccountDraft,
   readLegacyAccountDraftHandoff,
   saveAccountDraftHandoffs,
+  type AccountDraftCleanupScope,
   type AccountDraftContinuation,
   type AccountDraftHandoffPointer,
   type EmployeeDraftHandoff,
@@ -134,8 +135,10 @@ import {
   workspaceStartScope,
 } from './account-workbench-timing';
 import {
+  authEpochRetiresDocument,
   broadcastAuthEpoch,
   createAuthAuthoritySourceId,
+  finishFallbackLoginDraftCleanup,
   subscribeAuthEpoch,
 } from './auth-authority-broadcast';
 import {
@@ -1294,7 +1297,7 @@ export function createAccountWorkbenchBrowser(
   let retiringDrafts: Promise<boolean> | undefined;
   let retryDraftCleanup: (() => Promise<boolean>) | undefined;
   let handoffAllowed = true;
-  let withdrawnDraftScope: DEntrySelectionInput | undefined;
+  let withdrawnDraftScope: AccountDraftCleanupScope | undefined;
   let withdrawnDraftWorkspace:
     AccountWorkbenchDirectory['workspace'] | undefined;
   let handoffRevision = 0;
@@ -1304,7 +1307,7 @@ export function createAccountWorkbenchBrowser(
     workspaceId,
     employeeInstanceId,
     threadId,
-  }: DEntrySelectionInput) =>
+  }: AccountDraftCleanupScope) =>
     [workspaceId, employeeInstanceId, threadId].join('/');
   const handoffEpoch = (selection: DEntrySelectionInput) =>
     handoffRevision +
@@ -1331,14 +1334,14 @@ export function createAccountWorkbenchBrowser(
     (!stored.deferred || scope.unpublished) &&
     (stored.unpublished || !scope.unpublished);
   function purgeDraftHandoff(
-    denied?: DEntrySelectionInput,
+    denied?: AccountDraftCleanupScope,
     cleanup = () =>
       denied
         ? clearAccountDraftHandoff({ ...denied, loginSessionId })
         : clearLoginDraftHandoffs(loginSessionId),
     saving?: Promise<boolean>,
   ) {
-    if (denied) {
+    if (denied?.employeeInstanceId) {
       const key = handoffKey(denied);
       handoffInvalidations.set(key, (handoffInvalidations.get(key) ?? 0) + 1);
     } else handoffRevision++;
@@ -1346,7 +1349,8 @@ export function createAccountWorkbenchBrowser(
       if (
         !denied ||
         (target.workspaceId === denied.workspaceId &&
-          target.employeeInstanceId === denied.employeeInstanceId &&
+          (!denied.employeeInstanceId ||
+            target.employeeInstanceId === denied.employeeInstanceId) &&
           (!denied.threadId || target.threadId === denied.threadId))
       )
         draftSkillCatalogs.delete(nativeId);
@@ -1362,7 +1366,7 @@ export function createAccountWorkbenchBrowser(
     return saving ? saving.then(cleanup, cleanup) : cleanup();
   }
   function forbidDraftHandoff(
-    denied?: DEntrySelectionInput,
+    denied?: AccountDraftCleanupScope,
     cleanup?: () => Promise<boolean>,
     saving?: Promise<boolean>,
   ) {
@@ -1407,10 +1411,11 @@ export function createAccountWorkbenchBrowser(
       : undefined;
   const matchesDraftContinuation = (
     draft: AccountDraftContinuation,
-    target: DEntrySelectionInput,
+    target: AccountDraftCleanupScope,
   ) =>
     draft.workspaceId === target.workspaceId &&
-    draft.employeeInstanceId === target.employeeInstanceId &&
+    (!target.employeeInstanceId ||
+      draft.employeeInstanceId === target.employeeInstanceId) &&
     (!target.threadId || draft.operationId === target.threadId);
   let continuedDraft: AccountDraftContinuation | undefined;
   let staleRenewedDraft = false;
@@ -2360,13 +2365,16 @@ export function createAccountWorkbenchBrowser(
 
   function cancel(
     reason?: 'sign-in' | 'denied',
-    denied?: DEntrySelectionInput,
-    explicitLogout = false,
-    clearPersistedDrafts = true,
+    options: {
+      denied?: AccountDraftCleanupScope;
+      explicitLogout?: boolean;
+      preservePersistedDrafts?: boolean;
+    } = reason === 'denied' ? { denied: { workspaceId } } : {},
   ) {
     if (signal.aborted) return;
+    const { denied, explicitLogout, preservePersistedDrafts } = options;
     try {
-      if (reason && clearPersistedDrafts) {
+      if (reason && !preservePersistedDrafts) {
         withdrawnDraftScope = denied;
         withdrawnDraftWorkspace = denied && directory.getDirectory()?.workspace;
         const saving = handoffWrite;
@@ -2393,30 +2401,25 @@ export function createAccountWorkbenchBrowser(
     if (signal.aborted || handoffFailure || recoveringSelection) return;
     const url = new URL(location.href);
     const root = target ? knownRoot(target) : hostRoot;
-    const snapshots = readDraftHandoff?.();
     const navigation = currentNavigation.signal;
+    const pendingDraft = readPendingDraftNavigation();
+    if (pendingDraft) {
+      void replaceDraftDocument(pendingDraft, pendingDraft);
+      return;
+    }
     if (
       root &&
       hostRoot === root &&
       awaitingFirstPrompt(root.target.threadId)
     ) {
-      const selection = {
-        workspaceId: root.target.workspaceId,
-        employeeInstanceId: root.target.employeeInstanceId,
-      };
-      recoveringSelection = selection;
-      trackRenewalNavigation(selection, () => snapshots);
-      void navigateAfterPreparation(
-        selection,
-        'changed',
+      void replaceDraftDocument(
+        root.target,
         draftContinuation(
           root.target,
           root.target.threadId,
           modelScope(root).employeeVersionId,
           true,
         ),
-        navigation,
-        snapshots,
       );
       return;
     }
@@ -2428,6 +2431,7 @@ export function createAccountWorkbenchBrowser(
         threadId,
       }).toString();
     }
+    const snapshots = readDraftHandoff?.();
     recoveringSelection = root?.target ?? catalogSelection;
     trackRenewalNavigation(recoveringSelection, () => snapshots);
     void replaceWithDraftHandoff(url.href, undefined, navigation, snapshots);
@@ -2437,18 +2441,17 @@ export function createAccountWorkbenchBrowser(
   // Any login/logout broadcast from a sibling window immediately cancels this
   // document and clears all in-memory QueryClient caches in <50ms, even when
   // document.visibilityState stays 'visible'.
+  void finishFallbackLoginDraftCleanup(clearLoginDraftHandoffs);
   subscribeAuthEpoch({
     sourceId: authSourceId,
     signal,
-    onAuthEpochChanged({ revokedLoginSessionId }) {
-      if (revokedLoginSessionId && revokedLoginSessionId !== loginSessionId)
-        return;
-      cancel(
-        'sign-in',
-        undefined,
-        false,
-        revokedLoginSessionId === loginSessionId,
-      );
+    onAuthEpochChanged(message) {
+      if (!authEpochRetiresDocument(message, loginSessionId)) return;
+      cancel('sign-in', {
+        preservePersistedDrafts:
+          !!message.revokedLoginSessionId &&
+          message.revokedLoginSessionId !== loginSessionId,
+      });
     },
   });
 
@@ -2820,11 +2823,17 @@ export function createAccountWorkbenchBrowser(
   function readPendingDraftNavigation() {
     const intent = pendingDraftNavigation;
     if (
-      intent?.navigation === currentNavigation.signal &&
-      !intent.navigation.aborted &&
-      !intent.caller.aborted
+      intent?.navigation !== currentNavigation.signal ||
+      intent.navigation.aborted ||
+      intent.caller.aborted
     )
-      return intent.read();
+      return;
+    const draft = intent.read();
+    if (!draft) return;
+    const session = directory
+      .getDirectory()
+      ?.workspace.sessions.find((row) => row.id === draft.operationId);
+    if (!session || session.awaitingFirstPrompt) return draft;
   }
 
   function trackRenewalNavigation(
@@ -2871,6 +2880,25 @@ export function createAccountWorkbenchBrowser(
     };
   }
 
+  function replaceDraftDocument(
+    { workspaceId, employeeInstanceId }: DEntrySelectionInput,
+    draft: AccountDraftContinuation | undefined,
+  ) {
+    const selection = { workspaceId, employeeInstanceId };
+    const navigation = currentNavigation.signal;
+    recoveringSelection = selection;
+    hideRetiredDocument(!!draft?.workspaceStartedAt, draft?.workspaceStartedAt);
+    const snapshots = readDraftHandoff?.();
+    trackRenewalNavigation(selection, () => snapshots);
+    return navigateAfterPreparation(
+      selection,
+      'changed',
+      draft,
+      navigation,
+      snapshots,
+    );
+  }
+
   function renewAccount(
     newSession?: DEntrySelectionInput,
     continuation?: AccountDraftContinuation,
@@ -2889,25 +2917,18 @@ export function createAccountWorkbenchBrowser(
       !newSession && awaitingFirstPrompt(carrierSelection.threadId)
         ? knownRoot(carrierSelection)
         : undefined;
-    const draft = readDraftHandoff?.();
     const selection = newSession ?? carrierSelection;
     if (pending) {
       // A replacement document reauthorizes from the employee draft, then
       // reconciles the exact first-prompt receipt under the original login.
-      const { workspaceId, employeeInstanceId } = selection;
-      recoveringSelection = { workspaceId, employeeInstanceId };
-      trackRenewalNavigation(recoveringSelection, () => draft);
-      renewal = navigateAfterPreparation(
-        { workspaceId, employeeInstanceId },
-        'changed',
+      renewal = replaceDraftDocument(
+        selection,
         draftContinuation(
           pending.target,
           pending.target.threadId,
           modelScope(pending).employeeVersionId,
           true,
         ),
-        currentNavigation.signal,
-        draft,
       ).finally(() => {
         renewal = undefined;
       });
@@ -2931,8 +2952,9 @@ export function createAccountWorkbenchBrowser(
       selectionSignal === currentNavigation.signal &&
       sameSelection(carrierSelection, catalogSelection);
     const destination = selection;
-    let snapshots = draft;
+    let snapshots = readDraftHandoff?.();
     function navigateRenewed(result: 'ready' | 'failed') {
+      if (!recoveringSelection) fenceDocument(false);
       return navigateAfterPreparation(
         destination,
         result,
@@ -2985,13 +3007,13 @@ export function createAccountWorkbenchBrowser(
         renewing.throwIfAborted();
         if (!current()) return;
         if (reply.status === 410) {
-          cancel('denied', accountDeniedDraftScope(reply, startup));
+          cancel('denied', { denied: accountDeniedDraftScope(reply, startup) });
           return;
         }
         acceptAccountReply(reply, renewing);
         if (reply.status === 403 || reply.status === 404) {
           const denied = accountStartupTarget(startup);
-          if (attested) cancel('denied', denied);
+          if (attested) cancel('denied', { denied });
           else forbidDraftHandoff(denied);
           return;
         }
@@ -3000,10 +3022,7 @@ export function createAccountWorkbenchBrowser(
             await reply.json(),
           ).state;
           if (!current()) return;
-          if (state === 'failed') {
-            if (!attested && !newSession) snapshots = readDraftHandoff?.();
-            return navigateRenewed('failed');
-          }
+          if (state === 'failed') return navigateRenewed('failed');
           if (state !== 'preparing')
             throw Error('Account preparation response mismatch');
           fenceDocument(true);
@@ -3030,7 +3049,9 @@ export function createAccountWorkbenchBrowser(
               if (!response || response.status >= 500) return;
               if (response.status === 401) cancel('sign-in');
               if ([403, 404, 410].includes(response.status))
-                cancel('denied', accountDeniedDraftScope(response, startup));
+                cancel('denied', {
+                  denied: accountDeniedDraftScope(response, startup),
+                });
               active.throwIfAborted();
               if (!response.ok) throw Error('Account preparation unavailable');
               return readAccountReply(
@@ -3065,7 +3086,6 @@ export function createAccountWorkbenchBrowser(
           continuation ||
           !sameSelection(selection, carrierSelection)
         ) {
-          if (!attested && !newSession) snapshots = readDraftHandoff?.();
           return navigateRenewed('ready');
         }
         const newCarrier = next.accountId !== accountId;
@@ -3620,6 +3640,7 @@ export function createAccountWorkbenchBrowser(
         );
     }
     let committed = false;
+    let selectDraftNavigation: typeof pendingDraftNavigation;
     async function readSelection(
       target: DEntrySelectionInput,
       createId?: string,
@@ -3663,7 +3684,7 @@ export function createAccountWorkbenchBrowser(
             caller: options.signal,
             read: continuation,
           };
-          pendingDraftNavigation = intent;
+          selectDraftNavigation = pendingDraftNavigation = intent;
           options.signal.addEventListener(
             'abort',
             () => {
@@ -3854,8 +3875,8 @@ export function createAccountWorkbenchBrowser(
       return receipt.threadId;
     } finally {
       if (
-        !committed &&
-        pendingDraftNavigation?.navigation === selectionNavigation
+        (!committed || !options.create) &&
+        pendingDraftNavigation === selectDraftNavigation
       )
         pendingDraftNavigation = undefined;
       selectTiming.finish(
@@ -5302,7 +5323,7 @@ export function createAccountWorkbenchBrowser(
       if (signal.aborted || expectedSessionId !== loginSessionId) return false;
       if (explicitLogout)
         broadcastAuthEpoch('logout', authSourceId, loginSessionId);
-      cancel('sign-in', undefined, explicitLogout);
+      cancel('sign-in', { explicitLogout });
       return true;
     },
     bindStopBoundary(read) {

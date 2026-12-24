@@ -25,8 +25,10 @@ import {
   purgeAccountDraftHandoffs,
 } from '../../../lib/d-entry/account-draft-handoff';
 import {
+  authEpochRetiresDocument,
   broadcastAuthEpoch,
   createAuthAuthoritySourceId,
+  finishFallbackLoginDraftCleanup,
   subscribeAuthEpoch,
 } from '../../../lib/d-entry/auth-authority-broadcast';
 import {
@@ -147,6 +149,7 @@ function useAccountEntryLifetime(
   }, []);
   useEffect(() => {
     const controller = new AbortController();
+    void finishFallbackLoginDraftCleanup(clearLoginDraftHandoffs);
     authority.current = controller;
     const retire = () => {
       controller.abort();
@@ -159,18 +162,14 @@ function useAccountEntryLifetime(
     subscribeAuthEpoch({
       sourceId: entryAuthSourceId,
       signal: controller.signal,
-      onAuthEpochChanged({ revokedLoginSessionId }) {
+      onAuthEpochChanged(message) {
         const loginSessionId = readLoginSessionId?.();
-        if (
-          revokedLoginSessionId &&
-          loginSessionId &&
-          revokedLoginSessionId !== loginSessionId
-        )
-          return;
+        if (!authEpochRetiresDocument(message, loginSessionId)) return;
+        const retired = message.revokedLoginSessionId ?? loginSessionId;
         hide();
-        if (revokedLoginSessionId)
+        if (retired)
           void finishAccountDraftCleanup(() =>
-            clearLoginDraftHandoffs(revokedLoginSessionId),
+            clearLoginDraftHandoffs(retired),
           ).then(() => window.location.reload());
         else window.location.reload();
       },
@@ -542,11 +541,12 @@ export function EmployeeAccountOpening({
           );
         controller.abort();
         stop();
+        const scope = accountDeniedDraftScope(response, selection);
         await finishAccountDraftCleanup(() =>
-          response.status === 401
+          response.status === 401 || !scope
             ? clearLoginDraftHandoffs(sessionId)
             : clearAccountDraftHandoff({
-                ...accountDeniedDraftScope(response, selection),
+                ...scope,
                 loginSessionId: sessionId,
               }),
         );

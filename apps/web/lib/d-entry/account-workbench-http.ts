@@ -594,8 +594,11 @@ async function accountStartupDenial(
   return new Response(null, {
     status,
     headers: {
-      [accountSelectionDeniedHeader]:
-        principal?.writable && release.released ? 'employee' : 'account',
+      [accountSelectionDeniedHeader]: !release.released
+        ? 'account'
+        : principal?.writable
+          ? 'employee'
+          : 'workspace',
     },
   });
 }
@@ -1530,7 +1533,7 @@ export async function controlAccountWorkbench(
     }
   } catch (error) {
     if (
-      operation === 'renew' &&
+      (operation === 'renew' || operation === 'prepare') &&
       error instanceof IdentityError &&
       (error.code === 'authorization_denied' ||
         (error.code === 'tenant_context_invalid' &&
@@ -1539,7 +1542,15 @@ export async function controlAccountWorkbench(
           UuidSchema.safeParse(request.headers.get('x-allrice-workspace-id'))
             .success))
     )
-      return reply(new Response(null, { status: 410 }));
+      return reply(
+        new Response(null, {
+          status: operation === 'renew' ? 410 : 403,
+          headers: {
+            [accountSelectionDeniedHeader]:
+              error.code === 'tenant_context_invalid' ? 'workspace' : 'account',
+          },
+        }),
+      );
     if (
       operation === 'status' &&
       error instanceof DEntryWorkerProblem &&

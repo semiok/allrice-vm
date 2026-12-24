@@ -10,7 +10,8 @@ import { UuidSchema } from '@allrice/contracts';
  */
 
 export const AUTH_AUTHORITY_CHANNEL = 'allrice:auth-authority';
-export const AUTH_AUTHORITY_STORAGE_KEY = 'allrice:auth-authority:epoch';
+const authorityStoragePrefix = AUTH_AUTHORITY_CHANNEL + ':';
+export const AUTH_AUTHORITY_STORAGE_KEY = authorityStoragePrefix + 'epoch';
 
 export interface AuthEpochMessage {
   readonly epoch: string;
@@ -18,6 +19,20 @@ export interface AuthEpochMessage {
   readonly sourceId: string;
   readonly at: number;
   readonly revokedLoginSessionId?: string;
+}
+
+export function authEpochRetiresDocument(
+  message: AuthEpochMessage,
+  loginSessionId?: string,
+) {
+  // A login writes the browser cookie even when the previous login was
+  // already revoked by another response. A logout names only its own login.
+  return (
+    message.kind === 'login' ||
+    !message.revokedLoginSessionId ||
+    !loginSessionId ||
+    message.revokedLoginSessionId === loginSessionId
+  );
 }
 
 function generateId() {
@@ -66,6 +81,37 @@ function parseAuthEpochMessage(raw: unknown): AuthEpochMessage | null {
     };
   } catch {
     return null;
+  }
+}
+
+/** A fallback login can finish before any account application is running. */
+export async function finishFallbackLoginDraftCleanup(
+  clear: (loginSessionId: string) => Promise<boolean>,
+) {
+  try {
+    const pending: string[] = [];
+    for (let index = 0; index < localStorage.length; index++) {
+      const key = localStorage.key(index);
+      if (!key?.startsWith(authorityStoragePrefix)) continue;
+      const login = UuidSchema.safeParse(
+        key.slice(authorityStoragePrefix.length),
+      );
+      if (!login.success) continue;
+      const message = parseAuthEpochMessage(localStorage.getItem(key));
+      if (
+        message?.kind === 'login' &&
+        message.revokedLoginSessionId === login.data
+      )
+        pending.push(login.data);
+    }
+    await Promise.all(
+      pending.map(async (id) => {
+        if (await clear(id))
+          localStorage.removeItem(authorityStoragePrefix + id);
+      }),
+    );
+  } catch {
+    // A subsequent account entry keeps the cleanup pending when storage fails.
   }
 }
 
@@ -135,7 +181,10 @@ export function subscribeAuthEpoch(options: {
   }
 
   const onStorage = (event: StorageEvent) => {
-    if (event.key !== AUTH_AUTHORITY_STORAGE_KEY || event.newValue === null)
+    if (
+      !event.key?.startsWith(authorityStoragePrefix) ||
+      event.newValue === null
+    )
       return;
     handle(event.newValue);
   };

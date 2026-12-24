@@ -665,8 +665,8 @@ export async function authenticateSession(
 export async function revokeSession(token: string) {
   const sql = getDatabase();
   const [revoked] = await sql<{ id: string }[]>`
-    update allrice_sessions set revoked_at = now()
-    where token_hash = ${hashOpaqueToken(token)} and revoked_at is null
+    update allrice_sessions set revoked_at = coalesce(revoked_at, now())
+    where token_hash = ${hashOpaqueToken(token)}
     returning id
   `;
   return revoked?.id;

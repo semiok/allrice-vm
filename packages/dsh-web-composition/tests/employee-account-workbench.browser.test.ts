@@ -4346,6 +4346,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const { threadId } = root;
               explicitCreates.push(root);
               if (request.draft) await beforeDraftPublication?.(threadId);
+              if (request.draft && beforeDraftPublication) {
+                await refreshFixtureTitles!();
+                draftRosterRevisions.set(threadId, directory.revision);
+              }
               const snapshot = browserDirectory(threadId, retainedDraft);
               const receipt = {
                 threadId,
@@ -4354,11 +4358,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   revision: snapshot.revision + (request.draft ? 1 : 0),
                 },
               };
-              if (request.draft && beforeDraftPublication) {
-                // Replay a roster notification arriving after the draft snapshot.
-                await refreshFixtureTitles!();
-                draftRosterRevisions.set(threadId, directory.revision);
-              }
               await publish!(receipt, () => {
                 directory.revision = Math.max(
                   directory.revision,
@@ -5434,9 +5433,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 if ((await group.getAttribute('aria-expanded')) === 'false')
                   await group.click({ timeout: remaining() });
               }
-              const handle = await row.elementHandle({
-                timeout: remaining(),
-              });
+              const handle = await row
+                .elementHandle({ timeout: remaining() })
+                .catch(async (cause: unknown) => {
+                  const sidebar = page.locator('#chat-sidebar');
+                  const listed = await page.evaluate(
+                    (id) =>
+                      window.__ALLRICE_ACCOUNT_WORKBENCH__
+                        ?.getDirectory()
+                        ?.workspace.sessions.some(
+                          (session) => session.id === id,
+                        ),
+                    threadId,
+                  );
+                  throw new Error(
+                    `Sidebar session ${threadId}; listed: ${listed}\n${await sidebar.ariaSnapshot()}`,
+                    { cause },
+                  );
+                });
               try {
                 // Resolve the row again when scrolling remounts the directory.
                 await handle.click({ timeout: remaining() });
@@ -11065,7 +11079,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       retried.promise,
                     );
                     await expectQuietDetails();
-                    await bTeam.focus();
+                    await retry.press('Shift+Tab');
                     await expect.poll(teamFocused).toBe(true);
                     releaseRetry.resolve();
                     const reply = await request.response();

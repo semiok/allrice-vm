@@ -43,8 +43,10 @@ import {
   AccountThreadDataUnavailable,
 } from './account-workbench';
 import {
+  accountIntentStore,
   clearAccountDraftHandoff,
   consumeAccountDraftHandoff,
+  openAccountIntentDatabase,
   readAccountDraftHandoffs,
   saveAccountDraftHandoffs,
 } from './account-draft-handoff';
@@ -53,6 +55,7 @@ import {
   AUTH_AUTHORITY_CHANNEL,
   AUTH_AUTHORITY_STORAGE_KEY,
   broadcastAuthEpoch,
+  finishFallbackLoginDraftCleanup,
 } from './auth-authority-broadcast';
 import {
   accountAttachmentUploadPath,
@@ -445,11 +448,8 @@ function fixture(
       result: { ok: true, value: state },
     });
   });
-  const { workbench, profileTransport } = createAccountWorkbenchBrowser(
-    bootstrap,
-    login,
-    { root: '', bundles: [] },
-  );
+  const { workbench, profileTransport, draftCleanup } =
+    createAccountWorkbenchBrowser(bootstrap, login, { root: '', bundles: [] });
   const brandCalendar = { month: '2026-12', timezone: 'UTC' };
   const connectionId = crypto.randomUUID();
   function mux() {
@@ -504,6 +504,7 @@ function fixture(
 
   return {
     workbench,
+    draftCleanup,
     socketUrls,
     bootstrap,
     cancel: profileTransport.cancel,
@@ -2347,6 +2348,144 @@ it.each([
   },
 );
 
+it.each(['thread', 'employee', 'workspace', 'account'] as const)(
+  'clears only the rejected %s draft scope',
+  async (scope) => {
+    const events = new EventTarget();
+    vi.stubGlobal('window', events);
+    const tab = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, value: string) => tab.set(key, value),
+      removeItem: (key: string) => tab.delete(key),
+    });
+    const f = fixture();
+    Object.defineProperty(document, 'visibilityState', { value: 'visible' });
+    const login = f.workbench.loginSessionId!;
+    const { first } = f;
+    const pointers = [
+      first,
+      { ...first, threadId: crypto.randomUUID() },
+      { ...f.next, employeeInstanceId: crypto.randomUUID() },
+      { ...f.next, workspaceId: crypto.randomUUID() },
+      { ...first, loginSessionId: crypto.randomUUID() },
+    ].map((target) => ({
+      loginSessionId: login,
+      ...target,
+      id: crypto.randomUUID(),
+      unpublished: true,
+    }));
+    await saveAccountDraftHandoffs(
+      pointers.map((pointer) => ({
+        pointer,
+        payload: { files: [new File(['隔离的附件'], 'scope.txt')] },
+      })),
+      () => true,
+    );
+    const original = fetch;
+    vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+      if (scope === 'workspace' && path.endsWith('/status'))
+        return Promise.resolve(new Response(null, { status: 403 }));
+      if (path.endsWith('/renew'))
+        return Promise.resolve(
+          new Response(null, {
+            status: 410,
+            headers: { 'x-allrice-account-selection-denied': scope },
+          }),
+        );
+      return original(path, init);
+    });
+    try {
+      if (scope === 'workspace') events.dispatchEvent(new Event('focus'));
+      else f.socket().close(1012);
+      await vi.waitFor(() => expect(f.workbench.signal.reason).toBe('denied'));
+      await expect(f.draftCleanup()).resolves.toBe(true);
+      const removed = { thread: 1, employee: 2, workspace: 3, account: 4 }[
+        scope
+      ];
+      expect(readAccountDraftHandoffs().map(({ id }) => id)).toEqual(
+        pointers.slice(removed).map(({ id }) => id),
+      );
+      for (const [index, pointer] of pointers.entries()) {
+        const result = await consumeAccountDraftHandoff(
+          pointer,
+          new AbortController().signal,
+        );
+        expect(result?.files.length).toBe(index < removed ? undefined : 1);
+      }
+      expect(f.workbench.withdrawnDraftScope?.workspaceId).toBe(
+        scope === 'account' ? undefined : first.workspaceId,
+      );
+    } finally {
+      f.cancel();
+    }
+  },
+);
+
+it('clears a fallback login’s orphaned bytes when the new document starts', async () => {
+  const f = fixture();
+  const oldLogin = crypto.randomUUID();
+  const prefix = 'allrice:account-draft-handoff:v2:';
+  const oldKey = prefix + oldLogin + ':orphan';
+  const currentKey = prefix + f.workbench.loginSessionId + ':orphan';
+  const pendingKey = AUTH_AUTHORITY_CHANNEL + ':' + oldLogin;
+  const storage = new Map([
+    [
+      pendingKey,
+      JSON.stringify({
+        epoch: 'fallback-login',
+        kind: 'login',
+        sourceId: 'fb',
+        revoked: oldLogin,
+      }),
+    ],
+  ]);
+  vi.stubGlobal('localStorage', {
+    get length() {
+      return storage.size;
+    },
+    key: (index: number) => [...storage.keys()][index] ?? null,
+    getItem: (key: string) => storage.get(key) ?? null,
+    removeItem: (key: string) => storage.delete(key),
+  });
+  const db = await openAccountIntentDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(accountIntentStore, 'readwrite');
+      const store = tx.objectStore(accountIntentStore);
+      for (const key of [oldKey, currentKey]) store.put({ files: [] }, key);
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+    await finishFallbackLoginDraftCleanup(async () => false);
+    expect(storage.has(pendingKey)).toBe(true);
+    const next = createAccountWorkbenchBrowser(
+      f.bootstrap,
+      f.workbench.loginSessionId!,
+      { root: '', bundles: [] },
+    );
+    try {
+      await vi.waitFor(() => expect(storage.has(pendingKey)).toBe(false));
+      const read = (key: string) =>
+        new Promise<unknown>((resolve, reject) => {
+          const request = db
+            .transaction(accountIntentStore)
+            .objectStore(accountIntentStore)
+            .get(key);
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+      await expect(read(oldKey)).resolves.toBeUndefined();
+      await expect(read(currentKey)).resolves.toEqual({ files: [] });
+    } finally {
+      next.retire();
+    }
+  } finally {
+    db.close();
+    f.cancel();
+  }
+});
+
 it('renews an authenticated carrier with its own directory revision and preserves the exact root', async () => {
   const f = fixture();
   const original = fetch;
@@ -2475,13 +2614,20 @@ it.each([
     via: 'WebSocket after select',
     prefill: '等待原生编辑器挂载',
   },
+  {
+    exact: false,
+    via: 'replacement mux after select',
+    prefill: 'Host 换代时保留的预填内容',
+  },
   { exact: false, via: 'status', prefill: '焦点核验先返回' },
 ])(
   'resumes the same draft UUID after $via renewal (exact: $exact)',
   async ({ exact, via, prefill }) => {
     const events = new EventTarget();
     if (via === 'status') vi.stubGlobal('window', events);
-    const fromSocket = via.startsWith('WebSocket');
+    const direct = via === 'replacement mux after select';
+    const afterSelect = direct || via === 'WebSocket after select';
+    const fromSocket = direct || via.startsWith('WebSocket');
     const f = fixture(true, true, !fromSocket);
     if (via === 'status')
       Object.defineProperty(document, 'visibilityState', { value: 'visible' });
@@ -2575,10 +2721,7 @@ it.each([
         });
       if (url.endsWith('/select')) {
         select(body);
-        if (
-          body.accountId === f.bootstrap.accountId &&
-          via !== 'WebSocket after select'
-        ) {
+        if (body.accountId === f.bootstrap.accountId && !afterSelect) {
           oldSocket?.close(1012);
           if (via === 'status') {
             events.dispatchEvent(new Event('focus'));
@@ -2621,7 +2764,16 @@ it.each([
         signal,
         prefill: () => prefill,
       });
-      if (via === 'WebSocket after select') {
+      if (direct) {
+        await expect(opening).resolves.toBe(id);
+        oldSocket!.close(1000);
+        f.publishMux(
+          f.mux(),
+          f.connectionId,
+          f.initialProjection,
+          crypto.randomUUID(),
+        );
+      } else if (afterSelect) {
         await expect(opening).resolves.toBe(id);
         oldSocket!.close(1012);
         await renewalStarted;
@@ -2634,7 +2786,8 @@ it.each([
         releaseRenewal();
       } else await expect(opening).rejects.toThrow();
       await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
-      expect(renew).toHaveBeenCalledExactlyOnceWith(next.initial);
+      if (direct) expect(renew).not.toHaveBeenCalled();
+      else expect(renew).toHaveBeenCalledExactlyOnceWith(next.initial);
       expect(
         Object.fromEntries(new URL(replace.mock.calls[0]![0]).searchParams),
       ).toEqual(next.initial);
@@ -2661,7 +2814,7 @@ it.each([
         ).resolves.toBe(id);
         for (const [index, [request]] of select.mock.calls.entries()) {
           expect(request.draft).toBe(true);
-          if (exact || (via === 'WebSocket after select' && index === 1)) {
+          if (exact || (afterSelect && index === 1)) {
             expect(request.selection).toEqual({ ...target, threadId: id });
             expect(request.operationId).toBeUndefined();
           } else {
@@ -2695,9 +2848,19 @@ it.each([
   { store: 'sessionStorage', files: true, back: 'twice', direct: true },
   { store: 'sessionStorage', files: true, back: 'twice', fromHidden: true },
   { store: 'sessionStorage', files: true, back: 'twice', cachedTarget: true },
+  { store: 'sessionStorage', files: true, back: 'twice', unattested: true },
 ])(
   'retains the live draft when $store cannot save a controlled handoff (Files: $files; back: $back)',
-  async ({ store, files, back, renew, direct, fromHidden, cachedTarget }) => {
+  async ({
+    store,
+    files,
+    back,
+    renew,
+    direct,
+    fromHidden,
+    cachedTarget,
+    unattested,
+  }) => {
     const tab = new Map<string, string>();
     const marker = 'allrice:account-draft-handoff:v2';
     let writable = false;
@@ -2812,15 +2975,35 @@ it.each([
                 },
               }
             : f.initialProjection;
-          f.publishMux(socket, f.connectionId, projection, crypto.randomUUID());
+          f.publishMux(
+            socket,
+            f.connectionId,
+            projection,
+            unattested ? undefined : crypto.randomUUID(),
+          );
           socket.close(1012);
           if (!fromHidden) await started;
         }
-        if (!back)
+        if (!back || unattested)
           finishRenewal(
-            Response.json({ ...f.bootstrap, accountId: crypto.randomUUID() }),
+            Response.json({
+              ...f.bootstrap,
+              accountId: crypto.randomUUID(),
+              ...(unattested && {
+                profile: {
+                  ...f.bootstrap.profile,
+                  manifestSha256: 'b'.repeat(64),
+                },
+              }),
+            }),
           );
-        else {
+        if (back) {
+          if (unattested)
+            await vi.waitFor(() =>
+              expect(
+                elements.some(({ textContent }) => textContent === '重试'),
+              ).toBe(true),
+            );
           location.search = new URLSearchParams({
             workspaceId: f.next.workspaceId,
             employeeInstanceId: f.next.employeeInstanceId,
@@ -2853,7 +3036,7 @@ it.each([
       expect(volatile.has(marker)).toBe(false);
       writable = true;
       elements
-        .find(({ textContent }) => textContent === '重试')!
+        .findLast(({ textContent }) => textContent === '重试')!
         .dispatchEvent(new Event('click'));
       await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
       if (back)
@@ -7081,9 +7264,16 @@ describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)',
     expect(readsC.aborted).toBe(true);
     await expect(c.draftCleanup()).resolves.toBe(true);
     expect(newer.workbench.signal.aborted).toBe(false);
+    // A late successful login can replace the cookie even when its request
+    // only knew the old login. Fence the workbench that opened in between.
+    const readsNewer = newer.workbench.queryReadAuthority!();
+    broadcastAuthEpoch('login', undefined, b.workbench.loginSessionId!);
+    expect(newer.workbench.signal.reason).toBe('sign-in');
+    expect(readsNewer.aborted).toBe(true);
+    await expect(newer.draftCleanup()).resolves.toBe(true);
     const incoming = await consumeAccountDraftHandoff(
       newPointer,
-      newer.workbench.signal,
+      new AbortController().signal,
     );
     expect(await incoming?.files[0]?.text()).toBe('新登录');
     newer.cancel();
@@ -7094,6 +7284,21 @@ describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)',
     vi.stubGlobal('window', fallbackWin);
     const d = fixture();
     const readsD = d.workbench.queryReadAuthority!();
+    const fallbackPointer = {
+      ...d.first,
+      id: crypto.randomUUID(),
+      loginSessionId: d.workbench.loginSessionId!,
+      unpublished: true,
+    };
+    await saveAccountDraftHandoffs(
+      [
+        {
+          pointer: fallbackPointer,
+          payload: { files: [new File(['旧登录'], 'old.txt')] },
+        },
+      ],
+      () => true,
+    );
     fallbackWin.dispatchEvent(
       Object.assign(new Event('storage'), {
         key: AUTH_AUTHORITY_STORAGE_KEY,
@@ -7108,6 +7313,13 @@ describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)',
     expect(d.workbench.signal.aborted).toBe(true);
     expect(d.workbench.signal.reason).toBe('sign-in');
     expect(readsD.aborted).toBe(true);
+    await expect(d.draftCleanup()).resolves.toBe(true);
+    expect(
+      await consumeAccountDraftHandoff(
+        fallbackPointer,
+        new AbortController().signal,
+      ),
+    ).toBeUndefined();
     expect(AUTH_AUTHORITY_CHANNEL).toBe('allrice:auth-authority');
   });
 

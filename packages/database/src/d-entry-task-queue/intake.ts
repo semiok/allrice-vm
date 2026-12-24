@@ -111,6 +111,11 @@ function purgedPromptRoot(tx: TransactionSql) {
     and ${accountDiskPurgeRecorded(tx, tx`n.vm_id`, tx`n.organization_id`, tx`n.person_id`)}`;
 }
 
+function unconfirmedDispatch(tx: TransactionSql) {
+  return tx`q.state in ('dispatching', 'recovering', 'uncertain', 'failed')
+    and q.native_message_id is null and not q.native_prompt_not_accepted`;
+}
+
 function currentQueueRoot(tx: TransactionSql, allowPurgedReceipt = false) {
   return tx`exists (
     select 1 from allrice_d_entry_employee_sessions n
@@ -125,7 +130,7 @@ function currentQueueRoot(tx: TransactionSql, allowPurgedReceipt = false) {
           allowPurgedReceipt
             ? tx`or (${purgedPromptRoot(tx)}
               and (${nativePromptAccepted(tx)} or q.native_prompt_not_accepted
-                or q.state in ('cancelled', 'failed')))`
+                or q.state='cancelled' or (${unconfirmedDispatch(tx)})))`
             : tx``
         })
   )`;
@@ -1317,7 +1322,7 @@ export function createIntakeMethods(
           from (select 1) request
           left join lateral (
             select q.state, ${nativePromptAccepted(tx)} as native_accepted, q.native_prompt_not_accepted,
-              case when q.state='failed' and not q.native_prompt_not_accepted
+              case when ${unconfirmedDispatch(tx)}
                 then not ${currentQueueRoot(tx)} else false end as purged_failure
             from allrice_d_entry_task_queue q
             where q.request_id=${requestId} and q.source='prompt'

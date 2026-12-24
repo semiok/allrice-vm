@@ -32,6 +32,8 @@ export function accountDeniedDraftScope(
   selection: AccountStartupSelection,
 ) {
   const scope = response.headers.get(accountSelectionDeniedHeader);
+  if (scope === 'account') return undefined;
+  if (scope === 'workspace') return { workspaceId: selection.workspaceId };
   if (scope === 'employee')
     return {
       workspaceId: selection.workspaceId,

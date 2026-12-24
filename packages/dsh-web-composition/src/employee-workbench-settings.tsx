@@ -11,6 +11,9 @@ import {
   sendPageMessage,
 } from '../../../apps/web/lib/d-entry/page-messages';
 import { beginEmployeePageWrite } from '../../../apps/web/lib/d-entry/page-write-safety';
+import { clearLoginDraftHandoffs } from '../../../apps/web/lib/d-entry/account-draft-handoff';
+import { broadcastAuthEpoch } from '../../../apps/web/lib/d-entry/auth-authority-broadcast';
+import { finishAccountDraftCleanup } from './employee-draft-cleanup';
 import styles from './employee-settings.module.css';
 
 async function goToLogin(signal: AbortSignal) {
@@ -81,7 +84,19 @@ function AccountActions({
         scope={{
           sessionId: loginSessionId,
           signal,
-          onChanged: () => goToLogin(signal),
+          async onChanged() {
+            broadcastAuthEpoch('logout', undefined, loginSessionId);
+            if (
+              window.__ALLRICE_ACCOUNT_WORKBENCH__?.confirmLogout?.(
+                loginSessionId,
+              )
+            )
+              return;
+            await finishAccountDraftCleanup(() =>
+              clearLoginDraftHandoffs(loginSessionId),
+            );
+            if (!signal.aborted) window.top?.location.replace('/');
+          },
         }}
       />
       <div className={styles.logoutRow}>

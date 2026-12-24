@@ -23,7 +23,10 @@ import {
 } from './employees/employee-instances.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { DataAccessError } from './data.ts';
-import { accountDelegationPublished } from './d-entry-delegation.ts';
+import {
+  accountDelegationPrepared,
+  accountDelegationPublished,
+} from './d-entry-delegation.ts';
 import { accountBrandMediaRoot } from './brand-media/account-root.ts';
 import { observeAccountRead } from './d-entry-account-observation.ts';
 import {
@@ -237,7 +240,7 @@ function readExistingAccountThread(
       ${
         operationId
           ? tx`and s.id=${operationId}`
-          : tx`and ${accountDelegationPublished(tx)}
+          : tx`and not ${accountDelegationPrepared(tx)}
             and not ${accountThreadAwaitingFirstPrompt(tx)}
             ${excludeThreadId ? tx`and s.id<>${excludeThreadId}` : tx``}
             and (

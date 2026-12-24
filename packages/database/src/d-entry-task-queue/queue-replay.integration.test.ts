@@ -678,9 +678,17 @@ suite('A4 replay of rows persisted before the queue split', () => {
         ${purgeAuditRequest},${db.json({ personId })})`;
     await db`update person_virtual_machines set vm_id=${replacementVmId} where vm_id=${vmId}`;
     try {
-      await expect(
-        live.readPromptReceipt(freshContext, binding.threadId, unconfirmed),
-      ).resolves.toEqual({ ...unknownFailure, purgedFailure: true });
+      for (const state of [
+        'dispatching',
+        'recovering',
+        'uncertain',
+        'failed',
+      ] as const) {
+        await db`update allrice_d_entry_task_queue set state=${state} where id=${unconfirmedTicket.id}`;
+        await expect(
+          live.readPromptReceipt(freshContext, binding.threadId, unconfirmed),
+        ).resolves.toEqual({ ...unknownFailure, state, purgedFailure: true });
+      }
       await expect(
         live.readPromptReceipt(context, binding.threadId, unconfirmed),
       ).resolves.toBeNull();

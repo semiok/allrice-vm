@@ -23,6 +23,7 @@ import type {
 import type { ModelSelection } from '@deepseek-ai/dsh-api-remotes/client';
 import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client';
 import type {
+  AccountDraftCleanupScope,
   EmployeeDraftHandoff,
   EmployeeDraftHandoffScope,
   EmployeeDraftHandoffSnapshot,
@@ -192,7 +193,7 @@ export interface EmployeeAccountWorkbenchPort {
   stopOpeningHistory?(root: AccountWorkbenchRoot): boolean;
   readonly sessionMuxBudget?: EmployeeSessionMuxBudget;
   readonly loginSessionId?: string;
-  readonly withdrawnDraftScope?: DEntrySelectionInput;
+  readonly withdrawnDraftScope?: AccountDraftCleanupScope;
   readonly sidebarBrowserEnabled?: boolean;
   readonly firstPrompt?: AccountFirstPromptTracker;
   captureDraftSelection?(

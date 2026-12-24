@@ -767,21 +767,32 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           );
         await page.goto(host.origin);
         if (options.coldDraft)
-          await nativeConversation(page)
-            .waitFor()
-            .catch(async (cause) => {
-              throw Error(
-                JSON.stringify({
-                  calls,
-                  native: await page.evaluate(() => window.__f0?.selection()),
-                  ui: (await page.locator('body').ariaSnapshot()).slice(
-                    0,
-                    4700,
-                  ),
-                }),
-                { cause },
-              );
-            });
+          await (async () => {
+            await expect
+              .poll(() => blankRoots.size, { timeout: 7_000 })
+              .toBe(1);
+            const [draft] = blankRoots.values();
+            await page.waitForFunction(
+              (thread) => window.__f0?.selection().thread === thread,
+              draft!.threadId,
+            );
+            await nativeConversation(page)
+              .and(
+                page.locator(
+                  `[data-conversation-session="${draft!.nativeSessionId}"]`,
+                ),
+              )
+              .waitFor();
+          })().catch(async (cause) => {
+            throw Error(
+              JSON.stringify({
+                calls,
+                native: await page.evaluate(() => window.__f0?.selection()),
+                ui: (await page.locator('body').ariaSnapshot()).slice(0, 4700),
+              }),
+              { cause },
+            );
+          });
         else {
           await page.waitForFunction(
             (threadId) =>

@@ -203,6 +203,11 @@ integration('shared portal HTTP identity with real PostgreSQL', () => {
     expect(await session()).toMatchObject({ actor: { id: next.user.id } });
     jar.set('allrice_session', previousCookie);
     expect(await session()).toBeNull();
+    const afterRevocation = await signIn(credentials(next.name));
+    expect(afterRevocation.status).toBe(200);
+    expect(await afterRevocation.json()).toMatchObject({
+      revoked: previousSession!.sessionId,
+    });
     jar.set('allrice_session', { value: independent.session.token });
     expect(await session()).toMatchObject({ actor: { id: old.user.id } });
     jar.set('allrice_session', replacement);
