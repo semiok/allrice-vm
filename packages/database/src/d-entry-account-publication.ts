@@ -440,6 +440,8 @@ async function lockBrowser(
   };
 }
 
+export { lockBrowser as lockDEntryAccountBrowser };
+
 export class DEntryAccountBrowserRevoked extends DataAccessError {
   constructor() {
     super('authorization_denied');

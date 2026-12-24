@@ -24,16 +24,20 @@ const accountLink = z.object({
   redirect_url: z.url(),
   expires_at: z.iso.datetime({ offset: true }),
 });
-const accountDetails = z.object({
+const accountOwner = z.object({
   id: hostedAccountId,
   user_id: z.string(),
   toolkit: z.object({ slug: z.string() }),
+});
+const accountDetails = accountOwner.extend({
   auth_config: z.object({ id: z.string(), is_disabled: z.boolean() }),
-  status: z.literal('ACTIVE'),
-  is_disabled: z.literal(false),
+  status: z.string(),
+  is_disabled: z.boolean(),
   state: z
-    .object({ val: z.object({ displayName: z.string().trim().optional() }) })
-    .optional(),
+    .object({
+      val: z.object({ displayName: z.string().trim().nullish() }).nullish(),
+    })
+    .nullish(),
 });
 const profileResponse = z.object({ status: z.literal(200), data: z.unknown() });
 
@@ -160,10 +164,12 @@ export function createComposioOAuth(fetchProvider: typeof fetch) {
         account.user_id !== userId ||
         account.toolkit.slug !== app ||
         account.auth_config.id !== config.authConfigId ||
-        account.auth_config.is_disabled
+        account.auth_config.is_disabled ||
+        account.status !== 'ACTIVE' ||
+        account.is_disabled
       )
         throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
-      if (account.state?.val.displayName)
+      if (account.state?.val?.displayName)
         return account.state.val.displayName.slice(0, 256);
 
       const { label, ...profile } = profiles[app];
@@ -186,15 +192,27 @@ export function createComposioOAuth(fetchProvider: typeof fetch) {
     },
     async disconnect(
       config: HostedOAuthConfig,
+      app: HostedApp,
+      userId: string,
       accountId: string,
       signal: AbortSignal,
     ) {
-      const response = await request(
-        '/connected_accounts/' + encodeURIComponent(accountId),
-        config,
-        signal,
-        'DELETE',
-      );
+      const path = '/connected_accounts/' + encodeURIComponent(accountId);
+      // Pending IDs can come from superseded links that were never published.
+      // Verify their owner before deleting anything on the provider.
+      const details = await request(path, config, signal, 'GET');
+      if (details.status === 404) {
+        await details.body?.cancel().catch(() => {});
+        return;
+      }
+      const owner = await providerJson(details, accountOwner);
+      if (
+        owner.id !== accountId ||
+        owner.user_id !== userId ||
+        owner.toolkit.slug !== app
+      )
+        throw new McpServiceError('MCP_PROVIDER_UNAVAILABLE');
+      const response = await request(path, config, signal, 'DELETE');
       if (response.status === 404) {
         await response.body?.cancel().catch(() => {});
         return;

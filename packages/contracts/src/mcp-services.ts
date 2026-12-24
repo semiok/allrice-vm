@@ -110,11 +110,15 @@ export const mcpServiceCatalog = [
 export const McpServiceDescriptionSchema = z.discriminatedUnion('status', [
   z.strictObject({
     ...catalogMetadata,
+    connectionGeneration: z.int32().nonnegative(),
+    remoteCleanupPending: z.boolean(),
     status: z.enum(['active', 'expired']),
     externalAccountLabel: label,
   }),
   z.strictObject({
     ...catalogMetadata,
+    connectionGeneration: z.int32().nonnegative(),
+    remoteCleanupPending: z.boolean(),
     status: z.enum(['not_connected', 'revoked']),
     externalAccountLabel: z.null(),
   }),
@@ -166,9 +170,13 @@ export type McpServiceConnectResponse = z.infer<
   typeof McpServiceConnectResponseSchema
 >;
 
-// DELETE /api/v1/me/mcp-services/:app (no request body).
+// DELETE /api/v1/me/mcp-services/:app. Send the generation shown in the directory.
+export const McpServiceDisconnectRequestSchema = z.strictObject({
+  connectionGeneration: z.int32().nonnegative(),
+});
 export const McpServiceDisconnectResponseSchema = z.strictObject({
   status: z.literal('revoked'),
+  connectionGeneration: z.int32().nonnegative(),
   remoteCleanup: z.enum(['completed', 'pending', 'not_applicable']),
 });
 export type McpServiceDisconnectResponse = z.infer<
@@ -178,7 +186,7 @@ export type McpServiceDisconnectResponse = z.infer<
 /** The popup sends a same-origin notification. Refresh the directory for the authoritative state. */
 export const McpServiceOAuthPopupMessageSchema = z.strictObject({
   type: z.literal('allrice:mcp-services:oauth-completed'),
-  result: z.enum(['completed', 'cancelled', 'failed']),
+  result: z.enum(['completed', 'cancelled', 'pending', 'failed']),
 });
 
 export const McpServiceErrorCodeSchema = z.enum([

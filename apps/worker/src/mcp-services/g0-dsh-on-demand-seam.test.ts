@@ -27,15 +27,21 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
   const owners = new Map([
     ['Bearer fixture-a', 'employee-a'],
     ['Bearer fixture-b', 'employee-b'],
+    ['Bearer fixture-session', 'stateful-agent'],
   ]);
   const trace: { employee: string; method: string }[] = [];
   const calls: { employee: string; id: number; params: unknown }[] = [];
   const bothArrived = deferred<void>();
-  let rejectCall = false;
+  let rejectedSession: string | string[] | undefined;
+  let rejectStatelessCall = false;
   const server = createServer(async (request, response) => {
     const employee = owners.get(request.headers.authorization ?? '');
     if (request.url !== '/mcp' || !employee) {
       response.writeHead(403).end();
+      return;
+    }
+    if (employee === 'stateful-agent' && request.method === 'DELETE') {
+      response.writeHead(200).end();
       return;
     }
     if (request.method !== 'POST') {
@@ -63,6 +69,8 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
       let result: unknown;
       switch (method) {
         case 'initialize':
+          if (employee === 'stateful-agent')
+            response.setHeader('Mcp-Session-Id', 'fixture-stateful-session');
           result = {
             protocolVersion: params.protocolVersion,
             capabilities: { tools: {} },
@@ -95,7 +103,13 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
           break;
         case 'tools/call':
           calls.push({ employee, id, params });
-          if (rejectCall) {
+          if (employee === 'stateful-agent') {
+            rejectedSession = request.headers['mcp-session-id'];
+            response.writeHead(404).end();
+            return;
+          }
+          if (rejectStatelessCall) {
+            expect(request.headers['mcp-session-id']).toBeUndefined();
             response.writeHead(404).end();
             return;
           }
@@ -268,7 +282,8 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
     }
     expect(new Set(observed.map(({ token }) => token)).size).toBe(2);
     // RPC ids are transport-local. Static scope headers identify the Agent,
-    // while the public native call id and token stay inside DSH.
+    // while the public native call id and token stay inside DSH. Concurrent
+    // calls within one Agent need the managed per-call proof in PR2.
     expect(calls[0]?.id).toBe(calls[1]?.id);
 
     const get = await fetch(url, {
@@ -286,14 +301,38 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
     expect(b.status.registers(definitionB)).toBe(true);
     expect(b.status.current()).toMatchObject({ state: 'connected' });
     expect((await dispatch(b.agent, tool, args)).isError).toBe(false);
-    const attemptsBeforeRejection = trace.length;
-    rejectCall = true;
+    const statelessRejection = trace.length;
+    rejectStatelessCall = true;
     expect((await dispatch(b.agent, tool, args)).isError).toBe(true);
-    expect(trace.slice(attemptsBeforeRejection)).toEqual([
+    expect(trace.slice(statelessRejection)).toEqual([
       { employee: b.agent.id, method: 'tools/call' },
     ]);
+    rejectStatelessCall = false;
     expect(await b.instance.dispose()).toMatchObject({ closeConfirmed: true });
     expect(ctx.tools.getAll(b.agent)).toEqual([]);
+
+    // A server that never issued a session ID cannot exercise DSH's session
+    // recovery branch. Isolate that check from the two stateless mounts above.
+    const stateful = await mount('stateful-agent', 'Bearer fixture-session');
+    expect(
+      (await dispatch(stateful.agent, loader, { tools: ['search_messages'] }))
+        .isError,
+    ).toBe(false);
+    const attemptsBeforeRejection = trace.length;
+    expect((await dispatch(stateful.agent, tool, args)).isError).toBe(true);
+    expect(rejectedSession).toBe('fixture-stateful-session');
+    await expect
+      .poll(() => stateful.status.current())
+      .toMatchObject({
+        state: 'failed',
+        reason: 'reconnect-disabled',
+      });
+    expect(await stateful.instance.dispose()).toMatchObject({
+      closeConfirmed: true,
+    });
+    expect(trace.slice(attemptsBeforeRejection)).toEqual([
+      { employee: stateful.agent.id, method: 'tools/call' },
+    ]);
   } finally {
     bothArrived.resolve();
     await ctx.fiber.dispose();

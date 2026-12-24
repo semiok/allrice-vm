@@ -22,8 +22,13 @@ type Operation =
       cancelled: boolean;
       code?: string;
       accountId?: string;
+      portalExpiresAt?: number;
     }
-  | { operation: 'disconnect'; appKey: McpServiceAppKey };
+  | {
+      operation: 'disconnect';
+      appKey: McpServiceAppKey;
+      connectionGeneration: number;
+    };
 
 export const feishuBindingResponse = z.strictObject({
   binding: z
@@ -31,16 +36,21 @@ export const feishuBindingResponse = z.strictObject({
     .nullable(),
 });
 
+export function mcpBrowserSessionToken(request: Request) {
+  const token = new NextRequest(request.url, {
+    headers: request.headers,
+  }).cookies.get(sessionCookieName)?.value;
+  if (!token) throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
+  return token;
+}
+
 export async function requestMcpServicesWorker<T>(
   request: Request,
   context: RequestContext,
   operation: Operation,
   responseSchema: z.ZodType<T>,
 ): Promise<T> {
-  const token = new NextRequest(request.url, {
-    headers: request.headers,
-  }).cookies.get(sessionCookieName)?.value;
-  if (!token) throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
+  const token = mcpBrowserSessionToken(request);
   const { organizationId, workspaceId, loginSessionId } =
     mcpServiceScope(context);
   let response: Response;

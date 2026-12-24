@@ -4,6 +4,7 @@ export {
   mcpOAuthCallbackPath,
   mcpOAuthProvider,
   mcpServiceProblem,
+  isConfirmedMcpPublicationRollback,
   mcpServiceScope,
   type Envelope,
   type McpServiceScope,
@@ -19,6 +20,7 @@ export {
   readMcpServiceDirectory,
   projectMcpServiceDirectory,
   readMcpConnection,
+  readMcpHostedCleanup,
   revokeMcpConnection,
   confirmMcpRemoteRemoval,
 } from './connections.ts';
@@ -29,10 +31,14 @@ export {
 export {
   mcpOAuthStateHash,
   readMcpOAuthReturn,
+  readMcpOAuthPublication,
+  requireMcpOAuthLinkForPublication,
   beginMcpOAuthAttempt,
   attachMcpHostedAccount,
+  retireUnattachedMcpHostedAccount,
   claimMcpOAuthAttempt,
   publishMcpOAuthConnection,
+  failMcpOAuthAttempt,
 } from './oauth-attempts.ts';
 export {
   claimMcpFeishuRefresh,
@@ -41,3 +47,9 @@ export {
   type McpFeishuCredentialVersion,
 } from './refresh-lease.ts';
 export { encryptionKey, seal, unseal } from '../mcp-credentials.ts';
+export {
+  deferMcpServicesHttpReply,
+  publishMcpServicesReply,
+  withMcpServicesHttpPublication,
+  type McpServiceReadTransaction,
+} from './http-publication.ts';

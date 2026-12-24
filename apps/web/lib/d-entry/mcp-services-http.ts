@@ -4,6 +4,7 @@ import {
   McpServiceAppKeySchema,
   McpServiceConnectRequestSchema,
   McpServiceConnectResponseSchema,
+  McpServiceDisconnectRequestSchema,
   McpServiceDisconnectResponseSchema,
   McpServiceEmployeesRequestSchema,
   McpServiceOAuthPopupMessageSchema,
@@ -11,7 +12,7 @@ import {
   type McpServiceAppKey,
   type McpServiceErrorCode,
 } from '@allrice/contracts/mcp-services';
-import { withQueuedDatabaseRead } from '@allrice/database';
+import { isPlatformAdmin, withQueuedDatabaseRead } from '@allrice/database';
 import {
   McpServiceError,
   mcpServiceProblem,
@@ -23,14 +24,25 @@ import {
   mcpOAuthCallbackPath,
   mcpOAuthStateHash,
   readMcpOAuthReturn,
+  readMcpOAuthPublication,
+  requireMcpOAuthLinkForPublication,
+  deferMcpServicesHttpReply,
+  publishMcpServicesReply,
+  type McpServiceReadTransaction,
 } from '@allrice/database/mcp-services';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
-import { getRequestContext } from '../identity/session';
-import { isEmployeePortalHost, resolvePortal } from '../portal/config';
+import { bindRequestContext } from '../identity/session';
+import {
+  isEmployeePortalHost,
+  portalAccountKind,
+  resolvePortal,
+} from '../portal/config';
 import {
   feishuBindingResponse,
+  mcpBrowserSessionToken,
   requestMcpServicesWorker,
 } from './mcp-services-worker';
+import { brandMediaPortalDeadline } from './brand-media-portal';
 
 const privateHeaders = {
   'Cache-Control': 'private, no-store',
@@ -80,22 +92,32 @@ function problem(error: unknown) {
   const { status, code } = mcpServiceProblem(error);
   return Response.json({ code }, { status, headers: privateHeaders });
 }
-function json(value: unknown) {
-  return Response.json(value, { headers: privateHeaders });
-}
-
 async function authority(
   request: Request,
-  target?: Parameters<typeof getRequestContext>[1],
+  target?: Parameters<ReturnType<typeof bindRequestContext>>[0],
 ) {
-  const context = await getRequestContext(request, target, request.signal);
+  const authenticate = bindRequestContext(request);
+  const context = await withQueuedDatabaseRead(request.signal, () =>
+    authenticate(target),
+  );
   if (!context) throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
   const scope = mcpServiceScope(context);
+  const portal = portalAccountKind(request.headers.get('host'));
+  if (
+    portal === 'platform_admin' ||
+    (!portal &&
+      (await withQueuedDatabaseRead(request.signal, () =>
+        isPlatformAdmin(context),
+      )))
+  )
+    throw new McpServiceError('MCP_AUTHORIZATION_DENIED');
   for (const [header, actual] of [
     [mcpServiceScopeHeaders.expectedSession, scope.loginSessionId],
     [mcpServiceScopeHeaders.expectedViewer, scope.personId],
     [mcpServiceScopeHeaders.expectedOrganization, scope.organizationId],
+    [mcpServiceScopeHeaders.organization, scope.organizationId],
     [mcpServiceScopeHeaders.expectedWorkspace, scope.workspaceId],
+    [mcpServiceScopeHeaders.workspace, scope.workspaceId],
   ] as const) {
     const expected = request.headers.get(header);
     if (expected !== null && expected.toLowerCase() !== actual.toLowerCase())
@@ -126,8 +148,71 @@ async function parseApp(route: AppRoute) {
   return McpServiceAppKeySchema.parse((await route.params).app);
 }
 
-export async function getMcpServices(request: Request) {
-  try {
+type PublishJson = (
+  context: Awaited<ReturnType<typeof authority>>,
+  read: (tx: McpServiceReadTransaction) => Promise<unknown>,
+  validateHandoff?: () => void,
+) => Promise<void>;
+
+type PrepareMcpHttpReply = Parameters<typeof deferMcpServicesHttpReply>[0];
+
+function finalizeHttpReply(write: PrepareMcpHttpReply) {
+  if (deferMcpServicesHttpReply(write))
+    return new Response(null, { headers: privateHeaders });
+  return new Promise<Response>((resolve, reject) => {
+    void write(({ status, body, headers }) => {
+      const outgoing = new Headers({
+        ...privateHeaders,
+        'content-type': 'application/json; charset=utf-8',
+      });
+      for (const [name, value] of Object.entries(headers ?? {}))
+        outgoing.set(name, value);
+      resolve(new Response(body, { status, headers: outgoing }));
+    }).catch(reject);
+  });
+}
+
+function publishResource(
+  request: Request,
+  prepare: (publish: PublishJson) => Promise<void>,
+) {
+  const write: Parameters<typeof deferMcpServicesHttpReply>[0] = async (
+    send,
+  ) => {
+    let sent = false;
+    try {
+      await prepare((context, read, validateHandoff) =>
+        publishMcpServicesReply(
+          context,
+          mcpBrowserSessionToken(request),
+          request.signal,
+          async (tx) => JSON.stringify(await read(tx)),
+          (reply) => {
+            validateHandoff?.();
+            sent = true;
+            send(reply);
+          },
+          {
+            requireWritableMembership: request.method !== 'GET',
+            portalExpiresAt: brandMediaPortalDeadline(
+              request,
+              context,
+              context.workspaceId,
+            ),
+          },
+        ),
+      );
+    } catch (error) {
+      if (sent) return;
+      const { status, code } = mcpServiceProblem(error);
+      send({ status, body: JSON.stringify({ code }) });
+    }
+  };
+  return finalizeHttpReply(write);
+}
+
+export function getMcpServices(request: Request) {
+  return publishResource(request, async (publish) => {
     const context = await authority(request);
     const directory = await withQueuedDatabaseRead(request.signal, () =>
       readMcpServiceDirectory(context),
@@ -135,10 +220,13 @@ export async function getMcpServices(request: Request) {
     const binding = directory.probeFeishu
       ? await feishuBinding(request, context)
       : null;
-    return json(projectMcpServiceDirectory(directory, binding));
-  } catch (error) {
-    return problem(error);
-  }
+    await publish(context, async (tx) =>
+      projectMcpServiceDirectory(
+        await readMcpServiceDirectory(context, tx, true),
+        binding,
+      ),
+    );
+  });
 }
 
 async function employeeMatrix(
@@ -148,24 +236,21 @@ async function employeeMatrix(
 ) {
   try {
     if (write) writeOrigin(request);
-    const context = await authority(request);
     const app = await parseApp(route);
-    const binding =
-      app === 'feishu' ? await feishuBinding(request, context) : null;
-    if (app === 'feishu' && !binding)
-      throw new McpServiceError('MCP_PROVIDER_NOT_CONFIGURED');
-    return json(
-      write
-        ? await setMcpServiceEmployees(
-            context,
-            app,
-            McpServiceEmployeesRequestSchema.parse(await bodyJson(request)),
-            binding,
-          )
-        : await withQueuedDatabaseRead(request.signal, () =>
-            readMcpServiceEmployees(context, app, binding),
-          ),
-    );
+    const input = write
+      ? McpServiceEmployeesRequestSchema.parse(await bodyJson(request))
+      : null;
+    return publishResource(request, async (publish) => {
+      const context = await authority(request);
+      const binding =
+        app === 'feishu' ? await feishuBinding(request, context) : null;
+      if (app === 'feishu' && !binding)
+        throw new McpServiceError('MCP_PROVIDER_NOT_CONFIGURED');
+      if (input) await setMcpServiceEmployees(context, app, input, binding);
+      await publish(context, (tx) =>
+        readMcpServiceEmployees(context, app, binding, tx, true),
+      );
+    });
   } catch (error) {
     return problem(error);
   }
@@ -179,21 +264,34 @@ export const putMcpEmployees = (request: Request, route: AppRoute) =>
 export async function connectMcpService(request: Request, route: AppRoute) {
   try {
     const origin = writeOrigin(request);
-    const context = await authority(request);
     const appKey = await parseApp(route);
     McpServiceConnectRequestSchema.parse(await bodyJson(request, true));
-    return json(
-      await requestMcpServicesWorker(
+    return publishResource(request, async (publish) => {
+      const context = await authority(request);
+      const { attemptStateHash, ...result } = await requestMcpServicesWorker(
         request,
         context,
-        {
-          operation: 'connect',
-          appKey,
-          origin,
+        { operation: 'connect', appKey, origin },
+        McpServiceConnectResponseSchema.extend({
+          attemptStateHash: z.string().regex(/^[a-f0-9]{64}$/),
+        }),
+      );
+      let assertFresh: (() => void) | undefined;
+      await publish(
+        context,
+        async (tx) => {
+          assertFresh = await requireMcpOAuthLinkForPublication(
+            tx,
+            context,
+            appKey,
+            attemptStateHash,
+            origin,
+          );
+          return result;
         },
-        McpServiceConnectResponseSchema,
-      ),
-    );
+        () => assertFresh?.(),
+      );
+    });
   } catch (error) {
     return problem(error);
   }
@@ -202,19 +300,20 @@ export async function connectMcpService(request: Request, route: AppRoute) {
 export async function disconnectMcpService(request: Request, route: AppRoute) {
   try {
     writeOrigin(request);
-    const context = await authority(request);
     const appKey = await parseApp(route);
-    return json(
-      await requestMcpServicesWorker(
+    const input = McpServiceDisconnectRequestSchema.parse(
+      await bodyJson(request),
+    );
+    return publishResource(request, async (publish) => {
+      const context = await authority(request);
+      const result = await requestMcpServicesWorker(
         request,
         context,
-        {
-          operation: 'disconnect',
-          appKey,
-        },
+        { operation: 'disconnect', appKey, ...input },
         McpServiceDisconnectResponseSchema,
-      ),
-    );
+      );
+      await publish(context, async () => result);
+    });
   } catch (error) {
     return problem(error);
   }
@@ -222,7 +321,7 @@ export async function disconnectMcpService(request: Request, route: AppRoute) {
 
 type PopupResult = z.infer<typeof McpServiceOAuthPopupMessageSchema>['result'];
 const callbackReply = z.strictObject({
-  result: z.enum(['completed', 'cancelled']),
+  result: z.enum(['completed', 'cancelled', 'pending', 'failed']),
 });
 
 function popup(
@@ -243,7 +342,9 @@ function popup(
       ? '授权已完成'
       : result === 'cancelled'
         ? '授权已取消'
-        : '授权未完成，请返回 MCP 服务重试';
+        : result === 'pending'
+          ? '授权结果待确认，请返回 MCP 服务查看连接状态'
+          : '授权未完成，请返回 MCP 服务查看连接状态';
   return new Response(
     `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>MCP 服务</title><p>${completion}</p><script nonce="${nonce}">history.replaceState(null, '', location.pathname);${script}</script></html>`,
     {
@@ -288,9 +389,11 @@ export async function getMcpOAuthCallback(request: Request, route: OAuthRoute) {
       .parse((await route.params).provider);
     const url = new URL(request.url);
     const stateHash = mcpOAuthStateHash(url.searchParams.get('state') ?? '');
+    const started = performance.now();
     const saved = await withQueuedDatabaseRead(request.signal, () =>
       readMcpOAuthReturn(provider, stateHash),
     );
+    const attemptDeadline = started + saved.remaining_ms;
     const fields = callbackFields(url.searchParams, saved.app_key);
     const browser = new URL(saved.redirect_origin);
     const callback = new URL(saved.callback_origin);
@@ -321,22 +424,120 @@ export async function getMcpOAuthCallback(request: Request, route: OAuthRoute) {
     if (host !== browser.host)
       throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
     notificationOrigin = browser.origin;
-    const context = await authority(request, {
-      organizationId: saved.organization_id,
-      workspaceId: saved.workspace_id,
+    return finalizeHttpReply(async (send) => {
+      const target = {
+        organizationId: saved.organization_id,
+        workspaceId: saved.workspace_id,
+      };
+      let sent = false;
+      let completed = false;
+      let outcomeUnconfirmed = false;
+      try {
+        const context = await authority(request, target);
+        const scope = mcpServiceScope(context);
+        if (
+          scope.personId !== saved.person_id ||
+          scope.loginSessionId !== saved.login_session_id
+        )
+          throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
+        const portalExpiresAt = brandMediaPortalDeadline(
+          request,
+          context,
+          context.workspaceId,
+        );
+        let output: Response;
+        try {
+          const { result } = await requestMcpServicesWorker(
+            request,
+            context,
+            {
+              operation: 'callback',
+              appKey: saved.app_key,
+              origin: browser.origin,
+              ...fields,
+              ...(portalExpiresAt !== undefined && { portalExpiresAt }),
+            },
+            callbackReply,
+          );
+          completed = result === 'completed';
+          outcomeUnconfirmed = result === 'pending';
+          output = popup(result, browser.origin);
+        } catch (error) {
+          if (
+            !(error instanceof McpServiceError) ||
+            ![
+              'MCP_TEMPORARILY_UNAVAILABLE',
+              'MCP_PROVIDER_UNAVAILABLE',
+            ].includes(error.code)
+          )
+            throw error;
+          outcomeUnconfirmed = true;
+          const receipt = await withQueuedDatabaseRead(request.signal, () =>
+            readMcpOAuthPublication(
+              context,
+              saved.app_key,
+              stateHash,
+              browser.origin,
+            ),
+          );
+          completed = receipt === 'completed';
+          outcomeUnconfirmed = !receipt || receipt === 'pending';
+          if (!receipt && performance.now() < attemptDeadline) {
+            try {
+              await withQueuedDatabaseRead(request.signal, () =>
+                readMcpOAuthReturn(provider, stateHash),
+              );
+            } catch (readError) {
+              if (performance.now() < attemptDeadline) throw readError;
+            }
+          }
+          output =
+            receipt === 'completed' || receipt === 'cancelled'
+              ? popup(receipt, browser.origin)
+              : popup(
+                  receipt === 'failed' ? 'failed' : 'pending',
+                  browser.origin,
+                  mcpServiceProblem(error),
+                );
+        }
+        const body = await output.text();
+        const headers = Object.fromEntries(output.headers);
+        await publishMcpServicesReply(
+          context,
+          mcpBrowserSessionToken(request),
+          request.signal,
+          async () => body,
+          (reply) => {
+            if (completed && performance.now() >= attemptDeadline)
+              throw new McpServiceError('MCP_TEMPORARILY_UNAVAILABLE');
+            sent = true;
+            send({ ...reply, status: output.status, headers });
+          },
+          {
+            requireWritableMembership: true,
+            portalExpiresAt,
+            attemptExpiresAt: completed
+              ? saved.expires_at.getTime()
+              : undefined,
+          },
+        );
+      } catch (error) {
+        if (sent) return;
+        const issue = mcpServiceProblem(error);
+        const failed = popup(
+          (completed || outcomeUnconfirmed) && issue.status === 503
+            ? 'pending'
+            : 'failed',
+          browser.origin,
+          issue,
+        );
+        send({
+          status: failed.status,
+          body: await failed.text(),
+          headers: Object.fromEntries(failed.headers),
+        });
+      }
     });
-    const { result } = await requestMcpServicesWorker(
-      request,
-      context,
-      {
-        operation: 'callback',
-        appKey: saved.app_key,
-        origin: browser.origin,
-        ...fields,
-      },
-      callbackReply,
-    );
-    return popup(result, notificationOrigin);
   } catch (error) {
     return popup('failed', notificationOrigin, mcpServiceProblem(error));
   }

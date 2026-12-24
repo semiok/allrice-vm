@@ -1,18 +1,31 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { RequestContext } from '@allrice/contracts';
+import type postgres from 'postgres';
 import type { McpServiceAppKey } from '@allrice/contracts/mcp-services';
 import {
   appFilter,
+  liveMcpServiceSubject,
   mcpDatabase,
   mcpOAuthProvider,
+  mcpServiceScope,
   McpServiceError,
   withMcpServiceWrite,
+  withMcpServiceTransaction,
   type Envelope,
   type McpOAuthAppBinding,
   type McpOAuthProvider,
+  type McpServiceAppScope,
 } from './common.ts';
-import { lockOrCreateMcpConnection, readMcpConnection } from './connections.ts';
-import { lockFeishuApp } from './organization-apps.ts';
+import {
+  lockOrCreateMcpConnection,
+  lockMcpServiceReadRows,
+  readMcpConnection,
+  retireMcpOAuthAttempt,
+} from './connections.ts';
+import {
+  bplabsFeishuOrganizationId,
+  lockFeishuApp,
+} from './organization-apps.ts';
 
 export function mcpOAuthStateHash(state: string) {
   if (!/^[A-Za-z0-9_-]{43}$/.test(state))
@@ -30,6 +43,8 @@ type OAuthAttempt = {
   encrypted_code_verifier: Envelope | null;
   composio_connected_account_id: string | null;
   expires_at: Date;
+  claim_id: string | null;
+  terminal_status: 'cancelled' | 'failed' | null;
 };
 
 export async function beginMcpOAuthAttempt(
@@ -50,7 +65,7 @@ export async function beginMcpOAuthAttempt(
       await lockFeishuApp(tx, scope.organizationId, input.binding);
     const connection = await lockOrCreateMcpConnection(tx, scope);
     // Only the newest attempt can publish. The live connection stays usable.
-    await tx`delete from allrice_user_mcp_oauth_attempts where ${appFilter(tx, scope)}`;
+    const pending = await retireMcpOAuthAttempt(tx, scope);
     const [attempt] = await tx<OAuthAttempt[]>`
       insert into allrice_user_mcp_oauth_attempts (
         state_hash, organization_id, workspace_id, person_id, login_session_id, app_key,
@@ -63,7 +78,10 @@ export async function beginMcpOAuthAttempt(
         ${input.encryptedVerifier ? tx.json(input.encryptedVerifier) : null},
         clock_timestamp() + interval '10 minutes'
       ) returning *`;
-    return attempt!;
+    return {
+      attempt: attempt!,
+      pending: pending ?? connection.composio_cleanup_account_ids,
+    };
   });
 }
 
@@ -80,7 +98,11 @@ export async function attachMcpHostedAccount(
     const connection = await readMcpConnection(tx, scope, true);
     // A link must be exclusive to its own attempt. Reusing the stored ID can
     // race a disconnect that is already deleting that remote account.
-    if (!connection || accountId === connection.composio_connected_account_id)
+    if (
+      !connection ||
+      accountId === connection.composio_connected_account_id ||
+      connection.composio_cleanup_account_ids.includes(accountId)
+    )
       throw new McpServiceError('MCP_CONNECTION_CHANGED');
     const [updated] = await tx<{ expires_at: Date }[]>`
       update allrice_user_mcp_oauth_attempts
@@ -89,15 +111,55 @@ export async function attachMcpHostedAccount(
         and login_session_id=${scope.loginSessionId}
         and target_connection_generation=${connection.connection_generation + 1}
         and expires_at > clock_timestamp() and ${expiresAt} > clock_timestamp()
-        and composio_connected_account_id is null and claimed_at is null
+        and composio_connected_account_id is null and claim_id is null
       returning expires_at`;
     if (!updated) throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
     return updated.expires_at;
   });
 }
 
-/** Public relay projection. The opaque state only selects previously saved
- * origins and routing scope. Consumption requires the original live login. */
+async function rememberHostedRemoval(
+  tx: postgres.TransactionSql,
+  scope: McpServiceAppScope,
+  accountId: string,
+) {
+  await tx`update allrice_user_mcp_connections set
+    composio_cleanup_account_ids=array_append(composio_cleanup_account_ids, ${accountId}),
+    updated_at=clock_timestamp()
+    where ${appFilter(tx, scope)}
+      and composio_connected_account_id is distinct from ${accountId}
+      and not (${accountId}=any(composio_cleanup_account_ids))`;
+}
+
+export async function retireUnattachedMcpHostedAccount(
+  context: RequestContext,
+  appKey: McpServiceAppKey,
+  accountId: string,
+  sql = mcpDatabase(),
+) {
+  return withMcpServiceWrite(
+    context,
+    sql,
+    async (tx, subject) => {
+      const scope = { ...subject, appKey };
+      const current = await readMcpConnection(tx, scope, true);
+      if (!current || current.composio_connected_account_id === accountId)
+        return;
+      const [attached] = await tx`select 1 from allrice_user_mcp_oauth_attempts
+      where ${appFilter(tx, scope)} and composio_connected_account_id=${accountId}`;
+      if (!attached) await rememberHostedRemoval(tx, scope, accountId);
+    },
+    {
+      retrySite: 'mcp-services.hosted-link-retire',
+      requireCurrentLogin: false,
+      requireWritableMembership: false,
+    },
+  );
+}
+
+/** The opaque state selects saved origins and routing scope. Expiry closes
+ * admission. An accepted claim can still be checked with the original live
+ * login until it is superseded, without reissuing the authorization code. */
 export async function readMcpOAuthReturn(
   provider: McpOAuthProvider,
   stateHash: string,
@@ -107,45 +169,162 @@ export async function readMcpOAuthReturn(
     {
       organization_id: string;
       workspace_id: string;
+      person_id: string;
+      login_session_id: string;
       app_key: McpServiceAppKey;
       callback_origin: string;
       redirect_origin: string;
+      remaining_ms: number;
+      expires_at: Date;
     }[]
   >`
-    select organization_id, workspace_id, app_key, callback_origin, redirect_origin
+    select organization_id, workspace_id, person_id, login_session_id, app_key, callback_origin, redirect_origin, expires_at,
+      (1000 * extract(epoch from (expires_at - clock_timestamp())))::float8 as remaining_ms
     from allrice_user_mcp_oauth_attempts
-    where state_hash=${stateHash} and expires_at > clock_timestamp() and claimed_at is null`;
+    where state_hash=${stateHash} and (expires_at > clock_timestamp()
+      or (claim_id is not null and terminal_status is null))`;
   if (!row || mcpOAuthProvider(row.app_key) !== provider)
     throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
   return row;
 }
 
-export async function claimMcpOAuthAttempt(
+export async function requireMcpOAuthLinkForPublication(
+  tx: postgres.TransactionSql,
   context: RequestContext,
   appKey: McpServiceAppKey,
-  binding: McpOAuthAppBinding,
   stateHash: string,
   origin: string,
+) {
+  const scope = { ...mcpServiceScope(context), appKey };
+  await lockMcpServiceReadRows(tx, scope, appKey);
+  const started = performance.now();
+  const [saved] = await tx<
+    { feishu_allowed: boolean; remaining_ms: number }[]
+  >`select
+    (1000 * extract(epoch from (a.expires_at - clock_timestamp())))::float8 as remaining_ms,
+    case when f.provider is null then a.oauth_app_revision=0
+        and o.id=${bplabsFeishuOrganizationId} and o.slug='bplabs'
+      else f.enabled and f.encrypted_app_secret is not null and f.app_id=a.oauth_app_id
+        and f.revision=a.oauth_app_revision end as feishu_allowed
+    from allrice_user_mcp_oauth_attempts a
+    join allrice_user_mcp_connections c using (organization_id, workspace_id, person_id, app_key)
+    join allrice_organizations o on o.id=a.organization_id
+    left join allrice_organization_oauth_apps f on f.organization_id=o.id and f.provider='feishu'
+    where a.state_hash=${stateHash} and a.organization_id=${scope.organizationId}
+      and a.workspace_id=${scope.workspaceId} and a.person_id=${scope.personId} and a.app_key=${appKey}
+      and a.login_session_id=${scope.loginSessionId} and a.redirect_origin=${origin}
+      and a.claim_id is null and a.target_connection_generation=c.connection_generation + 1
+      and a.expires_at > clock_timestamp()
+    for share of a`;
+  if (!saved) throw new McpServiceError('MCP_CONNECTION_CHANGED');
+  if (appKey === 'feishu' && !saved.feishu_allowed)
+    throw new McpServiceError('MCP_PROVIDER_NOT_CONFIGURED');
+  return () => {
+    if (performance.now() >= started + saved.remaining_ms)
+      throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
+  };
+}
+
+// The identity writer already locked the login row. Recheck its clock-based
+// validity at the write boundary, alongside the signed portal and OAuth state.
+function oauthDeadline(
+  sql: postgres.Sql | postgres.TransactionSql,
+  portalExpiresAt?: number,
+) {
+  return sql`least(s.expires_at, a.expires_at, to_timestamp(${portalExpiresAt ?? null}::float8 / 1000))`;
+}
+
+type TimedAttempt = OAuthAttempt & { remaining_ms: number };
+
+export async function claimMcpOAuthAttempt(
+  context: RequestContext,
+  input: {
+    appKey: McpServiceAppKey;
+    binding: McpOAuthAppBinding;
+    stateHash: string;
+    origin: string;
+    cancelled: boolean;
+    accountId?: string | undefined;
+    portalExpiresAt?: number | undefined;
+  },
   sql = mcpDatabase(),
 ) {
-  return withMcpServiceWrite(context, sql, async (tx, subject) => {
-    const scope = { ...subject, appKey };
-    if (appKey === 'feishu')
-      await lockFeishuApp(tx, scope.organizationId, binding);
-    const connection = await readMcpConnection(tx, scope, true);
-    if (!connection) throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
-    const [attempt] = await tx<OAuthAttempt[]>`
-      update allrice_user_mcp_oauth_attempts set claimed_at=clock_timestamp()
-      where state_hash=${stateHash} and ${appFilter(tx, scope)}
-        and login_session_id=${scope.loginSessionId} and redirect_origin=${origin}
-        and oauth_app_id=${binding.appId} and oauth_app_revision=${binding.revision}
-        and target_connection_generation=${connection.connection_generation + 1}
-        and claimed_at is null and expires_at > clock_timestamp()
-        and (app_key='feishu' or composio_connected_account_id is not null)
-      returning *`;
-    if (!attempt) throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
-    return attempt;
-  });
+  const {
+    appKey,
+    binding,
+    stateHash,
+    origin,
+    cancelled,
+    accountId,
+    portalExpiresAt,
+  } = input;
+  const claimId = randomUUID();
+  try {
+    const { attempt, dispatchBefore } = await withMcpServiceWrite(
+      context,
+      sql,
+      async (tx, subject) => {
+        const scope = { ...subject, appKey };
+        if (appKey === 'feishu')
+          await lockFeishuApp(tx, scope.organizationId, binding);
+        const connection = await readMcpConnection(tx, scope, true);
+        if (!connection) throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
+        const until = oauthDeadline(tx, portalExpiresAt);
+        const started = performance.now();
+        const [claimed] = await tx<TimedAttempt[]>`
+          update allrice_user_mcp_oauth_attempts a set claim_id=${claimId}, terminal_status=${cancelled ? 'cancelled' : null}
+          from allrice_sessions s
+          where a.state_hash=${stateHash} and ${appFilter(tx, scope)}
+            and a.login_session_id=${scope.loginSessionId} and a.redirect_origin=${origin}
+            and s.id=a.login_session_id and s.user_id=${scope.personId} and s.revoked_at is null
+            and a.oauth_app_id=${binding.appId} and a.oauth_app_revision=${binding.revision}
+            and a.target_connection_generation=${connection.connection_generation + 1}
+            and a.claim_id is null and ${until} > clock_timestamp()
+            and (a.app_key='feishu' or ${cancelled} or a.composio_connected_account_id=${accountId ?? null})
+          returning a.*, (1000 * extract(epoch from (${until} - clock_timestamp())))::float8 as remaining_ms`;
+        if (!claimed) throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
+        return {
+          attempt: claimed,
+          dispatchBefore: started + claimed.remaining_ms,
+        };
+      },
+      { retrySite: 'mcp-services.oauth-claim' },
+    );
+    if (attempt.terminal_status === 'cancelled')
+      return { result: 'cancelled' as const };
+    return { attempt, dispatchBefore };
+  } catch (error) {
+    const started = performance.now();
+    const receipt = await readClaimedMcpOAuthAttempt(
+      context,
+      appKey,
+      stateHash,
+      origin,
+      sql,
+      portalExpiresAt,
+    );
+    if (
+      !receipt ||
+      (appKey !== 'feishu' &&
+        !cancelled &&
+        receipt.composio_connected_account_id !== accountId)
+    )
+      throw error;
+    const result = attemptOutcome(receipt);
+    // Only this invocation can prove it owned the committed claim and has
+    // sent no provider request yet. A different invocation can only read it.
+    if (
+      result === 'pending' &&
+      receipt.claim_id === claimId &&
+      receipt.oauth_app_id === binding.appId &&
+      receipt.oauth_app_revision === binding.revision
+    )
+      return {
+        attempt: receipt,
+        dispatchBefore: started + receipt.remaining_ms,
+      };
+    return { result };
+  }
 }
 
 export async function publishMcpOAuthConnection(
@@ -153,34 +332,143 @@ export async function publishMcpOAuthConnection(
   appKey: McpServiceAppKey,
   binding: McpOAuthAppBinding,
   stateHash: string,
+  claimId: string,
   publish: { label: string } & (
-    | { credentials: Envelope; accountId?: never }
-    | { accountId: string; credentials?: never }
+    | {
+        sealCredentials: (credentialRevision: number) => Envelope;
+        accountId?: never;
+      }
+    | { accountId: string; sealCredentials?: never }
   ),
   sql = mcpDatabase(),
+  portalExpiresAt?: number,
 ) {
-  return withMcpServiceWrite(context, sql, async (tx, subject) => {
-    const scope = { ...subject, appKey };
-    if (appKey === 'feishu')
-      await lockFeishuApp(tx, scope.organizationId, binding);
-    const connection = await readMcpConnection(tx, scope, true);
-    if (!connection) throw new McpServiceError('MCP_CONNECTION_CHANGED');
-    const consumed = await tx`delete from allrice_user_mcp_oauth_attempts
+  return withMcpServiceWrite(
+    context,
+    sql,
+    async (tx, subject) => {
+      const scope = { ...subject, appKey };
+      if (appKey === 'feishu')
+        await lockFeishuApp(tx, scope.organizationId, binding);
+      const connection = await readMcpConnection(tx, scope, true);
+      if (!connection) throw new McpServiceError('MCP_CONNECTION_CHANGED');
+      // Keep the claimed binding as a receipt until expiry or supersession.
+      // Matching the live generation against the claimed target proves publication.
+      const [claimed] =
+        await tx`select state_hash from allrice_user_mcp_oauth_attempts
       where state_hash=${stateHash} and ${appFilter(tx, scope)} and login_session_id=${scope.loginSessionId}
-        and claimed_at is not null and expires_at > clock_timestamp()
+        and claim_id=${claimId} and terminal_status is null and expires_at > clock_timestamp()
         and target_connection_generation=${connection.connection_generation + 1}
         and oauth_app_id=${binding.appId} and oauth_app_revision=${binding.revision}
-        and composio_connected_account_id is not distinct from ${publish.accountId ?? null}`;
-    if (!consumed.count) throw new McpServiceError('MCP_CONNECTION_CHANGED');
-    await tx`update allrice_user_mcp_connections set
+        and composio_connected_account_id is not distinct from ${publish.accountId ?? null}
+      for update`;
+      if (!claimed) throw new McpServiceError('MCP_CONNECTION_CHANGED');
+      // Sealing is local CPU work after the CAS. A refresh can advance the
+      // previous generation's credential revision while OAuth is in flight.
+      const envelope = publish.sealCredentials?.(
+        connection.credential_revision + 1,
+      );
+      const [published] = await tx<
+        { composio_cleanup_account_ids: string[] }[]
+      >`update allrice_user_mcp_connections set
       status='active', connection_generation=connection_generation + 1,
       credential_revision=credential_revision + 1, external_account_label=${publish.label},
+      composio_cleanup_account_ids=case when composio_connected_account_id is null
+        then composio_cleanup_account_ids else array_append(composio_cleanup_account_ids, composio_connected_account_id) end,
       composio_connected_account_id=${publish.accountId ?? null},
       oauth_app_id=${binding.appId}, oauth_app_revision=${binding.revision},
-      encrypted_credentials=${publish.credentials ? tx.json(publish.credentials) : null},
+      encrypted_credentials=${envelope ? tx.json(envelope) : null},
       refresh_lease_id=null, refresh_lease_until=null, refresh_unconfirmed=false,
       updated_at=clock_timestamp()
-      where ${appFilter(tx, scope)}`;
-    return connection.composio_connected_account_id;
-  });
+      where ${appFilter(tx, scope)} and exists (
+        select 1 from allrice_user_mcp_oauth_attempts a
+        join allrice_sessions s on s.id=a.login_session_id
+        where a.state_hash=${stateHash} and a.claim_id=${claimId} and a.login_session_id=${scope.loginSessionId}
+          and s.user_id=${scope.personId} and s.revoked_at is null
+          and ${oauthDeadline(tx, portalExpiresAt)} > clock_timestamp()
+      ) returning composio_cleanup_account_ids`;
+      if (!published) throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
+      return published.composio_cleanup_account_ids;
+    },
+    { retrySite: 'mcp-services.oauth-publish' },
+  );
+}
+
+type ClaimedAttempt = TimedAttempt & { completed: boolean };
+
+async function readClaimedMcpOAuthAttempt(
+  context: RequestContext,
+  appKey: McpServiceAppKey,
+  stateHash: string,
+  origin: string,
+  sql: ReturnType<typeof mcpDatabase>,
+  portalExpiresAt?: number,
+) {
+  const scope = { ...mcpServiceScope(context), appKey };
+  const [receipt] = await sql<ClaimedAttempt[]>`
+    select a.*,
+      (1000 * extract(epoch from (${oauthDeadline(sql, portalExpiresAt)} - clock_timestamp())))::float8 as remaining_ms,
+      c.connection_generation=a.target_connection_generation
+      and c.status in ('active', 'expired')
+      and c.oauth_app_id=a.oauth_app_id and c.oauth_app_revision=a.oauth_app_revision
+      and c.composio_connected_account_id is not distinct from a.composio_connected_account_id
+      as completed
+    from allrice_user_mcp_oauth_attempts a
+    join allrice_user_mcp_connections c using (organization_id, workspace_id, person_id, app_key)
+    join allrice_sessions s on s.id=a.login_session_id
+    where a.state_hash=${stateHash} and a.organization_id=${scope.organizationId}
+      and a.workspace_id=${scope.workspaceId} and a.person_id=${scope.personId} and a.app_key=${appKey}
+      and a.login_session_id=${scope.loginSessionId} and a.redirect_origin=${origin}
+      and a.claim_id is not null and (a.expires_at > clock_timestamp() or a.terminal_status is null)
+      and ${liveMcpServiceSubject(sql, scope)}`;
+  return receipt;
+}
+
+export async function failMcpOAuthAttempt(
+  context: RequestContext,
+  appKey: McpServiceAppKey,
+  stateHash: string,
+  claimId: string,
+  sql = mcpDatabase(),
+) {
+  const scope = { ...mcpServiceScope(context), appKey };
+  // Only the worker that obtained this unique claim can settle a known
+  // failure. This transaction touches only the attempt. It can record the
+  // outcome even while a connection update is blocked or the login ends.
+  await withMcpServiceTransaction(
+    sql,
+    async (tx) => {
+      await tx`update allrice_user_mcp_oauth_attempts set terminal_status='failed'
+      where ${appFilter(tx, scope)} and state_hash=${stateHash}
+        and claim_id=${claimId} and login_session_id=${scope.loginSessionId}
+        and terminal_status is null`;
+    },
+    'mcp-services.oauth-fail',
+  );
+}
+
+function attemptOutcome(
+  attempt: ClaimedAttempt,
+): 'completed' | 'cancelled' | 'pending' | 'failed' {
+  return (
+    attempt.terminal_status ??
+    (attempt.completed && attempt.remaining_ms > 0 ? 'completed' : 'pending')
+  );
+}
+
+export async function readMcpOAuthPublication(
+  context: RequestContext,
+  appKey: McpServiceAppKey,
+  stateHash: string,
+  origin: string,
+  sql = mcpDatabase(),
+) {
+  const receipt = await readClaimedMcpOAuthAttempt(
+    context,
+    appKey,
+    stateHash,
+    origin,
+    sql,
+  );
+  return receipt ? attemptOutcome(receipt) : null;
 }

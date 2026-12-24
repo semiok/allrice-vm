@@ -10,6 +10,8 @@ import {
   beginMcpOAuthAttempt,
   claimMcpOAuthAttempt,
   confirmMcpRemoteRemoval,
+  failMcpOAuthAttempt,
+  isConfirmedMcpPublicationRollback,
   mcpDatabase,
   mcpOAuthCallbackPath,
   mcpOAuthProvider,
@@ -17,7 +19,10 @@ import {
   McpServiceError,
   mcpServiceScope,
   publishMcpOAuthConnection,
+  readMcpHostedCleanup,
+  retireUnattachedMcpHostedAccount,
   readOrganizationFeishuSettings,
+  readMcpOAuthPublication,
   revokeMcpConnection,
   seal,
   unseal,
@@ -35,12 +40,14 @@ import { refreshFeishuCredentials } from './refresh.js';
 export function createMcpServicesOAuth(
   options: {
     sql?: ReturnType<typeof mcpDatabase>;
+    lifetime?: AbortSignal;
     fetchProvider?: typeof fetch;
     configuration?: ReturnType<typeof configuration>;
   } = {},
 ) {
   const fetchProvider = options.fetchProvider ?? fetch;
   const config = options.configuration ?? configuration();
+  const lifetime = options.lifetime ?? new AbortController().signal;
   const feishu = createFeishuOAuth(fetchProvider);
   const hosted = createComposioOAuth(fetchProvider);
   const db = () => options.sql ?? mcpDatabase();
@@ -68,6 +75,77 @@ export function createMcpServicesOAuth(
     return { apiKey, entitySecret, authConfigId };
   }
 
+  async function cleanupHostedAccounts(
+    context: RequestContext,
+    appKey: McpServiceAppKey,
+    pending: string[],
+    signal: AbortSignal,
+  ): Promise<McpServiceDisconnectResponse['remoteCleanup']> {
+    if (appKey === 'feishu' || !pending.length) return 'not_applicable';
+    const removed: string[] = [];
+    try {
+      const settings = hostedConfig(appKey);
+      const userId = composioUserId(
+        mcpServiceScope(context),
+        settings.entitySecret,
+      );
+      for (const accountId of pending) {
+        if (signal.aborted) break;
+        try {
+          await hosted.disconnect(settings, appKey, userId, accountId, signal);
+          removed.push(accountId);
+        } catch {
+          // The exact ID remains in the durable cleanup list.
+        }
+      }
+      await confirmMcpRemoteRemoval(context, appKey, removed, db());
+      if (removed.length === pending.length) return 'completed';
+    } catch {
+      // Local revocation and the cleanup list are already committed.
+    }
+    console.warn('[mcp-services] hosted account cleanup pending');
+    return 'pending';
+  }
+
+  // Cleanup uses the service-owned account ID ledger and verifies its owner.
+  // An admitted revocation or failed attempt still needs cleanup after logout.
+  async function reconcileHostedAccounts(
+    context: RequestContext,
+    appKey: McpServiceAppKey,
+    signal: AbortSignal,
+  ) {
+    if (appKey === 'feishu') return;
+    try {
+      const pending = await readMcpHostedCleanup(db(), {
+        ...mcpServiceScope(context),
+        appKey,
+      });
+      await cleanupHostedAccounts(context, appKey, pending, signal);
+    } catch {
+      console.warn('[mcp-services] hosted account cleanup pending');
+    }
+  }
+
+  async function retireHostedAttempt(
+    context: RequestContext,
+    appKey: McpServiceAppKey,
+    accountId: string | null | undefined,
+    signal: AbortSignal,
+  ) {
+    try {
+      if (accountId)
+        await retireUnattachedMcpHostedAccount(
+          context,
+          appKey,
+          accountId,
+          db(),
+        );
+      await reconcileHostedAccounts(context, appKey, signal);
+    } catch {
+      console.warn('[mcp-services] hosted account cleanup pending');
+    }
+  }
+
   return {
     async feishuBinding(context: RequestContext) {
       const app = await feishuApp(context);
@@ -79,16 +157,26 @@ export function createMcpServicesOAuth(
       appKey: McpServiceAppKey,
       redirectOrigin: string,
       signal: AbortSignal,
-    ): Promise<McpServiceConnectResponse> {
+    ): Promise<McpServiceConnectResponse & { attemptStateHash: string }> {
       const scope = mcpServiceScope(context);
       const state = randomBytes(32).toString('base64url');
       const stateHash = mcpOAuthStateHash(state);
+      if (!isMcpOAuthOrigin(redirectOrigin))
+        throw new McpServiceError('MCP_INVALID_REQUEST');
+      const app = appKey === 'feishu' ? await requireFeishuApp(context) : null;
+      const configured = config.callbackOrigin?.trim();
+      // Only the approved, host-bound Feishu app may use a separate public
+      // callback origin. Tenant apps, hosted OAuth and local HTTP use their
+      // own login origin.
       const callbackOrigin =
-        config.callbackOrigin?.trim() ||
-        (appKey === 'feishu' && redirectOrigin.startsWith('https:')
-          ? 'https://allricevm.bplabs.xyz'
-          : redirectOrigin);
-      if (!isMcpOAuthOrigin(callbackOrigin))
+        app?.revision === 0 && redirectOrigin.startsWith('https:') && configured
+          ? configured
+          : redirectOrigin;
+      if (
+        !isMcpOAuthOrigin(callbackOrigin) ||
+        (callbackOrigin !== redirectOrigin &&
+          !callbackOrigin.startsWith('https:'))
+      )
         throw new McpServiceError('MCP_PROVIDER_NOT_CONFIGURED');
       const callback = new URL(
         mcpOAuthCallbackPath(mcpOAuthProvider(appKey)),
@@ -101,10 +189,10 @@ export function createMcpServicesOAuth(
         callbackOrigin,
       };
 
-      if (appKey === 'feishu') {
-        const binding = await requireFeishuApp(context);
+      if (app) {
+        const binding = app;
         const verifier = randomBytes(32).toString('base64url');
-        const attempt = await beginMcpOAuthAttempt(
+        const { attempt } = await beginMcpOAuthAttempt(
           context,
           {
             ...attemptInput,
@@ -126,11 +214,14 @@ export function createMcpServicesOAuth(
             verifier,
           ),
           expiresAt: attempt.expires_at.toISOString(),
+          attemptStateHash: stateHash,
         };
       }
 
+      if (appKey === 'feishu')
+        throw new McpServiceError('MCP_PROVIDER_NOT_CONFIGURED');
       const settings = hostedConfig(appKey);
-      await beginMcpOAuthAttempt(
+      const { pending } = await beginMcpOAuthAttempt(
         context,
         {
           ...attemptInput,
@@ -147,15 +238,31 @@ export function createMcpServicesOAuth(
         callback.href,
         signal,
       );
-      const expiresAt = await attachMcpHostedAccount(
+      let expiresAt;
+      try {
+        expiresAt = await attachMcpHostedAccount(
+          context,
+          appKey,
+          stateHash,
+          link.accountId,
+          link.expiresAt,
+          db(),
+        );
+      } catch (error) {
+        await retireHostedAttempt(context, appKey, link.accountId, signal);
+        throw error;
+      }
+      await cleanupHostedAccounts(
         context,
         appKey,
-        stateHash,
-        link.accountId,
-        link.expiresAt,
-        db(),
+        pending,
+        AbortSignal.any([signal, AbortSignal.timeout(3_000)]),
       );
-      return { authorizationUrl: link.url, expiresAt: expiresAt.toISOString() };
+      return {
+        authorizationUrl: link.url,
+        expiresAt: expiresAt.toISOString(),
+        attemptStateHash: stateHash,
+      };
     },
 
     async complete(
@@ -167,125 +274,220 @@ export function createMcpServicesOAuth(
         cancelled: boolean;
         code?: string | undefined;
         accountId?: string | undefined;
+        portalExpiresAt?: number | undefined;
       },
       signal: AbortSignal,
-    ): Promise<'completed' | 'cancelled'> {
+    ): Promise<'completed' | 'cancelled' | 'pending' | 'failed'> {
       const scope = mcpServiceScope(context);
       const stateHash = mcpOAuthStateHash(input.state);
-      const { appKey } = input;
-      if (appKey === 'feishu') {
-        const binding = await requireFeishuApp(context);
-        const attempt = await claimMcpOAuthAttempt(
+      const { appKey, portalExpiresAt } = input;
+      if (portalExpiresAt !== undefined && Date.now() >= portalExpiresAt)
+        throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
+      const app = appKey === 'feishu' ? await requireFeishuApp(context) : null;
+      const settings = appKey === 'feishu' ? null : hostedConfig(appKey);
+      const binding = app ?? { appId: settings!.authConfigId, revision: 0 };
+      if (!input.cancelled && !(app ? input.code : input.accountId))
+        throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
+
+      signal.throwIfAborted();
+      const claim = await claimMcpOAuthAttempt(
+        context,
+        {
+          appKey,
+          binding,
+          stateHash,
+          origin: input.origin,
+          cancelled: input.cancelled,
+          accountId: input.accountId,
+          portalExpiresAt,
+        },
+        db(),
+      );
+      const settlementSignal = AbortSignal.any([
+        lifetime,
+        AbortSignal.timeout(25_000),
+      ]);
+      if (!claim.attempt) {
+        if (claim.result !== 'pending')
+          await reconcileHostedAccounts(context, appKey, settlementSignal);
+        return claim.result;
+      }
+      const { attempt, dispatchBefore } = claim;
+      let exchangeDispatched = false;
+      let exchangeConfirmed = false;
+      // Fetch checks the same window for every request, including Composio's
+      // profile lookup, and cancels a queued connection at the deadline.
+      const fetchDuringClaim: typeof fetch = async (url, init) => {
+        const remaining = Math.floor(dispatchBefore - performance.now());
+        if (remaining <= 0)
+          throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
+        const exchanging = app !== null && init?.method === 'POST';
+        if (exchanging) exchangeDispatched = true;
+        try {
+          return await fetchProvider(url, {
+            ...init,
+            signal: AbortSignal.any([
+              init?.signal ?? settlementSignal,
+              AbortSignal.timeout(remaining),
+            ]),
+          });
+        } catch (error) {
+          const cause = error instanceof Error ? (error.cause ?? error) : error;
+          // The fixed token endpoint never follows redirects. A local DNS
+          // error occurs before its request could be written to a connection.
+          if (
+            exchanging &&
+            cause instanceof Error &&
+            'code' in cause &&
+            (cause.code === 'ENOTFOUND' || cause.code === 'EAI_AGAIN')
+          )
+            exchangeDispatched = false;
+          throw error;
+        }
+      };
+      const rememberFailure = async () => {
+        await failMcpOAuthAttempt(
+          context,
+          appKey,
+          stateHash,
+          attempt.claim_id!,
+          db(),
+        );
+        await reconcileHostedAccounts(context, appKey, settlementSignal);
+      };
+
+      const verified = await (async () => {
+        if (app) {
+          const exchange = createFeishuOAuth(fetchDuringClaim);
+          const verifier = unseal(
+            attempt.encrypted_code_verifier,
+            app.key,
+            verifierAAD(scope, stateHash, app.appId),
+            true,
+          );
+          const callback = new URL(
+            mcpOAuthCallbackPath('feishu'),
+            attempt.callback_origin,
+          ).href;
+          const credentials = await exchange.exchange(
+            app,
+            callback,
+            input.code!,
+            verifier,
+            settlementSignal,
+          );
+          exchangeConfirmed = true;
+          const label = await exchange.accountLabel(
+            credentials.accessToken,
+            settlementSignal,
+          );
+          return {
+            label,
+            sealCredentials: (credentialRevision: number) =>
+              encryptFeishuCredentials(credentials, app.key, scope, {
+                generation: attempt.target_connection_generation,
+                credentialRevision,
+                binding: app,
+              }),
+          };
+        }
+        const accountId = attempt.composio_connected_account_id;
+        if (
+          appKey === 'feishu' ||
+          !settings ||
+          !accountId ||
+          input.accountId !== accountId
+        )
+          throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
+        const label = await createComposioOAuth(fetchDuringClaim).verify(
+          settings,
+          appKey,
+          composioUserId(scope, settings.entitySecret),
+          accountId,
+          settlementSignal,
+        );
+        return { label, accountId };
+      })().catch(async (error: unknown) => {
+        // A lost token response cannot establish whether Feishu consumed the
+        // code. Keep this claim pending, even after the dispatch window ends.
+        if (exchangeDispatched && !exchangeConfirmed) return null;
+        const deadlineReached =
+          Math.floor(dispatchBefore - performance.now()) <= 0;
+        await rememberFailure();
+        if (deadlineReached)
+          throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
+        throw error;
+      });
+      if (!verified) return 'pending';
+
+      let pending;
+      try {
+        pending = await publishMcpOAuthConnection(
           context,
           appKey,
           binding,
+          stateHash,
+          attempt.claim_id!,
+          verified,
+          db(),
+          portalExpiresAt,
+        );
+      } catch (error) {
+        if (isConfirmedMcpPublicationRollback(error)) {
+          await rememberFailure();
+          throw error;
+        }
+        const receipt = await readMcpOAuthPublication(
+          context,
+          appKey,
           stateHash,
           input.origin,
           db(),
         );
-        if (input.cancelled) return 'cancelled';
-        if (!input.code) throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
-        const verifier = unseal(
-          attempt.encrypted_code_verifier,
-          binding.key,
-          verifierAAD(scope, stateHash, binding.appId),
-          true,
-        );
-        const callback = new URL(
-          mcpOAuthCallbackPath('feishu'),
-          attempt.callback_origin,
-        ).href;
-        signal.throwIfAborted();
-        const credentials = await feishu.exchange(
-          binding,
-          callback,
-          input.code,
-          verifier,
-          signal,
-        );
-        const label = await feishu.accountLabel(
-          credentials.accessToken,
-          signal,
-        );
-        await publishMcpOAuthConnection(
-          context,
-          appKey,
-          binding,
-          stateHash,
-          {
-            label,
-            credentials: encryptFeishuCredentials(
-              credentials,
-              binding.key,
-              scope,
-              attempt.target_connection_generation,
-              binding.appId,
-            ),
-          },
-          db(),
-        );
-        return 'completed';
-      }
-      const settings = hostedConfig(appKey);
-      const binding = { appId: settings.authConfigId, revision: 0 };
-      const attempt = await claimMcpOAuthAttempt(
-        context,
-        appKey,
-        binding,
-        stateHash,
-        input.origin,
-        db(),
-      );
-      if (input.cancelled) return 'cancelled';
-      const accountId = attempt.composio_connected_account_id;
-      if (!accountId || input.accountId !== accountId)
-        throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
-      signal.throwIfAborted();
-      const label = await hosted.verify(
-        settings,
-        appKey,
-        composioUserId(scope, settings.entitySecret),
-        accountId,
-        signal,
-      );
-      const replaced = await publishMcpOAuthConnection(
-        context,
-        appKey,
-        binding,
-        stateHash,
-        { label, accountId },
-        db(),
-      );
-      if (replaced && replaced !== accountId) {
-        try {
-          await hosted.disconnect(settings, replaced, signal);
-        } catch {
-          console.warn('[mcp-services] replaced account cleanup pending');
+        if (receipt === 'completed') {
+          await reconcileHostedAccounts(context, appKey, settlementSignal);
+          return receipt;
         }
+        throw error;
       }
+      await cleanupHostedAccounts(context, appKey, pending, settlementSignal);
       return 'completed';
     },
 
     async disconnect(
       context: RequestContext,
       appKey: McpServiceAppKey,
+      expectedGeneration: number,
       signal: AbortSignal,
     ): Promise<McpServiceDisconnectResponse> {
-      const accountId = await revokeMcpConnection(context, appKey, db());
-      if (appKey === 'feishu' || !accountId)
-        return { status: 'revoked', remoteCleanup: 'not_applicable' };
-      try {
-        await hosted.disconnect(hostedConfig(appKey), accountId, signal);
-        await confirmMcpRemoteRemoval(context, appKey, accountId, db());
-        return { status: 'revoked', remoteCleanup: 'completed' };
-      } catch {
-        return { status: 'revoked', remoteCleanup: 'pending' };
-      }
+      const { generation, pending } = await revokeMcpConnection(
+        context,
+        appKey,
+        expectedGeneration,
+        db(),
+      );
+      return {
+        status: 'revoked',
+        connectionGeneration: generation,
+        remoteCleanup: await cleanupHostedAccounts(
+          context,
+          appKey,
+          pending,
+          signal,
+        ),
+      };
     },
 
     async refreshFeishu(context: RequestContext, signal: AbortSignal) {
       const binding = await requireFeishuApp(context);
-      return refreshFeishuCredentials(context, binding, feishu, signal, db());
+      return refreshFeishuCredentials(
+        context,
+        binding,
+        feishu,
+        signal,
+        lifetime,
+        db(),
+      );
     },
   };
 }

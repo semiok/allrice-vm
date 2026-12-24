@@ -1,7 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
 import { UuidSchema } from '@allrice/contracts';
-import { McpServiceAppKeySchema } from '@allrice/contracts/mcp-services';
+import {
+  McpServiceAppKeySchema,
+  McpServiceDisconnectRequestSchema,
+} from '@allrice/contracts/mcp-services';
 import { authenticateSession, withQueuedDatabaseRead } from '@allrice/database';
 import {
   McpServiceError,
@@ -35,13 +38,19 @@ const requestSchema = z.discriminatedUnion('operation', [
     cancelled: z.boolean(),
     code: z.string().min(1).max(4096).optional(),
     accountId: hostedAccountId.optional(),
+    portalExpiresAt: z.int().positive().optional(),
   }),
-  z.strictObject({ ...identity, operation: z.literal('disconnect'), appKey }),
+  z.strictObject({
+    ...identity,
+    operation: z.literal('disconnect'),
+    appKey,
+    ...McpServiceDisconnectRequestSchema.shape,
+  }),
 ]);
 
 export function createMcpServicesManagementHttp(
   lifetime: AbortSignal,
-  service = createMcpServicesOAuth(),
+  service = createMcpServicesOAuth({ lifetime }),
   authenticate = authenticateSession,
 ) {
   return async (request: IncomingMessage, response: ServerResponse) => {
@@ -115,7 +124,12 @@ export function createMcpServicesManagementHttp(
           body = { result: await service.complete(context, input, signal) };
           break;
         case 'disconnect':
-          body = await service.disconnect(context, input.appKey, signal);
+          body = await service.disconnect(
+            context,
+            input.appKey,
+            input.connectionGeneration,
+            signal,
+          );
           break;
       }
       if (!response.destroyed)

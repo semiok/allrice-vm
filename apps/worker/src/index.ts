@@ -647,7 +647,11 @@ const server = createServer(async (request, response) => {
     response.writeHead(503, { connection: 'close' }).end();
     return;
   }
-  if (await mcpServicesManagement(request, response)) return;
+  if (
+    request.url === '/internal/mcp-services' &&
+    (await mcpServicesManagement(request, response))
+  )
+    return;
   if (await personVmDeleteHttp.handle(request, response)) return;
   if (await dEntryProfile.handle(request, response)) return;
   if (await dEntryPageRpc.handle(request, response)) return;

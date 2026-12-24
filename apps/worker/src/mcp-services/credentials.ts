@@ -4,6 +4,7 @@ import {
   seal,
   unseal,
   type McpServiceScope,
+  type McpFeishuCredentialVersion,
 } from '@allrice/database/mcp-services';
 
 export const feishuCredentialsSchema = z.strictObject({
@@ -36,8 +37,7 @@ export function organizationFeishuSecretAAD(
 
 function connectionAAD(
   scope: McpServiceScope,
-  generation: number,
-  oauthAppId: string,
+  version: McpFeishuCredentialVersion,
 ) {
   return Buffer.from(
     JSON.stringify([
@@ -46,8 +46,10 @@ function connectionAAD(
       scope.workspaceId,
       scope.personId,
       'feishu',
-      generation,
-      oauthAppId,
+      version.generation,
+      version.credentialRevision,
+      version.binding.appId,
+      version.binding.revision,
     ]),
   );
 }
@@ -56,28 +58,19 @@ export function encryptFeishuCredentials(
   value: FeishuCredentials,
   key: Buffer,
   scope: McpServiceScope,
-  generation: number,
-  appId: string,
+  version: McpFeishuCredentialVersion,
 ) {
-  return seal(
-    JSON.stringify(value),
-    key,
-    connectionAAD(scope, generation, appId),
-    true,
-  );
+  return seal(JSON.stringify(value), key, connectionAAD(scope, version), true);
 }
 
 export function decryptFeishuCredentials(
   value: unknown,
   key: Buffer,
   scope: McpServiceScope,
-  generation: number,
-  appId: string,
+  version: McpFeishuCredentialVersion,
 ) {
   return feishuCredentialsSchema.parse(
-    JSON.parse(
-      unseal(value, key, connectionAAD(scope, generation, appId), true),
-    ),
+    JSON.parse(unseal(value, key, connectionAAD(scope, version), true)),
   );
 }
 

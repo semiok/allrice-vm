@@ -12,17 +12,26 @@ import {
   mcpServiceScope,
   readMcpConnection,
   readMcpServiceDirectory,
+  readMcpOAuthPublication,
+  readMcpOAuthReturn,
+  readMcpHostedCleanup,
   projectMcpServiceDirectory,
+  publishMcpServicesReply,
+  revokeMcpConnection,
   readMcpServiceEmployees,
+  requireMcpOAuthLinkForPublication,
   setMcpServiceEmployees,
   seal,
 } from '@allrice/database/mcp-services';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { deferred } from '../d-entry/native-entry.fixture.js';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import { createReadPathProbe } from '../../../../packages/database/src/read-path-probe.fixture.ts';
+import { transactionRetryCounts } from '../../../../packages/database/src/core/transaction-retries.ts';
 import { mcpServiceQueryProbe } from '../../../../packages/database/src/mcp-services/query-probe.fixture.ts';
 import {
   organizationFeishuSecretAAD,
+  decryptFeishuCredentials,
   encryptFeishuCredentials,
 } from './credentials.js';
 import { createMcpServicesManagementHttp } from './management-http.js';
@@ -227,9 +236,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     }, 20_000);
 
     async function directory(ctx: RequestContext) {
+      const directory = await readMcpServiceDirectory(ctx, db);
       return projectMcpServiceDirectory(
-        await readMcpServiceDirectory(ctx, db),
-        await oauth.feishuBinding(ctx),
+        directory,
+        directory.probeFeishu ? await oauth.feishuBinding(ctx) : null,
       );
     }
 
@@ -291,7 +301,27 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         revision: 1,
       });
       expect((await directory(otherCompany)).services).toHaveLength(5);
+      const explicitRelay = createMcpServicesOAuth({
+        sql: db,
+        fetchProvider: mock.fetchProvider,
+        configuration: {
+          ...config,
+          callbackOrigin: 'https://relay.example.test',
+        },
+      });
+      const customOrigin = 'https://company.example.test';
+      const customLink = await explicitRelay.connect(
+        otherCompany,
+        'feishu',
+        customOrigin,
+        signal(),
+      );
+      expect(
+        new URL(customLink.authorizationUrl).searchParams.get('redirect_uri'),
+      ).toBe(customOrigin + '/api/v1/mcp/oauth/feishu/callback');
+
       expect(await oauth.feishuBinding(user)).toBeNull();
+      expect((await directory(user)).services).toHaveLength(4);
       await db`update allrice_organization_oauth_apps set enabled=true where organization_id=${org}`;
       expect(await oauth.feishuBinding(user)).toBeNull();
       await db`delete from allrice_organization_oauth_apps`;
@@ -301,13 +331,56 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(await oauth.feishuBinding(otherCompany)).toBeNull();
       await db`update allrice_organizations set slug='other' where id=${companyId}`;
       await db`update allrice_organizations set slug='bplabs' where id=${org}`;
+      await db`update allrice_organizations set archived_at=clock_timestamp() where id=${companyId}`;
+      await expect(
+        readMcpServiceDirectory(otherCompany, db),
+      ).rejects.toMatchObject({
+        code: 'MCP_AUTHORIZATION_DENIED',
+      });
+      await db`update allrice_organizations set archived_at=null where id=${companyId}`;
+    });
+
+    it('keeps first attempts disconnected and uses only an applicable explicit callback origin', async () => {
+      const httpsOrigin = 'https://portal.example.test';
+      const link = await oauth.connect(user, 'feishu', httpsOrigin, signal());
+      expect(
+        new URL(link.authorizationUrl).searchParams.get('redirect_uri'),
+      ).toBe(httpsOrigin + '/api/v1/mcp/oauth/feishu/callback');
+      expect((await directory(user)).services[0]).toMatchObject({
+        status: 'not_connected',
+        connectionGeneration: 0,
+      });
+      expect(
+        await readMcpServiceEmployees(user, 'feishu', binding, db),
+      ).toMatchObject({ status: 'not_connected' });
+      const configuredOrigin = 'https://relay.example.test';
+      const configured = createMcpServicesOAuth({
+        sql: db,
+        fetchProvider: mock.fetchProvider,
+        configuration: { ...config, callbackOrigin: configuredOrigin },
+      });
+      for (const entry of [origin, httpsOrigin]) {
+        const result = await configured.connect(
+          user,
+          'feishu',
+          entry,
+          signal(),
+        );
+        expect(
+          new URL(result.authorizationUrl).searchParams.get('redirect_uri'),
+        ).toBe(
+          (entry === origin ? origin : configuredOrigin) +
+            '/api/v1/mcp/oauth/feishu/callback',
+        );
+      }
     });
 
     it('claims once across Worker instances, binds the original login, and preserves the live connection until publication', async () => {
       const link = await feishuLink();
       const state = link.searchParams.get('state')!;
       expect(link.searchParams.get('scope')).toBe('offline_access');
-      const [attempt] = await db`select * from allrice_user_mcp_oauth_attempts`;
+      const [attempt] = await db`select * from allrice_user_mcp_oauth_attempts
+        where state_hash=${mcpOAuthStateHash(state)} and login_session_id=${user.sessionId}`;
       expect(attempt?.state_hash).toBe(mcpOAuthStateHash(state));
       expect(attempt?.encrypted_code_verifier).toEqual(
         expect.objectContaining({ iv: expect.any(String) }),
@@ -352,14 +425,22 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await waiting.promise;
         await expect(
           callback(link, 'fixture-code', user, otherWorker),
-        ).rejects.toMatchObject({ code: 'MCP_OAUTH_ATTEMPT_INVALID' });
+        ).resolves.toBe('pending');
         expect(mock.calls.filter((path) => path === tokenPath)).toHaveLength(1);
       } finally {
         release.resolve();
         await expect(sent).resolves.toBe('completed');
       }
+      await expect(
+        callback(link, 'fixture-code', user, otherWorker),
+      ).resolves.toBe('completed');
+      expect(mock.calls.filter((path) => path === tokenPath)).toHaveLength(1);
+      const { organizationId, workspaceId, personId } = mcpServiceScope(user);
       const [row] =
-        await db`select status,connection_generation,credential_revision,encrypted_credentials from allrice_user_mcp_connections where app_key='feishu'`;
+        await db`select status,connection_generation,credential_revision,encrypted_credentials
+        from allrice_user_mcp_connections
+        where organization_id=${organizationId} and workspace_id=${workspaceId}
+          and person_id=${personId} and app_key='feishu'`;
       expect(row).toMatchObject({
         status: 'active',
         connection_generation: 1,
@@ -378,8 +459,479 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           externalAccountLabel: null,
         });
       }
-      await feishuLink();
+      const reauthorize = await feishuLink();
       expect((await directory(user)).services[0]?.status).toBe('active');
+      mock.handlers.set(tokenPath, () => tokenBody);
+      let commits = 0;
+      const lostCommitAck = new Proxy(db, {
+        get(target, member, receiver) {
+          if (member !== 'begin') return Reflect.get(target, member, receiver);
+          return async (read: Parameters<typeof db.begin>[1]) => {
+            const result = await target.begin(read);
+            if (++commits === 2)
+              throw new Error(
+                'Fixture lost publication commit acknowledgement',
+              );
+            return result;
+          };
+        },
+      });
+      const interruptedWorker = createMcpServicesOAuth({
+        sql: lostCommitAck,
+        configuration: config,
+        fetchProvider: mock.fetchProvider,
+      });
+      await expect(
+        callback(reauthorize, 'fixture-code', user, interruptedWorker),
+      ).resolves.toBe('completed');
+      expect(commits).toBe(2);
+      expect((await directory(user)).services[0]).toMatchObject({
+        status: 'active',
+        connectionGeneration: 2,
+      });
+    });
+
+    it('resumes its own committed claim before contacting the provider and preserves a cancellation receipt', async () => {
+      const link = await feishuLink();
+      let acknowledgements = 0;
+      const lostClaimAck = new Proxy(db, {
+        get(target, member, receiver) {
+          if (member !== 'begin') return Reflect.get(target, member, receiver);
+          return async (read: Parameters<typeof db.begin>[1]) => {
+            const result = await target.begin(read);
+            if (++acknowledgements === 1)
+              throw new Error('Fixture lost claim acknowledgement');
+            return result;
+          };
+        },
+      });
+      const interrupted = createMcpServicesOAuth({
+        sql: lostClaimAck,
+        configuration: config,
+        fetchProvider: mock.fetchProvider,
+      });
+      const sends = mock.calls.filter((path) => path === tokenPath).length;
+      mock.handlers.set(tokenPath, () => tokenBody);
+      await expect(
+        callback(link, 'fixture-code', user, interrupted),
+      ).resolves.toBe('completed');
+      await expect(callback(link)).resolves.toBe('completed');
+      expect(acknowledgements).toBe(2);
+      expect(mock.calls.filter((path) => path === tokenPath)).toHaveLength(
+        sends + 1,
+      );
+
+      const cancelled = await feishuLink();
+      const input = {
+        appKey: 'feishu' as const,
+        state: cancelled.searchParams.get('state')!,
+        origin,
+        cancelled: true,
+      };
+      await expect(oauth.complete(user, input, signal())).resolves.toBe(
+        'cancelled',
+      );
+      await expect(oauth.complete(user, input, signal())).resolves.toBe(
+        'cancelled',
+      );
+      expect(mock.calls.filter((path) => path === tokenPath)).toHaveLength(
+        sends + 1,
+      );
+    });
+
+    it.each([false, true])(
+      'retries pure SQL without replaying OAuth when publish retries exhaust=%s',
+      async (exhaust) => {
+        const scope = mcpServiceScope(user);
+        const link = await feishuLink();
+        const exchanged = deferred<void>();
+        const publish = deferred<void>();
+        let sends = 0;
+        mock.handlers.set(tokenPath, async () => {
+          sends++;
+          exchanged.resolve();
+          await publish.promise;
+          return tokenBody;
+        });
+        const completed = callback(link);
+        const outcome = exhaust
+          ? expect(completed).rejects.toMatchObject({ code: '55P03' })
+          : expect(completed).resolves.toBe('completed');
+        await exchanged.promise;
+        const held = deferred<void>(),
+          unlock = deferred<void>();
+        const holding = db.begin(async (tx) => {
+          await tx`select person_id from allrice_user_mcp_connections
+          where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+            and person_id=${scope.personId} and app_key='feishu' for update`;
+          held.resolve();
+          await unlock.promise;
+        });
+        const retryKey = `mcp-services.oauth-publish:55P03:${exhaust ? 'exhausted' : 'retrying'}`;
+        const before = transactionRetryCounts()[retryKey] ?? 0;
+        try {
+          await held.promise;
+          publish.resolve();
+          await expect
+            .poll(() => transactionRetryCounts()[retryKey] ?? 0, {
+              interval: 10,
+              timeout: 3000,
+            })
+            .toBeGreaterThan(before);
+        } finally {
+          unlock.resolve();
+          publish.resolve();
+          await holding;
+          await outcome;
+        }
+        await expect(callback(link)).resolves.toBe(
+          exhaust ? 'failed' : 'completed',
+        );
+        expect(sends).toBe(1);
+      },
+    );
+
+    it('fences synchronous publication when the locked login expires after its protected read', async () => {
+      const scope = mcpServiceScope(user);
+      const leaseLogin = randomUUID();
+      const browserToken = 'fixture-expiring-browser-session';
+      await db`insert into allrice_sessions(id,user_id,token_hash,expires_at)
+        values (${leaseLogin}, ${scope.personId}, ${createHash('sha256').update(browserToken).digest('hex')},
+          clock_timestamp()+interval '900 milliseconds')`;
+      const handedOff: string[] = [];
+      await expect(
+        publishMcpServicesReply(
+          { ...user, sessionId: leaseLogin },
+          browserToken,
+          signal(),
+          async (tx) => {
+            await tx`select pg_sleep_until(expires_at+interval '20 milliseconds')
+            from allrice_sessions where id=${leaseLogin}`;
+            return '{"protected":"fixture only"}';
+          },
+          ({ body }) => handedOff.push(body),
+          { sql: db },
+        ),
+      ).rejects.toMatchObject({ code: 'MCP_AUTHENTICATION_REQUIRED' });
+      expect(handedOff).toEqual([]);
+    });
+
+    it('does not advance the generation when the signed portal window ends during OAuth verification', async () => {
+      const owner = await member(db, org);
+      const link = await feishuLink(owner);
+      const portalExpiresAt = Date.now() + 600;
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      mock.handlers.set(tokenPath, () => {
+        entered.resolve();
+        return release.promise.then(() => tokenBody);
+      });
+      const finishing = expect(
+        oauth.complete(
+          owner,
+          {
+            appKey: 'feishu',
+            state: link.searchParams.get('state')!,
+            origin,
+            code: 'fixture-code',
+            cancelled: false,
+            portalExpiresAt,
+          },
+          signal(),
+        ),
+      ).resolves.toBe('pending');
+      try {
+        await entered.promise;
+        await db`select pg_sleep_until(to_timestamp(${portalExpiresAt / 1000}::float8)+interval '30 milliseconds')`;
+      } finally {
+        release.resolve();
+        await finishing;
+      }
+      expect((await directory(owner)).services[0]).toMatchObject({
+        status: 'not_connected',
+        connectionGeneration: 0,
+      });
+      const sends = mock.calls.filter((path) => path === tokenPath).length;
+      await expect(callback(link, 'fixture-code', owner)).resolves.toBe(
+        'pending',
+      );
+      expect(mock.calls.filter((path) => path === tokenPath)).toHaveLength(
+        sends,
+      );
+    });
+
+    it.each([false, true])(
+      'does not claim after a portal expires while waiting on the connection (cancelled=%s)',
+      async (cancelled) => {
+        const owner = await member(db, org);
+        const scope = { ...mcpServiceScope(owner), appKey: 'feishu' as const };
+        const link = await feishuLink(owner);
+        const state = link.searchParams.get('state')!;
+        const held = deferred<void>(),
+          unlock = deferred<void>();
+        const holding = db.begin(async (tx) => {
+          await readMcpConnection(tx, scope, true);
+          held.resolve();
+          await unlock.promise;
+        });
+        const previousSends = mock.calls.length;
+        let outcome: Promise<unknown> | undefined;
+        try {
+          await held.promise;
+          const portalExpiresAt = Date.now() + 200;
+          outcome = expect(
+            oauth.complete(
+              owner,
+              {
+                appKey: 'feishu',
+                origin,
+                state,
+                cancelled,
+                code: 'fixture-code',
+                portalExpiresAt,
+              },
+              signal(),
+            ),
+          ).rejects.toMatchObject({
+            code: 'MCP_OAUTH_ATTEMPT_INVALID',
+          });
+          await db`select pg_sleep_until(to_timestamp(${portalExpiresAt / 1000}::float8)+interval '20 milliseconds')`;
+        } finally {
+          unlock.resolve();
+          await holding;
+          await outcome;
+        }
+        const [attempt] =
+          await db`select claim_id,terminal_status from allrice_user_mcp_oauth_attempts where state_hash=${mcpOAuthStateHash(state)}`;
+        expect(attempt).toMatchObject({
+          claim_id: null,
+          terminal_status: null,
+        });
+        expect(mock.calls).toHaveLength(previousSends);
+      },
+    );
+
+    it('fences the final connection CAS when the original database login expires after authorization', async () => {
+      const owner = await member(db, org);
+      const scope = { ...mcpServiceScope(owner), appKey: 'feishu' as const };
+      const link = await feishuLink(owner);
+      const verified = deferred<void>(),
+        releaseProfile = deferred<void>();
+      const running = deferred<number>();
+      const probe = createReadPathProbe(db, {
+        async afterStart(tx, index) {
+          if (index !== 1) return;
+          const [backend] = await tx<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          running.resolve(backend!.pid);
+        },
+      });
+      const candidate = createMcpServicesOAuth({
+        sql: probe.db,
+        configuration: config,
+        fetchProvider: mock.fetchProvider,
+      });
+      const originalProfile = mock.handlers.get(infoPath)!;
+      mock.handlers.set(tokenPath, () => tokenBody);
+      mock.handlers.set(infoPath, async (...args) => {
+        verified.resolve();
+        await releaseProfile.promise;
+        return originalProfile(...args);
+      });
+      const finishing = expect(
+        callback(link, 'fixture-code', owner, candidate),
+      ).rejects.toMatchObject({ code: 'MCP_AUTHENTICATION_REQUIRED' });
+      await verified.promise;
+      const held = deferred<number>(),
+        unlock = deferred<void>();
+      const holding = db.begin(async (tx) => {
+        await readMcpConnection(tx, scope, true);
+        const [backend] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        held.resolve(backend!.pid);
+        await unlock.promise;
+      });
+      try {
+        const blockingPid = await held.promise;
+        const [login] = await db<{ expiresAt: Date }[]>`update allrice_sessions
+          set expires_at=clock_timestamp()+interval '350 milliseconds' where id=${scope.loginSessionId}
+          returning expires_at as "expiresAt"`;
+        releaseProfile.resolve();
+        const blockedPid = await running.promise;
+        await expect
+          .poll(
+            async () => {
+              const [entry] = await db<
+                { blocked: boolean }[]
+              >`select ${blockingPid}::int=any(pg_blocking_pids(${blockedPid}::int)) as blocked`;
+              return entry!.blocked;
+            },
+            { interval: 10, timeout: 320 },
+          )
+          .toBe(true);
+        await db`select pg_sleep_until(${login!.expiresAt}+interval '15 milliseconds')`;
+      } finally {
+        releaseProfile.resolve();
+        unlock.resolve();
+        await holding;
+        await finishing;
+        mock.handlers.set(infoPath, originalProfile);
+      }
+      expect(await readMcpConnection(db, scope)).toMatchObject({
+        connection_generation: 0,
+        encrypted_credentials: null,
+      });
+    });
+
+    it('retains a pending receipt after a dispatched Feishu code outlives the attempt', async () => {
+      const owner = await member(db, org);
+      const link = await feishuLink(owner);
+      const stateHash = mcpOAuthStateHash(link.searchParams.get('state')!);
+      const [attempt] = await db<
+        { expires: Date }[]
+      >`update allrice_user_mcp_oauth_attempts
+        set expires_at=clock_timestamp()+interval '600 milliseconds' where state_hash=${stateHash}
+        returning expires_at as expires`;
+      const entered = deferred<void>();
+      let sends = 0;
+      mock.handlers.set(tokenPath, async (_request, _body, response) => {
+        sends++;
+        entered.resolve();
+        await once(response, 'close');
+      });
+      const finishing = expect(
+        callback(link, 'fixture-code', owner),
+      ).resolves.toBe('pending');
+      await entered.promise;
+      await db`select pg_sleep_until(${attempt!.expires}+interval '25 milliseconds')`;
+      await finishing;
+      expect(
+        (await readMcpOAuthReturn('feishu', stateHash, db)).remaining_ms,
+      ).toBeLessThan(0);
+      await expect(
+        readMcpOAuthPublication(owner, 'feishu', stateHash, origin, db),
+      ).resolves.toBe('pending');
+      await expect(callback(link, 'fixture-code', owner)).resolves.toBe(
+        'pending',
+      );
+      const otherLogin = randomUUID();
+      await db`insert into allrice_sessions(id,user_id,token_hash,expires_at)
+        values(${otherLogin},${owner.actor.id},${createHash('sha256').update(otherLogin).digest('hex')},clock_timestamp()+interval '1 hour')`;
+      await expect(
+        callback(link, 'fixture-code', { ...owner, sessionId: otherLogin }),
+      ).rejects.toMatchObject({ code: 'MCP_OAUTH_ATTEMPT_INVALID' });
+      expect(sends).toBe(1);
+    });
+
+    it('records a definitive failure when the fixed token endpoint cannot be resolved', async () => {
+      const owner = await member(db, org);
+      const link = await feishuLink(owner);
+      const unreachable = createMcpServicesOAuth({
+        sql: db,
+        configuration: config,
+        fetchProvider: async () => {
+          throw new TypeError('Fixture fetch failed', {
+            cause: Object.assign(new Error('Fixture DNS failure'), {
+              code: 'ENOTFOUND',
+            }),
+          });
+        },
+      });
+      await expect(
+        callback(link, 'fixture-code', owner, unreachable),
+      ).rejects.toMatchObject({ code: 'MCP_PROVIDER_UNAVAILABLE' });
+      await expect(callback(link, 'fixture-code', owner)).resolves.toBe(
+        'failed',
+      );
+    });
+
+    it('guards the original portal deadline and the writable role at handoff', async () => {
+      const recipient = await member(db, org);
+      const scope = mcpServiceScope(recipient);
+      const sent: string[] = [];
+      const capture = ({ body }: { body: string }) => sent.push(body);
+      const protectedBody = async () => '{"protected":"fixture only"}';
+      await expect(
+        publishMcpServicesReply(
+          recipient,
+          scope.personId,
+          signal(),
+          async (tx) => {
+            await tx`select pg_sleep(0.65)`;
+            return protectedBody();
+          },
+          capture,
+          { sql: db, portalExpiresAt: Date.now() + 550 },
+        ),
+      ).rejects.toMatchObject({
+        code: 'MCP_AUTHENTICATION_REQUIRED',
+      });
+      await db`update allrice_memberships set role='viewer'
+        where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+          and user_id=${scope.personId}`;
+      await expect(
+        publishMcpServicesReply(
+          recipient,
+          scope.personId,
+          signal(),
+          protectedBody,
+          capture,
+          { sql: db, requireWritableMembership: true },
+        ),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      expect(sent).toEqual([]);
+      await publishMcpServicesReply(
+        recipient,
+        scope.personId,
+        signal(),
+        protectedBody,
+        capture,
+        { sql: db },
+      );
+      expect(sent).toHaveLength(1);
+    });
+
+    it('delivers only the most recent link under the locked login', async () => {
+      const owner = await member(db, org);
+      const original = await oauth.connect(owner, 'feishu', origin, signal());
+      const current = await oauth.connect(owner, 'feishu', origin, signal());
+      const sent: string[] = [];
+      const publish = (attemptStateHash: string) =>
+        publishMcpServicesReply(
+          owner,
+          owner.actor.id,
+          signal(),
+          async (tx) => {
+            await requireMcpOAuthLinkForPublication(
+              tx,
+              owner,
+              'feishu',
+              attemptStateHash,
+              origin,
+            );
+            return 'fixture-link';
+          },
+          ({ body }) => sent.push(body),
+          { sql: db, requireWritableMembership: true },
+        );
+      await expect(publish(original.attemptStateHash)).rejects.toMatchObject({
+        code: 'MCP_CONNECTION_CHANGED',
+      });
+      expect(sent).toEqual([]);
+      await publish(current.attemptStateHash);
+      expect(sent).toEqual(['fixture-link']);
+      await db`insert into allrice_organization_oauth_apps(organization_id,provider,enabled)
+        values(${org},'feishu',false)`;
+      try {
+        await expect(publish(current.attemptStateHash)).rejects.toMatchObject({
+          code: 'MCP_PROVIDER_NOT_CONFIGURED',
+        });
+        expect(sent).toEqual(['fixture-link']);
+      } finally {
+        await db`delete from allrice_organization_oauth_apps where organization_id=${org} and provider='feishu'`;
+      }
     });
 
     it('counts fixed SQL and one physical connection at 0, 1, 8 and 50 employees and enforces the composite FK', async () => {
@@ -401,6 +953,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
       const ids: string[] = [];
       const counts = [];
+      let matrixStatement: (typeof statements)[number] | undefined;
       try {
         for (const size of [0, 1, 8, 50]) {
           for (let index = ids.length; index < size; index++)
@@ -412,6 +965,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             readMcpServiceEmployees(user, 'feishu', binding, monitored),
           );
           expect(read.result.employees).toHaveLength(size);
+          if (size === 50) matrixStatement = statements[0];
           const disable = await measured(() =>
             setMcpServiceEmployees(
               user,
@@ -534,6 +1088,20 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           '[mcp-services] 50 exclusions, ANALYZE, scoped ordered read',
           plan,
         );
+        expect(matrixStatement?.sql).toContain(
+          'allrice_user_mcp_employee_exclusions',
+        );
+        await db`analyze allrice_employee_instances`;
+        await db`analyze allrice_employee_assignments`;
+        const productionMatrix = matrixStatement!;
+        const matrixPlan = await monitored.unsafe<{ 'QUERY PLAN': string }[]>(
+          'explain (analyze, buffers) ' + productionMatrix.sql,
+          productionMatrix.parameters,
+        );
+        console.info(
+          '[mcp-services] production matrix, 51 employees and 50 exclusions, ANALYZE',
+          matrixPlan,
+        );
       } finally {
         await monitored.end({ timeout: 2 });
       }
@@ -554,10 +1122,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       try {
         await held.promise;
+        const generation = (await directory(user)).services[0]!
+          .connectionGeneration;
         await expect(
-          oauth.disconnect(user, 'feishu', signal()),
+          oauth.disconnect(user, 'feishu', generation, signal()),
         ).resolves.toEqual({
           status: 'revoked',
+          connectionGeneration: generation + 1,
           remoteCleanup: 'not_applicable',
         });
         expect((await directory(user)).services[0]).toMatchObject({
@@ -576,30 +1147,32 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect((await directory(user)).services[0]?.status).toBe('active');
     });
 
-    it('refreshes one time across Workers, then fences a refresh whose response was lost', async () => {
+    async function ageAccess(refreshToken: string, refreshLifetime = 600_000) {
       const scope = { ...mcpServiceScope(user), appKey: 'feishu' as const };
-      async function ageAccess(
-        refreshToken: string,
-        refreshLifetime = 600_000,
-      ) {
-        const row = (await readMcpConnection(db, scope))!;
-        const envelope = encryptFeishuCredentials(
-          {
-            accessToken: 'expired-fixture',
-            refreshToken,
-            accessExpiresAt: Date.now() - 1000,
-            refreshExpiresAt: Date.now() + refreshLifetime,
-            scope: 'offline_access',
-          },
-          Buffer.from(key, 'hex'),
-          scope,
-          row.connection_generation,
-          binding.appId,
-        );
-        await db`update allrice_user_mcp_connections set encrypted_credentials=${db.json(envelope)}
+      const row = (await readMcpConnection(db, scope))!;
+      const envelope = encryptFeishuCredentials(
+        {
+          accessToken: 'expired-fixture',
+          refreshToken,
+          accessExpiresAt: Date.now() - 1000,
+          refreshExpiresAt: Date.now() + refreshLifetime,
+          scope: 'offline_access',
+        },
+        Buffer.from(key, 'hex'),
+        scope,
+        {
+          generation: row.connection_generation,
+          credentialRevision: row.credential_revision,
+          binding,
+        },
+      );
+      await db`update allrice_user_mcp_connections set encrypted_credentials=${db.json(envelope)}
         where organization_id=${org} and workspace_id=${scope.workspaceId}
           and person_id=${scope.personId} and app_key='feishu'`;
-      }
+    }
+
+    it('refreshes one time across Workers, then fences a refresh whose response was lost', async () => {
+      const scope = { ...mcpServiceScope(user), appKey: 'feishu' as const };
       await ageAccess('single-use');
       const entered = deferred<void>();
       const release = deferred<void>();
@@ -671,6 +1244,455 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
     });
 
+    it('persists a rotated token after caller cancellation and a real transient PG lock conflict', async () => {
+      mock.handlers.set(tokenPath, () => tokenBody);
+      await callback(await feishuLink());
+      await ageAccess('abort-fixture-refresh');
+      const scope = { ...mcpServiceScope(user), appKey: 'feishu' as const };
+      const old = (await readMcpConnection(db, scope))!;
+      const refreshEntered = deferred<void>();
+      const providerResult = deferred<void>();
+      let sends = 0;
+      mock.handlers.set(tokenPath, async (_request, body) => {
+        expect(body.refresh_token).toBe('abort-fixture-refresh');
+        sends++;
+        refreshEntered.resolve();
+        await providerResult.promise;
+        return { ...tokenBody, refresh_token: 'durable-rotated-refresh' };
+      });
+      const refreshLogin = randomUUID();
+      await db`insert into allrice_sessions(id,user_id,token_hash,expires_at)
+        values (${refreshLogin}, ${user.actor.id}, ${createHash('sha256').update(refreshLogin).digest('hex')},
+          clock_timestamp()+interval '5 minutes')`;
+      const caller = new AbortController();
+      const refreshing = oauth.refreshFeishu(
+        { ...user, sessionId: refreshLogin },
+        caller.signal,
+      );
+      const stopped = expect(refreshing).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      await refreshEntered.promise;
+      caller.abort();
+      await stopped;
+      await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${refreshLogin}`;
+
+      const lockHeld = deferred<void>();
+      const unlock = deferred<void>();
+      const holding = db.begin(async (tx) => {
+        await tx`select person_id from allrice_user_mcp_connections
+          where organization_id=${org} and workspace_id=${scope.workspaceId}
+            and person_id=${scope.personId} and app_key='feishu' for update`;
+        lockHeld.resolve();
+        await unlock.promise;
+      });
+      const retryKey = 'mcp-services.feishu-refresh-settle:55P03:retrying';
+      const retries = transactionRetryCounts()[retryKey] ?? 0;
+      try {
+        await lockHeld.promise;
+        providerResult.resolve();
+        await expect
+          .poll(() => transactionRetryCounts()[retryKey] ?? 0, {
+            timeout: 3000,
+            interval: 10,
+          })
+          .toBeGreaterThan(retries);
+      } finally {
+        providerResult.resolve();
+        unlock.resolve();
+        await holding;
+      }
+      await expect
+        .poll(
+          async () => (await readMcpConnection(db, scope))?.credential_revision,
+        )
+        .toBe(old.credential_revision + 1);
+      const refreshed = (await readMcpConnection(db, scope))!;
+      expect(refreshed.refresh_unconfirmed).toBe(false);
+      expect(() =>
+        decryptFeishuCredentials(
+          old.encrypted_credentials,
+          Buffer.from(key, 'hex'),
+          scope,
+          {
+            generation: refreshed.connection_generation,
+            credentialRevision: refreshed.credential_revision,
+            binding,
+          },
+        ),
+      ).toThrow();
+      await expect(oauth.refreshFeishu(user, signal())).resolves.toMatchObject({
+        refreshToken: 'durable-rotated-refresh',
+      });
+      expect(sends).toBe(1);
+    });
+
+    it.each(['disconnect', 'reauthorize'] as const)(
+      'fences a refresh response delivered after %s',
+      async (mutation) => {
+        mock.handlers.set(tokenPath, () => tokenBody);
+        await callback(await feishuLink());
+        await ageAccess('stale-refresh');
+        const scope = { ...mcpServiceScope(user), appKey: 'feishu' as const };
+        const prior = (await readMcpConnection(db, scope))!;
+        const refreshEntered = deferred<void>();
+        const providerResult = deferred<void>();
+        mock.handlers.set(tokenPath, async (_request, body) => {
+          if (body.grant_type === 'authorization_code')
+            return { ...tokenBody, refresh_token: 'new-authorization-refresh' };
+          expect(body.refresh_token).toBe('stale-refresh');
+          refreshEntered.resolve();
+          await providerResult.promise;
+          return { ...tokenBody, refresh_token: 'late-refresh-ignored' };
+        });
+        const stale = expect(
+          oauth.refreshFeishu(user, signal()),
+        ).rejects.toMatchObject({ code: 'MCP_CONNECTION_CHANGED' });
+        try {
+          await refreshEntered.promise;
+          if (mutation === 'disconnect') {
+            await oauth.disconnect(
+              user,
+              'feishu',
+              prior.connection_generation,
+              signal(),
+            );
+          } else {
+            await callback(await feishuLink());
+          }
+        } finally {
+          providerResult.resolve();
+          await stale;
+        }
+        const current = await readMcpConnection(db, scope);
+        expect(current).toMatchObject({
+          connection_generation: prior.connection_generation + 1,
+          status: mutation === 'disconnect' ? 'revoked' : 'active',
+          refresh_unconfirmed: false,
+        });
+        if (mutation === 'disconnect') {
+          expect(current?.encrypted_credentials).toBeNull();
+        } else {
+          await expect(
+            oauth.refreshFeishu(user, signal()),
+          ).resolves.toMatchObject({
+            refreshToken: 'new-authorization-refresh',
+          });
+        }
+      },
+    );
+
+    it('serializes employee opt-out and disconnect under the same connection lock', async () => {
+      mock.handlers.set(tokenPath, () => tokenBody);
+      await callback(await feishuLink());
+      const scope = { ...mcpServiceScope(user), appKey: 'feishu' as const };
+      const generation = (await readMcpConnection(db, scope))!
+        .connection_generation;
+      const optedOut = await employee(db, user, 'Concurrent employee');
+      const writeReady = deferred<number>();
+      const finishWrite = deferred<void>();
+      const disconnectPid = deferred<number>();
+      const setter = createReadPathProbe(db, {
+        async beforeCommit(tx) {
+          const [row] = await tx<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          writeReady.resolve(row!.pid);
+          await finishWrite.promise;
+        },
+      });
+      const disconnecting = createReadPathProbe(db, {
+        async afterStart(tx) {
+          const [row] = await tx<
+            { pid: number }[]
+          >`select pg_backend_pid() as pid`;
+          disconnectPid.resolve(row!.pid);
+        },
+      });
+      const changed = setMcpServiceEmployees(
+        user,
+        'feishu',
+        {
+          scope: 'selected',
+          employeeInstanceIds: [optedOut],
+          enabled: false,
+        },
+        binding,
+        setter.db,
+      );
+      const writerPid = await writeReady.promise;
+      const revoke = revokeMcpConnection(
+        user,
+        'feishu',
+        generation,
+        disconnecting.db,
+      );
+      const observed = expect(revoke).resolves.toMatchObject({
+        generation: generation + 1,
+      });
+      try {
+        const waitingPid = await disconnectPid.promise;
+        expect(waitingPid).not.toBe(writerPid);
+        await expect
+          .poll(
+            async () => {
+              const [row] = await db<{ waiting: boolean }[]>`
+            select ${writerPid}::int=any(pg_blocking_pids(${waitingPid}::int)) as waiting`;
+              return row?.waiting;
+            },
+            { timeout: 450, interval: 5 },
+          )
+          .toBe(true);
+      } finally {
+        finishWrite.resolve();
+        await expect(changed).resolves.toMatchObject({ status: 'active' });
+        await observed;
+      }
+      await expect(
+        setMcpServiceEmployees(
+          user,
+          'feishu',
+          {
+            scope: 'selected',
+            employeeInstanceIds: [optedOut],
+            enabled: true,
+          },
+          binding,
+          db,
+        ),
+      ).rejects.toMatchObject({ code: 'MCP_CONNECTION_REQUIRED' });
+      await callback(await feishuLink());
+      expect(
+        (
+          await readMcpServiceEmployees(user, 'feishu', binding, db)
+        ).employees.find(
+          ({ employeeInstanceId }) => employeeInstanceId === optedOut,
+        ),
+      ).toMatchObject({ enabled: false });
+    });
+
+    it('does not issue the hosted profile request after the signed portal expires during account lookup', async () => {
+      const owner = await member(db, org);
+      const appKey = 'gmail' as const;
+      const accountId = 'ca_fixture_portal_expiration';
+      const scope = { ...mcpServiceScope(owner), appKey };
+      const userId =
+        'ar_' +
+        createHmac('sha256', config.hosted.entitySecret)
+          .update(
+            `${scope.organizationId}:${scope.workspaceId}:${scope.personId}`,
+          )
+          .digest('hex');
+      let callbackState = '';
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      mock.handlers.set(
+        'POST /api/v3/connected_accounts/link',
+        (_request, body) => {
+          callbackState = new URL(String(body.callback_url)).searchParams.get(
+            'state',
+          )!;
+          return {
+            connected_account_id: accountId,
+            redirect_url: `https://connect.composio.dev/${accountId}`,
+            expires_at: new Date(Date.now() + 600_000).toISOString(),
+          };
+        },
+      );
+      let calls = 0;
+      mock.handlers.set(
+        `GET /api/v3/connected_accounts/${accountId}`,
+        async () => {
+          if (++calls === 1) {
+            entered.resolve();
+            await release.promise;
+          }
+          return {
+            id: accountId,
+            user_id: userId,
+            toolkit: { slug: 'gmail' },
+            auth_config: { id: 'ac_gmail', is_disabled: false },
+            status: 'ACTIVE',
+            is_disabled: false,
+            state: null,
+          };
+        },
+      );
+      mock.handlers.set(
+        `DELETE /api/v3/connected_accounts/${accountId}`,
+        () => ({ success: true }),
+      );
+      await oauth.connect(owner, appKey, origin, signal());
+      const portalExpiresAt = Date.now() + 600;
+      const finishing = expect(
+        oauth.complete(
+          owner,
+          {
+            appKey,
+            origin,
+            state: callbackState,
+            accountId,
+            cancelled: false,
+            portalExpiresAt,
+          },
+          signal(),
+        ),
+      ).rejects.toMatchObject({ code: 'MCP_AUTHENTICATION_REQUIRED' });
+      const proxyPath = 'POST /api/v3/tools/execute/proxy';
+      const proxyCalls = mock.calls.filter((path) => path === proxyPath).length;
+      try {
+        await entered.promise;
+        await db`select pg_sleep_until(to_timestamp(${portalExpiresAt / 1000}::float8)+interval '30 milliseconds')`;
+      } finally {
+        release.resolve();
+        await finishing;
+      }
+      expect(mock.calls.filter((path) => path === proxyPath)).toHaveLength(
+        proxyCalls,
+      );
+      expect(await readMcpConnection(db, scope)).toMatchObject({
+        connection_generation: 0,
+      });
+    });
+
+    it.each(['disconnect', 'logout', 'demotion'] as const)(
+      'retires a hosted authorization while verification is in flight during %s',
+      async (interruption) => {
+        const appKey = 'github' as const;
+        const original = await member(db, org);
+        const attemptLogin = randomUUID();
+        await db`insert into allrice_sessions(id,user_id,token_hash,expires_at)
+        values(${attemptLogin},${original.actor.id},${createHash('sha256').update(attemptLogin).digest('hex')},clock_timestamp()+interval '1 hour')`;
+        const initiating = { ...original, sessionId: attemptLogin };
+        const scope = { ...mcpServiceScope(initiating), appKey };
+        const userId =
+          'ar_' +
+          createHmac('sha256', config.hosted.entitySecret)
+            .update(
+              `${scope.organizationId}:${scope.workspaceId}:${scope.personId}`,
+            )
+            .digest('hex');
+        const linkPath = 'POST /api/v3/connected_accounts/link';
+        const entered = deferred<void>(),
+          verified = deferred<void>();
+        let accountId: string,
+          state: string,
+          cleanupUnavailable = true;
+        let holdVerification = false;
+        mock.handlers.set(linkPath, (_request, body) => {
+          expect(body.user_id).toBe(userId);
+          accountId = 'ca_' + randomUUID().replaceAll('-', '');
+          state = new URL(String(body.callback_url)).searchParams.get('state')!;
+          const id = accountId;
+          mock.handlers.set(
+            `GET /api/v3/connected_accounts/${id}`,
+            async () => {
+              if (holdVerification) {
+                holdVerification = false;
+                entered.resolve();
+                await verified.promise;
+              }
+              return {
+                id,
+                user_id: userId,
+                auth_config: { id: 'ac_github', is_disabled: false },
+                status: 'ACTIVE',
+                toolkit: { slug: 'github' },
+                is_disabled: false,
+                state: { val: { displayName: 'Fixture hosted account' } },
+              };
+            },
+          );
+          mock.handlers.set(
+            `DELETE /api/v3/connected_accounts/${id}`,
+            (_request, _body, response) => {
+              if (cleanupUnavailable) response.writeHead(502).end();
+              return { success: true };
+            },
+          );
+          return {
+            connected_account_id: id,
+            redirect_url: `https://connect.composio.dev/${id}`,
+            expires_at: new Date(Date.now() + 600_000).toISOString(),
+          };
+        });
+        await oauth.connect(initiating, appKey, origin, signal());
+        const complete = () =>
+          oauth.complete(
+            initiating,
+            { appKey, origin, cancelled: false, accountId, state },
+            signal(),
+          );
+        await expect(complete()).resolves.toBe('completed');
+        const liveId = accountId!;
+        await oauth.connect(initiating, appKey, origin, signal());
+        const retiredId = accountId!;
+        holdVerification = true;
+        const rejected = expect(complete()).rejects.toMatchObject({
+          code:
+            interruption === 'disconnect'
+              ? 'MCP_CONNECTION_CHANGED'
+              : 'MCP_AUTHORIZATION_DENIED',
+        });
+        try {
+          await entered.promise;
+          if (interruption === 'disconnect') {
+            await expect(
+              oauth.disconnect(original, appKey, 1, signal()),
+            ).resolves.toMatchObject({
+              connectionGeneration: 2,
+              remoteCleanup: 'pending',
+            });
+          } else if (interruption === 'logout') {
+            await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${attemptLogin}`;
+          } else {
+            await db`update allrice_memberships set role='viewer'
+              where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+                and user_id=${scope.personId}`;
+          }
+        } finally {
+          verified.resolve();
+          await rejected;
+        }
+        expect(await readMcpConnection(db, scope)).toMatchObject({
+          status: interruption === 'disconnect' ? 'revoked' : 'active',
+          composio_connected_account_id:
+            interruption === 'disconnect' ? null : liveId,
+          composio_cleanup_account_ids:
+            interruption === 'disconnect' ? [retiredId, liveId] : [],
+        });
+        expect(await readMcpHostedCleanup(db, scope)).toEqual(
+          interruption === 'disconnect' ? [retiredId, liveId] : [retiredId],
+        );
+        expect(
+          (await directory(original)).services.find(
+            ({ appKey: key }) => key === appKey,
+          )?.remoteCleanupPending,
+        ).toBe(true);
+        cleanupUnavailable = false;
+        if (interruption === 'demotion') {
+          await expect(complete()).resolves.toBe('failed');
+          expect(await readMcpHostedCleanup(db, scope)).toEqual([]);
+          const calls = mock.calls.length;
+          await expect(complete()).resolves.toBe('failed');
+          expect(mock.calls).toHaveLength(calls);
+          await db`update allrice_memberships set role='member'
+            where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+              and user_id=${scope.personId}`;
+        }
+        await expect(
+          oauth.disconnect(original, appKey, 1, signal()),
+        ).resolves.toMatchObject({
+          connectionGeneration: 2,
+          remoteCleanup: 'completed',
+        });
+        expect(await readMcpConnection(db, scope)).toMatchObject({
+          status: 'revoked',
+          composio_cleanup_account_ids: [],
+        });
+      },
+    );
+
     it('binds all four Hosted OAuth apps to their server-derived owner and revokes locally before notifying the provider', async () => {
       const scope = mcpServiceScope(user);
       const userId =
@@ -695,6 +1717,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const id = 'ca_' + randomUUID().replaceAll('-', '');
           accountIds.set(app, id);
           callbackUrl.set(app, new URL(String(body.callback_url)));
+          mock.handlers.set(`DELETE /api/v3/connected_accounts/${id}`, () => ({
+            success: true,
+          }));
           return {
             connected_account_id: id,
             redirect_url: `https://connect.composio.dev/${id}`,
@@ -782,9 +1807,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             status: 'ACTIVE',
             toolkit: { slug: appKey },
             is_disabled: false,
-            ...(appKey !== 'gmail' && {
-              state: { val: { displayName: `Verified ${appKey}` } },
-            }),
+            state:
+              appKey === 'gmail'
+                ? { val: { displayName: null } }
+                : { val: { displayName: `Verified ${appKey}` } },
           }));
           await expect(oauth.complete(user, payload, signal())).resolves.toBe(
             'completed',
@@ -806,6 +1832,31 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         worker.closeAllConnections();
         await once(worker, 'close');
       }
+
+      await oauth.connect(user, 'github', origin, signal());
+      const inactive = accountIds.get('github')!;
+      mock.handlers.set(`GET /api/v3/connected_accounts/${inactive}`, () => ({
+        id: inactive,
+        user_id: userId,
+        auth_config: { id: 'ac_github', is_disabled: false },
+        status: 'INITIATED',
+        toolkit: { slug: 'github' },
+        is_disabled: false,
+        state: null,
+      }));
+      await expect(
+        oauth.complete(
+          user,
+          {
+            appKey: 'github',
+            origin,
+            cancelled: false,
+            accountId: inactive,
+            state: callbackUrl.get('github')!.searchParams.get('state')!,
+          },
+          signal(),
+        ),
+      ).rejects.toMatchObject({ code: 'MCP_OAUTH_ATTEMPT_INVALID' });
 
       await oauth.connect(user, 'github', origin, signal());
       const wrong = accountIds.get('github')!;
@@ -839,13 +1890,17 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         externalAccountLabel: 'Verified github',
       });
 
-      const priorGithub = (await readMcpConnection(db, {
+      const previousGithub = (await readMcpConnection(db, {
         ...scope,
         appKey: 'github',
-      }))!.composio_connected_account_id;
+      }))!;
+      const priorGithub = previousGithub.composio_connected_account_id!;
       await oauth.connect(user, 'github', origin, signal());
       const replacement = accountIds.get('github')!;
       expect(replacement).not.toBe(priorGithub);
+      expect(mock.calls).not.toContain(
+        `DELETE /api/v3/connected_accounts/${wrong}`,
+      );
       mock.handlers.set(
         `GET /api/v3/connected_accounts/${replacement}`,
         () => ({
@@ -860,14 +1915,15 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
       mock.handlers.set(
         `DELETE /api/v3/connected_accounts/${priorGithub}`,
-        async () => {
+        async (_request, _body, response) => {
           expect(
             await readMcpConnection(db, { ...scope, appKey: 'github' }),
           ).toMatchObject({
             status: 'active',
             composio_connected_account_id: replacement,
+            composio_cleanup_account_ids: [wrong, priorGithub],
           });
-          return { success: true };
+          response.writeHead(502).end();
         },
       );
       await expect(
@@ -886,6 +1942,47 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(mock.calls).toContain(
         `DELETE /api/v3/connected_accounts/${priorGithub}`,
       );
+      await expect(
+        oauth.disconnect(
+          user,
+          'github',
+          previousGithub.connection_generation,
+          signal(),
+        ),
+      ).rejects.toMatchObject({ code: 'MCP_CONNECTION_CHANGED' });
+      expect(
+        (await directory(user)).services.find(
+          ({ appKey }) => appKey === 'github',
+        ),
+      ).toMatchObject({
+        externalAccountLabel: 'Verified replacement',
+        remoteCleanupPending: true,
+      });
+      mock.handlers.set(
+        `GET /api/v3/connected_accounts/${wrong}`,
+        (_request, _body, response) => {
+          response.writeHead(404).end();
+        },
+      );
+      mock.handlers.set(
+        `DELETE /api/v3/connected_accounts/${priorGithub}`,
+        () => ({ success: true }),
+      );
+      mock.handlers.set(
+        `DELETE /api/v3/connected_accounts/${replacement}`,
+        () => ({ success: true }),
+      );
+      await expect(
+        oauth.disconnect(
+          user,
+          'github',
+          previousGithub.connection_generation + 1,
+          signal(),
+        ),
+      ).resolves.toMatchObject({ remoteCleanup: 'completed' });
+      expect(
+        await readMcpConnection(db, { ...scope, appKey: 'github' }),
+      ).toMatchObject({ composio_cleanup_account_ids: [] });
 
       const id = accountIds.get('gmail')!;
       const removal = `DELETE /api/v3/connected_accounts/${id}`;
@@ -895,16 +1992,21 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).toMatchObject({
           status: 'revoked',
           external_account_label: null,
-          composio_connected_account_id: id,
+          composio_connected_account_id: null,
+          composio_cleanup_account_ids: [id],
         });
         response.writeHead(502).end();
       });
+      const gmail = (await readMcpConnection(db, {
+        ...scope,
+        appKey: 'gmail',
+      }))!;
       await expect(
-        oauth.disconnect(user, 'gmail', signal()),
+        oauth.disconnect(user, 'gmail', gmail.connection_generation, signal()),
       ).resolves.toMatchObject({ remoteCleanup: 'pending' });
       mock.handlers.set(removal, () => ({ success: true }));
       await expect(
-        oauth.disconnect(user, 'gmail', signal()),
+        oauth.disconnect(user, 'gmail', gmail.connection_generation, signal()),
       ).resolves.toMatchObject({ remoteCleanup: 'completed' });
       expect(
         await readMcpConnection(db, { ...scope, appKey: 'gmail' }),

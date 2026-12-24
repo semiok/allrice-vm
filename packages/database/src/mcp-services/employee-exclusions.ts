@@ -5,9 +5,13 @@ import {
   type McpServiceEmployeesRequest,
 } from '@allrice/contracts/mcp-services';
 import type postgres from 'postgres';
-import { activeAssignmentPredicate } from '../employees/employee-instance-policy.ts';
+import {
+  activeAssignmentPredicate,
+  personalInstanceNameSql,
+} from '../employees/employee-instance-policy.ts';
 import {
   appFilter,
+  liveMcpServiceSubject,
   mcpDatabase,
   mcpServiceScope,
   McpServiceError,
@@ -15,8 +19,15 @@ import {
   type McpOAuthAppBinding,
   type McpServiceAppScope,
 } from './common.ts';
-import { connectionStatus, type PublicConnection } from './connections.ts';
-import { lockFeishuApp } from './organization-apps.ts';
+import {
+  connectionStatus,
+  lockMcpServiceReadRows,
+  type PublicConnection,
+} from './connections.ts';
+import {
+  bplabsFeishuOrganizationId,
+  lockFeishuApp,
+} from './organization-apps.ts';
 
 type Sql = postgres.Sql | postgres.TransactionSql;
 type EmployeeRow = {
@@ -37,20 +48,22 @@ function eligibleEmployees(sql: Sql, scope: McpServiceAppScope) {
 function employeeProjection(
   sql: Sql,
   scope: McpServiceAppScope,
-  change?: {
-    ids: string[];
-    enabled: boolean;
-  },
+  change?: { enabled: boolean },
 ) {
   const excluded = sql`not exists (
     select 1 from allrice_user_mcp_employee_exclusions ex
     where ex.organization_id=i.organization_id and ex.workspace_id=i.workspace_id
       and ex.person_id=i.owner_id and ex.app_key=${scope.appKey} and ex.employee_instance_id=i.id)`;
+  const wrote = sql`exists (select 1 from change where employee_instance_id=i.id)`;
   const enabled = change
-    ? sql`case when i.id=any(${change.ids}::uuid[]) then ${change.enabled} else ${excluded} end`
+    ? change.enabled
+      ? sql`(${excluded} or ${wrote})`
+      : sql`(${excluded} and not ${wrote})`
     : excluded;
-  return sql`select i.id as employee_id,
-    left(coalesce(nullif(btrim(i.profile->>'name'),''), e.name), 256) as display_name,
+  const name = sql`coalesce(
+    case when ${personalInstanceNameSql(sql)} then nullif(btrim(i.profile->>'name'),'') end,
+    (select name from allrice_employee_versions where id=a.employee_version_id), e.name)`;
+  return sql`select i.id as employee_id, left(${name}, 256) as display_name,
     ${enabled} as enabled ${eligibleEmployees(sql, scope)}`;
 }
 
@@ -72,24 +85,64 @@ function projectMatrix(
   });
 }
 
+function lockEligibleEmployees(
+  tx: Sql,
+  scope: McpServiceAppScope,
+  selected: string[] | null,
+) {
+  // Aggregate forces all sorted assignment locks before any instance locks.
+  return tx<{ id: string }[]>`
+      with assignments as materialized (
+        select a.id from allrice_employee_assignments a
+        where a.organization_id=${scope.organizationId} and a.workspace_id=${scope.workspaceId}
+          and a.user_id=${scope.personId} and a.active
+          and (${selected === null} or a.id in (
+            select assignment_id from allrice_employee_instances
+            where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+              and owner_id=${scope.personId} and id=any(${selected ?? []}::uuid[])))
+        order by a.id for share
+      )
+      select i.id ${eligibleEmployees(tx, scope)}
+        and i.assignment_id=any(array(select id from assignments))
+        and (${selected === null} or i.id=any(${selected ?? []}::uuid[]))
+      order by i.id for share of i`;
+}
+
 export async function readMcpServiceEmployees(
   context: RequestContext,
   appKey: McpServiceAppKey,
   feishu: McpOAuthAppBinding | null,
-  sql = mcpDatabase(),
+  sql: Sql = mcpDatabase(),
+  lock = false,
 ) {
   if (appKey === 'feishu' && !feishu)
     throw new McpServiceError('MCP_PROVIDER_NOT_CONFIGURED');
   const scope = { ...mcpServiceScope(context), appKey };
-  const rows = await sql<(PublicConnection & EmployeeRow)[]>`
+  if (lock) {
+    await lockEligibleEmployees(sql, scope, null);
+    await lockMcpServiceReadRows(sql, scope, appKey);
+  }
+  const rows = await sql<
+    (PublicConnection & EmployeeRow & { feishu_allowed: boolean })[]
+  >`
     select c.status, c.external_account_label, c.oauth_app_id, c.oauth_app_revision,
-      c.refresh_unconfirmed, c.refresh_lease_until, employees.*
-    from (values (1)) as subject(anchor)
+      c.refresh_unconfirmed, c.connection_generation,
+      c.refresh_lease_until > clock_timestamp() as refresh_lease_live, employees.*,
+      case when f.provider is null then ${feishu?.revision ?? -1}=0
+          and o.id=${bplabsFeishuOrganizationId} and o.slug='bplabs'
+        else f.enabled and f.encrypted_app_secret is not null and f.app_id=${feishu?.appId ?? null}
+          and f.revision=${feishu?.revision ?? -1} end as feishu_allowed
+    from allrice_organizations o
+    left join allrice_organization_oauth_apps f on f.organization_id=o.id and f.provider='feishu'
     left join allrice_user_mcp_connections c on c.organization_id=${scope.organizationId}
       and c.workspace_id=${scope.workspaceId} and c.person_id=${scope.personId}
       and c.app_key=${appKey}
     left join lateral (${employeeProjection(sql, scope)}) employees on true
+    where o.id=${scope.organizationId} and o.archived_at is null and ${liveMcpServiceSubject(sql, scope)}
     order by employees.display_name, employees.employee_id`;
+  if (!rows.length) throw new McpServiceError('MCP_AUTHORIZATION_DENIED');
+  if (appKey === 'feishu' && !rows[0]?.feishu_allowed)
+    throw new McpServiceError('MCP_PROVIDER_NOT_CONFIGURED');
   return projectMatrix(
     appKey,
     connectionStatus(rows[0]?.status ? rows[0] : null, appKey, feishu),
@@ -112,27 +165,13 @@ export async function setMcpServiceEmployees(
       input.scope === 'selected'
         ? [...new Set(input.employeeInstanceIds)]
         : null;
-    // Aggregate forces all sorted assignment locks before any instance locks.
-    const targets = await tx<{ id: string }[]>`
-      with assignments as materialized (
-        select a.id from allrice_employee_assignments a
-        where a.organization_id=${scope.organizationId} and a.workspace_id=${scope.workspaceId}
-          and a.user_id=${scope.personId} and a.active
-          and (${selected === null} or a.id in (
-            select assignment_id from allrice_employee_instances
-            where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
-              and owner_id=${scope.personId} and id=any(${selected ?? []}::uuid[])))
-        order by a.id for share
-      )
-      select i.id ${eligibleEmployees(tx, scope)}
-        and i.assignment_id=any(array(select id from assignments))
-        and (${selected === null} or i.id=any(${selected ?? []}::uuid[]))
-      order by i.id for share of i`;
+    const targets = await lockEligibleEmployees(tx, scope, selected);
     if (appKey === 'feishu')
       await lockFeishuApp(tx, scope.organizationId, feishu);
     const [connection] = await tx<PublicConnection[]>`
       select status, external_account_label, oauth_app_id, oauth_app_revision,
-        refresh_unconfirmed, refresh_lease_until
+        refresh_unconfirmed, connection_generation,
+        refresh_lease_until > clock_timestamp() as refresh_lease_live
       from allrice_user_mcp_connections where ${appFilter(tx, scope)} for update`;
     if (connectionStatus(connection ?? null, appKey, feishu) !== 'active')
       throw new McpServiceError('MCP_CONNECTION_REQUIRED');
@@ -151,10 +190,10 @@ export async function setMcpServiceEmployees(
         select ${scope.organizationId}, ${scope.workspaceId}, ${scope.personId}, ${appKey}, id
         from unnest(${change.ids}::uuid[]) as selected(id)
         order by id on conflict do nothing`;
-    // A data-modifying CTE shares the SELECT snapshot. Project the settled
-    // change for its exact targets and read all other employees normally.
+    // A data-modifying CTE shares the SELECT snapshot. Merge its actual
+    // RETURNING rows with existing exclusions to publish the settled matrix.
     const rows = await tx<EmployeeRow[]>`
-      with change as (${write})
+      with change as (${write} returning employee_instance_id)
       ${employeeProjection(tx, scope, change)}
       order by display_name, employee_id`;
     return projectMatrix(appKey, 'active', rows);

@@ -2,7 +2,7 @@ create table allrice_organization_oauth_apps (
   organization_id uuid not null references allrice_organizations(id) on delete cascade,
   provider text not null check (provider = 'feishu'),
   enabled boolean not null default false,
-  app_id text check (app_id <> ''),
+  app_id text check (btrim(app_id) <> ''),
   encrypted_app_secret jsonb check (jsonb_typeof(encrypted_app_secret) = 'object'),
   revision integer not null default 1 check (revision > 0),
   updated_by uuid references allrice_users(id) on delete set null,
@@ -22,6 +22,7 @@ create table allrice_user_mcp_connections (
   credential_revision integer not null default 0 check (credential_revision >= 0),
   external_account_label text check (length(btrim(external_account_label)) between 1 and 256),
   composio_connected_account_id text check (composio_connected_account_id <> ''),
+  composio_cleanup_account_ids text[] not null default '{}',
   oauth_app_id text check (oauth_app_id <> ''),
   oauth_app_revision integer check (oauth_app_revision >= 0),
   encrypted_credentials jsonb check (jsonb_typeof(encrypted_credentials) = 'object'),
@@ -39,9 +40,13 @@ create table allrice_user_mcp_connections (
   check (refresh_lease_id is null or refresh_unconfirmed),
   check (not refresh_unconfirmed or (provider = 'feishu' and status <> 'revoked')),
   check (provider = 'feishu' or encrypted_credentials is null),
-  check (provider = 'composio' or composio_connected_account_id is null),
+  check (provider = 'composio' or
+    (composio_connected_account_id is null and cardinality(composio_cleanup_account_ids) = 0)),
+  check (composio_connected_account_id is null or
+    not (composio_connected_account_id = any(composio_cleanup_account_ids))),
   check (
-    (status = 'revoked' and external_account_label is null and encrypted_credentials is null)
+    (status = 'revoked' and external_account_label is null and encrypted_credentials is null
+      and composio_connected_account_id is null)
     or (status in ('active', 'expired') and connection_generation > 0
       and credential_revision > 0 and external_account_label is not null and oauth_app_id is not null
       and ((provider = 'feishu' and encrypted_credentials is not null)
@@ -68,12 +73,16 @@ create table allrice_user_mcp_oauth_attempts (
   composio_connected_account_id text check (composio_connected_account_id <> ''),
   created_at timestamptz not null default clock_timestamp(),
   expires_at timestamptz not null,
-  claimed_at timestamptz,
+  claim_id uuid,
+  terminal_status text check (terminal_status in ('cancelled', 'failed')),
+  hosted_cleanup_confirmed boolean not null default false,
   unique (organization_id, workspace_id, person_id, app_key),
   foreign key (organization_id, workspace_id, person_id, app_key)
     references allrice_user_mcp_connections(organization_id, workspace_id, person_id, app_key)
     on delete cascade,
   check (expires_at > created_at),
+  check (terminal_status is null or claim_id is not null),
+  check (not hosted_cleanup_confirmed or (terminal_status is not null and composio_connected_account_id is not null)),
   check ((app_key = 'feishu') = (encrypted_code_verifier is not null)),
   check (app_key <> 'feishu' or composio_connected_account_id is null)
 );

@@ -42,8 +42,7 @@ export async function claimMcpFeishuRefresh(
 
     if (current.refresh_unconfirmed) {
       throw new McpServiceError(
-        current.refresh_lease_until &&
-          current.refresh_lease_until.getTime() > Date.now()
+        current.refresh_lease_live
           ? 'MCP_REFRESH_IN_PROGRESS'
           : 'MCP_REAUTHORIZATION_REQUIRED',
       );
@@ -89,17 +88,25 @@ export async function settleMcpFeishuRefresh(
   credentials: Envelope | null,
   sql = mcpDatabase(),
 ) {
-  return withMcpServiceWrite(context, sql, async (tx, subject) => {
-    const scope = { ...subject, appKey: 'feishu' as const };
-    await lockFeishuApp(tx, scope.organizationId, lease.binding);
-    const outcome = credentials
-      ? tx`encrypted_credentials=${tx.json(credentials)}, credential_revision=credential_revision+1,
+  return withMcpServiceWrite(
+    context,
+    sql,
+    async (tx, subject) => {
+      const scope = { ...subject, appKey: 'feishu' as const };
+      await lockFeishuApp(tx, scope.organizationId, lease.binding);
+      const outcome = credentials
+        ? tx`encrypted_credentials=${tx.json(credentials)}, credential_revision=credential_revision+1,
         refresh_unconfirmed=false`
-      : tx`status='expired', refresh_unconfirmed=true`;
-    const updated = await tx`update allrice_user_mcp_connections set
+        : tx`status='expired', refresh_unconfirmed=true`;
+      const updated = await tx`update allrice_user_mcp_connections set
       ${outcome}, refresh_lease_id=null, refresh_lease_until=null, updated_at=clock_timestamp()
       where ${appFilter(tx, scope)} and ${feishuCredentialVersion(tx, lease)}
         and refresh_unconfirmed and refresh_lease_id=${lease.leaseId}`;
-    if (!updated.count) throw new McpServiceError('MCP_CONNECTION_CHANGED');
-  });
+      if (!updated.count) throw new McpServiceError('MCP_CONNECTION_CHANGED');
+    },
+    {
+      retrySite: 'mcp-services.feishu-refresh-settle',
+      requireCurrentLogin: false,
+    },
+  );
 }
