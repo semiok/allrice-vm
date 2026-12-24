@@ -4641,7 +4641,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const snapshot = structuredClone(
                   browserDirectory(fixtureAnchor(this)),
                 );
-                return () => socket.publish(snapshot);
+                return async () => {
+                  await socket.publish(snapshot);
+                };
               };
               let titleReads = Promise.resolve();
               const publishTitles = () => {
