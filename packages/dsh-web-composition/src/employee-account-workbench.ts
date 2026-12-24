@@ -6,6 +6,7 @@ import {
   type EmployeePluginSelectionAdmission,
 } from './employee-detail-plugins';
 import { createElement, useSyncExternalStore, type ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import {
   Button,
   StatusNotice,
@@ -2141,6 +2142,7 @@ export function bindEmployeeAccountWorkbench(
         });
         view.signal.addEventListener('abort', stop, { once: true });
         queueMicrotask(focusMountedEditor);
+        return focusMountedEditor;
       }
 
       function startNewSession(
@@ -2739,6 +2741,7 @@ export function bindEmployeeAccountWorkbench(
         let stopCatalogWait: (() => void) | undefined;
         let admittedRoot: AccountWorkbenchRoot | undefined;
         let resumeOpen: (() => void) | undefined;
+        let focusWarmComposer: (() => void) | undefined;
         let reclaimedBlank: string | undefined;
         let restoringOwnedDraft = false;
         let confirmingSchedule = false;
@@ -2909,9 +2912,13 @@ export function bindEmployeeAccountWorkbench(
                 opening.restoredModel = result?.ok === true;
               }
               opening.opened = true;
-              // Reveal the admitted editor through the native layout once
-              // its history and the exact workspace membership are ready.
-              resumeOpen?.();
+              // Commit the confirmed warm editor before yielding to React's
+              // scheduler. The sidebar's selection highlight can wait a frame.
+              if (confirmedWarmDraft && resumeOpen) {
+                flushSync(resumeOpen);
+                focusWarmComposer?.();
+                focusWarmComposer = undefined;
+              } else resumeOpen?.();
               return;
             } catch (error) {
               reason = error;
@@ -3101,7 +3108,7 @@ export function bindEmployeeAccountWorkbench(
                   const prefill = request?.prefill;
                   if (scheduleReady && request?.controller === current)
                     request.prefill = undefined;
-                  prepareComposer(
+                  focusWarmComposer = prepareComposer(
                     currentView,
                     scheduleReady ? prefill : undefined,
                     options.focusComposer !== false && source !== 'plugin',
