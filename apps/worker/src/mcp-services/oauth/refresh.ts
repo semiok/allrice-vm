@@ -17,7 +17,7 @@ import {
 import type { OrganizationFeishuApp } from '../organization-feishu.js';
 import type { createFeishuOAuth } from './feishu.js';
 
-const refreshAdvanceMs = 30_000;
+const refreshAdvanceMs = 15_000;
 type Refreshed = ReturnType<typeof decryptFeishuCredentials> & {
   credentialRevision: number;
 };

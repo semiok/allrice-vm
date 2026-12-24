@@ -93,7 +93,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
     async function setup(
       fetchProvider: typeof fetch,
-      source: 'prompt' | 'delegation' = 'prompt',
+      source: 'prompt' | 'delegation' | 'goal' = 'prompt',
       loseResultFor?: string,
     ) {
       const { db } = fixture;
@@ -175,6 +175,45 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           external_account_label,oauth_app_id,oauth_app_revision,composio_connected_account_id)
         values (${f.org},${f.workspace},${f.user},'gmail','composio','active',1,1,
           'fixture mailbox','fixture-gmail-config',0,'ca_fixture_account')`;
+      const goalScope = {
+        host,
+        nativeSessionId,
+        employeeInstanceId: employee.id,
+        executionId: taskId,
+        attemptId: claimId,
+        loginSessionId: login.id,
+      };
+      const goalRound = {
+        scope: goalScope,
+        goalId: 'fixture-goal',
+        revision: 1,
+        round: 1,
+        receiptId: messageId,
+        messageId,
+        cursor: 5,
+        nativeTurn: 1,
+        nativeTurnStartSequence: 4,
+        runId: database.dEntryGoalRunId(goalScope, {
+          goalId: 'fixture-goal',
+          revision: 1,
+          round: 1,
+        }),
+      };
+      const goal = {
+        request: { operation: 'create', objective: 'Inspect the fixture' },
+        mutation: null,
+        rounds: [goalRound],
+        close: null,
+        modelAttempts: [
+          {
+            round: 1,
+            nativeAttemptId: modelAttemptId,
+            nativeAttemptCursor: 7,
+            nativeInstanceId: jobId,
+          },
+        ],
+      };
+      const runId = source === 'goal' ? goalRound.runId : taskId;
       await db`insert into allrice_d_entry_task_quotas(person_id,next_position) values (${f.user},1)`;
       await db`insert into allrice_d_entry_task_queue
         (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,thread_id,
@@ -182,7 +221,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           claim_generation,native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation,
           native_receipt_id,native_message_id,native_cursor)
         values (${taskId},1,1,${f.user},${f.org},${f.workspace},${employee.id},${thread.id},
-          ${host.vmId},${nativeSessionId},${source},${taskId},${login.id},'{}','running',${claimId},${host.instanceId},
+          ${host.vmId},${nativeSessionId},${source},${taskId},${login.id},${db.json(source === 'goal' ? { goal } : {})},'running',${claimId},${host.instanceId},
           1,${host.generation},${claimId},'dispatch',${host.instanceId},1,${host.generation},${messageId},${messageId},5)`;
       await db`insert into allrice_d_entry_account_execution_fences
         (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)

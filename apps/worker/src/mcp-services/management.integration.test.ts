@@ -1599,28 +1599,36 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           refresh_token: 'next-refresh',
         };
       });
+      const { db: otherDatabase } = await mcpServiceQueryProbe(db);
       const otherWorker = createMcpServicesOAuth({
-        sql: db,
+        sql: otherDatabase,
         configuration: config,
         fetchProvider: mock.fetchProvider,
       });
       const refreshing = oauth.refreshFeishu(user, signal());
       try {
         await entered.promise;
+        const shared = oauth.refreshFeishu(user, signal());
+        try {
+          await expect(
+            otherWorker.refreshFeishu(user, signal()),
+          ).rejects.toMatchObject({ code: 'MCP_REFRESH_IN_PROGRESS' });
+          expect(sends).toBe(1);
+        } finally {
+          release.resolve();
+          for (const waiting of [refreshing, shared])
+            await expect(waiting).resolves.toMatchObject({
+              accessToken: 'new-access',
+              refreshToken: 'next-refresh',
+            });
+        }
         await expect(
           otherWorker.refreshFeishu(user, signal()),
-        ).rejects.toMatchObject({ code: 'MCP_REFRESH_IN_PROGRESS' });
-        expect(sends).toBe(1);
+        ).resolves.toMatchObject({ accessToken: 'new-access' });
       } finally {
         release.resolve();
-        await expect(refreshing).resolves.toMatchObject({
-          accessToken: 'new-access',
-          refreshToken: 'next-refresh',
-        });
+        await otherDatabase.end({ timeout: 2 });
       }
-      await expect(
-        otherWorker.refreshFeishu(user, signal()),
-      ).resolves.toMatchObject({ accessToken: 'new-access' });
       await ageAccess('next-refresh');
       mock.handlers.set(tokenPath, (_request, body, response) => {
         expect(body.refresh_token).toBe('next-refresh');
@@ -1634,9 +1642,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         status: 'expired',
         refresh_unconfirmed: true,
       });
-      await expect(
-        otherWorker.refreshFeishu(user, signal()),
-      ).rejects.toMatchObject({ code: 'MCP_REAUTHORIZATION_REQUIRED' });
+      await expect(oauth.refreshFeishu(user, signal())).rejects.toMatchObject({
+        code: 'MCP_REAUTHORIZATION_REQUIRED',
+      });
       expect(sends).toBe(2);
       mock.handlers.set(tokenPath, () => tokenBody);
       await callback(await feishuLink());
