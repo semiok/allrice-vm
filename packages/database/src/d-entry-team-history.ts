@@ -1,3 +1,8 @@
+import {
+  lockMcpRuntimeConnections,
+  mcpDisclosureKey,
+  readMcpRuntimeDisclosure,
+} from './mcp-services/runtime.ts';
 import { isDeepStrictEqual } from 'node:util';
 import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
@@ -546,6 +551,22 @@ export async function lockDEntryModelDisclosure(
       )
     : undefined;
 
+  const mcpPins = applicable.flatMap(({ mcpHistory }) => mcpHistory ?? []);
+  const mcpScope = {
+    organizationId: root.organizationId,
+    workspaceId: root.workspaceId,
+    personId: root.personId,
+    loginSessionId,
+  };
+  if (mcpPins.length)
+    await lockMcpRuntimeConnections(
+      tx,
+      mcpScope,
+      [...new Set(mcpPins.map(({ employeeInstanceId }) => employeeInstanceId))],
+      [...new Set(mcpPins.map(({ appKey }) => appKey))],
+    );
+  const mcpAllowed = await readMcpRuntimeDisclosure(tx, mcpScope, mcpPins);
+
   return () => {
     const now = performance.now();
     const wallTime = Date.now();
@@ -571,7 +592,10 @@ export async function lockDEntryModelDisclosure(
           (id) => wallTime < (currentFiles.get(id) ?? -Infinity),
         ) &&
         (proof.materialHistory ?? []).every((pin) => materials?.allows(pin)) &&
-        (!proof.brandMedia || brand?.(proof.brandMedia) === true),
+        (!proof.brandMedia || brand?.(proof.brandMedia) === true) &&
+        (proof.mcpHistory ?? []).every((pin) =>
+          mcpAllowed.has(mcpDisclosureKey(pin)),
+        ),
     );
   };
 }

@@ -108,6 +108,18 @@ export function dEntryModelDisclosureProofSchema(z: typeof Zod) {
             .optional(),
         })
         .optional(),
+      mcpHistory: z
+        .array(
+          z.strictObject({
+            employeeInstanceId: z.uuid(),
+            appKey: z.enum(['feishu', 'notion', 'github', 'linear', 'gmail']),
+            generation: z.int().positive(),
+            feishuAppId: z.string().min(1).max(256).optional(),
+            feishuRevision: z.int().nonnegative().optional(),
+          }),
+        )
+        .max(128)
+        .optional(),
       liveLoginIds: z.array(z.uuid()).min(1).optional(),
     })
     .refine(({ teamGrantEpoch, teamHistorySubjects, teamHistoryReturns }) =>

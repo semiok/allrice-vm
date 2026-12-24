@@ -23,10 +23,11 @@ export async function refreshFeishuCredentials(
   signal: AbortSignal,
   lifetime: AbortSignal,
   sql = mcpDatabase(),
+  expected?: NonNullable<Awaited<ReturnType<typeof readMcpConnection>>>,
 ) {
   signal.throwIfAborted();
   const scope = { ...mcpServiceScope(context), appKey: 'feishu' as const };
-  const row = await readMcpConnection(sql, scope);
+  const row = expected ?? (await readMcpConnection(sql, scope));
   if (
     !row ||
     row.status !== 'active' ||
@@ -50,7 +51,7 @@ export async function refreshFeishuCredentials(
   const now = Date.now();
   signal.throwIfAborted();
   if (read.accessExpiresAt > now + 5_000 && !row.refresh_unconfirmed)
-    return read;
+    return { ...read, credentialRevision: version.credentialRevision };
   if (read.refreshExpiresAt <= now && !row.refresh_unconfirmed) {
     await expireMcpFeishuCredentials(context, version, sql);
     throw new McpServiceError('MCP_REAUTHORIZATION_REQUIRED');
@@ -94,7 +95,7 @@ export async function refreshFeishuCredentials(
       )
         throw error;
     }
-    return next;
+    return { ...next, credentialRevision: nextRevision };
   })();
 
   let listener!: ReturnType<typeof addAbortListener>;

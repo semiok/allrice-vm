@@ -56,3 +56,17 @@ export {
   withMcpServicesHttpPublication,
   type McpServiceReadTransaction,
 } from './http-publication.ts';
+export {
+  acknowledgeMcpRuntimeReceipt,
+  claimMcpRuntimeOperation,
+  lockMcpRuntimeConnections,
+  readMcpRuntimeConnections,
+  readMcpRuntimeDisclosure,
+  readMcpRuntimeReceipt,
+  settleMcpRuntimeOperation,
+  mcpDisclosureKey,
+  type McpDisclosurePin,
+  type McpReceiptIdentity,
+  type McpRuntimePrincipal,
+} from './runtime.ts';
+export { withMcpServiceTransaction } from './common.ts';

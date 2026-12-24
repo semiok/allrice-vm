@@ -17,6 +17,11 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import ToolRuntime, { projectToolSchema } from '@deepseek-ai/dsh-tools';
 import { expect, it } from 'vitest';
+import {
+  accountMcpCallHeader,
+  accountMcpScopeHeader,
+  installAccountMcpTransport,
+} from '../native-web/account-capabilities/mcp/call-transport.js';
 import { deferred } from '../d-entry/native-entry.fixture.js';
 import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 
@@ -34,6 +39,9 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
   const bothArrived = deferred<void>();
   let rejectedSession: string | string[] | undefined;
   let rejectStatelessCall = false;
+  let nativeTransport:
+    ReturnType<typeof installAccountMcpTransport> | undefined;
+  const proofHeaders: { employee: string; proof: string | undefined }[] = [];
   const server = createServer(async (request, response) => {
     const employee = owners.get(request.headers.authorization ?? '');
     if (request.url !== '/mcp' || !employee) {
@@ -101,8 +109,13 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
             ],
           };
           break;
-        case 'tools/call':
+        case 'tools/call': {
           calls.push({ employee, id, params });
+          const proof = request.headers[accountMcpCallHeader];
+          proofHeaders.push({
+            employee,
+            proof: typeof proof === 'string' ? proof : undefined,
+          });
           if (employee === 'stateful-agent') {
             rejectedSession = request.headers['mcp-session-id'];
             response.writeHead(404).end();
@@ -115,8 +128,16 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
           }
           if (calls.length === 2) bothArrived.resolve();
           await bothArrived.promise;
-          result = { content: [{ type: 'text', text: employee }] };
+          result = {
+            content: [
+              {
+                type: 'text',
+                text: typeof proof === 'string' ? proof : employee,
+              },
+            ],
+          };
           break;
+        }
         default:
           response.writeHead(400).end();
           return;
@@ -133,6 +154,7 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+    nativeTransport = installAccountMcpTransport(new URL(url));
     await ctx.plugin(SessionStore).await();
     await ctx.plugin(SessionData).await();
     await ctx.plugin(SessionProjection).await();
@@ -143,12 +165,17 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
     await ctx.plugin(AgentRegistry).await();
     await ctx.plugin(AgentLoop, { agents: [] }).await();
 
-    const dispatch = (agent: Agent, name: string, args: object) =>
+    const dispatch = (
+      agent: Agent,
+      name: string,
+      args: object,
+      callId = `${agent.id}-${name}`,
+    ) =>
       executeNativeTool(ctx.tools, {
         agent,
         name,
         arguments: args,
-        callId: ToolCallId(`${agent.id}-${name}`),
+        callId: ToolCallId(callId),
         signal: AbortSignal.timeout(4_000),
       });
     async function mount(id: string, authorization: string) {
@@ -168,7 +195,12 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
                     transport: 'streamable-http',
                     serverName: 'gmail',
                     url,
-                    headers: { Authorization: authorization },
+                    headers: {
+                      Authorization: authorization,
+                      ...(id === 'employee-a' && {
+                        [accountMcpScopeHeader]: id,
+                      }),
+                    },
                     toolLoading: 'on-demand',
                     failOnStartupError: true,
                     startupTimeoutMs: 3_000,
@@ -255,6 +287,17 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
         callId: exec.callId,
         token: exec.token,
       });
+      if (exec.agent === a.agent && exec.name === tool) {
+        return nativeTransport!.call(
+          {
+            scope: a.agent.id,
+            tool: 'search_messages',
+            proof: exec.callId,
+            signal: exec.signal,
+          },
+          next,
+        );
+      }
       return next();
     });
     const args = { query: 'subject:invoice' };
@@ -281,10 +324,36 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
       ]);
     }
     expect(new Set(observed.map(({ token }) => token)).size).toBe(2);
-    // RPC ids are transport-local. Static scope headers identify the Agent,
-    // while the public native call id and token stay inside DSH. Concurrent
-    // calls within one Agent need the managed per-call proof in PR2.
+    // The two native transports reuse their RPC IDs. Within one Agent,
+    // identical calls still carry and receive their own native proof.
     expect(calls[0]?.id).toBe(calls[1]?.id);
+    const parallel = await Promise.all([
+      dispatch(a.agent, tool, args, 'same-agent-first'),
+      dispatch(a.agent, tool, args, 'same-agent-second'),
+    ]);
+    expect(JSON.stringify(parallel[0])).toContain('same-agent-first');
+    expect(JSON.stringify(parallel[1])).toContain('same-agent-second');
+    expect(proofHeaders.slice(-2)).toEqual(
+      expect.arrayContaining([
+        { employee: a.agent.id, proof: 'same-agent-first' },
+        { employee: a.agent.id, proof: 'same-agent-second' },
+      ]),
+    );
+    expect(new Set(observed.map(({ token }) => token)).size).toBe(4);
+    await expect(
+      fetch(url, {
+        method: 'POST',
+        headers: {
+          [accountMcpScopeHeader]: a.agent.id,
+          [accountMcpCallHeader]: 'forged',
+        },
+        body: JSON.stringify({
+          method: 'tools/call',
+          params: { name: 'search_messages' },
+        }),
+      }),
+    ).rejects.toThrow('MCP_CALL_UNAVAILABLE');
+    expect(proofHeaders).toHaveLength(4);
 
     const get = await fetch(url, {
       headers: { Authorization: 'Bearer fixture-a' },
@@ -336,6 +405,7 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
   } finally {
     bothArrived.resolve();
     await ctx.fiber.dispose();
+    nativeTransport?.dispose();
     server.close();
     server.closeAllConnections();
   }

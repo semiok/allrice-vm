@@ -95,6 +95,7 @@ export type AccountHostInput = {
     cleanupTimeoutMs: number;
     nativeMemoryEnabled: boolean;
     nativeGoalEnabled?: boolean;
+    nativeMcpServices?: true;
   };
   prepareGuestModelAdapter(
     binding: PersonVmBinding,

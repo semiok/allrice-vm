@@ -203,6 +203,7 @@ export type ProductionPersonVmHostSources = Readonly<{
     startup: Startup;
     account?: ProductionAccountModelOwner & {
       controlService: ProductionAccountControlService;
+      mcpControlService?: ProductionAccountControlService;
     };
     admission: Admission;
     providers: Providers;
@@ -1535,6 +1536,9 @@ export function createProductionPersonVmHost(input: {
             currentModel: accountControl.currentModel,
             runJournalOwners: accountControl.runJournalOwners,
             controlService: accountControl.service,
+            ...(accountControl.mcpService && {
+              mcpControlService: accountControl.mcpService,
+            }),
           },
         }),
         current,

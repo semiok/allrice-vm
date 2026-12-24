@@ -45,11 +45,11 @@ export function createMcpServicesOAuth(
     sql?: ReturnType<typeof mcpDatabase>;
     lifetime?: AbortSignal;
     fetchProvider?: typeof fetch;
-    configuration?: ReturnType<typeof configuration>;
+    configuration?: ReturnType<typeof mcpServicesConfiguration>;
   } = {},
 ) {
   const fetchProvider = options.fetchProvider ?? fetch;
-  const config = options.configuration ?? configuration();
+  const config = options.configuration ?? mcpServicesConfiguration();
   const lifetime = options.lifetime ?? new AbortController().signal;
   const feishu = createFeishuOAuth(fetchProvider);
   const hosted = createComposioOAuth(fetchProvider);
@@ -541,7 +541,7 @@ export function createMcpServicesOAuth(
   };
 }
 
-function configuration() {
+export function mcpServicesConfiguration() {
   return {
     callbackOrigin: process.env.ALLRICE_MCP_OAUTH_CALLBACK_ORIGIN,
     feishu: {

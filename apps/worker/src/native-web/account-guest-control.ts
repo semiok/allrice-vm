@@ -1,3 +1,9 @@
+import { registerAccountMcp } from './account-capabilities/mcp/registration.js';
+import {
+  accountMcpDispatchRecord,
+  accountMcpToolRecord,
+} from './account-capabilities/mcp/wire.js';
+import type { McpModelDispatch } from './account-capabilities/mcp/history.js';
 import { inspectNativeSession } from './native-session-observation.js';
 import { installModelDisclosureHistory } from './account-capabilities/model-disclosure.js';
 import { isTeamReturnVocationalToolName } from './account-delegation-wire.js';
@@ -237,6 +243,7 @@ type Configuration = {
     'provider' | 'model' | 'reasoningEffort'
   >;
   webSearchEnabled?: true;
+  mcpServices?: true;
   goalEnabled?: true;
   brandMedia?: AccountBrandMediaDescriptor;
 };
@@ -1142,6 +1149,26 @@ export async function apply(ctx: Context, config: Configuration) {
     await toolLeases.close();
     await ant.close();
     await preferences.close();
+  });
+  const mcp = registerAccountMcp({
+    enabled: config.mcpServices === true,
+    ctx,
+    config,
+    lifetime: closing.signal,
+    z,
+    async binding(agent, signal) {
+      const session = await readSession(agent.id, signal);
+      if (!session || session.revoked.aborted)
+        throw Error('MCP_FILE_PUBLICATION_DENIED');
+      assertNativeEmployeeAgent(ctx, agent, session.binding);
+      return session.binding;
+    },
+    recordDispatch(session, data: McpModelDispatch) {
+      appendPluginRecord(session, accountMcpDispatchRecord, data);
+    },
+    recordResult(session, data) {
+      appendPluginRecord(session, accountMcpToolRecord, data);
+    },
   });
   const modelDisclosure = installModelDisclosureHistory(ctx, z, {
     appendPluginRecord,
@@ -2544,7 +2571,36 @@ export async function apply(ctx: Context, config: Configuration) {
     readModelDisclosure: modelDisclosure.read,
     admitMemoryTools,
     admitScienceProxyTool,
-    prepareTeamModelRequest,
+    async prepareTeamModelRequest(
+      ...args: Parameters<NonNullable<typeof prepareTeamModelRequest>>
+    ) {
+      const [original, , , evidence] = args;
+      const active = evidence?.signal ?? original.signal ?? closing.signal;
+      const mcpProjection = await mcp.prepareModel(original, active);
+      const prepared = await prepareTeamModelRequest?.(...args);
+      if (!mcpProjection) return prepared;
+      const request = mcpProjection.project(prepared?.request ?? original);
+      return {
+        ...prepared,
+        request,
+        finalize(outgoing: GenerateOptions) {
+          const final = prepared?.finalize?.(outgoing);
+          const projected = mcpProjection.project(final?.request ?? outgoing);
+          return {
+            ...(final ?? prepared),
+            request: projected,
+            async assertCurrent(signal: AbortSignal) {
+              await final?.assertCurrent?.(signal);
+              await mcpProjection.assertCurrent(signal);
+            },
+            recordDispatch() {
+              final?.recordDispatch?.();
+              mcpProjection.record(projected);
+            },
+          };
+        },
+      };
+    },
     prepareSkillHistory(
       request: GenerateOptions,
       signal: AbortSignal,

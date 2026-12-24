@@ -13,6 +13,7 @@ const presetHosts = new Set([
   'mcp.linear.app',
   'api.githubcopilot.com',
   'github.com',
+  'open.feishu.cn',
 ]);
 
 export function validateMcpEndpoint(input: string) {
@@ -37,6 +38,7 @@ export function createPinnedMcpFetch(input: {
   signal: AbortSignal;
   assertAuthorized: () => Promise<void>;
   oauthNetwork?: boolean;
+  responseMaxBytes?: number;
 }): typeof fetch {
   const endpoint = new URL(input.endpoint);
   const validate = new URL(endpoint);
@@ -148,7 +150,7 @@ export function createPinnedMcpFetch(input: {
             start(controller) {
               response.on('data', (chunk: Buffer) => {
                 bytes += chunk.byteLength;
-                if (bytes > 1_048_576) {
+                if (bytes > (input.responseMaxBytes ?? 1_048_576)) {
                   response.destroy(new McpError('MCP_LIMIT'));
                   return;
                 }

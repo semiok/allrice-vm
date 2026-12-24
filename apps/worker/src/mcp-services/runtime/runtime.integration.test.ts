@@ -1,0 +1,627 @@
+import { createHmac, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  dEntryEmployeeAgentPresetId,
+  type DEntryAccountHostKey,
+} from '@allrice/contracts';
+import * as database from '@allrice/database';
+import * as databaseClient from '../../../../../packages/database/src/core/client.ts';
+import {
+  acknowledgeMcpRuntimeReceipt,
+  mcpServiceScope,
+  readMcpRuntimeDisclosure,
+  readMcpRuntimeReceipt,
+  setMcpServiceEmployees,
+  seal,
+} from '@allrice/database/mcp-services';
+import { createRunAuthorityFixture } from '../../../../../packages/database/src/run-authority.fixture.ts';
+import { createRuntimeFixtureDatabase } from '../../../../../packages/database/src/runtime.fixture.ts';
+import { deferred } from '../../d-entry/native-entry.fixture.js';
+import { createAccountHostReverseService } from '../../native-web/account-host/reverse-envelope.js';
+import type { Entry } from '../../native-web/account-host/state.js';
+import {
+  accountMcpCallHeader,
+  accountMcpPath,
+  accountMcpResultKey,
+  accountMcpScopeHeader,
+  encodeMcpHeader,
+  type AccountMcpCall,
+  type AccountMcpScope,
+} from '../../native-web/account-capabilities/mcp/wire.js';
+import {
+  encryptFeishuCredentials,
+  organizationFeishuSecretAAD,
+} from '../credentials.js';
+import { feishuRuntimeScopes } from '../providers/feishu-scopes.js';
+import { createAccountMcpGateway, decodeAccountMcpRequest } from './gateway.js';
+
+const configuration = {
+  callbackOrigin: undefined,
+  feishu: {
+    appId: undefined,
+    secret: undefined,
+    credentialsKey: '41'.repeat(32),
+  },
+  hosted: {
+    apiKey: 'fixture-composio-key',
+    entitySecret: 'fixture-entity-secret',
+    apps: {
+      notion: undefined,
+      github: undefined,
+      linear: undefined,
+      gmail: 'fixture-gmail-config',
+    },
+  },
+};
+const key = 'a'.repeat(64);
+const hold = () => AbortSignal.timeout(15_000);
+
+describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
+  'Account MCP Streamable HTTP with real PostgreSQL authority and receipts',
+  () => {
+    let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
+    beforeAll(async () => {
+      fixture = await createRuntimeFixtureDatabase({
+        ownDatabase: true,
+        ownSchemaOnly: true,
+      });
+      vi.spyOn(databaseClient, 'getDatabase').mockReturnValue(fixture.db);
+      const gate = database.createDEntryCutoverGateStore(fixture.db);
+      const opening = {
+        cutoverId: randomUUID(),
+        generation: '41',
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+      };
+      await gate.freeze(opening);
+      await gate.openOnce(opening, key, async () => key);
+    }, 90_000);
+    afterAll(async () => {
+      vi.restoreAllMocks();
+      if (fixture)
+        expect(await fixture.close()).toMatchObject({
+          isolatedDatabaseRemoved: true,
+          schemaRemoved: true,
+          databaseClosed: true,
+        });
+    }, 30_000);
+
+    async function setup(fetchProvider: typeof fetch) {
+      const { db } = fixture;
+      const f = await createRunAuthorityFixture(db, { configure: false });
+      const login = await database.createSession(f.user);
+      const context = await database.authenticateSession(login.token, {
+        organizationId: f.org,
+        workspaceId: f.workspace,
+      });
+      if (!context) throw Error('fixture login failed');
+      const person = mcpServiceScope(context);
+      const host: DEntryAccountHostKey = {
+        personId: f.user,
+        organizationId: f.org,
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+        generation: randomUUID(),
+      };
+      const jobId = 'fixture-' + host.generation;
+      const nativeSessionId = randomUUID();
+      const nativeWorkspaceId = randomUUID();
+      const taskId = randomUUID();
+      const claimId = randomUUID();
+      const messageId = randomUUID();
+      await db`delete from allrice_settings where scope_type='system' and key=${database.dEntryReleasePolicyKey}`;
+      await db`insert into allrice_settings (scope_type,key,value)
+        values ('system',${database.dEntryReleasePolicyKey},${db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: [{ organizationId: f.org, personId: f.user }],
+        })})`;
+      const employee = await database.createEmployeeInstance(context, {
+        expectedOwnerId: f.user,
+        workspaceId: f.workspace,
+        requestId: randomUUID(),
+        profile: { name: '执行员工' },
+      });
+      const other = await database.createEmployeeInstance(context, {
+        expectedOwnerId: f.user,
+        workspaceId: f.workspace,
+        requestId: randomUUID(),
+        profile: { name: '其他员工' },
+      });
+      const thread = await database.createChatSession(
+        context,
+        {
+          workspaceId: f.workspace,
+          employeeInstanceId: employee.id,
+          title: 'MCP fixture',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const preset = dEntryEmployeeAgentPresetId(
+        employee.id,
+        employee.revision,
+        employee.source.employeeVersionId,
+      );
+      const cwd = '/work/employees/' + employee.id;
+      await db`insert into person_virtual_machines
+        (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+        values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
+      await db`insert into allrice_d_entry_account_hosts
+        (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+        values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},1,${host.generation},'running',${jobId},clock_timestamp())`;
+      await db`insert into allrice_d_entry_employee_presets
+        (id,organization_id,workspace_id,person_id,employee_instance_id,employee_revision,employee_version_id,instructions)
+        values (${preset},${f.org},${f.workspace},${f.user},${employee.id},${employee.revision},${employee.source.employeeVersionId},'fixture')`;
+      await db`insert into allrice_d_entry_employee_root_claims
+        (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+        values (${thread.id},${randomUUID()},${host.vmId},${nativeWorkspaceId},${preset})`;
+      await db`insert into allrice_d_entry_employee_sessions
+        (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,native_workspace_id,cwd,preset_id)
+        values (${host.vmId},${nativeSessionId},${f.org},${f.workspace},${f.user},${employee.id},${thread.id},${nativeWorkspaceId},${cwd},${preset})`;
+      await db`insert into allrice_user_mcp_connections
+        (organization_id,workspace_id,person_id,app_key,provider,status,connection_generation,credential_revision,
+          external_account_label,oauth_app_id,oauth_app_revision,composio_connected_account_id)
+        values (${f.org},${f.workspace},${f.user},'gmail','composio','active',1,1,
+          'fixture mailbox','fixture-gmail-config',0,'ca_fixture_account')`;
+      await db`insert into allrice_d_entry_task_quotas(person_id,next_position) values (${f.user},1)`;
+      await db`insert into allrice_d_entry_task_queue
+        (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,thread_id,
+          vm_id,native_session_id,source,request_id,login_session_id,input,state,claim_id,claim_instance_id,claim_epoch,
+          claim_generation,native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation,
+          native_receipt_id,native_message_id,native_cursor)
+        values (${taskId},1,1,${f.user},${f.org},${f.workspace},${employee.id},${thread.id},
+          ${host.vmId},${nativeSessionId},'prompt',${taskId},${login.id},'{}','running',${claimId},${host.instanceId},
+          1,${host.generation},${claimId},'dispatch',${host.instanceId},1,${host.generation},${messageId},${messageId},5)`;
+      await db`insert into allrice_d_entry_account_execution_fences
+        (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
+        values (${f.user},${f.org},${taskId},${host.generation},${host.vmId},${nativeSessionId},'streaming',${messageId},5)`;
+      const stop = new AbortController();
+      const entry = { host, secret: key, stop, job: { jobId } } as Entry;
+      const gateway = createAccountMcpGateway({
+        db,
+        lifetime: stop.signal,
+        configuration,
+        fetchProvider,
+      });
+      const reverse = createAccountHostReverseService(
+        new Map([[f.user, entry]]),
+        {
+          async assertExact(_entry, active) {
+            await db.begin((tx) =>
+              database.assertDEntryAccountHostReader(tx, host, jobId, active),
+            );
+          },
+        },
+        gateway,
+        {
+          path: accountMcpPath,
+          timeoutMs: 45_000,
+          decode: decodeAccountMcpRequest,
+        },
+      );
+      const server = createServer(async (request, response) => {
+        try {
+          const admitted = await reverse.resolve(request, host, hold());
+          await admitted.assertCurrent(hold());
+          await admitted.dispatch(response, hold());
+        } catch {
+          response.writeHead(403).end();
+        }
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const url =
+        'http://127.0.0.1:' +
+        (server.address() as AddressInfo).port +
+        accountMcpPath;
+      const scope = { id: nativeSessionId, hostGeneration: host.generation };
+      const mount = { ...scope, mount: { appKey: 'gmail', generation: 1 } };
+      const proof = (
+        name: string,
+        callId: string,
+        app = 'gmail',
+      ): AccountMcpCall => ({
+        taskId,
+        claimId,
+        nativeSessionId,
+        assistantId: 'fixture-assistant',
+        assistantSequence: 8,
+        sequence: 10,
+        callId,
+        name: `mcp__${app}__${name}`,
+        depth: 0,
+      });
+      async function rpc(
+        method: string,
+        params: object = {},
+        call?: AccountMcpCall,
+        origin: AccountMcpScope = method === 'allrice/catalog' ? scope : mount,
+      ) {
+        const response = await fetch(url, {
+          method: 'POST',
+          signal: hold(),
+          headers: {
+            'content-type': 'application/json',
+            'x-allrice-account-control': key,
+            [accountMcpScopeHeader]: encodeMcpHeader(origin),
+            ...(call && { [accountMcpCallHeader]: encodeMcpHeader(call) }),
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 99, method, params }),
+        });
+        if (!response.ok) return { rejected: response.status };
+        return response.json();
+      }
+      return {
+        db,
+        context,
+        person,
+        employee,
+        other,
+        rpc,
+        proof,
+        mount,
+        invoke(name: string, callId: string, args: object) {
+          return rpc(
+            'tools/call',
+            { name, arguments: args },
+            proof(name, callId),
+          );
+        },
+        async close() {
+          stop.abort();
+          server.close();
+          server.closeAllConnections();
+          await once(server, 'close');
+        },
+      };
+    }
+
+    it('projects only the actual executing employee, rejects an unproved call and validates parameters before sending', async () => {
+      const provider = vi.fn<typeof fetch>();
+      const f = await setup(provider);
+      try {
+        const pins = {
+          employeeInstanceId: f.employee.id,
+          appKey: 'gmail',
+          generation: 1,
+        };
+        await expect(f.rpc('allrice/catalog')).resolves.toMatchObject({
+          result: { services: [pins] },
+        });
+        await expect(f.rpc('tools/list')).resolves.toMatchObject({
+          result: {
+            tools: expect.arrayContaining([
+              expect.objectContaining({ name: 'send_email' }),
+            ]),
+          },
+        });
+        await expect(
+          f.rpc('tools/call', { name: 'send_email' }),
+        ).resolves.toEqual({ rejected: 403 });
+        await expect(
+          f.rpc(
+            'tools/call',
+            { name: 'send_email' },
+            {
+              ...f.proof('send_email', 'wrong-claim'),
+              claimId: randomUUID(),
+            },
+          ),
+        ).resolves.toMatchObject({ error: { code: -32001 } });
+        await expect(
+          f.invoke('send_email', 'bad', {
+            to: 'bad-address',
+            subject: 'x',
+            body: 'test',
+          }),
+        ).resolves.toMatchObject({
+          result: {
+            isError: true,
+            content: [
+              expect.objectContaining({ text: expect.stringContaining('to') }),
+            ],
+          },
+        });
+        expect(provider).not.toHaveBeenCalled();
+
+        await setMcpServiceEmployees(
+          f.context,
+          'gmail',
+          {
+            enabled: false,
+            scope: 'selected',
+            employeeInstanceIds: [f.other.id],
+          },
+          null,
+          f.db,
+        );
+        await expect(f.rpc('allrice/catalog')).resolves.toMatchObject({
+          result: { services: [pins] },
+        });
+        await setMcpServiceEmployees(
+          f.context,
+          'gmail',
+          {
+            enabled: false,
+            scope: 'selected',
+            employeeInstanceIds: [f.employee.id],
+          },
+          null,
+          f.db,
+        );
+        await expect(f.rpc('allrice/catalog')).resolves.toMatchObject({
+          result: { services: [] },
+        });
+        await expect(
+          f.invoke('send_email', 'after-revoke', {
+            to: 'foo@example.test',
+            subject: 'x',
+            body: 'y',
+          }),
+        ).resolves.toMatchObject({ error: { code: -32001 } });
+        expect(provider).not.toHaveBeenCalled();
+        expect(
+          await f.db`select id from allrice_user_mcp_operation_receipts where person_id=${f.person.personId}`,
+        ).toHaveLength(0);
+      } finally {
+        await f.close();
+      }
+    }, 20_000);
+
+    it('commits a single receipt, blocks a concurrent duplicate and withholds a result after revocation', async () => {
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      const provider = vi.fn<typeof fetch>(async () => {
+        entered.resolve();
+        await release.promise;
+        return Response.json({
+          successful: true,
+          log_id: 'log_fixture',
+          data: { secretContent: 'not-for-revoked-employee' },
+        });
+      });
+      const f = await setup(provider);
+      let first: ReturnType<typeof f.invoke> | undefined;
+      try {
+        const args = {
+          to: 'foo@example.test',
+          subject: 'status',
+          body: 'fixed message',
+        };
+        first = f.invoke('send_email', 'same-native-call', args);
+        await Promise.race([
+          entered.promise,
+          first.then((result) => {
+            throw Error(JSON.stringify(result));
+          }),
+        ]);
+        const [target, options] = provider.mock.calls[0]!;
+        expect(target).toBe(
+          'https://backend.composio.dev/api/v3/tools/execute/GMAIL_SEND_EMAIL',
+        );
+        expect(JSON.parse(String(options?.body))).toMatchObject({
+          user_id:
+            'ar_' +
+            createHmac('sha256', configuration.hosted.entitySecret)
+              .update(
+                `${f.person.organizationId}:${f.person.workspaceId}:${f.person.personId}`,
+              )
+              .digest('hex'),
+          connected_account_id: 'ca_fixture_account',
+          version: '20261216_01',
+        });
+        const duplicate = await f.invoke(
+          'send_email',
+          'same-native-call',
+          args,
+        );
+        const receiptId =
+          duplicate.result?._meta?.[accountMcpResultKey]?.unknown;
+        expect(receiptId).toEqual(expect.any(String));
+        const early = await acknowledgeMcpRuntimeReceipt(
+          f.context,
+          'gmail',
+          receiptId,
+          f.db,
+        );
+        expect(early?.outcome).toBe('unknown');
+        await setMcpServiceEmployees(
+          f.context,
+          'gmail',
+          {
+            enabled: false,
+            scope: 'selected',
+            employeeInstanceIds: [f.employee.id],
+          },
+          null,
+          f.db,
+        );
+        release.resolve();
+        const returned = await first;
+        expect(returned).toMatchObject({ error: { code: -32001 } });
+        expect(JSON.stringify(returned)).not.toContain(
+          'not-for-revoked-employee',
+        );
+        expect(provider).toHaveBeenCalledOnce();
+        await expect(
+          readMcpRuntimeReceipt(f.context, 'gmail', receiptId, f.db),
+        ).resolves.toMatchObject({
+          outcome: 'succeeded',
+          provider_reference: 'log_fixture',
+        });
+        const history = await readMcpRuntimeDisclosure(f.db, f.person, [
+          { employeeInstanceId: f.employee.id, appKey: 'gmail', generation: 1 },
+        ]);
+        expect(history.size).toBe(0);
+      } finally {
+        release.resolve();
+        await Promise.allSettled([first]);
+        await f.close();
+      }
+    }, 20_000);
+
+    it('applies company Feishu authority to catalogue, dispatch and disclosure', async () => {
+      const received = deferred<void>();
+      const release = deferred<void>();
+      const provider = vi.fn<typeof fetch>(async () => {
+        received.resolve();
+        await release.promise;
+        return Response.json({
+          code: 0,
+          data: { content: 'fixture-private-doc-body' },
+        });
+      });
+      const f = await setup(provider);
+      let running: ReturnType<typeof f.rpc> | undefined;
+      try {
+        const app = { appId: 'cli_fixture_company', revision: 1 };
+        const encryption = Buffer.from(
+          configuration.feishu.credentialsKey,
+          'hex',
+        );
+        const company = seal(
+          'fixture-company-secret',
+          encryption,
+          organizationFeishuSecretAAD(
+            f.person.organizationId,
+            app.appId,
+            app.revision,
+          ),
+          true,
+        );
+        const credentials = encryptFeishuCredentials(
+          {
+            accessToken: 'fixture-feishu-token',
+            refreshToken: 'fixture-rotating-token',
+            accessExpiresAt: Date.now() + 60_000,
+            refreshExpiresAt: Date.now() + 120_000,
+            scope: feishuRuntimeScopes.join(' '),
+          },
+          encryption,
+          f.person,
+          { generation: 1, credentialRevision: 1, binding: app },
+        );
+        await f.db`insert into allrice_organization_oauth_apps
+          (organization_id,provider,enabled,app_id,revision,encrypted_app_secret)
+          values (${f.person.organizationId},'feishu',true,${app.appId},1,${f.db.json(company)})`;
+        await f.db`insert into allrice_user_mcp_connections
+          (organization_id,workspace_id,person_id,app_key,provider,status,connection_generation,credential_revision,
+            external_account_label,oauth_app_id,oauth_app_revision,encrypted_credentials)
+          values (${f.person.organizationId},${f.person.workspaceId},${f.person.personId},'feishu','feishu','active',
+            1,1,'fixture feishu user',${app.appId},1,${f.db.json(credentials)})`;
+        const pin = {
+          employeeInstanceId: f.employee.id,
+          appKey: 'feishu' as const,
+          generation: 1,
+          feishuAppId: app.appId,
+          feishuRevision: 1,
+        };
+        const catalogue = await f.rpc('allrice/catalog');
+        expect(catalogue.result.services).toEqual(
+          expect.arrayContaining([expect.objectContaining(pin)]),
+        );
+        expect(JSON.stringify(catalogue)).not.toContain('fixture-feishu-token');
+        expect(
+          (await readMcpRuntimeDisclosure(f.db, f.person, [pin])).size,
+        ).toBe(1);
+        const mount = {
+          ...f.mount,
+          mount: { appKey: 'feishu', generation: 1 },
+        } satisfies AccountMcpScope;
+        running = f.rpc(
+          'tools/call',
+          { name: 'read_document', arguments: { document_id: 'fixture_doc' } },
+          f.proof('read_document', 'read-after-company-gate', 'feishu'),
+          mount,
+        );
+        await Promise.race([
+          received.promise,
+          running.then((result) => {
+            throw Error(JSON.stringify(result));
+          }),
+        ]);
+        expect(provider.mock.calls[0]).toEqual([
+          'https://open.feishu.cn/open-apis/docx/v1/documents/fixture_doc/raw_content',
+          expect.objectContaining({
+            headers: { authorization: 'Bearer fixture-feishu-token' },
+            redirect: 'error',
+          }),
+        ]);
+        await f.db`update allrice_organization_oauth_apps set enabled=false
+          where organization_id=${f.person.organizationId} and provider='feishu'`;
+        release.resolve();
+        await expect(running).resolves.toMatchObject({
+          error: { code: -32001 },
+        });
+        expect(
+          (await readMcpRuntimeDisclosure(f.db, f.person, [pin])).size,
+        ).toBe(0);
+        expect(
+          (await f.rpc('allrice/catalog')).result.services.map(
+            (row: { appKey: string }) => row.appKey,
+          ),
+        ).toEqual(['gmail']);
+      } finally {
+        release.resolve();
+        await Promise.allSettled([running]);
+        await f.close();
+      }
+    }, 20_000);
+
+    it('retains an unknown after the supplier accepted the request transport and blocks later writes', async () => {
+      const provider = vi.fn<typeof fetch>(async () => {
+        throw Error('fixture downstream connection lost after sending');
+      });
+      const f = await setup(provider);
+      try {
+        const args = {
+          to: 'foo@example.test',
+          subject: 'status',
+          body: 'fixed message',
+        };
+        const returned = await f.invoke('send_email', 'initial', args);
+        const receiptId =
+          returned.result?._meta?.[accountMcpResultKey]?.unknown;
+        expect(receiptId).toEqual(expect.any(String));
+        expect(
+          (await readMcpRuntimeReceipt(f.context, 'gmail', null, f.db))?.id,
+        ).toBe(receiptId);
+        const repeat = await f.invoke('send_email', 'new-call', args);
+        expect(repeat.result?._meta?.[accountMcpResultKey]?.unknown).toBe(
+          receiptId,
+        );
+        expect(provider).toHaveBeenCalledOnce();
+        expect(
+          (await readMcpRuntimeReceipt(f.context, 'gmail', receiptId, f.db))
+            ?.outcome,
+        ).toBe('unknown');
+        const other = {
+          ...f.context,
+          actor: { type: 'user' as const, id: randomUUID() },
+        };
+        expect(
+          await readMcpRuntimeReceipt(other, 'gmail', receiptId, f.db),
+        ).toBeNull();
+        await f.db`update allrice_user_mcp_operation_receipts set created_at=clock_timestamp()-interval '61 seconds' where id=${receiptId}`;
+        expect(
+          (
+            await acknowledgeMcpRuntimeReceipt(
+              f.context,
+              'gmail',
+              receiptId,
+              f.db,
+            )
+          )?.outcome,
+        ).toBe('user_checked');
+        await f.invoke('send_email', 'initial', args);
+        expect(provider).toHaveBeenCalledOnce();
+      } finally {
+        await f.close();
+      }
+    }, 20_000);
+  },
+);

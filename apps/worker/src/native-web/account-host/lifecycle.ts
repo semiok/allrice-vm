@@ -611,6 +611,7 @@ export function createAccountHostLifecycle(
               },
               secret,
               ...(configuration.nativeGoalEnabled && { goalEnabled: true }),
+              ...(configuration.nativeMcpServices && { mcpServices: true }),
             },
           },
           host,

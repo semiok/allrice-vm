@@ -258,6 +258,9 @@ export function bindProductionAccountControl(
     id: service.id,
     path: service.path,
     method: service.method,
+    ...(service.methodNotAllowed && {
+      methodNotAllowed: service.methodNotAllowed,
+    }),
     timeoutMs: service.timeoutMs,
     admissionOwner: 'service',
     async resolve(request, binding, signal, assertNoCapability) {
@@ -397,6 +400,10 @@ export function createProductionPersonVmSources(
         const accountControl =
           service &&
           bindProductionAccountControl(service, host.current, egress);
+        const mcpService = host.account?.mcpControlService;
+        const mcpControl =
+          mcpService &&
+          bindProductionAccountControl(mcpService, host.current, egress);
         entry = host.account
           ? undefined
           : installProductionDEntrySource({
@@ -541,6 +548,7 @@ export function createProductionPersonVmSources(
             services: [
               ...(owned.references ?? []),
               ...(accountControl ? [accountControl] : []),
+              ...(mcpControl ? [mcpControl] : []),
             ],
             close: routing.close,
           },

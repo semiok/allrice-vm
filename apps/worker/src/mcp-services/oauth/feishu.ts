@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { McpServiceError } from '@allrice/database/mcp-services';
 import type { FeishuCredentials } from '../credentials.js';
 import type { OrganizationFeishuApp } from '../organization-feishu.js';
+import { feishuRuntimeScopes } from '../providers/feishu-scopes.js';
 import { jsonBody, providerJson, providerResponse } from './provider-http.js';
 
 const tokenEndpoint = 'https://open.feishu.cn/open-apis/authen/v2/oauth/token';
@@ -42,7 +43,7 @@ export function feishuAuthorizationUrl(
     client_id: app.appId,
     redirect_uri: callback,
     state,
-    scope: 'offline_access',
+    scope: feishuRuntimeScopes.join(' '),
     code_challenge: createHash('sha256').update(verifier).digest('base64url'),
     code_challenge_method: 'S256',
   }).toString();

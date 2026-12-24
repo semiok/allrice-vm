@@ -620,10 +620,17 @@ export function createEgressGateway(
                   throw new EgressError('UNAVAILABLE');
                 throw denied();
               }
-              const service = services.find(
-                (item) => req.url === item.path && req.method === item.method,
-              );
-              if (service) {
+              const service = services.find((item) => req.url === item.path);
+              if (service?.methodNotAllowed && req.method !== service.method) {
+                res
+                  .writeHead(405, {
+                    Allow: service.method,
+                    'cache-control': 'no-store',
+                  })
+                  .end();
+                return;
+              }
+              if (service && req.method === service.method) {
                 // Resolution can redeem a model call against the exact
                 // service signal. The response's close ends it even when
                 // dispatch returned before the HTTP write drained.

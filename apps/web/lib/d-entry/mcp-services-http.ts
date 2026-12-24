@@ -14,6 +14,8 @@ import {
 } from '@allrice/contracts/mcp-services';
 import { isPlatformAdmin, withQueuedDatabaseRead } from '@allrice/database';
 import {
+  acknowledgeMcpRuntimeReceipt,
+  readMcpRuntimeReceipt,
   McpServiceError,
   mcpServiceProblem,
   mcpServiceScope,
@@ -542,4 +544,63 @@ export async function getMcpOAuthCallback(request: Request, route: OAuthRoute) {
   } catch (error) {
     return popup('failed', notificationOrigin, mcpServiceProblem(error));
   }
+}
+
+type ReceiptRoute = { params: Promise<{ app: string; receiptId: string }> };
+
+export function getPendingMcpServiceReceipt(request: Request, route: AppRoute) {
+  return publishResource(request, async (publish) => {
+    const app = await parseApp(route);
+    const context = await authority(request);
+    await publish(context, (tx) => projectMcpReceipt(context, app, null, tx));
+  });
+}
+
+async function projectMcpReceipt(
+  context: Awaited<ReturnType<typeof authority>>,
+  app: McpServiceAppKey,
+  id: string | null,
+  tx: McpServiceReadTransaction,
+) {
+  const row = await readMcpRuntimeReceipt(context, app, id, tx);
+  return {
+    receipt: row && {
+      id: row.id,
+      tool: row.tool,
+      outcome: row.outcome,
+      providerReference: row.provider_reference,
+    },
+  };
+}
+
+function mcpServiceReceipt(
+  request: Request,
+  route: ReceiptRoute,
+  acknowledge: boolean,
+) {
+  return publishResource(request, async (publish) => {
+    const { app: key, receiptId } = await route.params;
+    const app = McpServiceAppKeySchema.parse(key);
+    const id = z.uuid().parse(receiptId);
+    if (acknowledge) {
+      writeOrigin(request);
+      z.strictObject({ checkedProvider: z.literal(true) }).parse(
+        await bodyJson(request),
+      );
+    }
+    const context = await authority(request);
+    if (acknowledge) await acknowledgeMcpRuntimeReceipt(context, app, id);
+    await publish(context, (tx) => projectMcpReceipt(context, app, id, tx));
+  });
+}
+
+export function getMcpServiceReceipt(request: Request, route: ReceiptRoute) {
+  return mcpServiceReceipt(request, route, false);
+}
+
+export function acknowledgeMcpServiceReceipt(
+  request: Request,
+  route: ReceiptRoute,
+) {
+  return mcpServiceReceipt(request, route, true);
 }

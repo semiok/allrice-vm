@@ -1,3 +1,13 @@
+import { mcpDispatchSchema } from './mcp/history.js';
+import {
+  accountMcpDispatchRecord,
+  accountMcpHistoryLimit,
+  accountMcpPinKey,
+  accountMcpToolRecord,
+  accountMcpWire,
+  isAccountMcpTool,
+  type AccountMcpResultRecord,
+} from './mcp/wire.js';
 import {
   historicalBrandReader,
   historicalBrandSkill,
@@ -175,6 +185,7 @@ function evidenceOf(proof: Proof): Evidence {
     firstBrand: proof.brandMedia,
     protectsTitle: Boolean(
       proof.returnFileProofIds?.length ||
+      proof.mcpHistory?.length ||
       proof.materialHistory?.some(
         (source) => source.kind === 'quote' && source.derived,
       ),
@@ -210,6 +221,10 @@ function readEvidence() {
     const fileIds = new Set<string>();
     const materials = new Map<string, ModelSourceHistoryProof>();
     const brandSources = new Map<string, ModelSourceHistoryProof>();
+    const mcpSources = new Map<
+      string,
+      NonNullable<Proof['mcpHistory']>[number]
+    >();
     let epoch: string | undefined;
     let brand: Proof['brandMedia'];
     let output: Proof | undefined;
@@ -272,6 +287,8 @@ function readEvidence() {
           }
           for (const pin of proof.materialHistory ?? [])
             add(materials, encode(pin), pin);
+          for (const pin of proof.mcpHistory ?? [])
+            add(mcpSources, accountMcpPinKey(pin), pin);
           for (const pin of brandMedia?.sources ?? []) {
             const key = brandMediaHistoryKey(pin);
             const previous = brandSources.get(key);
@@ -286,6 +303,7 @@ function readEvidence() {
             );
           }
           invalid =
+            mcpSources.size > accountMcpHistoryLimit ||
             materials.size > modelSourceHistoryLimit ||
             brandSources.size > modelSourceHistoryLimit;
         }
@@ -298,6 +316,7 @@ function readEvidence() {
           teamHistorySubjects: [...subjects],
           teamHistoryReturns: [...returns.values()],
           returnFileProofIds: [...fileIds],
+          ...(mcpSources.size && { mcpHistory: [...mcpSources.values()] }),
           ...(materials.size && { materialHistory: [...materials.values()] }),
           ...(brand && {
             brandMedia: {
@@ -409,6 +428,7 @@ function settlementOutputSequences(events: readonly SessionEvent[]) {
 }
 
 function historyIndex(
+  z: typeof Zod,
   recordedProof: ReturnType<typeof recordedProofSchema>,
   legacyFileDispatch: ReturnType<typeof legacyFileDispatchSchema>,
   returnFileReceipt: ReturnType<typeof returnFileReceiptSchema>,
@@ -452,6 +472,8 @@ function historyIndex(
   const byAttempt = new Map<string, AttemptEvidence>();
   const byStep = new Map<string, Evidence>();
   const calls = new Map<string, Extract<SessionEvent, { type: 'tool/call' }>>();
+  const mcpReceipts = new Map<number, AccountMcpResultRecord>();
+  const mcpWire = accountMcpWire(z);
   const fileReceipts = new Map<string, Zod.infer<typeof returnFileReceipt>>();
   const protectedResults = new Map<number, { id: string; callId: string }>();
   const todos: { seq: number; written?: true }[] = [];
@@ -891,6 +913,7 @@ function historyIndex(
         resultProof = undefined;
         attemptLogins = resultLogins = undefined;
         calls.clear();
+        mcpReceipts.clear();
         fileReceipts.clear();
         reminderCalls.clear();
         return;
@@ -908,11 +931,38 @@ function historyIndex(
       // separate from the lineage used to authorize their derived output.
       const eventType: string = event.type;
       if (
+        eventType === accountMcpDispatchRecord ||
+        eventType === accountMcpToolRecord ||
         eventType === modelDisclosureRecord ||
         eventType === accountHistoryRecord
       )
         internalProofSequences.add(event.seq);
       const record = readPluginRecord(event);
+      if (record?.type === accountMcpToolRecord) {
+        const receipt = mcpWire.record.safeParse(record.data).data;
+        const registered = receipt && calls.get(receipt.callId);
+        if (
+          receipt &&
+          registered?.seq === receipt.sequence &&
+          registered.data.name === receipt.name
+        )
+          mcpReceipts.set(receipt.sequence, receipt);
+        return;
+      }
+      if (record?.type === accountMcpDispatchRecord) {
+        const stamp = mcpDispatchSchema(z).safeParse(record.data);
+        if (stamp.success && stamp.data.pins.length) {
+          const { anchor, kind, pins } = stamp.data;
+          const evidence = evidenceOf({ mcpHistory: pins });
+          if (kind === 'assistant' && step?.seq === anchor) {
+            attemptProof = appendEvidence(attemptProof, evidence);
+            rememberStepProof();
+          } else if (kind === 'compaction' && compaction === anchor) {
+            compactionProof = appendEvidence(compactionProof, evidence);
+          }
+        }
+        return;
+      }
       if (record?.type === reminderDisclosureRecord) {
         const parsed = reminderDisclosure.safeParse(record.data);
         if (parsed.success) {
@@ -942,6 +992,7 @@ function historyIndex(
           proof.teamHistorySubjects?.length ||
           proof.teamHistoryReturns?.length ||
           proof.returnFileProofIds?.length ||
+          proof.mcpHistory?.length ||
           proof.materialHistory?.length ||
           proof.brandMedia ||
           proof.unconfirmed
@@ -1042,6 +1093,7 @@ function historyIndex(
             upstream.unconfirmed ||
             upstream.teamGrantEpoch ||
             upstream.returnFileProofIds?.length ||
+            upstream.mcpHistory?.length ||
             upstream.materialHistory?.length ||
             upstream.brandMedia
           )
@@ -1304,6 +1356,24 @@ function historyIndex(
                       ...(sources.length && { sources }),
                     },
                   })
+                : unconfirmed,
+            );
+          }
+          if (
+            currentCall &&
+            !message.isError &&
+            isAccountMcpTool(call.data.name) &&
+            !call.data.name.endsWith('__load_tools')
+          ) {
+            const receipt = mcpReceipts.get(call.seq);
+            const mcp =
+              receipt && event.sourceEventSeqs?.includes(call.seq)
+                ? receipt.pin
+                : undefined;
+            proof = appendEvidence(
+              proof,
+              mcp && call.data.name.startsWith(`mcp__${mcp.appKey}__`)
+                ? evidenceOf({ mcpHistory: [mcp] })
                 : unconfirmed,
             );
           }
@@ -1683,6 +1753,7 @@ export function installModelDisclosureHistory(
     cursor = events.length - 1,
   ) {
     const index = historyIndex(
+      z,
       recordedProof,
       legacyFileDispatch,
       returnFileReceipt,

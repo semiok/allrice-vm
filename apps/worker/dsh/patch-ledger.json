@@ -177,6 +177,13 @@
       "reason": "Official MCP SDK 2.2 owns connection/pagination. Its explicit injected fetch preserves AllRice current authorization, pinned egress and OAuth, with reconnect retries disabled. The exported DSH createMcpToolDefinition owns native tool output validation/materialization; frozen qualified names remain deterministic. No plugin fork or automatic write replay."
     },
     {
+      "id": "allrice-account-mcp-call-provenance-v1",
+      "upstreamVersion": "0.3.0-rc.4",
+      "kind": "protocol-extension",
+      "path": "apps/worker/src/native-web/account-capabilities/mcp/call-transport.ts",
+      "reason": "The Agent-scoped McpClientHost owns native on-demand registration, lookup, result parsing and disposal. Narrow platform fetch mediation carries the exact public tools/execute occurrence to the authenticated Account Host reverse gateway because rc.4 only accepts instance-scoped HTTP headers. The Worker owns SaaS authorization, outbound operation receipts and current disclosure."
+    },
+    {
       "id": "allrice-private-v4-payload-validation-v2",
       "issue": "MET-192",
       "upstreamVersion": "0.3.0-rc.4",

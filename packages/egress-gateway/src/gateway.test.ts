@@ -1,3 +1,4 @@
+import type { ManagedHostService } from './contract.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { admissionFixture } from './admission.fixture.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -478,6 +479,37 @@ describe('trusted VM HTTP egress (VM and identity owners are explicit fixtures)'
     ).rejects.toMatchObject({
       code: 'STALE_BINDING',
     });
+  });
+
+  it('answers the exact stateless MCP path with Allow POST after authenticating the VM', async () => {
+    const handle = vi.fn<NonNullable<ManagedHostService['handle']>>(
+      async (_request, response) => {
+        response.writeHead(202).end();
+      },
+    );
+    const f = await fixture({
+      services: [
+        {
+          id: 'account-control',
+          path: '/v1/account-mcp',
+          method: 'POST',
+          methodNotAllowed: true,
+          admissionOwner: 'service',
+          handle,
+        },
+      ],
+    });
+    for (const method of ['GET', 'DELETE']) {
+      const response = await f.read('/v1/account-mcp', { method });
+      expect(response.status).toBe(405);
+      expect(response.headers.get('allow')).toBe('POST');
+    }
+    expect(handle).not.toHaveBeenCalled();
+    expect((await f.read('/v1/account-mcp', { method: 'POST' })).status).toBe(
+      202,
+    );
+    expect(handle).toHaveBeenCalledOnce();
+    expect((await f.read('/v1/account-mcp?extra=true')).status).not.toBe(405);
   });
 
   it('expires a managed request while it is still resolving authorization', async () => {

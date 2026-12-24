@@ -14,6 +14,7 @@ import {
   mcpOAuthStateHash,
   mcpServiceScope,
   readMcpConnection,
+  readMcpRuntimeConnections,
   readMcpServiceDirectory,
   readMcpServiceDirectoryForPublication,
   readMcpOAuthPublication,
@@ -384,7 +385,16 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     it('claims once across Worker instances, binds the original login, and preserves the live connection until publication', async () => {
       const link = await feishuLink();
       const state = link.searchParams.get('state')!;
-      expect(link.searchParams.get('scope')).toBe('offline_access');
+      expect(link.searchParams.get('scope')?.split(' ')).toEqual([
+        'offline_access',
+        'wiki:wiki:readonly',
+        'docx:document',
+        'drive:drive:readonly',
+        'bitable:app',
+        'im:message',
+        'im:message.send_as_user',
+        'calendar:calendar',
+      ]);
       const [attempt] = await db`select * from allrice_user_mcp_oauth_attempts
         where state_hash=${mcpOAuthStateHash(state)} and login_session_id=${user.sessionId}`;
       expect(attempt?.state_hash).toBe(mcpOAuthStateHash(state));
@@ -1286,6 +1296,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const ids: string[] = [];
       const counts = [];
       let matrixStatement: (typeof statements)[number] | undefined;
+      let runtimeStatement: (typeof statements)[number] | undefined;
       try {
         for (const size of [0, 1, 8, 50]) {
           for (let index = ids.length; index < size; index++)
@@ -1294,6 +1305,28 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             readMcpServiceDirectory(user, monitored),
           );
           const directoryQuery = statements[0]?.sql;
+          const runtime = await measured(() =>
+            readMcpRuntimeConnections(
+              monitored,
+              {
+                ...mcpServiceScope(user),
+                employeeInstanceId: ids[0] ?? randomUUID(),
+              },
+              ['feishu', 'notion', 'github', 'linear', 'gmail'],
+            ),
+          );
+          expect(runtime.sql).toBe(1);
+          expect(
+            runtime.result.some(
+              ({ connection }) => connection.app_key === 'feishu',
+            ),
+          ).toBe(size > 0);
+          if (size === 50) runtimeStatement = statements[0];
+          console.info('[mcp-services] runtime catalogue query budget', {
+            employees: size,
+            sql: runtime.sql,
+            elapsedMs: runtime.elapsedMs,
+          });
           const read = await measured(() =>
             readMcpServiceEmployees(user, 'feishu', binding, monitored),
           );
@@ -1460,6 +1493,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         );
         await db`analyze allrice_employee_instances`;
         await db`analyze allrice_employee_assignments`;
+        const runtimePlan = await monitored.unsafe<{ 'QUERY PLAN': string }[]>(
+          'explain (analyze, buffers) ' + runtimeStatement!.sql,
+          runtimeStatement!.parameters,
+        );
+        console.info(
+          '[mcp-services] runtime catalogue, same analysed employee and exclusion sample',
+          runtimePlan,
+        );
         const productionMatrix = matrixStatement!;
         const matrixPlan = await monitored.unsafe<{ 'QUERY PLAN': string }[]>(
           'explain (analyze, buffers) ' + productionMatrix.sql,

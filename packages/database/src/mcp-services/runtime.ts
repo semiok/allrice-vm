@@ -1,0 +1,305 @@
+import type { RequestContext } from '@allrice/contracts';
+import type { McpServiceAppKey } from '@allrice/contracts/mcp-services';
+import type postgres from 'postgres';
+import { activeAssignmentPredicate } from '../employees/employee-instance-policy.ts';
+import {
+  appFilter,
+  liveMcpServiceSubject,
+  mcpDatabase,
+  McpServiceError,
+  mcpServiceScope,
+  subjectFilter,
+  withMcpServiceWrite,
+  type McpServiceAppScope,
+  type McpServiceScope,
+  type Envelope,
+} from './common.ts';
+import {
+  bplabsFeishuOrganizationId,
+  type OrganizationFeishuSettings,
+} from './organization-apps.ts';
+import type { McpConnectionRow } from './connections.ts';
+
+type Sql = postgres.Sql | postgres.TransactionSql;
+export type McpRuntimePrincipal = McpServiceScope & {
+  employeeInstanceId: string;
+};
+type RuntimeRow = McpConnectionRow & {
+  slug: string;
+  feishu_enabled: boolean | null;
+  feishu_app_id: string | null;
+  feishu_revision: number | null;
+  feishu_secret: Envelope | null;
+};
+
+function ownedEmployee(sql: Sql, scope: McpServiceScope, employees: string[]) {
+  return sql`from allrice_employee_instances i
+    join allrice_employee_assignments a on a.id=i.assignment_id
+    join allrice_employees e on e.id=a.employee_id
+    where i.id=any(${employees}::uuid[]) and i.organization_id=${scope.organizationId}
+      and i.workspace_id=${scope.workspaceId} and i.owner_id=${scope.personId}
+      and i.archived_at is null and ${activeAssignmentPredicate(sql)}`;
+}
+
+function excluded(sql: Sql, company: McpServiceScope) {
+  return sql`not exists (
+    select 1 from allrice_user_mcp_employee_exclusions x
+    where x.organization_id=${company.organizationId} and x.workspace_id=${company.workspaceId}
+      and x.person_id=${company.personId} and x.employee_instance_id=i.id and x.app_key=c.app_key)`;
+}
+
+/** One snapshot reads the actual employee, personal connection, app and opt-out.
+ * Only the Worker calls this credential-bearing reader. */
+export async function readMcpRuntimeConnections(
+  sql: Sql,
+  scope: McpRuntimePrincipal,
+  apps: readonly McpServiceAppKey[],
+) {
+  const rows = await sql<RuntimeRow[]>`
+    select c.*, c.refresh_lease_until > clock_timestamp() as refresh_lease_live,
+      o.slug, f.enabled as feishu_enabled, f.app_id as feishu_app_id,
+      f.revision as feishu_revision, f.encrypted_app_secret as feishu_secret
+    from allrice_user_mcp_connections c
+    join allrice_organizations o on o.id=c.organization_id and o.archived_at is null
+    left join allrice_organization_oauth_apps f on f.organization_id=c.organization_id
+      and f.provider='feishu' and c.app_key='feishu'
+    where c.organization_id=${scope.organizationId} and c.workspace_id=${scope.workspaceId}
+      and c.person_id=${scope.personId} and c.status='active' and c.app_key=any(${[...apps]}::text[])
+      and ${liveMcpServiceSubject(sql, scope)}
+      and exists (select 1 ${ownedEmployee(sql, scope, [scope.employeeInstanceId])}
+        and ${excluded(sql, scope)})
+    order by c.app_key`;
+  return rows.map((row) => ({
+    connection: row,
+    settings: {
+      organizationId: scope.organizationId,
+      slug: row.slug,
+      app:
+        row.feishu_revision === null
+          ? null
+          : {
+              enabled: row.feishu_enabled === true,
+              app_id: row.feishu_app_id,
+              revision: row.feishu_revision,
+              encrypted_app_secret: row.feishu_secret,
+            },
+    } satisfies OrganizationFeishuSettings,
+  }));
+}
+
+/**
+ * Identity and any task fences belong to the caller. PR1 writes acquire
+ * assignments before instances, then company app and the connection. Its
+ * exclusion writers hold the same connection lock, including absent opt-outs.
+ */
+export async function lockMcpRuntimeConnections(
+  tx: postgres.TransactionSql,
+  scope: McpServiceScope,
+  employeeIds: string[],
+  apps: readonly McpServiceAppKey[],
+  write = false,
+) {
+  await tx`select id from allrice_employee_assignments
+    where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+      and user_id=${scope.personId} and id in (
+        select assignment_id from allrice_employee_instances
+        where id=any(${employeeIds}::uuid[]) and organization_id=${scope.organizationId}
+          and workspace_id=${scope.workspaceId} and owner_id=${scope.personId}
+      ) order by id for share`;
+  await tx`select i.id ${ownedEmployee(tx, scope, employeeIds)} order by i.id for share of i`;
+  if (apps.includes('feishu'))
+    await tx`select provider from allrice_organization_oauth_apps
+      where organization_id=${scope.organizationId} and provider='feishu' for share`;
+  await tx`select app_key from allrice_user_mcp_connections
+    where ${subjectFilter(tx, scope)} and app_key=any(${[...apps]}::text[])
+    order by app_key ${write ? tx`for no key update` : tx`for share`}`;
+}
+
+export type McpReceiptIdentity = {
+  id: string;
+  employeeInstanceId: string;
+  nativeSessionId: string;
+  taskId: string;
+  tool: string;
+  generation: number;
+  argumentsDigest: string;
+};
+export type McpOperationOutcome =
+  'unknown' | 'succeeded' | 'rejected' | 'user_checked';
+type McpOperationReceipt = {
+  id: string;
+  tool: string;
+  outcome: McpOperationOutcome;
+  provider_reference: string | null;
+};
+type OperationRow = McpOperationReceipt & {
+  employee_instance_id: string;
+  native_session_id: string;
+  task_id: string;
+  connection_generation: number;
+  arguments_digest: string;
+};
+
+/** The connection row is already locked. The unique index also protects the
+ * unresolved slot against different calls on the same provider account. */
+export async function claimMcpRuntimeOperation(
+  tx: postgres.TransactionSql,
+  scope: McpServiceAppScope,
+  call: McpReceiptIdentity,
+) {
+  const [inserted] = await tx<{ id: string }[]>`
+    insert into allrice_user_mcp_operation_receipts
+      (id, organization_id, workspace_id, person_id, app_key, employee_instance_id,
+        native_session_id, task_id, tool, connection_generation, arguments_digest, outcome)
+    values (${call.id}, ${scope.organizationId}, ${scope.workspaceId}, ${scope.personId},
+      ${scope.appKey}, ${call.employeeInstanceId}, ${call.nativeSessionId}, ${call.taskId},
+      ${call.tool}, ${call.generation}, ${call.argumentsDigest}, 'unknown')
+    on conflict do nothing returning id`;
+  if (inserted) return { claimed: true as const, id: inserted.id };
+
+  const [prior] = await tx<OperationRow[]>`
+    select * from allrice_user_mcp_operation_receipts
+    where ${appFilter(tx, scope)} and id=${call.id}`;
+  if (prior) {
+    if (
+      prior.employee_instance_id !== call.employeeInstanceId ||
+      prior.native_session_id !== call.nativeSessionId ||
+      prior.task_id !== call.taskId ||
+      prior.tool !== call.tool ||
+      prior.connection_generation !== call.generation ||
+      prior.arguments_digest !== call.argumentsDigest
+    )
+      throw new McpServiceError('MCP_CONNECTION_CHANGED');
+    return { claimed: false as const, receipt: prior };
+  }
+  const [pending] = await tx<McpOperationReceipt[]>`
+    select id, tool, outcome, provider_reference from allrice_user_mcp_operation_receipts
+    where ${appFilter(tx, scope)} and outcome='unknown'`;
+  if (!pending) throw new McpServiceError('MCP_CONNECTION_CHANGED');
+  return { claimed: false as const, receipt: pending };
+}
+
+export async function settleMcpRuntimeOperation(
+  sql: postgres.Sql,
+  scope: McpServiceAppScope,
+  id: string,
+  outcome: 'succeeded' | 'rejected',
+  reference: string | null,
+) {
+  let settlementError: unknown;
+  try {
+    const [changed] = await sql<{ id: string }[]>`
+      update allrice_user_mcp_operation_receipts set outcome=${outcome},
+        provider_reference=${reference}, settled_at=clock_timestamp()
+      where ${appFilter(sql, scope)} and id=${id} and outcome='unknown'
+      returning id`;
+    if (changed) return;
+  } catch (error) {
+    settlementError = error;
+  }
+  // Confirm a write's exact receipt before interpreting a lost commit reply.
+
+  const [committed] = await sql<{ id: string }[]>`
+    select id from allrice_user_mcp_operation_receipts
+    where ${appFilter(sql, scope)} and id=${id} and outcome=${outcome}
+      and provider_reference is not distinct from ${reference}`;
+  if (!committed)
+    throw settlementError ?? new McpServiceError('MCP_TEMPORARILY_UNAVAILABLE');
+}
+
+export async function readMcpRuntimeReceipt(
+  context: RequestContext,
+  appKey: McpServiceAppKey,
+  id: string | null,
+  sql: Sql = mcpDatabase(),
+) {
+  const scope = { ...mcpServiceScope(context), appKey };
+  const [row] = await sql<McpOperationReceipt[]>`
+    select id, tool, outcome, provider_reference from allrice_user_mcp_operation_receipts
+    where ${appFilter(sql, scope)}
+      and ${id === null ? sql`outcome='unknown'` : sql`id=${id}`}
+      and ${liveMcpServiceSubject(sql, scope)}`;
+  return row ?? null;
+}
+
+/** The caller is the original authenticated person, recording a check made
+ * in the provider after an uncertain write. This never dispatches a tool. */
+export function acknowledgeMcpRuntimeReceipt(
+  context: RequestContext,
+  appKey: McpServiceAppKey,
+  id: string,
+  sql = mcpDatabase(),
+) {
+  return withMcpServiceWrite(context, sql, async (tx, subject) => {
+    const scope = { ...subject, appKey };
+    await tx`select app_key from allrice_user_mcp_connections
+      where ${appFilter(tx, scope)} for no key update`;
+    await tx`update allrice_user_mcp_operation_receipts set
+      outcome='user_checked', settled_at=clock_timestamp()
+      where ${appFilter(tx, scope)} and id=${id} and outcome='unknown'
+        and created_at < clock_timestamp() - interval '60 seconds'`;
+    return readMcpRuntimeReceipt(context, appKey, id, tx);
+  });
+}
+
+export type McpDisclosurePin = {
+  employeeInstanceId: string;
+  appKey: McpServiceAppKey;
+  generation: number;
+  feishuAppId?: string;
+  feishuRevision?: number;
+};
+
+export function mcpDisclosureKey(pin: McpDisclosurePin) {
+  return JSON.stringify([
+    pin.employeeInstanceId,
+    pin.appKey,
+    pin.generation,
+    pin.feishuAppId ?? null,
+    pin.feishuRevision ?? null,
+  ]);
+}
+
+/** Model and Web publication consume non-secret provenance in a single batch.
+ * The Web process rechecks database app bindings without decrypting secrets. */
+export async function readMcpRuntimeDisclosure(
+  sql: Sql,
+  scope: McpServiceScope,
+  pins: readonly McpDisclosurePin[],
+) {
+  const allowed = new Set<string>();
+  if (!pins.length) return allowed;
+  const employees = [...new Set(pins.map((pin) => pin.employeeInstanceId))];
+  const sources = pins.map((pin, ordinal) => ({
+    ordinal,
+    employee: pin.employeeInstanceId,
+    app: pin.appKey,
+    generation: pin.generation,
+    app_id: pin.feishuAppId ?? null,
+    revision: pin.feishuRevision ?? null,
+  }));
+  const approved = await sql<{ ordinal: number }[]>`
+    with sources as (
+      select * from jsonb_to_recordset(${sql.json(sources)}) as
+        p(ordinal integer, employee uuid, app text, generation integer, app_id text, revision integer)
+    )
+    select p.ordinal from sources p
+    join allrice_user_mcp_connections c on c.organization_id=${scope.organizationId}
+      and c.workspace_id=${scope.workspaceId} and c.person_id=${scope.personId}
+      and c.app_key=p.app and c.connection_generation=p.generation and c.status='active'
+    join allrice_organizations o on o.id=c.organization_id and o.archived_at is null
+    left join allrice_organization_oauth_apps f on f.organization_id=o.id and f.provider='feishu'
+    where ${liveMcpServiceSubject(sql, scope)}
+      and exists (select 1 ${ownedEmployee(sql, scope, employees)}
+        and i.id=p.employee and ${excluded(sql, scope)})
+      and (p.app<>'feishu' or (
+        c.oauth_app_id=p.app_id and c.oauth_app_revision=p.revision
+        and (not c.refresh_unconfirmed or c.refresh_lease_until>clock_timestamp())
+        and case when f.provider is null then p.revision=0
+          and o.id=${bplabsFeishuOrganizationId} and o.slug='bplabs'
+        else f.enabled and f.encrypted_app_secret is not null and f.app_id=p.app_id
+          and f.revision=p.revision end))`;
+  for (const { ordinal } of approved)
+    allowed.add(mcpDisclosureKey(pins[ordinal]!));
+  return allowed;
+}
