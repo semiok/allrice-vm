@@ -2836,6 +2836,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     report?: () => Promise<void>,
     pool?: typeof isolated.db,
     options: {
+      beforePeerWrite?(signal: AbortSignal): Promise<void>;
       beforePayload?(signal: AbortSignal): Promise<void>;
       beforeTerminal?(signal: AbortSignal): Promise<void>;
       messages?: GenerateOptions['messages'];
@@ -2931,6 +2932,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ) => {
         expect(database.getDatabase()).toBe(pool);
         expect(transaction).toBeUndefined();
+        await options.beforePeerWrite?.(active);
         await withAccountModelDispatchTransaction(
           true,
           active,
@@ -3242,22 +3244,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const operations: Promise<unknown>[] = [];
       const startup = new AbortController();
       const active = AbortSignal.any([caller, startup.signal]);
-      let completed: Promise<unknown> | undefined;
+      const ready = deferred();
+      const release = deferred();
+      let arrived = 0;
+      const beforePeerWrite = (checking: AbortSignal) => {
+        if (++arrived === 2) ready.resolve();
+        return waitForPromptFact(release.promise, checking);
+      };
       try {
         const siblingGateway = await openModelInboxGateway(
           sibling,
           undefined,
           pool,
+          { beforePeerWrite },
         );
         peers.push(siblingGateway);
         const otherGateway = await openModelInboxGateway(
           other,
           undefined,
           pool,
+          { beforePeerWrite },
         );
         peers.push(otherGateway);
-        // Reference issuance and server startup are fixture preparation.
-        // Sending through the real shared-pool writer starts inside the barrier.
+        // Arm both transports through pre-connect observation before starting
+        // the contention window. Each peer still borrows its business
+        // connection and commits the real provider write inside that window.
         active.throwIfAborted();
         const preparation = peers.map((peer) => peer.prepare(active));
         operations.push(...preparation);
@@ -3265,21 +3276,37 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           Promise.all(preparation),
           AbortSignal.any([active, AbortSignal.timeout(8_000)]),
         );
-        for (const peer of peers) expect(peer.body).toHaveLength(0);
-        await scenario(async (active) => {
-          const writes = peers.map((peer) => peer.collect(false, active));
-          operations.push(...writes);
-          completed = Promise.all(writes);
+        const writes = peers.map((peer) => peer.collect(false, active));
+        operations.push(...writes);
+        const completed = Promise.all(writes);
+        const premature = completed.then(() => {
+          throw Error(
+            'The peer writes finished before the barrier was released',
+          );
+        });
+        await waitForPromptFact(
+          Promise.race([ready.promise, premature]),
+          AbortSignal.any([active, AbortSignal.timeout(8_000)]),
+        );
+        for (const peer of peers) {
+          expect(peer.body).toHaveLength(0);
+          expect(peer.writerBackends.size).toBe(0);
+        }
+        await scenario(async (checking) => {
+          checking.throwIfAborted();
+          release.resolve();
           // Wait for the provider body and the committed PostgreSQL write
           // inside the barrier. Join the full streams after the Guest resumes.
           const firstWrites = Promise.all(peers.map((peer) => peer.firstWrite));
-          await Promise.race([firstWrites, completed.then(() => firstWrites)]);
+          await waitForPromptFact(
+            Promise.race([firstWrites, completed.then(() => firstWrites)]),
+            checking,
+          );
           for (const peer of peers) {
             expect(peer.body.length).toBeGreaterThan(0);
             expect(peer.writerBackends.size).toBe(1);
           }
         });
-        if (!completed) throw Error('The peer streams did not start');
         await completed;
       } finally {
         startup.abort();

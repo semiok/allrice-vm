@@ -2910,9 +2910,16 @@ export function bindEmployeeAccountWorkbench(
               row.sessionIds.some((id) => id === nativeSessionId),
           );
           if (member) markAccountRootTiming(root.signal, 'workspaceMemberSeen');
-          // The native startup restore waits for both catalogs. Join its
-          // binding before a failed follow can leave it to reopen history.
-          if (!member || (root === startupRoot && workspaces.phase !== 'ready'))
+          // Startup still joins the native restore after both catalogs.
+          // A warm selection receipt can start the guarded history follow
+          // as soon as the native session exists. Mount still needs membership.
+          if (
+            root === startupRoot
+              ? !member || workspaces.phase !== 'ready'
+              : !member &&
+                (!preparingNew ||
+                  port.isHostSelectionCurrent?.(root.target) !== true)
+          )
             return 'pending';
           const id = native.sessions.list
             .getSnapshot()

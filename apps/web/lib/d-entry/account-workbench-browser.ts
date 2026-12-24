@@ -19,6 +19,7 @@ import {
   accountPreparationResult,
   accountStartupSelectionSchema,
   accountStartupTarget,
+  loginLandingSessionParam,
   type AccountStartupSelection,
   DEntryPageUnarySchema,
   DEntryPromptRequestIdSchema,
@@ -1232,6 +1233,16 @@ export function createAccountWorkbenchBrowser(
   assets: ReleasedAssets,
   sidebarBrowserEnabled = false,
 ) {
+  const historyState = typeof history !== 'undefined' ? history.state : null;
+  if (
+    historyState &&
+    typeof historyState === 'object' &&
+    loginLandingSessionParam in historyState
+  ) {
+    const next = { ...historyState };
+    delete next[loginLandingSessionParam];
+    history.replaceState(next, '');
+  }
   const owner = new AbortController();
   const { signal } = owner;
   const draftStorage = captureAccountDraftStorage();

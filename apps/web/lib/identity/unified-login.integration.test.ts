@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { accountEntrySessionHeader } from '@allrice/contracts';
 import {
   afterAll,
   beforeAll,
@@ -27,6 +28,7 @@ import {
   PATCH as updateTechnicalIssue,
 } from '../../app/api/v1/admin/technical-assistant/issues/[id]/route';
 import { POST as logout } from '../../app/api/v1/auth/logout/route';
+import { GET as session } from '../../app/api/v1/auth/session/route';
 import { POST as password } from '../../app/api/v1/auth/password/route';
 import { getRequestContext } from './session';
 import { resolvePortal } from '../portal/config';
@@ -478,6 +480,9 @@ integration('shared portal HTTP identity with real PostgreSQL', () => {
     ).toBe(200);
     const contextRequest = request('/api/v1/auth/session');
     const { sessionId } = (await getRequestContext(contextRequest))!;
+    expect(
+      (await session(contextRequest)).headers.has(accountEntrySessionHeader),
+    ).toBe(false);
     await fixture.db`
       update allrice_memberships set active = false
       where user_id = ${a.user.id} and organization_id = ${a.organizationId}
@@ -486,6 +491,9 @@ integration('shared portal HTTP identity with real PostgreSQL', () => {
       code: 'tenant_context_invalid',
       loginSessionId: sessionId,
     });
+    const withdrawn = await session(contextRequest);
+    expect(withdrawn.status).toBe(403);
+    expect(withdrawn.headers.get(accountEntrySessionHeader)).toBe(sessionId);
     const logoutRequest = (expected: string) => {
       const base = request('/api/v1/auth/logout');
       const headers = new Headers(base.headers);
@@ -501,5 +509,8 @@ integration('shared portal HTTP identity with real PostgreSQL', () => {
     );
     expect(jar.get('allrice_session')).toBe(originalCookie);
     expect(await getRequestContext(contextRequest)).toBeNull();
+    const revoked = await session(contextRequest);
+    expect(revoked.status).toBe(401);
+    expect(revoked.headers.has(accountEntrySessionHeader)).toBe(false);
   });
 });

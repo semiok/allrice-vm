@@ -21,10 +21,7 @@ import {
 } from '@allrice/contracts';
 import { finishAccountDraftCleanup } from '../../../../../packages/dsh-web-composition/src/employee-draft-cleanup';
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
-import {
-  clearLoginDraftHandoffs,
-  clearLoginOnLogout,
-} from '../../../lib/d-entry/account-draft-handoff';
+import { clearLoginDraftHandoffs } from '../../../lib/d-entry/account-draft-handoff';
 import {
   authEpochRetiresDocument,
   broadcastAuthEpoch,
@@ -219,47 +216,41 @@ function useEntryLogout(
       setFailed(false);
       try {
         let sessionId = knownSessionId;
-        let tenantDenied = false;
         if (!sessionId) {
           const current = await fetch('/api/v1/auth/session', {
             credentials: 'same-origin',
             cache: 'no-store',
             signal,
           });
-          tenantDenied = current.status === 403;
-          if (!tenantDenied && current.status !== 401) {
+          if (current.status === 403) {
+            sessionId = UuidSchema.parse(
+              current.headers.get(accountEntrySessionHeader),
+            );
+          } else if (current.status !== 401) {
             if (!current.ok) throw Error('Login check failed');
             sessionId = UuidSchema.parse(
               (await current.json()).context?.sessionId,
             );
           }
         }
-        if (sessionId || tenantDenied) {
+        if (sessionId) {
           const response = await fetch('/api/v1/auth/logout', {
             method: 'POST',
             credentials: 'same-origin',
             redirect: 'error',
-            ...(sessionId && {
-              headers: { 'x-allrice-expected-session-id': sessionId },
-            }),
+            headers: { 'x-allrice-expected-session-id': sessionId },
             signal,
           });
           signal.throwIfAborted();
           if (response.status !== 204 && response.status !== 401)
             throw Error('Logout failed');
           const boundSessionId = sessionId;
-          if (boundSessionId) {
-            await finishAccountDraftCleanup(() =>
-              clearLoginDraftHandoffs(boundSessionId),
-            );
-            signal.throwIfAborted();
-            if (response.status === 204)
-              broadcastAuthEpoch('logout', entryAuthSourceId, boundSessionId);
-          } else {
-            await finishAccountDraftCleanup(() =>
-              clearLoginOnLogout(response, entryAuthSourceId),
-            );
-          }
+          await finishAccountDraftCleanup(() =>
+            clearLoginDraftHandoffs(boundSessionId),
+          );
+          signal.throwIfAborted();
+          if (response.status === 204)
+            broadcastAuthEpoch('logout', entryAuthSourceId, boundSessionId);
         }
         signal.throwIfAborted();
         window.location.replace(

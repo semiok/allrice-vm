@@ -975,6 +975,7 @@ export function createProductionAccountCarrier(
           // A delayed page must not resurrect roots after a refresh/select.
           if (revision !== publishedRevision || cursor !== publishedCursor)
             return;
+          selectedDirectory = undefined;
           publicationVersion++;
           for (const root of roots)
             publishedRoots.set(root.nativeSessionId, root);
@@ -983,6 +984,8 @@ export function createProductionAccountCarrier(
           return;
         }
         if (revision <= publishedRevision) return;
+        if (selectedDirectory && revision > selectedDirectory.revision)
+          selectedDirectory = undefined;
         publicationVersion++;
         publishedRevision = revision;
         publishedCursor = nextCursor;
@@ -3362,6 +3365,7 @@ export function createProductionAccountCarrier(
                         ],
                       });
                       let refresh = Promise.resolve();
+                      let catalogRefresh = Promise.resolve();
                       let childActivity = Promise.resolve();
                       const refreshFailed = async (error: unknown) => {
                         if (active.aborted) return;
@@ -3535,6 +3539,9 @@ export function createProductionAccountCarrier(
                         ReturnType<typeof selectionCatalog> | undefined;
                       let latestWorkspaceUpdate:
                         Record<string, JsonValue> | undefined;
+                      let acceptWorkspace:
+                        | ((update: Record<string, JsonValue>) => void)
+                        | undefined;
                       let latestSessionAdded:
                         Record<string, JsonValue> | undefined;
                       const advertisedAccess = new Set<string>();
@@ -3662,37 +3669,70 @@ export function createProductionAccountCarrier(
                             };
                           };
                           const readWorkspaceBaseline = async () => {
-                            const update = latestWorkspaceUpdate;
-                            if (catalog.admitted && update) {
+                            const matches = (
+                              update: Record<string, JsonValue>,
+                            ) => {
                               const workspace = jsonObject.parse(
                                 update.workspace,
                               );
-                              if (
+                              return (
                                 workspace.workspaceId ===
                                   expected.nativeWorkspaceId &&
                                 ids
                                   .parse(workspace.sessionIds)
                                   .includes(expected.nativeSessionId)
-                              )
-                                return { value: update, update };
-                            }
-                            const frames = scope.streamPage(
-                              {
-                                kind: 'page',
-                                scopeId,
-                                endpoint: 'workspace/follow',
-                                args: {},
-                              },
-                              focused,
-                            );
-                            for await (const frame of frames) {
-                              if (
-                                frame.scopeId !== scopeId ||
-                                jsonObject.parse(frame.value).type !==
-                                  'baseline'
-                              )
-                                throw denied();
-                              return { value: frame.value, update: undefined };
+                              );
+                            };
+                            const update = latestWorkspaceUpdate;
+                            if (catalog.admitted && update && matches(update))
+                              return { value: update, update };
+
+                            const pull = async (reading: AbortSignal) => {
+                              const frames = scope.streamPage(
+                                {
+                                  kind: 'page',
+                                  scopeId,
+                                  endpoint: 'workspace/follow',
+                                  args: {},
+                                },
+                                reading,
+                              );
+                              for await (const frame of frames) {
+                                if (
+                                  frame.scopeId !== scopeId ||
+                                  jsonObject.parse(frame.value).type !==
+                                    'baseline'
+                                )
+                                  throw denied();
+                                return {
+                                  value: frame.value,
+                                  update: undefined,
+                                };
+                              }
+                            };
+                            if (!catalog.admitted) return pull(focused);
+                            // The existing stream can get the new membership
+                            // while a fresh baseline is still in flight.
+                            const pushed = new Promise<{
+                              value: Record<string, JsonValue>;
+                              update: Record<string, JsonValue>;
+                            }>((resolve) => {
+                              acceptWorkspace = (update) => {
+                                if (currentFocus() && matches(update))
+                                  resolve({ value: update, update });
+                              };
+                            });
+                            const stopPull = new AbortController();
+                            try {
+                              return await Promise.race([
+                                pull(
+                                  AbortSignal.any([focused, stopPull.signal]),
+                                ),
+                                pushed,
+                              ]);
+                            } finally {
+                              acceptWorkspace = undefined;
+                              stopPull.abort();
                             }
                           };
                           const catalogAtRead = liveCatalogChange;
@@ -3996,11 +4036,15 @@ export function createProductionAccountCarrier(
                             }
                           }
                         };
-                        queueRefresh(() =>
-                          run().catch((error: unknown) => {
-                            if (currentFocus()) throw error;
-                          }),
-                        );
+                        // Foreground catalog reads can run while schedule
+                        // and background child refreshes are still pending.
+                        catalogRefresh = catalogRefresh
+                          .then(() =>
+                            run().catch((error: unknown) => {
+                              if (currentFocus()) throw error;
+                            }),
+                          )
+                          .catch(refreshFailed);
                       };
                       try {
                         for await (const item of stream) {
@@ -4013,6 +4057,8 @@ export function createProductionAccountCarrier(
                             const frame = jsonObject.parse(item.value);
                             latestWorkspaceUpdate =
                               frame.type === 'upsert' ? frame : undefined;
+                            if (latestWorkspaceUpdate)
+                              acceptWorkspace?.(latestWorkspaceUpdate);
                           } else if (endpoint === '$events') {
                             const frame = jsonObject.parse(item.value);
                             if (frame.event === 'api-session/added')
@@ -4582,8 +4628,11 @@ export function createProductionAccountCarrier(
                         observers?.delete(notifyModel);
                         if (observers?.size === 0)
                           modelObservers.delete(modelOwner);
-                        await refresh;
-                        await childActivity;
+                        await Promise.all([
+                          refresh,
+                          catalogRefresh,
+                          childActivity,
+                        ]);
                       }
                       if (!socket.publication)
                         await socket.current(active, { observe: true });

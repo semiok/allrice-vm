@@ -5,6 +5,7 @@ import {
   accountModelSelectionRevisionHeader,
   accountMuxSeatStream,
   brandMediaRelease,
+  loginLandingSessionParam,
   type RequestContext,
 } from '@allrice/contracts';
 import { IdentityError } from '@allrice/database';
@@ -9493,6 +9494,35 @@ it('withdraws the native document when a replacement mux attests a different Hos
     expect(account.workbench.getDirectory()).toBeNull();
   } finally {
     account.cancel();
+  }
+});
+
+it('drops the warm login marker and preserves the rest of the history entry', () => {
+  const f = fixture();
+  try {
+    const replaceState = vi.fn();
+    vi.stubGlobal('history', {
+      replaceState,
+      state: {
+        [loginLandingSessionParam]: f.workbench.loginSessionId,
+        allriceOpenedThread: 'saved selection',
+      },
+    });
+    const next = createAccountWorkbenchBrowser(
+      f.bootstrap,
+      f.workbench.loginSessionId!,
+      { root: '', bundles: [] },
+    );
+    try {
+      expect(replaceState).toHaveBeenCalledExactlyOnceWith(
+        { allriceOpenedThread: 'saved selection' },
+        '',
+      );
+    } finally {
+      next.retire();
+    }
+  } finally {
+    f.cancel();
   }
 });
 

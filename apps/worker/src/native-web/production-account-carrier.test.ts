@@ -750,12 +750,22 @@ describe('account browser directory', () => {
         context,
         signal: stop.signal,
       });
-      const setDirectory = (revision: number) =>
-        carrier.didPublishDirectory?.({
+      const setDirectory = (revision: number) => {
+        const directory: DEntryAccountDirectory = {
           revision,
           roots: directoryRoots(),
+          workspace: {
+            organizationId: root.organizationId,
+            viewerId: root.personId,
+            workspaceId: root.workspaceId,
+            employees: [],
+            sessions: [],
+          },
           ...(revision === 3 && { nextCursor: 'next-page' }),
-        } as DEntryAccountDirectory);
+        };
+        carrier.didPublishDirectory?.(directory);
+        return directory;
+      };
       setDirectory(1);
       const send = vi.fn<Parameters<typeof carrier.mux>[0]['send']>(
         async (raw) => {
@@ -838,8 +848,8 @@ describe('account browser directory', () => {
         emitLate.resolve();
         await lateStarted.promise;
         visible = final;
-        setDirectory(3);
-        carrier.setSelection?.(final, 3);
+        const firstPage = setDirectory(3);
+        carrier.setSelection?.(final, 3, final.threadId, firstPage);
         await finalSnapshot.promise;
         deliverLate.resolve();
         await expect.poll(frames).toContainEqual({
@@ -924,6 +934,7 @@ describe('account browser directory', () => {
     const terminalWaiting = deferred<void>();
     let streams = 0;
     let focusInNativeWorkspace = false;
+    let pendingBaseline: AbortSignal | undefined;
     type Open = Parameters<typeof createProductionAccountCarrier>[0];
     const native = {
       host: root,
@@ -934,9 +945,20 @@ describe('account browser directory', () => {
           async run() {
             return {
               revoked: stop.signal,
-              async *streamPage() {
+              async *streamPage(_call: unknown, signal: AbortSignal) {
                 const read = ++streams;
                 const original = read === 1;
+                if (read === 4) {
+                  pendingBaseline = signal;
+                  await new Promise<void>((resolve) => {
+                    if (signal.aborted) resolve();
+                    else
+                      signal.addEventListener('abort', () => resolve(), {
+                        once: true,
+                      });
+                  });
+                  return;
+                }
                 yield {
                   scopeId,
                   value:
@@ -1100,17 +1122,26 @@ describe('account browser directory', () => {
       expect(
         JSON.parse(send.mock.lastCall![0]).value.workspace.sessionIds,
       ).toEqual([root.nativeSessionId]);
-      // First the Workspace is absent, then it lacks the focused member.
-      // All three native baselines use the same authorized business directory.
+      // A fresh selection receipt admits the draft while its native
+      // baseline is blocked. The actual delta can deliver the same member.
       focusInNativeWorkspace = true;
-      carrier.setSelection?.({ ...focused });
-      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(4));
-      expect(
-        JSON.parse(send.mock.lastCall![0]).value.workspace.sessionIds,
-      ).toEqual([root.nativeSessionId, focused.nativeSessionId]);
-      expect(readDirectory.mock.calls.slice(beforeFocus)).toHaveLength(1);
+      carrier.setSelection?.(focused, 2, focused.threadId, {
+        revision: 2,
+        roots: [root, focused],
+        workspace: {
+          organizationId: root.organizationId,
+          workspaceId: root.workspaceId,
+          viewerId: root.personId,
+          employees: [],
+          sessions: [],
+        },
+      });
+      await vi.waitFor(() => expect(pendingBaseline).toBeDefined());
+      expect(send).toHaveBeenCalledTimes(3);
       update.resolve();
-      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(5));
+      await vi.waitFor(() => expect(pendingBaseline?.aborted).toBe(true));
+      await vi.waitFor(() => expect(send.mock.calls.length).toBeGreaterThan(3));
+      expect(readDirectory.mock.calls.slice(beforeFocus)).toHaveLength(1);
       const [frame, , , , sources] = send.mock.lastCall!;
       expect(JSON.parse(frame).value).toEqual({
         type: 'upsert',

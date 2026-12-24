@@ -1297,7 +1297,7 @@ suite('4.1 single-document workbench entry', () => {
     15_000,
   );
 
-  it('consumes the login landing marker once and can log out from an unbound tenant denial', async () => {
+  it('consumes the login landing marker and binds denied logout despite a sibling login', async () => {
     const page = await browser.newPage();
     page.setDefaultTimeout(5_000);
     const origin = 'http://entry.test';
@@ -1308,6 +1308,11 @@ suite('4.1 single-document workbench entry', () => {
     const oldDraft = accountNativeDraftPrefix + old + '/scope';
     const currentDraft = accountNativeDraftPrefix + current + '/scope';
     try {
+      await page
+        .context()
+        .addCookies([
+          { name: 'allrice_session', value: old, url: origin, httpOnly: true },
+        ]);
       await page.route(origin + '/**', async (route) => {
         const request = route.request();
         switch (new URL(request.url()).pathname) {
@@ -1320,16 +1325,32 @@ suite('4.1 single-document workbench entry', () => {
             sent.push(request.headers()['x-allrice-expected-session-id']);
             return route.fulfill({ status: 403 });
           case '/api/v1/auth/session':
-            return route.fulfill({ status: 403 });
-          case '/api/v1/auth/logout':
+            return route.fulfill({
+              status: 403,
+              headers: { [accountEntrySessionHeader]: old },
+            });
+          case '/api/v1/auth/logout': {
             expect(request.method()).toBe('POST');
-            logoutCalls.push(
-              request.headers()['x-allrice-expected-session-id'],
-            );
+            const bound = request.headers()['x-allrice-expected-session-id'];
+            logoutCalls.push(bound);
+            // A sibling login sets the replacement cookie while the verified
+            // logout response is still in transit.
+            await page.context().addCookies([
+              {
+                name: 'allrice_session',
+                value: current,
+                url: origin,
+                httpOnly: true,
+              },
+            ]);
             return route.fulfill({
               status: 204,
-              headers: { 'x-allrice-revoked-session-id': old },
+              headers:
+                bound === old
+                  ? { 'x-allrice-revoked-session-id': old }
+                  : { 'set-cookie': 'allrice_session=; Max-Age=0; Path=/' },
             });
+          }
           case '/login':
             return route.fulfill({
               contentType: 'text/html',
@@ -1370,7 +1391,10 @@ suite('4.1 single-document workbench entry', () => {
       await logout.click();
       await page.waitForURL((url) => url.pathname === '/login');
       expect(sent).toEqual([old, undefined]);
-      expect(logoutCalls).toEqual([undefined]);
+      expect(logoutCalls).toEqual([old]);
+      expect(await page.context().cookies(origin)).toContainEqual(
+        expect.objectContaining({ name: 'allrice_session', value: current }),
+      );
       expect(
         await page.evaluate(
           ([first, second]) => [
