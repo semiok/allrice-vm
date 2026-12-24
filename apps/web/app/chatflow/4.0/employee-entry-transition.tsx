@@ -11,6 +11,7 @@ import {
 import { flushSync } from 'react-dom';
 import { Modal } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
+  accountEntrySessionHeader,
   accountStartupTarget,
   accountFirstEntryResult,
   accountPreparationResult,
@@ -37,10 +38,7 @@ import {
   waitForPrewarmPoll,
 } from '../../../lib/d-entry/entry-client';
 import type { AccountEntryView } from '../../../lib/d-entry/account-workbench-http';
-import {
-  accountDeniedDraftScope,
-  accountEntrySessionHeader,
-} from '../../../lib/d-entry/account-workbench-wire';
+import { accountDeniedDraftScope } from '../../../lib/d-entry/account-workbench-wire';
 import {
   accountLongPollObservedThresholdMs,
   accountPrepareRequestTimeoutMs,
@@ -336,17 +334,19 @@ export function EmployeeAccountEntry({
         },
       );
       signal.throwIfAborted();
+      const deniedLogin =
+        UuidSchema.safeParse(response.headers.get(accountEntrySessionHeader))
+          .data ?? session.current;
       if (response.status === 401) {
-        await finishAccountDraftCleanup(() =>
-          session.current
-            ? clearLoginDraftHandoffs(session.current)
-            : purgeAccountDraftHandoffs(),
-        );
-      } else if (response.status === 403 || response.status === 404) {
-        const deniedSession = UuidSchema.safeParse(
-          response.headers.get(accountEntrySessionHeader),
-        );
-        if (deniedSession.success) session.current = deniedSession.data;
+        if (deniedLogin)
+          await finishAccountDraftCleanup(() =>
+            clearLoginDraftHandoffs(deniedLogin),
+          );
+      } else if (
+        (response.status === 403 || response.status === 404) &&
+        deniedLogin
+      ) {
+        session.current = deniedLogin;
         const workspaceId = UuidSchema.safeParse(query.get('workspaceId'));
         const employeeId = UuidSchema.safeParse(
           query.get('employeeInstanceId'),
@@ -359,7 +359,7 @@ export function EmployeeAccountEntry({
                 workspaceId: workspaceId.data,
                 employeeInstanceId: employeeId.data,
                 threadId: threadId.data,
-                loginSessionId: session.current,
+                loginSessionId: deniedLogin,
               }),
             { keepEntry: true },
           );

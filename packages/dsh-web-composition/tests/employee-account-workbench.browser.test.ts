@@ -7077,6 +7077,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               draftEditor,
               viewerId,
             );
+            const target = await draftEditor.evaluate((element) => {
+              const nativeId = element
+                .closest('[data-conversation-session]')
+                ?.getAttribute('data-conversation-session');
+              return window.__ALLRICE_ACCOUNT_WORKBENCH__
+                ?.getDirectory()
+                ?.roots.find(
+                  ({ target }) => target.nativeSessionId === nativeId,
+                )?.target;
+            });
+            expect(target?.employeeInstanceId).toBe(employeeInstanceId);
+            await waitForFocusedRoot(target!);
             await expect.poll(() => browserEventFrames.length).toBe(1);
             const settings = page.getByRole('button', {
               name: '设置',

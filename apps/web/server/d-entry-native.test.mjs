@@ -8,6 +8,7 @@ import { URLSearchParams } from 'node:url';
 import {
   accountBrowserPresencePing,
   accountDocumentRoutingHeader,
+  accountEntrySessionHeader,
   accountFramePrefix,
   accountMuxSeatStream,
   accountMuxStreamLimit,
@@ -218,6 +219,57 @@ it('classifies root documents before Next and requires publication at the final 
   expect(revoked.status).toBe(403);
   expect(await revoked.text()).toBe('');
 });
+
+it.each([
+  ['workspace withdrawal', new DEntryAccountBrowserRevoked(), 403],
+  ['expired login', new DataAccessError('authentication_required'), 401],
+])(
+  'keeps only the authenticated login at an entry HTTP handoff with %s',
+  async (_reason, error, status) => {
+    const f = await fixture();
+    const { organizationId, workspaceId, personId } = f.worker.identity;
+    const loginSessionId = randomUUID();
+    let bind = true;
+    f.server.on('request', (request, response) => {
+      void handleDEntryBrowserHttp(
+        request,
+        response,
+        () => {
+          if (bind)
+            bindDEntryAccountHttpPublication({
+              organizationId,
+              workspaceId,
+              personId,
+              loginSessionId,
+              sources: [],
+            });
+          response.writeHead(200, {
+            'content-type': 'application/json',
+            [accountEntrySessionHeader]: randomUUID(),
+          });
+          response.end('{"directory":"private"}');
+        },
+        async () => {
+          throw error;
+        },
+      );
+    });
+    const entry = () =>
+      globalThis.fetch(f.origin + '/api/v1/d-entry/account/entry', {
+        method: 'POST',
+        headers: { cookie: 'allrice_session=original_browser_session_token' },
+      });
+    const denied = await entry();
+    expect(denied.status).toBe(status);
+    expect(denied.headers.get(accountEntrySessionHeader)).toBe(loginSessionId);
+    expect(await denied.text()).toBe('');
+    bind = false;
+    const unbound = await entry();
+    expect(unbound.status).toBe(403);
+    expect(unbound.headers.has(accountEntrySessionHeader)).toBe(false);
+    expect(await unbound.text()).toBe('');
+  },
+);
 
 it.each([
   ['stale directory source', new DEntryAccountPublicationSourceDenied(), 503],

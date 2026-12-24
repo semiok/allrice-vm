@@ -3,6 +3,7 @@ import { portalEntries } from './server/portal-hosts.mjs';
 import {
   accountAttachmentRequestIdHeader,
   accountDocumentRoutingHeader,
+  accountEntrySessionHeader,
   accountPreviewMaxBytes,
   accountStartupSelectionSchema,
   cloudArchitectureTranslationProblem,
@@ -174,6 +175,8 @@ export function handleDEntryBrowserHttp(
     request.method === 'POST' && path === '/api/v1/d-entry/account/status';
   const accountRenewal =
     request.method === 'POST' && path === '/api/v1/d-entry/account/renew';
+  const accountEntry =
+    request.method === 'POST' && path === '/api/v1/d-entry/account/entry';
   const citationRecheck = scienceCitationHttpPath(request.method, path);
   const brandMediaPanel = brandMediaPanelHttpPath(request.method, path);
   const openingAccount = [
@@ -287,6 +290,12 @@ export function handleDEntryBrowserHttp(
         nativeHead(panelProblem?.status ?? status, {
           ...panelProblem?.headers,
           'cache-control': 'private, no-store',
+          ...(accountEntry &&
+            token &&
+            scope?.loginSessionId &&
+            (status === 401 || status === 403) && {
+              [accountEntrySessionHeader]: scope.loginSessionId,
+            }),
           ...(panelAccessLoss && {
             'x-allrice-panel-access-loss': panelAccessLoss,
           }),

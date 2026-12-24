@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { accountEntrySessionHeader } from '@allrice/contracts';
 import type * as Database from '@allrice/database';
 import type {
   Browser,
@@ -187,6 +188,7 @@ suite('4.1 single-document workbench entry', () => {
     ['entry', 403],
     ['entry', 404],
     ['entry-no-storage', 403],
+    ['entry-without-login-proof', 403],
     ['prepare', 401],
     ['prepare', 403],
     ['prepare', 404],
@@ -200,13 +202,16 @@ suite('4.1 single-document workbench entry', () => {
       const origin = 'http://entry-draft.test';
       const entryUrl = origin + '/?' + new URLSearchParams(coldSelection);
       const blockedStorage = phase === 'entry-no-storage';
+      const unknownLogin = phase === 'entry-without-login-proof';
       const explicitLogout = phase === 'explicit-logout';
       const broadcast = phase === 'logout-broadcast';
       const replaced =
         phase === 'prepare-replaced-login' || broadcast || explicitLogout;
-      const clearsLogin =
-        (status === 401 && phase !== 'entry') || broadcast || explicitLogout;
-      const otherLogin = replaced ? crypto.randomUUID() : coldContext.sessionId;
+      const clearsLogin = status === 401 || broadcast || explicitLogout;
+      const otherLogin =
+        replaced || blockedStorage || unknownLogin
+          ? crypto.randomUUID()
+          : coldContext.sessionId;
       const otherWorkspace =
         phase === 'prepare' && status === 403
           ? crypto.randomUUID()
@@ -221,12 +226,12 @@ suite('4.1 single-document workbench entry', () => {
               contentType: 'text/javascript',
             });
           if (url.pathname.endsWith('/account/entry')) {
-            if (phase === 'entry') return route.fulfill({ status });
-            if (blockedStorage)
+            if (unknownLogin) return route.fulfill({ status });
+            if (phase === 'entry' || blockedStorage)
               return route.fulfill({
                 status,
                 headers: {
-                  'x-allrice-entry-session-id': coldContext.sessionId,
+                  [accountEntrySessionHeader]: coldContext.sessionId,
                 },
               });
             return route.fulfill({
@@ -262,7 +267,10 @@ suite('4.1 single-document workbench entry', () => {
         const other = crypto.randomUUID();
         const currentThread = crypto.randomUUID();
         const otherThread = crypto.randomUUID();
-        const otherEmployee = crypto.randomUUID();
+        const otherEmployee =
+          blockedStorage || unknownLogin
+            ? coldSelection.employeeInstanceId
+            : crypto.randomUUID();
         const currentKey = [
           marker,
           coldContext.sessionId,
@@ -499,13 +507,17 @@ suite('4.1 single-document workbench entry', () => {
           { key: marker, blockedStorage },
         );
         const preserveSibling = !clearsLogin || replaced;
-        const removedLocalTab = status === 401 && phase === 'entry';
         expect(remaining.pointers).toEqual(
-          preserveSibling && !removedLocalTab && !blockedStorage ? [other] : [],
+          unknownLogin
+            ? [current, other]
+            : preserveSibling && !blockedStorage
+              ? [other]
+              : [],
         );
         expect(remaining.keys.toSorted()).toEqual(
           [
-            ...(preserveSibling && !removedLocalTab ? [otherKey] : []),
+            ...(unknownLogin ? [currentKey] : []),
+            ...(preserveSibling ? [otherKey] : []),
             ...(!clearsLogin
               ? [marker + ':' + coldContext.sessionId + ':orphan']
               : []),

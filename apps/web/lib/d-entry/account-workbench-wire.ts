@@ -26,7 +26,6 @@ export { accountFramePrefix } from '@allrice/contracts';
 
 export const accountSelectionDeniedHeader =
   'x-allrice-account-selection-denied';
-export const accountEntrySessionHeader = 'x-allrice-entry-session-id';
 
 export function accountDeniedDraftScope(
   response: Response,

@@ -18,6 +18,7 @@ import {
   accountDraftModelCatalogEndpoint,
   accountDraftModelCatalogInput,
   accountDraftStartupSchema,
+  accountEntrySessionHeader,
   accountModelSelectionRevisionHeader,
   accountFirstEntryRequest,
   accountFirstEntryResult,
@@ -83,7 +84,6 @@ import { workspaceStartScope } from './account-workbench-timing';
 import {
   accountBootstrapSchema,
   accountDirectorySchema,
-  accountEntrySessionHeader,
   accountBundleSchema,
   accountRpcSchema,
   accountSelectReceiptSchema,

@@ -271,7 +271,19 @@ function wrapSchedule(
     const readDirectory = useCallback(() => {
       if (directoryRead.current) return directoryRead.current;
       const pending = Promise.resolve()
-        .then(props.onRetry)
+        .then(async () => {
+          const missingDirectory = () =>
+            manager &&
+            mounted.current &&
+            hasAccountScheduleDirectory() &&
+            !panelSchedule(manager);
+          try {
+            await props.onRetry();
+          } catch (error) {
+            if (!missingDirectory()) throw error;
+          }
+          if (missingDirectory()) await props.onRetry();
+        })
         .finally(() => {
           if (directoryRead.current === pending)
             directoryRead.current = undefined;

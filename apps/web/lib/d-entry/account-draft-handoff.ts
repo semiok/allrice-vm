@@ -161,7 +161,6 @@ type DraftAttachmentKey = Pick<
 >;
 const pendingDraftDeletes = new Map<string, AccountDraftHandoffPointer>();
 const pendingLegacyDeletes = new Map<string, LegacyAccountDraftPointer>();
-const deferredDrafts = new Set<string>();
 
 function loginDraftPrefix(loginSessionId: string) {
   return handoffPrefix + loginSessionId.toLowerCase() + ':';
@@ -290,6 +289,7 @@ export function captureAccountDraftStorage() {
     // The original accessor can become available after an in-memory adapter is installed.
   }
   return {
+    deferredDrafts: new Set<string>(),
     accessDenied: () => accessDenied,
     getItem: (key: string) =>
       getItem
@@ -415,12 +415,13 @@ async function discardDrafts(keys: readonly string[]) {
 
 async function discardHandoffPointers(
   pointers: readonly AccountDraftHandoffPointer[],
+  backing: AccountDraftStorage,
 ) {
   const cleared = await discardDrafts(pointers.map(draftAttachmentKey));
   for (const pointer of pointers) {
     if (cleared) {
       pendingDraftDeletes.delete(pointer.id);
-      deferredDrafts.delete(pointer.id);
+      backing.deferredDrafts.delete(pointer.id);
     } else pendingDraftDeletes.set(pointer.id, pointer);
   }
   return cleared;
@@ -429,11 +430,12 @@ async function discardHandoffPointers(
 function readDeferredDrafts(
   store: IDBObjectStore,
   pointers: readonly AccountDraftHandoffPointer[],
+  backing: AccountDraftStorage,
   ready: (deferred: ReadonlySet<string>) => void,
 ) {
   const deferred = new Set(
     pointers
-      .filter(({ id, deferred }) => deferred || deferredDrafts.has(id))
+      .filter(({ id, deferred }) => deferred || backing.deferredDrafts.has(id))
       .map(({ id }) => id),
   );
   const unread = pointers.filter(({ id }) => !deferred.has(id));
@@ -470,7 +472,7 @@ export async function saveAccountDraftHandoffs(
       const candidates = existing.filter((pointer) =>
         scopes.has(scopeDraftPrefix(pointer)),
       );
-      readDeferredDrafts(store, candidates, (deferred) => {
+      readDeferredDrafts(store, candidates, storage, (deferred) => {
         try {
           const admitted = drafts.filter(({ pointer }) => canPublish(pointer));
           if (!admitted.length) return;
@@ -579,6 +581,7 @@ export async function consumeAccountDraftHandoff(
   backing = captureAccountDraftStorage(),
 ): Promise<EmployeeDraftHandoff | undefined> {
   const { id } = pointer;
+  const { deferredDrafts } = backing;
   const isDeferred = deferred || deferredDrafts.has(id);
   const permitted =
     allow &&
@@ -644,7 +647,7 @@ export async function purgeDeferredAccountDraftHandoffs(
   if (!candidates.length) return;
   const result: { ids?: ReadonlySet<string> } = {};
   await updateDraftStore((store) =>
-    readDeferredDrafts(store, candidates, (deferred) => {
+    readDeferredDrafts(store, candidates, backing, (deferred) => {
       result.ids = deferred;
     }),
   );
@@ -696,7 +699,7 @@ export async function purgeAccountDraftHandoffs(
     (pointer) => !keep?.(pointer),
   );
   const [cleared, legacyCleared, continuationCleared] = await Promise.all([
-    discardHandoffPointers(pending),
+    discardHandoffPointers(pending, backing),
     keep ? true : purgeLegacyAccountDraftHandoff(undefined, backing),
     keep ? true : clearDraftContinuation(backing, () => true),
   ]);
@@ -817,7 +820,7 @@ export async function clearAccountDraftHandoff(
       () => {
         pendingDraftDeletes.clear();
         pendingLegacyDeletes.clear();
-        deferredDrafts.clear();
+        storage.deferredDrafts.clear();
         return tabCleared;
       },
       () => false,
