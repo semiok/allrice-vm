@@ -3,7 +3,7 @@
 > **铁律归铁律，经验归经验。**
 > 强门禁与红线统一在 [AGENTS.md](../../AGENTS.md)（按 `R1–R9`、`C1–C5`、`D1–D4`［含 `D4.1–D4.8`］、`S1–S3` 与 `L0–L3`/`T1–T4`/`P1–P5` 编号维护）；本文只沉淀**为什么这么选型、正反代码怎么写、踩过哪些真实大坑、实测数据是多少**。遇到硬规矩只放编号链接，不重复原文防漂移。
 >
-> **时间跨度**：承接 PR `#274`（`bench-42-speed` 速度基线），覆盖 **4.2「对齐 DSH 原生速度」Wave 3/4（PR `#305`–`#359`）**、**PG 全仓并发治理与 `0279` 迁移（`#357`–`#373`）**、**体验/身份边界/BrandMedia 收口（`#349`–`#375`）** 以及 **新账号冷启动 Wave 1（`#366`、`#376`–`#380`）与 Wave 2（PR7 `#382` / `5d9f189d4`、PR6 `#383` / `01ed3e6b4`，均已合入 `main`）**，以及 **PR-8–PR-16（`#406–#468`）的并发、上下文、前端与运维收口**。
+> **时间跨度**：承接 PR `#274`（`bench-42-speed` 速度基线），覆盖 **4.2「对齐 DSH 原生速度」Wave 3/4（PR `#305`–`#359`）**、**PG 全仓并发治理与 `0279` 迁移（`#357`–`#373`）**、**体验/身份边界/BrandMedia 收口（`#349`–`#375`）** 以及 **新账号冷启动 Wave 1（`#366`、`#376`–`#380`）与 Wave 2（PR7 `#382` / `5d9f189d4`、PR6 `#383` / `01ed3e6b4`，均已合入 `main`）**，以及 **PR-8–PR-16（`#406–#468`）的并发、上下文、前端与运维收口**，以及 **5.0 / DSH 0.3.0-rc.4 工作台收口、MET-316 架构提纯与发布链路优化（`#496–#508`）**。
 >
 > **商业化背景**：商业化初期以少数互信企业为主，体验与响应速度直接决定成败；同时绝不能为了图快破坏会引发串户、炸库、死锁或连接池雪崩的底层红线。
 >
@@ -13,23 +13,32 @@
 
 ## 〇、新场景选型速查表（按症状反查）
 
-| 遇到的场景 / 问题                                  | 第一步先查什么                                                  | 推荐写法与落点                                                                                                       | 绝对别做什么                                            |
-| -------------------------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| 某条链路慢，不确定卡点                             | 加零行为变化的分段打点，**服务端 + 客户端都要**，合计误差 ≤ 1 s | 见 §四 经验 1（`[person-vm.startup]` / `[d-entry.client-timing]` / `Server-Timing`）                                 | 凭直觉砍；只测服务端推算客户端                          |
-| 列表 / 面板 / 首屏冷读慢                           | 数清一次打开的 SQL 次数、PG 池队列与并发 RPC 数                 | `ANY($1)` 批量合并 + 复用短读会话 + 隔离缓存 + `O(1)` 实库断言（§二、§三）                                           | `for` 循环查库；全表捞进内存过滤                        |
-| 大文件 / 多配置 / 安装包进沙箱                     | 分清“≤ 几十个受控文件”还是“GiB 级只读共享镜像”                  | 小批文件走先验父目录 → 单包注入 → `O_NOFOLLOW fstat` → `rename`；GiB 只读缓存先做无损实测，再按 §一 准入评估收据     | 先拷入再验路径（TOCTOU）；直接删哈希                    |
-| 需要等 10–60 s 才就绪                              | 看上游是否有真实完成事件；确认连接池承压                        | HTTP 用零事务内存长轮询 + 等完重鉴权；进程内用 `settle` 竞态 + 晚于平均唤醒窗的兜底心跳 + `per-wait AbortController` | 固定 `200 ms` 轮询触发锁风暴；持 PG 事务等待            |
-| 并发写入偶发 `23505` HTTP 500                      | 查表上是否同时有主键/部分唯一索引/次级 `UNIQUE`                 | **无目标 `ON CONFLICT DO NOTHING`** + 同事务 `SELECT` 回读核验归属与状态（§三.1）                                    | 在多约束表写带目标的 `ON CONFLICT (col)`                |
-| 并发操作出现 `40P01` 死锁                          | 画出涉及表的所有入口加锁顺序                                    | 对齐 §三.2 四域规范锁序；多行用 `unnest(...) WITH ORDINALITY ... ORDER BY` 一次加锁                                  | `for` 循环逐行 `FOR UPDATE`；靠进程内自动重试掩盖       |
-| 事务内需要调 Guest RPC / 读磁盘                    | 检查是否持 `FOR UPDATE` 或借第二条连接                          | 两段提交：事务外带短 `AbortSignal` 完成 I/O/RPC，事务内只比版本号/`generation` 落盘（§三.3）                         | 持 PG 锁/事务等远端 RPC 或嵌套借连接                    |
-| 偶发慢 SQL 撞 `1500 ms` 超时                       | 批量造数后先 `ANALYZE`；再开 `auto_explain` 看计划              | 区分 `jit=on` vs `join_collapse_limit` 计划退化；部分索引防止劫持无序 `ANY` 读（§三.5）                              | 调大 `statement_timeout` 掩盖                           |
-| 新建行业包 / 工具插件接入                          | 对照 DSH 公开接缝 + 核对 6 步清单                               | 见 §五《新插件 / 新能力接入 6 步避坑清单》                                                                           | 直接改已发布历史 `OutputSchema`；漏升 `toolPromptProof` |
-| 流式工具参数引发堆上涨、事件循环卡顿或 Schema 拒收 | 查完整工具目录、增量边界、事件循环让出与 PG 通知量              | 同一响应/item 连续增量有界合批，语义通知去放大（§七.1）                                                              | 跨响应合并、截断 UTF-8、逐帧触发授权事务                |
-| 团队回递缺工具结果、个人记忆或模型在重复失败       | 核对真实来源、当前权限、出站提示与配对历史                      | 用同授权完成步骤的连续预算止损（§七.2）                                                                              | 从历史推断执行权、单步裁剪或按调用次数强停              |
-| 首发、取消或交付丢回执，VM/permit 卡在排水         | 按原操作号查原生收件、终态、挂载及租约                          | 区分在途、确认失活、结果未知（§七.3）                                                                                | 盲目重派、手改 VM 状态视为恢复                          |
-| 新能力启用后干扰其他会话或模块                     | 核对公开接缝及无关能力的四项差分                                | 独立目录/注册/测试及组合回归（§七.4）                                                                                | 把业务塞进共享入口或改名挪到公共 helper                 |
-| 新建/切页抖动、目录重复拉取、子会话终态滞后        | 对照草稿、侧栏 frame、请求计数与授权投影                        | 统一草稿和组件几何、目录 SWR、原生终态推送（§七.5）                                                                  | 静态浏览预建空会话、全局选中变化触发拉取、轮询代替推送  |
-| M1 并发起压或 CI 部分复跑缺产物                    | 查 Swap 增量、全机负载及最初 run/attempt                        | 按实压控制预算，明确外部故障才整次诊断（§七.6）                                                                      | 停共享 Dev 腾资源、部分复跑或编辑 PR 洗绿               |
+| 遇到的场景 / 问题                                  | 第一步先查什么                                                  | 推荐写法与落点                                                                                                       | 绝对别做什么                                               |
+| -------------------------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| 某条链路慢，不确定卡点                             | 加零行为变化的分段打点，**服务端 + 客户端都要**，合计误差 ≤ 1 s | 见 §四 经验 1（`[person-vm.startup]` / `[d-entry.client-timing]` / `Server-Timing`）                                 | 凭直觉砍；只测服务端推算客户端                             |
+| 列表 / 面板 / 首屏冷读慢                           | 数清一次打开的 SQL 次数、PG 池队列与并发 RPC 数                 | `ANY($1)` 批量合并 + 复用短读会话 + 隔离缓存 + `O(1)` 实库断言（§二、§三）                                           | `for` 循环查库；全表捞进内存过滤                           |
+| 大文件 / 多配置 / 安装包进沙箱                     | 分清“≤ 几十个受控文件”还是“GiB 级只读共享镜像”                  | 小批文件走先验父目录 → 单包注入 → `O_NOFOLLOW fstat` → `rename`；GiB 只读缓存先做无损实测，再按 §一 准入评估收据     | 先拷入再验路径（TOCTOU）；直接删哈希                       |
+| 需要等 10–60 s 才就绪                              | 看上游是否有真实完成事件；确认连接池承压                        | HTTP 用零事务内存长轮询 + 等完重鉴权；进程内用 `settle` 竞态 + 晚于平均唤醒窗的兜底心跳 + `per-wait AbortController` | 固定 `200 ms` 轮询触发锁风暴；持 PG 事务等待               |
+| 并发写入偶发 `23505` HTTP 500                      | 查表上是否同时有主键/部分唯一索引/次级 `UNIQUE`                 | **无目标 `ON CONFLICT DO NOTHING`** + 同事务 `SELECT` 回读核验归属与状态（§三.1）                                    | 在多约束表写带目标的 `ON CONFLICT (col)`                   |
+| 并发操作出现 `40P01` 死锁                          | 画出涉及表的所有入口加锁顺序                                    | 对齐 §三.2 四域规范锁序；多行用 `unnest(...) WITH ORDINALITY ... ORDER BY` 一次加锁                                  | `for` 循环逐行 `FOR UPDATE`；靠进程内自动重试掩盖          |
+| 事务内需要调 Guest RPC / 读磁盘                    | 检查是否持 `FOR UPDATE` 或借第二条连接                          | 两段提交：事务外带短 `AbortSignal` 完成 I/O/RPC，事务内只比版本号/`generation` 落盘（§三.3）                         | 持 PG 锁/事务等远端 RPC 或嵌套借连接                       |
+| 偶发慢 SQL 撞 `1500 ms` 超时                       | 批量造数后先 `ANALYZE`；再开 `auto_explain` 看计划              | 区分 `jit=on` vs `join_collapse_limit` 计划退化；部分索引防止劫持无序 `ANY` 读（§三.5）                              | 调大 `statement_timeout` 掩盖                              |
+| 新建行业包 / 工具插件接入                          | 对照 DSH 公开接缝 + 核对 6 步清单                               | 见 §五《新插件 / 新能力接入 6 步避坑清单》                                                                           | 直接改已发布历史 `OutputSchema`；漏升 `toolPromptProof`    |
+| 流式工具参数引发堆上涨、事件循环卡顿或 Schema 拒收 | 查完整工具目录、增量边界、事件循环让出与 PG 通知量              | 同一响应/item 连续增量有界合批，语义通知去放大（§七.1）                                                              | 跨响应合并、截断 UTF-8、逐帧触发授权事务                   |
+| 团队回递缺工具结果、个人记忆或模型在重复失败       | 核对真实来源、当前权限、出站提示与配对历史                      | 用同授权完成步骤的连续预算止损（§七.2）                                                                              | 从历史推断执行权、单步裁剪或按调用次数强停                 |
+| 首发、取消或交付丢回执，VM/permit 卡在排水         | 按原操作号查原生收件、终态、挂载及租约                          | 区分在途、确认失活、结果未知（§七.3）                                                                                | 盲目重派、手改 VM 状态视为恢复                             |
+| 新能力启用后干扰其他会话或模块                     | 核对公开接缝及无关能力的四项差分                                | 独立目录/注册/测试及组合回归（§七.4）                                                                                | 把业务塞进共享入口或改名挪到公共 helper                    |
+| 新建/切页抖动、目录重复拉取、子会话终态滞后        | 对照原生 Composer、侧栏 frame、请求计数与授权投影               | 原生输入框稳态、目录 SWR、原生终态推送（§七.5、§八.7）                                                               | 静态浏览预建空会话、按全局选中变化触发拉取、用轮询代替推送 |
+| M1 并发起压或 CI 部分复跑缺产物                    | 查 Swap 增量、全机负载及最初 run/attempt                        | 按实压控制预算，明确外部故障才整次诊断（§七.6）                                                                      | 停共享 Dev 腾资源、部分复跑或编辑 PR 洗绿                  |
+| 侧栏固定导航随加载闪隐                             | 区分导航展示与执行授权                                          | 固定显示、授权后打开（§八.1）                                                                                        | 将加载完成当作展示资格                                     |
+| 流式转发重复查库或迟到帧串流                       | 核对流代际、来源证明及最终发送点                                | 受信内部转发及 Web 最终核权（§八.2）                                                                                 | 普遍跳过发布核权、同 ID 抢开                               |
+| 历史重演成本高                                     | 核对快照可变性、恢复需求及逐任务见证                            | 共享不可变证据（§八.3）                                                                                              | 跨授权复用披露结论                                         |
+| VM 长期无法空闲                                    | 检查冷会话待办来源                                              | 精确通知分类和有界探针（§八.4）                                                                                      | 忽略所有 notice                                            |
+| 安装或部署等待过长                                 | 区分测试输入、收据与停机阶段                                    | 收据复用及分段计时（§八.5）                                                                                          | 缺证据直接跳过测试                                         |
+| Guest 缺模块或重启加载旧模块                       | 检查交付清单及保留盘重启                                        | 按实际入口交付并跑闭包用例（§八.6）                                                                                  | 依赖宿主隐式模块解析                                       |
+| 原生空会话提前出现在历史                           | 核对创建意图、原生受理证据和侧栏条件                            | 真实 Composer 与首发后发布（§八.7）                                                                                  | 把创建回执当成首发受理                                     |
+| 换号串草稿或撤权误清草稿                           | 核对原登录 ID 和被撤销的访问                                    | 登录桶隔离与活跃视图退场（§八.8）                                                                                    | 同登录资源撤权时清用户草稿                                 |
+| 清盘后首发结果不明                                 | 按原请求 ID 查回执及清盘审计                                    | 人工确认后退休本地意图（§八.9）                                                                                      | 把未知当作未受理并重放                                     |
 
 ---
 
@@ -283,7 +292,7 @@ Worker PG 池仅 10 连接且带 `lock_timeout = '500ms'`。持 `FOR UPDATE` 事
 
 ### 7.5 前端工作台稳态、统一草稿、取消终态与推送投影
 
-- **新建与历史共用 DSH 原生 Composer**。侧栏 `+`、明确新建、零历史落地和员工已选定的自动化入口统一创建或恢复原生空会话。IndexedDB 在当前登录与员工范围领取创建 UUID，回到员工时用原 UUID 重新核权。Host 权威受理首发后侧栏才显示历史。拒绝保留编辑内容和附件，未知结果按原请求核对。工作空间启动过场延迟 200 ms 展示，创建请求立即发出。Chromium 按 1440/390 CSS px、亮/暗和输入扩展检查同一 Composer 的几何及首发连续性。见[工作台入口](../../packages/dsh-web-composition/src/employee-account-workbench.ts)、[原生草稿存储](../../packages/dsh-web-composition/src/employee-draft-storage.ts)、[引导与首发回归](../../packages/dsh-web-composition/tests/new-session-guide.browser-cases.ts)。
+- **新建与历史共用 DSH 原生 Composer**。#508 后，新建入口统一创建或恢复真实原生空会话。Host 权威受理首发后侧栏才显示历史，失败可恢复未发送内容。首发连续性、启动过场及草稿边界见 §八.7–§八.9。
 - **选中变化、目录刷新与资格分开（[#434](https://github.com/semiok/allrice-vm/pull/434)、[#468](https://github.com/semiok/allrice-vm/pull/468)）**。侧栏沿用有效陈列，`reusableBlank()` 仍只在最新目录证明下决定空会话复用。自动化目录用同授权下的 SWR，成组发布员工/任务目录；写入或撤权使旧快照及迟到读取失效。禁止全局 `selection.subscribe` 因无关页面切换误拉 `industry-packs`，按行业包和权限变化刷新。在浏览器夹具挂起刷新，逐帧核侧栏与累加无关 GET；提案中的二次进入 `1,360→309 ms` 缺环境、SHA、样本数和原件，列待核。见 [自动化目录](../../apps/web/lib/d-entry/schedule-directory.ts)、[切页与请求计数](../../packages/dsh-web-composition/tests/account-selection-directory.browser-cases.ts)。
 - **顶栏、抽屉和取消的稳定状态（[#451](https://github.com/semiok/allrice-vm/pull/451)、[#455](https://github.com/semiok/allrice-vm/pull/455)、[#462](https://github.com/semiok/allrice-vm/pull/462)、[#465](https://github.com/semiok/allrice-vm/pull/465)）**。沿用 DSH 过程行，顶栏固定占位消跳动，抽屉用单一加载态；可见/活动会话在 64 席保活压力下保留绑定。取消请求、受理、权威终态、侧栏投影分别验证，等待时保留状态，迟到帧不能覆盖已确认终态。见 [团队顶栏](../../packages/dsh-web-composition/src/employee-ant-collab.tsx)、[委派侧栏](../../packages/dsh-web-composition/src/employee-delegation-sidebar.tsx)、[会话保活](../../packages/dsh-web-composition/src/employee-session-keepalive.ts)、[取消回执迁移](../../packages/database/migrations/0289_d_entry_member_task_cancel_receipt.sql)。
 - **子智能体终态按授权推送（[#467](https://github.com/semiok/allrice-vm/pull/467)）**。以原生 `projections()` 和实时事件在可见授权链上更新，零客户端轮询；并行子会话在抽屉未打开时也更新，断线重连后只应用仍有效的作用域与终态。见 [Principal 授权投影](../../packages/d-entry-principal/src/host.ts)、[并行子会话浏览器回归](../../packages/dsh-web-composition/tests/subagent-panel-browser.ts)。
@@ -293,6 +302,66 @@ Worker PG 池仅 10 连接且带 `lock_timeout = '500ms'`。持 `FOR UPDATE` 事
 
 - **并发按实压逐项增减（[#463](https://github.com/semiok/allrice-vm/pull/463)）**。先确认业务域、文件和共享协议均可独立，记录启动前后负载、`memory_pressure -Q`（free `>= 40%`）及 Swap 增量。M1 各线 Vitest 用 `--maxWorkers=1`，浏览器和构建同计；出现实压先收缩本线。只有唯一发布负责人获准且确认共享 Dev 空闲时才可跑 [reclaim-dev-ram](../../scripts/m1/reclaim-dev-ram)，它会停服务并处理残留 Dev VM。业务线只读看状态。提案的 `68–77%` 缺同条件原始采样，列待核，不能当并发预算或扩席依据。
 - **依赖镜像与 attempt 绑定（[#457](https://github.com/semiok/allrice-vm/pull/457)）**。Docker Hub 镜像切到 `mirror.gcr.io` 降低 429。CI 复用构建输入按 `ci-build-inputs-${attempt}`、run/source 身份和 artifact ID 核对，`--failed` 可能沿用旧前置 job 而缺新 attempt 产物。固定首轮原件（run ID、SHA、checkout tree、attempt、日志）；确认外部基础设施故障时整次诊断复跑并单列，禁部分重跑或通过 PR 文案/空提交制造首绿。见 [CI workflow](../../.github/workflows/ci.yml)、[构建输入校验](../../scripts/ci-build-inputs.sh)、[首绿与豁免规则](../../AGENTS.md#3-风险档位统一-ci-口径与测试pr-门禁)。
+
+---
+
+## 八、5.0 工作台收口、架构提纯与发布链路优化（#496–#508）
+
+本章以 `main@c1a035236` 的合入源码与仓内回归用例为依据。#496–#499 收口了 5.0 / DSH 0.3.0-rc.4 工作台，后续在 MET-316 中继续收敛转发、历史证据与升级检查。部署耗时和共享 Dev 验收以对应环境、SHA、样本数及原始记录为准。
+
+| 工作台收口                                                        | 合入变化                                                                  |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| [#496](https://github.com/semiok/allrice-vm/pull/496) `7e4f8aff2` | 切换 rc.4 工作台与根路径，对齐原生输入事实及 Guest 交付清单（见 §八.6）。 |
+| [#497](https://github.com/semiok/allrice-vm/pull/497) `58499779e` | Steer 核对目标消息、原生输入来源与最终发布授权。                          |
+| [#498](https://github.com/semiok/allrice-vm/pull/498) `2689b99a4` | 收敛首轮 Stop 回执与原生事件时序，修复设置退出生命周期并对齐系统主题。    |
+| [#499](https://github.com/semiok/allrice-vm/pull/499) `f2c38e714` | 补齐 Office 导出冒烟证据，修复 follow claim 竞态并对齐工作台交互。        |
+
+### 8.1 固定导航与异步授权解耦（#507）
+
+- **固定位置先稳定，打开时核权。** 账号工作台的「自动化任务」导航独立于异步授权加载保持显示，实际打开及目录读取仍检查原生授权。回归用例挂起授权或目录响应，核对导航持续可见且授权未就绪时无越权打开。见[导航绑定](../../packages/dsh-web-composition/src/employee-automations.tsx)、[自动化侧栏浏览器用例](../../packages/dsh-web-composition/tests/automation-sidebar.browser-cases.ts)。
+- **去掉冗余过场，保留可操作的故障反馈。** 员工详情去掉读插件加载灰条，保留失败、重试和空状态，核对实际展示与操作结果。见 [#507](https://github.com/semiok/allrice-vm/pull/507)、[员工详情插件](../../packages/dsh-web-composition/src/employee-detail-plugins.tsx)。
+
+### 8.2 account-mux 流代际及最终发布核权（#500、#505）
+
+- **明确批次归属和旧流的结束点。** #500 将权限增量统一为 `frames + streamId` 封包，Web 按流校验大批量恢复、撤权增量及终止帧。取消后的迟到帧由旧流代际隔离，同 `streamId` 重开等旧席位释放，避免旧流结束帧污染新流。见 [#500](https://github.com/semiok/allrice-vm/pull/500)、[Web 转发与复用测试](../../apps/web/server/d-entry-native.test.mjs)。
+- **把普通根会话 follow 的最终核权集中到 Web 发送点。** #505 先认证 Web 内部发布通道。只有符合来源证明与帧条件的普通根会话 follow 转发才能省去 Worker 重复的 PG 发布授权读，Web 仍逐交付点复核。其他路径沿各自的发布闸。验证时在 Worker 拿到帧后、Web 发送前交错撤权，核对受保护帧交付为 0，再数 SQL、连接和锁深。见 [#505](https://github.com/semiok/allrice-vm/pull/505)、[Worker 转发](../../apps/worker/src/d-entry/account-workbench-http.ts)、[Web 发布闸](../../apps/web/server/d-entry-native.mjs)、[撤权竞态用例](../../apps/worker/test/authority-disclosure-races.integration.test.ts)。
+
+### 8.3 不可变历史证据与逐任务升级见证（#501、#502、#506）
+
+- **按回执和任务现状决定升级检查深度。** #501 缩小了已终结、受理证据一致且无待恢复事项的历史任务对 DSH 内部 occurrence 布局的重演依赖。非终态、恢复中、证据冲突或围栏未闭合的任务仍走严格校验。#506 要求每个符合条件的终态任务有自己的历史见证，不能拿同根其他任务的见证销账。保留回执、游标、历史和恢复检查。见 [#501](https://github.com/semiok/allrice-vm/pull/501)、[#506](https://github.com/semiok/allrice-vm/pull/506)、[升级检查](../../apps/worker/src/harness/dsh-native-release-check.ts)、[升级实库用例](../../apps/worker/test/p25/native-release-check.integration.test.ts)。
+- **共享不可变输入的证据，逐处判断当前授权。** #502 在同一不可变历史上复用用户输入分类及模型披露证据，减少重复解析、复制。可变检查副本重新分类，当前权限与披露决策独立执行。#506 按已提交成功回执恢复历史委派结果，实时团队回递继续核对原始原生请求身份。见 [#502](https://github.com/semiok/allrice-vm/pull/502)、[#506](https://github.com/semiok/allrice-vm/pull/506)、[历史投影](../../apps/worker/src/native-web/account-capabilities/history-projection.ts)、[模型披露](../../apps/worker/src/native-web/account-capabilities/model-disclosure.ts)、[委派回递](../../apps/worker/src/native-web/account-host/delegation.ts)。
+
+### 8.4 冷会话活动判断与有界并发采样（#503）
+
+- **先分清待处理数据和真实在途。** 全账号活动检查原已排除 Schedule 变更通知。#503 新排除项限于冷会话 `next-step` 中等未来回合的原生重复工具提醒，真实输入、待处理任务及活跃会话仍参与忙闲判断。修复的是提醒残留造成的假繁忙，直接影响空闲判断、排水和换代。见 [#503](https://github.com/semiok/allrice-vm/pull/503)、[活动探针](../../apps/worker/src/native-web/activity.ts)。
+- **用滑动窗口读取原生会话。** 最多六个原生读取并发，按会话预留两或三个读取名额。该会话的所有探针结束后即归还名额，有足够余量便接着采样下一会话。回归分别查冷态重复提醒、真实待办和慢读下的并发边界。见[活动用例](../../apps/worker/src/native-web/activity.test.ts)。
+
+### 8.5 安装测试收据复用与部署停机分段计时（#504）
+
+- **复用须核收据、输入和环境。** M1 安装器验证原测试收据及其来源，按输入与运行环境选择 `reused`（有效收据且输入一致）、`smoke`（仅指定冒烟输入发生可归类变化）或 `full`（其余变化或收据无效）。`smoke` 补跑受影响分片，其他结果维持原收据依据。见 [#504](https://github.com/semiok/allrice-vm/pull/504)、[安装选择与收据校验](../../scripts/m1/install-checks.py)、[安装测试](../../scripts/m1/test_install.py)。
+- **把停机时间写进发布收据。** `deploy-dev` 记录 11 个停机阶段的 `downtimePhaseMs`，例如恢复信息、Web 停服、Worker 排水、原生验证、数据库准备、进程启用和就绪。比较发布耗时须把负载、环境与复用模式对齐，再调同阶段预算。见[部署阶段计时](../../scripts/m1/deploy-dev)、[部署测试](../../scripts/m1/test_deploy_dev.py)。
+
+### 8.6 Account Guest 交付闭包与独立模块接入（#496）
+
+- **按目标运行环境列交付入口。** #496 把 `native-inbox-facts.mjs` 同步加入 Owner 和 Host 完整交付清单。VM Stage A 启动只需 Linux 布局模块，账号 Host 启动重投完整闭包，保留盘也要换掉旧模块。契约子路径由宿主解析后按 Guest 目标路径交付。见 [#496](https://github.com/semiok/allrice-vm/pull/496)、[交付清单](../../apps/worker/src/native-web/account-guest-artifacts.ts)。
+- **验证干净启动与保留盘重启两条路。** `guest-closure` 覆盖实际启动和旧模块替换。模块的运行时依赖须由清单明确交付或由 Guest 运行环境提供，纯类型导入单独核对。契约和数据库新能力可用 `./team-task-plugin` 一类 `exports` 子路径减少根入口竞争，再核共享注册、协议及迁移编号。见[闭包回归](../../apps/worker/src/native-web/account-capabilities/guest-closure.test.ts)、[contracts 导出](../../packages/contracts/package.json)、[database 导出](../../packages/database/package.json)。
+
+### 8.7 真实原生会话、首发受理与侧栏发布（#508）
+
+- **新建和恢复走真实 DSH Composer。** 侧栏 `+`、明确新建、零会话及员工已选定的自动化入口可立即创建或复用真实原生空会话。IndexedDB 留存创建意图与固定 UUID，回到原员工按会话和员工版本重新核权，普通空白复用还核最新目录及自动化资格。删除旧 `employee-session-draft.tsx` 仿制入口，由同一原生输入框承接新会话与历史。见 [#508](https://github.com/semiok/allrice-vm/pull/508)、[工作台入口](../../packages/dsh-web-composition/src/employee-account-workbench.ts)、[服务端创建](../../packages/database/src/d-entry-account-workbench.ts)。
+- **落库与发布历史分两步。** 空会话可以先落库，`awaitingFirstPrompt` 时侧栏隐藏。Host 权威受理首发后才发布到历史，首发失败可恢复编辑内容与附件，回执不明按原请求核对。创建请求立即发出，等待超过 200 ms 时复用「正在启动工作空间」过场，输入与首发的布局保持连续。Chromium 用 1440/390 CSS px、亮暗主题和输入扩展检验几何与首发连续性。见[首发证据](../../packages/database/src/d-entry-first-prompt.ts)、[过场时序](../../apps/web/lib/d-entry/account-workbench-timing.ts)、[引导与首发回归](../../packages/dsh-web-composition/tests/new-session-guide.browser-cases.ts)。
+
+### 8.8 跨登录存储隔离与同登录撤权边界（#508）
+
+- **按 `loginSessionId` 分桶。** 草稿续接用 IndexedDB，续接记录的 TTL 为 24 小时。原生编辑器受管存储用 `sessionStorage`。两者都以登录 ID 隔离，再按工作区、员工或会话等实际键限定读写。恢复原会话前重新核权。见[草稿续接](../../apps/web/lib/d-entry/account-draft-handoff.ts)、[原生编辑器存储](../../packages/dsh-web-composition/src/employee-draft-storage.ts)。
+- **登录失效只清退出的登录桶。** `401` 按失效请求的原登录清理。退出登录和改密绑定发起时的会话 ID，租户失权时也可核实原登录并走绑定登出（`204`）。迟到的绑定响应只处理原会话，不覆盖替换登录的 Cookie 和草稿。见[退出路由](../../apps/web/app/api/v1/auth/logout/route.ts)、[改密路由](../../apps/web/app/api/v1/auth/password/route.ts)、[入口登出用例](../../apps/web/app/chatflow/4.0/employee-entry-transition.browser.test.ts)。
+- **跨标签切号分开判断旧文档退场和旧桶清理。** 普通表单与降级脚本登录都沿服务端回执发布变更，以 BroadcastChannel 和存储事件让旧文档退场。清理以明确撤销的登录 ID 为准。落地时用 `__allrice_login` 绑定预期登录，由账号入口核验实际 Cookie 对应的会话。见[普通登录](../../apps/web/app/login/login-form.tsx)、[降级脚本](../../apps/web/app/login/login-fallback-script.ts)、[广播与清理](../../apps/web/lib/d-entry/auth-authority-broadcast.ts)、[登录浏览器用例](../../apps/web/app/login/auth-submit.browser.test.ts)。
+- **同一登录内撤销资源访问时保留未发送草稿。** 同 `loginSessionId` 的资源拒绝（`403 / 404 / 410 / WS 4403`）由服务端和发布闸按现权拒止，失权活跃视图退场，相关缓存和在途结果随权威状态失效。用户自己未发送的草稿仍留在该登录桶，后续恢复须重新核权。按 §4 收敛退场路径，禁用多级撤权响应头驱动本地草稿删除。见 [#508 合入源码](https://github.com/semiok/allrice-vm/commit/c1a035236e534e3d5406637b39578a48c2b489ad)、[工作台浏览器入口](../../apps/web/lib/d-entry/account-workbench-browser.ts)、[服务端发布授权](../../packages/database/src/d-entry-account-publication.ts)。
+
+### 8.9 清盘后未知首发的人工确认与本地意图退场（#508）
+
+- **按原首发请求 ID 区分三类回执。** 当前登录仍有权查询原请求，且旧根已有成功清盘审计、任务处于 `dispatching / recovering / uncertain / failed`、无原生消息 ID、无已受理或明确未受理证据时，符合清盘条件的未知结果返回 `purgedFailure`。只有 `nativeNotAccepted` 表示已有未受理证据。查询返回 `null` 只表示这次未取到该记录。见[首发回执查询](../../packages/database/src/d-entry-task-queue/intake.ts)、[清盘审计条件](../../packages/database/src/d-entry.ts)。
+- **用户确认后再次核回执，仅退休本地创建意图。** 复核仍是 `purgedFailure` 才可让本地意图退场。原任务保留未知结果，按 `S3` 禁止自动重放、重复扣费或强放队头。用实库夹具覆盖四种状态及有/无清盘审计，带模拟 `fetch` 的工作台单测核对再次确认和原提交动作不重复。见[回执重读与意图退场](../../apps/web/lib/d-entry/account-workbench-browser.ts)、[队列回放实库用例](../../packages/database/src/d-entry-task-queue/queue-replay.integration.test.ts)、[工作台用例](../../apps/web/lib/d-entry/account-workbench-browser.test.ts)。
 
 ---
 
