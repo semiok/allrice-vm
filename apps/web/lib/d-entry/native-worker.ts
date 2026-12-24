@@ -3,6 +3,7 @@ import {
   ApiErrorSchema,
   accountAttachmentBinary,
   accountPortalDeadlineHeader,
+  accountSelectionDeniedHeader,
   type AccountAttachmentQuery,
   type DEntrySelectionInput,
   type RequestContext,
@@ -70,6 +71,7 @@ export class DEntryWorkerProblem extends Error {
   constructor(
     readonly status: number,
     readonly problem: ReturnType<typeof ApiErrorSchema.parse>,
+    readonly draftScope?: 'account' | 'workspace',
   ) {
     super('The selected entry is not available');
   }
@@ -396,8 +398,14 @@ async function requestWorker(
   ) {
     const problem = await readDEntryWorkerJson(response, (value) => value);
     const parsed = ApiErrorSchema.safeParse(problem);
-    if (parsed.success)
-      throw new DEntryWorkerProblem(response.status, parsed.data);
+    if (parsed.success) {
+      const scope = response.headers.get(accountSelectionDeniedHeader);
+      throw new DEntryWorkerProblem(
+        response.status,
+        parsed.data,
+        scope === 'account' || scope === 'workspace' ? scope : undefined,
+      );
+    }
     throw new DEntryDependencyUnavailable('native-route');
   }
   return response;

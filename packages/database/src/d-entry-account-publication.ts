@@ -1045,10 +1045,12 @@ async function lockNativeSources(
   const byId = new Map(native.map((row) => [row.native_session_id, row]));
   if (
     roots.some((root) => {
-      const row = byThread.get(root.threadId!);
+      const threadId = root.threadId!.toLowerCase();
+      const employeeInstanceId = root.employeeInstanceId.toLowerCase();
+      const row = byThread.get(threadId);
       return (
         row?.native_session_id !== root.nativeSessionId ||
-        row?.employee_instance_id !== root.employeeInstanceId ||
+        row?.employee_instance_id !== employeeInstanceId ||
         (root.nativeRowVersion !== undefined &&
           row?.native_row !== root.nativeRowVersion) ||
         (root.nativeWorkspaceId !== undefined &&
@@ -1057,8 +1059,8 @@ async function lockNativeSources(
           const child = byId.get(id);
           return (
             child?.parent_native_session_id !== root.nativeSessionId ||
-            child?.thread_id !== root.threadId ||
-            child?.employee_instance_id !== root.employeeInstanceId ||
+            child?.thread_id !== threadId ||
+            child?.employee_instance_id !== employeeInstanceId ||
             child?.native_workspace_id !== row.native_workspace_id
           );
         })

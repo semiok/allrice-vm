@@ -43,6 +43,7 @@ import {
   accountPortalDeadlineHeader,
   accountPromptMaxEnvelopeBytes,
   accountRpcSchema,
+  accountSelectionDeniedHeader,
   accountSelectReceiptSchema,
   accountSelectSchema,
   accountSessionChangeSchema,
@@ -2576,6 +2577,13 @@ export function createDEntryAccountWorkbenchHandlers(
         : documentRevoked
           ? 410
           : undefined;
+      if (
+        !response.headersSent &&
+        statusDenied &&
+        failure instanceof DEntryAccountBrowserRevoked &&
+        failure.draftScope
+      )
+        response.setHeader(accountSelectionDeniedHeader, failure.draftScope);
       if (attachmentRequestId) {
         if (!request.complete && !response.headersSent)
           response.setHeader('connection', 'close');

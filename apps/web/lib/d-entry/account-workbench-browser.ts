@@ -3044,12 +3044,6 @@ export function createAccountWorkbenchBrowser(
           return;
         }
         acceptAccountReply(reply, renewing);
-        if (reply.status === 403 || reply.status === 404) {
-          const denied = accountStartupTarget(startup);
-          if (attested) cancel('denied', { denied });
-          else forbidDraftHandoff(denied);
-          return;
-        }
         if (reply.status === 202) {
           const state = accountPreparationResult.parse(
             await reply.json(),

@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { DataAccessError } from '@allrice/database';
 import {
+  accountSelectionDeniedHeader,
   dEntrySavedThreadUnavailable,
   DSH_INSTALLED_DISTRIBUTION,
 } from '@allrice/contracts';
@@ -35,6 +36,11 @@ import type * as SessionIdentity from '../../../../lib/identity/session';
 const authenticated = vi.hoisted(() => vi.fn());
 const requestAccount = vi.hoisted(() => vi.fn());
 const releasedAssets = vi.hoisted(() => vi.fn());
+const authorizeStartup = vi.hoisted(() => vi.fn());
+vi.mock('@allrice/database', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@allrice/database')>()),
+  requireDEntryAccountStartupIdentity: authorizeStartup,
+}));
 vi.mock('next/headers', () => ({
   headers: async () => new Headers(),
   cookies: async () => ({
@@ -69,6 +75,77 @@ const query = new URLSearchParams(selection).toString();
 const stamp = '1'.repeat(64);
 const accountId = '00000000-0000-4000-8000-000000000007';
 const vmId = '00000000-0000-4000-8000-000000000008';
+
+it.each(['renew', 'prepare'] as const)(
+  'keeps a still-authorized startup retryable after a rejected directory (%s)',
+  async (operation) => {
+    authorizeStartup.mockResolvedValueOnce(undefined);
+    requestAccount.mockRejectedValueOnce(
+      new DEntryWorkerProblem(404, {
+        error: {
+          code: 'RESOURCE_NOT_FOUND',
+          message: 'The selected entry is not available',
+          requestId: accountId,
+          retryable: false,
+        },
+      }),
+    );
+    const request = new Request(
+      'https://allrice.test/api/v1/d-entry/account/' + operation,
+      {
+        method: 'POST',
+        headers: {
+          origin: 'https://allrice.test',
+          'content-type': 'application/json',
+          'x-allrice-expected-session-id': context.sessionId,
+        },
+        body: JSON.stringify(
+          operation === 'renew'
+            ? { selection, vmId, manifestSha256: stamp }
+            : { selection },
+        ),
+      },
+    );
+    const response = await controlAccountWorkbench(request, operation);
+    expect(authorizeStartup).toHaveBeenCalledExactlyOnceWith(
+      context,
+      selection,
+    );
+    expect(response.status).toBe(503);
+    expect(response.headers.has(accountSelectionDeniedHeader)).toBe(false);
+  },
+);
+
+it('preserves confirmed account withdrawal from the Worker status response', async () => {
+  requestAccount.mockRejectedValueOnce(
+    new DEntryWorkerProblem(
+      403,
+      {
+        error: {
+          code: 'RESOURCE_NOT_FOUND',
+          message: 'The selected entry is not available',
+          requestId: accountId,
+          retryable: false,
+        },
+      },
+      'account',
+    ),
+  );
+  const request = new Request(
+    'https://allrice.test/api/v1/d-entry/account/status',
+    {
+      method: 'POST',
+      headers: {
+        origin: 'https://allrice.test',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ accountId, workspaceId: selection.workspaceId }),
+    },
+  );
+  const response = await controlAccountWorkbench(request, 'status');
+  expect(response.status).toBe(403);
+  expect(response.headers.get(accountSelectionDeniedHeader)).toBe('account');
+});
 
 it.each([
   [true, false],
@@ -227,6 +304,7 @@ function settingsReply(rpcId: string, preference: unknown) {
 
 beforeEach(() => {
   authenticated.mockReset().mockResolvedValue(context);
+  authorizeStartup.mockReset();
   requestAccount
     .mockReset()
     .mockImplementation(async (_input, operation, fields) => {

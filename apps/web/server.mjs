@@ -244,7 +244,12 @@ export function handleDEntryBrowserHttp(
           attachmentRequestId,
         );
       let status =
-        accountRenewal || openingAccountApi || citationRecheck ? 503 : 403;
+        accountRenewal ||
+        openingAccountApi ||
+        (openingAccount && scope) ||
+        citationRecheck
+          ? 503
+          : 403;
       let entryDraftScope;
       let selectionDraftScope;
       let panelAccessLoss;

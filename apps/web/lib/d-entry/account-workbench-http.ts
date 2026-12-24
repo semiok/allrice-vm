@@ -942,13 +942,16 @@ export async function controlAccountWorkbench(
             selection,
           });
         } catch (error) {
-          if (error instanceof DEntryWorkerProblem && error.status === 404) {
+          if (
+            error instanceof DEntryWorkerProblem &&
+            [403, 404].includes(error.status)
+          ) {
             const denied = await accountStartupDenial(
               input.context,
               selection,
               410,
             );
-            if (denied) return reply(denied);
+            return reply(denied ?? new Response(null, { status: 503 }));
           }
           throw error;
         }
@@ -1059,7 +1062,7 @@ export async function controlAccountWorkbench(
               fields.selection,
               error.status,
             );
-            if (denied) return reply(denied);
+            return reply(denied ?? new Response(null, { status: 503 }));
           }
           throw error;
         }
@@ -1560,7 +1563,14 @@ export async function controlAccountWorkbench(
       error instanceof DEntryWorkerProblem &&
       error.status === 403
     )
-      return reply(new Response(null, { status: 403 }));
+      return reply(
+        new Response(null, {
+          status: 403,
+          ...(error.draftScope && {
+            headers: { [accountSelectionDeniedHeader]: error.draftScope },
+          }),
+        }),
+      );
     const response = reply(dEntryErrorResponse(error));
     if (entryToken) markAccountEntryAttempt(response, entryToken);
     if (operation === 'attachment' && error instanceof DEntryWorkerProblem)
