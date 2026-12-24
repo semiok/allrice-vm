@@ -3701,18 +3701,12 @@ it(
 
 describe('released profile HTTP publication', () => {
   let releaseRoot: string | undefined;
+  let releasedProfile: Awaited<ReturnType<typeof prepareReleasedProfile>>;
 
   beforeAll(async () => {
     const root = await mkdtemp(join(tmpdir(), 'allrice-profile-release-'));
     releaseRoot = root;
-    await promisify(execFile)(
-      process.execPath,
-      [
-        'packages/dsh-web-composition/build-web-entry.mjs',
-        join(root, 'release'),
-      ],
-      { timeout: 20_000 },
-    );
+    releasedProfile = await prepareReleasedProfile(join(root, 'release'));
   }, 25_000);
 
   afterAll(async () => {
@@ -3725,13 +3719,12 @@ describe('released profile HTTP publication', () => {
     verifyQueuedHttpWriters,
   );
 
-  async function verifyQueuedHttpWriters() {
-    const root = releaseRoot;
-    if (!root) throw Error('Missing released profile build');
-    // The fixture stack joins the HTTP writers before deleting the release.
-    closes.push(() => rm(root, { recursive: true, force: true }));
-    releaseRoot = undefined;
-    const directory = join(root, 'release');
+  async function prepareReleasedProfile(directory: string) {
+    await promisify(execFile)(
+      process.execPath,
+      ['packages/dsh-web-composition/build-web-entry.mjs', directory],
+      { timeout: 20_000 },
+    );
     const raw = JSON.parse(
       await readFile(join(directory, 'artifact.json'), 'utf8'),
     );
@@ -3765,6 +3758,25 @@ describe('released profile HTTP publication', () => {
       },
       source,
     );
+    return {
+      directory,
+      raw,
+      graph,
+      read,
+      source,
+      largeAsset,
+      largeByteLength: largeBytes.length,
+    };
+  }
+
+  async function verifyQueuedHttpWriters() {
+    const root = releaseRoot;
+    if (!root) throw Error('Missing released profile build');
+    // The fixture stack joins the HTTP writers before deleting the release.
+    closes.push(() => rm(root, { recursive: true, force: true }));
+    releaseRoot = undefined;
+    const { directory, raw, graph, read, source, largeAsset, largeByteLength } =
+      releasedProfile;
     // This runs the released app profile builder and actual non-owner Cordis
     // Peer. Only the VM receipt/current PostgreSQL lease is fixture-owned.
     const ownerProof: ProfileProof = { directory, graph, read };
@@ -4473,7 +4485,7 @@ describe('released profile HTTP publication', () => {
           const headers = await wire.head(status);
           if (unrelated) expect(headers.get('connection')).toBe('close');
           expect(headers.get('content-length')).not.toBe(
-            String(largeBytes.length),
+            String(largeByteLength),
           );
           if (status === 404) expect(headers.get('content-length')).toBe('0');
           const data = await wire.body(headers);
