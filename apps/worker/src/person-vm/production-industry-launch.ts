@@ -55,7 +55,8 @@ export function createProductionIndustryLaunch(input: {
   const lookup = (
     organizationId: string,
     sql: Parameters<typeof readOrganizationIndustryLaunch>[0] = database,
-  ) => installed ? readOrganizationIndustryLaunch(sql, organizationId, science.packId) : Promise.resolve(null);
+    lockOrganization = false,
+  ) => installed ? readOrganizationIndustryLaunch(sql, organizationId, science.packId, lockOrganization) : Promise.resolve(null);
   const scopes = new AsyncLocalStorage<{
     organizationId: string;
     evidence: Awaited<ReturnType<typeof lookup>>;
@@ -107,7 +108,7 @@ export function createProductionIndustryLaunch(input: {
       sql: Parameters<typeof readOrganizationIndustryLaunch>[0],
     ) {
       const scope = selected(organizationId);
-      if (!scope || !isDeepStrictEqual(scope.evidence, await lookup(organizationId, sql)))
+      if (!scope || !isDeepStrictEqual(scope.evidence, await lookup(organizationId, sql, true)))
         throw retryable();
       signal.throwIfAborted();
     },
@@ -125,7 +126,7 @@ export function createProductionIndustryLaunch(input: {
       const proof = await maintenance.withReleaseReadOnlyMount(disk, signal, async (mount, image, backing) => {
         const bytes = await readStoppedVmSeal(mount);
         const original = JSON.parse(bytes.toString());
-        if (original.version === desired) return;
+        if (original.version === desired && original.launch?.memoryMiB === scope.profile.memoryMiB) return;
         if (![3, 4].includes(original.version)) throw retryable();
         await prove();
         const workFile = await readPersonVmWorkDiskFile(mount, signal);
@@ -148,7 +149,7 @@ export function createProductionIndustryLaunch(input: {
       const controlsHost = native.readonlyCommandMemoryDirectory.hostDirectory;
       const result = await resign.apply({
         phase: 'stopped', transition,
-        operationId: operationId([row.vmId, row.leaseEpoch, transition, scope.evidence?.revision]),
+        operationId: operationId([row.vmId, proof.digest, transition, scope.profile.memoryMiB]),
         scope: { vmId: row.vmId, organizationId: row.organizationId, personId: row.personId },
         tier: row.diskTier,
         originalDigest: proof.digest,

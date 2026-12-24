@@ -21,6 +21,8 @@ describe('Linux storage platform', () => {
     });
     await disk.detach(image, point, signal);
     expect(run.mock.calls[1]?.[0].args.slice(-3)).toEqual(['unmount', image, point]);
+    await disk.detachResidue?.(image, point, signal);
+    expect(run.mock.calls[2]?.[0].args.slice(-3)).toEqual(['unmount-residue', image, point]);
     expect(await disk.images(signal)).toEqual([]);
   });
 

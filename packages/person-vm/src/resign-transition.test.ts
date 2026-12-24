@@ -43,6 +43,14 @@ describe('stopped artifact transitions', () => {
     })).toThrow();
   });
 
+  it('permits a v4 memory-tier change only with the same approved volumes', () => {
+    const resized = { ...withIndustry, launch: { ...withIndustry.launch, memoryMiB: 8192 } };
+    expect(() => assertResignTransition('industry-enable', withIndustry, resized)).not.toThrow();
+    expect(() => assertResignTransition('industry-enable', withIndustry, {
+      ...resized, launch: { ...resized.launch, readOnlyVolumes: [{ artifactId: 'other', role: 'data' }] },
+    })).toThrow();
+  });
+
   it('applies only the exact old-to-new restore work identity', () => {
     const restored = { ...work, inode: '999', accountImage: { ...work.accountImage, inode: '123' } };
     expect(rebindRestoredReadonlyReference(before, { original: work, restored }))

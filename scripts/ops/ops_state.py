@@ -123,15 +123,13 @@ class Installation:
 
     def release_dir(self, digest):
         require(MANIFEST.fullmatch(digest), 'OPS_RELEASE_DIGEST_INVALID')
-        return self.releases / digest
+        return self.releases / digest.removeprefix('sha256:')
 
     def environment(self, digest):
-        installation = self.site['installation']
+        directory = self.instances / digest.removeprefix('sha256:')
+        installation = load(operator_file(directory / 'configuration.json'))
         portal = installation['portal']
-        env = load(operator_file(sealed_path(self.site['environmentFile']), secret=True))
-        require(all(isinstance(value, str) for value in env.values()) and
-                not (set(env) & {'NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'PATH'}),
-                'OPS_SERVICE_ENVIRONMENT_INVALID')
+        env = self.read_environment(directory / 'environment.json')
         return {
             **env,
             'ALLRICE_DEPLOYMENT_PROFILE': installation['profile'],
@@ -142,21 +140,31 @@ class Installation:
             'ALLRICE_INSTALLATION_CAPABILITIES': ','.join(installation['capabilities']),
             'ALLRICE_RELEASE_PUBLIC_KEY_FILE': self.site['releasePublicKey'],
             'ALLRICE_INSTALLATION_PUBLIC_KEY_FILE': self.site['instancePublicKey'],
-            'ALLRICE_INSTALLATION_DIRECTORY': str(self.instances / digest),
+            'ALLRICE_INSTALLATION_DIRECTORY': str(directory),
             'ALLRICE_OPS_ADMISSION_FILE': str(self.admission),
             'ALLRICE_RELEASE_MANIFEST_DIGEST': digest,
+            'ALLRICE_DSH_CORDIS_CONFIG': str(self.release_dir(digest) /
+                                             'apps/worker/dsh/allrice-restricted.cordis.yml'),
             'ALLRICE_WORKER_HOST': '127.0.0.1',
             'NODE_ENV': 'production',
             'ALLRICE_DEV_MAINTENANCE_ENABLED': '0',
             'PLAYWRIGHT_BROWSERS_PATH': str(self.release_dir(digest) / 'browsers'),
         }
 
+    def read_environment(self, path):
+        env = load(operator_file(path, secret=True))
+        require(all(isinstance(value, str) for value in env.values()) and
+                not (set(env) & {'NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'PATH'}),
+                'OPS_SERVICE_ENVIRONMENT_INVALID')
+        return env
+
     def verify_installed(self, digest):
         bundle = self.release_dir(digest)
         env = self.environment(digest)
         verified = self.control(['verify-installation', bundle], env=env)
         require(verified['manifestDigest'] == digest, 'OPS_RELEASE_DIGEST_CHANGED')
-        return verified, {**env, 'ALLRICE_RELEASE_SHA': verified['manifest']['sourceSha']}
+        return verified, {**env, 'ALLRICE_RELEASE_SHA': verified['manifest']['sourceSha'],
+                          'ALLRICE_DSH_NATIVE_ARTIFACT_ID': verified['manifest']['dshNativeArtifactId']}
 
     def stage(self, source, host_config):
         origin = sealed_path(source)
@@ -178,17 +186,25 @@ class Installation:
             require(copy['manifestDigest'] == digest, 'OPS_COPY_DIGEST_CHANGED')
             os.rename(stage, bundle)
             sync_directory(self.releases)
-        guest = self.guest_artifacts / verified['manifest']['guestManifestDigest']
+        guest = self.guest_artifacts / verified['manifest']['guestManifestDigest'].removeprefix('sha256:')
         if not guest.exists():
             temporary = self.guest_artifacts / ('.incoming-' + uuid.uuid4().hex)
             shutil.copytree(bundle / 'guest', temporary, symlinks=True)
+            for current, directories, files in os.walk(temporary / 'cache', topdown=False):
+                for child in directories + files:
+                    require(not (Path(current) / child).is_symlink(), 'OPS_OCI_CACHE_ALIAS')
+                for child in files:
+                    (Path(current) / child).chmod(0o444)
+                Path(current).chmod(0o555)
             os.rename(temporary, guest)
             sync_directory(self.guest_artifacts)
-        instance = self.instances / digest
+        instance = self.instances / digest.removeprefix('sha256:')
         if not instance.exists():
             staging = self.instances / ('.incoming-' + uuid.uuid4().hex)
             staging.mkdir(mode=0o750)
             atomic_json(staging / 'configuration.json', self.site['installation'])
+            atomic_json(staging / 'environment.json',
+                        self.read_environment(sealed_path(self.site['environmentFile'])))
             source_config = operator_file(sealed_path(host_config))
             atomic_json(staging / 'person-vm-host.json', load(source_config), 0o640)
             self.control(['seal-installation', bundle, self.site['releasePublicKey'],

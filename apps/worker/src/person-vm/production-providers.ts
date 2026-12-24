@@ -92,7 +92,9 @@ export async function createProductionPersonVmProviders(
     platformLaunch,
     nativeConfiguration.publicImageCache && {
       ...platformLaunch,
-      cache: nativeConfiguration.publicImageCache,
+      cache: deploymentProfile() === 'dev'
+        ? nativeConfiguration.publicImageCache
+        : { ...nativeConfiguration.publicImageCache, sourceOwner: 'root' },
     },
   );
   const { preprovision } = configuration;

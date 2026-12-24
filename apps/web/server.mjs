@@ -613,7 +613,9 @@ export class AllRiceHttpServer extends Server {
       }
       if (this.formalPortal && !this.previewGateway?.matches(args[0])) {
         const { host, origin } = args[0].headers;
-        if (!origin || productionPortalOrigin(host) !== origin) {
+        const expectedOrigin = productionPortalOrigin(host);
+        const device = this.bridgeGateway && args[0].url === bridgeSocketPath;
+        if (!expectedOrigin || (device ? origin !== undefined : origin !== expectedOrigin)) {
           rejectHttpOnlyUpgrade(...args);
           return true;
         }

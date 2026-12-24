@@ -1,4 +1,5 @@
 import { encryptionKey, seal, unseal } from './mcp-credentials.ts';
+import { disabledMcpAppEndpoints, mcpDeploymentAllows, mcpDeploymentConfigured } from './mcp-installation.ts';
 import {
   githubMcpOAuthReady,
   readGithubMcpOAuthClient,
@@ -350,6 +351,8 @@ export function createMcpStore(
           and c.workspace_id=${scope.workspaceId}
           and (c.managed_by is null or c.managed_by=${scope.actorId})
           and (select allowed from authorized)
+          ${!bindingId ? sql`and ${mcpDeploymentConfigured()}
+            and not (c.endpoint=any(${disabledMcpAppEndpoints()}::text[]))` : sql``}
           ${bindingId ? sql`and c.binding_id=${bindingId}` : sql``}
           ${
             page
@@ -397,7 +400,7 @@ export function createMcpStore(
       outputSchema: frozen.outputSchema,
     };
     if (
-      !connection.enabled ||
+      !connection.enabled || !mcpDeploymentAllows(connection.endpoint) ||
       connection.disconnected ||
       connection.member_revision !== (frozen.memberRevision ?? 0) ||
       connection.revision !== frozen.connectionRevision ||
@@ -424,6 +427,7 @@ export function createMcpStore(
       { requireGithubOAuth = false } = {},
     ) {
       const creation = CreateMcpConnectionInputSchema.parse(input);
+      if (!mcpDeploymentAllows(creation.endpoint)) throw new McpError('MCP_UNAVAILABLE');
       const scope = adminScope(context, creation.workspaceId);
       const bindingId = randomUUID();
       const definitionId = randomUUID();
@@ -484,7 +488,8 @@ export function createMcpStore(
         const row = await read(scope, input.connectionId, tx);
         if (options.memberManaged && row.managed_by !== scope.actorId)
           throw new McpError('MCP_DENIED');
-        if (!row.enabled || row.disconnected) throw new McpError('MCP_DENIED');
+        if (!row.enabled || row.disconnected || !mcpDeploymentAllows(row.endpoint))
+          throw new McpError('MCP_DENIED');
         const revision = row.revision + 1;
         await tx`update allrice_mcp_binding_config set revision=${revision},auth_kind='bearer',oauth_envelope=null,oauth_stage='none',oauth_state_hash=null,oauth_expires_at=null,credential_envelope=${tx.json(seal(token, key(), aad(scope, row.id, revision)))},discovery_state=${options.memberManaged ? 'queued' : 'idle'},discovery_code=null,discovery_owner=null,discovery_token_hash=null,discovery_lease_expires_at=null where binding_id=${row.id}`;
         await tx`update allrice_connector_bindings set credential_reference=${`mcp:${row.id}:r${revision}`},updated_at=now() where id=${row.id}`;
@@ -521,7 +526,8 @@ export function createMcpStore(
         const row = await read(scope, input.connectionId, tx);
         if (options.memberManaged && row.managed_by !== scope.actorId)
           throw new McpError('MCP_DENIED');
-        if (!row.enabled || row.disconnected) throw new McpError('MCP_DENIED');
+        if (!row.enabled || row.disconnected || !mcpDeploymentAllows(row.endpoint))
+          throw new McpError('MCP_DENIED');
         const result =
           await tx`update allrice_mcp_binding_config set discovery_state='queued',discovery_code=null where binding_id=${row.id} and (discovery_state <> 'running' or discovery_lease_expires_at < clock_timestamp()) returning binding_id`;
         if (!result.length) throw new McpError('MCP_UNAVAILABLE');
@@ -531,6 +537,7 @@ export function createMcpStore(
     },
     async claimDiscovery(workerId: string): Promise<McpDiscoveryLease | null> {
       UuidSchema.parse(workerId);
+      if (!mcpDeploymentConfigured()) return null;
       const token = randomBytes(32).toString('hex');
       return db().begin(async (tx) => {
         const [row] = await tx<
@@ -544,7 +551,9 @@ export function createMcpStore(
             credential_reference: string;
             client_kind: 'sdk' | 'dsh';
           }[]
-        >`select c.binding_id,c.organization_id,c.workspace_id,c.revision,c.endpoint,c.client_kind,b.created_by,b.credential_reference from allrice_mcp_binding_config c join allrice_connector_bindings b on b.id=c.binding_id join allrice_connector_definitions d on d.id=b.connector_id where c.transport='streamable_http' and b.enabled and d.enabled and (c.discovery_state='queued' or (c.discovery_state='running' and c.discovery_lease_expires_at < clock_timestamp())) order by c.binding_id for update of c skip locked limit 1`;
+        >`select c.binding_id,c.organization_id,c.workspace_id,c.revision,c.endpoint,c.client_kind,b.created_by,b.credential_reference from allrice_mcp_binding_config c join allrice_connector_bindings b on b.id=c.binding_id join allrice_connector_definitions d on d.id=b.connector_id where c.transport='streamable_http' and b.enabled and d.enabled
+          and not (c.endpoint=any(${disabledMcpAppEndpoints()}::text[]))
+          and (c.discovery_state='queued' or (c.discovery_state='running' and c.discovery_lease_expires_at < clock_timestamp())) order by c.binding_id for update of c skip locked limit 1`;
         if (!row) return null;
         await tx`update allrice_mcp_binding_config set discovery_state='running',discovery_owner=${workerId},discovery_token_hash=${hash(token)},discovery_lease_expires_at=clock_timestamp()+interval '60 seconds' where binding_id=${row.binding_id}`;
         return {
@@ -564,6 +573,8 @@ export function createMcpStore(
     },
     async discoveryCredential(lease: McpDiscoveryLease) {
       const row = await read(lease.scope, lease.connectionId);
+      if (!mcpDeploymentAllows(row.endpoint) || row.endpoint !== lease.endpoint)
+        throw new McpError('MCP_DISCOVERY_STALE');
       if (row.managed_by) await workspaceCurrentAdmin(db(), lease.scope, true);
       const [valid] =
         await db()`select binding_id from allrice_mcp_binding_config where binding_id=${lease.connectionId} and revision=${lease.revision} and discovery_state='running' and discovery_token_hash=${hash(lease.token)} and discovery_lease_expires_at > clock_timestamp()`;
@@ -593,9 +604,10 @@ export function createMcpStore(
         throw new McpError('MCP_INVALID_SCHEMA');
       await db().begin(async (tx) => {
         const [valid] =
-          await tx`select c.binding_id,c.managed_by from allrice_mcp_binding_config c join allrice_connector_bindings b on b.id=c.binding_id where c.binding_id=${lease.connectionId} and c.organization_id=${lease.scope.organizationId} and c.workspace_id=${lease.scope.workspaceId} and c.revision=${lease.revision} and c.discovery_state='running' and c.discovery_token_hash=${hash(lease.token)} and c.discovery_lease_expires_at > clock_timestamp() and b.enabled for update of c`;
+          await tx<{ binding_id: string; managed_by: string | null; endpoint: string }[]>`select c.binding_id,c.managed_by,c.endpoint from allrice_mcp_binding_config c join allrice_connector_bindings b on b.id=c.binding_id where c.binding_id=${lease.connectionId} and c.organization_id=${lease.scope.organizationId} and c.workspace_id=${lease.scope.workspaceId} and c.revision=${lease.revision} and c.discovery_state='running' and c.discovery_token_hash=${hash(lease.token)} and c.discovery_lease_expires_at > clock_timestamp() and b.enabled for update of c`;
         if (!valid) throw new McpError('MCP_DISCOVERY_STALE');
         if (discovered) {
+          if (!mcpDeploymentAllows(valid.endpoint)) throw new McpError('MCP_DISCOVERY_STALE');
           const names = discovered.map((t) => t.name);
           await tx`update allrice_mcp_tool_grants set available=false,allowed=false,grant_revision=grant_revision+1 where binding_id=${lease.connectionId} and available and not (tool_name=any(${tx.array(names)}))`;
           for (const tool of discovered) {
@@ -626,7 +638,8 @@ export function createMcpStore(
         const row = await read(scope, grant.connectionId, tx);
         if (options.memberManaged && row.managed_by !== scope.actorId)
           throw new McpError('MCP_DENIED');
-        if (!row.enabled || row.disconnected) throw new McpError('MCP_DENIED');
+        if (!row.enabled || row.disconnected || (grant.allowed && !mcpDeploymentAllows(row.endpoint)))
+          throw new McpError('MCP_DENIED');
         const updated =
           await tx`update allrice_mcp_tool_grants set allowed=${grant.allowed},risk=${grant.risk},grant_revision=grant_revision+1,granted_by=${scope.actorId},updated_at=now() where binding_id=${row.id} and revision_id=${grant.revisionId} and available returning tool_name`;
         if (!updated.length) throw new McpError('MCP_DENIED');
@@ -644,10 +657,13 @@ export function createMcpStore(
       transaction?: Tx,
     ): Promise<FrozenMcpTool[]> {
       const scope = McpScopeSchema.parse(scopeInput);
+      if (!mcpDeploymentConfigured()) return [];
       const sql = transaction ?? db();
       const rows = await sql<
         { binding_id: string }[]
-      >`select c.binding_id,c.managed_by from allrice_mcp_binding_config c join allrice_connector_bindings b on b.id=c.binding_id join allrice_connector_definitions d on d.id=b.connector_id where c.transport='streamable_http' and c.organization_id=${scope.organizationId} and c.workspace_id=${scope.workspaceId} and b.enabled and d.enabled and (c.managed_by is null or c.managed_by=${scope.actorId}) and not exists(select 1 from allrice_mcp_member_connections x where x.binding_id=c.binding_id and x.user_id=${scope.actorId} and not x.connected)`;
+      >`select c.binding_id,c.managed_by from allrice_mcp_binding_config c join allrice_connector_bindings b on b.id=c.binding_id join allrice_connector_definitions d on d.id=b.connector_id where c.transport='streamable_http' and c.organization_id=${scope.organizationId} and c.workspace_id=${scope.workspaceId} and b.enabled and d.enabled and (c.managed_by is null or c.managed_by=${scope.actorId})
+        and not (c.endpoint=any(${disabledMcpAppEndpoints()}::text[]))
+        and not exists(select 1 from allrice_mcp_member_connections x where x.binding_id=c.binding_id and x.user_id=${scope.actorId} and not x.connected)`;
       const frozen: FrozenMcpTool[] = [];
       for (const row of rows) {
         if (connectionIds && !connectionIds.includes(row.binding_id)) continue;
@@ -706,6 +722,7 @@ export function createMcpStore(
         const row = await read(scope, input.connectionId, tx);
         if (
           !row.enabled ||
+          !mcpDeploymentAllows(row.endpoint) ||
           row.disconnected ||
           row.managed_by !== scope.actorId
         )
@@ -746,6 +763,7 @@ export function createMcpStore(
       callbackUrl: string;
     }) {
       if (
+        !mcpDeploymentAllows(MCP_APPS.github.endpoint) ||
         !/^[a-f0-9]{64}$/.test(input.state) ||
         (!input.code && !input.error) ||
         (input.code?.length ?? 0) > 4096
@@ -797,7 +815,7 @@ export function createMcpStore(
       const scope = workspaceAdminScope(context, workspaceId);
       const row = await read(scope, connectionId);
       if (
-        !row.enabled ||
+        !row.enabled || !mcpDeploymentAllows(row.endpoint) ||
         row.disconnected ||
         row.managed_by !== scope.actorId ||
         row.oauth_stage !== 'redirect'
@@ -854,7 +872,7 @@ export function createMcpStore(
         const row = await read(scope, match.binding_id, tx);
         const [current] =
           await tx`select binding_id from allrice_mcp_binding_config where binding_id=${row.id} and oauth_state_hash=${hash(input.state)} and oauth_stage='redirect' and oauth_expires_at>clock_timestamp()`;
-        if (!current || !row.enabled || row.disconnected)
+        if (!current || !row.enabled || row.disconnected || !mcpDeploymentAllows(row.endpoint))
           throw new McpError('MCP_DENIED');
         const data = JSON.parse(
           unseal(
@@ -896,7 +914,7 @@ export function createMcpStore(
           : access.tool.connectionRevision;
       const check = async () => {
         const row = await read(scope, id);
-        if (row.revision !== revision || !row.enabled || row.disconnected)
+        if (row.revision !== revision || !row.enabled || row.disconnected || !mcpDeploymentAllows(row.endpoint))
           throw new McpError('MCP_DENIED');
         if ('lease' in access) {
           const [lease] =
@@ -951,6 +969,7 @@ export function createMcpStore(
         await currentMember(tx, scope);
         await lockConnection(scope, input.connectionId, tx);
         const row = await read(scope, input.connectionId, tx);
+        if (input.connected && !mcpDeploymentAllows(row.endpoint)) throw new McpError('MCP_DENIED');
         await tx`insert into allrice_mcp_member_connections(organization_id,workspace_id,binding_id,user_id,connected,removed)
           values(${scope.organizationId},${scope.workspaceId},${row.id},${scope.actorId},${input.connected},${input.remove ?? false})
           on conflict(binding_id,user_id) do update set connected=excluded.connected,removed=excluded.removed,

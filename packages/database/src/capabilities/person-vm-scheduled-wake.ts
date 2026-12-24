@@ -615,20 +615,23 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
           wake_at: Date | null;
           retry_at: Date | null;
           attempts: number;
+          stopped_instance_id: string | null;
+          stopped_lease_epoch: string | null;
           transferable: boolean;
         }[]>`
           select p.vm_id,p.instance_id,p.lease_epoch,p.plan_id,p.receipt_ids,
             p.target_at,p.wake_at,p.retry_at,p.attempts,
+            vm.instance_id stopped_instance_id,vm.lease_epoch stopped_lease_epoch,
             p.state='waiting' and vm.phase in ('stopped','cold')
               and vm.egress_receipt is null and vm.lease_owner is null
               and receipt.result='succeeded' as transferable
           from person_vm_scheduled_wakes p
           left join person_virtual_machines vm on vm.person_id=p.person_id
             and vm.vm_id=p.vm_id and vm.organization_id=p.organization_id
-            and vm.instance_id=p.instance_id and vm.lease_epoch=p.lease_epoch
             and vm.disk_retained
           left join lateral (${wakeReceipt(tx, true)}) receipt on ${wakePlanMatchesReceipt(tx)}
-          where p.state in ('claimed','waiting','unknown') and p.revoked_at is null
+          where p.state in ('claimed','unknown')
+            or (p.state='waiting' and p.revoked_at is null)
           order by p.person_id
         `;
         active.throwIfAborted();

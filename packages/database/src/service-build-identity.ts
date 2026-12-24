@@ -110,7 +110,7 @@ interface ServiceIdentity {
 }
 export type ServiceBuildIdentity = ServiceIdentity & (
   | { version: 1; environment: 'dev' }
-  | { version: 2; environment: 'prod'; installationId: string; profile: InstallationConfiguration['profile'] }
+  | { version: 2; environment: 'prod'; installationId: string; profile: InstallationConfiguration['profile']; dshNativeArtifactId: string }
 );
 
 type InstalledRelease = Awaited<ReturnType<typeof readInstalledRelease>>;
@@ -495,6 +495,7 @@ export async function verifyServiceBuildIdentity(input: {
       environment: 'prod',
       installationId: sealed.installation.installationId,
       profile: sealed.installation.profile,
+      dshNativeArtifactId: manifest.dshNativeArtifactId,
       repository: manifest.repository,
       repositoryId: manifest.repositoryId,
       mode: 'production',

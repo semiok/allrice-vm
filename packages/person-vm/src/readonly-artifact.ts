@@ -1382,6 +1382,12 @@ export function assertResignTransition(
   const unchanged = (volumes: unknown[]) =>
     volumes.filter((volume) => object(volume).role === undefined);
   const enabling = transition === 'industry-enable';
+  if (enabling && oldVersion === 4 && newVersion === 4) {
+    if (oldMemory === newMemory || newVolumes.length === unchanged(newVolumes).length ||
+        !isDeepStrictEqual(oldVolumes, newVolumes) || !isDeepStrictEqual(oldWork, newWork))
+      invalid();
+    return;
+  }
   if (oldVersion !== (enabling ? 3 : 4) || newVersion !== (enabling ? 4 : 3) ||
       !isDeepStrictEqual(oldWork, newWork) ||
       !isDeepStrictEqual(unchanged(oldVolumes), unchanged(newVolumes)) ||

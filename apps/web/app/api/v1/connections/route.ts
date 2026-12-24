@@ -1,5 +1,5 @@
 import { runtimeFeatureEnabled } from '@allrice/contracts';
-import { deploymentProfile, installationAllows } from '@allrice/contracts/deployment';
+import { deploymentProfile } from '@allrice/contracts/deployment';
 import {
   MemberConnectionMutationSchema,
   ConnectMcpAppSchema,
@@ -15,6 +15,7 @@ import {
   GithubMcpOAuthUnavailable,
   IdentityError,
   mcpConnectionPageSize,
+  mcpDeploymentAllows,
 } from '@allrice/database';
 import { requireRequestContext } from '../../../../lib/identity/session';
 import { sameOriginBrowserWrite } from '../../../../lib/identity/request-origin';
@@ -74,14 +75,11 @@ async function memberContext(request: Request) {
 }
 
 async function availableApps() {
-  const dev = deploymentProfile() === 'dev';
-  const installed = runtimeFeatureEnabled('ALLRICE_CLOUD_MCP_ENABLED');
-  const oauthReady = (dev || installed) && await githubMcpOAuthReady();
+  const github = mcpDeploymentAllows(MCP_APPS.github.endpoint);
   return {
-    dev, installed, oauthReady,
-    github: dev || oauthReady,
-    linear: dev || (installed && installationAllows('linear') &&
-      !!process.env.ALLRICE_MCP_CREDENTIAL_KEY),
+    oauthReady: github && await githubMcpOAuthReady(),
+    github,
+    linear: mcpDeploymentAllows(MCP_APPS.linear.endpoint),
   };
 }
 
@@ -102,7 +100,7 @@ export async function GET(request: Request) {
       browserLoginSessionId: context.sessionId,
     });
     const available = await availableApps();
-    const { dev, installed, oauthReady } = available;
+    const { oauthReady } = available;
     const rows = page
       ? await store.list(context, workspaceId, page)
       : await store.list(context, workspaceId);
@@ -114,10 +112,7 @@ export async function GET(request: Request) {
           organizationId: context.organizationId,
           workspaceId,
         },
-        connections: (page ? rows.slice(0, mcpConnectionPageSize) : rows)
-          .filter((row) => dev || (installed &&
-            (row.endpoint !== MCP_APPS.github.endpoint || available.github) &&
-            (row.endpoint !== MCP_APPS.linear.endpoint || available.linear))),
+        connections: page ? rows.slice(0, mcpConnectionPageSize) : rows,
 
         ...(page && {
           nextCursor:

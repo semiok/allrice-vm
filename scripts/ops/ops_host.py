@@ -1,15 +1,17 @@
 """Platform service proof and commands for the installation named by site.json."""
 
 from dataclasses import dataclass
+import hashlib
+from http.client import HTTPConnection, HTTPException
 import json
 import os
+import pwd
 from pathlib import Path
 import plistlib
 import re
 import subprocess
 import sys
 import time
-from urllib.request import urlopen, Request
 from urllib.parse import urlsplit
 
 SERVICE_ROLES = ('worker', 'web')
@@ -37,8 +39,16 @@ def launch(args, *, env=None, stdin=None, capture=True, limit=120, lock=None):
     except subprocess.CalledProcessError as error:
         output = error.stderr.decode('utf-8', errors='replace')
         codes = re.findall(r'\b(?:OPS_|RELEASE_BUNDLE_|DSH_NATIVE_JOURNAL_)[A-Z0-9_]+\b', output)
+        maintenance = re.search(
+            r'(?m)^person-vm-drain: Worker declined drain \(HTTP [0-9]{3}\)'
+            r'(?: [A-Z_]{1,64})?(?: phase=[A-Z_]{1,64})?(?: request=[a-f0-9-]{36})?$',
+            output,
+        )
         raise OpsError(f'{Path(str(args[0])).name} exit {error.returncode}' +
-                       (f' {codes[0]}' if codes else '')) from None
+                       (f' {codes[0]}' if codes else '') +
+                       (f' {maintenance[0]}' if maintenance else '')) from None
+    except subprocess.TimeoutExpired:
+        raise OpsError(f'{Path(str(args[0])).name} OPS_COMMAND_TIMEOUT') from None
     return result.stdout
 
 
@@ -100,6 +110,7 @@ class Host:
             if not pid:
                 require(state['ActiveState'] in ('inactive', 'failed'),
                         'OPS_SERVICE_TRANSITION_IN_PROGRESS')
+                self.empty_cgroup(cgroup or '/system.slice/' + label)
                 return None
             require(cgroup and cgroup.startswith('/'), 'OPS_SERVICE_CGROUP_UNKNOWN')
             actual = Path(f'/proc/{pid}/cgroup').read_text().splitlines()
@@ -117,6 +128,21 @@ class Host:
         start = pid_start(pid)
         require(bool(start), 'OPS_SERVICE_PROCESS_GONE')
         return ServiceProof(role, pid, start)
+
+    def empty_cgroup(self, name):
+        base = Path('/sys/fs/cgroup')
+        path = base / name.removeprefix('/')
+        require(path.resolve().is_relative_to(base), 'OPS_SERVICE_CGROUP_UNKNOWN')
+        try:
+            path.stat()
+        except FileNotFoundError:
+            return
+        for current, _directories, files in os.walk(path, onerror=lambda error: self.invalid_cgroup(error)):
+            require('cgroup.procs' in files and not (Path(current) / 'cgroup.procs').read_text().strip(),
+                    'OPS_SERVICE_CGROUP_NOT_EMPTY')
+
+    def invalid_cgroup(self, _error):
+        raise OpsError('OPS_SERVICE_CGROUP_UNKNOWN')
 
     def install_units(self, root):
         require(os.geteuid() == 0 and re.fullmatch(r'/[A-Za-z0-9_./-]+', str(root)),
@@ -155,6 +181,41 @@ class Host:
         if self.kind == 'systemd':
             self.invoke('/usr/bin/systemctl', 'daemon-reload', limit=30)
 
+    def preflight(self, bundle, release, environment):
+        worker = pwd.getpwnam(self.site['workerUser'])
+        web = pwd.getpwnam(self.site['webUser'])
+        require(worker.pw_uid == self.site['workerUid'] and worker.pw_uid > 0
+                and web.pw_uid > 0, 'OPS_SERVICE_USER_INVALID')
+        run_worker = ['/usr/bin/sudo', '-n', '-u', worker.pw_name, '--']
+        self.invoke(*run_worker, bundle / 'native/node/bin/node', '--version', limit=10)
+        if self.kind == 'systemd':
+            helper = Path('/usr/local/libexec/allrice-storage-linux')
+            policy = Path('/etc/allrice/storage.json')
+            for path in (helper, policy):
+                info = path.lstat()
+                require(path.is_file() and not path.is_symlink() and info.st_uid == 0
+                        and not info.st_mode & 0o022, 'OPS_STORAGE_PLATFORM_POLICY_INVALID')
+            with helper.open('rb') as deployed, (bundle / 'scripts/ops/allrice-storage-linux').open('rb') as sealed:
+                require(hashlib.file_digest(deployed, 'sha256').digest() ==
+                        hashlib.file_digest(sealed, 'sha256').digest(),
+                        'OPS_STORAGE_HELPER_RELEASE_MISMATCH')
+            configured = json.loads(policy.read_text())
+            require(configured['diskRoot'] == release['diskRoot']
+                    and configured['workerUid'] == worker.pw_uid
+                    and configured['workerGid'] == self.site['runtimeGid']
+                    and configured['capacityGiB'] >= release['capacityGiB'],
+                    'OPS_STORAGE_PLATFORM_POLICY_INVALID')
+            self.invoke(*run_worker, '/usr/bin/test', '-r', '/dev/kvm', limit=5)
+            self.invoke(*run_worker, '/usr/bin/test', '-w', '/dev/kvm', limit=5)
+            for program in ('losetup', 'cryptsetup', 'mkfs.xfs', 'xfs_info', 'xfs_repair', 'debugfs', 'e2fsck'):
+                self.invoke('/bin/sh', '-c', 'command -v "$1"', 'allrice', program, limit=5)
+            self.invoke('/usr/bin/sudo', '-n', '-l', '-U', worker.pw_name, '--', helper, 'inventory', limit=5)
+        if 'sidebarBrowser' in release['installation']['capabilities']:
+            self.invoke(*run_worker, '/usr/bin/python3', bundle / 'scripts/ops/exec-with-environment.py',
+                        bundle / 'native/node/bin/node', bundle / 'scripts/ops/check-browser.mjs',
+                        stdin=json.dumps({'HOME': worker.pw_dir, 'PATH': TOOLS, **environment}).encode(),
+                        limit=65)
+
     def start(self, role):
         if self.kind == 'systemd':
             self.invoke('/usr/bin/systemctl', 'start', '--', self.label(role))
@@ -176,9 +237,7 @@ class Host:
             if not pid_start(old.pid):
                 require(self.proof(old.role) is None, 'OPS_SERVICE_REPLACED_DURING_DRAIN')
                 if old.cgroup:
-                    processes = Path('/sys/fs/cgroup' + old.cgroup + '/cgroup.procs')
-                    require(not processes.exists() or not processes.read_text().strip(),
-                            'OPS_SERVICE_CGROUP_NOT_EMPTY')
+                    self.empty_cgroup(old.cgroup)
                 return
             require(pid_start(old.pid) == old.start, 'OPS_SERVICE_PID_REUSED')
             time.sleep(0.5)
@@ -187,33 +246,66 @@ class Host:
     def verify_runtime_gone(self):
         require(all(self.proof(role) is None for role in SERVICE_ROLES),
                 'OPS_PREVIOUS_WRITER_LIVE')
-        uid = str(self.site['workerUid'])
+        owners = {str(self.site['workerUid']), str(pwd.getpwnam(self.site['webUser']).pw_uid)}
         census = self.invoke('/bin/ps', '-axww', '-o', 'uid=,pid=,command=', limit=10).decode()
         for line in census.splitlines():
             owner, _pid, command = line.strip().split(maxsplit=2)
-            if owner == uid:
+            if owner in owners:
                 require(not (re.search(r'/apps/(worker/dist/index\.js|web/server\.mjs)(\s|$)', command)
                              or re.search(r'\b(?:msb|msb-linux-aarch64) machine\b', command)),
                         'OPS_PREVIOUS_WRITER_OR_VM_LIVE')
 
+    def verify_storage_offline(self, release):
+        disk_root = Path(release['diskRoot'])
+        if self.kind == 'systemd':
+            rows = json.loads(self.invoke('/usr/bin/sudo', '-n', '-u', self.site['workerUser'], '--',
+                                          '/usr/bin/sudo', '-n', '--', '/usr/local/libexec/allrice-storage-linux',
+                                          'inventory', limit=20))
+        else:
+            rows = plistlib.loads(self.invoke('/usr/bin/hdiutil', 'info', '-plist', limit=20))['images']
+        require(isinstance(rows, list), 'OPS_STORAGE_INVENTORY_UNKNOWN')
+        for disk in rows:
+            name = Path(disk['image-path'])
+            require(name.is_absolute() and not name.resolve().is_relative_to(disk_root),
+                    'OPS_RETAINED_DISK_STILL_ATTACHED')
+            for volume in disk['system-entities']:
+                mount = volume.get('mount-point')
+                require(not mount or not Path(mount).resolve().is_relative_to(disk_root),
+                        'OPS_RETAINED_MOUNT_STILL_ATTACHED')
+
     def health(self, role, environment, expected):
-        portal = self.site['installation']['portal']
-        origin = portal.get('origin', portal.get('employeeOrigin'))
+        origin = environment['ALLRICE_PUBLIC_URL']
         port = environment['ALLRICE_WEB_PORT' if role == 'web' else 'ALLRICE_WORKER_PORT']
         path = '/api/health/ready' if role == 'web' else '/health/ready'
-        request = Request(f'http://127.0.0.1:{int(port)}{path}',
-                          headers={'Host': urlsplit(origin).netloc})
-        with urlopen(request, timeout=4) as response:
-            value = json.loads(response.read(1024 * 1024))
+        process = self.proof(role)
+        require(process is not None, 'OPS_SERVICE_NOT_STARTED')
+        connection = HTTPConnection('127.0.0.1', int(port), timeout=4)
+        try:
+            connection.request('GET', path, headers={'Host': urlsplit(origin).netloc})
+            with connection.getresponse() as response:
+                require(response.status == 200, 'OPS_SERVICE_NOT_READY')
+                value = json.loads(response.read(64 * 1024))
+        except (HTTPException, ValueError) as error:
+            raise OpsError('OPS_SERVICE_HEALTH_UNKNOWN') from error
+        finally:
+            connection.close()
         identity = value.get('identity', {})
-        require(identity.get('service') == role
+        require(identity.get('version') == 2
+                and identity.get('service') == role
                 and identity.get('environment') == 'prod'
                 and identity.get('manifestDigest') == expected['manifestDigest']
-                and identity.get('sourceSha') == expected['manifest']['sourceSha'],
+                and identity.get('sourceSha') == expected['manifest']['sourceSha']
+                and identity.get('sourceTree') == expected['manifest']['sourceTree']
+                and identity.get('installationId') == expected['installation']['installationId'],
                 'OPS_RUNNING_RELEASE_MISMATCH')
-        process = self.proof(role)
-        require(process and identity['pid'] == process.pid,
+        require(identity.get('pid') == process.pid and self.proof(role) == process,
                 'OPS_RUNNING_PROCESS_MISMATCH')
+        if role == 'worker':
+            recovery = value.get('personVmRecovery', {})
+            require(recovery.get('pid') == process.pid and recovery.get('maintenanceReady') is True
+                    and recovery.get('state') in ('host-ready', 'wake-ready', 'drain-required'),
+                    'OPS_WORKER_HOST_UNAVAILABLE')
+            identity = {**identity, 'personVmRecovery': recovery['state']}
         return process, identity
 
     def await_healthy(self, role, environment, expected):
@@ -225,7 +317,7 @@ class Host:
                 time.sleep(0.5)
         raise OpsError('OPS_RELEASE_READINESS_UNCONFIRMED')
 
-    def drain(self, bundle, environment, expected, token):
+    def drain(self, bundle, environment, expected, token, before_claim):
         proof, identity = self.health('worker', environment, expected)
         cli = bundle / 'scripts/m1/person-vm-drain'
         worker_user = self.site['workerUser']
@@ -234,6 +326,7 @@ class Host:
                 '--pid', proof.pid, '--boot-id', identity['bootId'], '--allow-wake']
         receipt = json.loads(self.invoke(*argv, stdin=token, limit=180))
         require(self.proof('worker') == proof, 'OPS_WORKER_OWNER_CHANGED')
+        before_claim(receipt)
         self.invoke(*argv, '--claim-expiry', receipt['expiresAt'], stdin=token, limit=45)
         self.wait_stopped(proof)
         return receipt

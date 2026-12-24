@@ -962,6 +962,8 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
       const mounted = await this.mountState(disk, cleanup, undefined, mount);
       if (mounted.state === 'attached')
         await this.platform.detach(this.image(disk), mount, cleanup);
+      else if (mounted.state === 'unknown')
+        await this.platform.detachResidue?.(this.image(disk), mount, cleanup);
       if (
         (await this.mountState(disk, cleanup, undefined, mount)).state !==
         'absent'
@@ -1236,11 +1238,15 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
     onDetached?: (mount: string) => Promise<void>,
     options?: Readonly<{ skipWorkDiskRecovery?: boolean }>,
   ) {
-    if (await this.isAttached(disk, signal)) {
-      const mount = this.mount(disk);
+    const mount = this.mount(disk);
+    const state = await this.mountState(disk, signal);
+    if (state.state === 'attached') {
       if (!options?.skipWorkDiskRecovery)
         await this.replayWorkDiskJournal(mount, signal);
       await this.platform.detach(this.image(disk), mount, signal);
+    } else if (state.state === 'unknown') {
+      if (!this.platform.detachResidue) throw new PersonVmError('CLEANUP_INCOMPLETE');
+      await this.platform.detachResidue(this.image(disk), mount, signal);
     }
     if (await this.isAttached(disk, signal))
       throw new PersonVmError('CLEANUP_INCOMPLETE');

@@ -33,6 +33,7 @@ const pathRule = z.string().min(1).max(1024).refine(
     path.split('/').every((part) => part && part !== '.' && part !== '..' && part !== '.git'),
 );
 const filesPath = 'checksums/files.json';
+const nativeManifestPath = '.local/dsh-native-artifact.json';
 const releaseFiles = new Set(['release.json', 'release.sig', filesPath]);
 
 const file = z.strictObject({
@@ -60,6 +61,7 @@ export const ReleaseBundleManifestSchema = z.strictObject({
   webBuildId: z.string().min(1).max(200),
   runtimeGraphDigest: digest,
   nativeArtifactDigest: digest,
+  dshNativeArtifactId: digest,
   guestManifestDigest: digest,
   migrationManifestDigest: digest,
   browserManifestDigest: digest,
@@ -205,6 +207,7 @@ async function assertContents(root: string, measured: Entries, manifest: Release
     'apps/worker/dist/index.js',
     'apps/worker/dist/d-entry-account-web/artifact.json',
     'apps/worker/dsh/distribution.json',
+    nativeManifestPath,
     'packages/database/dist/migrate.js',
     'packages/database/dist/platform-content/sync-cli.js',
     'packages/database/dist/verify.js',
@@ -215,6 +218,8 @@ async function assertContents(root: string, measured: Entries, manifest: Release
     'guest/volumes/empty-work.ext4',
     'skills/catalog.json',
   ]) required(path);
+  if (manifest.dshNativeArtifactId !== await dshNativeId(root, manifest.sourceSha, manifest.sourceTree))
+    invalid('DSH_NATIVE_IDENTITY');
   for (const path of ['native/node/bin/node', 'native/bin/msb', 'native/bin/agentd'])
     required(path, true);
   required(manifest.target === 'linux-arm64'
@@ -254,6 +259,18 @@ async function assertContents(root: string, measured: Entries, manifest: Release
       basename(path) === binary,
     )) invalid('BROWSER_REVISION: ' + name);
   }
+}
+
+async function dshNativeId(root: string, sourceSha: string, sourceTree: string) {
+  const artifact = z.object({
+    artifactId: digest,
+    content: z.record(z.string(), z.unknown()),
+    source: z.object({ sha, tree: sha }),
+  }).parse(JSON.parse((await boundedRead(join(root, nativeManifestPath), 4 * 1024 ** 2)).toString()));
+  if (artifact.source.sha !== sourceSha || artifact.source.tree !== sourceTree ||
+      releaseDigest(JSON.stringify(artifact.content)) !== artifact.artifactId)
+    invalid('DSH_NATIVE_IDENTITY');
+  return artifact.artifactId;
 }
 
 async function signedBytes(path: string, signature: string, publicKeyFile: string, limit: number) {
@@ -300,6 +317,7 @@ export async function sealReleaseBundle(input: {
     webBuildId: (await boundedRead(join(root, 'apps/web/.next/BUILD_ID'), 1024)).toString().trim(),
     filesManifestDigest: releaseDigest(encoded),
     journalContract: NATIVE_JOURNAL_CONTRACT,
+    dshNativeArtifactId: await dshNativeId(root, input.sourceSha, input.sourceTree),
     materialsScienceMediaDigest: input.materialsScienceMediaDigest,
     ...groups(measured),
   });
@@ -335,6 +353,19 @@ export async function verifyReleaseBundle(input: {
 }
 
 type VerifiedRelease = Awaited<ReturnType<typeof verifyReleaseBundle>>;
+
+function retainedGuestDirectory(bundle: VerifiedRelease) {
+  return join(dirname(dirname(bundle.root)), 'guest-artifacts', bundle.manifest.guestManifestDigest.slice(7));
+}
+
+async function verifyRetainedGuest(bundle: VerifiedRelease, signal?: AbortSignal) {
+  const directory = retainedGuestDirectory(bundle);
+  if (await realpath(directory) !== directory) invalid('GUEST_LOCATION');
+  const retained = await inventory(directory, new Set(), signal);
+  const placed = retained.map((entry) => ({ ...entry, path: 'guest/' + entry.path }));
+  if (releaseDigest(JSON.stringify(placed)) !== bundle.manifest.guestManifestDigest)
+    invalid('GUEST_DIGEST');
+}
 
 async function hostConfiguration(directory: string) {
   const bytes = await boundedRead(join(directory, 'person-vm-host.json'), 1024 * 1024);
@@ -386,7 +417,7 @@ function assertHostConfiguration(
   const probe = 'guest/volumes/.mount-probe/' + accountLaunch.probeSha256 + '/volume.ext4';
   const work = 'guest/volumes/empty-work.ext4';
   const imageCache = 'guest/cache/' + publicImageCache.manifestSha256;
-  const retainedGuest = join(dirname(dirname(bundle.root)), 'guest-artifacts', bundle.manifest.guestManifestDigest);
+  const retainedGuest = retainedGuestDirectory(bundle);
   if (accountLaunch.artifactRoot !== join(retainedGuest, 'volumes') ||
       accountLaunch.workTemplate.path !== join(retainedGuest, 'volumes/empty-work.ext4') ||
       bundle.files.get(work)?.checksum !== 'sha256:' + accountLaunch.workTemplate.sha256 ||
@@ -451,9 +482,10 @@ export async function readInstalledRelease(
   const { bytes, raw } = await hostConfiguration(directory);
   if (installation.hostConfigurationDigest !== releaseDigest(bytes)) invalid('HOST_DIGEST');
   assertHostConfiguration(installation, raw, bundle);
+  await verifyRetainedGuest(bundle, signal);
   if (installation.materialsScienceMediaDigest) {
     const mediaRoot = env.ALLRICE_MATERIALS_MEDIA_ROOT;
-    if (!mediaRoot || basename(mediaRoot) !== installation.materialsScienceMediaDigest ||
+    if (!mediaRoot || basename(mediaRoot) !== installation.materialsScienceMediaDigest.slice(7) ||
         (raw.native as { accountLaunch?: { industryArtifactRoot?: string } })?.accountLaunch?.industryArtifactRoot !== mediaRoot)
       invalid('MATERIALS_LOCATION');
     await readMaterialsScienceSeal(mediaRoot, key, installation.materialsScienceMediaDigest);
@@ -523,14 +555,13 @@ export async function verifyMaterialsScienceMedia(
   return expected;
 }
 
-const BackupReceiptSchema = z.strictObject({
-  version: z.literal(1),
+const backupReceipt = z.strictObject({
+  version: z.literal(2),
   kind: z.literal('allrice-backup'),
   operationId: z.uuid(),
   installationId: z.uuid(),
   releaseDigest: digest,
   host: host,
-  sourceRetired: z.boolean(),
   workerUid: z.number().int().positive(),
   runtimeGid: z.number().int().positive(),
   createdAt: z.iso.datetime(),
@@ -538,6 +569,13 @@ const BackupReceiptSchema = z.strictObject({
   keys: digest,
   wake: z.strictObject({ count: z.number().int().nonnegative(), digest }),
 });
+const BackupReceiptSchema = z.discriminatedUnion('sourceRetired', [
+  backupReceipt.extend({ sourceRetired: z.literal(false) }),
+  backupReceipt.extend({
+    sourceRetired: z.literal(true),
+    restoreTarget: z.strictObject({ installationId: z.uuid(), hostIdentity: digest, instanceKey: digest }),
+  }),
+]);
 
 export async function sealBackupReceipt(directory: string, privateKeyFile: string) {
   const root = await realpath(directory);

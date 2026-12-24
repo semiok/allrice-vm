@@ -11,9 +11,9 @@ import uuid
 
 sys.dont_write_bytecode = True
 
-from ops_backup import backup, components, pg_environment, restore_copy
+from ops_backup import backup, components, pg_environment, read_restore_target, restore_copy, restore_target
 from ops_host import Host, OpsError, SERVICE_ROLES, require
-from ops_state import Installation, atomic_json, load, operator_file, sealed_path
+from ops_state import Installation, atomic_json, load, operator_file, sealed_path, sync_directory
 
 
 def release_process(install, release, env, executable, *args, capture=False):
@@ -47,36 +47,120 @@ def prepare_database(install, release, env):
         release_process(install, release, env, 'packages/database/dist/' + executable)
 
 
+def assert_same_storage(install, active, active_env, candidate, candidate_env):
+    require(candidate['installation']['installationId'] == active['installation']['installationId']
+            and candidate['manifest']['target'] == active['manifest']['target'],
+            'OPS_INSTALLATION_TARGET_CHANGED')
+    require(components(install, active_env, active) ==
+            components(install, candidate_env, candidate),
+            'OPS_PERSISTENT_STORAGE_TARGET_CHANGED')
+    previous_db = pg_environment(active_env['DATABASE_URL'])
+    next_db = pg_environment(candidate_env['DATABASE_URL'])
+    fields = ('PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER')
+    require(all(previous_db[field] == next_db[field] for field in fields),
+            'OPS_PERSISTENT_DATABASE_TARGET_CHANGED')
+
+
 def start(install, host, release, env, previous, expected_wake=None):
     digest = release['manifestDigest']
     host.verify_runtime_gone()
+    host.verify_storage_offline(release)
     install.gate('closed', release)
     install.point_at(digest, previous)
     for role in SERVICE_ROLES:
         host.start(role)
-        host.await_healthy(role, env, release)
+        _, identity = host.await_healthy(role, env, release)
+        if role == 'worker':
+            require(identity['personVmRecovery'] in ('host-ready', 'wake-ready') and
+                    (not expected_wake or not expected_wake['count'] or
+                     identity['personVmRecovery'] == 'wake-ready'),
+                    'OPS_SUCCESSOR_SCHEDULER_UNCONFIRMED')
     if expected_wake is not None:
         received = db_command(install, release, env, 'wake')
         require(received == expected_wake, 'OPS_SCHEDULE_HANDOFF_CHANGED')
     install.gate('open', release)
 
 
-def physical_drain(install, host, release, env):
+def finish(install, result, phase):
+    result['phase'] = phase
+    atomic_json(install.state / (result['operationId'] + '.json'), result)
+    install.transaction_path.unlink()
+    sync_directory(install.state)
+
+
+def physical_drain(install, host, release, env, result):
     # The token is a current platform login. It travels only over stdin and
     # the authenticated local maintenance socket, never over a process argv.
-    token_path = operator_file(sealed_path(install.site['maintenanceTokenFile']), secret=True)
-    token = token_path.read_bytes()
-    require(0 < len(token) <= 4096, 'OPS_MAINTENANCE_TOKEN_INVALID')
+    try:
+        token_path = operator_file(sealed_path(install.site['maintenanceTokenFile']), secret=True)
+        token = token_path.read_bytes()
+        require(0 < len(token) <= 4096, 'OPS_MAINTENANCE_TOKEN_INVALID')
+        worker, _identity = host.health('worker', env, release)
+        web, _identity = host.health('web', env, release)
+    except (OpsError, OSError, ValueError, KeyError):
+        finish(install, result, 'drain-declined')
+        raise
     install.gate('closed', release)
+    claim_started = False
+
+    def record_claim(receipt):
+        nonlocal claim_started
+        result['shutdownClaim'] = receipt
+        atomic_json(install.transaction_path, {**result, 'phase': 'worker-shutdown-claimed'})
+        claim_started = True
+
+    try:
+        receipt = host.drain(install.release_dir(release['manifestDigest']), env, release,
+                             token, record_claim)
+    except (OpsError, OSError, ValueError):
+        if not claim_started:
+            # The separate shutdown command has not been sent. Keep the
+            # current release if both original service owners are still live.
+            require(host.health('worker', env, release)[0] == worker and
+                    host.health('web', env, release)[0] == web,
+                    'OPS_PREVIOUS_OWNER_CHANGED_DURING_DRAIN')
+            install.gate('open', release)
+            finish(install, result, 'drain-declined')
+        raise
     host.stop_web()
-    receipt = host.drain(install.release_dir(release['manifestDigest']), env, release, token)
     host.verify_runtime_gone()
+    host.verify_storage_offline(release)
     quiet = db_command(install, release, env, 'quiet')
     if receipt.get('wake') is not None:
         require(receipt['wake'] == quiet['wake'], 'OPS_SCHEDULE_HANDOFF_CHANGED')
     elif quiet['wake']['count']:
         raise OpsError('OPS_SCHEDULE_HANDOFF_MISSING')
     return {'drain': receipt, **quiet}
+
+
+def recover_rollback(install, host, pending, active, requested):
+    prior = pending.get('prior')
+    require(active and prior and active['current'] in (prior, pending['candidate'])
+            and (requested is None or requested == prior)
+            and pending['action'] in ('deploy', 'rollback', 'backup')
+            and pending['phase'] in ('worker-shutdown-claimed', 'drained',
+                                     'before-migration', 'starting-candidate'),
+            'OPS_UNFINISHED_OPERATION')
+    release, env = install.verify_installed(prior)
+    gate = load(install.admission)
+    require(gate['state'] == 'closed' and gate['manifestDigest'] == active['current'],
+            'OPS_RECOVERY_ADMISSION_UNKNOWN')
+    manifest = install.release_dir(prior) / 'release.json'
+    db_command(install, release, env, 'compatible', manifest)
+    require(host.proof('worker') is None, 'OPS_RECOVERY_WORKER_STILL_LIVE')
+    host.stop_web()
+    host.verify_runtime_gone()
+    host.verify_storage_offline(release)
+    quiet = db_command(install, release, env, 'quiet')
+    expected = pending.get('handoff', {}).get('wake') or pending.get('shutdownClaim', {}).get('wake')
+    require(expected is not None and quiet['wake'] == expected,
+            'OPS_RECOVERY_SCHEDULE_HANDOFF_CHANGED')
+    start(install, host, release, env, active['previous'] if active['current'] == prior else None,
+          expected)
+    result = {**pending, 'recovery': 'rollback', 'current': prior}
+    finish(install, result, 'rolled-back')
+    print(json.dumps(result, sort_keys=True))
+    return 0
 
 
 def doctor(install):
@@ -88,6 +172,7 @@ def doctor(install):
         'database': {'state': 'UNKNOWN'},
         'runtime': {},
         'backup': {'state': 'UNKNOWN'},
+        'admission': {'state': 'UNKNOWN'},
     }
     last_backup = install.state / 'last-backup.json'
     if last_backup.exists():
@@ -95,6 +180,10 @@ def doctor(install):
     active = install.active()
     if not active:
         report['release']['state'] = 'UNINSTALLED'
+        try:
+            report['restoreTarget'] = restore_target(install, install.site['installation']['installationId'])
+        except (OpsError, OSError, KeyError, ValueError):
+            report['restoreTarget'] = None
         print(json.dumps(report, sort_keys=True))
         return 4
     host = Host(install.site, None)
@@ -107,6 +196,12 @@ def doctor(install):
         report['portal'] = release['installation']['portal']
         report['capabilities'] = release['installation']['capabilities']
         report['hostVmBudgetMiB'] = release['installation']['hostVmBudgetMiB']
+        try:
+            gate = load(install.admission)
+            if gate['manifestDigest'] == active['current'] and gate['sourceSha'] == release['manifest']['sourceSha']:
+                report['admission'] = gate
+        except (OSError, ValueError, KeyError):
+            pass
         try:
             manifest = install.release_dir(active['current']) / 'release.json'
             report['database'] = {'state': 'VERIFIED',
@@ -124,7 +219,7 @@ def doctor(install):
     except (OpsError, OSError):
         report['release']['state'] = 'UNKNOWN'
     print(json.dumps(report, sort_keys=True))
-    return 0 if lock == 'FREE' and report['pendingOperation'] is None and all(
+    return 0 if lock == 'FREE' and report['pendingOperation'] is None and report['admission']['state'] == 'open' and all(
         entry['state'] == 'VERIFIED' for entry in
         (report['database'], report['release'], *[report['runtime'].get(role, {'state': 'UNKNOWN'})
                                                  for role in SERVICE_ROLES])
@@ -136,9 +231,12 @@ def run(options):
     if options.action == 'doctor':
         return doctor(install)
     require(not install.retired.exists(), 'OPS_INSTALLATION_RETIRED')
-    require(not install.transaction_path.exists(), 'OPS_UNFINISHED_OPERATION')
     host = Host(install.site, install.lock)
     active = install.active()
+    if install.transaction_path.exists():
+        require(options.action == 'rollback', 'OPS_UNFINISHED_OPERATION')
+        return recover_rollback(install, host, load(install.transaction_path), active,
+                                options.release)
     result = {'operationId': str(uuid.uuid4()), 'action': options.action}
     current = current_env = None
     if options.action in ('init', 'restore'):
@@ -154,6 +252,22 @@ def run(options):
         candidate, env = install.verify_installed(digest)
     else:
         candidate, env = current, current_env
+
+    if options.action != 'backup':
+        host.preflight(install.release_dir(candidate['manifestDigest']), candidate, env)
+    if options.action in ('deploy', 'rollback'):
+        assert_same_storage(install, current, current_env, candidate, env)
+        target_manifest = install.release_dir(candidate['manifestDigest']) / 'release.json'
+        db_command(install, candidate, env, 'compatible', target_manifest)
+
+    target_installation = None
+    if options.action == 'backup':
+        target_installation = read_restore_target(options.restore_target)
+        require(options.retire_source == (target_installation is not None),
+                'OPS_RETIRE_REQUIRES_RESTORE_TARGET')
+        if target_installation:
+            require(target_installation['installationId'] != current['installation']['installationId'],
+                    'OPS_RESTORE_TARGET_IS_SOURCE')
 
     if options.action in ('init', 'restore'):
         host.install_units(install.root)
@@ -203,18 +317,17 @@ def run(options):
         start(install, host, candidate, env, None, quiet['wake'])
         result['backupOperationId'] = receipt['operationId']
     else:
-        quiet = physical_drain(install, host, current, current_env)
+        quiet = physical_drain(install, host, current, current_env, result)
         result['handoff'] = quiet
         atomic_json(install.transaction_path, {**result, 'phase': 'drained'})
         if options.action == 'backup':
             snapshot = backup(install, env, candidate, result['operationId'],
-                              options.destination, quiet, options.retire_source)
+                              options.destination, quiet, target_installation)
             atomic_json(install.state / 'last-backup.json', {'state': 'VERIFIED', **snapshot})
             if not options.retire_source:
                 start(install, host, current, current_env, active['previous'], quiet['wake'])
             result['backup'] = snapshot
         else:
-            target_manifest = install.release_dir(candidate['manifestDigest']) / 'release.json'
             result['compatibility'] = db_command(install, candidate, env, 'compatible', target_manifest)
             if options.action == 'deploy':
                 snapshot = install.state / (result['operationId'] + '.pgdump')
@@ -224,10 +337,9 @@ def run(options):
                 result['preMigrationSnapshot'] = str(snapshot)
                 atomic_json(install.transaction_path, {**result, 'phase': 'before-migration'})
                 prepare_database(install, candidate, env)
+            atomic_json(install.transaction_path, {**result, 'phase': 'starting-candidate'})
             start(install, host, candidate, env, active['current'], quiet['wake'])
-    result['phase'] = 'complete'
-    atomic_json(install.state / (result['operationId'] + '.json'), result)
-    install.transaction_path.unlink()
+    finish(install, result, 'complete')
     print(json.dumps(result, sort_keys=True))
     return 0
 
@@ -246,6 +358,7 @@ def parse():
     backup_action = actions.add_parser('backup')
     backup_action.add_argument('--destination', required=True)
     backup_action.add_argument('--retire-source', action='store_true')
+    backup_action.add_argument('--restore-target')
     actions.add_parser('doctor')
     return parser.parse_args()
 

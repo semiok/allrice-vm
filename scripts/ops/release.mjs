@@ -75,6 +75,9 @@ async function manufacture(output, assets, privateKey, optionalMediaDigest) {
       await stageCheckout('scripts/ops/' + entry.name);
   await stageCheckout('scripts/m1/person-vm-drain');
   await stageDshProfileAssets(root, sourceSha, true);
+  execFileSync(join(root, 'native/node/bin/node'), [
+    join(root, 'scripts/ops/seal-native-artifact.mjs'), sourceSha, sourceTree,
+  ], { cwd: root, timeout: 300_000 });
   return sealReleaseBundle({ root, sourceSha, sourceTree, privateKeyFile: privateKey,
     materialsScienceMediaDigest: optionalMediaDigest });
 }
@@ -118,6 +121,7 @@ switch (action) {
       manifestDigest: verified.manifestDigest,
       diskRoot: verified.configuration.disk?.root,
       keyRoot: verified.configuration.disk?.keyRoot,
+      capacityGiB: verified.configuration.disk?.capacityGiB,
     };
     break;
   }

@@ -44,6 +44,12 @@ export const sessionCookieOptions = {
 };
 
 type RequestTarget = Pick<RequestContext, 'organizationId' | 'workspaceId'>;
+const sharedPortalPaths = new Set([
+  '/api/v1/auth/session',
+  '/api/v1/auth/password',
+  '/api/v1/model-pool',
+  '/api/v1/saas/capabilities',
+]);
 
 /** Capture only credentials from the original request. The returned function
  * always checks current authority, including after a response starts streaming. */
@@ -147,8 +153,7 @@ async function authenticateRequest(
   const single = isSinglePortalHost(host);
   const kind = portalAccountKind(host, single && isPlatformAdminPortalPath(pathname));
   return read(async () => {
-    if (single && !target &&
-        ['/api/v1/auth/session', '/api/v1/auth/password'].includes(pathname)) {
+    if (single && !target && sharedPortalPaths.has(pathname)) {
       const platform = await authenticatePlatformSession(token);
       if (platform) return platform;
     }

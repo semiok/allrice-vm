@@ -230,7 +230,9 @@ const serviceBuildIdentity = await startup.run('service_identity', (observe) =>
 const nativeArtifact = await startup.run('native_primary', (observe) =>
   installDshNativeArtifact({
     root: fileURLToPath(new URL('../../..', import.meta.url)),
-    expectedId: process.env.ALLRICE_DSH_NATIVE_ARTIFACT_ID ?? '',
+    expectedId: serviceBuildIdentity?.version === 2
+      ? serviceBuildIdentity.dshNativeArtifactId
+      : process.env.ALLRICE_DSH_NATIVE_ARTIFACT_ID ?? '',
     observe,
     ...(serviceBuildIdentity
       ? {
@@ -338,7 +340,7 @@ const readiness = createWorkerDatabaseReadiness(
   () => queueTicks.request(),
 );
 let stopping = false;
-const runProducer = workerProducerRunner(producerLifecycle, () => stopping);
+const runProducer = workerProducerRunner(producerLifecycle, () => stopping || !productionAdmissionOpen());
 // Idle DSH close writes durable close receipts; never start one unready.
 getHarnessRouter().setIdleCloseGate(() => readiness.ready && !stopping);
 const maintenanceReportingAborter = new AbortController();
@@ -505,6 +507,7 @@ function refreshDshRuntimeInventory() {
 const httpAborter = new AbortController();
 const storageRoot = process.env.ALLRICE_STORAGE_ROOT ?? '.local/storage';
 let personVmRecovery: () => string = () => 'pending';
+let localMaintenanceReady = false;
 const personVmHost = startCurrentDEntryPersonVmHost(
   httpAborter.signal,
   (lane) => {
@@ -718,6 +721,8 @@ const server = createServer(async (request, response) => {
           const ready =
             !stopping &&
             readiness.ready &&
+            (serviceBuildIdentity?.version !== 2 ||
+              (localMaintenanceReady && ['host-ready', 'wake-ready', 'drain-required'].includes(personVmRecovery()))) &&
             !nativeOnceBlocked &&
             !nativeOnceRestartRequired &&
             !nativeRecurringBlocked &&
@@ -744,6 +749,7 @@ const server = createServer(async (request, response) => {
               personVmRecovery: {
                 pid: process.pid,
                 state: personVmRecovery(),
+                maintenanceReady: localMaintenanceReady,
                 upgradeQuiescing: upgradeQuiescing(),
               },
             }),
@@ -816,7 +822,7 @@ async function runQueueTick() {
           gate: memoryGate,
           concurrency,
           active: () => activeExecutions.size,
-          stopping: () => stopping || accountUpgradeAdmission.frozen,
+          stopping: () => stopping || accountUpgradeAdmission.frozen || !productionAdmissionOpen(),
           claim: () => claimNextJob(workerId, leaseMs),
           start(job, leaseToken) {
             const execution = scope
@@ -1347,6 +1353,7 @@ async function keepLocalShutdownMaintenance(host: ProductionPersonVmHost) {
   }));
   try {
     const recovery = await listening;
+    localMaintenanceReady = true;
     console.info('[MET-273] authorized local maintenance socket', {
       path: recovery.path,
       bootId: startup.bootId,

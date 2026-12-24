@@ -301,7 +301,14 @@ export async function readOrganizationIndustryLaunch(
   database: Db | postgres.TransactionSql,
   organizationId: string,
   packId: IndustryPackId,
+  lockOrganization = false,
 ) {
+  if (lockOrganization) {
+    // Use the same row as the mutation, including when no pack row exists.
+    const [organization] = await database`select id from allrice_organizations
+      where id=${UuidSchema.parse(organizationId)} and archived_at is null for share nowait`;
+    if (!organization) throw new DataAccessError('not_found');
+  }
   const [row] = await database<Pick<OrgPackRow,
     'enabled' | 'revision' | 'pack_version' | 'release_digest' | 'memory_tier_mib'
   >[]>`

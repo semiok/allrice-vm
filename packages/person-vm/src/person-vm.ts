@@ -2273,23 +2273,21 @@ export class PersonVmService
               await assertStartupAuthority(active);
             }
             const saveRunning = async (current: AbortSignal) => {
-              if (this.options.assertLaunchProfileCurrent) {
-                if (!lease.withTransaction) throw new PersonVmError('RUNTIME_NOT_READY');
-                await lease.withTransaction((tx) =>
-                  this.options.assertLaunchProfileCurrent!(row.organizationId, current, tx),
-                );
-              }
+              const running = {
+                ...row,
+                phase: 'running' as const,
+                verifiedWebSlotCapacity: web?.receipt.slots?.length ?? row.verifiedWebSlotCapacity,
+              };
+              const audit = { requestId: intent.requestId, action, result: 'succeeded' as const };
               current.throwIfAborted();
-              row.phase = 'running';
-              row.verifiedWebSlotCapacity =
-                web?.receipt.slots?.length ?? row.verifiedWebSlotCapacity;
-              await lease.save(row, {
-                audit: {
-                  requestId: intent.requestId,
-                  action,
-                  result: 'succeeded',
-                },
-              });
+              if (this.options.assertLaunchProfileCurrent) {
+                if (!lease.saveRunningWithAuthority) throw new PersonVmError('RUNTIME_NOT_READY');
+                await lease.saveRunningWithAuthority(running, audit, async (tx) => {
+                  await this.options.assertLaunchProfileCurrent!(row.organizationId, current, tx);
+                  current.throwIfAborted();
+                });
+              } else await lease.save(running, { audit });
+              Object.assign(row, running);
             };
             // Foreground roster reads take authority row locks. Join them before
             // locking the prior plan, whose invalidation may come from those rows.

@@ -5,14 +5,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
+import re
 import shutil
 import stat
 import tarfile
 import tempfile
+import sys
 from urllib.parse import unquote, urlsplit
+from uuid import UUID
 
 from ops_host import require
-from ops_state import atomic_json, sealed_path, sync_directory
+from ops_state import atomic_json, load, operator_file, sealed_path, sync_directory
 
 
 def pg_environment(url, *, maintenance=False):
@@ -45,12 +49,78 @@ def components(install, env, release):
     require(len(set(resolved)) == len(resolved) and
             not any(right.startswith(left + '/') for left in resolved for right in resolved),
             'OPS_BACKUP_ROOTS_OVERLAP')
+    schedule_root = components['schedules']
+    for kind in ('ONCE', 'RECURRING'):
+        if env.get(f'ALLRICE_NATIVE_{kind}_ENABLED') == '1':
+            reference = json.loads(env[f'ALLRICE_NATIVE_{kind}_REFERENCE'])
+            require(sealed_path(reference['stateRoot']).is_relative_to(schedule_root),
+                    'OPS_SCHEDULE_STORAGE_OUTSIDE_BACKUP')
     return components
 
 
 def checksum(path):
     with path.open('rb') as stream:
         return 'sha256:' + hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def restore_target(install, installation_id):
+    if sys.platform == 'linux':
+        candidates = (Path('/sys/class/dmi/id/product_uuid'),
+                      Path('/sys/firmware/devicetree/base/serial-number'))
+        serial = next((path.read_bytes().strip(b'\0\n ') for path in candidates
+                       if path.is_file()), b'')
+        machine_id = Path('/etc/machine-id').read_bytes().strip()
+        require(re.fullmatch(rb'[a-f0-9]{32}', machine_id) is not None,
+                'OPS_RESTORE_MACHINE_ID_UNCONFIRMED')
+    else:
+        hardware = plistlib.loads(install.run(['/usr/sbin/ioreg', '-rd1', '-a',
+                                                '-c', 'IOPlatformExpertDevice']))
+        serial = hardware[0]['IOPlatformUUID'].encode()
+        machine_id = b''
+    require(len(serial) >= 8 and set(serial.lower()) - set(b'0f-'),
+            'OPS_RESTORE_HOST_ID_UNCONFIRMED')
+    identity = b'\0'.join((sys.platform.encode(), serial.lower(), machine_id))
+    key = operator_file(sealed_path(install.site['instancePublicKey']))
+    return {'installationId': installation_id,
+            'hostIdentity': 'sha256:' + hashlib.sha256(identity).hexdigest(),
+            'instanceKey': checksum(key)}
+
+
+def read_restore_target(path):
+    if path is None:
+        return None
+    value = load(operator_file(sealed_path(path)))
+    require(isinstance(value, dict) and set(value) == {'installationId', 'hostIdentity', 'instanceKey'}
+            and str(UUID(value['installationId'])) == value['installationId']
+            and all(re.fullmatch(r'sha256:[a-f0-9]{64}', value[field])
+                    for field in ('hostIdentity', 'instanceKey')), 'OPS_RESTORE_TARGET_INVALID')
+    return value
+
+
+def claim_restore(install, receipt):
+    directory = Path('/var/lib/allrice-ops' if sys.platform == 'linux' else '/var/db/allrice-ops') / 'restores'
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for parent in (directory, directory.parent):
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                'OPS_RESTORE_CLAIM_DIRECTORY_INVALID')
+    claim = directory / (receipt['operationId'] + '.json')
+    body = json.dumps({'root': str(install.root), 'target': receipt['restoreTarget'],
+                       'source': receipt['installationId']}, sort_keys=True).encode()
+    with tempfile.NamedTemporaryFile(dir=directory, prefix='.claim-') as record:
+        record.write(body)
+        record.flush()
+        os.fsync(record.fileno())
+        try:
+            os.link(record.name, claim, follow_symlinks=False)
+        except FileExistsError:
+            require(operator_file(claim, secret=True).read_bytes() == body,
+                    'OPS_RESTORE_ALREADY_CLAIMED')
+        sync_directory(directory)
+
+
+def database_keys(env):
+    return {name: env[name] for name in ('ALLRICE_MCP_CREDENTIAL_KEY',) if env.get(name)}
 
 
 def archive_source(install, archive, directory):
@@ -86,7 +156,7 @@ def extract_archive(install, archive, destination):
                 limit=86400)
 
 
-def backup(install, env, release, operation_id, destination, quiet, retire_source):
+def backup(install, env, release, operation_id, destination, quiet, target_installation):
     target = sealed_path(destination)
     require(target.parent.is_dir() and not target.exists(), 'OPS_BACKUP_DESTINATION_NOT_EMPTY')
     require(not any(target.is_relative_to(location) for location in components(install, env, release).values()),
@@ -100,8 +170,14 @@ def backup(install, env, release, operation_id, destination, quiet, retire_sourc
         for name, path in components(install, env, release).items():
             archive_source(install, scratch / (name + '.tar'), path)
         keys = scratch / 'keys.tar'
+        atomic_json(scratch / 'database-keys.json', database_keys(env))
+        key_archive = scratch / 'key-payload.tar'
+        install.run([install.site['tar'], '--format=pax', '-cf', key_archive, '-C',
+                     scratch, 'keys.tar', 'database-keys.json'], limit=86400)
         install.run([install.site['age'], '-r', install.site['backupKeyRecipient'],
-                     '-o', stage / 'keys.age', keys], limit=86400)
+                     '-o', stage / 'keys.age', key_archive], limit=86400)
+        key_archive.unlink()
+        (scratch / 'database-keys.json').unlink()
         keys.unlink()
         payload = scratch / 'payload.tar'
         install.run([install.site['tar'], '--format=pax', '-cf', payload, '-C',
@@ -112,20 +188,22 @@ def backup(install, env, release, operation_id, destination, quiet, retire_sourc
             with (stage / name).open('rb') as stream:
                 os.fsync(stream.fileno())
     atomic_json(stage / 'snapshot.json', {
-        'version': 1, 'kind': 'allrice-backup', 'operationId': operation_id,
+        'version': 2, 'kind': 'allrice-backup', 'operationId': operation_id,
         'installationId': release['installation']['installationId'],
         'releaseDigest': release['manifestDigest'], 'host': release['manifest']['target'],
         'createdAt': datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z'),
-        'sourceRetired': retire_source,
+        'sourceRetired': target_installation is not None,
+        **({'restoreTarget': target_installation} if target_installation else {}),
         'workerUid': install.site['workerUid'],
         'runtimeGid': install.site['runtimeGid'],
         'payload': checksum(stage / 'data.age'), 'keys': checksum(stage / 'keys.age'),
         'wake': quiet['wake'],
     })
-    if retire_source:
+    if target_installation:
         # Persist retirement before signing any transfer of launch ownership.
         atomic_json(install.retired, {'operationId': operation_id,
-                                     'manifestDigest': release['manifestDigest']})
+                                     'manifestDigest': release['manifestDigest'],
+                                     'restoreTarget': target_installation})
     install.control(['seal-backup', stage, install.site['instancePrivateKey']])
     verified = install.control(['verify-backup', stage, install.site['instancePublicKey']])
     os.rename(stage, target)
@@ -142,9 +220,12 @@ def restore_copy(install, path, env, release, wanted):
             and receipt['runtimeGid'] == install.site['runtimeGid']
             and receipt['installationId'] != release['installation']['installationId'],
             'OPS_RESTORE_SOURCE_FENCE_OR_RELEASE_MISMATCH')
+    require(receipt['restoreTarget'] == restore_target(install, release['installation']['installationId']),
+            'OPS_RESTORE_TARGET_MISMATCH')
     data = components(install, env, release)
     require(all(not path.exists() or not any(path.iterdir()) for path in data.values()),
             'OPS_RESTORE_ROOT_NOT_EMPTY')
+    claim_restore(install, receipt)
     with tempfile.TemporaryDirectory(dir=install.state, prefix='restore-copy-') as temporary:
         directory = Path(temporary)
         payload = directory / 'payload.tar'
@@ -154,11 +235,16 @@ def restore_copy(install, path, env, release, wanted):
             install.run([install.site['age'], '-d', '-i', sealed_path(install.site[identity]),
                          '-o', output, path / (source + '.age')], limit=86400)
         content = directory / 'content'
+        key_content = directory / 'key-content'
         extract_archive(install, payload, content)
+        extract_archive(install, keys, key_content)
+        require(load(key_content / 'database-keys.json') == database_keys(env),
+                'OPS_RESTORE_DATABASE_ENCRYPTION_KEY_CHANGED')
         wanted()
         install.run(['pg_restore', '--exit-on-error', '--single-transaction', '--no-owner',
                      '--no-privileges', '-d', pg_environment(env['DATABASE_URL'])['PGDATABASE'],
                      content / 'postgres.dump'], env=pg_environment(env['DATABASE_URL']), limit=86400)
         for name, destination in data.items():
-            extract_archive(install, keys if name == 'keys' else content / (name + '.tar'), destination)
+            extract_archive(install, (key_content if name == 'keys' else content) / (name + '.tar'),
+                            destination)
     return receipt

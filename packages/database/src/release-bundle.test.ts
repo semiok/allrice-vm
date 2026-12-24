@@ -1,13 +1,21 @@
 import { generateKeyPairSync } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { sealReleaseBundle, verifyReleaseBundle } from './release-bundle.ts';
+import {
+  readInstalledRelease,
+  releaseDigest,
+  sealReleaseBundle,
+  sealReleaseInstallation,
+  verifyReleaseBundle,
+} from './release-bundle.ts';
+
+const source = { sourceSha: 'a'.repeat(40), sourceTree: 'b'.repeat(40) };
 
 async function withBundle(test: (paths: { root: string; privateKeyFile: string; publicKeyFile: string }) => Promise<void>) {
   const temporary = await mkdtemp(join(await realpath(tmpdir()), 'allrice-release-test-'));
-  const root = join(temporary, 'bundle');
+  const root = join(temporary, 'releases', 'bundle');
   const arch = Object.getOwnPropertyDescriptor(process, 'arch')!;
   Object.defineProperty(process, 'arch', { ...arch, value: 'arm64' });
   try {
@@ -38,9 +46,9 @@ async function withBundle(test: (paths: { root: string; privateKeyFile: string; 
       'guest/oci/oci-layout',
       'guest/oci/index.json',
       'guest/volumes/empty-work.ext4',
-      'guest/volumes/.mount-probe/' + 'd'.repeat(64) + '/volume.ext4',
+      'guest/volumes/.mount-probe/' + releaseDigest('test fixture').slice(7) + '/volume.ext4',
       'guest/runtime/' + 'a'.repeat(64) + '/runtime.ext4',
-      'guest/cache/' + 'b'.repeat(64) + '/manifest.json',
+      'guest/cache/' + releaseDigest('test fixture').slice(7) + '/manifest.json',
       'skills/catalog.json',
       process.platform === 'darwin' ? 'native/lib/libkrunfw.5.dylib' : 'native/lib/libkrunfw.so',
     ]) await fact(path);
@@ -50,6 +58,11 @@ async function withBundle(test: (paths: { root: string; privateKeyFile: string; 
       'browsers/chromium_headless_shell-10/chrome-headless-shell',
     ]) await fact(path, 'test fixture', true);
     await fact('apps/worker/package.json', '{}');
+    const content = { schemaVersion: 2 };
+    await fact('.local/dsh-native-artifact.json', JSON.stringify({
+      content, artifactId: releaseDigest(JSON.stringify(content)),
+      source: { sha: source.sourceSha, tree: source.sourceTree },
+    }));
     await fact('node_modules/playwright-core/package.json', '{"name":"playwright-core"}');
     await fact('node_modules/playwright-core/browsers.json', JSON.stringify({
       browsers: [{ name: 'chromium', revision: '10' }, { name: 'chromium-headless-shell', revision: '10' }],
@@ -62,8 +75,6 @@ async function withBundle(test: (paths: { root: string; privateKeyFile: string; 
 }
 
 describe.skipIf(!['darwin', 'linux'].includes(process.platform))('offline release seal', () => {
-  const source = { sourceSha: 'a'.repeat(40), sourceTree: 'b'.repeat(40) };
-
   it('authenticates the same compiled tree without git and rejects changed or added output', async () => {
     await withBundle(async ({ root, privateKeyFile, publicKeyFile }) => {
       const published = await sealReleaseBundle({ ...source, root, privateKeyFile });
@@ -82,6 +93,71 @@ describe.skipIf(!['darwin', 'linux'].includes(process.platform))('offline releas
     await withBundle(async ({ root, privateKeyFile }) => {
       await symlink('../../outside.js', join(root, 'node_modules', 'alias'));
       await expect(sealReleaseBundle({ ...source, root, privateKeyFile })).rejects.toThrow('RELEASE_BUNDLE_LINK');
+    });
+  });
+
+  it('verifies the signed installation and detects changes to the retained guest cache', async () => {
+    await withBundle(async ({ root, privateKeyFile, publicKeyFile }) => {
+      await sealReleaseBundle({ ...source, root, privateKeyFile });
+      const bundle = await verifyReleaseBundle({ root, publicKeyFile });
+      const installationDirectory = join(dirname(dirname(root)), 'instance');
+      const retained = join(dirname(installationDirectory), 'guest-artifacts',
+        bundle.manifest.guestManifestDigest.slice(7));
+      await mkdir(installationDirectory);
+      await mkdir(dirname(retained));
+      await cp(join(root, 'guest'), retained, { recursive: true });
+      const origin = 'https://allrice.example';
+      const fw = process.platform === 'darwin' ? 'native/lib/libkrunfw.5.dylib' : 'native/lib/libkrunfw.so';
+      const binary = 'native/bin/msb';
+      const agentd = 'native/bin/agentd';
+      const manifestSha256 = releaseDigest('test fixture').slice(7);
+      await writeFile(join(installationDirectory, 'person-vm-host.json'), JSON.stringify({
+        employeePortSlots: 4,
+        disk: { platform: process.platform === 'darwin' ? 'macos' : 'linux-luks-xfs' },
+        lifecycle: { hostVmBudgetMiB: 6144 },
+        web: { publicOrigin: origin },
+        native: {
+          binary: join(root, binary),
+          libkrunfw: join(root, fw),
+          agentd: join(root, agentd),
+          artifactChecksums: {
+            binary: bundle.files.get(binary)?.checksum,
+            libkrunfw: bundle.files.get(fw)?.checksum,
+            agentd: bundle.files.get(agentd)?.checksum,
+          },
+          publicImageCache: { directory: join(retained, 'cache', manifestSha256), manifestSha256 },
+          accountLaunch: {
+            artifactRoot: join(retained, 'volumes'),
+            probeSha256: manifestSha256,
+            workTemplate: { path: join(retained, 'volumes/empty-work.ext4'), sha256: manifestSha256 },
+          },
+        },
+      }));
+      await sealReleaseInstallation({
+        bundle, directory: installationDirectory, privateKeyFile,
+        configuration: {
+          version: 2,
+          installationId: '54be44c7-c115-4011-8e8c-23bf15d85e52',
+          profile: 'onprem',
+          hostPlatform: bundle.manifest.target,
+          portal: { mode: 'single', origin },
+          hostVmBudgetMiB: 6144,
+          capabilities: [],
+          administratorEmails: ['admin@allrice.example'],
+        },
+      });
+      const env = {
+        ALLRICE_DEPLOYMENT_PROFILE: 'onprem',
+        ALLRICE_PORTAL_MODE: 'single',
+        ALLRICE_PUBLIC_URL: origin,
+        ALLRICE_PLATFORM_ADMIN_EMAILS: 'admin@allrice.example',
+        ALLRICE_RELEASE_PUBLIC_KEY_FILE: publicKeyFile,
+        ALLRICE_INSTALLATION_PUBLIC_KEY_FILE: publicKeyFile,
+        ALLRICE_INSTALLATION_DIRECTORY: installationDirectory,
+      };
+      expect((await readInstalledRelease(root, env)).installation.portal).toEqual({ mode: 'single', origin });
+      await writeFile(join(retained, 'oci/index.json'), 'modified outside the bundle');
+      await expect(readInstalledRelease(root, env)).rejects.toThrow('RELEASE_BUNDLE_GUEST_DIGEST');
     });
   });
 });

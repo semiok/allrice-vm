@@ -68,6 +68,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')('installed singl
     });
     const { POST: login } = await import('../../app/api/v1/auth/login/route');
     const { GET: session } = await import('../../app/api/v1/auth/session/route');
+    const { GET: modelPool } = await import('../../app/api/v1/model-pool/route');
+    const { GET: capabilities } = await import('../../app/api/v1/saas/capabilities/route');
     const { getRequestContext } = await import('./session');
     const post = (username: string, adminView = false) => login(request(
       '/api/v1/auth/login' + (adminView ? '?view=admin' : ''),
@@ -79,6 +81,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')('installed singl
     expect(jar.size).toBe(0);
     expect((await post('normal-employee')).status).toBe(200);
     expect(await getRequestContext(request('/api/v1/admin/organizations'))).toBeNull();
+    expect((await modelPool(request('/api/v1/model-pool'))).status).toBe(200);
+    expect((await capabilities(request('/api/v1/saas/capabilities'))).status).toBe(200);
 
     const accepted = await post('bootstrap-operator', true);
     expect(accepted.status).toBe(200);
@@ -93,5 +97,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')('installed singl
     expect(await getRequestContext(request('/api/v1/admin/organizations'))).toMatchObject({
       actor: { id: admin.user.id }, organizationId: admin.organizationId,
     });
+    expect((await modelPool(request('/api/v1/model-pool'))).status).toBe(200);
+    expect((await capabilities(request('/api/v1/saas/capabilities'))).status).toBe(200);
   });
 });

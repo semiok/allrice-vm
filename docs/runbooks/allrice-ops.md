@@ -9,7 +9,7 @@
 - `native/node/bin/node`、`native/bin/msb`、`native/bin/agentd` 与平台的 `native/lib/libkrunfw.so` 或 `libkrunfw.5.dylib`。
 - `guest/oci`、`guest/cache/<manifest-sha256>`、`guest/runtime/<disk-sha256>`、`guest/volumes/empty-work.ext4` 与 `guest/volumes/.mount-probe/<sha256>/volume.ext4`。保留运行时磁盘与工作盘模板的只读模式。
 - `browsers` 内放入随 Worker 锁定的 Playwright Chromium 及 headless shell。`system` 内放入目标平台的基础系统依赖。另提供 SBOM 和第三方声明。
-- 科研介质的每块卷位于 `<artifactId>/<sha256>/volume.ext4`。介质随其独立封签保存为 `sha256:<media-digest>` 目录。
+- 科研介质的每块卷位于 `<artifactId>/<sha256>/volume.ext4`。介质随独立封签保存在以 64 位十六进制摘要命名的目录。
 
 ```sh
 node scripts/ops/release.mjs seal-media /absolute/media-input /absolute/manufacturing-key.pem
@@ -21,11 +21,11 @@ node scripts/ops/release.mjs verify /absolute/new-bundle /absolute/manufacturing
 
 ## 安装配置
 
-在新建的管理员所有数据根放置 `site.json`。其中 `installation` 承载 UUID、`cloud` 或 `onprem`、宿主平台、Portal、VM 容量预算、管理员邮箱集合及能力清单。双域使用 `{mode:"split",employeeOrigin,adminOrigin}`，单域使用 `{mode:"single",origin}`。URL 必须是准确的 HTTPS origin。来宾资源从发布包复制到安装根的 `guest-artifacts/<guestManifestDigest>`，Host 的工作模板、探针和 OCI 私有缓存来源使用该稳定目录。单域的员工入口为 `/login`，平台管理员入口为 `/login?view=admin`。
+在新建的管理员所有数据根放置 `site.json`。其中 `installation` 承载 UUID、`cloud` 或 `onprem`、宿主平台、Portal、VM 容量预算、管理员邮箱集合及能力清单。双域使用 `{mode:"split",employeeOrigin,adminOrigin}`，单域使用 `{mode:"single",origin}`。URL 必须是准确的 HTTPS origin。来宾资源从发布包复制到安装根的 `guest-artifacts/<64 位十六进制摘要>`。Host 的工作模板、探针和 OCI 私有缓存来源使用该稳定目录。单域的员工入口为 `/login`，平台管理员入口为 `/login?view=admin`。
 
 `site.json` 包含 `servicePrefix`、`workerUser`、`webUser`、`workerUid`、`runtimeGid`、`operatorNode`、`environmentFile`、`releasePublicKey`、`instancePublicKey`、`instancePrivateKey`、`databaseAdminUrlFile`、`maintenanceTokenFile`、`scheduleRoot`、`tar` 和 `age`。路径均为规范绝对路径。备份配置使用 `backupRecipient`、`backupKeyRecipient`，恢复端另配 `backupSourcePublicKey`、`backupIdentityFile`、`backupKeyIdentityFile`。两个备份密钥分权保管。
 
-`environmentFile` 是管理员私有 JSON 键值表。配置专属 PG 连接、Web 与 Worker 端口、对象存储、DSH 运行目录以及执行目录。初始化使用 `ALLRICE_BOOTSTRAP_ADMIN_USERNAME`、`ALLRICE_BOOTSTRAP_ADMIN_EMAIL`、`ALLRICE_BOOTSTRAP_ADMIN_PASSWORD_FILE` 创建控制面账号。配置 TLS 反代，保留外部 Host 和 WebSocket 升级头，关闭 SSE 缓冲。Worker 和 Web 对反代仅监听 loopback。启用项目预览时需要独立预览域。
+`environmentFile` 是管理员私有 JSON 键值表。配置专属 PG 连接、Web 与 Worker 端口、对象存储、DSH 运行目录以及执行目录。首次安装每个发布时，运维工具把环境和配置保存在该发布的实例目录，回滚使用对应发布保存的值。发版前核对数据库和持久数据根属于同一安装。初始化使用 `ALLRICE_BOOTSTRAP_ADMIN_USERNAME`、`ALLRICE_BOOTSTRAP_ADMIN_EMAIL`、`ALLRICE_BOOTSTRAP_ADMIN_PASSWORD_FILE` 创建控制面账号。配置 TLS 反代，保留外部 Host 和 WebSocket 升级头，关闭 SSE 缓冲。Worker 和 Web 对反代仅监听 loopback。启用项目预览时需要独立预览域。
 
 Linux 需 ARM64 KVM、cryptsetup、XFS、e2fsprogs、sudo 和已安装的 PostgreSQL 17 + pgvector。安装管理员所有的 `/usr/local/libexec/allrice-storage-linux`，在管理员所有的 `/etc/allrice/storage.json` 配置 `diskRoot`、`workerUid`、`workerGid`、`capacityGiB`，只授权 Worker 用户以 sudo 调用该程序。服务用户需能打开 KVM。存储辅助进程与 VM 运行在同一 mount namespace。
 
@@ -42,6 +42,6 @@ allrice-ops --root /absolute/site doctor
 
 发版先关闭准入，再向已核对 PID 和 boot ID 的 Worker 领取排空回执。候选通过迁移兼容、物理退出、调度交接及双服务健康核验后开放准入。回滚仍须通过迁移和 Journal 契约门禁。
 
-`backup` 在停写后固化数据库、账号盘与库存、对象存储、运行目录、调度和独立封装的密钥。异机恢复需要源机用 `backup --retire-source` 签出所有权交接，目标端使用同宿主格式、相同的服务 UID/GID、专用空库和隔离数据根。恢复保留原账号和 VM 标识，重绑实际磁盘身份。源安装进入持久退役态。恢复前后核对同一发布摘要与调度摘要。
+`backup` 在停写后固化数据库、账号盘与库存、对象存储、运行目录、调度和独立封装的密钥。异机交接先从空目标安装的 `doctor` 输出中保存 `restoreTarget` 对象，再在源机执行 `backup --retire-source --restore-target /absolute/target.json`。源机将该目标写入有签名的退役回执，目标机在导入前按回执登记唯一接管。目标端使用同宿主格式、相同的服务 UID/GID、专用空库和隔离数据根。恢复保留原账号和 VM 标识，重绑实际磁盘身份。恢复前后核对同一发布摘要、调度摘要与数据库加密密钥。
 
 `state/operation.json` 保存未完成动作和最近已确认阶段，完成回执按操作 UUID 落盘。遇到未知 writer、未确认挂载、调度无后继或未完成动作时保持准入关闭。用 `doctor` 读取当前指针、实际启动身份、PG 契约和部署锁状态。

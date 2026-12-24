@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type postgres from 'postgres';
 import { assertEmployeeMcpAuthorization } from './mcp-employee-bindings.ts';
+import { mcpDeploymentAllows } from './mcp-installation.ts';
 import {
   FrozenMcpToolSchema,
   McpExecutionPayloadSchema,
@@ -194,7 +195,7 @@ export async function checkMcpBindingAuthority(
     outputSchema: tool.outputSchema,
   };
   if (
-    !connection ||
+    !connection || !mcpDeploymentAllows(connection.endpoint) ||
     connection.revision !== tool.connectionRevision ||
     connection.member_revision !== (tool.memberRevision ?? 0) ||
     connection.credential_reference !== tool.credentialReference ||

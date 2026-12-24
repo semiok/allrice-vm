@@ -138,6 +138,7 @@ export * from './skill-bundles.ts';
 export * from './capabilities/builtin-skill-sources.ts';
 export * from './message-feedback.ts';
 export * from './mcp-connections.ts';
+export { mcpDeploymentAllows } from './mcp-installation.ts';
 export * from './mcp-managed-connections.ts';
 export * from './local-mcp-connections.ts';
 export * from './local-mcp-execution.ts';

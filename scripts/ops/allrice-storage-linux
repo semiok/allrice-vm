@@ -2,6 +2,7 @@
 """Privileged Person VM storage operations for a single Linux installation."""
 
 from contextlib import contextmanager
+import ctypes
 import fcntl
 import json
 import os
@@ -16,8 +17,35 @@ POLICY = '/etc/allrice/storage.json'
 COMMANDS = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
 VM_ID = r'[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
 OID = re.compile(VM_ID)
-LOOP = re.compile(r'/dev/loop[0-9]+')
+LOOP = re.compile(r'/dev/loop/?([0-9]+)')
 UUID = re.compile(r'[a-f0-9-]{36}')
+MS_RDONLY = 1
+MS_NOSUID = 2
+MS_NODEV = 4
+
+
+def mount_xfs(device, target_fd, readonly):
+    # Keep the target descriptor open in the process making the syscall.
+    # Userspace mount can canonicalize or reopen /proc/self/fd in a helper.
+    libc = ctypes.CDLL(None, use_errno=True)
+    mount = libc.mount
+    mount.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                      ctypes.c_ulong, ctypes.c_char_p)
+    flags = MS_NOSUID | MS_NODEV | (MS_RDONLY if readonly else 0)
+    target = f'/proc/self/fd/{target_fd}'
+    if mount(os.fsencode(device), os.fsencode(target), b'xfs', flags,
+             b'norecovery' if readonly else None) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def unmount_at(directory, name):
+    libc = ctypes.CDLL(None, use_errno=True)
+    unmount = libc.umount2
+    unmount.argtypes = (ctypes.c_char_p, ctypes.c_int)
+    if unmount(os.fsencode(f'/proc/self/fd/{directory}/{name}'), 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
 
 
 def require(condition):
@@ -51,16 +79,24 @@ def private_policy():
 
 
 @contextmanager
-def open_entry(root, path, uid, flags, directory=False):
-    relative = path.relative_to(root)
+def open_directory(root, path):
     fd = os.open(root, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        for part in relative.parts[:-1]:
+        for part in path.relative_to(root).parts:
             require(part not in ('.', '..'))
             child = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
-        leaf = os.open(relative.name, flags | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        require(Path(os.readlink(f'/proc/self/fd/{fd}')) == path)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def open_entry(root, path, uid, flags, directory=False):
+    with open_directory(root, path.parent) as fd:
+        leaf = os.open(path.name, flags | os.O_NOFOLLOW, 0o600, dir_fd=fd)
         try:
             if flags & os.O_EXCL:
                 os.fchown(leaf, uid, -1)
@@ -71,8 +107,6 @@ def open_entry(root, path, uid, flags, directory=False):
             yield leaf
         finally:
             os.close(leaf)
-    finally:
-        os.close(fd)
 
 
 def image_location(base, raw):
@@ -130,8 +164,18 @@ def mount_entries():
                    options=options.split(','), type=fs_type)
 
 
+def sys_loop(loop):
+    identity = LOOP.fullmatch(loop)
+    require(identity is not None)
+    path = Path('/sys/class/block') / ('loop' + identity[1])
+    node = os.stat(loop)
+    require(stat.S_ISBLK(node.st_mode)
+            and (path / 'dev').read_text().strip() == f'{os.major(node.st_rdev)}:{os.minor(node.st_rdev)}')
+    return path
+
+
 def loop_holders(loop):
-    return list((Path('/sys/class/block') / Path(loop).name / 'holders').iterdir())
+    return list((sys_loop(loop) / 'holders').iterdir())
 
 
 def inventory():
@@ -195,7 +239,7 @@ def loop_close(fd, loop):
 @contextmanager
 def setup_devices(fd, key, readonly=False, create=False):
     loop = loop_open(fd, readonly)
-    name = 'allrice-' + Path(loop).name
+    name = 'allrice-' + sys_loop(loop).name
     try:
         if create:
             run('cryptsetup', 'luksFormat', '--type', 'luks2', '--batch-mode',
@@ -214,12 +258,10 @@ def setup_devices(fd, key, readonly=False, create=False):
         raise
 
 
-def verify_xfs(device, target_fd):
-    target = f'/proc/self/fd/{target_fd}'
+def verify_xfs(device):
     info = run('xfs_info', device)
     require(re.search(r'\breflink=1(?:\s|$)', info))
     require(UUID.fullmatch(run('blkid', '-p', '-s', 'UUID', '-o', 'value', device)))
-    return target
 
 
 def create_image(fd, uid, gid, capacity, key):
@@ -245,38 +287,48 @@ def attach_image(root, target, fd, uid, readonly, key):
         require(not os.listdir(f'/proc/self/fd/{point}'))
         with setup_devices(fd, key, readonly=readonly) as (_loop, name, device):
             mapper = '/dev/mapper/' + name
-            point_path = verify_xfs(mapper, point)
-            options = 'nosuid,nodev'
+            verify_xfs(mapper)
             if readonly:
                 # A dirty log cannot be treated as a valid offline snapshot.
                 run('xfs_repair', '-n', mapper, timeout=300)
-                options += ',ro,norecovery'
-            run('mount', '-c', '-i', '-t', 'xfs', '-o', options,
-                mapper, point_path, fds=(point,))
+            mount_xfs(mapper, point, readonly)
             mounts = [item for item in mount_entries() if item['dev'] == device]
             require(len(mounts) == 1 and mounts[0]['target'] == str(target)
                     and mounts[0]['root'] == '/' and mounts[0]['type'] == 'xfs'
                     and ('ro' in mounts[0]['options']) == readonly)
 
 
-def unmount_image(root, target, fd, uid):
+def unmount_image(root, target, fd, uid, residue_only=False):
     loops = image_loops(fd)
+    target_mounts = [item for item in mount_entries() if item['target'] == str(target)]
+    if not loops:
+        require(not target_mounts)
+        return
     require(len(loops) == 1)
     loop, = loops
-    name = 'allrice-' + Path(loop).name
+    if not loop_holders(loop):
+        require(not target_mounts)
+        loop_device = (sys_loop(loop) / 'dev').read_text().strip()
+        require(not any(item['dev'] == loop_device for item in mount_entries()))
+        loop_close(fd, loop)
+        return
+    name = 'allrice-' + sys_loop(loop).name
     device = mapping(loop, name)
     mounts = [item for item in mount_entries() if item['dev'] == device]
-    require(len(mounts) == 1 and mounts[0]['target'] == str(target)
-            and mounts[0]['root'] == '/' and mounts[0]['type'] == 'xfs')
-    with open_entry(root, target, uid, os.O_PATH | os.O_DIRECTORY, directory=True) as point:
-        info = os.fstat(point)
-        require(f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}' == device)
-        mount_id = dict(line.split(':', 1) for line in
-                        Path(f'/proc/self/fdinfo/{point}').read_text().splitlines())['mnt_id'].strip()
-        require(mount_id == mounts[0]['id'])
-    # Do not force or lazily detach a live filesystem. Verify both the mount
-    # table and the backing inode after the kernel has released the mapper.
-    run('umount', '-i', '-c', str(target))
+    if mounts:
+        require(not residue_only and mounts == target_mounts and len(mounts) == 1
+                and mounts[0]['root'] == '/' and mounts[0]['type'] == 'xfs')
+        with open_directory(root, target.parent) as parent:
+            with open_entry(root, target, uid, os.O_PATH | os.O_DIRECTORY, directory=True) as point:
+                info = os.fstat(point)
+                require(f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}' == device)
+                mount_id = dict(line.split(':', 1) for line in
+                                Path(f'/proc/self/fdinfo/{point}').read_text().splitlines())['mnt_id'].strip()
+                require(mount_id == mounts[0]['id'])
+                require(os.stat(target.name, dir_fd=parent, follow_symlinks=False) == info)
+            # A reference to the mounted directory keeps the filesystem busy.
+            # Keep its parent pinned across umount and address the same leaf.
+            unmount_at(parent, target.name)
     require(not any(item['dev'] == device or item['target'] == str(target) for item in mount_entries()))
     run('cryptsetup', 'close', name)
     loop_close(fd, loop)
@@ -294,7 +346,7 @@ def main():
             require(not args)
             print(json.dumps(inventory()))
             return
-        require(action in ('create', 'verify-key', 'mount', 'mount-readonly', 'unmount'))
+        require(action in ('create', 'verify-key', 'mount', 'mount-readonly', 'unmount', 'unmount-residue'))
         require(len(args) == (1 if action == 'verify-key' else 2))
         path, store, vm_id = image_location(root, args[0])
         if action == 'create':
@@ -309,8 +361,8 @@ def main():
         else:
             target = mount_location(store, vm_id, args[1])
             with open_entry(root, path, uid, os.O_RDONLY if action != 'mount' else os.O_RDWR) as fd:
-                if action == 'unmount':
-                    unmount_image(root, target, fd, uid)
+                if action in ('unmount', 'unmount-residue'):
+                    unmount_image(root, target, fd, uid, action == 'unmount-residue')
                 else:
                     attach_image(root, target, fd, uid, action == 'mount-readonly', read_key())
     finally:

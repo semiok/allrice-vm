@@ -16,6 +16,7 @@ export interface EncryptedDiskPlatform {
   verifyKey(path: string, key: Buffer, signal: AbortSignal): Promise<void>;
   attach(path: string, mount: string, writable: boolean, key: Buffer, signal: AbortSignal): Promise<void>;
   detach(path: string, mount: string, signal: AbortSignal): Promise<void>;
+  detachResidue?(path: string, mount: string, signal: AbortSignal): Promise<void>;
 }
 
 export function apfsDiskPlatform(root: string, run: CommandRunner = runCommand): EncryptedDiskPlatform {
@@ -89,6 +90,9 @@ export function luksXfsDiskPlatform(root: string, run: CommandRunner = runComman
     },
     async detach(path, mount, signal) {
       await call(['unmount', path, mount], signal);
+    },
+    async detachResidue(path, mount, signal) {
+      await call(['unmount-residue', path, mount], signal);
     },
   };
 }

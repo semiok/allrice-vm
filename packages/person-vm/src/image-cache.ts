@@ -30,6 +30,7 @@ import {
 export type PublicImageCache = Readonly<{
   directory: string;
   manifestSha256: string;
+  sourceOwner?: 'root';
 }>;
 /** fstat metadata for a single directory in a seeded private OCI cache,
  * captured via O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK after final
@@ -386,27 +387,27 @@ export function checkedPublicImageCache(
     !/^docker\.io\/library\/node@sha256:[a-f0-9]{64}$/.test(image)
   )
     invalid();
-  return Object.freeze({ directory, manifestSha256 });
+  return Object.freeze({ directory, manifestSha256, ...(input.sourceOwner === 'root' && { sourceOwner: input.sourceOwner }) });
 }
 
-async function verifyDirectory(path: string, mode: number) {
+async function verifyDirectory(path: string, mode: number, uid = process.getuid?.()) {
   const stat = await lstat(path);
   if (
     !stat.isDirectory() ||
     (stat.mode & 0o7777) !== mode ||
-    stat.uid !== process.getuid?.() ||
+    stat.uid !== uid ||
     (await realpath(path)) !== path
   )
     invalid();
 }
 
-async function checkedFile(path: string, sealed: boolean) {
+async function checkedFile(path: string, sealed: boolean, uid = process.getuid?.()) {
   const file = await open(path, readOnly);
   try {
     const stat = await file.stat();
     if (
       !stat.isFile() ||
-      stat.uid !== process.getuid?.() ||
+      stat.uid !== uid ||
       stat.nlink !== 1 ||
       (sealed ? (stat.mode & 0o7777) !== 0o444 : (stat.mode & 0o7022) !== 0) ||
       !Number.isSafeInteger(stat.size) ||
@@ -424,9 +425,10 @@ async function readMetadata(
   path: string,
   expected: { sha256: string; bytes?: number },
   signal: AbortSignal,
+  uid?: number,
 ) {
   signal.throwIfAborted();
-  const { file, stat } = await checkedFile(path, true);
+  const { file, stat } = await checkedFile(path, true, uid);
   try {
     if (
       stat.size > metadataLimit ||
@@ -467,12 +469,14 @@ async function readSeed(
   image: string,
   signal: AbortSignal,
 ) {
-  const { directory, manifestSha256 } = checkedPublicImageCache(input, image);
-  await verifyDirectory(directory, 0o555);
+  const { directory, manifestSha256, sourceOwner } = checkedPublicImageCache(input, image);
+  const uid = sourceOwner === 'root' ? 0 : undefined;
+  await verifyDirectory(directory, 0o555, uid);
   const seal = await readMetadata(
     join(directory, 'manifest.json'),
     { sha256: manifestSha256 },
     signal,
+    uid,
   );
   const digest = image.slice(image.indexOf('@') + 1);
   if (
@@ -512,7 +516,7 @@ async function readSeed(
     files.set(path, { bytes, sha256: hash });
   }
   for (const subdirectory of sourceDirectories)
-    await verifyDirectory(join(directory, subdirectory), 0o555);
+    await verifyDirectory(join(directory, subdirectory), 0o555, uid);
 
   const metadataPath = 'manifests/' + sha256(image) + '.json';
   const flatReferencePath = 'flat/refs/' + digest.replace(':', '_') + '.json';
@@ -523,11 +527,13 @@ async function readSeed(
     join(directory, metadataPath),
     metadataEntry,
     signal,
+    uid,
   );
   const flat = await readMetadata(
     join(directory, flatReferencePath),
     flatEntry,
     signal,
+    uid,
   );
   if (
     metadata.manifest_digest !== digest ||
@@ -645,11 +651,12 @@ export async function readPublicImageFlatRoot(
   if (roots.length !== 1) invalid();
   const [path, proof] = roots[0]!;
   const source = join(input.directory, path);
-  await verifyFile(source, proof, signal, true);
+  const uid = input.sourceOwner === 'root' ? 0 : undefined;
+  await verifyFile(source, proof, signal, true, undefined, undefined, uid);
   return {
     ...proof,
     copyTo(destination: string, active: AbortSignal) {
-      return verifyFile(source, proof, active, true, destination);
+      return verifyFile(source, proof, active, true, destination, undefined, uid);
     },
   };
 }
@@ -661,9 +668,10 @@ async function verifyFile(
   sealed: boolean,
   destination?: string,
   budget?: WriteBudget,
+  uid?: number,
 ) {
   signal.throwIfAborted();
-  const { file, stat } = await checkedFile(path, sealed);
+  const { file, stat } = await checkedFile(path, sealed, uid);
   try {
     if (stat.size !== expected.bytes) invalid();
     const hash = createHash('sha256');
@@ -1605,6 +1613,7 @@ export async function seedPublicImageCache(
           true,
           path,
           path ? budget : undefined,
+          input.sourceOwner === 'root' ? 0 : undefined,
         );
         if (path !== undefined) staged.set(destination, { path, entry });
       }
