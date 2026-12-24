@@ -46,14 +46,14 @@ export function McpServiceDetailDialog({
     target: 'all' | 'selected',
   ): Promise<boolean>;
 }) {
-  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [confirmGeneration, setConfirmGeneration] = useState<number>();
   const [draftBlocked, setDraftBlocked] = useState(false);
   const active = service.status === 'active';
   const expired = service.status === 'expired';
   const bound = active || expired;
   const cleanupPending = service.remoteCleanupPending;
 
-  if (confirmDisconnect && bound) {
+  if (confirmGeneration === service.connectionGeneration && bound) {
     return (
       <EmployeeVocationalDialog
         title={`断开${service.name}连接？`}
@@ -66,7 +66,7 @@ export function McpServiceDetailDialog({
             <Button
               variant="outline"
               disabled={busy}
-              onClick={() => setConfirmDisconnect(false)}
+              onClick={() => setConfirmGeneration(undefined)}
             >
               取消
             </Button>
@@ -76,7 +76,7 @@ export function McpServiceDetailDialog({
               disabled={!canManage}
               onClick={async () => {
                 const disconnected = await onDisconnect();
-                if (disconnected) setConfirmDisconnect(false);
+                if (disconnected) setConfirmGeneration(undefined);
               }}
             >
               确认断开
@@ -104,7 +104,7 @@ export function McpServiceDetailDialog({
             <Button
               variant="outline"
               disabled={!canManage || busy}
-              onClick={() => setConfirmDisconnect(true)}
+              onClick={() => setConfirmGeneration(service.connectionGeneration)}
             >
               断开连接
             </Button>

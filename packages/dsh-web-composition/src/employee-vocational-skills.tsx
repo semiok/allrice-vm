@@ -1887,9 +1887,9 @@ function VocationalView({
       return { item, detail, label };
     });
     const activePlugins = plugins.filter(({ installed }) => installed);
-    const mcpReady = mcp.activeServices.every(
-      (service) => !!mcp.matrix(service),
-    );
+    const mcpReady =
+      !!mcp.directory &&
+      mcp.activeServices.every((service) => !!mcp.matrix(service));
 
     if (!activeEmployee)
       return (

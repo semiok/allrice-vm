@@ -41,13 +41,18 @@ const scope = {
 };
 const signal = new AbortController().signal;
 
-it('keeps an MCP employee receipt ahead of a slow read and isolates it to the current login', async () => {
+it('shares MCP receipts across chats and excludes older and later reads while writing', async () => {
   const cache = new VocationalPanelCache();
   const resource = 'mcp-employees';
   const variant = 'notion-1';
   const before = { enabled: true };
   const draft = { enabled: false };
-  const receipt = { enabled: false };
+  const receipt = { enabled: true };
+  const otherChat = {
+    ...scope,
+    employeeInstanceId: 'other-employee',
+    threadId: 'other-thread',
+  };
   await cache.load(scope, resource, signal, async () => before, { variant });
   const started = Promise.withResolvers<void>();
   const stale = Promise.withResolvers<typeof before>();
@@ -66,18 +71,99 @@ it('keeps an MCP employee receipt ahead of a slow read and isolates it to the cu
   });
   await started.promise;
 
-  expect(cache.replace(scope, resource, before, draft, variant)).toBe(true);
-  expect(cache.replace(scope, resource, draft, receipt, variant)).toBe(true);
+  const settle = cache.beginUpdate(scope, resource, before, draft, variant);
+  expect(settle).toBeDefined();
+  expect(cache.get(otherChat, resource, variant)).toBe(draft);
+  const laterRead = vi.fn(async () => before);
+  await expect(
+    cache.load(otherChat, resource, signal, laterRead, {
+      variant,
+      revalidate: true,
+    }),
+  ).resolves.toBe(draft);
+  expect(laterRead).not.toHaveBeenCalled();
+  expect(
+    cache.beginUpdate(otherChat, resource, draft, before, variant),
+  ).toBeUndefined();
+  expect(settle!(receipt)).toBe(true);
   stale.resolve(before);
   await discarded;
   expect(cache.get(scope, resource, variant)).toBe(receipt);
+  expect(cache.get(otherChat, resource, variant)).toBe(receipt);
   expect(
     cache.get({ ...scope, loginSessionId: 'new-login' }, resource, variant),
+  ).toBeUndefined();
+  expect(
+    cache.get({ ...scope, workspaceId: 'other-workspace' }, resource, variant),
   ).toBeUndefined();
 
   cache.evict(scope, resource, variant);
   expect(cache.replace(scope, resource, receipt, before, variant)).toBe(false);
   expect(cache.get(scope, resource, variant)).toBeUndefined();
+});
+
+it('retires every MCP employee matrix and pending read for the affected workspace only', async () => {
+  const cache = new VocationalPanelCache();
+  const resource = 'mcp-employees';
+  const otherWorkspace = { ...scope, workspaceId: 'other-workspace' };
+  const started = Promise.withResolvers<void>();
+  const slow = Promise.withResolvers<string>();
+  await cache.load(scope, resource, signal, async () => 'notion', {
+    variant: 'notion',
+  });
+  await cache.load(scope, resource, signal, async () => 'feishu', {
+    variant: 'feishu',
+  });
+  await cache.load(otherWorkspace, resource, signal, async () => 'other', {
+    variant: 'feishu',
+  });
+  await cache.load(scope, 'mcp-services', signal, async () => 'directory');
+  const reading = cache.load(
+    scope,
+    resource,
+    signal,
+    () => {
+      started.resolve();
+      return slow.promise;
+    },
+    { variant: 'github' },
+  );
+  const discarded = expect(reading).rejects.toMatchObject({
+    name: 'AbortError',
+  });
+  await started.promise;
+  cache.evictWorkspaceResource(scope, resource);
+  slow.resolve('stale');
+  await discarded;
+  for (const variant of ['notion', 'feishu', 'github'])
+    expect(cache.get(scope, resource, variant)).toBeUndefined();
+  expect(cache.get(otherWorkspace, resource, 'feishu')).toBe('other');
+  expect(cache.get(scope, 'mcp-services')).toBe('directory');
+});
+
+it('keeps a confirmed workspace projection when a chat cancels its revalidation', async () => {
+  const cache = new VocationalPanelCache();
+  const before = { enabled: true };
+  const options = { variant: 'notion', revalidate: true as const };
+  await cache.load(scope, 'mcp-employees', signal, async () => before, options);
+  await expect(
+    cache.load(
+      scope,
+      'mcp-employees',
+      signal,
+      async () => {
+        throw new DOMException('Chat closed', 'AbortError');
+      },
+      options,
+    ),
+  ).rejects.toMatchObject({ name: 'AbortError' });
+  expect(
+    cache.get(
+      { ...scope, threadId: 'other-thread' },
+      'mcp-employees',
+      options.variant,
+    ),
+  ).toBe(before);
 });
 
 const openingScope = {

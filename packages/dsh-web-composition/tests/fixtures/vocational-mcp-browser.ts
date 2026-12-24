@@ -29,13 +29,24 @@ export async function installVocationalMcpFixture(
   const navigation: string[] = [];
   const generations = new Map<McpServiceAppKey, number>();
   const active = new Set<McpServiceAppKey>();
+  const labels = new Map<McpServiceAppKey, string>();
+  const eligible = new Set(
+    employees.map(({ employeeInstanceId }) => employeeInstanceId),
+  );
   const exclusions = new Map<McpServiceAppKey, Set<string>>();
   const puts: { app: McpServiceAppKey; body: McpServiceEmployeesRequest }[] =
     [];
   const reads = new Map<McpServiceAppKey, number>();
+  const deletes: { app: McpServiceAppKey; generation: number }[] = [];
   let directoryReads = 0;
   let feishuConfigured = true;
   let pendingWrite: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  let pendingFeishuRead:
+    | {
+        started: ReturnType<typeof Promise.withResolvers<void>>;
+        release: ReturnType<typeof Promise.withResolvers<void>>;
+      }
+    | undefined;
 
   await page.context().route(
     (url) => url.origin + url.pathname === provider,
@@ -45,7 +56,10 @@ export async function installVocationalMcpFixture(
       navigation.push('provider');
       return route.fulfill({
         contentType: 'text/html',
-        body: `<!doctype html><script>location.replace(${JSON.stringify(target.href)})</script>`,
+        body: `<!doctype html><script>
+window.opener.postMessage({ type: 'allrice:mcp-services:oauth-completed', result: 'completed' }, ${JSON.stringify(scope.origin)});
+location.replace(${JSON.stringify(target.href)});
+</script>`,
       });
     },
   );
@@ -108,7 +122,7 @@ document.getElementById('complete').onclick = () => {
                       ? 'revoked'
                       : 'not_connected',
                   externalAccountLabel: active.has(appKey)
-                    ? 'Snow Workspace'
+                    ? (labels.get(appKey) ?? 'Snow Workspace')
                     : null,
                   connectionGeneration: generation,
                   remoteCleanupPending: generation > 0 && !active.has(appKey),
@@ -138,11 +152,14 @@ document.getElementById('complete').onclick = () => {
       }
       if (!child) {
         expect(method).toBe('DELETE');
-        expect(
-          McpServiceDisconnectRequestSchema.parse(request.postDataJSON()),
-        ).toEqual({
-          connectionGeneration: generations.get(app),
-        });
+        const { connectionGeneration } =
+          McpServiceDisconnectRequestSchema.parse(request.postDataJSON());
+        deletes.push({ app, generation: connectionGeneration });
+        if (connectionGeneration !== generations.get(app))
+          return route.fulfill({
+            status: 409,
+            json: { code: 'MCP_CONNECTION_CHANGED' },
+          });
         active.delete(app);
         const generation = (generations.get(app) ?? 0) + 1;
         generations.set(app, generation);
@@ -164,12 +181,15 @@ document.getElementById('complete').onclick = () => {
         const gate = pendingWrite;
         pendingWrite = undefined;
         if (gate) await gate.promise;
+        const ids =
+          body.scope === 'all' ? [...eligible] : body.employeeInstanceIds;
+        if (ids.some((id) => !eligible.has(id)))
+          return route.fulfill({
+            status: 404,
+            json: { code: 'MCP_EMPLOYEE_NOT_FOUND' },
+          });
         const excluded = exclusions.get(app) ?? new Set();
         exclusions.set(app, excluded);
-        const ids =
-          body.scope === 'all'
-            ? employees.map(({ employeeInstanceId }) => employeeInstanceId)
-            : body.employeeInstanceIds;
         for (const id of ids) {
           if (body.enabled) excluded.delete(id);
           else excluded.add(id);
@@ -177,26 +197,55 @@ document.getElementById('complete').onclick = () => {
       } else {
         expect(method).toBe('GET');
         reads.set(app, (reads.get(app) ?? 0) + 1);
+        if (app === 'feishu' && pendingFeishuRead) {
+          const gate = pendingFeishuRead;
+          pendingFeishuRead = undefined;
+          gate.started.resolve();
+          await gate.release.promise;
+        }
+        if (app === 'feishu' && !feishuConfigured)
+          return route.fulfill({
+            status: 403,
+            json: { code: 'MCP_PROVIDER_NOT_CONFIGURED' },
+          });
       }
       return route.fulfill({
         json: McpServiceEmployeesResponseSchema.parse({
           appKey: app,
           status: 'active',
-          employees: employees.map((employee) => ({
-            ...employee,
-            enabled: !exclusions.get(app)?.has(employee.employeeInstanceId),
-          })),
+          employees: employees
+            .filter(({ employeeInstanceId }) =>
+              eligible.has(employeeInstanceId),
+            )
+            .map((employee) => ({
+              ...employee,
+              enabled: !exclusions.get(app)?.has(employee.employeeInstanceId),
+            })),
         }),
       });
     },
   );
   return {
     puts,
+    deletes,
     navigation,
     employeeReads: (app: McpServiceAppKey) => reads.get(app) ?? 0,
     directoryReads: () => directoryReads,
     removeFeishuConfiguration() {
       feishuConfigured = false;
+    },
+    replaceConnection(app: McpServiceAppKey, label: string) {
+      generations.set(app, generations.get(app)! + 1);
+      labels.set(app, label);
+    },
+    removeEmployee(employeeId: string) {
+      eligible.delete(employeeId);
+    },
+    holdFeishuRead() {
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      pendingFeishuRead = { started, release };
+      return { started: started.promise, release: release.resolve };
     },
     holdWrite() {
       const gate = Promise.withResolvers<void>();
@@ -237,6 +286,7 @@ export async function exerciseVocationalMcp(
       .click();
   }
   async function authorize(launcher: Locator) {
+    const reads = fixture.directoryReads();
     const opening = page.waitForEvent('popup');
     await launcher.click();
     const popup = await opening;
@@ -250,7 +300,6 @@ export async function exerciseVocationalMcp(
         { cause },
       );
     }
-    const reads = fixture.directoryReads();
     await page.evaluate(() =>
       window.dispatchEvent(
         new MessageEvent('message', {
@@ -349,20 +398,26 @@ export async function exerciseVocationalMcp(
     release();
   }
   await expect.poll(() => detailSwitch.isEnabled()).toBe(true);
-  await detailSwitch.click();
-  await expect
-    .poll(() => fixture.puts[1])
-    .toEqual({
-      app: 'notion',
-      body: { scope: 'selected', employeeInstanceIds: [peer], enabled: true },
-    });
-  await close(details);
-  await employees.click();
-  expect(await peerSwitch.getAttribute('aria-checked')).toBe('true');
-  expect(await employeeGroup.getByText('正在读取 MCP 员工配置…').count()).toBe(
-    0,
-  );
-  expect(fixture.employeeReads('notion')).toBe(reads);
+  const releaseFromDetail = fixture.holdWrite();
+  try {
+    await detailSwitch.click();
+    await expect
+      .poll(() => fixture.puts[1])
+      .toEqual({
+        app: 'notion',
+        body: { scope: 'selected', employeeInstanceIds: [peer], enabled: true },
+      });
+    await close(details);
+    await employees.click();
+    expect(await peerSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(
+      await employeeGroup.getByText('正在读取 MCP 员工配置…').count(),
+    ).toBe(0);
+    expect(fixture.employeeReads('notion')).toBe(reads);
+  } finally {
+    releaseFromDetail();
+  }
+  await expect.poll(() => peerSwitch.isEnabled()).toBe(true);
 
   await mcp.click();
   await notion.getByRole('button', { name: '已连接', exact: true }).click();
@@ -382,16 +437,100 @@ export async function exerciseVocationalMcp(
     .toEqual({ app: 'notion', body: { scope: 'all', enabled: true } });
   await expect.poll(() => all.isEnabled()).toBe(true);
 
+  const confirmNotion = dialog('断开Notion连接？');
+  await details.getByRole('button', { name: '断开连接', exact: true }).click();
+  fixture.replaceConnection('notion', 'New Workspace');
+  await confirmNotion
+    .getByRole('button', { name: '确认断开', exact: true })
+    .click();
+  await details.getByText('已连接 · New Workspace', { exact: true }).waitFor();
+  expect(await confirmNotion.count()).toBe(0);
+  expect(fixture.deletes).toEqual([{ app: 'notion', generation: 2 }]);
+  await close(details);
+
+  await employees.click();
+  await selectPeer();
+  await peerSwitch.waitFor();
+  await feishuSwitch.waitFor();
+  fixture.removeEmployee(peer);
+  await peerSwitch.click();
+  await peerSwitch.waitFor({ state: 'detached' });
+  await feishuSwitch.waitFor({ state: 'detached' });
+  await employeeGroup
+    .getByText('当前员工暂无可分配的 MCP 服务。', { exact: true })
+    .waitFor();
+
+  await mcp.click();
+  await notion.getByRole('button', { name: '已连接', exact: true }).click();
   await disconnect('Notion');
+  await employees.click();
+  await shelf
+    .getByRole('tablist', { name: '员工列表' })
+    .getByRole('tab', { name: /^小 A / })
+    .click();
+  await employeeGroup
+    .getByRole('switch', { name: '小 A · 飞书', exact: true })
+    .waitFor();
+  expect(
+    await employeeGroup
+      .getByRole('switch', { name: '小 A · Notion', exact: true })
+      .count(),
+  ).toBe(0);
+
+  await mcp.click();
   await card('飞书')
     .getByRole('button', { name: '已连接', exact: true })
     .click();
-  await disconnect('飞书');
-  fixture.removeFeishuConfiguration();
-  await card('飞书').getByRole('button', { name: '连接', exact: true }).click();
   const feishu = dialog('飞书');
-  await feishu.getByRole('button', { name: '重新授权', exact: true }).click();
-  await feishu.waitFor({ state: 'hidden' });
+  const feishuReads = fixture.employeeReads('feishu');
+  const late = fixture.holdFeishuRead();
+  try {
+    await authorize(
+      feishu.getByRole('button', { name: '重新授权', exact: true }),
+    );
+    await expect
+      .poll(() => fixture.employeeReads('feishu'))
+      .toBeGreaterThan(feishuReads);
+    await late.started;
+    await close(feishu);
+    await shelf.getByRole('button', { name: '返回聊天', exact: true }).click();
+    await shelf.waitFor({ state: 'hidden' });
+    const denied = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname.endsWith(
+          '/mcp-services/feishu/employees',
+        ) && response.status() === 403,
+    );
+    fixture.removeFeishuConfiguration();
+    late.release();
+    await (await denied).finished();
+  } finally {
+    late.release();
+  }
+  const staleCard = await page.evaluateHandle(() => {
+    const observation = {
+      seen: false,
+      observer: new MutationObserver(() => {
+        if (document.querySelector('article[aria-label="飞书"]'))
+          observation.seen = true;
+      }),
+    };
+    observation.observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+    });
+    return observation;
+  });
+  await page.getByRole('button', { name: '职业技能', exact: true }).click();
+  await mcp.click();
+  await notion.waitFor();
+  expect(
+    await staleCard.evaluate(({ seen, observer }) => {
+      observer.disconnect();
+      return seen;
+    }),
+  ).toBe(false);
+  await staleCard.dispose();
   await card('飞书').waitFor({ state: 'detached' });
   expect(await shelf.getByRole('article').count()).toBe(4);
   expect(

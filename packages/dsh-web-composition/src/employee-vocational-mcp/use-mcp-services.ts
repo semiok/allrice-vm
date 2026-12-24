@@ -4,7 +4,13 @@ import type {
   McpServiceEmployeesRequest,
   McpServiceEmployeesResponse,
 } from '@allrice/contracts/mcp-services';
-import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import type { VocationalPanelCache } from '../employee-vocational-panel-cache';
 import type { VocationalSkillScope } from '../employee-vocational-skills-http';
 import { McpServiceRequestError, mcpServicesClient } from './http';
@@ -45,7 +51,11 @@ export function useVocationalMcpServices({
     () => new Set(),
   );
   const [notice, setNotice] = useState<string>();
-  const [, render] = useReducer((version: number) => version + 1, 0);
+  const workspaceRevision = useSyncExternalStore(
+    cache.subscribe,
+    cache.workspaceRevision,
+    cache.workspaceRevision,
+  );
 
   useEffect(() => {
     const owner = new AbortController();
@@ -103,7 +113,6 @@ export function useVocationalMcpServices({
         );
         if (signal.aborted) return undefined;
         setDirectoryError(false);
-        render();
         return current;
       } catch (error) {
         if (
@@ -146,7 +155,6 @@ export function useVocationalMcpServices({
         });
       }
       cache.evict(scope, employeeResource, employeeKey(service));
-      render();
       void readDirectory(true);
     },
     [cache, readDirectory, scope],
@@ -172,11 +180,21 @@ export function useVocationalMcpServices({
             variant: key,
             ...(refresh && { revalidate: true }),
             project: projectEmployees,
-            onFailure: fail,
+            onFailure(error) {
+              if (
+                error instanceof McpServiceRequestError &&
+                error.code === 'MCP_PROVIDER_NOT_CONFIGURED'
+              ) {
+                removeUnconfiguredService(service);
+              } else {
+                fail(error);
+              }
+            },
           },
         );
         if (signal.aborted) return;
         setMatrixErrors((previous) => {
+          if (!previous.has(key)) return previous;
           const next = new Set(previous);
           next.delete(key);
           return next;
@@ -188,12 +206,6 @@ export function useVocationalMcpServices({
           (error instanceof DOMException && error.name === 'AbortError')
         )
           return;
-        if (
-          error instanceof McpServiceRequestError &&
-          error.code === 'MCP_PROVIDER_NOT_CONFIGURED'
-        ) {
-          removeUnconfiguredService(service);
-        }
         setMatrixErrors((previous) => new Set(previous).add(key));
       }
     },
@@ -224,11 +236,22 @@ export function useVocationalMcpServices({
     for (const service of services) {
       if (
         service.status === 'active' &&
+        !matrixErrors.has(employeeKey(service)) &&
         !cache.get(scope, employeeResource, employeeKey(service))
       )
         void readEmployees(service);
     }
-  }, [cache, directory, employeeTab, enabled, readEmployees, scope, selected]);
+  }, [
+    cache,
+    directory,
+    employeeTab,
+    enabled,
+    matrixErrors,
+    readEmployees,
+    scope,
+    selected,
+    workspaceRevision,
+  ]);
 
   function matrix(service: McpService) {
     return scopeSignal.aborted
@@ -293,9 +316,14 @@ export function useVocationalMcpServices({
             : employee,
         ),
       };
-      if (!cache.replace(scope, employeeResource, before, draft, key))
-        return false;
-      render();
+      const settle = cache.beginUpdate(
+        scope,
+        employeeResource,
+        before,
+        draft,
+        key,
+      );
+      if (!settle) return false;
       try {
         const receipt = await mcpServicesClient.setEmployees(
           scope,
@@ -305,33 +333,28 @@ export function useVocationalMcpServices({
         );
         signal.throwIfAborted();
         const projection = projectEmployees(receipt);
-        const applied = cache.replace(
-          scope,
-          employeeResource,
-          draft,
-          projection.value,
-          key,
-          projection.roster,
-        );
+        const applied = settle(projection.value, projection.roster);
         if (receipt.status !== 'active') void readDirectory(true);
         return applied && receipt.status === 'active';
       } catch (error) {
         if (signal.aborted) {
-          if (cache.get(scope, employeeResource, key) === draft)
-            cache.evict(scope, employeeResource, key);
+          settle();
+        } else if (
+          error instanceof McpServiceRequestError &&
+          error.code === 'MCP_EMPLOYEE_NOT_FOUND'
+        ) {
+          cache.evictWorkspaceResource(scope, employeeResource);
+          setMatrixErrors(new Set());
         } else {
-          cache.replace(scope, employeeResource, draft, before, key);
           if (
             error instanceof McpServiceRequestError &&
-            [401, 403, 404].includes(error.status)
-          )
-            cache.evict(scope, employeeResource, key);
-          if (!(
-            error instanceof McpServiceRequestError &&
             [401, 403].includes(error.status)
-          ))
+          )
+            settle();
+          else {
+            settle(before);
             void readEmployees(service, true);
-          render();
+          }
         }
         throw error;
       }
@@ -412,7 +435,6 @@ export function useVocationalMcpServices({
           ),
         });
         cache.evict(scope, employeeResource, employeeKey(service));
-        render();
       }
       await readDirectory(true);
       return true;
@@ -433,7 +455,11 @@ export function useVocationalMcpServices({
     matrix,
     matrixFailed: (service: McpService) =>
       matrixErrors.has(employeeKey(service)),
-    refresh: () => void readDirectory(true),
+    refresh: () => {
+      void readDirectory(true).then((current) => {
+        if (current) setNotice(undefined);
+      });
+    },
     refreshEmployees: (service: McpService) =>
       void readEmployees(service, true),
     setEmployees,

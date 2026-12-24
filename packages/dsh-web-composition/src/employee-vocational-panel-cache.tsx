@@ -92,12 +92,20 @@ function employeeKey(scope: VocationalSkillScope) {
   return JSON.stringify([workspaceKey(scope), scope.employeeInstanceId]);
 }
 
+function isWorkspaceRead(resource: VocationalPanelRead) {
+  return resource === 'mcp-services' || resource === 'mcp-employees';
+}
+
 function readKey(
   scope: VocationalSkillScope,
   resource: VocationalPanelRead,
   variant?: string,
 ) {
-  return JSON.stringify([scopeKey(scope), resource, variant ?? null]);
+  return JSON.stringify([
+    isWorkspaceRead(resource) ? workspaceKey(scope) : scopeKey(scope),
+    resource,
+    variant ?? null,
+  ]);
 }
 
 type PanelReadAddress = {
@@ -154,6 +162,7 @@ export class VocationalPanelCache {
   readonly #queryHub?: EmployeeWorkbenchQueryHub;
   #entries = new Map<string, CachedPanelRead>();
   #requests = new Set<PanelRead>();
+  #updates = new Map<string, symbol>();
   #listeners = new Set<() => void>();
   #denied = new Set<string>();
   #deniedEmployees = new Set<string>();
@@ -161,6 +170,7 @@ export class VocationalPanelCache {
   #unqualifiedPluginRosters = new Set<string>();
   #revision = 0;
   #skillRevision = 0;
+  #workspaceRevision = 0;
   #industryRefresh = 0;
   #industryViews = new Map<string, { subscribers: number; revision: number }>();
   #loginLost = false;
@@ -278,6 +288,13 @@ export class VocationalPanelCache {
 
   revision = () => this.#revision;
 
+  workspaceRevision = () => this.#workspaceRevision;
+
+  #publishWorkspaceChange() {
+    this.#workspaceRevision++;
+    for (const listener of this.#listeners) listener();
+  }
+
   skillRevision = () => this.#skillRevision;
   skillsChanged = () => {
     this.invalidate('skills');
@@ -359,6 +376,7 @@ export class VocationalPanelCache {
     const entry = this.#entries.get(key);
     if (entry && Date.now() - entry.receivedAt < this.#lifetimeMs)
       return entry.value as T;
+    if (isWorkspaceRead(resource)) return undefined;
     const queryScope = this.#queryHub?.peekEmployeeScope(
       scope.workspaceId,
       scope.employeeInstanceId,
@@ -409,7 +427,7 @@ export class VocationalPanelCache {
     this.#retireRead(key);
     const entry = this.#entries.get(key);
     if (entry) this.#evictEntry(key, entry);
-    else {
+    else if (!isWorkspaceRead(resource)) {
       const queryScope = this.#queryHub?.peekEmployeeScope(
         scope.workspaceId,
         scope.employeeInstanceId,
@@ -417,6 +435,21 @@ export class VocationalPanelCache {
       );
       if (queryScope && !queryScope.signal.aborted)
         void queryScope.evict(key).catch(() => {});
+    }
+  }
+
+  evictWorkspaceResource(
+    scope: VocationalSkillScope,
+    resource: 'mcp-services' | 'mcp-employees',
+  ) {
+    const workspace = workspaceKey(scope);
+    for (const request of this.#requests) {
+      if (request.workspace === workspace && request.resource === resource)
+        this.#retireRead(request.key);
+    }
+    for (const [key, entry] of this.#entries) {
+      if (entry.workspace === workspace && entry.resource === resource)
+        this.#evictEntry(key, entry);
     }
   }
 
@@ -438,6 +471,10 @@ export class VocationalPanelCache {
       roster: roster ?? entry.roster,
       receivedAt: Date.now(),
     });
+    if (isWorkspaceRead(resource)) {
+      this.#publishWorkspaceChange();
+      return true;
+    }
     const queryScope = this.#queryHub?.peekEmployeeScope(
       scope.workspaceId,
       scope.employeeInstanceId,
@@ -446,6 +483,38 @@ export class VocationalPanelCache {
     if (queryScope && !queryScope.signal.aborted)
       void queryScope.setData(key, next).catch(() => {});
     return true;
+  }
+
+  beginUpdate<T>(
+    scope: VocationalSkillScope,
+    resource: 'mcp-employees',
+    expected: T,
+    optimistic: T,
+    variant: string,
+  ) {
+    const key = readKey(scope, resource, variant);
+    if (this.#updates.has(key)) return undefined;
+    const update = Symbol();
+    this.#updates.set(key, update);
+    if (!this.replace(scope, resource, expected, optimistic, variant)) {
+      this.#updates.delete(key);
+      return undefined;
+    }
+    return (value?: T, roster?: readonly string[]) => {
+      if (this.#updates.get(key) !== update) return false;
+      this.#updates.delete(key);
+      if (value !== undefined)
+        return this.replace(
+          scope,
+          resource,
+          optimistic,
+          value,
+          variant,
+          roster,
+        );
+      this.evict(scope, resource, variant);
+      return false;
+    };
   }
 
   hasFresh(
@@ -701,7 +770,12 @@ export class VocationalPanelCache {
   }
 
   #evictEntry(key: string, entry: PanelReadAddress) {
-    this.#entries.delete(key);
+    const removed = this.#entries.delete(key);
+    this.#updates.delete(key);
+    if (isWorkspaceRead(entry.resource)) {
+      if (removed) this.#publishWorkspaceChange();
+      return;
+    }
     this.#trackedScopes.get(entry.employee)?.keys.delete(key);
     const queryScope = this.#queryHub?.peekEmployeeScope(
       entry.workspaceId,
@@ -791,7 +865,8 @@ export class VocationalPanelCache {
     }
     for (const [key, entry] of this.#entries) {
       if (!resources.length || resources.includes(entry.resource)) {
-        this.#entries.delete(key);
+        if (isWorkspaceRead(entry.resource)) this.#evictEntry(key, entry);
+        else this.#entries.delete(key);
       }
     }
     for (const request of this.#requests) {
@@ -955,6 +1030,8 @@ export class VocationalPanelCache {
     // A consumer may leave the tab while the document still owns this read.
     // Keep the producer available so the next consumer joins the same request.
     if (scope.loginSessionId) {
+      const updating = this.#entries.get(key);
+      if (updating && this.#updates.has(key)) return updating.value as T;
       const pending = this.#pendingRead(key);
       if (pending) return waitForRead(pending.result as Promise<T>, signal);
       const entry = this.#freshEntry(key);
@@ -1033,7 +1110,9 @@ export class VocationalPanelCache {
           receivedAt: Date.now(),
         });
         industryChanged = resource === 'industry-packs';
-        const queryScope = this.#openQueryScope(scope);
+        const queryScope = isWorkspaceRead(resource)
+          ? undefined
+          : this.#openQueryScope(scope);
         if (queryScope && !queryScope.signal.aborted) {
           void queryScope.setData(key, value).catch(() => {});
           let tracked = this.#trackedScopes.get(employee);
@@ -1060,21 +1139,22 @@ export class VocationalPanelCache {
         }
       }
       options?.observe?.(value, request);
+      if (isWorkspaceRead(resource)) this.#publishWorkspaceChange();
       if (industryChanged) {
         for (const listener of this.#listeners) listener();
       }
       return value;
     } catch (error) {
       if (!controller.signal.aborted) {
-        // A shared industry reader may cancel this revalidation after seeing
-        // an opt-out. Its cancellation does not disqualify a confirmed view.
-        const cancelledIndustryRead =
-          resource === 'industry-packs' &&
+        // Cancelling a consumer revalidation does not disqualify a confirmed
+        // shared view.
+        const cancelledSharedRead =
+          (resource === 'industry-packs' || isWorkspaceRead(resource)) &&
           error instanceof DOMException &&
           error.name === 'AbortError';
         if (
           !request.discard &&
-          !cancelledIndustryRead &&
+          !cancelledSharedRead &&
           !panelReadRetryable(error)
         ) {
           const hadIndustry =
