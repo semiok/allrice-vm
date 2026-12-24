@@ -59,7 +59,7 @@ async function host(options: { detail?: string; arrivals?: number } = {}) {
       if (observeRead && ++count === (options.arrivals ?? 1)) arrived();
       return this.value;
     },
-    async observeMaintenance() {},
+    observeMaintenance: vi.fn(async () => {}),
     async stop() {
       this.value = { state: 'closed' };
     },
@@ -72,6 +72,8 @@ async function host(options: { detail?: string; arrivals?: number } = {}) {
     makeHealthResponse,
     personVmRecovery: () => 'wake-ready',
     personVmWakeReadyForMs: () => 15_000,
+    localMaintenanceReady: true,
+    productionAdmissionOpen: vi.fn(() => true),
     upgradeQuiescing: vi.fn(() => false),
     personVmDeleteHttp: { handle: async () => false },
     dEntryProfile: { handle: async () => false },
@@ -144,6 +146,8 @@ it('serves ready only after the actual configured platform images pass the shipp
     personVmRecovery: {
       pid: process.pid,
       state: 'wake-ready',
+      wakeReadyForMs: 15_000,
+      maintenanceReady: true,
       upgradeQuiescing: false,
     },
     nativeArtifact: { artifactId: `sha256:${'b'.repeat(64)}` },
@@ -164,6 +168,19 @@ it('serves ready only after the actual configured platform images pass the shipp
   expect(await quiescing.json()).toMatchObject({
     personVmRecovery: { upgradeQuiescing: true },
   });
+});
+
+it('reports a live scheduler proof while the installation gate bars writer admission', async () => {
+  const h = await host();
+  h.context.productionAdmissionOpen.mockReturnValue(false);
+  expect((await h.request('/other')).status).toBe(503);
+  const response = await h.request();
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    personVmRecovery: { state: 'wake-ready', wakeReadyForMs: 15_000 },
+  });
+  expect(h.once.observeMaintenance).not.toHaveBeenCalled();
+  expect(h.recurring.observeMaintenance).not.toHaveBeenCalled();
 });
 
 it('returns 503 on a Docker failure and detects recovery without retaining the failure or leaking its message', async () => {
