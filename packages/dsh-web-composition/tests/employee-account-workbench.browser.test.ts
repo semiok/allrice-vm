@@ -98,6 +98,10 @@ import * as database from '../../database/src/core/client';
 import * as modelGateway from '../../model-gateway/src/index';
 import { preparePersonNativeWebRoster } from '../../database/src/employees/native-web-roster';
 import { publishBrandMediaReference } from '../../../apps/worker/test/account-brand-media-reference.fixture';
+import {
+  GET as readEmployeeMarketRoute,
+  POST as hireEmployeeMarketRoute,
+} from '../../../apps/web/app/api/v1/employee-market/route';
 import { createEmployeePanelsHandlers } from '../../../apps/web/lib/d-entry/employee-panels-http';
 import { employeePanelsDependencies } from '../../../apps/web/lib/d-entry/employee-panels-context';
 import { readVocationalSkills } from '../../../apps/web/lib/d-entry/employee-panels-skill-writes';
@@ -2683,6 +2687,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       (
         selectedScenario?:
           | 'cold-draft'
+          | 'market-native-session'
           | 'appearance-no-storage'
           | 'settings-lifetime'
           | 'automations-navigation'
@@ -5272,18 +5277,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await whileFixtureOpen(authorityGate.release);
                 if (response.destroyed) return;
               }
-              if (selectedScenario === 'draft-native-menus') {
+              if (
+                selectedScenario === 'draft-native-menus' ||
+                selectedScenario === 'market-native-session'
+              ) {
                 const panel = `/api/v1/d-entry/panels/${employeeInstanceId}/`;
                 const handler =
-                  url.pathname === panel + 'materials'
-                    ? draftPanelHandlers.queryMaterials
-                    : url.pathname === panel + 'deliverables'
-                      ? request.method === 'POST'
-                        ? draftPanelHandlers.uploadDeliverable
-                        : draftPanelHandlers.listDeliverables
-                      : url.pathname === panel + 'vocational-skills'
-                        ? readVocationalSkills
-                        : undefined;
+                  url.pathname === '/api/v1/employee-market'
+                    ? request.method === 'POST'
+                      ? hireEmployeeMarketRoute
+                      : readEmployeeMarketRoute
+                    : url.pathname === panel + 'materials'
+                      ? draftPanelHandlers.queryMaterials
+                      : url.pathname === panel + 'deliverables'
+                        ? request.method === 'POST'
+                          ? draftPanelHandlers.uploadDeliverable
+                          : draftPanelHandlers.listDeliverables
+                        : url.pathname === panel + 'vocational-skills'
+                          ? readVocationalSkills
+                          : undefined;
                 if (handler) {
                   const headers = new Headers();
                   for (
@@ -5690,6 +5702,101 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             page.waitForURL(
               (url) => url.searchParams.get('threadId') === threadId,
             );
+          if (selectedScenario === 'market-native-session') {
+            phase = selectedScenario;
+            await page.goto(origin, { waitUntil: 'domcontentloaded' });
+            await waitForFocusedRoot(directory.roots[0]!);
+            await page
+              .getByRole('button', { name: '员工市场', exact: true })
+              .click();
+            await page
+              .getByRole('button', { name: '市场团队', exact: true })
+              .click();
+            const dialog = page.getByRole('dialog', {
+              name: '市场团队',
+              exact: true,
+            });
+            await dialog
+              .getByRole('button', { name: '招聘团队', exact: true })
+              .click();
+            await page
+              .getByRole('button', { name: '确认招聘', exact: true })
+              .click();
+            await page
+              .getByText('已招聘市场团队 · 2 位员工', { exact: true })
+              .waitFor();
+            const hires = await db<
+              { role_id: string; employee_instance_id: string }[]
+            >`
+              select role_id, employee_instance_id from allrice_employee_market_hires
+              where organization_id=${organizationId} and workspace_id=${workspaceId} and owner_id=${viewerId}
+              order by position`;
+            expect(hires.map(({ role_id }) => role_id)).toEqual([
+              'mkt-media',
+              'mkt-brand',
+            ]);
+            expect(explicitCreates).toHaveLength(0);
+
+            const media = page.getByRole('treeitem', {
+              name: '自媒体内容官',
+              exact: true,
+            });
+            const avatar = media.locator('svg[data-employee-avatar]');
+            await avatar.waitFor();
+            expect(await avatar.getAttribute('data-employee-avatar')).toBe(
+              'rose',
+            );
+            await media.hover();
+            const plus = page.getByRole('button', {
+              name: '和 自媒体内容官 开新会话',
+              exact: true,
+            });
+            const release = Promise.withResolvers<void>();
+            const selectUrl = origin + '/api/v1/d-entry/account/select';
+            const delayCreation = async (route: Route) => {
+              if (route.request().postDataJSON().operationId)
+                await release.promise;
+              await route.fallback();
+            };
+            await page.route(selectUrl, delayCreation);
+            try {
+              await plus.click();
+              const scene = page.getByRole('heading', {
+                name: '正在启动工作空间',
+                exact: true,
+              });
+              await scene.waitFor({ state: 'visible' });
+              release.resolve();
+              await scene.waitFor({ state: 'hidden' });
+              await expect.poll(() => explicitCreates.length).toBe(1);
+              const root = explicitCreates[0]!;
+              expect(root.employeeInstanceId).toBe(
+                hires[0]!.employee_instance_id,
+              );
+              await waitForFocusedRoot(root);
+              expect(await sessionRow(root.threadId).count()).toBe(0);
+              const input = editor(root);
+              await input.waitFor();
+              await input.press('@');
+              await input.pressSequentially('品牌');
+              const candidate = page
+                .locator('[data-trigger-menu]')
+                .getByRole('option', { name: '品牌策划师', exact: true });
+              await candidate.waitFor();
+              expect(
+                await candidate
+                  .locator('svg[data-employee-avatar]')
+                  .getAttribute('data-employee-avatar'),
+              ).toBe('orange');
+              expect(
+                await db`select id from allrice_d_entry_task_queue where thread_id=${root.threadId}`,
+              ).toEqual([]);
+            } finally {
+              release.resolve();
+              await page.unroute(selectUrl, delayCreation);
+            }
+            return;
+          }
           if (selectedScenario === 'automations-navigation') {
             phase = selectedScenario;
             const first = directory.roots[0]!;
@@ -5827,7 +5934,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await expect.poll(() => managerReads.length).toBe(1);
               await managerReads[0]!.response();
 
-              await clickSidebarSession(/产品策划.*个工作/, first.threadId);
+              await clickSidebarSession(/^产品策划$/, first.threadId);
               await waitForFocusedRoot(first);
               await hide();
               await automations.click();
@@ -5842,7 +5949,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               await hide();
               await automations.click();
-              await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+              await clickSidebarSession(/^数据分析$/, pendingB.threadId);
               await waitForFocusedRoot(pendingB);
               const chat = editor(pendingB);
               await chat.focus();
@@ -5853,14 +5960,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               for (const [label, name] of [
                 ['创建员工', '创建 AI 员工'],
                 ['查看归档', '已归档'],
-                ['查看数据分析详情', /员工详情$/],
+                ['员工详情', '数据分析员工详情'],
                 ['设置', '设置'],
               ] as const) {
                 await hide();
                 await automations.click();
-                await sidebar
-                  .getByRole('button', { name: label, exact: true })
-                  .click();
+                if (label === '员工详情')
+                  await clickEmployeeDetails(page, '数据分析');
+                else
+                  await sidebar
+                    .getByRole('button', { name: label, exact: true })
+                    .click();
                 const dialog = page.getByRole('dialog', { name, exact: true });
                 await dialog.waitFor();
                 const hasFocus = () =>
@@ -5949,7 +6059,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(errors).toEqual([]);
               await witness();
 
-              await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+              await clickSidebarSession(/^数据分析$/, pendingB.threadId);
               await waitForFocusedRoot(pendingB);
               const desktop = page.viewportSize()!;
               await page.setViewportSize({ width: 390, height: 720 });
@@ -6086,7 +6196,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await page.unroute(selectUrl, holdCreate);
               }
 
-              await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+              await clickSidebarSession(/^数据分析$/, pendingB.threadId);
               await waitForFocusedRoot(pendingB);
               await waitForThreadAddress(pendingB.threadId);
               const previous = new URL(page.url());
@@ -6135,7 +6245,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await page.route(selectUrl, holdHistory);
               try {
                 await hide();
-                await clickSidebarSession(/产品策划.*个工作/, first.threadId);
+                await clickSidebarSession(/^产品策划$/, first.threadId);
                 await waitForAccountFixture(
                   'deferred historical select',
                   historyReceived.promise,
@@ -6170,7 +6280,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
             // Exercise the actual grant listener order with the registration
             // interceptor removed and the manager closed.
-            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+            await clickSidebarSession(/^数据分析$/, pendingB.threadId);
             await waitForFocusedRoot(pendingB);
             const scheduleAddress = {
               threadId: pendingB.threadId,
@@ -6432,7 +6542,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 catalogArrived.promise,
               );
               catalogNavigation++;
-              await clickSidebarSession(/数据分析.*个工作/, other.threadId);
+              await clickSidebarSession(/^数据分析$/, other.threadId);
               await waitForFocusedRoot(other);
             } finally {
               releaseCatalog.resolve();
@@ -6876,7 +6986,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 );
               },
               async openNative() {
-                await clickSidebarSession(/产品策划.*个工作/, root.threadId);
+                await clickSidebarSession(/^产品策划$/, root.threadId);
                 await waitForFocusedRoot(root);
                 await waitForThreadAddress(root.threadId);
               },
@@ -8073,7 +8183,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const other = await newVisible('数据分析');
               await replaceDocument(other);
               await openSidebar();
-              await clickSidebarSession(/产品策划.*个工作/, initial.threadId);
+              await clickSidebarSession(/^产品策划$/, initial.threadId);
               await waitForFocusedRoot(initial);
               await expect
                 .poll(() => editor(initial).innerText())
@@ -8604,10 +8714,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 return;
               }
               if (scenario === 'background') {
-                await clickSidebarSession(
-                  /数据分析.*个工作/,
-                  pendingB.threadId,
-                );
+                await clickSidebarSession(/^数据分析$/, pendingB.threadId);
                 await waitForFocusedRoot(pendingB);
                 expect(await attachment().count()).toBe(0);
               } else if (rootRetirement) {
@@ -8632,10 +8739,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   18_000,
                 );
                 endLookup.resolve();
-                await clickSidebarSession(
-                  /数据分析.*个工作/,
-                  pendingB.threadId,
-                );
+                await clickSidebarSession(/^数据分析$/, pendingB.threadId);
                 await waitForFocusedRoot(pendingB);
                 await openSidebar();
                 await plus('产品策划').click();
@@ -8676,7 +8780,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 nativeTitle.promise,
               );
               if (scenario === 'background') await waitForFocusedRoot(pendingB);
-              await clickSidebarSession(/产品策划.*个工作/, original.threadId);
+              await clickSidebarSession(/^产品策划$/, original.threadId);
               await waitForFocusedRoot(original);
               await waitForThreadAddress(original.threadId);
               await sessionRow(original.threadId)
@@ -14761,8 +14865,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const parityRoots = new Set<(typeof explicitCreates)[number]>();
           const retainedParityDraft = '对照会话已有的未发送草稿';
           await verifyDraftComposerParity(page, {
-            nativeAccent: employeeColorPalette.amber.value,
-            draftAccent: employeeColorPalette.amber.value,
+            nativeAccent: employeeColorPalette.blue.value,
+            draftAccent: employeeColorPalette.blue.value,
             matchDraftModel: matchParityModel,
             async openDraft() {
               await editor(created).fill(retainedParityDraft);
@@ -17616,13 +17720,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             // Use a completed history row to release the active blank view.
             // The separate saved-but-empty fixture is hidden when unfocused.
             await expandComposerSidebar();
-            await employeeHeader(/产品策划.*个工作/).press('ArrowRight');
+            await employeeHeader(/^产品策划$/).press('ArrowRight');
             if (!(await sessionRow(foreground.threadId).isVisible()))
               await sidebar
                 .getByRole('group', { name: '产品策划的会话' })
                 .getByRole('button', { name: /展开其余|展开更多会话/ })
                 .click();
-            await clickSidebarSession(/产品策划.*个工作/, foreground.threadId);
+            await clickSidebarSession(/^产品策划$/, foreground.threadId);
             await waitForFocusedRoot(foreground);
           } finally {
             industryReply.resolve();
@@ -18003,6 +18107,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       [
         'composer-handoff-classic',
         'holds first prompt composer geometry through every frame with classic scrollbars',
+      ],
+      [
+        'market-native-session',
+        'opens the native Composer for a market recruit from the employee sidebar',
       ],
       [
         'cold-draft',

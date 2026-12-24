@@ -653,7 +653,9 @@ export function bindEmployeeAccountWorkbench(
           : request?.creating;
         const current = getSelected()?.root;
         const target = current?.target;
-        const activeId = creating ? '' : expired?.threadId || target?.threadId || '';
+        const activeId = creating
+          ? ''
+          : expired?.threadId || target?.threadId || '';
         sidebarSnapshot =
           active.aborted ||
           !workspace ||
