@@ -25,9 +25,9 @@ export async function startSmokeWork(page, base) {
     .waitFor({ state: 'attached', timeout: 120_000 });
   const selected = smokeThread(page);
   if (selected) {
-    const previousNativeId = await conversation.evaluateAll((panels) =>
-      panels[0]?.getAttribute('data-conversation-session'),
-    );
+    const previousNativeId = await conversation
+      .first()
+      .getAttribute('data-conversation-session', { timeout: 120_000 });
     const expand = page.getByRole('button', {
       name: '展开侧边栏',
       exact: true,
@@ -54,15 +54,12 @@ export async function startSmokeWork(page, base) {
         const focused = globalThis.document.activeElement;
         if (!focused?.matches(selector)) return false;
         const panel = focused.closest('[data-conversation-content]');
-        if (!panel) return false;
+        if (panel?.getAttribute('data-content-phase') !== 'hero') return false;
         if (params.get('mode') === 'draft')
           return (
             panel.getAttribute('data-conversation-session') !== previousNativeId
           );
-        return (
-          params.get('threadId') === selected.threadId &&
-          panel.getAttribute('data-content-phase') === 'hero'
-        );
+        return params.get('threadId') === selected.threadId;
       },
       {
         selected,

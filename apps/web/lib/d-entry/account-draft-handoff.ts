@@ -6,6 +6,8 @@ import {
 } from '@allrice/contracts';
 import { z } from 'zod';
 export const accountIntentStore = 'intents';
+export const accountDraftContinuationKey =
+  'allrice:account-draft-continuation:v1';
 const legacyKey = 'allrice:account-draft-handoff:v1';
 const handoffKey = 'allrice:account-draft-handoff:v2';
 const handoffPrefix = handoffKey + ':';
@@ -24,6 +26,22 @@ const pointerSchema = scopeSchema.extend({
   personId: UuidSchema,
   deferred: z.literal(true).optional(),
 });
+const continuationSchema = pointerSchema
+  .pick({
+    loginSessionId: true,
+    organizationId: true,
+    personId: true,
+    workspaceId: true,
+    employeeInstanceId: true,
+  })
+  .extend({
+    operationId: UuidSchema,
+    employeeVersionId: UuidSchema,
+    exact: z.boolean().optional(),
+    workspaceStartedAt: z.number().optional(),
+    prompt: z.string().min(1).optional(),
+  });
+export type AccountDraftContinuation = z.infer<typeof continuationSchema>;
 const filesSchema = z.array(z.custom<File>((value) => value instanceof File));
 export const draftMigrationSchema = z.object({
   model: z.literal(true).optional(),
@@ -41,6 +59,7 @@ export const draftMigrationSchema = z.object({
 const payloadSchema = z.object({
   files: filesSchema,
   nativeDraft: z.string().optional(),
+  draftStorageBaseline: z.string().optional(),
   editor: z
     .object({
       text: z.string(),
@@ -119,6 +138,8 @@ export type EmployeeDraftHandoff = {
   files: readonly File[];
   deferred?: true;
   nativeDraft?: string;
+  draftStorageBaseline?: string;
+  replacePersistedDraft?: true;
   editor?: z.infer<typeof payloadSchema>['editor'];
   submission?: z.infer<typeof payloadSchema>['submission'];
   legacySelection?: z.infer<typeof payloadSchema>['legacySelection'];
@@ -128,6 +149,20 @@ export type EmployeeDraftHandoffSnapshot = EmployeeDraftHandoff & {
   scope: EmployeeDraftHandoffScope;
 };
 export type AccountDraftHandoffPointer = z.infer<typeof pointerSchema>;
+type DraftAttachmentKey = Pick<
+  AccountDraftHandoffPointer,
+  'id' | 'loginSessionId'
+>;
+const pendingDraftDeletes = new Map<string, AccountDraftHandoffPointer>();
+const pendingLegacyDeletes = new Map<string, LegacyAccountDraftPointer>();
+
+function loginDraftPrefix(loginSessionId: string) {
+  return handoffPrefix + loginSessionId.toLowerCase() + ':';
+}
+
+function draftAttachmentKey(pointer: DraftAttachmentKey) {
+  return loginDraftPrefix(pointer.loginSessionId) + pointer.id;
+}
 
 export function openAccountIntentDatabase() {
   return new Promise<IDBDatabase>((resolve, reject) => {
@@ -178,10 +213,14 @@ async function updateDraftStore(
   }
 }
 
-function readPointer<T>(key: string, schema: z.ZodType<T>) {
+function readPointer<T>(
+  key: string,
+  schema: z.ZodType<T>,
+  storage?: Pick<Storage, 'getItem'>,
+) {
   try {
     const parsed = schema.safeParse(
-      JSON.parse(sessionStorage.getItem(key) ?? 'null'),
+      JSON.parse((storage ?? sessionStorage).getItem(key) ?? 'null'),
     );
     return parsed.success ? parsed.data : undefined;
   } catch {
@@ -189,16 +228,43 @@ function readPointer<T>(key: string, schema: z.ZodType<T>) {
   }
 }
 
+/** Capture the backing tab storage before the native draft adapter installs its
+ * in-memory fallback. Only these writes can acknowledge a document handoff. */
+export function captureAccountDraftStorage() {
+  const { getItem, setItem } = globalThis.Storage?.prototype ?? {};
+  return {
+    getItem: (key: string) =>
+      getItem ? getItem.call(sessionStorage, key) : sessionStorage.getItem(key),
+    setItem: (key: string, value: string) =>
+      setItem
+        ? setItem.call(sessionStorage, key, value)
+        : sessionStorage.setItem(key, value),
+  };
+}
+
 export const readAccountDraftHandoffs = () =>
   readPointer(handoffKey, z.array(pointerSchema)) ?? [];
+
+export const readAccountDraftContinuation = () =>
+  readPointer(accountDraftContinuationKey, continuationSchema);
 
 export const readLegacyAccountDraftHandoff = () =>
   readPointer(legacyKey, legacyPointerSchema);
 
-export function purgeLegacyAccountDraftHandoff() {
+export async function purgeLegacyAccountDraftHandoff(
+  matches: (pointer: LegacyAccountDraftPointer) => boolean = () => true,
+) {
   const pointer = readLegacyAccountDraftHandoff();
-  removePointer(legacyKey);
-  if (pointer) return discardDrafts([legacyKey + ':' + pointer.id]);
+  if (pointer && matches(pointer)) {
+    pendingLegacyDeletes.set(pointer.id, pointer);
+    removePointer(legacyKey);
+  }
+  const ids = [...pendingLegacyDeletes.values()]
+    .filter(matches)
+    .map(({ id }) => id);
+  const cleared = await discardDrafts(ids.map((id) => legacyKey + ':' + id));
+  if (cleared) for (const id of ids) pendingLegacyDeletes.delete(id);
+  return cleared;
 }
 
 function removePointer(key: string) {
@@ -209,11 +275,14 @@ function removePointer(key: string) {
   }
 }
 
-function discardDrafts(keys: readonly string[]) {
-  if (!keys.length) return;
+async function discardDrafts(keys: readonly string[]) {
+  if (!keys.length) return true;
   return updateDraftStore((store) => {
     for (const key of keys) store.delete(key);
-  }).catch(() => {});
+  }).then(
+    () => true,
+    () => false,
+  );
 }
 
 export async function saveAccountDraftHandoffs(
@@ -222,42 +291,52 @@ export async function saveAccountDraftHandoffs(
     payload: EmployeeDraftHandoff;
   }[],
   canPublish: (pointer: AccountDraftHandoffPointer) => boolean,
+  storage = captureAccountDraftStorage(),
 ) {
   if (!drafts.length) return;
   await updateDraftStore((store) => {
     for (const { pointer, payload } of drafts)
-      store.put(payload, handoffPrefix + pointer.id);
+      store.put(payload, draftAttachmentKey(pointer));
   });
   const pointers = drafts.map(({ pointer }) => pointer).filter(canPublish);
   if (pointers.length) {
+    const kept = new Set(pointers.map(({ id }) => id));
+    const replaced = new Set(
+      pointers.map(
+        (pointer) =>
+          loginDraftPrefix(pointer.loginSessionId) + pointer.threadId,
+      ),
+    );
+    const existing =
+      readPointer(handoffKey, z.array(pointerSchema), storage) ?? [];
+    const obsolete = existing.filter(
+      (pointer) =>
+        !pointer.deferred &&
+        replaced.has(
+          loginDraftPrefix(pointer.loginSessionId) + pointer.threadId,
+        ),
+    );
+    const retained = existing.filter((pointer) => !obsolete.includes(pointer));
     try {
-      const kept = new Set(pointers.map(({ id }) => id));
-      const replaced = new Set(pointers.map(({ threadId }) => threadId));
-      const existing = readAccountDraftHandoffs();
-      const obsolete = existing.filter(
-        ({ threadId, deferred }) => !deferred && replaced.has(threadId),
-      );
-      const retained = existing.filter(
-        (pointer) => !obsolete.includes(pointer),
-      );
-      sessionStorage.setItem(
-        handoffKey,
-        JSON.stringify([...retained, ...pointers]),
-      );
+      storage.setItem(handoffKey, JSON.stringify([...retained, ...pointers]));
+    } catch (error) {
       await discardDrafts(
-        [
-          ...obsolete,
-          ...drafts.flatMap(({ pointer }) =>
-            kept.has(pointer.id) ? [] : [pointer],
-          ),
-        ].map(({ id }) => handoffPrefix + id),
+        drafts.map(({ pointer }) => draftAttachmentKey(pointer)),
       );
-      return;
-    } catch {
-      // Without the tab-local pointer the payload cannot be recovered.
+      throw error;
     }
+    await discardDrafts([
+      ...obsolete.flatMap((pointer) => [
+        draftAttachmentKey(pointer),
+        handoffPrefix + pointer.id,
+      ]),
+      ...drafts.flatMap(({ pointer }) =>
+        kept.has(pointer.id) ? [] : [draftAttachmentKey(pointer)],
+      ),
+    ]);
+    return;
   }
-  await discardDrafts(drafts.map(({ pointer }) => handoffPrefix + pointer.id));
+  await discardDrafts(drafts.map(({ pointer }) => draftAttachmentKey(pointer)));
 }
 
 async function readDraft(
@@ -301,25 +380,32 @@ export function claimDraftHandoff(id: string, signal: AbortSignal) {
 }
 
 export async function consumeAccountDraftHandoff(
-  id: string,
+  pointer: DraftAttachmentKey,
   signal: AbortSignal,
   consume = true,
   allow?: (payload: EmployeeDraftHandoff) => boolean,
   deferred?: true,
 ) {
-  const { value, retained } = await readDraft(
-    handoffPrefix + id,
+  const { id } = pointer;
+  const permitted =
+    allow &&
+    ((stored: unknown) => {
+      const parsed = payloadSchema.safeParse(stored);
+      return (
+        !parsed.success ||
+        allow({ ...parsed.data, ...(deferred && { deferred }) })
+      );
+    });
+  let draft = await readDraft(
+    draftAttachmentKey(pointer),
     signal,
     consume,
-    allow &&
-      ((stored) => {
-        const parsed = payloadSchema.safeParse(stored);
-        return (
-          !parsed.success ||
-          allow({ ...parsed.data, ...(deferred && { deferred }) })
-        );
-      }),
+    permitted,
   );
+  // A tab may still carry an old v2 pointer after updating the workbench.
+  if (draft.value === undefined)
+    draft = await readDraft(handoffPrefix + id, signal, consume, permitted);
+  const { value, retained } = draft;
   if (consume) {
     try {
       const pointers = readAccountDraftHandoffs();
@@ -365,7 +451,7 @@ export async function readLegacyAccountDraft(
   return payload.success ? payload.data : undefined;
 }
 
-export function purgeAccountDraftHandoffs(
+export async function purgeAccountDraftHandoffs(
   keep?: (pointer: AccountDraftHandoffPointer) => boolean,
 ) {
   const pointers = readAccountDraftHandoffs();
@@ -377,38 +463,102 @@ export function purgeAccountDraftHandoffs(
   } catch {
     // Discard matching payloads even if session storage is read-only.
   }
-  const legacy = !keep && readLegacyAccountDraftHandoff();
-  if (!keep) removePointer(legacyKey);
-  return discardDrafts([
-    ...pointers
-      .filter((pointer) => !retained.includes(pointer))
-      .map(({ id }) => handoffPrefix + id),
-    ...(legacy ? [legacyKey + ':' + legacy.id] : []),
+  for (const pointer of pointers)
+    if (!retained.includes(pointer))
+      pendingDraftDeletes.set(pointer.id, pointer);
+  const pending = [...pendingDraftDeletes.values()].filter(
+    (pointer) => !keep?.(pointer),
+  );
+  const [cleared, legacyCleared] = await Promise.all([
+    discardDrafts(
+      pending.flatMap((pointer) => [
+        draftAttachmentKey(pointer),
+        handoffPrefix + pointer.id,
+      ]),
+    ),
+    keep ? true : purgeLegacyAccountDraftHandoff(),
   ]);
+  if (cleared) for (const { id } of pending) pendingDraftDeletes.delete(id);
+  return cleared && legacyCleared;
+}
+
+export async function clearLoginDraftHandoffs(
+  loginSessionId: string,
+  explicitLogout = false,
+) {
+  if (readAccountDraftContinuation()?.loginSessionId === loginSessionId)
+    removePointer(accountDraftContinuationKey);
+  const results = await Promise.all([
+    purgeAccountDraftHandoffs(
+      (pointer) => pointer.loginSessionId !== loginSessionId,
+    ),
+    purgeLegacyAccountDraftHandoff(
+      (pointer) => explicitLogout || pointer.loginSessionId === loginSessionId,
+    ),
+    updateDraftStore((store) => {
+      const prefix = loginDraftPrefix(loginSessionId);
+      store.delete(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+      if (explicitLogout) {
+        const legacyPrefix = legacyKey + ':';
+        store.delete(IDBKeyRange.bound(legacyPrefix, legacyPrefix + '\uffff'));
+      }
+    }).then(
+      () => true,
+      () => false,
+    ),
+  ]);
+  return results.every(Boolean);
 }
 
 export async function clearAccountDraftHandoff(scope?: {
   workspaceId: string;
+  loginSessionId?: string;
   employeeInstanceId?: string;
   threadId?: string;
 }) {
   if (!scope) {
-    await purgeAccountDraftHandoffs();
-    return;
+    removePointer(handoffKey);
+    removePointer(legacyKey);
+    removePointer(accountDraftContinuationKey);
+    return updateDraftStore((store) => {
+      // Other tabs and closed documents can leave payloads without a local pointer.
+      for (const prefix of [handoffPrefix, legacyKey + ':'])
+        store.delete(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+    }).then(
+      () => {
+        pendingDraftDeletes.clear();
+        pendingLegacyDeletes.clear();
+        return true;
+      },
+      () => false,
+    );
   }
-  const matches = (pointer: LegacyAccountDraftPointer) =>
+  const matches = (
+    pointer: Pick<
+      LegacyAccountDraftPointer,
+      'workspaceId' | 'employeeInstanceId' | 'loginSessionId'
+    >,
+  ) =>
     pointer.workspaceId === scope.workspaceId &&
+    (!scope.loginSessionId ||
+      pointer.loginSessionId === scope.loginSessionId) &&
     (!scope.employeeInstanceId ||
       pointer.employeeInstanceId === scope.employeeInstanceId);
-  const legacy = readLegacyAccountDraftHandoff();
-  await Promise.all([
-    purgeAccountDraftHandoffs(
-      (pointer) =>
-        !matches(pointer) ||
-        (!!scope.threadId && pointer.threadId !== scope.threadId),
-    ),
-    legacy && !scope.threadId && matches(legacy)
-      ? purgeLegacyAccountDraftHandoff()
-      : undefined,
-  ]);
+  const continuation = readAccountDraftContinuation();
+  if (
+    continuation &&
+    matches(continuation) &&
+    (!scope.threadId || continuation.operationId === scope.threadId)
+  )
+    removePointer(accountDraftContinuationKey);
+  return (
+    await Promise.all([
+      purgeAccountDraftHandoffs(
+        (pointer) =>
+          !matches(pointer) ||
+          (!!scope.threadId && pointer.threadId !== scope.threadId),
+      ),
+      scope.threadId ? true : purgeLegacyAccountDraftHandoff(matches),
+    ])
+  ).every(Boolean);
 }

@@ -104,6 +104,7 @@ export class AccountPreviousDraftPending extends Error {
   constructor(
     message: string,
     readonly withdraw?: (signal: AbortSignal) => Promise<void>,
+    readonly abandonUnconfirmed = false,
   ) {
     super(message);
   }

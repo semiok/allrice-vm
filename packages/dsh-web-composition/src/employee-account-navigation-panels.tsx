@@ -1,9 +1,9 @@
 import { StatusNotice } from '@allrice/ui/workbench';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { EntryStatus } from '../../../apps/web/app/chatflow/4.0/employee-entry-status';
-import { workspaceStartDisplayDelayMs } from '../../../apps/web/lib/d-entry/account-workbench-timing';
+import { workspaceStartDelay } from '../../../apps/web/lib/d-entry/account-workbench-timing';
 import { nativeAppFrameMainColumn } from './employee-plugin-carrier-selection';
 import css from './employee-new-session-guide.module.css';
 
@@ -22,18 +22,20 @@ export function NewSessionGreeting({
   );
 }
 
-export function WorkspaceStarting() {
-  const seat = useRef<HTMLSpanElement>(null);
-  const [visible, setVisible] = useState(false);
+export function WorkspaceStarting({ startedAt }: { startedAt: number }) {
+  const [seat, setSeat] = useState<HTMLSpanElement | null>(null);
+  const [visible, setVisible] = useState(
+    () => workspaceStartDelay(startedAt) === 0,
+  );
   useEffect(() => {
     const timer = setTimeout(
       () => setVisible(true),
-      workspaceStartDisplayDelayMs,
+      workspaceStartDelay(startedAt),
     );
     return () => clearTimeout(timer);
-  }, []);
+  }, [startedAt]);
   const column = visible
-    ? nativeAppFrameMainColumn(seat.current?.closest('[data-shell-overlay]'))
+    ? nativeAppFrameMainColumn(seat?.closest('[data-shell-overlay]'))
     : undefined;
   useLayoutEffect(() => {
     const anchor = css.workspaceStartAnchor;
@@ -43,7 +45,7 @@ export function WorkspaceStarting() {
   }, [column]);
   return (
     <>
-      <span ref={seat} hidden />
+      <span ref={setSeat} hidden />
       {column &&
         createPortal(
           <div className={css.workspaceStarting}>

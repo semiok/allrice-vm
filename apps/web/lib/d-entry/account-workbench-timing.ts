@@ -17,6 +17,54 @@ export const accountPreparingText = [
   '准备好后会自动继续',
 ] as const;
 export const workspaceStartDisplayDelayMs = 200;
+export const workspaceStartHandoffKey = 'allrice:workspace-start';
+
+export function workspaceStartScope(
+  loginSessionId: string,
+  target: { workspaceId: string; employeeInstanceId: string },
+) {
+  return [loginSessionId, target.workspaceId, target.employeeInstanceId].join(
+    '/',
+  );
+}
+
+// Also runs in the managed document before the native client bundle loads.
+export function readWorkspaceStartHandoff(scope: string, storageKey: string) {
+  try {
+    const marker = JSON.parse(sessionStorage.getItem(storageKey) ?? 'null');
+    if (!Array.isArray(marker) || marker[0] !== scope) return;
+    const startedAt = marker[1];
+    const now = Date.now();
+    const age = now - marker[2];
+    if (
+      typeof startedAt === 'number' &&
+      startedAt <= now &&
+      age >= 0 &&
+      age < 600_000
+    )
+      return startedAt;
+  } catch {
+    // The document can still use its own navigation start.
+  }
+}
+
+export function rememberWorkspaceStart(scope: string, startedAt: number) {
+  try {
+    sessionStorage.setItem(
+      workspaceStartHandoffKey,
+      JSON.stringify([scope, startedAt, Date.now()]),
+    );
+  } catch {
+    // The loading clock is independent of draft custody.
+  }
+}
+
+export function workspaceStartDelay(startedAt: number) {
+  return Math.max(
+    0,
+    workspaceStartDisplayDelayMs - Math.max(0, Date.now() - startedAt),
+  );
+}
 
 export type AccountPreparationPollSample = {
   pollCount: number;

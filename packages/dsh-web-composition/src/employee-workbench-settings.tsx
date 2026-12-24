@@ -52,7 +52,10 @@ function AccountActions({
         headers: { 'x-allrice-expected-session-id': loginSessionId },
         signal: owner?.signal ?? signal,
       });
-      if (response.status === 204 && owner?.confirmLogout?.(loginSessionId)) {
+      if (
+        (response.status === 204 || response.status === 401) &&
+        owner?.confirmLogout?.(loginSessionId, response.status === 204)
+      ) {
         confirmed = true;
         return;
       }

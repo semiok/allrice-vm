@@ -618,6 +618,38 @@ suite('A4 replay of rows persisted before the queue split', () => {
         requestId,
       ),
     ).toBeNull();
+    const unconfirmed = randomUUID();
+    const unconfirmedTicket = await live.enqueuePrompt(
+      freshContext,
+      binding,
+      {
+        requestId: unconfirmed,
+        input: {
+          request: {
+            requestId: unconfirmed,
+            content: [{ type: 'text', text: '未收到原生受理回执' }],
+          },
+        },
+      },
+      AbortSignal.timeout(5_000),
+    );
+    const unconfirmedDispatch = await live.arm(
+      host,
+      (await live.reserve(host))!,
+      'dispatch',
+    );
+    expect(unconfirmedDispatch?.id).toBe(unconfirmedTicket.id);
+    expect(
+      await live.closeUnconfirmedDispatch(host, unconfirmedDispatch!),
+    ).toBe(true);
+    const unknownFailure = {
+      requestId: unconfirmed,
+      state: 'failed',
+      nativeAccepted: false,
+    };
+    await expect(
+      live.readPromptReceipt(freshContext, binding.threadId, unconfirmed),
+    ).resolves.toEqual(unknownFailure);
     await db`update person_virtual_machines set phase='deleted', disk_retained=false where vm_id=${vmId}`;
     try {
       expect(
@@ -627,12 +659,81 @@ suite('A4 replay of rows persisted before the queue split', () => {
           failedRequestId,
         ),
       ).toBeNull();
+      await expect(
+        live.readPromptReceipt(freshContext, binding.threadId, unconfirmed),
+      ).resolves.toBeNull();
       expect(
         (await live.read(freshContext, undefined, binding.threadId))
           .firstPrompt,
       ).toBeUndefined();
     } finally {
       await db`update person_virtual_machines set phase='running', disk_retained=true where vm_id=${vmId}`;
+    }
+    const replacementVmId = randomUUID();
+    const purgeAuditRequest = randomUUID();
+    await db`insert into allrice_audit_events
+      (organization_id,actor_id,action,resource_type,resource_id,decision,reason,request_id,metadata)
+      values (${host.organizationId},${personId},'person_vm.platform.purge-disk.succeeded',
+        'person_vm',${vmId},'recorded','explicit_platform_vm_deletion',
+        ${purgeAuditRequest},${db.json({ personId })})`;
+    await db`update person_virtual_machines set vm_id=${replacementVmId} where vm_id=${vmId}`;
+    try {
+      await expect(
+        live.readPromptReceipt(freshContext, binding.threadId, unconfirmed),
+      ).resolves.toEqual({ ...unknownFailure, purgedFailure: true });
+      await expect(
+        live.readPromptReceipt(context, binding.threadId, unconfirmed),
+      ).resolves.toBeNull();
+      await live.retireUnrecordedPrompt(
+        freshContext,
+        binding.threadId,
+        unconfirmed,
+      );
+      await expect(
+        live.readPromptReceipt(freshContext, binding.threadId, unconfirmed),
+      ).resolves.toEqual({ ...unknownFailure, purgedFailure: true });
+      expect(
+        await live.readPromptReceipt(
+          freshContext,
+          binding.threadId,
+          failedRequestId,
+        ),
+      ).toMatchObject({ state: 'failed', nativeAccepted: true });
+      expect(
+        await live.readPromptReceipt(
+          context,
+          binding.threadId,
+          failedRequestId,
+        ),
+      ).toBeNull();
+      const unrecorded = randomUUID();
+      expect(
+        await live.readPromptReceipt(
+          freshContext,
+          binding.threadId,
+          unrecorded,
+        ),
+      ).toBeNull();
+      await live.retireUnrecordedPrompt(
+        freshContext,
+        binding.threadId,
+        unrecorded,
+      );
+      expect(
+        await live.readPromptReceipt(
+          freshContext,
+          binding.threadId,
+          unrecorded,
+        ),
+      ).toEqual({
+        requestId: unrecorded,
+        state: 'cancelled',
+        nativeAccepted: false,
+        nativeNotAccepted: true,
+      });
+    } finally {
+      await db`update person_virtual_machines set vm_id=${vmId} where vm_id=${replacementVmId}`;
+      await db`delete from allrice_audit_events where request_id=${purgeAuditRequest}`;
     }
     await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${binding.threadId}`;
     await expect(

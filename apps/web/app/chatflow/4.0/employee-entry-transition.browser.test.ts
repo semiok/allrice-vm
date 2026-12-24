@@ -11,6 +11,14 @@ import type {
 } from '../../../../worker/node_modules/playwright-core/index.js';
 import { AUTH_AUTHORITY_CHANNEL } from '../../../lib/d-entry/auth-authority-broadcast';
 import { controlAccountWorkbench } from '../../../lib/d-entry/account-workbench-http';
+import {
+  accountWorkbenchLoading,
+  accountWorkspaceStartMarkup,
+} from '../../../lib/d-entry/account-workbench-loading';
+import {
+  workspaceStartHandoffKey,
+  workspaceStartScope,
+} from '../../../lib/d-entry/account-workbench-timing';
 import { appearanceScript } from '../../../lib/theme/theme-script';
 import { GET as account } from './account/route';
 import EmployeeNativeEntryPage from './employee-entry-page';
@@ -181,13 +189,26 @@ suite('4.1 single-document workbench entry', () => {
     ['prepare', 401],
     ['prepare', 403],
     ['prepare', 404],
-    ['logout', 200],
+    ['prepare-replaced-login', 401],
+    ['logout-broadcast', 200],
+    ['explicit-logout', 200],
   ] as const)(
     'purges draft handoff files at the transition on %s %i',
     async (phase, status) => {
       const page = await browser.newPage();
       const origin = 'http://entry-draft.test';
       const entryUrl = origin + '/?' + new URLSearchParams(coldSelection);
+      const explicitLogout = phase === 'explicit-logout';
+      const broadcast = phase === 'logout-broadcast';
+      const replaced =
+        phase === 'prepare-replaced-login' || broadcast || explicitLogout;
+      const clearsLogin =
+        (status === 401 && phase !== 'entry') || broadcast || explicitLogout;
+      const otherLogin = replaced ? crypto.randomUUID() : coldContext.sessionId;
+      const otherWorkspace =
+        phase === 'prepare' && status === 403
+          ? crypto.randomUUID()
+          : coldSelection.workspaceId;
       let returned = false;
       try {
         await page.route(origin + '/**', (route) => {
@@ -210,15 +231,19 @@ suite('4.1 single-document workbench entry', () => {
             });
           }
           if (url.pathname.endsWith('/account/prepare'))
-            return phase === 'logout'
+            return broadcast
               ? route.fulfill({ json: { state: 'preparing' } })
-              : route.fulfill({ status });
+              : explicitLogout
+                ? route.fulfill({ json: { state: 'failed' } })
+                : route.fulfill({ status });
+          if (url.pathname === '/api/v1/auth/logout')
+            return route.fulfill({ status: 204 });
           const open = url.pathname === '/' && !returned;
           returned ||= open;
           return route.fulfill({
             contentType: 'text/html; charset=utf-8',
             body: open
-              ? '<div id="root"></div><script>window.resolveEntry = true</script><script type="module" src="/entry.js"></script>'
+              ? `<style>${entryStyles}</style><div id="root"></div><script>window.resolveEntry = true</script><script type="module" src="/entry.js"></script>`
               : '<h1>已离开中转页</h1>',
           });
         });
@@ -231,6 +256,8 @@ suite('4.1 single-document workbench entry', () => {
             marker,
             current,
             other,
+            otherLogin,
+            otherWorkspace,
             currentThread,
             otherThread,
             otherEmployee,
@@ -250,12 +277,20 @@ suite('4.1 single-document workbench entry', () => {
                 const store = tx.objectStore('intents');
                 store.put(
                   { files: [new File(['old bytes'], 'private.txt')] },
-                  marker + ':' + current,
+                  marker + ':' + login.sessionId + ':' + current,
                 );
                 store.put(
                   { files: [new File(['other employee bytes'], 'other.txt')] },
-                  marker + ':' + other,
+                  marker + ':' + otherLogin + ':' + other,
                 );
+                for (const key of [
+                  marker + ':' + login.sessionId,
+                  'allrice:account-draft-handoff:v1',
+                ])
+                  store.put(
+                    { files: [new File(['orphaned bytes'], 'orphan.txt')] },
+                    key + ':orphan',
+                  );
                 store.put(
                   { requestId: 'receipt' },
                   'allrice:account-new:unrelated',
@@ -283,6 +318,8 @@ suite('4.1 single-document workbench entry', () => {
                   {
                     ...scope,
                     id: other,
+                    loginSessionId: otherLogin,
+                    workspaceId: otherWorkspace,
                     threadId: otherThread,
                     nativeSessionId: 'other',
                     employeeInstanceId: otherEmployee,
@@ -297,6 +334,8 @@ suite('4.1 single-document workbench entry', () => {
             marker,
             current,
             other,
+            otherLogin,
+            otherWorkspace,
             currentThread: crypto.randomUUID(),
             otherThread: crypto.randomUUID(),
             otherEmployee: crypto.randomUUID(),
@@ -304,25 +343,77 @@ suite('4.1 single-document workbench entry', () => {
             login: coldContext,
           },
         );
-        if (phase === 'logout') {
+        if (broadcast) {
           const preparing = page.waitForRequest((request) =>
             request.url().endsWith('/account/prepare'),
           );
           await page.goto(entryUrl);
           await preparing;
           const reload = page.waitForNavigation();
-          await page.evaluate((channelName) => {
-            const channel = new BroadcastChannel(channelName);
-            channel.postMessage({
-              epoch: 'new-login-epoch',
-              kind: 'logout',
-              sourceId: 'sibling',
-            });
-            channel.close();
-          }, AUTH_AUTHORITY_CHANNEL);
+          await page.evaluate(
+            ({ channelName, revokedLoginSessionId }) => {
+              const bound = IDBKeyRange.bound;
+              IDBKeyRange.bound = () => {
+                IDBKeyRange.bound = bound;
+                throw new DOMException(
+                  'Storage is temporarily unavailable',
+                  'UnknownError',
+                );
+              };
+              const channel = new BroadcastChannel(channelName);
+              channel.postMessage({
+                epoch: 'new-login-epoch',
+                kind: 'logout',
+                sourceId: 'sibling',
+                revoked: revokedLoginSessionId,
+              });
+              channel.close();
+            },
+            {
+              channelName: AUTH_AUTHORITY_CHANNEL,
+              revokedLoginSessionId: coldContext.sessionId,
+            },
+          );
+          const blocked = page.getByRole('alert').filter({
+            hasText: '暂时无法清理本地会话草稿，请重试。',
+          });
+          await blocked.waitFor();
+          expect(page.url()).toBe(entryUrl);
+          await blocked
+            .getByRole('button', { name: '重试', exact: true })
+            .click();
           await reload;
-        } else {
+        } else if (explicitLogout) {
           await page.goto(entryUrl);
+          await page
+            .getByRole('button', { name: '退出登录', exact: true })
+            .click();
+          await page.waitForURL(origin + '/login?**');
+        } else {
+          const retryScopedCleanup = phase === 'entry' && status === 403;
+          if (retryScopedCleanup)
+            await page.addInitScript(() => {
+              const remove = IDBObjectStore.prototype.delete;
+              IDBObjectStore.prototype.delete = function (key) {
+                if (
+                  typeof key !== 'string' ||
+                  !key.startsWith('allrice:account-draft-handoff:v2:')
+                )
+                  return remove.call(this, key);
+                IDBObjectStore.prototype.delete = remove;
+                throw new DOMException(
+                  'Storage is temporarily unavailable',
+                  'UnknownError',
+                );
+              };
+            });
+          await page.goto(entryUrl);
+          if (retryScopedCleanup)
+            await page
+              .getByRole('alert')
+              .filter({ hasText: '暂时无法清理本地会话草稿，请重试。' })
+              .getByRole('button', { name: '重试', exact: true })
+              .click();
           if (status === 401) await page.waitForURL(origin + '/login?**');
           else if (phase === 'prepare')
             await page.waitForURL(
@@ -356,11 +447,22 @@ suite('4.1 single-document workbench entry', () => {
             db.close();
           }
         }, marker);
-        const scoped = status === 403 || status === 404;
-        expect(remaining.pointers).toEqual(scoped ? [other] : []);
+        const preserveSibling = !clearsLogin || replaced;
+        const removedLocalTab = status === 401 && phase === 'entry';
+        expect(remaining.pointers).toEqual(
+          preserveSibling && !removedLocalTab ? [other] : [],
+        );
         expect(remaining.keys.toSorted()).toEqual(
           [
-            ...(scoped ? [marker + ':' + other] : []),
+            ...(preserveSibling && !removedLocalTab
+              ? [marker + ':' + otherLogin + ':' + other]
+              : []),
+            ...(!clearsLogin
+              ? [marker + ':' + coldContext.sessionId + ':orphan']
+              : []),
+            ...(!explicitLogout
+              ? ['allrice:account-draft-handoff:v1:orphan']
+              : []),
             'allrice:account-new:unrelated',
           ].toSorted(),
         );
@@ -1362,7 +1464,15 @@ suite('4.1 single-document workbench entry', () => {
             expect(url.pathname + url.search).toBe(target);
             expect(ready).toBe(true);
             outgoing.setHeader('content-type', 'text/html; charset=utf-8');
-            return outgoing.end('<!doctype html><h1>员工工作台</h1>');
+            return outgoing.end(
+              '<!doctype html>' +
+                accountWorkbenchLoading.styles +
+                accountWorkspaceStartMarkup(
+                  workspaceStartScope(coldContext.sessionId, coldSelection),
+                ) +
+                '<main id="app"></main>' +
+                accountWorkbenchLoading.overlayFor(true),
+            );
           }
           if (url.pathname === '/') {
             expect(url.search).toBe('');
@@ -1428,8 +1538,29 @@ suite('4.1 single-document workbench entry', () => {
         await expect.poll(() => prepareCalls).toBeGreaterThan(0);
         expect(page.url()).toBe(origin + '/');
         ready = true;
-        await page.getByRole('heading', { name: '员工工作台' }).waitFor();
-        expect(page.url()).toBe(origin + target);
+        await page.waitForURL(origin + target);
+        await page
+          .locator('#allrice-workbench-loading')
+          .getByRole('heading', { name: '正在启动工作空间' })
+          .waitFor();
+        const resumed = await page.evaluate(
+          (key) => ({
+            delay: document.documentElement.style.getPropertyValue(
+              '--ar-workspace-start-delay',
+            ),
+            initialDocument:
+              Number(
+                document.documentElement.dataset.allriceWorkspaceStartedAt,
+              ) < performance.timeOrigin,
+            pendingMarker: sessionStorage.getItem(key),
+          }),
+          workspaceStartHandoffKey,
+        );
+        expect(resumed).toEqual({
+          delay: '0ms',
+          initialDocument: true,
+          pendingMarker: null,
+        });
         expect(await page.getByRole('alert').count()).toBe(0);
       } finally {
         await page.close();

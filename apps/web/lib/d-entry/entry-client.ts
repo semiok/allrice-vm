@@ -64,6 +64,10 @@ export function allowAccountDocumentHandoff(
 
 const draftHistoryKey = 'allrice.account-draft-history';
 
+export const openedAccountDraftSchema = DEntrySelectionInputSchema.extend({
+  employeeVersionId: UuidSchema.optional(),
+});
+
 export function rememberAccountDraftHistory(
   href: string,
   loginSessionId: string,
@@ -73,20 +77,23 @@ export function rememberAccountDraftHistory(
   try {
     const workspaceId = params.get('workspaceId');
     const employeeId = params.get('employeeInstanceId');
-    const opened = DEntrySelectionInputSchema.safeParse(
+    const opened = openedAccountDraftSchema.safeParse(
       history.state?.allriceOpenedDraft,
     );
+    const matching =
+      opened.success &&
+      opened.data.workspaceId === workspaceId &&
+      opened.data.employeeInstanceId === employeeId
+        ? opened.data
+        : undefined;
     sessionStorage.setItem(
       draftHistoryKey,
       JSON.stringify([
         loginSessionId,
         workspaceId,
         employeeId,
-        opened.success &&
-        opened.data.workspaceId === workspaceId &&
-        opened.data.employeeInstanceId === employeeId
-          ? opened.data.threadId
-          : undefined,
+        matching?.threadId,
+        matching?.employeeVersionId,
       ]),
     );
   } catch {
@@ -108,7 +115,10 @@ export function consumeAccountDraftHistory(
       marker[1] === selection.workspaceId &&
       marker[2] === selection.employeeInstanceId
     )
-      return { threadId: UuidSchema.safeParse(marker[3]).data };
+      return {
+        threadId: UuidSchema.safeParse(marker[3]).data,
+        employeeVersionId: UuidSchema.safeParse(marker[4]).data,
+      };
   } catch {
     // An unavailable marker cannot authorize an historical draft restore.
   }

@@ -46,6 +46,8 @@ import {
   DEntryAccountPublicationSchema,
   EmployeeInstanceError,
   IdentityError,
+  readContentPrincipal,
+  readDEntryOrganizationRelease,
   requireDEntryAccountStartupIdentity,
   findExistingDEntryAccountThread,
   isDEntryFirstEmployee,
@@ -75,7 +77,9 @@ import {
 import {
   accountWorkbenchEntryScript,
   accountWorkbenchLoading,
+  accountWorkspaceStartMarkup,
 } from './account-workbench-loading';
+import { workspaceStartScope } from './account-workbench-timing';
 import {
   accountBootstrapSchema,
   accountDirectorySchema,
@@ -83,6 +87,7 @@ import {
   accountRpcSchema,
   accountSelectReceiptSchema,
   accountSelectSchema,
+  accountSelectionDeniedHeader,
   accountSocketQuerySchema,
   accountStatusSchema,
   type AccountDirectory,
@@ -551,6 +556,50 @@ export function accountEntryFailureStatus(error: unknown) {
   return 'failed';
 }
 
+/** Scope cleanup only after the surviving account or employee is reauthorized. */
+async function accountStartupDenial(
+  context: RequestContext,
+  selection: AccountStartupSelection,
+  status: number,
+) {
+  try {
+    await requireDEntryAccountStartupIdentity(context, selection);
+    return;
+  } catch (error) {
+    if (accountEntryFailureStatus(error) !== 'denied') throw error;
+  }
+  const { workspaceId, employeeInstanceId } = selection;
+  if ('threadId' in selection) {
+    try {
+      await requireDEntryAccountStartupIdentity(context, {
+        workspaceId,
+        employeeInstanceId,
+        mode: 'draft',
+      });
+      return new Response(null, {
+        status,
+        headers: { [accountSelectionDeniedHeader]: 'thread' },
+      });
+    } catch (error) {
+      if (accountEntryFailureStatus(error) !== 'denied') throw error;
+    }
+  }
+  const [principal, release] = await Promise.all([
+    readContentPrincipal({ ...context, workspaceId }),
+    readDEntryOrganizationRelease({
+      organizationId: context.organizationId,
+      personId: context.actor.id,
+    }),
+  ]);
+  return new Response(null, {
+    status,
+    headers: {
+      [accountSelectionDeniedHeader]:
+        principal?.writable && release.released ? 'employee' : 'account',
+    },
+  });
+}
+
 function entryProof(token: string, value: string) {
   return createHmac('sha256', token)
     .update('d-entry:' + value)
@@ -747,8 +796,8 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
         startup = exact;
       } catch (error) {
         if (accountEntryFailureStatus(error) !== 'denied') throw error;
-        // A missing saved address can fall back to authorized history. Only
-        // an explicit new entry or confirmed zero-history discovery creates.
+        // Recover within the same employee. With no usable saved thread,
+        // authorize the employee independently before opening a draft.
         const threadId = await retryPgConcurrency(
           () =>
             findExistingDEntryAccountThread(context, employeeTarget, signal, {
@@ -756,8 +805,12 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
             }),
           entryLookupRetry,
         );
-        if (!threadId) return entryFailure('denied');
-        startup = { ...employeeTarget, threadId };
+        if (threadId) startup = { ...employeeTarget, threadId };
+        else
+          await retryPgConcurrency(
+            () => requireDEntryAccountStartupIdentity(context, draft),
+            entryLookupRetry,
+          );
         replace = true;
       }
     } else if (selectors.has('mode')) {
@@ -767,10 +820,7 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
       );
     } else {
       const threadId = await retryPgConcurrency(
-        () =>
-          findExistingDEntryAccountThread(context, employeeTarget, signal, {
-            includeUnavailable: true,
-          }),
+        () => findExistingDEntryAccountThread(context, employeeTarget, signal),
         entryLookupRetry,
       );
       if (threadId) startup = { ...employeeTarget, threadId };
@@ -886,24 +936,12 @@ export async function controlAccountWorkbench(
           });
         } catch (error) {
           if (error instanceof DEntryWorkerProblem && error.status === 404) {
-            // Bootstrap conceals scoped 404s. Only confirmed loss of this
-            // selection retires the displayed document.
-            try {
-              await requireDEntryAccountStartupIdentity(
-                input.context,
-                selection,
-              );
-            } catch (authority) {
-              if (
-                (authority instanceof DataAccessError &&
-                  (authority.code === 'authorization_denied' ||
-                    authority.code === 'not_found')) ||
-                (authority instanceof EmployeeInstanceError &&
-                  authority.code === 'instance_archived')
-              )
-                return reply(new Response(null, { status: 410 }));
-              throw authority;
-            }
+            const denied = await accountStartupDenial(
+              input.context,
+              selection,
+              410,
+            );
+            if (denied) return reply(denied);
           }
           throw error;
         }
@@ -1001,11 +1039,23 @@ export async function controlAccountWorkbench(
           input.context.workspaceId !== fields.selection.workspaceId
         )
           throw new DataAccessError('authorization_denied');
-        const upstream = await requestAccountWorkbench(
-          input,
-          operation,
-          fields,
-        );
+        let upstream: Response;
+        try {
+          upstream = await requestAccountWorkbench(input, operation, fields);
+        } catch (error) {
+          if (
+            error instanceof DEntryWorkerProblem &&
+            [403, 404].includes(error.status)
+          ) {
+            const denied = await accountStartupDenial(
+              input.context,
+              fields.selection,
+              error.status,
+            );
+            if (denied) return reply(denied);
+          }
+          throw error;
+        }
         const result = await readDEntryWorkerJson(
           upstream,
           accountPreparationResult.parse,
@@ -1760,7 +1810,13 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       },
       bootstrap.directory,
     );
-    const html = `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}<title>员工工作区</title>${modules}${styles}${theme.canvas}${accountWorkbenchLoading.styles}</head><body${theme.body}>${theme.beforeApp}<div id="app" style="height:100%"></div>${accountWorkbenchLoading.overlayFor('mode' in selection)}<script type="application/json" id="allrice-account-bootstrap">${state}</script>${entry}</body></html>`;
+    const starting =
+      'mode' in selection
+        ? accountWorkspaceStartMarkup(
+            workspaceStartScope(input.context.sessionId, selection),
+          )
+        : '';
+    const html = `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}<title>员工工作区</title>${modules}${styles}${theme.canvas}${accountWorkbenchLoading.styles}</head><body${theme.body}>${theme.beforeApp}${starting}<div id="app" style="height:100%"></div>${accountWorkbenchLoading.overlayFor('mode' in selection)}<script type="application/json" id="allrice-account-bootstrap">${state}</script>${entry}</body></html>`;
     const totalSsrMs = Math.max(
       0,
       Math.round(performance.now() - ssrStartedAt),

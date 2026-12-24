@@ -249,7 +249,10 @@ export async function verifyDraftComposerParity(
         await options.matchDraftModel?.();
         for (const [index, { text }] of states.entries()) {
           await editor.fill(text);
-          await expect.poll(() => editor.innerText()).toBe(text);
+          // An empty native paragraph contains a structural line break.
+          await expect
+            .poll(() => (text ? editor.innerText() : editor.textContent()))
+            .toBe(text);
           await page.mouse.move(0, 0);
           const local = await read(draft, true);
           results.push({
@@ -439,7 +442,7 @@ export async function verifyDraftComposerParity(
 export async function timeIdleNewSessionClick(
   page: Page,
   plus: Locator,
-  differentFrom?: string,
+  options: { differentFrom?: string; measureDistribution?: boolean } = {},
 ) {
   const measurement = await plus.evaluateHandle((button, previousSessionId) => {
     const measured = Promise.withResolvers<number>();
@@ -490,11 +493,11 @@ export async function timeIdleNewSessionClick(
       { once: true, capture: true },
     );
     return { ready: () => measured.promise };
-  }, differentFrom);
+  }, options.differentFrom);
   try {
     await plus.click();
     const elapsed = await measurement.evaluate((value) => value.ready());
-    expect(elapsed).toBeLessThan(200);
+    if (!options.measureDistribution) expect(elapsed).toBeLessThan(200);
     expect(
       await nativeConversation(page).getByRole('textbox').isEditable(),
     ).toBe(true);

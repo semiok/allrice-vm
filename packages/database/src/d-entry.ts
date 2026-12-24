@@ -14,7 +14,7 @@ import {
   type DEntryAccountDirectory,
   type RequestContext,
 } from '@allrice/contracts';
-import type { TransactionSql } from 'postgres';
+import type { Fragment, TransactionSql } from 'postgres';
 import { z } from 'zod';
 import { DataAccessError } from './data-access-error.ts';
 import {
@@ -68,6 +68,25 @@ export function accountThreadRootOnDisk(sql: EntryReader) {
     and ${accountThreadRootRecorded(sql, true)})`;
 }
 
+export function accountDiskPurgeRecorded(
+  sql: EntryReader,
+  vmId: Fragment,
+  organizationId: Fragment,
+  personId: Fragment,
+) {
+  return sql`exists (
+    select 1 from allrice_audit_events e
+      where e.resource_type='person_vm'
+        and e.action='person_vm.platform.purge-disk.succeeded'
+        and e.organization_id=${organizationId} and e.resource_id=${vmId}
+        and e.metadata @> jsonb_build_object('personId', ${personId}::text)
+    union all
+    select 1 from person_vm_audit a
+      where a.vm_id=${vmId} and a.organization_id=${organizationId}
+        and a.person_id=${personId} and a.action='delete-disk' and a.result='succeeded'
+  )`;
+}
+
 /** True only when the recorded prior root and the physical loss of its disk are known. */
 export function accountThreadOnPurgedPriorDisk(sql: EntryReader) {
   return sql`(v.disk_retained and v.phase<>'deleted'
@@ -87,21 +106,7 @@ export function accountThreadOnPurgedPriorDisk(sql: EntryReader) {
         select prev.vm_id from allrice_d_entry_employee_sessions prev
         where prev.thread_id=s.id and prev.vm_id<>v.vm_id
       ) prior
-      where not exists (
-        select 1 from allrice_audit_events e
-        where e.resource_type='person_vm'
-          and e.action='person_vm.platform.purge-disk.succeeded'
-          and e.organization_id=s.organization_id
-          and e.resource_id=prior.vm_id
-          and e.metadata @> jsonb_build_object('personId', s.owner_id::text)
-        union all
-        select 1 from person_vm_audit a
-        where a.vm_id=prior.vm_id
-          and a.person_id=s.owner_id
-          and a.organization_id=s.organization_id
-          and a.action='delete-disk'
-          and a.result='succeeded'
-      )
+      where not ${accountDiskPurgeRecorded(sql, sql`prior.vm_id`, sql`s.organization_id`, sql`s.owner_id`)}
     )
   )`;
 }
@@ -663,8 +668,12 @@ async function readAccountDirectorySessions(
     filterThreadId: string | null,
     pageCursor: ReturnType<typeof decodeAccountDirectoryCursor>,
     pageLimit: number,
-  ) =>
-    sql<DirectorySessionRow[]>`
+  ) => {
+    const draftThreadId =
+      filterThreadId && filterThreadId === options.retainThreadId
+        ? filterThreadId
+        : options.activeDraftThreadId;
+    return sql<DirectorySessionRow[]>`
       select s.id,s.employee_assignment_id,s.employee_instance_id,s.employee_version_id,
         s.title,s.created_at,s.updated_at,
         to_char(s.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cursor_updated_at,
@@ -673,8 +682,8 @@ async function readAccountDirectorySessions(
         coalesce(case when ${personalInstanceNameSql(sql)} then i.profile->>'name' end,v.name) employee_name,
         ${accountDelegationPrepared(sql)} team_session,
         ${
-          options.activeDraftThreadId
-            ? sql`(s.id=${options.activeDraftThreadId} and ${accountThreadAwaitingFirstPrompt(sql)})`
+          draftThreadId
+            ? sql`(s.id=${draftThreadId} and ${accountThreadAwaitingFirstPrompt(sql)})`
             : sql`false`
         } awaiting_first_prompt,
         array(select er.run_id from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
@@ -719,7 +728,7 @@ async function readAccountDirectorySessions(
         ${candidates ? sql`and n.native_session_id=any(${candidates}::text[])` : sql``}
         ${filterThreadId ? sql`and s.id=${filterThreadId}` : sql``}
         and not ${accountBrandMediaRoot(sql)} and ${accountDelegationPublished(sql)}
-        and (${options.activeDraftThreadId ? sql`s.id=${options.activeDraftThreadId} or ` : sql``}
+        and (${draftThreadId ? sql`s.id=${draftThreadId} or ` : sql``}
           not ${accountThreadAwaitingFirstPrompt(sql)})
         and (
           n.native_session_id is not null
@@ -736,6 +745,7 @@ async function readAccountDirectorySessions(
         )
       order by (s.pinned_at is not null and s.archived_at is null) desc,s.updated_at desc,s.id desc
       limit ${pageLimit}`;
+  };
   // Keyset-paginated projection in PG (AGENTS.md D2): bounded page fetch with
   // exact ordering; when page 1 omits an older selected anchor thread, fetch
   // that single anchor row directly rather than scanning the entire table.
@@ -753,6 +763,8 @@ async function readAccountDirectorySessions(
   if (!candidates && !cursor && !threadId)
     for (const id of [options.anchorThreadId, options.retainThreadId]) {
       if (!id || page.some((row) => row.id === id)) continue;
+      // Keep the previous Composer authorized while the new one opens.
+      // An unpublished source is still excluded from normal history pages.
       const [anchor] = await queryRows(id, null, 1);
       if (anchor) page.push(anchor);
     }

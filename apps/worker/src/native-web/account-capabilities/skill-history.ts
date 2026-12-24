@@ -4,7 +4,6 @@ import type { Session } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
-import { accountDraftSkillRevisionPrefix } from '@allrice/contracts';
 import { accountEmployeeToolUnavailable } from './native-proof.js';
 import { readAccountHistoryRecord } from './team-history.js';
 import {
@@ -132,10 +131,7 @@ const readManagedName = (message: Pick<Message, 'content'>) => {
 };
 
 export function accountDraftSkillRevision(revision: string) {
-  return (
-    accountDraftSkillRevisionPrefix +
-    createHash('sha256').update(revision).digest('hex')
-  );
+  return 'catalog-v1:' + createHash('sha256').update(revision).digest('hex');
 }
 
 /** For the admitted first prompt, disclose a selected skill only if the

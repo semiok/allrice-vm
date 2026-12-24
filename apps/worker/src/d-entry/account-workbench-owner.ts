@@ -1532,12 +1532,15 @@ export function createStageAAccountWorkbenchOwner(input: {
             // Reserve before reading so a newer directory publication wins.
             using reserved = reserveDirectoryRevision();
             const { mark } = reserved;
-            // Keep the source of a creation in first-page refreshes. The
+            // Keep the source of a new conversation in first-page refreshes. The
             // browser can still be handing off the previous native view.
             const retainThreadId =
               prepared.chosen.threadId === activeSelection.threadId
                 ? creationSourceThread
-                : operationId
+                : draft ||
+                    (operationId &&
+                      (!activeDraftThreadId ||
+                        publishedThreadIds.has(activeDraftThreadId)))
                   ? activeSelection.threadId
                   : undefined;
             const read = (

@@ -39,27 +39,35 @@ import {
 import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
 import {
   readDraftModelSelection,
+  readDraftStorageBaseline,
   writeDraftModelSelection,
 } from '../../../../packages/dsh-web-composition/src/employee-draft-storage';
 import {
   accountIntentStore,
+  accountDraftContinuationKey,
+  captureAccountDraftStorage,
   claimDraftHandoff,
   clearAccountDraftHandoff,
+  clearLoginDraftHandoffs,
   consumeAccountDraftHandoff,
   openAccountIntentDatabase,
   purgeAccountDraftHandoffs,
   purgeLegacyAccountDraftHandoff,
+  readAccountDraftContinuation,
   readAccountDraftHandoffs,
   readLegacyAccountDraft,
   readLegacyAccountDraftHandoff,
   saveAccountDraftHandoffs,
+  type AccountDraftContinuation,
   type AccountDraftHandoffPointer,
+  type EmployeeDraftHandoff,
   type EmployeeDraftHandoffScope,
   type EmployeeDraftHandoffSnapshot,
 } from './account-draft-handoff';
 import { appendAccountBundle } from '../../../../packages/dsh-web-composition/src/employee-account-bundle';
 import {
   consumeAccountDraftHistory,
+  openedAccountDraftSchema,
   rememberAccountDraftHistory,
 } from './entry-client';
 import type { Session } from '../../app/chatflow/chatflow-types';
@@ -82,6 +90,7 @@ import {
   type AccountWorkbenchRoot,
 } from './account-workbench';
 import {
+  accountDeniedDraftScope,
   accountFramePrefix,
   accountFrameSchema,
   accountBootstrapSchema,
@@ -119,7 +128,10 @@ import {
   createAccountWorkbenchTiming,
   followAccountActionTiming,
   readAccountReply,
+  rememberWorkspaceStart,
   waitForAccountPreparation,
+  workspaceStartDelay,
+  workspaceStartScope,
 } from './account-workbench-timing';
 import {
   broadcastAuthEpoch,
@@ -138,21 +150,9 @@ const controls = '/api/v1/d-entry/account/';
 const missingThreadReply = z.object({
   error: z.object({ code: z.literal(dEntrySavedThreadUnavailable) }),
 });
-const continuedPrefillKey = 'allrice:account-new:prefill';
-const continuedPrefillSchema = z.object({
-  loginSessionId: UuidSchema,
-  organizationId: UuidSchema,
-  personId: UuidSchema,
-  workspaceId: UuidSchema,
-  employeeInstanceId: UuidSchema,
-  employeeVersionId: UuidSchema,
-  operationId: UuidSchema,
-  prompt: z.string().min(1),
-});
-type ContinuedPrefill = z.infer<typeof continuedPrefillSchema>;
-
 const blankIntentSchema = z.object({
   id: UuidSchema,
+  unavailable: z.literal(true).optional(),
   employeeVersionId: UuidSchema.optional(),
   anchor: z.string().optional(),
   phase: z
@@ -392,6 +392,7 @@ export function createAccountBlankIntents(
               const preferred = intent.id === draft.preferred;
               return (
                 (!draft.preferred || preferred) &&
+                !intent.unavailable &&
                 (!draft.restoreOnly || intent.published) &&
                 (intent.employeeVersionId === draft.employeeVersionId ||
                   (!intent.employeeVersionId &&
@@ -579,18 +580,15 @@ export function createAccountBlankIntents(
         );
       });
     },
-    readPriorVersionPrompt(
-      scope: string,
-      version: string,
-      signal: AbortSignal,
-    ) {
+    readUnavailablePrompt(scope: string, version: string, signal: AbortSignal) {
       return access(storageKey(scope), signal, (entries) =>
         entries.find(
           (intent) =>
             intent.phase === 'sending' &&
             intent.requestId &&
-            intent.employeeVersionId &&
-            intent.employeeVersionId !== version &&
+            (intent.unavailable ||
+              (intent.employeeVersionId &&
+                intent.employeeVersionId !== version)) &&
             (intent.draftOwners?.includes(writer) ||
               intent.draftOwner === writer ||
               intent.viewOwners?.some((view) => view.writer === viewWriter)),
@@ -607,10 +605,12 @@ export function createAccountBlankIntents(
         | 'checking'
         | 'accepted'
         | 'retired'
-        | 'retire-empty',
+        | 'retire-empty'
+        | 'retire-unavailable',
       signal: AbortSignal,
       requestId?: string,
       replacedRequestId?: string,
+      requireCommit = false,
     ) {
       const key = storageKey(scope);
       const persisted = access(key, signal, (entries, replace) => {
@@ -636,6 +636,24 @@ export function createAccountBlankIntents(
           requestId &&
           requestId !== saved.requestId;
         const current = retry ? saved : activeBlankIntent(saved);
+        if (next === 'retire-unavailable') {
+          if (saved)
+            replace(
+              entries.map((entry) =>
+                entry === saved
+                  ? {
+                      ...saved,
+                      unavailable: true,
+                      phase:
+                        saved.phase === 'empty' || saved.phase === 'draft'
+                          ? 'retired'
+                          : saved.phase,
+                    }
+                  : entry,
+              ),
+            );
+          return;
+        }
         if (
           next === 'sending' &&
           (saved?.phase === 'accepted' ||
@@ -709,7 +727,9 @@ export function createAccountBlankIntents(
         }
         replace(entries.map((intent, i) => (i === index ? updated : intent)));
       });
-      return next === 'sending' ? persisted : persisted.catch(() => {});
+      return next === 'sending' || requireCommit
+        ? persisted
+        : persisted.catch(() => {});
     },
   };
 }
@@ -1217,6 +1237,7 @@ export function createAccountWorkbenchBrowser(
 ) {
   const owner = new AbortController();
   const { signal } = owner;
+  const draftStorage = captureAccountDraftStorage();
   const timing = createAccountWorkbenchTiming(signal);
   const directory = createAccountDirectory(bootstrap, signal);
   let { accountId } = bootstrap;
@@ -1262,12 +1283,16 @@ export function createAccountWorkbenchBrowser(
   let needsRenewal = false;
   let renewal: Promise<void> | undefined;
   let recoveringSelection: DEntrySelectionInput | undefined;
+  let retargetRenewal: ((selection: DEntrySelectionInput) => void) | undefined;
   let focusCheck: AbortController | undefined;
   const authSourceId = createAuthAuthoritySourceId();
   const businessReads = new AbortController();
   let readDraftHandoff:
     (() => readonly EmployeeDraftHandoffSnapshot[]) | undefined;
-  let handoffWrite: Promise<void> | undefined;
+  let handoffWrite: Promise<boolean> | undefined;
+  let handoffFailure: (() => void) | undefined;
+  let retiringDrafts: Promise<boolean> | undefined;
+  let retryDraftCleanup: (() => Promise<boolean>) | undefined;
   let handoffAllowed = true;
   let withdrawnDraftScope: DEntrySelectionInput | undefined;
   let withdrawnDraftWorkspace:
@@ -1305,7 +1330,14 @@ export function createAccountWorkbenchBrowser(
     stored.employeeVersionId === scope.employeeVersionId &&
     (!stored.deferred || scope.unpublished) &&
     (stored.unpublished || !scope.unpublished);
-  function purgeDraftHandoff(denied?: DEntrySelectionInput) {
+  function purgeDraftHandoff(
+    denied?: DEntrySelectionInput,
+    cleanup = () =>
+      denied
+        ? clearAccountDraftHandoff({ ...denied, loginSessionId })
+        : clearLoginDraftHandoffs(loginSessionId),
+    saving?: Promise<boolean>,
+  ) {
     if (denied) {
       const key = handoffKey(denied);
       handoffInvalidations.set(key, (handoffInvalidations.get(key) ?? 0) + 1);
@@ -1318,24 +1350,42 @@ export function createAccountWorkbenchBrowser(
           (!denied.threadId || target.threadId === denied.threadId))
       )
         draftSkillCatalogs.delete(nativeId);
-    if (!denied) handoffWrite = undefined;
-    void clearAccountDraftHandoff(denied);
+    if (!denied) {
+      handoffWrite = undefined;
+      handoffFailure = undefined;
+    }
+    if (
+      !denied ||
+      (continuedDraft && matchesDraftContinuation(continuedDraft, denied))
+    )
+      clearContinuedDraft();
+    return saving ? saving.then(cleanup, cleanup) : cleanup();
   }
-  function forbidDraftHandoff(denied?: DEntrySelectionInput) {
+  function forbidDraftHandoff(
+    denied?: DEntrySelectionInput,
+    cleanup?: () => Promise<boolean>,
+    saving?: Promise<boolean>,
+  ) {
     if (!handoffAllowed) return;
     if (!denied) handoffAllowed = false;
-    purgeDraftHandoff(denied);
+    return purgeDraftHandoff(denied, cleanup, saving);
   }
+  const startupVersion = (employeeInstanceId: string) =>
+    bootstrap.directory.workspace.employees.find(
+      ({ instanceId }) => instanceId === employeeInstanceId,
+    )?.currentVersion.id;
+  const currentDraftPointer = (pointer: AccountDraftHandoffPointer) =>
+    sameDraftLogin(pointer) &&
+    !!pointer.employeeVersionId &&
+    pointer.employeeVersionId === startupVersion(pointer.employeeInstanceId);
   const handoffs = readAccountDraftHandoffs();
-  const previousHandoff = handoffs
-    .filter(sameDraftLogin)
-    .reverse()
-    .find(
-      (saved) =>
-        saved.employeeInstanceId === bootstrap.initial.employeeInstanceId &&
-        (!('threadId' in bootstrap.initial) ||
-          saved.threadId === bootstrap.initial.threadId),
-    );
+  const previousHandoff = handoffs.findLast(
+    (saved) =>
+      currentDraftPointer(saved) &&
+      saved.unpublished &&
+      saved.employeeInstanceId === bootstrap.initial.employeeInstanceId &&
+      !('threadId' in bootstrap.initial),
+  );
   const legacyPointer = readLegacyAccountDraftHandoff();
   const previousLegacy =
     legacyPointer?.loginSessionId === loginSessionId &&
@@ -1343,39 +1393,59 @@ export function createAccountWorkbenchBrowser(
       ? legacyPointer
       : undefined;
   if (legacyPointer && !previousLegacy) void purgeLegacyAccountDraftHandoff();
-  if (handoffs.some((pointer) => !sameDraftLogin(pointer)))
-    void purgeAccountDraftHandoffs(sameDraftLogin);
-  const historyHandoff = consumeAccountDraftHistory(
+  if (handoffs.some((pointer) => !currentDraftPointer(pointer)))
+    void purgeAccountDraftHandoffs(currentDraftPointer);
+  const storedHistory = consumeAccountDraftHistory(
     bootstrap.initial,
     loginSessionId,
   );
-  let continuedPrefill: ContinuedPrefill | undefined;
-  try {
-    const stored = continuedPrefillSchema.safeParse(
-      JSON.parse(sessionStorage.getItem(continuedPrefillKey) ?? 'null'),
-    );
-    if (stored.success) {
-      sessionStorage.removeItem(continuedPrefillKey);
-      const prefill = stored.data;
-      const startup = bootstrap.initial;
-      if (
-        'mode' in startup &&
-        prefill.loginSessionId === loginSessionId &&
-        prefill.organizationId === organizationId &&
-        prefill.personId === viewerId &&
-        sameSelection(prefill, startup) &&
-        bootstrap.directory.workspace.employees.find(
-          ({ instanceId }) => instanceId === prefill.employeeInstanceId,
-        )?.currentVersion.id === prefill.employeeVersionId
-      )
-        continuedPrefill = prefill;
+  const historyHandoff =
+    !storedHistory?.employeeVersionId ||
+    storedHistory.employeeVersionId ===
+      startupVersion(bootstrap.initial.employeeInstanceId)
+      ? storedHistory
+      : undefined;
+  const matchesDraftContinuation = (
+    draft: AccountDraftContinuation,
+    target: DEntrySelectionInput,
+  ) =>
+    draft.workspaceId === target.workspaceId &&
+    draft.employeeInstanceId === target.employeeInstanceId &&
+    (!target.threadId || draft.operationId === target.threadId);
+  let continuedDraft: AccountDraftContinuation | undefined;
+  let staleRenewedDraft = false;
+  function clearContinuedDraft() {
+    continuedDraft = undefined;
+    try {
+      sessionStorage.removeItem(accountDraftContinuationKey);
+    } catch {
+      // A stored intent still requires the same login, employee and version.
     }
-  } catch {
-    // The tab may restrict session storage.
+  }
+  const renewedDraft = readAccountDraftContinuation();
+  if (renewedDraft) {
+    clearContinuedDraft();
+    const startup = bootstrap.initial;
+    if (
+      'mode' in startup &&
+      renewedDraft.loginSessionId === loginSessionId &&
+      renewedDraft.organizationId === organizationId &&
+      renewedDraft.personId === viewerId &&
+      matchesDraftContinuation(renewedDraft, startup)
+    ) {
+      if (
+        startupVersion(renewedDraft.employeeInstanceId) ===
+        renewedDraft.employeeVersionId
+      )
+        continuedDraft = renewedDraft;
+      else staleRenewedDraft = true;
+    }
   }
   const blankIntents = createAccountBlankIntents(
-    handoffs.some(sameDraftLogin) ||
-      Boolean(previousLegacy || historyHandoff || continuedPrefill),
+    handoffs.some(currentDraftPointer) ||
+      Boolean(
+        previousLegacy || historyHandoff || continuedDraft || staleRenewedDraft,
+      ),
     signal,
   );
   const documentNavigation =
@@ -1387,16 +1457,17 @@ export function createAccountWorkbenchBrowser(
       : undefined;
   const restoringDraftHistory =
     'mode' in bootstrap.initial &&
-    !continuedPrefill &&
-    (Boolean(historyHandoff) ||
-      Boolean(previousHandoff) ||
-      documentNavigation === 'back_forward' ||
-      (documentNavigation === 'reload' &&
-        typeof history !== 'undefined' &&
-        Boolean(history.state?.allriceOpenedDraft)));
+    (continuedDraft
+      ? continuedDraft.exact === true
+      : staleRenewedDraft ||
+        Boolean(historyHandoff || previousHandoff) ||
+        documentNavigation === 'back_forward' ||
+        (documentNavigation === 'reload' &&
+          typeof history !== 'undefined' &&
+          Boolean(history.state?.allriceOpenedDraft)));
   function preserveDraftHandoff(snapshots = readDraftHandoff?.()) {
-    if (!handoffAllowed || handoffWrite) return;
-    if (!snapshots?.length) return;
+    if (!handoffAllowed || !snapshots?.length) return;
+    if (handoffWrite) return handoffWrite;
     const drafts = snapshots
       .filter(({ scope }) => directory.isWorkspace(scope))
       .map(({ scope, ...payload }) => ({
@@ -1407,23 +1478,47 @@ export function createAccountWorkbenchBrowser(
           personId: viewerId,
           ...scope,
         },
-        payload,
+        payload: {
+          ...payload,
+          draftStorageBaseline: readDraftStorageBaseline(
+            loginSessionId,
+            { organizationId, personId: viewerId, ...scope },
+            draftStorage,
+          ),
+        },
       }));
     const revisions = new Map(
       drafts.map(({ pointer }) => [pointer.id, handoffEpoch(pointer)]),
     );
-    handoffWrite = saveAccountDraftHandoffs(drafts, (pointer) => {
-      const workspace =
-        withdrawnDraftWorkspace ?? directory.getDirectory()?.workspace;
-      return (
-        (!signal.aborted || !!withdrawnDraftScope) &&
-        handoffAllowed &&
-        revisions.get(pointer.id) === handoffEpoch(pointer) &&
-        !!workspace &&
-        employeeChoice(workspace, pointer.employeeInstanceId)?.currentVersion
-          .id === pointer.employeeVersionId
-      );
-    }).catch(() => {});
+    handoffWrite = saveAccountDraftHandoffs(
+      drafts,
+      (pointer) => {
+        const workspace =
+          withdrawnDraftWorkspace ?? directory.getDirectory()?.workspace;
+        return (
+          (!signal.aborted || !!withdrawnDraftScope) &&
+          handoffAllowed &&
+          revisions.get(pointer.id) === handoffEpoch(pointer) &&
+          !!workspace &&
+          employeeChoice(workspace, pointer.employeeInstanceId)?.currentVersion
+            .id === pointer.employeeVersionId
+        );
+      },
+      draftStorage,
+    ).then(
+      () => true,
+      () =>
+        !drafts.some(
+          ({ payload }) =>
+            payload.files.length ||
+            payload.editor?.text ||
+            payload.editor?.references.length ||
+            payload.nativeDraft ||
+            payload.submission ||
+            payload.legacySelection,
+        ),
+    );
+    return handoffWrite;
   }
   const firstPrompt = createAccountFirstPromptTracker(
     loginSessionId,
@@ -1450,6 +1545,25 @@ export function createAccountWorkbenchBrowser(
           ?.currentVersion.id,
     };
   }
+  function readCurrentDraftModel(root: AccountWorkbenchRoot) {
+    const inMemory = selectedDraftModels.get(root.signal);
+    const stored = readDraftModelSelection(loginSessionId, modelScope(root));
+    return (stored?.revision ?? 0) > (inMemory?.revision ?? 0)
+      ? stored
+      : inMemory;
+  }
+
+  function rememberDraftModel(
+    root: AccountWorkbenchRoot,
+    model: DEntryDraftModel,
+  ) {
+    const prior = readCurrentDraftModel(root);
+    if (prior && prior.revision >= model.revision) return;
+    if (!root.signal.aborted && knownRoot(root.target) === root)
+      selectedDraftModels.set(root.signal, model);
+    writeDraftModelSelection(loginSessionId, modelScope(root), model);
+  }
+
   function draftSkillCatalog(root: AccountWorkbenchRoot) {
     const catalog = draftSkillCatalogs.get(root.target.nativeSessionId);
     if (
@@ -1474,6 +1588,13 @@ export function createAccountWorkbenchBrowser(
   let lastHostGeneration: string | undefined;
   let brandReads: AbortSignal | undefined;
   let currentNavigation = new AbortController();
+  let pendingDraftNavigation:
+    | {
+        navigation: AbortSignal;
+        caller: AbortSignal;
+        read: () => AccountDraftContinuation | undefined;
+      }
+    | undefined;
   let directoryRevision = bootstrap.directory.revision;
   let accountDirectoryFloor = directoryRevision;
   let hostRoot = knownRoot(bootstrap.initial);
@@ -2208,7 +2329,10 @@ export function createAccountWorkbenchBrowser(
       const url = draftAddress(root.target);
       const state = {
         ...history.state,
-        allriceOpenedDraft: selectionInput(root.target),
+        allriceOpenedDraft: {
+          ...selectionInput(root.target),
+          employeeVersionId: modelScope(root).employeeVersionId,
+        },
       };
       delete state.allriceOpenedThread;
       if (replace || url.href === location.href)
@@ -2237,15 +2361,23 @@ export function createAccountWorkbenchBrowser(
   function cancel(
     reason?: 'sign-in' | 'denied',
     denied?: DEntrySelectionInput,
+    explicitLogout = false,
+    clearPersistedDrafts = true,
   ) {
     if (signal.aborted) return;
     try {
-      if (reason) {
+      if (reason && clearPersistedDrafts) {
         withdrawnDraftScope = denied;
         withdrawnDraftWorkspace = denied && directory.getDirectory()?.workspace;
-        forbidDraftHandoff(denied);
-        hideRetiredDocument();
+        const saving = handoffWrite;
+        retryDraftCleanup = denied
+          ? () => clearAccountDraftHandoff({ ...denied, loginSessionId })
+          : () => clearLoginDraftHandoffs(loginSessionId, explicitLogout);
+        retiringDrafts = Promise.resolve(
+          forbidDraftHandoff(denied, retryDraftCleanup, saving),
+        ).then((cleared) => cleared !== false);
       }
+      if (reason) hideRetiredDocument();
     } finally {
       focusCheck?.abort();
       reconnectCheck?.abort();
@@ -2258,21 +2390,33 @@ export function createAccountWorkbenchBrowser(
   }
 
   function replaceNativeDocument(target?: DEntrySelectionInput) {
-    if (signal.aborted) return;
-    preserveDraftHandoff();
+    if (signal.aborted || handoffFailure || recoveringSelection) return;
     const url = new URL(location.href);
     const root = target ? knownRoot(target) : hostRoot;
+    const snapshots = readDraftHandoff?.();
+    const navigation = currentNavigation.signal;
     if (
       root &&
       hostRoot === root &&
       awaitingFirstPrompt(root.target.threadId)
     ) {
+      const selection = {
+        workspaceId: root.target.workspaceId,
+        employeeInstanceId: root.target.employeeInstanceId,
+      };
+      recoveringSelection = selection;
+      trackRenewalNavigation(selection, () => snapshots);
       void navigateAfterPreparation(
-        {
-          workspaceId: root.target.workspaceId,
-          employeeInstanceId: root.target.employeeInstanceId,
-        },
+        selection,
         'changed',
+        draftContinuation(
+          root.target,
+          root.target.threadId,
+          modelScope(root).employeeVersionId,
+          true,
+        ),
+        navigation,
+        snapshots,
       );
       return;
     }
@@ -2284,15 +2428,9 @@ export function createAccountWorkbenchBrowser(
         threadId,
       }).toString();
     }
-    // The entry closes on any abort. A denial also starts its error redirect,
-    // which would race this navigation to a fresh native document.
-    const replace = () => {
-      if (signal.aborted) return;
-      cancel();
-      if (typeof location.replace === 'function') location.replace(url.href);
-    };
-    if (handoffWrite) void handoffWrite.then(replace);
-    else replace();
+    recoveringSelection = root?.target ?? catalogSelection;
+    trackRenewalNavigation(recoveringSelection, () => snapshots);
+    void replaceWithDraftHandoff(url.href, undefined, navigation, snapshots);
   }
 
   // Zero-secret cross-window auth fence (CARBON-REVIEW P0-1):
@@ -2302,8 +2440,15 @@ export function createAccountWorkbenchBrowser(
   subscribeAuthEpoch({
     sourceId: authSourceId,
     signal,
-    onAuthEpochChanged() {
-      cancel('sign-in');
+    onAuthEpochChanged({ revokedLoginSessionId }) {
+      if (revokedLoginSessionId && revokedLoginSessionId !== loginSessionId)
+        return;
+      cancel(
+        'sign-in',
+        undefined,
+        false,
+        revokedLoginSessionId === loginSessionId,
+      );
     },
   });
 
@@ -2359,7 +2504,7 @@ export function createAccountWorkbenchBrowser(
       | 'delegation?metrics=1',
     fields: Record<string, unknown>,
     caller?: AbortSignal | null,
-    continuation?: () => ContinuedPrefill | undefined,
+    continuation?: () => AccountDraftContinuation | undefined,
   ) {
     const active = AbortSignal.any([
       signal,
@@ -2386,7 +2531,12 @@ export function createAccountWorkbenchBrowser(
     active.throwIfAborted();
     if (dispatchedAccount !== accountId)
       throw new DOMException('Superseded account carrier', 'AbortError');
-    const prefill =
+    const draftSelection =
+      path === 'select' && fields.draft === true
+        ? DEntrySelectionInputSchema.safeParse(fields.selection).data
+        : undefined;
+    const draft =
+      draftSelection &&
       reply.status === 409 &&
       reply.headers.get('x-allrice-account-renew') === '1'
         ? continuation?.()
@@ -2394,20 +2544,14 @@ export function createAccountWorkbenchBrowser(
     return acceptAccountReply(
       reply,
       active,
-      !(
-        path === 'rpc' && fields.endpoint === accountDraftModelCatalogEndpoint
-      ) &&
-        (prefill !== undefined ||
-          !(path === 'select' && fields.draft === true && !fields.operationId)),
-      prefill
+      !(path === 'rpc' && fields.endpoint === accountDraftModelCatalogEndpoint),
+      draftSelection
         ? {
-            workspaceId: prefill.workspaceId,
-            employeeInstanceId: prefill.employeeInstanceId,
+            workspaceId: draftSelection.workspaceId,
+            employeeInstanceId: draftSelection.employeeInstanceId,
           }
-        : path === 'select' && fields.draft === true && fields.operationId
-          ? (fields.selection as DEntrySelectionInput)
-          : undefined,
-      prefill,
+        : undefined,
+      draft,
     );
   }
 
@@ -2416,7 +2560,7 @@ export function createAccountWorkbenchBrowser(
     active: AbortSignal,
     renew = true,
     newSession?: DEntrySelectionInput,
-    prefill?: ContinuedPrefill,
+    draft?: AccountDraftContinuation,
   ) {
     active.throwIfAborted();
     // A forbidden operation is distinct from a withdrawn account. The Host
@@ -2428,7 +2572,7 @@ export function createAccountWorkbenchBrowser(
       reply.status === 409 &&
       reply.headers.get('x-allrice-account-renew') === '1'
     )
-      void renewAccount(newSession, prefill);
+      void renewAccount(newSession, draft);
     active.throwIfAborted();
     return reply;
   }
@@ -2508,10 +2652,11 @@ export function createAccountWorkbenchBrowser(
   let retiredShield: HTMLElement | undefined;
   let retiredScene: 'workspace-start' | 'reconnect' | undefined;
   let hideObserver: MutationObserver | undefined;
-  function hideRetiredDocument(preparing = false) {
+  function hideRetiredDocument(preparing = false, startedAt = Date.now()) {
     if (typeof document === 'undefined' || !document.body) return;
     const scene = preparing ? 'workspace-start' : 'reconnect';
-    if (retiredScene === scene) return;
+    if (retiredScene === scene && !handoffFailure) return;
+    handoffFailure = undefined;
     const template = document.querySelector?.<HTMLTemplateElement>(
       `template[data-allrice-wait-template="${scene}"]`,
     );
@@ -2524,6 +2669,11 @@ export function createAccountWorkbenchBrowser(
       status.textContent = preparing ? accountPreparingText[0] : '正在重新连接';
     }
     status.setAttribute('data-entry-loading-scene', scene);
+    if (preparing)
+      status.style?.setProperty(
+        '--ar-workspace-start-delay',
+        workspaceStartDelay(startedAt) + 'ms',
+      );
     retiredShield?.remove();
     retiredShield = status;
     retiredScene = scene;
@@ -2559,11 +2709,72 @@ export function createAccountWorkbenchBrowser(
       });
   }
 
+  function replaceWithDraftHandoff(
+    href: string,
+    draft?: AccountDraftContinuation,
+    caller?: AbortSignal,
+    snapshots = readDraftHandoff?.(),
+  ) {
+    if (signal.aborted || caller?.aborted) return;
+    const replace = (saved: boolean) => {
+      if (signal.aborted || caller?.aborted) return;
+      if (saved && draft) {
+        try {
+          draftStorage.setItem(
+            accountDraftContinuationKey,
+            JSON.stringify(draft),
+          );
+        } catch {
+          saved = false;
+        }
+      }
+      if (!saved) {
+        hideRetiredDocument();
+        if (!retiredShield) return;
+        const message = document.createElement('p');
+        message.setAttribute('role', 'alert');
+        message.textContent = '暂时无法转移会话草稿，请重试。';
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.textContent = '重试';
+        // The renewal request may finish while this retry is still on screen.
+        const navigation = currentNavigation.signal;
+        const attempt = () => {
+          if (handoffFailure !== attempt || navigation.aborted) return;
+          retry.disabled = true;
+          handoffWrite = undefined;
+          void replaceWithDraftHandoff(href, draft, navigation, snapshots);
+        };
+        handoffFailure = attempt;
+        retry.addEventListener('click', attempt, { once: true, signal });
+        const copy = retiredShield.querySelector?.('.allrice-entry-copy p');
+        const actions = retiredShield.querySelector?.('.allrice-entry-actions');
+        if (copy && actions) {
+          copy.replaceWith(message);
+          actions.replaceChildren(retry);
+        } else retiredShield.replaceChildren(message, retry);
+        return;
+      }
+      // A denial starts an error redirect. Retire normally before replacing.
+      if (draft)
+        rememberWorkspaceStart(
+          workspaceStartScope(loginSessionId, draft),
+          draft.workspaceStartedAt ?? Date.now(),
+        );
+      cancel();
+      if (typeof location.replace === 'function') location.replace(href);
+    };
+    const writing = preserveDraftHandoff(snapshots);
+    if (writing) return writing.then(replace);
+    replace(true);
+  }
+
   async function navigateAfterPreparation(
     selection: DEntrySelectionInput,
     result: 'ready' | 'failed' | 'changed',
-    prefill?: ContinuedPrefill,
+    draft?: AccountDraftContinuation,
     caller?: AbortSignal,
+    snapshots?: readonly EmployeeDraftHandoffSnapshot[],
   ) {
     if (signal.aborted) return;
     const query = new URLSearchParams({
@@ -2572,43 +2783,131 @@ export function createAccountWorkbenchBrowser(
       ...(selection.threadId && { threadId: selection.threadId }),
     });
     if (result === 'failed') query.set('openError', 'failed');
-    if (result !== 'failed' && !selection.threadId) query.set('mode', 'draft');
+    if ((result !== 'failed' || draft) && !selection.threadId)
+      query.set('mode', 'draft');
     if (result === 'changed' && selection.threadId) query.set('prepare', '1');
-    if (handoffWrite) await handoffWrite;
-    if (signal.aborted || caller?.aborted) return;
-    if (prefill) {
-      try {
-        sessionStorage.setItem(continuedPrefillKey, JSON.stringify(prefill));
-      } catch {
-        // The tab may restrict session storage.
-      }
-    }
-    cancel();
-    if (typeof location.replace === 'function')
-      location.replace(new URL('/?' + query, location.href).href);
+    await replaceWithDraftHandoff(
+      new URL('/?' + query, location.href).href,
+      draft,
+      caller,
+      snapshots,
+    );
+  }
+
+  function draftContinuation(
+    selection: DEntrySelectionInput,
+    operationId: string,
+    employeeVersionId: string | undefined,
+    exact: boolean,
+    prompt?: string,
+    workspaceStartedAt?: number,
+  ): AccountDraftContinuation | undefined {
+    if (!employeeVersionId) return;
+    return {
+      loginSessionId,
+      organizationId,
+      personId: viewerId,
+      workspaceId: selection.workspaceId,
+      employeeInstanceId: selection.employeeInstanceId,
+      employeeVersionId,
+      operationId,
+      exact,
+      prompt,
+      workspaceStartedAt,
+    };
+  }
+
+  function readPendingDraftNavigation() {
+    const intent = pendingDraftNavigation;
+    if (
+      intent?.navigation === currentNavigation.signal &&
+      !intent.navigation.aborted &&
+      !intent.caller.aborted
+    )
+      return intent.read();
+  }
+
+  function trackRenewalNavigation(
+    destination: DEntrySelectionInput,
+    readSnapshots: () => readonly EmployeeDraftHandoffSnapshot[] | undefined,
+  ) {
+    const retarget = (selection: DEntrySelectionInput) => {
+      if (
+        signal.aborted ||
+        retargetRenewal !== retarget ||
+        !directory.isWorkspace(selection) ||
+        sameSelection(selection, recoveringSelection ?? destination)
+      )
+        return;
+      rememberAccountDraftHistory(location.href, loginSessionId);
+      const previous = currentNavigation;
+      const next = new AbortController();
+      currentNavigation = next;
+      recoveringSelection = selection;
+      previous.abort();
+      void navigateAfterPreparation(
+        selection,
+        'changed',
+        undefined,
+        next.signal,
+        readSnapshots(),
+      );
+    };
+    retargetRenewal = retarget;
+    const changedAddress = () => {
+      const query = new URL(location.href).searchParams;
+      if (query.size !== new Set(query.keys()).size) return;
+      const parsed = accountStartupSelectionSchema.safeParse(
+        Object.fromEntries(query),
+      );
+      if (parsed.success) retarget(parsed.data);
+    };
+    if (typeof window !== 'undefined')
+      window.addEventListener('popstate', changedAddress, { signal });
+    return () => {
+      if (retargetRenewal === retarget) retargetRenewal = undefined;
+      if (typeof window !== 'undefined')
+        window.removeEventListener('popstate', changedAddress);
+    };
   }
 
   function renewAccount(
     newSession?: DEntrySelectionInput,
-    prefill?: ContinuedPrefill,
+    continuation?: AccountDraftContinuation,
   ) {
-    if (signal.aborted) return;
+    if (signal.aborted || handoffFailure) return;
     if (renewal) return renewal;
+    if (recoveringSelection) return;
+    if (!newSession) continuation ??= readPendingDraftNavigation();
+    if (!newSession && continuation)
+      newSession = {
+        workspaceId: continuation.workspaceId,
+        employeeInstanceId: continuation.employeeInstanceId,
+      };
     const carrierSelection = catalogSelection;
     const pending =
       !newSession && awaitingFirstPrompt(carrierSelection.threadId)
-        ? carrierSelection
+        ? knownRoot(carrierSelection)
         : undefined;
     const draft = readDraftHandoff?.();
     const selection = newSession ?? carrierSelection;
     if (pending) {
       // A replacement document reauthorizes from the employee draft, then
       // reconciles the exact first-prompt receipt under the original login.
-      preserveDraftHandoff(draft);
       const { workspaceId, employeeInstanceId } = selection;
+      recoveringSelection = { workspaceId, employeeInstanceId };
+      trackRenewalNavigation(recoveringSelection, () => draft);
       renewal = navigateAfterPreparation(
         { workspaceId, employeeInstanceId },
         'changed',
+        draftContinuation(
+          pending.target,
+          pending.target.threadId,
+          modelScope(pending).employeeVersionId,
+          true,
+        ),
+        currentNavigation.signal,
+        draft,
       ).finally(() => {
         renewal = undefined;
       });
@@ -2632,23 +2931,26 @@ export function createAccountWorkbenchBrowser(
       selectionSignal === currentNavigation.signal &&
       sameSelection(carrierSelection, catalogSelection);
     const destination = selection;
-    function carryDraft(snapshot?: readonly EmployeeDraftHandoffSnapshot[]) {
-      if (!snapshot) return;
-      preserveDraftHandoff(snapshot);
-    }
+    let snapshots = draft;
     function navigateRenewed(result: 'ready' | 'failed') {
       return navigateAfterPreparation(
         destination,
         result,
-        result === 'ready' ? prefill : undefined,
+        continuation,
         active,
+        snapshots,
       );
     }
     function fenceDocument(preparing: boolean) {
-      if (!recoveringSelection)
-        carryDraft(attested || newSession ? draft : readDraftHandoff?.());
+      if (!recoveringSelection) {
+        if (!attested && !newSession) snapshots = readDraftHandoff?.();
+        void preserveDraftHandoff(snapshots);
+      }
       recoveringSelection = destination;
-      hideRetiredDocument(preparing || !!newSession);
+      hideRetiredDocument(
+        preparing || !!newSession,
+        continuation?.workspaceStartedAt,
+      );
       hostRoot = undefined;
       businessReads.abort();
       navigationPeer.controller.abort();
@@ -2656,22 +2958,12 @@ export function createAccountWorkbenchBrowser(
       invalidateStartupReadRpcs();
       socket?.close();
     }
-    const changedAddress = () => {
-      const parsed = accountStartupSelectionSchema.safeParse(
-        Object.fromEntries(new URL(location.href).searchParams),
-      );
-      if (parsed.success && !sameSelection(parsed.data, destination)) {
-        rememberAccountDraftHistory(location.href, loginSessionId);
-        currentNavigation.abort();
-        navigateAfterPreparation(parsed.data, 'changed');
-      }
-    };
+    const stopTracking = trackRenewalNavigation(destination, () => snapshots);
     if (typeof window !== 'undefined') {
       window.addEventListener('pagehide', () => cancel(), {
         once: true,
         signal: active,
       });
-      window.addEventListener('popstate', changedAddress, { signal: active });
     }
     const attested = Boolean(lastHostGeneration);
     renewal = Promise.resolve()
@@ -2692,6 +2984,10 @@ export function createAccountWorkbenchBrowser(
         });
         renewing.throwIfAborted();
         if (!current()) return;
+        if (reply.status === 410) {
+          cancel('denied', accountDeniedDraftScope(reply, startup));
+          return;
+        }
         acceptAccountReply(reply, renewing);
         if (reply.status === 403 || reply.status === 404) {
           const denied = accountStartupTarget(startup);
@@ -2705,7 +3001,7 @@ export function createAccountWorkbenchBrowser(
           ).state;
           if (!current()) return;
           if (state === 'failed') {
-            if (!attested && !newSession) carryDraft(readDraftHandoff?.());
+            if (!attested && !newSession) snapshots = readDraftHandoff?.();
             return navigateRenewed('failed');
           }
           if (state !== 'preparing')
@@ -2734,7 +3030,7 @@ export function createAccountWorkbenchBrowser(
               if (!response || response.status >= 500) return;
               if (response.status === 401) cancel('sign-in');
               if ([403, 404, 410].includes(response.status))
-                cancel('denied', accountStartupTarget(startup));
+                cancel('denied', accountDeniedDraftScope(response, startup));
               active.throwIfAborted();
               if (!response.ok) throw Error('Account preparation unavailable');
               return readAccountReply(
@@ -2766,9 +3062,10 @@ export function createAccountWorkbenchBrowser(
           next.vmId !== bootstrap.vmId ||
           next.profile.manifestSha256 !== profile.manifestSha256 ||
           attested ||
+          continuation ||
           !sameSelection(selection, carrierSelection)
         ) {
-          if (!attested && !newSession) carryDraft(readDraftHandoff?.());
+          if (!attested && !newSession) snapshots = readDraftHandoff?.();
           return navigateRenewed('ready');
         }
         const newCarrier = next.accountId !== accountId;
@@ -2797,12 +3094,16 @@ export function createAccountWorkbenchBrowser(
       })
       .finally(() => {
         ended.abort();
+        if (!recoveringSelection) stopTracking();
         renewal = undefined;
       });
     return renewal;
   }
 
-  async function revalidate(replaced = false) {
+  async function revalidate(
+    replaced = false,
+    draft?: AccountDraftContinuation,
+  ) {
     if (signal.aborted) return;
     reconnectCheck?.abort();
     const check = new AbortController();
@@ -2810,7 +3111,7 @@ export function createAccountWorkbenchBrowser(
     invalidateScheduleCatalog();
     invalidateStartupReadRpcs();
     try {
-      if (replaced) await renewAccount();
+      if (replaced) await renewAccount(undefined, draft);
       else await readDirectory(check.signal);
     } catch {
       // The native transport owns reconnection and backoff.
@@ -2834,6 +3135,8 @@ export function createAccountWorkbenchBrowser(
     selection: DEntrySelectionInput,
     caller: AbortSignal,
   ) {
+    if (recoveringSelection)
+      throw new DOMException('Account is preparing', 'AbortError');
     const admitted = businessReads.signal;
     const peer = navigationPeer;
     const authority = AbortSignal.any([
@@ -2851,6 +3154,7 @@ export function createAccountWorkbenchBrowser(
       pendingAddress = undefined;
     invalidateStartupReadRpcs();
     currentNavigation = current;
+    pendingDraftNavigation = undefined;
     previous.abort(new DOMException('Selection superseded', 'AbortError'));
     return {
       authority,
@@ -3011,6 +3315,7 @@ export function createAccountWorkbenchBrowser(
       selection,
       options.signal,
     );
+    const selectionNavigation = currentNavigation.signal;
     const admission = options.create && whenAdmitted();
     if (admission) await admission;
     const scope = options.create ? blankScope(selection) : undefined;
@@ -3023,16 +3328,35 @@ export function createAccountWorkbenchBrowser(
           .id
       );
     };
-    const employeeVersionId = options.create ? selectedVersion() : undefined;
-    if (options.draft && options.create && !employeeVersionId)
+    const employeeVersionId =
+      options.create || options.draft ? selectedVersion() : undefined;
+    if (options.draft && !employeeVersionId)
       throw Error('Employee version unavailable');
+    const renewedDraft =
+      options.create &&
+      continuedDraft &&
+      matchesDraftContinuation(continuedDraft, selection)
+        ? continuedDraft
+        : undefined;
+    const expiredRenewal =
+      (staleRenewedDraft && sameSelection(bootstrap.initial, selection)) ||
+      (renewedDraft && renewedDraft.employeeVersionId !== employeeVersionId);
+    if (expiredRenewal && options.restoreOnly)
+      throw new DOMException(
+        'No saved empty conversation',
+        'InvalidStateError',
+      );
+    if (expiredRenewal && renewedDraft) clearContinuedDraft();
     if (options.draft && scope && employeeVersionId && !options.restoreOnly) {
-      const previous = await blankIntents.readPriorVersionPrompt(
+      const previous = await blankIntents.readUnavailablePrompt(
         scope,
         employeeVersionId,
         active,
       );
       if (previous?.requestId) {
+        const priorSession = previous.unavailable
+          ? '上一个会话'
+          : '上一版本的会话';
         const identity = {
           threadId: previous.id,
           workspaceId,
@@ -3051,8 +3375,7 @@ export function createAccountWorkbenchBrowser(
         ) => {
           const phase = outcome.receipt?.nativeAccepted
             ? 'accepted'
-            : outcome.withdrawn ||
-                outcome.receipt?.nativeNotAccepted ||
+            : outcome.receipt?.nativeNotAccepted ||
                 outcome.receipt?.state === 'cancelled'
               ? 'retired'
               : undefined;
@@ -3074,29 +3397,49 @@ export function createAccountWorkbenchBrowser(
         const phase = await apply(outcome, active);
         if (outcome.withdrawn)
           throw new AccountPreviousDraftPending(
-            '上一版本的会话访问权限已撤回。',
+            priorSession + '访问权限已撤回。',
           );
-        if (!phase)
+        if (!phase) {
+          const abandon = outcome.receipt?.purgedFailure === true;
           throw new AccountPreviousDraftPending(
-            '上一版本的首条消息仍在核对。',
-            outcome.empty
+            abandon
+              ? '旧工作空间的磁盘已清除，无法确认上一条消息是否受理。'
+              : previous.unavailable
+                ? '上一个会话的首条消息仍在核对。'
+                : '上一版本的首条消息仍在核对。',
+            outcome.empty || abandon
               ? async (caller) => {
                   const checking = AbortSignal.any([
                     signal,
                     caller,
                     AbortSignal.timeout(4_000),
                   ]);
-                  const retired = await readAccountPromptReceipt(
+                  const settled = await readAccountPromptReceipt(
                     identity,
                     requestId,
                     checking,
+                    !abandon,
+                  );
+                  if (settled.withdrawn) throw Error('首条消息仍在核对。');
+                  if (await apply(settled, checking)) return;
+                  if (!abandon || !settled.receipt?.purgedFailure)
+                    throw Error('首条消息仍在核对。');
+                  // The original failed receipt stays unknown. Retiring its
+                  // local intent never retries or edits that submission.
+                  await blankIntents.change(
+                    scope,
+                    previous.id,
+                    'retired',
+                    checking,
+                    requestId,
+                    undefined,
                     true,
                   );
-                  if (!(await apply(retired, checking)) || retired.withdrawn)
-                    throw Error('上一版本的首条消息仍在核对。');
                 }
               : undefined,
+            abandon,
           );
+        }
       }
     }
     const legacy =
@@ -3109,17 +3452,18 @@ export function createAccountWorkbenchBrowser(
         : undefined;
     const historyDraft =
       options.restoreOnly && typeof history !== 'undefined'
-        ? DEntrySelectionInputSchema.safeParse(
-            history.state?.allriceOpenedDraft,
-          )
+        ? openedAccountDraftSchema.safeParse(history.state?.allriceOpenedDraft)
         : undefined;
     const restoredThreadId =
       historyDraft?.success &&
       historyDraft.data.workspaceId === selection.workspaceId &&
-      historyDraft.data.employeeInstanceId === selection.employeeInstanceId
+      historyDraft.data.employeeInstanceId === selection.employeeInstanceId &&
+      (!historyDraft.data.employeeVersionId ||
+        historyDraft.data.employeeVersionId === employeeVersionId)
         ? historyDraft.data.threadId
         : undefined;
     const savedDraft =
+      options.restoreOnly &&
       !catalogSelection.threadId &&
       previousHandoff?.employeeInstanceId === selection.employeeInstanceId &&
       previousHandoff.employeeVersionId === employeeVersionId &&
@@ -3128,19 +3472,13 @@ export function createAccountWorkbenchBrowser(
         : undefined;
     const preferred =
       (options.create ? selection.threadId : undefined) ??
-      (continuedPrefill &&
-      options.create &&
-      options.prefill?.() === continuedPrefill.prompt &&
-      continuedPrefill.employeeVersionId === employeeVersionId &&
-      sameSelection(continuedPrefill, selection)
-        ? continuedPrefill.operationId
+      (renewedDraft && !expiredRenewal
+        ? renewedDraft.operationId
         : undefined) ??
       restoredThreadId ??
       (options.restoreOnly ? historyHandoff?.threadId : undefined) ??
       savedDraft ??
       legacy?.operationId;
-    if (preferred && continuedPrefill?.operationId === preferred)
-      continuedPrefill = undefined;
     const lease = scope && crypto.randomUUID();
     let reusedRoot: AccountWorkbenchRoot | undefined;
     let publishedDraftId: string | undefined;
@@ -3267,13 +3605,19 @@ export function createAccountWorkbenchBrowser(
     const exact =
       options.restoreOnly ||
       reusedDraft ||
+      (renewedDraft?.operationId === operationId && renewedDraft?.exact) ||
       (options.create && selection.threadId !== undefined);
     const target = exact ? { ...selection, threadId } : selection;
     const createId = exact ? undefined : operationId;
     const observed = observeSelection(selection, threadId);
-    async function retireRejectedBlank() {
+    async function retireRejectedBlank(unavailable = false) {
       if (reusedDraft && scope && operationId)
-        await blankIntents.change(scope, operationId, 'retire-empty', active);
+        await blankIntents.change(
+          scope,
+          operationId,
+          unavailable ? 'retire-unavailable' : 'retire-empty',
+          active,
+        );
     }
     let committed = false;
     async function readSelection(
@@ -3301,6 +3645,34 @@ export function createAccountWorkbenchBrowser(
             'NotAllowedError',
           );
         selectTiming.mark('navigation');
+        const draftId = options.draft && (createId ?? target.threadId);
+        const continuation = draftId
+          ? () =>
+              draftContinuation(
+                target,
+                draftId,
+                employeeVersionId,
+                !createId,
+                options.prefill?.(),
+                options.workspaceStartedAt,
+              )
+          : undefined;
+        if (continuation) {
+          const intent = {
+            navigation: selectionNavigation,
+            caller: options.signal,
+            read: continuation,
+          };
+          pendingDraftNavigation = intent;
+          options.signal.addEventListener(
+            'abort',
+            () => {
+              if (pendingDraftNavigation === intent)
+                pendingDraftNavigation = undefined;
+            },
+            { once: true },
+          );
+        }
         return request(
           'select',
           {
@@ -3311,28 +3683,36 @@ export function createAccountWorkbenchBrowser(
             ...(options.draft && { draft: true }),
           },
           active,
-          operationId && employeeVersionId && options.create
-            ? () => {
-                const prompt = options.prefill?.();
-                if (prompt)
-                  return {
-                    loginSessionId,
-                    organizationId,
-                    personId: viewerId,
-                    workspaceId,
-                    employeeInstanceId: target.employeeInstanceId,
-                    employeeVersionId,
-                    operationId,
-                    prompt,
-                  };
-              }
-            : undefined,
+          continuation,
         );
       });
       if (reply.status >= 500)
         throw new TemporarySelectionFailure('Session unavailable');
       if (reply.status === 403 || reply.status === 404)
         purgeDraftHandoff(target);
+      if (reply.status === 404 && options.draft && target.threadId) {
+        const problem = await reply
+          .clone()
+          .json()
+          .catch(() => undefined);
+        active.throwIfAborted();
+        if (missingThreadReply.safeParse(problem).success) {
+          await retireRejectedBlank(true);
+          throw new AccountThreadDataUnavailable(target.threadId);
+        }
+      }
+      if (
+        reply.status === 404 &&
+        options.draft &&
+        options.restoreOnly &&
+        target.threadId
+      ) {
+        await retireRejectedBlank();
+        throw new DOMException(
+          'No saved empty conversation',
+          'InvalidStateError',
+        );
+      }
       if (
         reply.status === 403 ||
         (reply.status === 404 && options.create && target.threadId)
@@ -3387,7 +3767,6 @@ export function createAccountWorkbenchBrowser(
         confirmed.vmId !== bootstrap.vmId ||
         !sameSelection(confirmed, { ...target, threadId: receipt.threadId }) ||
         (options.draft &&
-          options.create &&
           (workspace.employees.find(
             ({ instanceId }) => instanceId === selection.employeeInstanceId,
           )?.currentVersion.id !== employeeVersionId ||
@@ -3462,6 +3841,7 @@ export function createAccountWorkbenchBrowser(
         }
       }
       hostRoot = current;
+      if (options.draft) staleRenewedDraft = false;
       selectTiming.watchEditable(
         current.signal,
         current.target.nativeSessionId,
@@ -3469,8 +3849,15 @@ export function createAccountWorkbenchBrowser(
       invalidateStartupReadRpcs();
       publishSelectedAddress();
       committed = true;
+      if (operationId && continuedDraft?.operationId === operationId)
+        clearContinuedDraft();
       return receipt.threadId;
     } finally {
+      if (
+        !committed &&
+        pendingDraftNavigation?.navigation === selectionNavigation
+      )
+        pendingDraftNavigation = undefined;
       selectTiming.finish(
         committed ? 'committed' : active.aborted ? 'cancelled' : 'failed',
       );
@@ -3594,6 +3981,10 @@ export function createAccountWorkbenchBrowser(
   ) {
     const navigation = AbortSignal.any([signal, caller]);
     if (navigation.aborted) return;
+    if (recoveringSelection) {
+      if (selection) retargetRenewal?.(selection);
+      return;
+    }
     timing.stopSelectionObservation();
     if (catalogFocus?.failed) catalogFocus = undefined;
     let finish!: () => void;
@@ -3623,12 +4014,7 @@ export function createAccountWorkbenchBrowser(
   ) => {
     options.signal.throwIfAborted();
     if (recoveringSelection) {
-      if (
-        !options.restoreOnly &&
-        !sameSelection(selection, recoveringSelection) &&
-        directory.isWorkspace(selection)
-      )
-        navigateAfterPreparation(selection, 'changed');
+      if (!options.restoreOnly) retargetRenewal?.(selection);
       throw new DOMException('Account is preparing', 'AbortError');
     }
     if (!openingThread)
@@ -3671,6 +4057,10 @@ export function createAccountWorkbenchBrowser(
     const stop = new AbortController();
     const acknowledged = selectThread(selection, {
       create: false,
+      ...(expected &&
+        awaitingFirstPrompt(expected.target.threadId) && {
+          draft: true as const,
+        }),
       signal: stop.signal,
     }).then(
       () => {
@@ -3740,11 +4130,8 @@ export function createAccountWorkbenchBrowser(
     options?: { retainViewOnTemporaryFailure?: true },
   ) {
     if (recoveringSelection) {
-      if (
-        !sameSelection(selection, recoveringSelection) &&
-        directory.isWorkspace(selection)
-      )
-        navigateAfterPreparation(selection, 'changed');
+      // A completion from the old view can restore focus after its native
+      // catalog disappears. History and new opens own retirement navigation.
       return Promise.reject(
         new DOMException('Account is preparing', 'AbortError'),
       );
@@ -4621,7 +5008,11 @@ export function createAccountWorkbenchBrowser(
     },
     signal,
     initial: bootstrap.initial,
-    initialPrefill: continuedPrefill?.prompt,
+    initialPrefill: continuedDraft?.prompt,
+    initialWorkspaceStartedAt:
+      (typeof document !== 'undefined' &&
+        Number(document.documentElement?.dataset?.allriceWorkspaceStartedAt)) ||
+      continuedDraft?.workspaceStartedAt,
     restoringDraftHistory,
     restoringOpenedThread,
     markSessionOpened,
@@ -4636,9 +5027,7 @@ export function createAccountWorkbenchBrowser(
     firstPrompt,
     captureDraftSelection(root) {
       if (root !== hostRoot || root.signal.aborted) return () => {};
-      const draftModel =
-        selectedDraftModels.get(root.signal) ??
-        readDraftModelSelection(loginSessionId, modelScope(root));
+      const draftModel = readCurrentDraftModel(root);
       return (requestId, draftSkills) => {
         if (
           root === hostRoot &&
@@ -4659,9 +5048,12 @@ export function createAccountWorkbenchBrowser(
       if (choice) return choice;
       if (!offered?.menuNames || offered.menuNames.has(name)) return {};
     },
-    async checkNativeSkill(root, name, active) {
+    async readNativeSkillChoice(root, name, active) {
+      const { employeeVersionId } = modelScope(root);
       const catalog = await readNativeSkillCatalog(root, active);
-      return catalog?.choices.has(name);
+      if (!catalog || employeeVersionId !== modelScope(root).employeeVersionId)
+        return;
+      return catalog.choices.get(name) ?? null;
     },
     async verifyDraftSkillChoices(root, expected, caller) {
       const { nativeSessionId } = root.target;
@@ -4764,10 +5156,10 @@ export function createAccountWorkbenchBrowser(
             .id === scope.employeeVersionId
         );
       }
-      async function readPayload() {
+      async function readPayload(): Promise<EmployeeDraftHandoff | undefined> {
         if (saved)
           return consumeAccountDraftHandoff(
-            saved.id,
+            saved,
             lifetime,
             consume,
             (payload) => canRestore() && (!allow || allow(payload)),
@@ -4834,10 +5226,24 @@ export function createAccountWorkbenchBrowser(
             (!consume && allow && !allow(payload))
           )
             return;
-          if (consume && 'legacy' in payload && payload.legacy.requestId)
+          if (consume && payload.legacy?.requestId)
             firstPrompt.restoreIntent(root, payload.legacy.requestId);
           hold = !consume;
-          return payload;
+          const { draftStorageBaseline, ...draft } = payload;
+          if (
+            !consume &&
+            saved &&
+            !saved.deferred &&
+            draftStorageBaseline !== undefined &&
+            draftStorageBaseline ===
+              readDraftStorageBaseline(
+                loginSessionId,
+                { ...root.target, ...scope },
+                draftStorage,
+              )
+          )
+            return { ...draft, replacePersistedDraft: true as const };
+          return draft;
         } finally {
           if (!hold) release?.();
         }
@@ -4892,10 +5298,11 @@ export function createAccountWorkbenchBrowser(
     get accountId() {
       return accountId;
     },
-    confirmLogout(expectedSessionId) {
+    confirmLogout(expectedSessionId, explicitLogout = false) {
       if (signal.aborted || expectedSessionId !== loginSessionId) return false;
-      broadcastAuthEpoch('logout', authSourceId);
-      cancel('sign-in');
+      if (explicitLogout)
+        broadcastAuthEpoch('logout', authSourceId, loginSessionId);
+      cancel('sign-in', undefined, explicitLogout);
       return true;
     },
     bindStopBoundary(read) {
@@ -5395,6 +5802,8 @@ export function createAccountWorkbenchBrowser(
       if (!root) return Promise.reject(Error('Session unavailable'));
       const { workspaceId, employeeInstanceId, threadId } = root.target;
       const target = { workspaceId, employeeInstanceId, threadId };
+      if (readPendingDraftNavigation()?.operationId === threadId)
+        pendingDraftNavigation = undefined;
       initialRestoration = false;
       // A replacement mux must confirm an interrupted selection before it
       // publishes the address. Keep that intent bound to this root and URL.
@@ -6144,12 +6553,28 @@ export function createAccountWorkbenchBrowser(
         }
         if (fields.endpoint === 'session/selectModel') {
           const root = hostRoot;
-          const sent = dEntryNativeRequestEnvelope.safeParse(
-            JSON.parse(fields.envelope),
-          );
+          const employeeVersionId = root && modelScope(root).employeeVersionId;
+          const offeredTo =
+            root &&
+            employeeVersionId &&
+            awaitingFirstPrompt(root.target.threadId)
+              ? {
+                  employeeVersionId,
+                  epoch: handoffEpoch(root.target),
+                }
+              : undefined;
+          let envelope: unknown;
+          try {
+            envelope = JSON.parse(fields.envelope);
+          } catch {
+            return trackRpc(
+              Promise.resolve(new Response(null, { status: 403 })),
+            );
+          }
+          const sent = dEntryNativeRequestEnvelope.safeParse(envelope).data;
           const target = z
             .object({ sessionId: z.string() })
-            .safeParse(sent.data?.payload.args.request);
+            .safeParse(sent?.payload.args.request);
           return trackRpc(
             runMutatingWrite(dispatch).then(async (reply) => {
               const revision = Number(
@@ -6159,6 +6584,7 @@ export function createAccountWorkbenchBrowser(
                 reply.ok &&
                 revision > 0 &&
                 root &&
+                sent?.method === 'session/selectModel' &&
                 target.data?.sessionId === root.target.nativeSessionId
               ) {
                 const frame = await reply
@@ -6171,18 +6597,22 @@ export function createAccountWorkbenchBrowser(
                 });
                 if (
                   model.success &&
-                  root === hostRoot &&
-                  !root.signal.aborted
+                  frame?.type === 'server-response' &&
+                  frame.rpcId === sent.rpcId &&
+                  frame.result?.ok === true &&
+                  employeeVersionId === modelScope(root).employeeVersionId
                 ) {
-                  const prior = selectedDraftModels.get(root.signal);
-                  if (!prior || model.data.revision >= prior.revision) {
-                    selectedDraftModels.set(root.signal, model.data);
-                    writeDraftModelSelection(
-                      loginSessionId,
-                      modelScope(root),
-                      model.data,
-                    );
-                  }
+                  // A hidden draft can leave the directory when the user switches
+                  // views. Keep its valid receipt in the same login and tab.
+                  // It can only be read for a confirmed Host selection.
+                  if (
+                    (knownRoot(root.target) === root && !root.signal.aborted) ||
+                    (offeredTo &&
+                      !signal.aborted &&
+                      !businessReads.signal.aborted &&
+                      offeredTo.epoch === handoffEpoch(root.target))
+                  )
+                    rememberDraftModel(root, model.data);
                 }
               }
               return reply;
@@ -6744,6 +7174,11 @@ export function createAccountWorkbenchBrowser(
               recoverableStreams.clear();
               peer.history.clear();
               if (socket === connecting) {
+                // Capture the active gesture before aborting its transport.
+                const draft =
+                  event.code === 1012
+                    ? readPendingDraftNavigation()
+                    : undefined;
                 stopOpeningHistory = undefined;
                 muxSeats = undefined;
                 clearHistoryCache();
@@ -6752,7 +7187,7 @@ export function createAccountWorkbenchBrowser(
                 if (connectingAccount === accountId) {
                   if (event.code === 4401) cancel('sign-in');
                   else if (event.code === 4403) cancel('denied');
-                  else void revalidate(event.code === 1012);
+                  else void revalidate(event.code === 1012, draft);
                 }
               }
               resolve();
@@ -6859,5 +7294,13 @@ export function createAccountWorkbenchBrowser(
       // The worker also expires disconnected documents without an explicit receipt.
     });
   }
-  return { workbench, profileTransport, retire };
+  return {
+    workbench,
+    profileTransport,
+    retire,
+    async draftCleanup() {
+      if ((await retiringDrafts) !== false) return true;
+      return (await retryDraftCleanup?.()) ?? true;
+    },
+  };
 }

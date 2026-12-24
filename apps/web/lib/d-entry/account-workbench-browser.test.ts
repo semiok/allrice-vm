@@ -2,12 +2,18 @@ import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import {
   accountDraftModelCatalogEndpoint,
   accountDraftSkillRevisionsKey,
+  accountModelSelectionRevisionHeader,
   accountMuxSeatStream,
   brandMediaRelease,
 } from '@allrice/contracts';
 import { IdentityError } from '@allrice/database';
 import { pluginCarrierFixture } from '../../../../packages/dsh-web-composition/tests/fixtures/employee-plugin-carrier';
 import { createAccountReadLifetime } from '../../../../packages/dsh-web-composition/src/employee-account-read-lifetime';
+import {
+  readDraftModelSelection,
+  readDraftStorageBaseline,
+  writeDraftCheckpoint,
+} from '../../../../packages/dsh-web-composition/src/employee-draft-storage';
 import {
   createBrandMediaReads,
   prefetchBrandMediaReads,
@@ -39,6 +45,7 @@ import {
 import {
   clearAccountDraftHandoff,
   consumeAccountDraftHandoff,
+  readAccountDraftHandoffs,
   saveAccountDraftHandoffs,
 } from './account-draft-handoff';
 import { createAccountSessionHistoryCache } from './account-session-history-cache';
@@ -54,6 +61,7 @@ import {
 } from '@allrice/contracts';
 import {
   accountFramePrefix,
+  accountSelectionDeniedHeader,
   type AccountBootstrap,
 } from './account-workbench-wire';
 import {
@@ -75,7 +83,20 @@ beforeEach(() => {
     transaction() {
       let aborted = false;
       let readIssued = false;
-      let commit: (() => void) | undefined;
+      let scheduled = false;
+      const writes: (() => void)[] = [];
+      const complete = () => {
+        if (aborted) return;
+        for (const write of writes) write();
+        transaction.oncomplete?.();
+      };
+      const enqueue = (write: () => void) => {
+        writes.push(write);
+        if (!readIssued && !scheduled) {
+          scheduled = true;
+          tail = tail.then(complete);
+        }
+      };
       const transaction = {
         onabort: undefined as (() => void) | undefined,
         oncomplete: undefined as (() => void) | undefined,
@@ -95,34 +116,21 @@ beforeEach(() => {
                 if (aborted) return;
                 read.result = records.get(key);
                 read.onsuccess?.();
-                if (aborted) return;
-                commit?.();
-                transaction.oncomplete?.();
+                complete();
               });
               return read;
             },
             put(value: unknown, key: string) {
-              if (key.startsWith('allrice:account-draft-handoff:')) {
-                tail = tail.then(() => {
-                  records.set(key, value);
-                  transaction.oncomplete?.();
-                });
-              } else commit = () => records.set(key, value);
+              enqueue(() => records.set(key, value));
             },
             delete(key: string | { lower: string; upper: string }) {
-              commit = () => {
+              enqueue(() => {
                 if (typeof key === 'string') records.delete(key);
                 else
                   for (const record of records.keys())
                     if (record >= key.lower && record <= key.upper)
                       records.delete(record);
-              };
-              if (!readIssued)
-                tail = tail.then(() => {
-                  if (aborted) return;
-                  commit?.();
-                  transaction.oncomplete?.();
-                });
+              });
             },
           };
         },
@@ -2458,6 +2466,599 @@ it('renews the authenticated draft without an exact Session or a navigation', as
 });
 
 it.each([
+  { exact: false, via: 'HTTP', prefill: undefined },
+  { exact: true, via: 'HTTP', prefill: undefined },
+  { exact: false, via: 'WebSocket', prefill: undefined },
+  { exact: true, via: 'WebSocket', prefill: '保留原先的预填内容' },
+  {
+    exact: false,
+    via: 'WebSocket after select',
+    prefill: '等待原生编辑器挂载',
+  },
+  { exact: false, via: 'status', prefill: '焦点核验先返回' },
+])(
+  'resumes the same draft UUID after $via renewal (exact: $exact)',
+  async ({ exact, via, prefill }) => {
+    const events = new EventTarget();
+    if (via === 'status') vi.stubGlobal('window', events);
+    const fromSocket = via.startsWith('WebSocket');
+    const f = fixture(true, true, !fromSocket);
+    if (via === 'status')
+      Object.defineProperty(document, 'visibilityState', { value: 'visible' });
+    const oldSocket = fromSocket ? f.mux() : undefined;
+    if (oldSocket)
+      f.publishMux(
+        oldSocket,
+        f.connectionId,
+        f.initialProjection,
+        crypto.randomUUID(),
+      );
+    const tab = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, data: string) => tab.set(key, data),
+      removeItem: (key: string) => tab.delete(key),
+    });
+    const { workspaceId, employeeInstanceId } = f.first;
+    const login = f.workbench.loginSessionId!;
+    const version =
+      f.bootstrap.directory.workspace.employees[0]!.currentVersion.id;
+    const target = { workspaceId, employeeInstanceId };
+    const signal = new AbortController().signal;
+    const intents = createAccountBlankIntents();
+    const scope = JSON.stringify([
+      login,
+      f.first.personId,
+      f.first.organizationId,
+      workspaceId,
+      employeeInstanceId,
+      'draft-first-prompt',
+    ]);
+    const id = await intents.claim(
+      scope,
+      f.first.threadId,
+      false,
+      signal,
+      () => 'unpublished',
+      undefined,
+      undefined,
+      { employeeVersionId: version },
+    );
+    assert.isDefined(id);
+    if (exact) {
+      const oldLease = crypto.randomUUID();
+      await intents.occupy(scope, id, oldLease, true, signal);
+      await intents.occupy(scope, id, oldLease, false, signal);
+    }
+    f.workbench.bindDraftHandoff!(() => [
+      {
+        scope: {
+          ...target,
+          threadId: f.first.threadId,
+          nativeSessionId: f.first.nativeSessionId,
+          employeeVersionId: version,
+          unpublished: false,
+        },
+        files: [new File(['history attachment'], 'history.txt')],
+      },
+    ]);
+    const next: AccountBootstrap = {
+      ...f.bootstrap,
+      accountId: crypto.randomUUID(),
+      initial: { ...target, mode: 'draft' },
+    };
+    const replace = vi.fn();
+    Object.assign(location, { replace });
+    const original = fetch;
+    const select = vi.fn();
+    const renew = vi.fn();
+    let releaseRenewal!: () => void;
+    const renewalReleased = new Promise<void>((resolve) => {
+      releaseRenewal = resolve;
+    });
+    let renewed!: () => void;
+    const renewalStarted = new Promise<void>((resolve) => {
+      renewed = resolve;
+    });
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      if (url.endsWith('/renew')) {
+        renew(body.selection);
+        renewed();
+        if (via === 'WebSocket after select') await renewalReleased;
+        return Response.json(next);
+      }
+      if (via === 'status' && url.endsWith('/status'))
+        return new Response(null, {
+          status: 409,
+          headers: { 'x-allrice-account-renew': '1' },
+        });
+      if (url.endsWith('/select')) {
+        select(body);
+        if (
+          body.accountId === f.bootstrap.accountId &&
+          via !== 'WebSocket after select'
+        ) {
+          oldSocket?.close(1012);
+          if (via === 'status') {
+            events.dispatchEvent(new Event('focus'));
+            await renewalStarted;
+          }
+          return new Response(null, {
+            status: 409,
+            headers: { 'x-allrice-account-renew': '1' },
+          });
+        }
+        return Response.json({
+          threadId: id,
+          directory: {
+            ...f.bootstrap.directory,
+            revision: f.bootstrap.directory.revision + 1,
+            roots: [
+              ...f.bootstrap.directory.roots,
+              { ...f.first, threadId: id, nativeSessionId: 'native-draft' },
+            ],
+            workspace: {
+              ...f.bootstrap.directory.workspace,
+              sessions: [
+                ...f.bootstrap.directory.workspace.sessions,
+                {
+                  ...f.bootstrap.directory.workspace.sessions[0]!,
+                  id,
+                  awaitingFirstPrompt: true,
+                },
+              ],
+            },
+          },
+        });
+      }
+      return original(url, init);
+    });
+    try {
+      const opening = f.workbench.openThread(target, {
+        create: true,
+        draft: true,
+        signal,
+        prefill: () => prefill,
+      });
+      if (via === 'WebSocket after select') {
+        await expect(opening).resolves.toBe(id);
+        oldSocket!.close(1012);
+        await renewalStarted;
+        await expect(
+          f.workbench.onSelectionFocused!(f.first),
+        ).rejects.toMatchObject({
+          name: 'AbortError',
+        });
+        expect(replace).not.toHaveBeenCalled();
+        releaseRenewal();
+      } else await expect(opening).rejects.toThrow();
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
+      expect(renew).toHaveBeenCalledExactlyOnceWith(next.initial);
+      expect(
+        Object.fromEntries(new URL(replace.mock.calls[0]![0]).searchParams),
+      ).toEqual(next.initial);
+      const reopened = createAccountWorkbenchBrowser(next, login, {
+        root: '',
+        bundles: [],
+      });
+      try {
+        const { workbench } = reopened;
+        expect(workbench.restoringDraftHistory).toBe(exact);
+        expect(workbench.initialPrefill).toBe(prefill);
+        const socket = reopened.profileTransport.transport.createWebSocket(
+          'wss://example.test/api/remote.mux',
+        ) as WebSocket;
+        f.publishMux(socket, f.connectionId, next.directory);
+        await expect(
+          workbench.openThread(target, {
+            create: true,
+            draft: true,
+            restoreOnly: exact,
+            signal,
+            reusableBlank: (root) => root.target.threadId === id,
+          }),
+        ).resolves.toBe(id);
+        for (const [index, [request]] of select.mock.calls.entries()) {
+          expect(request.draft).toBe(true);
+          if (exact || (via === 'WebSocket after select' && index === 1)) {
+            expect(request.selection).toEqual({ ...target, threadId: id });
+            expect(request.operationId).toBeUndefined();
+          } else {
+            expect(request.selection).toEqual(target);
+            expect(request.operationId).toBe(id);
+          }
+        }
+        expect(select).toHaveBeenCalledTimes(2);
+        expect(readAccountDraftHandoffs()).toEqual([
+          expect.objectContaining({
+            threadId: f.first.threadId,
+            unpublished: false,
+          }),
+        ]);
+      } finally {
+        reopened.retire();
+      }
+    } finally {
+      f.cancel();
+    }
+  },
+);
+
+it.each([
+  { store: 'IndexedDB', files: true },
+  { store: 'sessionStorage', files: true },
+  { store: 'sessionStorage', files: false },
+  { store: 'sessionStorage', files: true, renew: true },
+  { store: 'sessionStorage', files: true, back: true },
+  { store: 'sessionStorage', files: true, back: 'twice' },
+  { store: 'sessionStorage', files: true, back: 'twice', direct: true },
+  { store: 'sessionStorage', files: true, back: 'twice', fromHidden: true },
+  { store: 'sessionStorage', files: true, back: 'twice', cachedTarget: true },
+])(
+  'retains the live draft when $store cannot save a controlled handoff (Files: $files; back: $back)',
+  async ({ store, files, back, renew, direct, fromHidden, cachedTarget }) => {
+    const tab = new Map<string, string>();
+    const marker = 'allrice:account-draft-handoff:v2';
+    let writable = false;
+    const volatile = new Map<string, string>();
+    class TabStorage {
+      getItem(key: string) {
+        return volatile.get(key) ?? tab.get(key) ?? null;
+      }
+      setItem(key: string, data: string) {
+        if (store === 'sessionStorage' && key === marker && !writable)
+          throw new DOMException('Storage is full', 'QuotaExceededError');
+        tab.set(key, data);
+      }
+      removeItem(key: string) {
+        tab.delete(key);
+        volatile.delete(key);
+      }
+    }
+    vi.stubGlobal('Storage', TabStorage);
+    vi.stubGlobal('sessionStorage', new TabStorage());
+    const events = new EventTarget();
+    const duringRenewal = back || renew;
+    if (duringRenewal) vi.stubGlobal('window', events);
+    const f = duringRenewal ? fixture(true, true, false) : fixture();
+    const backingWrite = TabStorage.prototype.setItem;
+    TabStorage.prototype.setItem = function (key, value) {
+      try {
+        backingWrite.call(this, key, value);
+      } catch {
+        // The native storage guard keeps the failed write in memory.
+        volatile.set(key, value);
+      }
+    };
+    const open = indexedDB.open.bind(indexedDB);
+    vi.stubGlobal('indexedDB', {
+      open(name: string) {
+        if (store === 'IndexedDB' && !writable)
+          throw new DOMException('Storage is full', 'QuotaExceededError');
+        return open(name);
+      },
+    });
+    const elements: Array<EventTarget & { textContent?: string }> = [];
+    Object.assign(document, {
+      createElement() {
+        const element = Object.assign(new EventTarget(), {
+          setAttribute() {},
+          remove() {},
+          replaceChildren() {},
+        });
+        elements.push(element);
+        return element;
+      },
+    });
+    const replace = vi.fn();
+    Object.assign(location, { replace });
+    const login = f.workbench.loginSessionId!;
+    const draft = {
+      scope: {
+        ...f.first,
+        employeeVersionId:
+          f.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+        unpublished: fromHidden === true,
+      },
+      files: files ? [new File(['unsent bytes'], 'draft.txt')] : [],
+      editor: { text: '还未发送的草稿', references: [] },
+    };
+    f.workbench.bindDraftHandoff!(() => [draft]);
+    let finishRenewal!: (response: Response) => void;
+    const renewed = new Promise<Response>((resolve) => {
+      finishRenewal = resolve;
+    });
+    let startRenewal!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startRenewal = resolve;
+    });
+    try {
+      if (duringRenewal) {
+        if (back === 'twice') {
+          // The composition listener registers before the renewal listener.
+          events.addEventListener('popstate', () => {
+            const selection = {
+              ...f.next,
+              threadId: new URLSearchParams(location.search).get('threadId')!,
+            };
+            void f.workbench
+              .openThread(selection, {
+                create: false,
+                signal: new AbortController().signal,
+              })
+              .catch(() => {});
+          });
+        }
+        const original = fetch;
+        vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+          if (!url.endsWith('/renew')) return original(url, init);
+          startRenewal();
+          return renewed;
+        });
+        if (direct) f.workbench.replaceNativeDocument!(f.first);
+        else {
+          const socket = f.mux();
+          const projection = fromHidden
+            ? {
+                ...f.initialProjection,
+                workspace: {
+                  ...f.initialProjection.workspace,
+                  sessions: f.initialProjection.workspace.sessions.map((row) =>
+                    row.id === f.first.threadId
+                      ? { ...row, awaitingFirstPrompt: true as const }
+                      : row,
+                  ),
+                },
+              }
+            : f.initialProjection;
+          f.publishMux(socket, f.connectionId, projection, crypto.randomUUID());
+          socket.close(1012);
+          if (!fromHidden) await started;
+        }
+        if (!back)
+          finishRenewal(
+            Response.json({ ...f.bootstrap, accountId: crypto.randomUUID() }),
+          );
+        else {
+          location.search = new URLSearchParams({
+            workspaceId: f.next.workspaceId,
+            employeeInstanceId: f.next.employeeInstanceId,
+            threadId: f.next.threadId,
+          }).toString();
+          events.dispatchEvent(new Event('popstate'));
+          if (back === 'twice') {
+            if (cachedTarget)
+              f.workbench.onSelectionStarted!(
+                new AbortController().signal,
+                f.bootstrap.initial,
+              );
+            else {
+              location.search = new URLSearchParams(
+                f.bootstrap.initial as Record<string, string>,
+              ).toString();
+              events.dispatchEvent(new Event('popstate'));
+            }
+          }
+        }
+      } else f.workbench.replaceNativeDocument!(f.first);
+      await vi.waitFor(() =>
+        expect(elements.some(({ textContent }) => textContent === '重试')).toBe(
+          true,
+        ),
+      );
+      expect(f.workbench.signal.aborted).toBe(false);
+      expect(replace).not.toHaveBeenCalled();
+      expect(tab.has(marker)).toBe(false);
+      expect(volatile.has(marker)).toBe(false);
+      writable = true;
+      elements
+        .find(({ textContent }) => textContent === '重试')!
+        .dispatchEvent(new Event('click'));
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
+      if (back)
+        expect(
+          new URL(replace.mock.calls[0]![0]).searchParams.get('threadId'),
+        ).toBe(back === 'twice' ? f.first.threadId : f.next.threadId);
+      const [saved] = readAccountDraftHandoffs();
+      expect(saved?.loginSessionId).toBe(login);
+      const payload = await consumeAccountDraftHandoff(
+        saved!,
+        new AbortController().signal,
+      );
+      expect(payload?.editor).toEqual(draft.editor);
+      if (files) expect(await payload?.files[0]?.text()).toBe('unsent bytes');
+    } finally {
+      finishRenewal(new Response(null, { status: 503 }));
+      f.cancel();
+    }
+  },
+);
+
+it.each([false, true])(
+  'compares transferred draft text with the backing editor checkpoint (edited again: %s)',
+  async (edited) => {
+    const f = fixture();
+    const tab = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, data: string) => tab.set(key, data),
+      removeItem: (key: string) => tab.delete(key),
+    };
+    vi.stubGlobal('sessionStorage', storage);
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: async (
+          _name: string,
+          _options: unknown,
+          acquire: (lock: unknown) => unknown,
+        ) => acquire({}),
+      },
+    });
+    const scope = {
+      ...f.first,
+      employeeVersionId:
+        f.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+      unpublished: false,
+    };
+    const login = f.workbench.loginSessionId!;
+    writeDraftCheckpoint(
+      login,
+      scope,
+      JSON.stringify({ text: '原来落盘的内容' }),
+    );
+    const baseline = readDraftStorageBaseline(login, scope, storage);
+    const editor = { text: '交接前尚未落盘的完整草稿', references: [] };
+    await saveAccountDraftHandoffs(
+      [
+        {
+          pointer: { id: crypto.randomUUID(), loginSessionId: login, ...scope },
+          payload: { files: [], editor, draftStorageBaseline: baseline },
+        },
+      ],
+      () => true,
+    );
+    if (edited)
+      writeDraftCheckpoint(
+        login,
+        scope,
+        JSON.stringify({ text: '在新页面输入的内容' }),
+      );
+    const reopened = createAccountWorkbenchBrowser(f.bootstrap, login, {
+      root: '',
+      bundles: [],
+    });
+    try {
+      await expect(
+        reopened.workbench.consumeDraftHandoff!(
+          scope,
+          reopened.workbench.signal,
+          false,
+        ),
+      ).resolves.toEqual({
+        files: [],
+        editor,
+        ...(!edited && { replacePersistedDraft: true }),
+      });
+    } finally {
+      reopened.retire();
+      f.cancel();
+    }
+  },
+);
+
+it('retires the replaced login without clearing another login’s drafts', async () => {
+  const f = fixture();
+  const tab = new Map<string, string>();
+  const broadcast = vi.fn();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => tab.get(key) ?? null,
+    setItem: (key: string, data: string) => tab.set(key, data),
+    removeItem: (key: string) => tab.delete(key),
+  });
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: broadcast });
+  const login = f.workbench.loginSessionId!;
+  const opened = createAccountWorkbenchBrowser(f.bootstrap, login, {
+    root: '',
+    bundles: [],
+  });
+  const old = {
+    ...f.first,
+    id: crypto.randomUUID(),
+    loginSessionId: login,
+    unpublished: true,
+  };
+  const replacement = {
+    ...f.next,
+    id: crypto.randomUUID(),
+    loginSessionId: crypto.randomUUID(),
+    unpublished: true,
+  };
+  await saveAccountDraftHandoffs(
+    [old, replacement].map((pointer) => ({
+      pointer,
+      payload: { files: [new File(['draft bytes'], 'draft.txt')] },
+    })),
+    () => true,
+  );
+  try {
+    expect(opened.workbench.confirmLogout!(login)).toBe(true);
+    expect(opened.workbench.signal.reason).toBe('sign-in');
+    await expect(opened.draftCleanup()).resolves.toBe(true);
+    expect(broadcast).not.toHaveBeenCalledWith(
+      AUTH_AUTHORITY_STORAGE_KEY,
+      expect.anything(),
+    );
+    const signal = new AbortController().signal;
+    expect(await consumeAccountDraftHandoff(old, signal)).toBeUndefined();
+    expect(
+      (await consumeAccountDraftHandoff(replacement, signal))?.files,
+    ).toHaveLength(1);
+  } finally {
+    opened.retire();
+    f.cancel();
+  }
+});
+
+it('clears an earlier employee version handoff without treating it as draft history', async () => {
+  const f = fixture();
+  const tab = new Map<string, string>();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => tab.get(key) ?? null,
+    setItem: (key: string, data: string) => tab.set(key, data),
+    removeItem: (key: string) => tab.delete(key),
+  });
+  const { workspaceId, employeeInstanceId } = f.first;
+  const old = {
+    ...f.first,
+    id: crypto.randomUUID(),
+    loginSessionId: f.workbench.loginSessionId!,
+    employeeVersionId: crypto.randomUUID(),
+    unpublished: true,
+  };
+  const history = {
+    ...f.next,
+    id: crypto.randomUUID(),
+    loginSessionId: old.loginSessionId,
+    employeeVersionId:
+      f.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+    unpublished: false,
+  };
+  await saveAccountDraftHandoffs(
+    [old, history].map((pointer) => ({
+      pointer,
+      payload: { files: [new File(['draft bytes'], 'draft.txt')] },
+    })),
+    () => true,
+  );
+  const recovered = createAccountWorkbenchBrowser(
+    {
+      ...f.bootstrap,
+      initial: { workspaceId, employeeInstanceId, mode: 'draft' },
+    },
+    old.loginSessionId,
+    { root: '', bundles: [] },
+  );
+  try {
+    expect(recovered.workbench.restoringDraftHistory).toBe(false);
+    expect(readAccountDraftHandoffs()).toEqual([
+      expect.objectContaining({
+        threadId: history.threadId,
+        unpublished: false,
+      }),
+    ]);
+    const signal = recovered.workbench.signal;
+    expect(await consumeAccountDraftHandoff(old, signal)).toBeUndefined();
+    expect(
+      (await consumeAccountDraftHandoff(history, signal))?.files,
+    ).toHaveLength(1);
+  } finally {
+    recovered.retire();
+    f.cancel();
+  }
+});
+
+it.each([
   'same-route',
   'history-plus',
   'directory-404',
@@ -2468,6 +3069,7 @@ it.each([
   '403',
   '404',
   'thread-403',
+  'thread-410',
   'logout',
 ] as const)(
   'fences a document renewal with one-shot draft custody (%s)',
@@ -2481,7 +3083,7 @@ it.each([
       setItem: (key: string, data: string) => values.set(key, data),
       removeItem: (key: string) => values.delete(key),
     });
-    const scopedDenial = scenario === 'thread-403';
+    const scopedDenial = scenario === 'thread-403' || scenario === 'thread-410';
     const f = scopedDenial
       ? fixture(true, true, false)
       : scenario === 'history-plus'
@@ -2592,7 +3194,12 @@ it.each([
     const denied = scopedDenial || scenario === '403' || scenario === '404';
     finishRenewal(
       denied
-        ? new Response(null, { status: scopedDenial ? 403 : Number(scenario) })
+        ? new Response(null, {
+            status: scopedDenial ? Number(scenario.slice(7)) : Number(scenario),
+            ...(scenario === 'thread-410' && {
+              headers: { [accountSelectionDeniedHeader]: 'thread' },
+            }),
+          })
         : Response.json(next),
     );
     if (denied || scenario === 'logout') {
@@ -2733,12 +3340,14 @@ it('clears only the document’s own draft handoff in shared IndexedDB', async (
       ],
       () => true,
     );
-    await clearAccountDraftHandoff();
+    await clearAccountDraftHandoff(second);
     const signal = new AbortController().signal;
-    expect(await consumeAccountDraftHandoff(second.id, signal)).toBeUndefined();
+    expect(await consumeAccountDraftHandoff(second, signal)).toBeUndefined();
     useTab(firstTab);
-    const retained = await consumeAccountDraftHandoff(pointer.id, signal);
+    const retained = await consumeAccountDraftHandoff(pointer, signal);
     expect(await retained?.files[0]?.text()).toBe('保留 A');
+    await clearAccountDraftHandoff();
+    expect(await consumeAccountDraftHandoff(pointer, signal)).toBeUndefined();
   } finally {
     f.cancel();
   }
@@ -2833,7 +3442,7 @@ it.each([false, true])(
           await reclaim(scope, signal, true, recoverOriginal),
         ).toBeUndefined();
         expect(
-          await consumeAccountDraftHandoff(original.id, signal),
+          await consumeAccountDraftHandoff(original, signal),
         ).toBeUndefined();
       } else {
         expect(await reclaim(scope, signal, true, () => false)).toBeUndefined();
@@ -2902,10 +3511,7 @@ it('purges a draft handoff as soon as a task delta withdraws its employee', asyn
     );
     expect(f.workbench.hasDraftHandoff!(scope)).toBe(false);
     expect(
-      await consumeAccountDraftHandoff(
-        pointer.id,
-        new AbortController().signal,
-      ),
+      await consumeAccountDraftHandoff(pointer, new AbortController().signal),
     ).toBeUndefined();
   } finally {
     f.cancel();
@@ -3743,6 +4349,111 @@ function rpcEnvelope(
   });
 }
 
+it.each([false, true])(
+  'records model acknowledgements across navigation (hidden: %s)',
+  async (hidden) => {
+    const f = fixture();
+    if (hidden) {
+      f.bootstrap.directory.workspace.sessions[0]!.awaitingFirstPrompt = true;
+      f.publishMux(f.socket(), f.connectionId, {
+        ...f.bootstrap.directory,
+        revision: 2,
+      });
+    }
+    const tab = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, value: string) => tab.set(key, value),
+    });
+    const scope = {
+      ...f.first,
+      employeeVersionId:
+        f.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+    };
+    const selection = {
+      provider: 'openai',
+      model: 'gpt-6.2-sol',
+      reasoningEffort: 'high',
+    };
+    const read = () =>
+      readDraftModelSelection(f.workbench.loginSessionId, scope);
+    const original = fetch;
+    let finishModel!: (value: Response) => void;
+    const modelReply = new Promise<Response>((resolve) => {
+      finishModel = resolve;
+    });
+    const rpc = vi.fn((rpcId: string) => {
+      if (rpcId === 'model-2') return modelReply;
+      return Response.json(
+        {
+          type: 'server-response',
+          rpcId: rpcId === 'wrong-id' ? 'different-request' : rpcId,
+          result: { ok: rpcId !== 'rejected', value: { selected: selection } },
+        },
+        {
+          headers: {
+            [accountModelSelectionRevisionHeader]:
+              rpcId === 'model-1' ? '1' : '3',
+          },
+        },
+      );
+    });
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      if (body.endpoint === 'session/selectModel')
+        return rpc(JSON.parse(body.envelope).rpcId);
+      return original(url, init);
+    });
+    const send = (rpcId: string) =>
+      f.transport.fetch('api/session/selectModel', {
+        method: 'POST',
+        body: rpcEnvelope('session/selectModel', rpcId, {
+          request: { sessionId: f.first.nativeSessionId, ...selection },
+        }),
+      });
+    try {
+      expect((await send('model-1')).status).toBe(200);
+      expect(read()).toEqual({ ...selection, revision: 1 });
+      const pending = send('model-2');
+      await vi.waitFor(() => expect(rpc).toHaveBeenCalledWith('model-2'));
+      const focus = f.workbench.onSelectionFocused!(f.next);
+      await vi.waitFor(() => expect(f.pending).toHaveLength(1));
+      if (hidden) f.pending[0]!.acknowledge(f.next.threadId, 3, [f.next]);
+      else f.pending[0]!.acknowledge();
+      await focus;
+      expect(f.workbench.isHostSelectionCurrent!(f.next)).toBe(true);
+      finishModel(
+        Response.json(
+          {
+            type: 'server-response',
+            rpcId: 'model-2',
+            result: { ok: true, value: { selected: selection } },
+          },
+          { headers: { [accountModelSelectionRevisionHeader]: '2' } },
+        ),
+      );
+      await pending;
+      expect(read()).toEqual({ ...selection, revision: 2 });
+      const back = f.workbench.onSelectionFocused!(f.first);
+      await vi.waitFor(() => expect(f.pending).toHaveLength(2));
+      f.pending[1]!.acknowledge(f.first.threadId, 4);
+      await back;
+      await send('wrong-id');
+      await send('rejected');
+      await send('model-1');
+      expect(read()).toEqual({ ...selection, revision: 2 });
+      const invalid = await f.transport.fetch('api/session/selectModel', {
+        method: 'POST',
+        body: '{',
+      });
+      expect(invalid.status).toBe(403);
+      expect(rpc).toHaveBeenCalledTimes(5);
+    } finally {
+      f.cancel();
+    }
+  },
+);
+
 it('pins a native skill choice until the user explicitly reselects after a catalog change', async () => {
   const f = fixture();
   const original = globalThis.fetch;
@@ -3828,13 +4539,17 @@ it('pins a native skill choice until the user explicitly reselects after a catal
 
     reportEnabled = false;
     await expect(
-      workbench.checkNativeSkill!(root!, 'office', signal),
-    ).resolves.toBe(true);
+      workbench.readNativeSkillChoice!(root!, 'office', signal),
+    ).resolves.toEqual({ revision: null });
     await expect(
-      workbench.checkNativeSkill!(root!, 'report', signal),
-    ).resolves.toBe(false);
+      workbench.readNativeSkillChoice!(root!, 'report', signal),
+    ).resolves.toBeNull();
     reportEnabled = true;
     revision = 'report-v2';
+    expect(workbench.readDraftSkillChoice!(root!, 'report')).toEqual(first);
+    await expect(
+      workbench.readNativeSkillChoice!(root!, 'report', signal),
+    ).resolves.toEqual({ revision: 'report-v2' });
     expect(workbench.readDraftSkillChoice!(root!, 'report')).toEqual(first);
     await expect(
       verify(root!, [{ name: 'report', ...first }], signal),
@@ -6280,7 +6995,13 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
 });
 
 describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)', () => {
-  it('cancels a visible sibling window immediately on BroadcastChannel login/logout and localStorage fallback', () => {
+  it('revokes only the named login on BroadcastChannel and still fences an unscoped epoch', async () => {
+    const tab = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, value: string) => tab.set(key, value),
+      removeItem: (key: string) => tab.delete(key),
+    });
     const channels = new Map<string, Set<EventTarget & { close(): void }>>();
     class FakeBroadcastChannel extends EventTarget {
       constructor(readonly name: string) {
@@ -6318,20 +7039,54 @@ describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)',
     expect(readsA.aborted).toBe(false);
 
     // Sibling Window B logs in while Window A stays completely visible.
-    broadcastAuthEpoch('login');
+    broadcastAuthEpoch('login', undefined, a.workbench.loginSessionId!);
     expect(a.workbench.signal.aborted).toBe(true);
     expect(a.workbench.signal.reason).toBe('sign-in');
     expect(readsA.aborted).toBe(true);
 
-    // Sibling Window B logs out via confirmLogout -> Window C cancels too.
-    const c = fixture();
+    // An old logout received after another account has opened must leave its
+    // workbench and shared attachment bytes intact.
     const b = fixture();
+    const c = createAccountWorkbenchBrowser(
+      b.bootstrap,
+      b.workbench.loginSessionId!,
+      {
+        root: '',
+        bundles: [],
+      },
+    );
+    const newer = fixture();
+    const newPointer = {
+      ...newer.first,
+      id: crypto.randomUUID(),
+      loginSessionId: newer.workbench.loginSessionId!,
+      unpublished: true,
+    };
+    await saveAccountDraftHandoffs(
+      [
+        {
+          pointer: newPointer,
+          payload: { files: [new File(['新登录'], 'new.txt')] },
+        },
+      ],
+      () => true,
+    );
     const readsC = c.workbench.queryReadAuthority!();
-    expect(b.workbench.confirmLogout!(b.workbench.loginSessionId!)).toBe(true);
+    expect(b.workbench.confirmLogout!(b.workbench.loginSessionId!, true)).toBe(
+      true,
+    );
     expect(b.workbench.signal.reason).toBe('sign-in');
     expect(c.workbench.signal.aborted).toBe(true);
     expect(c.workbench.signal.reason).toBe('sign-in');
     expect(readsC.aborted).toBe(true);
+    await expect(c.draftCleanup()).resolves.toBe(true);
+    expect(newer.workbench.signal.aborted).toBe(false);
+    const incoming = await consumeAccountDraftHandoff(
+      newPointer,
+      newer.workbench.signal,
+    );
+    expect(await incoming?.files[0]?.text()).toBe('新登录');
+    newer.cancel();
 
     // Fallback when BroadcastChannel is unavailable: localStorage `storage` event.
     vi.stubGlobal('BroadcastChannel', undefined);
@@ -7363,85 +8118,127 @@ it('keeps the lost creation UUID shareable only before its view is published', a
   expect(other).not.toBe(id);
 });
 
-it('checks an unrecorded previous-version submission and withdraws only on request', async () => {
-  const values = new Map<string, string>();
-  vi.stubGlobal('sessionStorage', {
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => values.set(key, value),
-    removeItem: (key: string) => values.delete(key),
-  });
-  const f = fixture();
-  const intents = createAccountBlankIntents(true);
-  const { workspaceId, employeeInstanceId, personId, organizationId } = f.first;
-  const scope = JSON.stringify([
-    f.workbench.loginSessionId,
-    personId,
-    organizationId,
-    workspaceId,
-    employeeInstanceId,
-    'draft-first-prompt',
-  ]);
-  const currentVersion =
-    f.bootstrap.directory.workspace.employees[0]!.currentVersion.id;
-  const signal = new AbortController().signal;
-  const requestId = crypto.randomUUID();
-  const old = await intents.claim(
-    scope,
-    undefined,
-    false,
-    signal,
-    () => true,
-    undefined,
-    undefined,
-    { employeeVersionId: crypto.randomUUID() },
-  );
-  assert.isDefined(old);
-  await intents.change(scope, old, 'draft', signal);
-  await intents.change(scope, old, 'sending', signal, requestId);
-  const calls: string[] = [];
-  const original = fetch;
-  vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
-    if (!url.startsWith('/api/v1/me/native-task-queue?'))
-      return original(url, init);
-    const params = new URL(url, 'https://example.test/').searchParams;
-    expect(params.get('threadId')).toBe(old);
-    expect(params.get('requestId')).toBe(requestId);
-    calls.push(init.method!);
-    if (init.method === 'GET')
-      return Promise.resolve(Response.json({ receipt: null }));
-    expect(params.get('action')).toBe('retire-unrecorded');
-    return Promise.resolve(
-      Response.json({
-        receipt: {
-          requestId,
-          state: 'cancelled',
-          nativeAccepted: false,
-          nativeNotAccepted: true,
-        },
-      }),
+it.each([
+  { denied: false, purged: false },
+  { denied: true, purged: false },
+  { denied: false, purged: true },
+])(
+  'retires a previous submission only on explicit confirmation (denied: $denied; purged: $purged)',
+  async ({ denied, purged }) => {
+    const values = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+      removeItem: (key: string) => values.delete(key),
+    });
+    const f = fixture();
+    const intents = createAccountBlankIntents(true);
+    const { workspaceId, employeeInstanceId, personId, organizationId } =
+      f.first;
+    const scope = JSON.stringify([
+      f.workbench.loginSessionId,
+      personId,
+      organizationId,
+      workspaceId,
+      employeeInstanceId,
+      'draft-first-prompt',
+    ]);
+    const currentVersion =
+      f.bootstrap.directory.workspace.employees[0]!.currentVersion.id;
+    const signal = new AbortController().signal;
+    const requestId = crypto.randomUUID();
+    const old = await intents.claim(
+      scope,
+      undefined,
+      false,
+      signal,
+      () => true,
+      undefined,
+      undefined,
+      { employeeVersionId: crypto.randomUUID() },
     );
-  });
-  try {
-    const pending = await f.workbench
-      .openThread(
-        { workspaceId, employeeInstanceId },
-        { create: true, draft: true, signal },
-      )
-      .catch((error: unknown) => error);
-    expect(pending).toBeInstanceOf(AccountPreviousDraftPending);
-    expect(calls).toEqual(['GET']);
-    expect(
-      await intents.readPriorVersionPrompt(scope, currentVersion, signal),
-    ).toMatchObject({ id: old, requestId });
-    await (pending as AccountPreviousDraftPending).withdraw!(signal);
-    expect(calls).toEqual(['GET', 'POST']);
-    await expect(
-      intents.readPriorVersionPrompt(scope, currentVersion, signal),
-    ).resolves.toBeUndefined();
-  } finally {
-    f.cancel();
-  }
-});
+    assert.isDefined(old);
+    await intents.change(scope, old, 'draft', signal);
+    await intents.change(scope, old, 'sending', signal, requestId);
+    if (denied || purged)
+      await intents.change(scope, old, 'retire-unavailable', signal);
+    const calls: string[] = [];
+    const original = fetch;
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+      if (!url.startsWith('/api/v1/me/native-task-queue?'))
+        return original(url, init);
+      const params = new URL(url, 'https://example.test/').searchParams;
+      expect(params.get('threadId')).toBe(old);
+      expect(params.get('requestId')).toBe(requestId);
+      calls.push(init.method!);
+      if (init.method === 'GET')
+        return Promise.resolve(
+          Response.json({
+            receipt: purged
+              ? {
+                  requestId,
+                  state: 'failed',
+                  nativeAccepted: false,
+                  purgedFailure: true,
+                }
+              : null,
+          }),
+        );
+      expect(params.get('action')).toBe('retire-unrecorded');
+      if (denied) return Promise.resolve(new Response(null, { status: 403 }));
+      return Promise.resolve(
+        Response.json({
+          receipt: {
+            requestId,
+            state: 'cancelled',
+            nativeAccepted: false,
+            nativeNotAccepted: true,
+          },
+        }),
+      );
+    });
+    try {
+      const pending = await f.workbench
+        .openThread(
+          { workspaceId, employeeInstanceId },
+          { create: true, draft: true, signal },
+        )
+        .catch((error: unknown) => error);
+      expect(pending).toBeInstanceOf(AccountPreviousDraftPending);
+      expect(pending).toMatchObject({ abandonUnconfirmed: purged });
+      expect(calls).toEqual(['GET']);
+      expect(
+        await intents.readUnavailablePrompt(scope, currentVersion, signal),
+      ).toMatchObject({ id: old, requestId });
+      const withdraw = (pending as AccountPreviousDraftPending).withdraw!(
+        signal,
+      );
+      if (denied) {
+        await expect(withdraw).rejects.toThrow('首条消息仍在核对');
+        await expect(
+          intents.readUnavailablePrompt(scope, currentVersion, signal),
+        ).resolves.toMatchObject({ id: old, requestId, phase: 'sending' });
+        await expect(
+          f.workbench.openThread(
+            { workspaceId, employeeInstanceId },
+            { create: true, draft: true, signal },
+          ),
+        ).rejects.toBeInstanceOf(AccountPreviousDraftPending);
+        expect(calls).toEqual(['GET', 'POST', 'GET']);
+        expect(f.pending).toHaveLength(0);
+        return;
+      }
+      await withdraw;
+      expect(calls).toEqual(['GET', purged ? 'GET' : 'POST']);
+      await expect(
+        intents.readUnavailablePrompt(scope, currentVersion, signal),
+      ).resolves.toBeUndefined();
+      expect(f.pending).toHaveLength(0);
+    } finally {
+      f.cancel();
+    }
+  },
+);
 
 it('requires transactional storage before claiming a blank creation ID', async () => {
   vi.stubGlobal('indexedDB', undefined);
@@ -7481,6 +8278,48 @@ it('restores a history address only after its exact conversation was opened', as
   await intents.occupy(scope, threadId, lease, true, signal);
   await expect(claim(true)).resolves.toBe(threadId);
 });
+
+it.each([false, true])(
+  'retires a permanently unavailable draft only after its first send is settled (pending: %s)',
+  async (pending) => {
+    const intents = createAccountBlankIntents();
+    const signal = new AbortController().signal;
+    const employeeVersionId = crypto.randomUUID();
+    const scope = 'purged-draft';
+    const claim = () =>
+      intents.claim(
+        scope,
+        undefined,
+        false,
+        signal,
+        () => 'unpublished',
+        undefined,
+        undefined,
+        { employeeVersionId },
+      );
+    const original = await claim();
+    assert.isDefined(original);
+    await intents.change(scope, original, 'draft', signal);
+    if (pending)
+      await intents.change(
+        scope,
+        original,
+        'sending',
+        signal,
+        crypto.randomUUID(),
+      );
+    await intents.change(scope, original, 'retire-unavailable', signal);
+    if (pending)
+      expect(
+        await intents.readUnavailablePrompt(scope, employeeVersionId, signal),
+      ).toMatchObject({ id: original, phase: 'sending', unavailable: true });
+    else {
+      const retry = await claim();
+      expect(retry).toBeTypeOf('string');
+      expect(retry).not.toBe(original);
+    }
+  },
+);
 
 it('blocks a first prompt encoded after queue authority was withdrawn', async () => {
   const account = fixture();

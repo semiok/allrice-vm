@@ -664,10 +664,12 @@ export async function authenticateSession(
 
 export async function revokeSession(token: string) {
   const sql = getDatabase();
-  await sql`
+  const [revoked] = await sql<{ id: string }[]>`
     update allrice_sessions set revoked_at = now()
     where token_hash = ${hashOpaqueToken(token)} and revoked_at is null
+    returning id
   `;
+  return revoked?.id;
 }
 
 async function readCurrentWorkspaceWriters(

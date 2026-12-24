@@ -5,6 +5,7 @@ import { accountBootstrapSchema } from '../../../apps/web/lib/d-entry/account-wo
 import { publicProfileBundles } from '../../../apps/web/lib/d-entry/public-profile-bundles';
 import { rememberAccountDraftHistory } from '../../../apps/web/lib/d-entry/entry-client';
 import type { startEmployeeAccountWebEntry } from './employee-account-entry';
+import { finishAccountDraftCleanup } from './employee-draft-cleanup';
 
 const input = z.strictObject({
   bootstrap: accountBootstrapSchema,
@@ -26,26 +27,41 @@ export function startAccountDocument(
   const { bootstrap, loginSessionId, assets, sidebarBrowserEnabled } =
     input.parse(JSON.parse(state.textContent ?? ''));
   state.remove();
-  const { workbench, profileTransport, retire } = createAccountWorkbenchBrowser(
-    bootstrap,
-    loginSessionId,
-    assets,
-    sidebarBrowserEnabled,
-  );
+  const { workbench, profileTransport, retire, draftCleanup } =
+    createAccountWorkbenchBrowser(
+      bootstrap,
+      loginSessionId,
+      assets,
+      sidebarBrowserEnabled,
+    );
   const entry = start(mount, workbench, profileTransport);
   let recovering = false;
   async function recover(reason: 'sign-in' | 'denied' | 'failed') {
     if (recovering) return;
     recovering = true;
     await entry.close();
+    await finishAccountDraftCleanup(draftCleanup);
     const query = new URLSearchParams(location.search);
     query.delete('mode');
     if (reason === 'sign-in') {
       const next = '/?' + query.toString();
       location.replace('/login?' + new URLSearchParams({ next }));
     } else {
-      query.set('openError', reason);
-      location.replace('/?' + query.toString());
+      const denied = workbench.withdrawnDraftScope;
+      const destination =
+        reason === 'failed'
+          ? query
+          : new URLSearchParams(
+              denied && {
+                workspaceId: denied.workspaceId,
+                employeeInstanceId: denied.employeeInstanceId,
+                ...(denied.threadId
+                  ? { threadId: denied.threadId }
+                  : { mode: 'draft' }),
+              },
+            );
+      destination.set('openError', reason);
+      location.replace('/?' + destination.toString());
     }
   }
   workbench.signal.addEventListener(

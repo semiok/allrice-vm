@@ -1,4 +1,7 @@
-import { encodeEmployeeFileMention } from '@allrice/contracts';
+import {
+  accountDraftSkillRevisionPrefix,
+  encodeEmployeeFileMention,
+} from '@allrice/contracts';
 import { randomUUID } from 'node:crypto';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { Context } from '@deepseek-ai/cordis';
@@ -37,6 +40,12 @@ import {
 import { installSkillLoadGuard } from './skill-load.js';
 import { accountEmployeeToolUnavailable } from './native-proof.js';
 import { redactAccountToolDenials } from './tool-disclosure.js';
+
+it('uses the browser contract prefix for standalone Guest skill evidence', () => {
+  const revision = accountDraftSkillRevision('revision-a');
+  expect(revision.slice(0, -64)).toBe(accountDraftSkillRevisionPrefix);
+  expect(revision.slice(-64)).toMatch(/^[a-f0-9]{64}$/);
+});
 
 it('requires the actual versioned skill injection after the admitted human prompt', () => {
   const prompt = createUserMessage({

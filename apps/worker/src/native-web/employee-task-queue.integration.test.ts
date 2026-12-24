@@ -9755,7 +9755,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     async (source) => {
       const f = await setup();
       await f.queue.configureAccount(f.initial.personId, 1);
-      const old = await f.prompt(f.a);
+      const oldRequestId = randomUUID();
+      const old = await f.prompt(f.a, oldRequestId);
       const oldReservation = await f.queue.reserve(f.initial);
       expect(oldReservation?.id).toBe(old.id);
       if (source === 'goal') {
@@ -9772,12 +9773,36 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }
       const replacement = await f.takeover(false, true);
       expect(replacement.vmId).not.toBe(f.initial.vmId);
+      if (source === 'prompt') {
+        const { organizationId, personId, vmId } = f.initial;
+        await isolated.db`insert into allrice_audit_events
+          (organization_id,actor_id,action,resource_type,resource_id,decision,reason,request_id,metadata)
+          values (${organizationId},${personId},'person_vm.platform.purge-disk.succeeded',
+            'person_vm',${vmId},'recorded','explicit_platform_vm_deletion',
+            ${randomUUID()},${isolated.db.json({ personId })})`;
+      }
       const next = await f.prompt(await f.employeeA());
       await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
       expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([next.id]);
       expect(await f.state(old.id)).toBe(
         source === 'goal' ? 'reserved' : 'failed',
       );
+      if (source === 'prompt') {
+        const receipt = () =>
+          f.queue.readPromptReceipt(f.context, f.a.threadId, oldRequestId);
+        const rejected = {
+          state: 'failed',
+          nativeAccepted: false,
+          nativeNotAccepted: true,
+        };
+        await expect(receipt()).resolves.toMatchObject(rejected);
+        await f.queue.retireUnrecordedPrompt(
+          f.context,
+          f.a.threadId,
+          oldRequestId,
+        );
+        await expect(receipt()).resolves.toMatchObject(rejected);
+      }
       await expect(
         f.queue.arm(f.initial, oldReservation!, 'dispatch'),
       ).resolves.toBeNull();
@@ -10621,6 +10646,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(otherEmployee.workspace.sessions.map(({ id }) => id)).not.toContain(
       thread.threadId,
     );
+    const whileOpening = await readDEntryAccountDirectory(
+      f.context,
+      f.b,
+      f.initial.vmId,
+      signal,
+      { requireActiveAnchor: true, retainThreadId: thread.threadId },
+    );
+    expect(whileOpening.workspace.sessions).toContainEqual(
+      expect.objectContaining({
+        id: thread.threadId,
+        awaitingFirstPrompt: true,
+      }),
+    );
+    expect(whileOpening.roots).toContainEqual(
+      expect.objectContaining({ threadId: thread.threadId }),
+    );
+    await expectUnpublished();
     const readback = (login = f.context, target = thread) =>
       openDEntryAccountThread(
         login,

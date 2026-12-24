@@ -137,16 +137,37 @@ function accountDraftKey(
   return (
     managedPrefix +
     [
-      loginSessionId,
-      scope.organizationId,
-      scope.personId,
-      scope.workspaceId,
-      scope.employeeInstanceId,
-      scope.threadId,
-      scope.employeeVersionId,
+      loginSessionId.toLowerCase(),
+      scope.organizationId.toLowerCase(),
+      scope.personId.toLowerCase(),
+      scope.workspaceId.toLowerCase(),
+      scope.employeeInstanceId.toLowerCase(),
+      scope.threadId.toLowerCase(),
+      scope.employeeVersionId.toLowerCase(),
       slot,
     ].join('/')
   );
+}
+
+/** Read the backing values before guards can overlay an in-memory edit. */
+export function readDraftStorageBaseline(
+  login: string,
+  scope: StoredDraftScope,
+  storage: Pick<Storage, 'getItem'>,
+) {
+  const checkpointKey = accountDraftKey(login, scope, 'editor-checkpoint');
+  const nativeKey = accountDraftKey(
+    login,
+    scope,
+    conversationPrefix + scope.threadId,
+  );
+  if (!checkpointKey || !nativeKey) return;
+  try {
+    const native = JSON.parse(storage.getItem(nativeKey) ?? '{}')?.draft;
+    return JSON.stringify([storage.getItem(checkpointKey), native ?? null]);
+  } catch {
+    // Fall back to preserving an editor whose contents cannot be compared.
+  }
 }
 
 export function readDraftCheckpoint(
@@ -585,7 +606,9 @@ export function installAccountWorkbenchDraftStorage(
   if (installed || window !== window.top)
     throw Error('Account draft storage is unavailable');
   const loginPrefix =
-    managedPrefix + (port.loginSessionId ?? crypto.randomUUID()) + '/';
+    managedPrefix +
+    (port.loginSessionId ?? crypto.randomUUID()).toLowerCase() +
+    '/';
   const session =
     browserStorage('sessionStorage', managedPrefix) ?? window.sessionStorage;
   const migrated = new Set<string>();
@@ -628,7 +651,7 @@ export function installAccountWorkbenchDraftStorage(
       '/';
     const scoped =
       prefix +
-      currentVersion +
+      currentVersion.toLowerCase() +
       '/' +
       (conversationKey(key) ? conversationPrefix + threadId : key);
     if (!migrated.has(scoped)) {
@@ -680,7 +703,9 @@ export function installAccountWorkbenchDraftStorage(
       const key = session.key(index);
       if (
         key?.startsWith(loginPrefix) &&
-        retired.has(key.slice(loginPrefix.length).split('/')[3] ?? '')
+        retired.has(
+          key.slice(loginPrefix.length).split('/')[3]?.toLowerCase() ?? '',
+        )
       )
         session.removeItem(key);
     }
@@ -716,9 +741,11 @@ export function installAccountWorkbenchDraftStorage(
             .slice(loginPrefix.length)
             .split('/');
           if (
-            workspace !== scope.workspaceId.toLowerCase() ||
-            employee !== scope.employeeInstanceId.toLowerCase() ||
-            (scope.threadId && thread !== scope.threadId.toLowerCase())
+            workspace?.toLowerCase() !== scope.workspaceId.toLowerCase() ||
+            employee?.toLowerCase() !==
+              scope.employeeInstanceId.toLowerCase() ||
+            (scope.threadId &&
+              thread?.toLowerCase() !== scope.threadId.toLowerCase())
           )
             continue;
         }

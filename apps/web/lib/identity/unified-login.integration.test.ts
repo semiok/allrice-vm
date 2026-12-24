@@ -191,9 +191,14 @@ integration('shared portal HTTP identity with real PostgreSQL', () => {
       (await signIn(credentials(next.name, 'incorrect-password'))).status,
     ).toBe(401);
     expect(jar.get('allrice_session')).toBe(previousCookie);
-    expect(await session()).toMatchObject({ actor: { id: old.user.id } });
+    const previousSession = await session();
+    expect(previousSession).toMatchObject({ actor: { id: old.user.id } });
 
-    expect((await signIn(credentials(next.name))).status).toBe(200);
+    const response = await signIn(credentials(next.name));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      revoked: previousSession!.sessionId,
+    });
     const replacement = jar.get('allrice_session')!;
     expect(await session()).toMatchObject({ actor: { id: next.user.id } });
     jar.set('allrice_session', previousCookie);

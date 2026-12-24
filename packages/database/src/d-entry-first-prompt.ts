@@ -20,8 +20,7 @@ export function nativePromptAccepted(
   ) is true`;
 }
 
-/** Drafts begin in the browser. A real session allocated by the first-send
- * chain only enters history once the native Host accepted a prompt. */
+/** A draft is a real native session. It enters history after Host acceptance. */
 export function accountDraftThreadBirth(
   sql: Sql | TransactionSql,
   loginSessionId?: string,

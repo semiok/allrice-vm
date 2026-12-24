@@ -1,7 +1,9 @@
+import { UuidSchema } from '@allrice/contracts';
+
 /**
  * Cross-window zero-secret authentication epoch broadcast (CARBON-REVIEW P0-1).
  *
- * Broadcasts only an opaque non-secret epoch token on login/logout via both
+ * Broadcasts an opaque epoch and the non-credential ID of any revoked login via
  * BroadcastChannel and localStorage `storage` events so sibling windows on the
  * same origin immediately cancel active sessions and wipe in-memory QueryClient
  * caches in <50ms, even when `document.visibilityState === 'visible'`.
@@ -15,6 +17,7 @@ export interface AuthEpochMessage {
   readonly kind: 'login' | 'logout';
   readonly sourceId: string;
   readonly at: number;
+  readonly revokedLoginSessionId?: string;
 }
 
 function generateId() {
@@ -59,6 +62,7 @@ function parseAuthEpochMessage(raw: unknown): AuthEpochMessage | null {
         typeof value.at === 'number' && Number.isFinite(value.at)
           ? value.at
           : 0,
+      revokedLoginSessionId: UuidSchema.safeParse(value.revoked).data,
     };
   } catch {
     return null;
@@ -68,13 +72,15 @@ function parseAuthEpochMessage(raw: unknown): AuthEpochMessage | null {
 export function broadcastAuthEpoch(
   kind: 'login' | 'logout',
   sourceId = createAuthAuthoritySourceId(),
+  revokedLoginSessionId?: string,
 ): string {
   const epoch = generateId();
-  const message: AuthEpochMessage = {
+  const message = {
     epoch,
     kind,
     sourceId,
     at: Date.now(),
+    revoked: revokedLoginSessionId,
   };
   const serialized = JSON.stringify(message);
   try {

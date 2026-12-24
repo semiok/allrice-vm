@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs';
 import {
   accountPreparingText,
+  readWorkspaceStartHandoff,
   workspaceStartDisplayDelayMs,
+  workspaceStartHandoffKey,
 } from './account-workbench-timing';
 
 // This response bypasses the Next shell and must paint while the managed entry
@@ -107,7 +109,7 @@ body[data-ds-dark-theme] [data-allrice-account-wait-surface] {
 #allrice-workbench-loading[data-entry-loading-scene="workspace-start"],
 [data-allrice-account-reconnect-status="shield"][data-entry-loading-scene="workspace-start"] {
   visibility: hidden;
-  animation: allrice-entry-reveal 0s ${workspaceStartDisplayDelayMs}ms forwards;
+  animation: allrice-entry-reveal 0s var(--ar-workspace-start-delay, ${workspaceStartDisplayDelayMs}ms) forwards;
 }
 @keyframes allrice-entry-reveal { to { visibility: visible; } }
 </style>`;
@@ -138,6 +140,34 @@ export const accountWorkbenchLoading = {
     return markup;
   },
 };
+
+function projectWorkspaceStart(
+  scope: string,
+  storageKey: string,
+  displayDelay: number,
+  read: typeof readWorkspaceStartHandoff,
+) {
+  const handedOff = read(scope, storageKey);
+  const now = Date.now();
+  const startedAt = handedOff ?? Math.min(performance.timeOrigin || now, now);
+  const root = document.documentElement;
+  root.dataset.allriceWorkspaceStartedAt = String(startedAt);
+  root.style.setProperty(
+    '--ar-workspace-start-delay',
+    Math.max(0, displayDelay - (now - startedAt)) + 'ms',
+  );
+  if (handedOff !== undefined) {
+    try {
+      sessionStorage.removeItem(storageKey);
+    } catch {
+      // The stored timestamp is only valid for this startup scope.
+    }
+  }
+}
+
+export function accountWorkspaceStartMarkup(scope: string) {
+  return `<script>(${projectWorkspaceStart.toString()})(${JSON.stringify(scope).replaceAll('<', '\\u003c')},${JSON.stringify(workspaceStartHandoffKey)},${workspaceStartDisplayDelayMs},${readWorkspaceStartHandoff.toString()})</script>`;
+}
 
 export function accountWorkbenchEntryScript(source: string) {
   return `<script type="module" src="${source}" onerror="const query = new URLSearchParams(location.search); query.delete('mode'); query.set('openError', 'failed'); location.replace('/?' + query)"></script>`;

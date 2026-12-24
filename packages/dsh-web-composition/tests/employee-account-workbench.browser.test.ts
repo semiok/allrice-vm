@@ -4155,9 +4155,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let fixtureHostThread = directory.roots[0]!.threadId;
           const browserDirectory = (
             selected = fixtureHostThread,
+            retainedDraft?: string,
           ): AccountDirectory => {
             const sessions = directory.workspace.sessions
-              .filter((row) => !row.awaitingFirstPrompt || row.id === selected)
+              .filter(
+                (row) =>
+                  !row.awaitingFirstPrompt ||
+                  row.id === selected ||
+                  row.id === retainedDraft,
+              )
               .map((row) =>
                 row.id === unlistedThread
                   ? { ...row, title: unloadedTitle }
@@ -4199,6 +4205,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let fixtureMuxSignal: AbortSignal | undefined;
           let setSettingsAccess:
             ((allowed: boolean) => Promise<void>) | undefined;
+          let grantFixturePrompt:
+            ((sessionId: string) => Promise<void>) | undefined;
           const settingsAccessReady = Promise.withResolvers<void>();
           let recordBenchmarkReceipt:
             ((receipt: BrandMediaWorkspaceBootstrapResult) => void) | undefined;
@@ -4262,6 +4270,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 );
               }
               const { selection, operationId } = request;
+              const retainedDraft =
+                selectedScenario === 'automations-navigation'
+                  ? fixtureAnchor(this)
+                  : undefined;
               const existing =
                 operationId &&
                 directory.roots.find(
@@ -4284,7 +4296,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const receipt = {
                   threadId: target.threadId,
                   directory: {
-                    ...(reveal ? directory : browserDirectory(target.threadId)),
+                    ...(reveal
+                      ? directory
+                      : browserDirectory(target.threadId, retainedDraft)),
                     revision: directory.revision + 1,
                   },
                 };
@@ -4332,7 +4346,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const { threadId } = root;
               explicitCreates.push(root);
               if (request.draft) await beforeDraftPublication?.(threadId);
-              const snapshot = browserDirectory(threadId);
+              const snapshot = browserDirectory(threadId, retainedDraft);
               const receipt = {
                 threadId,
                 directory: {
@@ -4614,6 +4628,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                                 value: {
                                   type: 'upsert',
                                   grant: grant(allowed),
+                                },
+                              }),
+                            ),
+                          );
+                        grantFixturePrompt = (sessionId) =>
+                          Promise.resolve(
+                            send(
+                              JSON.stringify({
+                                ...frame,
+                                value: {
+                                  type: 'upsert',
+                                  grant: {
+                                    resource: {
+                                      kind: 'session',
+                                      id: sessionId,
+                                    },
+                                    actions: ['session/prompt'],
+                                  },
                                 },
                               }),
                             ),
@@ -5397,11 +5429,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             while (performance.now() < deadline) {
               if (await expandSidebar.isVisible())
                 await expandSidebar.click({ timeout: remaining() });
-              // ArrowRight leaves an already expanded group open.
-              if (!(await row.isVisible()))
-                await employeeHeader(name).press('ArrowRight', {
-                  timeout: remaining(),
-                });
+              if (!(await row.isVisible())) {
+                const group = employeeHeader(name);
+                if ((await group.getAttribute('aria-expanded')) === 'false')
+                  await group.click({ timeout: remaining() });
+              }
               const handle = await row.elementHandle({
                 timeout: remaining(),
               });
@@ -5702,13 +5734,40 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               // A newer automation click owns navigation even before the
               // native schedule slot registers or the create reply arrives.
+              const previousDrafts = explicitCreates.length;
+              await sidebar
+                .getByRole('button', { name: '和 产品策划 开新会话' })
+                .click();
+              await expect
+                .poll(() => explicitCreates.length)
+                .toBe(previousDrafts + 1);
+              const originalDraft = explicitCreates.at(-1)!;
+              await waitForFocusedRoot(originalDraft);
+              await grantFixturePrompt!(originalDraft.nativeSessionId);
+              expect(await sessionRow(originalDraft.threadId).count()).toBe(0);
               const selectUrl = origin + '/api/v1/d-entry/account/select';
               const createReceived = Promise.withResolvers<void>();
               const releaseCreate = Promise.withResolvers<void>();
+              const focusReceived = Promise.withResolvers<void>();
+              const releaseFocus = Promise.withResolvers<void>();
+              let restoringFocus = false;
               const isDraftCreate = (request: PlaywrightRequest) =>
                 request.url() === selectUrl &&
-                request.postDataJSON()?.draft === true;
+                request.postDataJSON()?.draft === true &&
+                typeof request.postDataJSON()?.operationId === 'string';
               const holdCreate = async (route: Route) => {
+                const selection = route.request().postDataJSON();
+                if (
+                  restoringFocus &&
+                  selection.selection?.threadId === originalDraft.threadId
+                ) {
+                  expect(selection.draft).toBe(true);
+                  const reply = await route.fetch();
+                  focusReceived.resolve();
+                  await releaseFocus.promise;
+                  await route.fulfill({ response: reply });
+                  return;
+                }
                 if (!isDraftCreate(route.request())) return route.fallback();
                 const reply = await route.fetch();
                 createReceived.resolve();
@@ -5718,8 +5777,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await page.route(selectUrl, holdCreate);
               try {
                 await hide();
+                const text = '切换期间保留的消息';
+                await editor(originalDraft).fill(text);
+                const readComposer = () =>
+                  composer(originalDraft).evaluate((input) => {
+                    const card = input.closest('[data-composer-card]');
+                    return {
+                      text: input.textContent,
+                      editable: (input as HTMLElement).isContentEditable,
+                      controls: [
+                        ...(card?.querySelectorAll('button[aria-label]') ?? []),
+                      ].map((button) => ({
+                        label: button.getAttribute('aria-label'),
+                        enabled: button.matches('button:enabled'),
+                      })),
+                    };
+                  });
+                const submit = /^(发送消息|排队发送|插话发送)$/;
+                const ready = {
+                  text,
+                  editable: true,
+                  controls: expect.arrayContaining([
+                    { label: expect.stringMatching(submit), enabled: true },
+                  ]),
+                };
+                await expect.poll(readComposer).toMatchObject(ready);
                 await sidebar
-                  .getByRole('button', { name: '和 产品策划 开新会话' })
+                  .getByRole('button', { name: '和 数据分析 开新会话' })
                   .click();
                 await waitForAccountFixture(
                   'Host received the pending native create',
@@ -5730,15 +5814,35 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   timeout: 7_000,
                 });
                 void cancelled.catch(() => {});
+                restoringFocus = true;
                 await automations.click();
                 await cancelled;
                 releaseCreate.resolve();
+                await waitForAccountFixture(
+                  'automation cancellation reconfirms the original Host root',
+                  focusReceived.promise,
+                );
+                expect(await composer(originalDraft).isVisible()).toBe(true);
+                const blocked = await readComposer();
+                expect(blocked).toMatchObject({ text, editable: false });
+                expect(
+                  blocked.controls.some(
+                    ({ label, enabled }) =>
+                      label && submit.test(label) && enabled,
+                  ),
+                ).toBe(false);
+                expect(await panel.isVisible()).toBe(false);
+                releaseFocus.resolve();
+                await waitForFocusedRoot(originalDraft);
+                await expect.poll(readComposer).toMatchObject(ready);
+                await clearGuideDraft(editor(originalDraft));
                 await show();
                 await panel.waitFor();
                 expect((await snapshot()).openings).toBe(4);
                 expect(await editor(explicitCreates.at(-1)!).count()).toBe(0);
               } finally {
                 releaseCreate.resolve();
+                releaseFocus.resolve();
                 await page.unroute(selectUrl, holdCreate);
               }
 
@@ -5767,11 +5871,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await waitForFocusedRoot(pendingB);
 
               const returnAddress = page.url();
-              const hidden = explicitCreates.at(-1)!;
               await sidebar
                 .getByRole('button', { name: '和 产品策划 开新会话' })
                 .click();
-              await waitForFocusedRoot(hidden);
+              await waitForFocusedRoot(originalDraft);
               unlistedThread = first.threadId;
               directory.revision++;
               await publishFixtureDirectory!(browserDirectory());
@@ -6036,8 +6139,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const catalogArrived = Promise.withResolvers<void>();
             const releaseCatalog = Promise.withResolvers<void>();
             let holdCatalog = true;
+            let catalogNavigation = 0;
             const changingCatalog = async (route: Route) => {
               if (!isSkillRead(route.request())) return route.fallback();
+              const navigation = catalogNavigation;
               const response = await route.fetch();
               if (!response.ok()) return route.fulfill({ response });
               const frame = await response.json();
@@ -6062,7 +6167,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
               await route.fulfill({ response, json: frame }).catch((error) => {
                 if (
-                  !held ||
+                  navigation === catalogNavigation ||
                   !String(error).includes('Route is already handled')
                 )
                   throw error;
@@ -6086,6 +6191,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'first native skill catalog',
                 catalogArrived.promise,
               );
+              catalogNavigation++;
               await clickSidebarSession(/数据分析.*个工作/, other.threadId);
               await waitForFocusedRoot(other);
             } finally {
@@ -6121,6 +6227,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .poll(() => field.innerText())
               .toMatch(/\/office.*\/alphaear-stock/s);
             skillRevision = 'fixture-alpha-v2';
+            catalogNavigation++;
             await page.reload({ waitUntil: 'domcontentloaded' });
             await waitForFocusedRoot(admitted);
             await expect
@@ -6144,6 +6251,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             expect(preSendRpc).not.toContain('session/prompt');
             expect(await sessionRow(admitted.threadId).count()).toBe(0);
+            catalogNavigation++;
             await page.unroute(draftRpcUrl, changingCatalog);
             const skillCatalog = page.waitForResponse((response) =>
               isSkillRead(response.request()),
@@ -10958,6 +11066,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     await expectQuietDetails();
                     await bTeam.focus();
+                    await expect.poll(teamFocused).toBe(true);
                     releaseRetry.resolve();
                     const reply = await request.response();
                     expect(reply?.ok()).toBe(true);
@@ -12832,7 +12941,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .waitFor();
 
               await alphaDetails
-                .getByRole('button', { name: '@ 带入', exact: true })
+                .getByRole('button', { name: '/ 带入', exact: true })
                 .click();
               await alphaDetails
                 .getByText('当前会话的员工尚未启用此技能，启用后可带入。', {
@@ -12851,7 +12960,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .poll(() => configure.getAttribute('aria-checked'))
                 .toBe('true');
               await alphaDetails
-                .getByRole('button', { name: '@ 带入', exact: true })
+                .getByRole('button', { name: '/ 带入', exact: true })
                 .click();
               await alphaDetails
                 .getByText('当前对话输入框已有内容或附件，请先清空后再带入。', {
@@ -12884,14 +12993,46 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await page.evaluate(() => window.__a6Observed!.clearDraft());
               await navigation.click();
               await alphaDetailButton.click();
+              const skillCatalogUrl = (url: URL) =>
+                url.pathname.endsWith('/vocational-skills');
+              const newerCatalog = async (route: Route) => {
+                if (route.request().method() !== 'GET') return route.fallback();
+                const response = await route.fetch();
+                const latest = await response.json();
+                for (const row of latest.official)
+                  if (row.name === 'alphaear-stock') row.version = '99.0.0';
+                await route.fulfill({ response, json: latest });
+              };
+              await page.route(skillCatalogUrl, newerCatalog);
+              try {
+                await alphaDetails
+                  .getByRole('button', { name: '/ 带入', exact: true })
+                  .click();
+                await alphaDetails
+                  .getByText('技能版本已变化，请核对详情后重新带入。', {
+                    exact: true,
+                  })
+                  .waitFor();
+              } finally {
+                await page.unroute(skillCatalogUrl, newerCatalog);
+              }
               await alphaDetails
-                .getByRole('button', { name: '@ 带入', exact: true })
+                .getByRole('button', { name: '关闭', exact: true })
+                .click();
+              await catalog
+                .getByRole('button', { name: '返回聊天', exact: true })
+                .click();
+              expect(await draft.textContent()).toBe('');
+              await navigation.click();
+              await alphaDetailButton.click();
+              await alphaDetails
+                .getByRole('button', { name: '/ 带入', exact: true })
                 .click();
               await alphaDetails.waitFor({ state: 'hidden' });
               await catalog.waitFor({ state: 'hidden' });
               await expect
                 .poll(async () => (await draft.innerText()).trim())
-                .toBe('@alphaear-stock');
+                .toBe('/alphaear-stock');
               expect(
                 calls.filter(({ method }) => method === 'session/prompt'),
               ).toHaveLength(beforeSkillExamplePrompts);
@@ -16737,7 +16878,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               name: /和 产品策划 开新会话/,
             });
             durations.push(
-              await timeIdleNewSessionClick(page, plus, prior.nativeSessionId),
+              await timeIdleNewSessionClick(page, plus, {
+                differentFrom: prior.nativeSessionId,
+                measureDistribution,
+              }),
             );
             const focused = await page.evaluate(
               () =>
@@ -16768,10 +16912,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             p50,
             p95,
           });
-          if (measureDistribution) {
-            expect(p50).toBeLessThan(200);
-            expect(p95).toBeLessThan(200);
-          }
+          expect(p50).toBeLessThan(200);
+          expect(p95).toBeLessThan(200);
+          expect(Math.max(...cleanRefocus)).toBeLessThan(200);
           phase = 'native-model-selection';
           await expandComposerSidebar();
           await page

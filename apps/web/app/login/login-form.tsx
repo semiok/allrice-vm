@@ -1,6 +1,8 @@
 'use client';
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { finishAccountDraftCleanup } from '../../../../packages/dsh-web-composition/src/employee-draft-cleanup';
+import { clearLoginDraftHandoffs } from '../../lib/d-entry/account-draft-handoff';
 import { broadcastAuthEpoch } from '../../lib/d-entry/auth-authority-broadcast';
 import { loginDestination } from '../../lib/portal/login-destination';
 import type { LoginFormElementWithFallback } from './login-fallback-script';
@@ -61,8 +63,16 @@ export function LoginForm(props: {
         }),
       });
       if (response.ok) {
-        const result = (await response.json()) as { homePath?: string };
-        broadcastAuthEpoch('login');
+        const result = (await response.json()) as {
+          homePath?: string;
+          revoked?: string;
+        };
+        const revokedLoginSessionId = result.revoked;
+        broadcastAuthEpoch('login', undefined, revokedLoginSessionId);
+        if (revokedLoginSessionId)
+          await finishAccountDraftCleanup(() =>
+            clearLoginDraftHandoffs(revokedLoginSessionId),
+          );
         window.location.assign(
           loginDestination(
             new URLSearchParams(window.location.search).get('next'),

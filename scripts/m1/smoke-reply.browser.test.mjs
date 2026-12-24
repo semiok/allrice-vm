@@ -151,6 +151,7 @@ suite(
         if (url.pathname !== '/') return response.writeHead(404).end();
         queries.push(Object.fromEntries(url.searchParams));
         const history = hasHistory && url.searchParams.size === 0;
+        const previous = conversation('<p>历史会话</p>');
         const employeePicker = `
           <div id="chat-sidebar">
             <section aria-label="其他员工">
@@ -164,19 +165,25 @@ suite(
           </div>
           <script>
             history.replaceState(null, '', '/?${new URLSearchParams(selection)}');
+            setTimeout(() => {
+              document.querySelector('#conversation-seat').innerHTML = ${JSON.stringify(previous)};
+            }, 150);
             document.querySelector('#plus').onclick = () => {
               const composer = document.querySelector('[data-conversation-content]');
               history.pushState(null, '', '/?${new URLSearchParams({ workspaceId: selection.workspaceId, employeeInstanceId: selection.employeeInstanceId, mode: 'draft' })}');
               composer.dataset.conversationSession = 'dsh-smoke-new-session';
+              composer.dataset.contentPhase = 'timeline';
               composer.innerHTML = ${JSON.stringify(nativeEditor)};
               composer.querySelector('[data-composer-input]').focus();
+              setTimeout(() => { composer.dataset.contentPhase = 'hero'; }, 50);
             };
           </script>`;
         response
           .writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
           .end(
-            conversation(history ? '<p>历史会话</p>' : nativeEditor) +
-              (history ? employeePicker : ''),
+            history
+              ? '<div id="conversation-seat"></div>' + employeePicker
+              : conversation(nativeEditor),
           );
       }).listen(0, '127.0.0.1');
       await once(server, 'listening');
@@ -204,6 +211,7 @@ suite(
         expect(await native.getAttribute('data-conversation-session')).toBe(
           'dsh-smoke-new-session',
         );
+        expect(await native.getAttribute('data-content-phase')).toBe('hero');
         expect(smokeThread(page)).toBeNull();
         expect(queries).toEqual([{}, selection, {}]);
       } finally {

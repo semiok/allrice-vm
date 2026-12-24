@@ -17,8 +17,13 @@ import {
   UuidSchema,
   type AccountStartupSelection,
 } from '@allrice/contracts';
+import { finishAccountDraftCleanup } from '../../../../../packages/dsh-web-composition/src/employee-draft-cleanup';
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
-import { clearAccountDraftHandoff } from '../../../lib/d-entry/account-draft-handoff';
+import {
+  clearAccountDraftHandoff,
+  clearLoginDraftHandoffs,
+  purgeAccountDraftHandoffs,
+} from '../../../lib/d-entry/account-draft-handoff';
 import {
   broadcastAuthEpoch,
   createAuthAuthoritySourceId,
@@ -30,12 +35,17 @@ import {
   waitForPrewarmPoll,
 } from '../../../lib/d-entry/entry-client';
 import type { AccountEntryView } from '../../../lib/d-entry/account-workbench-http';
+import { accountDeniedDraftScope } from '../../../lib/d-entry/account-workbench-wire';
 import {
   accountLongPollObservedThresholdMs,
   accountPrepareRequestTimeoutMs,
   readAccountReply,
+  readWorkspaceStartHandoff,
+  rememberWorkspaceStart,
   waitForAccountPreparation,
-  workspaceStartDisplayDelayMs,
+  workspaceStartDelay,
+  workspaceStartHandoffKey,
+  workspaceStartScope,
   type AccountPreparationPollSample,
 } from '../../../lib/d-entry/account-workbench-timing';
 import { EntryStatus } from './employee-entry-status';
@@ -127,6 +137,7 @@ export function EmployeeEntryTransition({ children }: { children: ReactNode }) {
 function useAccountEntryLifetime(
   urls: readonly string[] | undefined,
   clearLoginView?: () => void,
+  readLoginSessionId?: () => string | undefined,
 ) {
   const authority = useRef<AbortController | null>(null);
   const warmup = useRef<AbortController | null>(null);
@@ -148,10 +159,20 @@ function useAccountEntryLifetime(
     subscribeAuthEpoch({
       sourceId: entryAuthSourceId,
       signal: controller.signal,
-      onAuthEpochChanged() {
-        const cleared = clearAccountDraftHandoff();
+      onAuthEpochChanged({ revokedLoginSessionId }) {
+        const loginSessionId = readLoginSessionId?.();
+        if (
+          revokedLoginSessionId &&
+          loginSessionId &&
+          revokedLoginSessionId !== loginSessionId
+        )
+          return;
         hide();
-        void cleared.then(() => window.location.reload());
+        if (revokedLoginSessionId)
+          void finishAccountDraftCleanup(() =>
+            clearLoginDraftHandoffs(revokedLoginSessionId),
+          ).then(() => window.location.reload());
+        else window.location.reload();
       },
     });
     const restore = (event: PageTransitionEvent) => {
@@ -164,7 +185,7 @@ function useAccountEntryLifetime(
       window.removeEventListener('pageshow', restore);
       retire();
     };
-  }, [clearLoginView, stop]);
+  }, [clearLoginView, readLoginSessionId, stop]);
   const warm = useCallback(() => {
     if (!urls?.length || warmup.current) return;
     const controller = new AbortController();
@@ -226,9 +247,13 @@ function useEntryLogout(
           revoked = response.status === 204;
         }
         signal.throwIfAborted();
-        await clearAccountDraftHandoff();
+        await finishAccountDraftCleanup(() =>
+          sessionId
+            ? clearLoginDraftHandoffs(sessionId, revoked)
+            : purgeAccountDraftHandoffs(),
+        );
         signal.throwIfAborted();
-        if (revoked) broadcastAuthEpoch('logout', entryAuthSourceId);
+        if (revoked) broadcastAuthEpoch('logout', entryAuthSourceId, sessionId);
         window.location.replace(
           '/login?' + new URLSearchParams({ next: accountEntryPath }),
         );
@@ -253,18 +278,25 @@ export function EmployeeAccountEntry({
   >(initiallyFailed ? 'failed' : undefined);
   const [attempt, setAttempt] = useState(0);
   const [showPreparing, setShowPreparing] = useState(false);
+  const [startedAt, setStartedAt] = useState(Date.now);
   useEffect(() => {
     const timer = setTimeout(
       () => setShowPreparing(true),
-      workspaceStartDisplayDelayMs,
+      workspaceStartDelay(startedAt),
     );
     return () => clearTimeout(timer);
-  }, [attempt]);
+  }, [startedAt]);
   const clear = useCallback(() => {
     setView(undefined);
     setFailure(undefined);
   }, []);
-  const { authority } = useAccountEntryLifetime(undefined, clear);
+  const session = useRef<string | undefined>(undefined);
+  const readLoginSessionId = useCallback(() => session.current, []);
+  const { authority } = useAccountEntryLifetime(
+    undefined,
+    clear,
+    readLoginSessionId,
+  );
   const logout = useEntryLogout(authority);
 
   function retryFromEntry() {
@@ -274,6 +306,7 @@ export function EmployeeAccountEntry({
     window.history.replaceState(window.history.state, '', accountEntryPath);
     clear();
     setShowPreparing(false);
+    setStartedAt(Date.now());
     setAttempt((current) => current + 1);
   }
 
@@ -302,7 +335,11 @@ export function EmployeeAccountEntry({
       );
       signal.throwIfAborted();
       if (response.status === 401) {
-        await clearAccountDraftHandoff();
+        await finishAccountDraftCleanup(() =>
+          session.current
+            ? clearLoginDraftHandoffs(session.current)
+            : purgeAccountDraftHandoffs(),
+        );
       } else if (response.status === 403 || response.status === 404) {
         const workspaceId = UuidSchema.safeParse(query.get('workspaceId'));
         const employeeId = UuidSchema.safeParse(
@@ -310,11 +347,16 @@ export function EmployeeAccountEntry({
         );
         const threadId = UuidSchema.safeParse(query.get('threadId'));
         if (workspaceId.success)
-          await clearAccountDraftHandoff({
-            workspaceId: workspaceId.data,
-            employeeInstanceId: employeeId.data,
-            threadId: threadId.data,
-          });
+          await finishAccountDraftCleanup(
+            () =>
+              clearAccountDraftHandoff({
+                workspaceId: workspaceId.data,
+                employeeInstanceId: employeeId.data,
+                threadId: threadId.data,
+                loginSessionId: session.current,
+              }),
+            { keepEntry: true },
+          );
       }
       signal.throwIfAborted();
       if (response.status === 401) {
@@ -335,6 +377,8 @@ export function EmployeeAccountEntry({
         if (!response.ok) throw Error('Account entry unavailable');
         const current = (await response.json()) as AccountEntryView;
         signal.throwIfAborted();
+        session.current =
+          'sessionId' in current ? current.sessionId : undefined;
         if (current.kind === 'opening' && current.replace)
           window.history.replaceState(
             window.history.state,
@@ -380,6 +424,7 @@ export function EmployeeAccountEntry({
             startupAssets={view.startupAssets}
             entryAttempt={attempt}
             showPreparing={showPreparing}
+            startedAt={startedAt}
             onRetry={retryFromEntry}
           />
         ) : view?.kind === 'initial-setup' ? (
@@ -406,6 +451,7 @@ export function EmployeeAccountOpening({
   startupAssets,
   entryAttempt = 0,
   showPreparing,
+  startedAt,
   onRetry,
 }: {
   href: string;
@@ -415,22 +461,35 @@ export function EmployeeAccountOpening({
   startupAssets?: readonly string[];
   entryAttempt?: number;
   showPreparing?: boolean;
+  startedAt?: number;
   onRetry?(): void;
 }) {
   const [failed, setFailed] = useState(false);
   const [showStarting, setShowStarting] = useState(false);
   const newSession = 'mode' in selection;
+  const scope = workspaceStartScope(sessionId, selection);
+  const [localStart] = useState(Date.now);
+  const workspaceStartedAt =
+    (newSession &&
+      readWorkspaceStartHandoff(scope, workspaceStartHandoffKey)) ||
+    startedAt ||
+    localStart;
   useEffect(() => {
-    if (!newSession || failed || showPreparing !== undefined) return;
+    if (!newSession || failed || showPreparing) return;
     const timer = setTimeout(
       () => setShowStarting(true),
-      workspaceStartDisplayDelayMs,
+      workspaceStartDelay(workspaceStartedAt),
     );
     return () => clearTimeout(timer);
-  }, [newSession, failed, showPreparing]);
+  }, [newSession, failed, showPreparing, workspaceStartedAt]);
   const [retries, setRetries] = useState(0);
   const attempt = entryAttempt + retries;
-  const { authority, warm, stop } = useAccountEntryLifetime(startupAssets);
+  const readLoginSessionId = useCallback(() => sessionId, [sessionId]);
+  const { authority, warm, stop } = useAccountEntryLifetime(
+    startupAssets,
+    undefined,
+    readLoginSessionId,
+  );
   const logout = useEntryLogout(authority, sessionId);
   useEffect(() => {
     const lifetime = authority.current;
@@ -483,8 +542,13 @@ export function EmployeeAccountOpening({
           );
         controller.abort();
         stop();
-        await clearAccountDraftHandoff(
-          response.status === 401 ? undefined : selection,
+        await finishAccountDraftCleanup(() =>
+          response.status === 401
+            ? clearLoginDraftHandoffs(sessionId)
+            : clearAccountDraftHandoff({
+                ...accountDeniedDraftScope(response, selection),
+                loginSessionId: sessionId,
+              }),
         );
         login.throwIfAborted();
         window.location.replace(
@@ -546,6 +610,7 @@ export function EmployeeAccountOpening({
         history.state?.allriceOpenedDraft
       )
         rememberAccountDraftHistory(href, sessionId);
+      if (newSession) rememberWorkspaceStart(scope, workspaceStartedAt);
       window.location.replace(href);
     }
     void open().catch(() => {
@@ -558,16 +623,19 @@ export function EmployeeAccountOpening({
     attempt,
     authority,
     href,
+    newSession,
+    scope,
     selection,
     organizationId,
     retries,
     sessionId,
     warm,
     stop,
+    workspaceStartedAt,
   ]);
   return (
     <>
-      {(failed || !newSession || (showPreparing ?? showStarting)) && (
+      {(failed || !newSession || showPreparing || showStarting) && (
         <EntryStatus
           status={
             failed ? 'failed' : newSession ? 'account-preparing' : 'opening'
@@ -616,7 +684,12 @@ export function EmployeeAccountInitialSetup({
   const [status, setStatus] = useState<
     'account-preparing' | 'first-employee-creating' | 'first-employee-failed'
   >('account-preparing');
-  const { authority, warm, stop } = useAccountEntryLifetime(startupAssets);
+  const readLoginSessionId = useCallback(() => sessionId, [sessionId]);
+  const { authority, warm, stop } = useAccountEntryLifetime(
+    startupAssets,
+    undefined,
+    readLoginSessionId,
+  );
   const logout = useEntryLogout(authority, sessionId);
 
   useEffect(() => {
@@ -673,8 +746,13 @@ export function EmployeeAccountInitialSetup({
       if ([401, 403, 404].includes(response.status)) {
         controller.abort();
         stop();
-        await clearAccountDraftHandoff(
-          response.status === 401 ? undefined : { workspaceId },
+        await finishAccountDraftCleanup(() =>
+          response.status === 401
+            ? clearLoginDraftHandoffs(sessionId)
+            : clearAccountDraftHandoff({
+                workspaceId,
+                loginSessionId: sessionId,
+              }),
         );
         login.throwIfAborted();
         window.location.replace(
@@ -800,6 +878,10 @@ export function EmployeeAccountInitialSetup({
             ),
           }),
         });
+        rememberWorkspaceStart(
+          workspaceStartScope(sessionId, next.selection),
+          performance.timeOrigin + effectStartedAt,
+        );
         window.location.replace('/?' + new URLSearchParams(next.selection));
       } else throw Error('Account setup incomplete');
     }

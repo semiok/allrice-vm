@@ -397,7 +397,6 @@ describe('ChatFlow 4.2 default entry routing', () => {
         currentLogin,
         employee,
         expect.any(AbortSignal),
-        { includeUnavailable: true },
       );
       expect(entry.prime).not.toHaveBeenCalled();
     },
@@ -541,7 +540,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     },
   );
 
-  it('settles the missing history entry without creating a native conversation', async () => {
+  it('reauthorizes the employee before falling back from an unavailable saved thread', async () => {
     entry.context.mockResolvedValue(currentLogin);
     entry.findThread.mockResolvedValue(null);
     const openProof = entryProof(
@@ -552,9 +551,19 @@ describe('ChatFlow 4.2 default entry routing', () => {
       openError: 'missing',
       openProof,
     });
-    expect(page.props).toEqual({ status: 'denied' });
+    const { workspaceId, employeeInstanceId } = savedSelection;
+    const draft = { mode: 'draft', workspaceId, employeeInstanceId };
+    expect(page.props).toMatchObject({ selection: draft, replace: true });
+    expect(entry.assertSelection).toHaveBeenCalledExactlyOnceWith(
+      currentLogin,
+      draft,
+    );
     expect(entry.find).not.toHaveBeenCalled();
-    expect(entry.prime).not.toHaveBeenCalled();
+    expect(entry.prime).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ context: { ...currentLogin, workspaceId } }),
+      'prepare',
+      { selection: draft },
+    );
     const forged = await openEntry({
       ...savedSelection,
       openError: 'missing',

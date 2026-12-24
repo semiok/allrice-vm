@@ -209,7 +209,6 @@ export async function createDEntryFirstEmployee(
 }
 
 type ExistingAccountThreadOptions = {
-  includeUnavailable?: boolean;
   excludeThreadId?: string;
 };
 
@@ -222,14 +221,14 @@ function readExistingAccountThread(
   operationId?: string,
   brandMedia = false,
   draftLoginId?: string,
-  { includeUnavailable, excludeThreadId }: ExistingAccountThreadOptions = {},
+  { excludeThreadId }: ExistingAccountThreadOptions = {},
 ) {
   // A fixed operation can be retried only within its original creation scope.
   return tx<{ id: string; draft: boolean; owns_draft: boolean }[]>`
     select s.id, ${operationId ? accountDraftThreadBirth(tx) : tx`false`} as draft,
       ${draftLoginId ? accountDraftThreadBirth(tx, draftLoginId) : tx`false`} as owns_draft
     from allrice_chat_sessions s
-    ${operationId || includeUnavailable ? tx`` : tx`left join person_virtual_machines v on v.person_id=s.owner_id and v.organization_id=s.organization_id`}
+    ${operationId ? tx`` : tx`left join person_virtual_machines v on v.person_id=s.owner_id and v.organization_id=s.organization_id`}
     where s.organization_id=${identity.organizationId}
       and s.workspace_id=${identity.workspaceId} and s.owner_id=${identity.personId}
       and s.employee_instance_id=${identity.employeeInstanceId} and s.execution_generation='4.0'
@@ -241,15 +240,11 @@ function readExistingAccountThread(
           : tx`and ${accountDelegationPublished(tx)}
             and not ${accountThreadAwaitingFirstPrompt(tx)}
             ${excludeThreadId ? tx`and s.id<>${excludeThreadId}` : tx``}
-            ${
-              includeUnavailable
-                ? tx``
-                : tx`and (
+            and (
               v.vm_id is null
               or ${accountThreadRootOnDisk(tx)}
               or (${explicitAccountThreadBirth(tx)} and not ${accountThreadRootRecorded(tx)})
             )`
-            }`
       }
     order by s.pinned_at desc nulls last,s.updated_at desc,s.id desc limit 1`;
 }
