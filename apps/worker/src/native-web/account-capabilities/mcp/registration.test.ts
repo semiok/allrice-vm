@@ -186,7 +186,7 @@ it('mounts the production native registration and carries committed parallel cal
       });
       agent.session.append(
         'assistant/message',
-        { turn: 1, step, message },
+        { turn: 1, step, message, stream: [] },
         { surfaceOp: 'append' },
       );
       const execution = await ctx.tools.execute({
@@ -251,6 +251,26 @@ it('mounts the production native registration and carries committed parallel cal
     expect(policy.definition(agent, tool)).toBeUndefined();
     const clipped = await mcp.prepareModel(outbound, signal);
     expect(clipped?.project(outbound).messages).toEqual([]);
+    const withOldUpdate = {
+      ...outbound,
+      toolHistory: {
+        tools: [],
+        updates: [
+          {
+            messageId: message.id,
+            additions: [
+              {
+                name: tool,
+                description: 'Managed mailbox',
+                parameters: {},
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const trimmed = await mcp.prepareModel(withOldUpdate, signal);
+    expect(trimmed?.project(withOldUpdate).toolHistory).toBeUndefined();
   } finally {
     active.abort();
     await ctx.fiber.dispose();

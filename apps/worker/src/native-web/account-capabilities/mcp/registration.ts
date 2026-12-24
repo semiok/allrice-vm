@@ -485,53 +485,93 @@ export function registerAccountMcp(input: {
       const session = id && ctx.sessions.get(id as SessionId);
       if (!session) return;
       const history = scanMcpHistory(session.snapshotEvents(), z);
-      const hasTools = requestOptions.tools?.some((schema) =>
-        isAccountMcpTool(schema.name),
-      );
+      const declared =
+        requestOptions.tools?.filter(({ name }) => isAccountMcpTool(name)) ??
+        [];
+      const historical = (request: GenerateOptions) => [
+        ...(request.toolHistory?.tools ?? []),
+        ...(request.toolHistory?.updates.flatMap(
+          ({ additions }) => additions,
+        ) ?? []),
+      ];
       if (
-        !hasTools &&
+        !declared.length &&
         !history.relevant &&
-        !requestOptions.toolHistory?.tools.some((schema) =>
-          isAccountMcpTool(schema.name),
-        )
+        !historical(requestOptions).some(({ name }) => isAccountMcpTool(name))
       )
         return;
+
       const current = await catalog(session.id, signal);
       const allowed = new Set(current.services.map(accountMcpPinKey));
       const agent = ctx.agents.get(session.id);
       const projected = history.project(requestOptions, allowed);
       if (agent && requestOptions.signal && projected.pins.length)
         protectedSteps.set(requestOptions.signal, agent);
+
+      function toolCurrent(name: string, grants: typeof current.services) {
+        if (!isAccountMcpTool(name)) return true;
+        const mounted = agent && mountedFor(agent, name);
+        if (!mounted) return false;
+        const mount = mounted.mount;
+        const grant = grants.find(
+          (pin) => accountMcpPinKey(pin) === accountMcpPinKey(mount.pin),
+        );
+        return (
+          grant !== undefined && isDeepStrictEqual(mount.tools, grant.tools)
+        );
+      }
+
+      if (declared.some(({ name }) => !toolCurrent(name, current.services)))
+        throw unavailable();
       const required = new Set(projected.pins.map(accountMcpPinKey));
-      if (hasTools)
-        for (const { name } of requestOptions.tools ?? []) {
-          if (!isAccountMcpTool(name)) continue;
-          const mounted = agent && mountedFor(agent, name);
-          if (!mounted || !allowed.has(accountMcpPinKey(mounted.mount.pin)))
-            throw unavailable();
-          required.add(accountMcpPinKey(mounted.mount.pin));
-        }
+      const survivingHistory = historical(requestOptions).filter(({ name }) =>
+        isAccountMcpTool(name),
+      );
+
       return {
         project(outgoing: GenerateOptions) {
           const { request } = history.project(outgoing, allowed);
           if (
-            !request.toolHistory?.tools.some(
-              ({ name }) =>
-                isAccountMcpTool(name) && !(agent && mountedFor(agent, name)),
+            !historical(request).some(
+              ({ name }) => !toolCurrent(name, current.services),
             )
           )
             return request;
-          const fresh = { ...request };
+
+          // The provider can receive a complete current schema set when the
+          // native incremental declaration log contains a revoked tool.
+          const updates = new Set(
+            request.toolHistory?.updates.map(({ messageId }) => messageId),
+          );
+          const fresh = {
+            ...request,
+            messages: request.messages.filter(
+              (message) => !message.id || !updates.has(message.id),
+            ),
+          };
           delete fresh.toolHistory;
           return fresh;
         },
         async assertCurrent(active: AbortSignal) {
-          if (!required.size) return;
+          if (
+            !required.size &&
+            !declared.length &&
+            !survivingHistory.some(({ name }) =>
+              toolCurrent(name, current.services),
+            )
+          )
+            return;
           const fresh = await catalog(session.id, active);
           const keys = new Set(fresh.services.map(accountMcpPinKey));
           if (
             !isDeepStrictEqual(fresh.task, current.task) ||
-            [...required].some((key) => !keys.has(key))
+            [...required].some((key) => !keys.has(key)) ||
+            declared.some(({ name }) => !toolCurrent(name, fresh.services)) ||
+            survivingHistory.some(
+              ({ name }) =>
+                toolCurrent(name, current.services) &&
+                !toolCurrent(name, fresh.services),
+            )
           )
             throw unavailable();
         },
