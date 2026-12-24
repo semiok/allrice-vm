@@ -1072,7 +1072,7 @@ suite('A6 account workbench with the stock DSH AppFrame', () => {
             '这条首问',
           );
           await editor(b.nativeSessionId).fill('员工 B 原有的草稿');
-          await newConversation.click();
+          await clickSidebarNewSession(newConversation);
           await page.waitForFunction(
             (id) => window.__a6Observed!.inspect().account === id,
             blank,

@@ -1255,7 +1255,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           ['小红妹', 'coral'],
           ['小蓝哥', 'blue'],
         ] as const;
-        for (const [employeeName, color] of choices) {
+        for (const [index, [employeeName, color]] of choices.entries()) {
           await sidebar
             .getByRole('button', {
               name: '和 ' + employeeName + ' 开新会话',
