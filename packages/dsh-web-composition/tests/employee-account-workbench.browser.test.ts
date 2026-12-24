@@ -3469,16 +3469,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'content-type': 'application/json',
               },
               signal: active,
-            })
-              .catch((error: unknown) => {
-                if (method === 'settings/describe' && error instanceof Error)
-                  guestSettingsFaults.push({
-                    message:
-                      error.message.split('\n', 1)[0]?.slice(0, 160) ??
-                      error.name,
-                  });
-                throw error;
-              });
+            }).catch((error: unknown) => {
+              if (method === 'settings/describe' && error instanceof Error)
+                guestSettingsFaults.push({
+                  message:
+                    error.message.split('\n', 1)[0]?.slice(0, 160) ??
+                    error.name,
+                });
+              throw error;
+            });
             guestStatuses.push({ method, status: result.status });
             expect(result.status).toBe(200);
             const response = await result.json();
