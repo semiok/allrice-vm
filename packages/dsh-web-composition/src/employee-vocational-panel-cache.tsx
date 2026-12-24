@@ -130,6 +130,7 @@ type PanelRead = PanelReadAddress & {
   result: Promise<unknown>;
   discard: boolean;
   crossEmployee: boolean;
+  concurrentMcpRoster?: ReadonlySet<string>;
 };
 
 type PanelReadOptions<T> = {
@@ -466,7 +467,7 @@ export class VocationalPanelCache {
         entry.resource === resource &&
         key !== except
       )
-        this.#evictEntry(key, entry, true);
+        this.#evictEntry(key, entry);
     }
   }
 
@@ -474,6 +475,7 @@ export class VocationalPanelCache {
     scope: VocationalSkillScope,
     variant: string,
     roster: readonly string[],
+    producer?: PanelRead,
   ) {
     const workspace = workspaceKey(scope);
     const eligible = new Set(roster);
@@ -488,6 +490,20 @@ export class VocationalPanelCache {
         break;
       }
     }
+    // Two producers can reach the server on opposite sides of a roster change.
+    // A conflicting expansion requires a fresh GET before exposing those rows.
+    const concurrent = producer?.concurrentMcpRoster;
+    if (concurrent && roster.some((employee) => !concurrent.has(employee)))
+      return false;
+    for (const request of this.#requests) {
+      if (
+        request.workspace === workspace &&
+        request.resource === 'mcp-employees' &&
+        request !== producer
+      )
+        request.concurrentMcpRoster = eligible;
+    }
+    return true;
   }
 
   replace<T>(
@@ -817,9 +833,8 @@ export class VocationalPanelCache {
     if (view) view.revision++;
   }
 
-  #evictEntry(key: string, entry: PanelReadAddress, preserveUpdate = false) {
+  #evictEntry(key: string, entry: PanelReadAddress) {
     const removed = this.#entries.delete(key);
-    if (!preserveUpdate) this.#updates.delete(key);
     if (isWorkspaceRead(entry.resource)) {
       if (removed) this.#publishWorkspaceChange();
       return;
@@ -903,8 +918,8 @@ export class VocationalPanelCache {
     resources: readonly VocationalPanelRead[],
     refreshIndustry: boolean,
   ) {
-    if (!resources.length || resources.includes('mcp-employees'))
-      this.#updates.clear();
+    // Projection resets still fence outstanding PUTs. Their own bounded
+    // request lifetime ends the reservation, even after an authority reset.
     if (!resources.length) {
       this.#resetEpoch += 1;
     } else {
@@ -1135,6 +1150,7 @@ export class VocationalPanelCache {
       controller.signal,
       AbortSignal.timeout(8_000),
     ]);
+    let retryMcpRoster = false;
     try {
       deadline.throwIfAborted();
       const received = await waitForRead(read(deadline), deadline);
@@ -1154,9 +1170,18 @@ export class VocationalPanelCache {
         if (
           resource === 'mcp-employees' &&
           projection &&
-          options?.variant !== undefined
-        )
-          this.#reconcileMcpRoster(scope, options.variant, projection.roster);
+          options?.variant !== undefined &&
+          !this.#reconcileMcpRoster(
+            scope,
+            options.variant,
+            projection.roster,
+            request,
+          )
+        ) {
+          retryMcpRoster = true;
+          request.discard = true;
+          throw new DOMException('Employee roster changed', 'AbortError');
+        }
         this.#entries.delete(key);
         this.#entries.set(key, {
           scope: request.scope,
@@ -1230,6 +1255,7 @@ export class VocationalPanelCache {
       throw error;
     } finally {
       this.#requests.delete(request);
+      if (retryMcpRoster) this.#publishWorkspaceChange();
     }
   }
 }

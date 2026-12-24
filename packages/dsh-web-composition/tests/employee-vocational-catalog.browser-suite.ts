@@ -559,12 +559,46 @@ export function registerVocationalCatalogTests() {
                   },
                 ],
               };
-              const directory = {
+              let directory = {
                 workspace,
                 roots: [{ target, signal: lifetime.signal }],
               } as NonNullable<
                 ReturnType<Window['__a6Admission']['getDirectory']>
               >;
+              window.addEventListener(
+                'fixture-vocational-directory-update',
+                (event) => {
+                  const change = (
+                    event as CustomEvent<{
+                      writable?: boolean;
+                      extraThread?: boolean;
+                    }>
+                  ).detail;
+                  const workspace = directory.workspace!;
+                  const extraId = 'd3020000-0000-4000-8000-000000000010';
+                  const sessions =
+                    change.extraThread === true
+                      ? [
+                          ...workspace.sessions,
+                          {
+                            ...workspace.sessions[0]!,
+                            id: extraId,
+                            title: '留档会话',
+                          },
+                        ]
+                      : change.extraThread === false
+                        ? workspace.sessions.filter(({ id }) => id !== extraId)
+                        : workspace.sessions;
+                  directory = {
+                    ...directory,
+                    workspace: {
+                      ...workspace,
+                      sessions,
+                      writable: change.writable ?? workspace.writable,
+                    },
+                  };
+                },
+              );
               window.__a6Admission = {
                 principal: {
                   organizationId: target.organizationId,
@@ -582,11 +616,20 @@ export function registerVocationalCatalogTests() {
                     'fixture-renew-vocational-authority',
                     listener,
                   );
-                  return () =>
+                  window.addEventListener(
+                    'fixture-vocational-directory-update',
+                    listener,
+                  );
+                  return () => {
                     window.removeEventListener(
                       'fixture-renew-vocational-authority',
                       listener,
                     );
+                    window.removeEventListener(
+                      'fixture-vocational-directory-update',
+                      listener,
+                    );
+                  };
                 },
                 queryReadAuthority: () => readAuthority.signal,
                 brandMediaReadAuthority: () => readAuthority.signal,

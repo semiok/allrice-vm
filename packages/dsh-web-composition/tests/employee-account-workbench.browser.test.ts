@@ -96,6 +96,7 @@ import {
   type DEntryAccountPublicationSource,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
+import * as mcpDatabase from '../../database/src/mcp-services/common';
 import * as modelGateway from '../../model-gateway/src/index';
 import { preparePersonNativeWebRoster } from '../../database/src/employees/native-web-roster';
 import { publishBrandMediaReference } from '../../../apps/worker/test/account-brand-media-reference.fixture';
@@ -106,6 +107,8 @@ import {
 import { createEmployeePanelsHandlers } from '../../../apps/web/lib/d-entry/employee-panels-http';
 import { employeePanelsDependencies } from '../../../apps/web/lib/d-entry/employee-panels-context';
 import { readVocationalSkills } from '../../../apps/web/lib/d-entry/employee-panels-skill-writes';
+import { getMcpServices } from '../../../apps/web/lib/d-entry/mcp-services-http';
+import { McpServiceDirectoryResponseSchema } from '@allrice/contracts/mcp-services';
 import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 import { createProductionFileMentionContext } from '../../../apps/worker/src/person-vm/production-file-mentions';
 import type {
@@ -2756,6 +2759,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         let worker:
           ReturnType<typeof createDEntryAccountWorkbenchHandlers> | undefined;
         let databaseMock: { mockRestore(): void } | undefined;
+        let mcpDatabaseMock: { mockRestore(): void } | undefined;
         let storageMock: { mockRestore(): void } | undefined;
         let brandAi:
           Awaited<ReturnType<typeof openBrandMediaAiBrowserRunner>> | undefined;
@@ -2856,6 +2860,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     } finally {
                       vi.unstubAllEnvs();
                       storageMock?.mockRestore();
+                      mcpDatabaseMock?.mockRestore();
                       databaseMock?.mockRestore();
                     }
                   }
@@ -3056,6 +3061,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             randomUUID() + randomUUID(),
           );
           databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+          mcpDatabaseMock = vi
+            .spyOn(mcpDatabase, 'mcpDatabase')
+            .mockReturnValue(db);
           const {
             configuration: { connectionId },
           } = await readPlatformModelSettings(db);
@@ -5263,6 +5271,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 return forward(
                   await page.request.get(host.origin + url.pathname),
                 );
+              if (
+                url.pathname === '/api/v1/me/mcp-services' &&
+                request.method === 'GET'
+              ) {
+                const headers = new Headers();
+                for (
+                  let index = 0;
+                  index < request.rawHeaders.length;
+                  index += 2
+                )
+                  headers.append(
+                    request.rawHeaders[index]!,
+                    request.rawHeaders[index + 1]!,
+                  );
+                const reply = await accountCookie.run(session, () =>
+                  getMcpServices(
+                    new Request(url, { headers, signal: disconnected.signal }),
+                  ),
+                );
+                for (const [key, value] of reply.headers)
+                  response.setHeader(key, value);
+                return send(
+                  Buffer.from(await reply.arrayBuffer()),
+                  'application/json',
+                  reply.status,
+                );
+              }
               if (url.pathname === '/api/v1/me/native-task-queue') {
                 if (
                   request.headers['x-allrice-expected-viewer-id'] !==
@@ -10671,6 +10706,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             const closeSubagentDialog = (dialog: Locator) =>
               dialog.getByRole('button', { name: '关闭', exact: true }).click();
+            const mcpDirectory = page.waitForResponse(
+              (reply) =>
+                new URL(reply.url()).pathname === '/api/v1/me/mcp-services',
+            );
             for (const theme of ['light', 'dark'] as const) {
               if (!subagentArtifacts) break;
               await page.setViewportSize({ width: 1440, height: 900 });
@@ -10720,6 +10759,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             await page.emulateMedia({ colorScheme: null });
             await employeeTab.click();
+            const mcpReply = await mcpDirectory;
+            expect(mcpReply.status(), await mcpReply.text()).toBe(200);
+            expect(
+              McpServiceDirectoryResponseSchema.parse(
+                await mcpReply.json(),
+              ).services.map(({ appKey }) => appKey),
+            ).toEqual(['notion', 'github', 'linear', 'gmail']);
             const currentSwitch = subagentSwitch('产品策划');
             await currentSwitch.waitFor();
             const [currentRow, peerRow] = await employeeChoiceTab('产品策划')

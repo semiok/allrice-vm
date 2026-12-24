@@ -61,7 +61,7 @@ export function McpServiceDialog({
       busy={mcp.pending !== undefined}
       loadingEmployees={!matrix && !failed}
       retryEmployees={failed ? () => mcp.refreshEmployees(service) : undefined}
-      notice={mcp.notice}
+      notice={mcp.notice ?? (mcp.directoryError ? mcp.unavailable : undefined)}
       onRefresh={mcp.refresh}
       onClose={mcp.closeDetails}
       returnFocus={mcp.returnFocus}

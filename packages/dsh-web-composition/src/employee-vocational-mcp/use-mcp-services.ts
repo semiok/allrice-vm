@@ -160,19 +160,9 @@ export function useVocationalMcpServices({
 
   const removeUnconfiguredService = useCallback(
     (appKey: McpServiceAppKey) => {
-      const before = cache.get<McpServiceDirectoryResponse>(
-        scope,
-        directoryResource,
-      );
-      if (before?.services.some((service) => service.appKey === appKey)) {
-        cache.replace(scope, directoryResource, before, {
-          services: before.services.filter(
-            (service) => service.appKey !== appKey,
-          ),
-        });
-      } else if (!before) {
-        cache.evict(scope, directoryResource);
-      }
+      // A provider denial may come from either side of a reauthorization.
+      // The directory will confirm whether this service is currently available.
+      cache.evict(scope, directoryResource);
       cache.evict(scope, employeeResource, appKey);
       if (!lifetime().aborted) clearMatrixError(appKey);
     },
@@ -201,10 +191,10 @@ export function useVocationalMcpServices({
   const readEmployees = useCallback(
     async (service: McpService, refresh = false) => {
       const signal = lifetime();
-      if (signal.aborted || service.status !== 'active') return;
+      if (signal.aborted || service.status !== 'active') return false;
       const key = service.appKey;
       try {
-        await cache.load(
+        const matrix = await cache.load(
           scope,
           employeeResource,
           signal,
@@ -227,7 +217,9 @@ export function useVocationalMcpServices({
             },
           },
         );
-        if (!signal.aborted) clearMatrixError(key);
+        if (signal.aborted) return false;
+        clearMatrixError(key);
+        return matrix.status === 'active';
       } catch (error) {
         if (
           signal.aborted ||
@@ -235,8 +227,11 @@ export function useVocationalMcpServices({
           (error instanceof McpServiceRequestError &&
             error.code === 'MCP_PROVIDER_NOT_CONFIGURED')
         )
-          return;
-        setMatrixErrors((previous) => new Set(previous).add(key));
+          return false;
+        setMatrixErrors((previous) =>
+          previous.has(key) ? previous : new Set(previous).add(key),
+        );
+        return false;
       }
     },
     [
@@ -327,21 +322,19 @@ export function useVocationalMcpServices({
     try {
       return await work(signal);
     } catch (error) {
-      if (!signal.aborted) {
-        fail(error);
-        if (error instanceof McpServiceRequestError && error.status === 409) {
-          setNotice('连接状态已变化，请核对当前状态后再操作。');
-          void readDirectory(true);
-        } else if (
-          error instanceof McpServiceRequestError &&
-          error.code === 'MCP_PROVIDER_NOT_CONFIGURED'
-        ) {
+      let message = failure;
+      if (error instanceof McpServiceRequestError && !workspaceSignal.aborted) {
+        if (error.code === 'MCP_PROVIDER_NOT_CONFIGURED') {
           removeUnconfiguredService(service.appKey);
-          setNotice('此服务的授权配置已变化。');
+          message = '此服务的授权配置已变化。';
+        } else if (error.status === 409) {
+          cache.evict(scope, directoryResource);
+          message = '连接状态已变化，请核对当前状态后再操作。';
         } else {
-          setNotice(failure);
+          fail(error);
         }
       }
+      if (!signal.aborted) setNotice(message);
       return false;
     } finally {
       acting.current = false;
@@ -385,38 +378,18 @@ export function useVocationalMcpServices({
         workspaceSignal.throwIfAborted();
         const projection = projectEmployees(receipt);
         const applied = settle(projection.value, projection.roster);
-        if (applied) {
-          if (!signal.aborted) clearMatrixError(key);
-          observeMatrix(receipt);
-        }
+        if (applied && !signal.aborted) clearMatrixError(key);
+        observeMatrix(receipt);
         return applied && receipt.status === 'active';
       } catch (error) {
-        if (workspaceSignal.aborted) {
-          settle();
-        } else if (
+        settle();
+        if (
+          !workspaceSignal.aborted &&
           error instanceof McpServiceRequestError &&
           error.code === 'MCP_EMPLOYEE_NOT_FOUND'
         ) {
-          settle();
           cache.evictWorkspaceResource(scope, employeeResource);
           if (!signal.aborted) setMatrixErrors(new Set());
-        } else {
-          if (
-            error instanceof McpServiceRequestError &&
-            [401, 403].includes(error.status)
-          ) {
-            settle();
-            if (signal.aborted) {
-              if (error.code === 'MCP_PROVIDER_NOT_CONFIGURED')
-                removeUnconfiguredService(key);
-              else fail(error);
-            }
-          } else if (signal.aborted) {
-            settle();
-          } else {
-            settle(before);
-            void readEmployees(service, true);
-          }
         }
         throw error;
       }
@@ -517,8 +490,18 @@ export function useVocationalMcpServices({
     matrixFailed: (service: McpService) => matrixErrors.has(service.appKey),
     refresh: scope.loginSessionId
       ? () => {
-          void readDirectory(true).then((current) => {
-            if (current) setNotice(undefined);
+          void readDirectory(true).then(async (current) => {
+            if (!current) return;
+            const services = current.services.filter(
+              (service) =>
+                service.status === 'active' &&
+                (employeeTab || service.appKey === selection?.appKey),
+            );
+            const results = await Promise.all(
+              services.map((service) => readEmployees(service, true)),
+            );
+            if (!lifetime().aborted && results.every(Boolean))
+              setNotice(undefined);
           });
         }
       : undefined,

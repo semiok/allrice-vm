@@ -247,6 +247,76 @@ it('retires a reduced MCP roster while keeping a sibling write fenced', async ()
   expect(revalidate).toHaveBeenCalledOnce();
 });
 
+it('fences a PUT across a same-workspace directory reset until its outcome can be read', async () => {
+  const cache = new VocationalPanelCache();
+  const resource = 'mcp-employees';
+  const variant = 'notion';
+  const previous = { enabled: true };
+  const confirmed = { enabled: false };
+  await cache.load(scope, resource, signal, async () => previous, { variant });
+  const settle = cache.beginUpdate(
+    scope,
+    resource,
+    previous,
+    confirmed,
+    variant,
+  );
+  expect(settle).toBeDefined();
+  cache.reset();
+
+  const sibling = { ...scope, threadId: 'another-thread' };
+  const read = vi.fn(async () => confirmed);
+  expect(cache.get(sibling, resource, variant)).toBeUndefined();
+  await expect(
+    cache.load(sibling, resource, signal, read, { variant }),
+  ).rejects.toMatchObject({ name: 'AbortError' });
+  expect(read).not.toHaveBeenCalled();
+  expect(settle!(confirmed)).toBe(false);
+  await expect(
+    cache.load(sibling, resource, signal, read, { variant }),
+  ).resolves.toBe(confirmed);
+  expect(cache.get(scope, resource, variant)).toBe(confirmed);
+});
+
+it('rejects a late concurrent MCP roster expansion until a new request confirms it', async () => {
+  const cache = new VocationalPanelCache();
+  const project = (roster: string[]) => ({ value: roster, roster });
+  const snapshot = ['owner', 'peer'];
+  const started = Promise.withResolvers<void>();
+  const late = Promise.withResolvers<string[]>();
+  const resource = 'mcp-employees';
+  const earlier = cache.load(
+    scope,
+    resource,
+    signal,
+    () => {
+      started.resolve();
+      return late.promise;
+    },
+    { variant: 'notion', project },
+  );
+  const retired = expect(earlier).rejects.toMatchObject({ name: 'AbortError' });
+  await started.promise;
+  const reduced = await cache.load(
+    scope,
+    resource,
+    signal,
+    async () => ['owner'],
+    { variant: 'feishu', project },
+  );
+  late.resolve(snapshot);
+  await retired;
+  expect(cache.get(scope, resource, 'notion')).toBeUndefined();
+  expect(cache.get(scope, resource, 'feishu')).toBe(reduced);
+  // A new read can confirm a legitimate regrant.
+  await expect(
+    cache.load(scope, resource, signal, async () => snapshot, {
+      variant: 'notion',
+      project,
+    }),
+  ).resolves.toBe(snapshot);
+});
+
 it('does not evict an unresolved MCP update when the document cache reaches capacity', async () => {
   const cache = new VocationalPanelCache();
   const resource = 'mcp-employees';

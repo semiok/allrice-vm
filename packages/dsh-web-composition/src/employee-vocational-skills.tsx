@@ -229,6 +229,8 @@ export function bindEmployeeVocationalSkills(
         priorWorkspace.viewerId !== workspace.viewerId ||
         priorWorkspace.loginSessionId !== workspace.loginSessionId ||
         priorWorkspace.workspaceId !== workspace.workspaceId ||
+        (priorWorkspace.writable === false) !==
+          (workspace.writable === false) ||
         employeeChoices(priorWorkspace).some(
           (employee) =>
             liveVersions.get(employeeChoiceId(employee)) !==
@@ -464,6 +466,7 @@ export function bindEmployeeVocationalSkills(
         scope={scope}
         scopeSignal={scopeSignal}
         workspaceSignal={readSignal}
+        workspaceWritable={workspace?.writable}
         cache={cache}
         recovery={recovery}
         brandEnabled={brandEnabled}
@@ -865,6 +868,7 @@ function VocationalView({
   scope,
   scopeSignal,
   workspaceSignal,
+  workspaceWritable,
   cache,
   recovery,
   brandEnabled,
@@ -883,6 +887,7 @@ function VocationalView({
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
   workspaceSignal: AbortSignal;
+  workspaceWritable?: boolean;
   cache: VocationalPanelCache;
   recovery: VocationalRecovery;
   brandEnabled: boolean;
@@ -1075,7 +1080,10 @@ function VocationalView({
     ? vocationalPluginVariant(roster, catalog.canManageModules)
     : undefined;
   const canManagePlugins =
-    catalog?.canManageModules === true && catalogVerified && !loadFailed;
+    workspaceWritable !== false &&
+    catalog?.canManageModules === true &&
+    catalogVerified &&
+    !loadFailed;
   const mcp = useVocationalMcpServices({
     cache,
     scope,
@@ -1899,8 +1907,13 @@ function VocationalView({
     });
     const activePlugins = plugins.filter(({ installed }) => installed);
     const mcpReady =
-      !!mcp.directory &&
-      mcp.activeServices.every((service) => !!mcp.matrix(service));
+      mcp.directory !== undefined &&
+      !mcp.directoryError &&
+      mcp.activeServices.every(
+        (service) =>
+          !mcp.matrixFailed(service) &&
+          mcp.matrix(service)?.status === 'active',
+      );
 
     if (!activeEmployee)
       return (
