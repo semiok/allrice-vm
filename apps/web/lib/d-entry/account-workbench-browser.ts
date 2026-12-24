@@ -1383,10 +1383,23 @@ export function createAccountWorkbenchBrowser(
     bootstrap.directory.workspace.employees.find(
       ({ instanceId }) => instanceId === employeeInstanceId,
     )?.currentVersion.id;
-  const currentDraftPointer = (pointer: AccountDraftHandoffPointer) =>
-    sameDraftLogin(pointer) &&
+  const pointerMatchesVersion = (
+    pointer: AccountDraftHandoffPointer,
+    versionOf: typeof startupVersion,
+  ) =>
     !!pointer.employeeVersionId &&
-    pointer.employeeVersionId === startupVersion(pointer.employeeInstanceId);
+    pointer.employeeVersionId === versionOf(pointer.employeeInstanceId);
+  const currentDraftPointer = (pointer: AccountDraftHandoffPointer) =>
+    sameDraftLogin(pointer) && pointerMatchesVersion(pointer, startupVersion);
+  function pruneStaleDraftPointers(
+    versionOf: typeof startupVersion,
+    pointers = readAccountDraftHandoffs(draftStorage),
+  ) {
+    const keep = (pointer: AccountDraftHandoffPointer) =>
+      !sameDraftLogin(pointer) || pointerMatchesVersion(pointer, versionOf);
+    if (pointers.some((pointer) => !keep(pointer)))
+      void purgeAccountDraftHandoffs(keep, draftStorage);
+  }
   const handoffs = readAccountDraftHandoffs(draftStorage);
   const previousHandoff = handoffs.findLast(
     (saved) =>
@@ -1403,10 +1416,7 @@ export function createAccountWorkbenchBrowser(
       : undefined;
   if (legacyPointer && !previousLegacy)
     void purgeLegacyAccountDraftHandoff(undefined, draftStorage);
-  const keepDraftPointer = (pointer: AccountDraftHandoffPointer) =>
-    !sameDraftLogin(pointer) || currentDraftPointer(pointer);
-  if (handoffs.some((pointer) => !keepDraftPointer(pointer)))
-    void purgeAccountDraftHandoffs(keepDraftPointer, draftStorage);
+  pruneStaleDraftPointers(startupVersion, handoffs);
   const storedHistory = consumeAccountDraftHistory(
     bootstrap.initial,
     loginSessionId,
@@ -2215,23 +2225,12 @@ export function createAccountWorkbenchBrowser(
       if (snapshot.taskStatusFor && snapshot.revision > directoryRevision)
         recoverTaskDirectory(snapshot.revision);
       if (published) {
-        if (!cursor && !snapshot.taskStatusFor) {
-          const keep = (pointer: AccountDraftHandoffPointer) =>
-            sameDraftLogin(pointer) &&
-            workspace &&
-            employeeChoice(workspace, pointer.employeeInstanceId)
-              ?.currentVersion.id === pointer.employeeVersionId;
-          if (
-            readAccountDraftHandoffs(draftStorage).some(
-              (pointer) => !keep(pointer),
-            )
-          ) {
-            void purgeAccountDraftHandoffs(
-              (pointer) => Boolean(keep(pointer)),
-              draftStorage,
-            );
-          }
-        }
+        if (!cursor && !snapshot.taskStatusFor)
+          pruneStaleDraftPointers(
+            (employeeInstanceId) =>
+              workspace &&
+              employeeChoice(workspace, employeeInstanceId)?.currentVersion.id,
+          );
         publishSelectedAddress();
         publishOpenedThread();
       }

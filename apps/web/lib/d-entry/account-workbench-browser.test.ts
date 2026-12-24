@@ -2757,21 +2757,21 @@ it('requires successful backing-store deletion before acknowledging login cleanu
   expect(contents.has(native)).toBe(false);
 });
 
-it('keeps the same login’s other organization draft when opening this workbench', async () => {
+it('preserves and restores the same login’s other organization draft across directory publications', async () => {
   const tab = new Map<string, string>();
   vi.stubGlobal('sessionStorage', {
     getItem: (key: string) => tab.get(key) ?? null,
     setItem: (key: string, value: string) => tab.set(key, value),
     removeItem: (key: string) => tab.delete(key),
   });
+  const source = fixture();
   const f = fixture();
-  const loginSessionId = f.workbench.loginSessionId!;
+  const loginSessionId = source.workbench.loginSessionId!;
   const pointer = {
-    ...f.first,
+    ...source.first,
     id: crypto.randomUUID(),
-    workspaceId: crypto.randomUUID(),
-    organizationId: crypto.randomUUID(),
-    employeeVersionId: crypto.randomUUID(),
+    employeeVersionId:
+      source.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
     loginSessionId,
     unpublished: true,
   };
@@ -2789,6 +2789,15 @@ it('keeps the same login’s other organization draft when opening this workbenc
     bundles: [],
   });
   try {
+    const mux = reopened.profileTransport.transport.createWebSocket(
+      'wss://example.test/api/remote.mux',
+    );
+    if (!(mux instanceof WebSocket)) throw Error('Missing browser socket');
+    f.publishMux(mux);
+    f.publishMux(mux, f.connectionId, {
+      ...f.initialProjection,
+      revision: f.initialProjection.revision + 1,
+    });
     const signal = new AbortController().signal;
     expect(
       reopened.workbench.consumeDraftHandoff?.(pointer, signal),
@@ -2796,11 +2805,26 @@ it('keeps the same login’s other organization draft when opening this workbenc
     expect(readAccountDraftHandoffs().map(({ id }) => id)).toEqual([
       pointer.id,
     ]);
-    const handoff = await consumeAccountDraftHandoff(pointer, signal);
-    expect(await handoff?.files[0]?.text()).toBe('other organization');
+    const returned = createAccountWorkbenchBrowser(
+      source.bootstrap,
+      loginSessionId,
+      { root: '', bundles: [] },
+    );
+    try {
+      const handoff = await returned.workbench.consumeDraftHandoff?.(
+        pointer,
+        signal,
+      );
+      expect(
+        handoff && 'files' in handoff && (await handoff.files[0]?.text()),
+      ).toBe('other organization');
+    } finally {
+      returned.profileTransport.cancel();
+    }
   } finally {
     reopened.profileTransport.cancel();
     f.cancel();
+    source.cancel();
   }
 });
 

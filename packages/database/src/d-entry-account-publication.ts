@@ -502,26 +502,24 @@ export async function explainDEntryAccountBrowserDenial(
   signal: AbortSignal,
   sql = getDatabase(),
 ): Promise<never> {
+  const portalExpired = () =>
+    identity.portalExpiresAt !== undefined &&
+    Date.now() >= identity.portalExpiresAt;
   const login = await withDEntryAccountReadPublication(
     sql,
     signal,
     async (tx, publication) => {
       const login = await lockBrowser(tx, identity, token);
-      if (
-        performance.now() >= login.confirmedExpiredAt ||
-        (identity.portalExpiresAt !== undefined &&
-          Date.now() >= identity.portalExpiresAt)
-      )
+      if (performance.now() >= login.confirmedExpiredAt || portalExpired())
         throw new DataAccessError('authentication_required');
       await lockBrowserRelease(tx, identity, publication.signal);
       return login;
     },
-  );
-  if (
-    performance.now() >= login.confirmedExpiredAt ||
-    (identity.portalExpiresAt !== undefined &&
-      Date.now() >= identity.portalExpiresAt)
-  )
+  ).catch((error: unknown) => {
+    if (portalExpired()) throw new DataAccessError('authentication_required');
+    throw error;
+  });
+  if (performance.now() >= login.confirmedExpiredAt || portalExpired())
     throw new DataAccessError('authentication_required');
   throw Error('D_ENTRY_ACCOUNT_BROWSER_DENIAL_UNCONFIRMED');
 }

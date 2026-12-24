@@ -42,6 +42,7 @@ import {
   DEntryAccountHostFenceError,
   DEntryAccountPublicationSchema,
   DEntryAccountPublicationSourceDenied,
+  explainDEntryAccountBrowserDenial,
   dEntryReleasePolicyKey,
   dEntryDelegationDeliveryIds,
   pinDEntryEmployeeSession,
@@ -425,6 +426,20 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await expect(publish()).rejects.toMatchObject({
         draftScope: 'workspace',
       });
+      await expect(
+        explainDEntryAccountBrowserDenial(
+          {
+            organizationId,
+            workspaceId,
+            personId,
+            loginSessionId,
+            portalExpiresAt: Date.now() - 1,
+          },
+          f.login.token,
+          new AbortController().signal,
+          f.db,
+        ),
+      ).rejects.toMatchObject({ code: 'authentication_required' });
       const authenticate = (workspaceId: string) =>
         authenticateSession(f.login.token, { organizationId, workspaceId });
       await expect(authenticate(workspaceId)).rejects.toMatchObject({

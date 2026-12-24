@@ -268,7 +268,10 @@ suite('auth submission before and after hydration', () => {
           return route.fulfill({
             headers: { 'set-cookie': 'fixture-login=' + account + '; Path=/' },
             json: {
-              homePath: admin ? '/runtime-console' : '/',
+              homePath:
+                admin && !(changed === 'fallback' && requests === 1)
+                  ? '/runtime-console'
+                  : '/',
               revoked: revoked.toUpperCase(),
             },
           });
