@@ -3,6 +3,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { DataAccessError } from '@allrice/database';
+import type * as Database from '@allrice/database';
 import {
   accountSelectionDeniedHeader,
   dEntrySavedThreadUnavailable,
@@ -38,7 +39,7 @@ const requestAccount = vi.hoisted(() => vi.fn());
 const releasedAssets = vi.hoisted(() => vi.fn());
 const authorizeStartup = vi.hoisted(() => vi.fn());
 vi.mock('@allrice/database', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@allrice/database')>()),
+  ...(await importOriginal<typeof Database>()),
   requireDEntryAccountStartupIdentity: authorizeStartup,
 }));
 vi.mock('next/headers', () => ({

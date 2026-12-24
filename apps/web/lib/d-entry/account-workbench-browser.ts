@@ -1481,23 +1481,26 @@ export function createAccountWorkbenchBrowser(
     if (handoffWrite) return handoffWrite;
     const drafts = snapshots
       .filter(({ scope }) => directory.isWorkspace(scope))
-      .map(({ scope, pendingPrefill: _pendingPrefill, ...payload }) => ({
-        pointer: {
-          id: crypto.randomUUID(),
-          loginSessionId,
-          organizationId,
-          personId: viewerId,
-          ...scope,
-        },
-        payload: {
-          ...payload,
-          draftStorageBaseline: readDraftStorageBaseline(
+      .map(({ scope, ...payload }) => {
+        delete payload.pendingPrefill;
+        return {
+          pointer: {
+            id: crypto.randomUUID(),
             loginSessionId,
-            { organizationId, personId: viewerId, ...scope },
-            draftStorage,
-          ),
-        },
-      }));
+            organizationId,
+            personId: viewerId,
+            ...scope,
+          },
+          payload: {
+            ...payload,
+            draftStorageBaseline: readDraftStorageBaseline(
+              loginSessionId,
+              { organizationId, personId: viewerId, ...scope },
+              draftStorage,
+            ),
+          },
+        };
+      });
     const revisions = new Map(
       drafts.map(({ pointer }) => [pointer.id, handoffEpoch(pointer)]),
     );
