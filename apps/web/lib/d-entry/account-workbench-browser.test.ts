@@ -1,5 +1,6 @@
 import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import {
+  accountEntryDraftScopeHeader,
   accountDraftModelCatalogEndpoint,
   accountDraftSkillRevisionsKey,
   accountModelSelectionRevisionHeader,
@@ -2362,7 +2363,16 @@ it.each([
   },
 );
 
-it.each(['thread', 'employee', 'workspace', 'account'] as const)(
+const draftCleanupScopes = [
+  'thread',
+  'employee',
+  'workspace',
+  'account',
+  'status-employee',
+  'status-unscoped',
+] as const;
+
+it.each(draftCleanupScopes)(
   'clears only the rejected %s draft scope',
   async (scope) => {
     const events = new EventTarget();
@@ -2411,8 +2421,29 @@ it.each(['thread', 'employee', 'workspace', 'account'] as const)(
     }
     const original = fetch;
     vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
-      if (scope === 'workspace' && path.endsWith('/status'))
-        return Promise.resolve(new Response(null, { status: 403 }));
+      if (path.endsWith('/status')) {
+        if (scope === 'workspace')
+          return Promise.resolve(
+            new Response(null, {
+              status: 403,
+              headers: { [accountSelectionDeniedHeader]: 'workspace' },
+            }),
+          );
+        if (scope === 'status-employee')
+          return Promise.resolve(
+            new Response(null, {
+              status: 403,
+              headers: {
+                [accountEntryDraftScopeHeader]: JSON.stringify({
+                  workspaceId: first.workspaceId,
+                  employeeInstanceId: first.employeeInstanceId,
+                }),
+              },
+            }),
+          );
+        if (scope === 'status-unscoped')
+          return Promise.resolve(new Response(null, { status: 403 }));
+      }
       if (path.endsWith('/renew'))
         return Promise.resolve(
           new Response(null, {
@@ -2423,13 +2454,19 @@ it.each(['thread', 'employee', 'workspace', 'account'] as const)(
       return original(path, init);
     });
     try {
-      if (scope === 'workspace') events.dispatchEvent(new Event('focus'));
+      if (scope === 'workspace' || scope.startsWith('status-'))
+        events.dispatchEvent(new Event('focus'));
       else f.socket().close(1012);
       await vi.waitFor(() => expect(f.workbench.signal.reason).toBe('denied'));
       await expect(f.draftCleanup()).resolves.toBe(true);
-      const removed = { thread: 1, employee: 2, workspace: 3, account: 4 }[
-        scope
-      ];
+      const removed = {
+        thread: 1,
+        employee: 2,
+        workspace: 3,
+        account: 4,
+        'status-employee': 2,
+        'status-unscoped': 0,
+      }[scope];
       expect(readAccountDraftHandoffs(backing).map(({ id }) => id)).toEqual(
         pointers.slice(removed).map(({ id }) => id),
       );
@@ -2449,7 +2486,9 @@ it.each(['thread', 'employee', 'workspace', 'account'] as const)(
         );
       }
       expect(f.workbench.withdrawnDraftScope?.workspaceId).toBe(
-        scope === 'account' ? undefined : first.workspaceId,
+        scope === 'account' || scope === 'status-unscoped'
+          ? undefined
+          : first.workspaceId,
       );
     } finally {
       f.cancel();
@@ -3580,9 +3619,11 @@ it.each([
     if (scenario === 'logout') {
       expect(f.workbench.confirmLogout!(login)).toBe(true);
     }
-    const denied = scopedDenial || scenario === '403' || scenario === '404';
+    const denied = scenario === 'thread-410';
+    const unconfirmed =
+      scenario === '403' || scenario === '404' || scenario === 'thread-403';
     finishRenewal(
-      denied
+      denied || unconfirmed
         ? new Response(null, {
             status: scopedDenial ? Number(scenario.slice(7)) : Number(scenario),
             ...(scenario === 'thread-410' && {
@@ -3591,6 +3632,24 @@ it.each([
           })
         : Response.json(next),
     );
+    if (unconfirmed) {
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
+      expect(f.workbench.signal.reason).not.toBe('denied');
+      const saved = readAccountDraftHandoffs();
+      expect(saved).toEqual([
+        expect.objectContaining(nativeScope),
+        ...(scopedDenial ? [expect.objectContaining(siblingScope)] : []),
+      ]);
+      for (const pointer of saved) {
+        const retained = await consumeAccountDraftHandoff(
+          pointer,
+          new AbortController().signal,
+          false,
+        );
+        expect(await retained?.files[0]?.text()).toBe('原始附件');
+      }
+      return;
+    }
     if (denied || scenario === 'logout') {
       await vi.waitFor(() => expect(f.workbench.signal.aborted).toBe(true));
       if (scopedDenial) {

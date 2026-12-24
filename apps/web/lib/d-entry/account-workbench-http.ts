@@ -18,6 +18,7 @@ import {
   accountDraftModelCatalogEndpoint,
   accountDraftModelCatalogInput,
   accountDraftStartupSchema,
+  accountEntryDraftScopeHeader,
   accountEntrySessionHeader,
   accountModelSelectionRevisionHeader,
   accountFirstEntryRequest,
@@ -1540,7 +1541,9 @@ export async function controlAccountWorkbench(
     }
   } catch (error) {
     if (
-      (operation === 'renew' || operation === 'prepare') &&
+      (operation === 'renew' ||
+        operation === 'prepare' ||
+        operation === 'status') &&
       error instanceof IdentityError &&
       (error.code === 'authorization_denied' ||
         (error.code === 'tenant_context_invalid' &&
@@ -1567,7 +1570,14 @@ export async function controlAccountWorkbench(
         new Response(null, {
           status: 403,
           ...(error.draftScope && {
-            headers: { [accountSelectionDeniedHeader]: error.draftScope },
+            headers:
+              typeof error.draftScope === 'string'
+                ? { [accountSelectionDeniedHeader]: error.draftScope }
+                : {
+                    [accountEntryDraftScopeHeader]: JSON.stringify(
+                      error.draftScope,
+                    ),
+                  },
           }),
         }),
       );

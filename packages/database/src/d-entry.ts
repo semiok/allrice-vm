@@ -10,6 +10,7 @@ import {
   UuidSchema,
   hasDEntryPersonRelease,
   sameDEntryIdentity,
+  type AccountEntryDraftScope,
   type DEntryIdentity,
   type DEntryAccountDirectory,
   type RequestContext,
@@ -115,6 +116,12 @@ export class DEntrySavedThreadUnavailable extends DataAccessError {
   constructor() {
     super('not_found');
     this.name = 'DEntrySavedThreadUnavailable';
+  }
+}
+
+export class DEntryAccountDirectoryDenied extends DataAccessError {
+  constructor(readonly draftScope: AccountEntryDraftScope) {
+    super('authorization_denied');
   }
 }
 
@@ -899,7 +906,7 @@ export async function readDEntryEmployeeDirectoryProjection(
       identity,
       sql,
     );
-    if (!released) throw new DataAccessError('authorization_denied');
+    if (!released) throw new DEntryAccountDirectoryDenied('account');
     const principal = await readContentPrincipal(scope, sql);
     if (!principal) {
       if (employee) throw new DataAccessError('authorization_denied');
@@ -914,7 +921,7 @@ export async function readDEntryEmployeeDirectoryProjection(
         ))
       )
         throw new DataAccessError('authentication_required');
-      throw new DataAccessError('authorization_denied');
+      throw new DEntryAccountDirectoryDenied({ workspaceId });
     }
     if (
       options.accountVmId &&
@@ -938,9 +945,12 @@ export async function readDEntryEmployeeDirectoryProjection(
     const employeeIds = employees.map(({ instanceId }) => instanceId);
     if (
       (employee || options.requireEmployeeAnchor) &&
-      !employeeIds.includes(identity.employeeInstanceId)
+      !employeeIds.includes(identity.employeeInstanceId.toLowerCase())
     )
-      throw new DataAccessError('authorization_denied');
+      throw new DEntryAccountDirectoryDenied({
+        workspaceId: identity.workspaceId,
+        employeeInstanceId: identity.employeeInstanceId,
+      });
     signal.throwIfAborted();
     const threadId = options.documentOnly ? identity.threadId : null;
     const account = options.accountVmId

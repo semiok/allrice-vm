@@ -369,10 +369,19 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     type Fixture = Awaited<ReturnType<typeof setup>>;
 
     it('classifies workbench entry publication loss at the workspace, login and account boundaries', async () => {
-      const f = await setup();
+      const f = await setup(false, true);
       const { organizationId, personId } = f.host;
       const workspaceId = f.fixture.workspace;
       const loginSessionId = f.context.sessionId!;
+      const colleagueId = f.colleague!.id;
+      const directory = (employeeInstanceId: string) =>
+        readDEntryAccountDirectory(
+          f.context,
+          { workspaceId, employeeInstanceId },
+          f.host.vmId,
+          new AbortController().signal,
+          { draftStartup: true },
+        );
       const output = vi.fn();
       const publish = () =>
         publishDEntryAccountOutput(
@@ -395,6 +404,17 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         );
       await publish();
       expect(output).toHaveBeenCalledTimes(1);
+      await directory(colleagueId);
+      await f.db`update allrice_employee_assignments set active=false
+        where id=(select assignment_id from allrice_employee_instances where id=${colleagueId})`;
+      await expect(directory(colleagueId)).rejects.toMatchObject({
+        draftScope: { workspaceId, employeeInstanceId: colleagueId },
+      });
+      await expect(directory(f.root.employeeInstanceId)).resolves.toMatchObject(
+        {
+          workspace: { workspaceId },
+        },
+      );
       await f.db`update allrice_memberships set active=false where id=${f.fixture.membership}`;
       await expect(publish()).rejects.toMatchObject({
         draftScope: 'workspace',

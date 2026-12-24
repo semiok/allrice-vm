@@ -145,6 +145,9 @@ export const accountEntryDraftScopeSchema = z.union([
       ({ employeeInstanceId, threadId }) => !threadId || !!employeeInstanceId,
     ),
 ]);
+export type AccountEntryDraftScope = z.infer<
+  typeof accountEntryDraftScopeSchema
+>;
 
 export function accountStartupTarget(
   selection: AccountStartupSelection,

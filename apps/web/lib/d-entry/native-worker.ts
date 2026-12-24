@@ -4,6 +4,7 @@ import {
   accountAttachmentBinary,
   accountPortalDeadlineHeader,
   accountSelectionDeniedHeader,
+  type AccountEntryDraftScope,
   type AccountAttachmentQuery,
   type DEntrySelectionInput,
   type RequestContext,
@@ -14,6 +15,7 @@ import {
   type DEntryAccountPublication,
 } from '@allrice/database';
 import { DEntryDependencyUnavailable } from './release-policy';
+import { readAccountEntryDraftScope } from './account-workbench-wire';
 
 const prewarmHttpTimeoutMs = 15_000;
 // Worker preparation endpoints long-poll up to 8s before returning 'preparing'.
@@ -71,7 +73,7 @@ export class DEntryWorkerProblem extends Error {
   constructor(
     readonly status: number,
     readonly problem: ReturnType<typeof ApiErrorSchema.parse>,
-    readonly draftScope?: 'account' | 'workspace',
+    readonly draftScope?: AccountEntryDraftScope | 'workspace',
   ) {
     super('The selected entry is not available');
   }
@@ -403,7 +405,8 @@ async function requestWorker(
       throw new DEntryWorkerProblem(
         response.status,
         parsed.data,
-        scope === 'account' || scope === 'workspace' ? scope : undefined,
+        readAccountEntryDraftScope(response) ??
+          (scope === 'account' || scope === 'workspace' ? scope : undefined),
       );
     }
     throw new DEntryDependencyUnavailable('native-route');

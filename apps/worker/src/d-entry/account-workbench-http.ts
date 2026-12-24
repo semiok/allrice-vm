@@ -30,6 +30,7 @@ import {
   accountBrowserPresencePing,
   accountBundleSchema,
   accountDirectorySchema,
+  accountEntryDraftScopeHeader,
   accountFirstEntryRequest,
   accountPreparationRequest,
   accountPreparationResult,
@@ -61,6 +62,7 @@ import {
 } from '@allrice/contracts';
 import {
   accountDirectoryPublicationSources,
+  DEntryAccountDirectoryDenied,
   accountInjectedRelayHeader,
   accountNavigationClaimPrefix,
   accountNavigationReceiptPrefix,
@@ -1052,7 +1054,7 @@ export function createDEntryAccountWorkbenchHandlers(
         error instanceof IdentityError &&
         error.code === 'tenant_context_invalid'
       )
-        throw new RetiredAccountBrowserRevoked();
+        throw new RetiredAccountBrowserRevoked('workspace');
       if (
         !(error instanceof DataAccessError) ||
         error.code !== 'authentication_required'
@@ -1069,7 +1071,7 @@ export function createDEntryAccountWorkbenchHandlers(
         signal,
       ).catch((cause: unknown) => {
         if (cause instanceof DEntryAccountBrowserRevoked)
-          throw new RetiredAccountBrowserRevoked();
+          throw new RetiredAccountBrowserRevoked(cause.draftScope);
         throw cause;
       });
     });
@@ -2578,6 +2580,15 @@ export function createDEntryAccountWorkbenchHandlers(
           ? 410
           : undefined;
       if (
+        !response.headersSent &&
+        statusDenied &&
+        failure instanceof DEntryAccountDirectoryDenied
+      )
+        response.setHeader(
+          accountEntryDraftScopeHeader,
+          JSON.stringify(failure.draftScope),
+        );
+      else if (
         !response.headersSent &&
         statusDenied &&
         failure instanceof DEntryAccountBrowserRevoked &&

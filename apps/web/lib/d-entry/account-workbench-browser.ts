@@ -95,6 +95,7 @@ import {
 } from './account-workbench';
 import {
   accountDeniedDraftScope,
+  readAccountEntryDraftScope,
   accountFramePrefix,
   accountFrameSchema,
   accountBootstrapSchema,
@@ -2610,13 +2611,21 @@ export function createAccountWorkbenchBrowser(
     const reply = await request('status', { workspaceId, cursor }, caller);
     signal.throwIfAborted();
     caller?.throwIfAborted();
-    if (reply.status === 403)
-      return cancel('denied', {
-        denied:
-          reply.headers.get(accountSelectionDeniedHeader) === 'account'
-            ? undefined
-            : { workspaceId },
-      });
+    if (reply.status === 403) {
+      const scope =
+        readAccountEntryDraftScope(reply) ??
+        reply.headers.get(accountSelectionDeniedHeader);
+      if (scope === 'account') return cancel('denied', { denied: undefined });
+      if (scope === 'workspace')
+        return cancel('denied', { denied: { workspaceId } });
+      if (
+        typeof scope === 'object' &&
+        scope &&
+        scope.workspaceId.toLowerCase() === workspaceId.toLowerCase()
+      )
+        return cancel('denied', { denied: scope });
+      return cancel('denied', { preservePersistedDrafts: true });
+    }
     if (reply.status === 404) return renewAccount();
     if (!reply.ok) return;
     const current = accountDirectorySchema.parse(await reply.json());
