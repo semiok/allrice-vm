@@ -10,6 +10,7 @@ import {
   cloudStableId,
   createRuntimePolicyAdmission,
   finishDEntryBrowserAction,
+  hasDEntryBrowserWorkspaceStopped,
   loadSidebarBrowserLogin,
   publishDEntryNativeData,
   recordDEntryBrowserObservation,
@@ -296,12 +297,15 @@ export function openDEntryBrowserWorkspace(
     },
   })
     .then(
-      async ({ physicallyStopped }) => {
-        if (physicallyStopped) await proof?.release().catch(() => undefined);
-        return physicallyStopped;
-      },
-      () => false,
+      ({ physicallyStopped }) => physicallyStopped,
+      // A rejected start can already have committed a never-started stop.
+      // Verify the exact durable stop before reporting or releasing its proof.
+      () => hasDEntryBrowserWorkspaceStopped(op, db).catch(() => false),
     )
+    .then(async (physicallyStopped) => {
+      if (physicallyStopped) await proof?.release().catch(() => undefined);
+      return physicallyStopped;
+    })
     .finally(() => {
       signal.removeEventListener('abort', forward);
       ready.reject(unavailable());

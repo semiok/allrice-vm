@@ -1311,6 +1311,22 @@ export async function requestDEntryBrowserClose(
   });
 }
 
+/** Read back a durable stop for this exact attempt, including one that was
+ * canceled before any Chromium was admitted. No current grant is needed. */
+export async function hasDEntryBrowserWorkspaceStopped(
+  op: Pick<Created, 'snapshot' | 'workspaceId' | 'workerId' | 'taskId'>,
+  db: Database = getDatabase(),
+) {
+  const { task, policy } = op.snapshot.binding;
+  const [stopped] = await db`
+    select id from allrice_browser_workspaces
+    where id=${op.workspaceId} and worker_id=${op.workerId} and task_id=${op.taskId}
+      and run_id=${task.runId} and a5_call_id=${policy.snapshotId}
+      and organization_id=${task.scope.organizationId} and workspace_id=${task.scope.workspaceId}
+      and state='closed' and stopped_at is not null`;
+  return Boolean(stopped);
+}
+
 export function reserveDEntryBrowserRun(
   op: Created,
   leaseToken: string,

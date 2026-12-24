@@ -10,7 +10,7 @@ import {
   DataAccessError,
   IdentityError,
   browserControlEnabled,
-  readDEntrySidebarBrowserAvailability,
+  readDEntrySidebarBrowserStatus,
   clearSidebarBrowserLogins,
   listSidebarBrowserLogins,
   readDEntrySidebarBrowser,
@@ -116,21 +116,25 @@ export async function GET(request: Request) {
       );
     }
     if (!target) {
-      const availability = await readDEntrySidebarBrowserAvailability(identity);
+      const { availability, view } = await readDEntrySidebarBrowserStatus(
+        identity,
+        context.sessionId,
+      );
       if (availability === 'denied') throw new DataAccessError('not_found');
       if (availability === 'unavailable')
         return Response.json(
           { error: 'BROWSER_UNAVAILABLE' },
           { status: 503, headers },
         );
+      return Response.json({ view }, { headers });
     }
     const observed = await readDEntrySidebarBrowser(
       identity,
       context.sessionId,
       target,
     );
-    if (target && !observed) throw new DataAccessError('not_found');
-    return Response.json({ view: observed?.view ?? null }, { headers });
+    if (!observed) throw new DataAccessError('not_found');
+    return Response.json({ view: observed.view }, { headers });
   } catch (error) {
     return problem(error);
   }

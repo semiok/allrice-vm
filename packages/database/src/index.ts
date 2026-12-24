@@ -187,6 +187,7 @@ export {
   listDEntryBrowserProfiles,
   recordDEntryBrowserObservation,
   requestDEntryBrowserClose,
+  hasDEntryBrowserWorkspaceStopped,
   reserveDEntryBrowserRun,
   finishDEntryBrowserRun,
   cancelDEntryBrowserRunBeforeStart,

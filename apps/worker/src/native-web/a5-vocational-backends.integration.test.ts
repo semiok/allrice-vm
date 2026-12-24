@@ -79,7 +79,7 @@ import {
   requireEmployeePanelsAccess,
   recordDEntryBusinessRunOrigin,
   readArtifactBrowserVerification,
-  readDEntrySidebarBrowserAvailability,
+  readDEntrySidebarBrowserStatus,
   readDEntrySidebarBrowser,
   recordManagedCloudEnvironment,
   recordRecoveredDEntryBrowserStops,
@@ -117,6 +117,7 @@ import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import * as dEntryAuthority from '../../../../packages/database/src/d-entry-authority.ts';
+import * as dEntryBrowserRuns from '../../../../packages/database/src/d-entry-browser-run.ts';
 import { createSidebarBrowserGateway } from '../../../web/server/sidebar-browser.mjs';
 import { withDedicatedCallerTransaction } from '../../../../packages/database/src/business-runtime/caller-transaction.ts';
 import { transactionRetryCounts } from '../../../../packages/database/src/core/transaction-retries.ts';
@@ -2876,8 +2877,12 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             employeeVersionId: f.a.preset.employeeVersionId,
           };
           expect(
-            await readDEntrySidebarBrowserAvailability(firstIdentity, db),
-          ).toBe('unavailable');
+            await readDEntrySidebarBrowserStatus(
+              firstIdentity,
+              f.context.sessionId!,
+              db,
+            ),
+          ).toMatchObject({ availability: 'unavailable' });
           const report = {
             workerId,
             compute: { available: false, profile: null, reason: null },
@@ -2896,8 +2901,12 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               db,
             );
             expect(
-              await readDEntrySidebarBrowserAvailability(firstIdentity, db),
-            ).toBe('unavailable');
+              await readDEntrySidebarBrowserStatus(
+                firstIdentity,
+                f.context.sessionId!,
+                db,
+              ),
+            ).toMatchObject({ availability: 'unavailable' });
             const onlineTargets = await db`update allrice_execution_targets
               set state='online',
                 metadata=metadata || jsonb_build_object('browserProfile',${db.json(browserProfile)}::jsonb)
@@ -2906,8 +2915,12 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               returning id`;
             expect(onlineTargets).toHaveLength(1);
             expect(
-              await readDEntrySidebarBrowserAvailability(firstIdentity, db),
-            ).toBe('unavailable');
+              await readDEntrySidebarBrowserStatus(
+                firstIdentity,
+                f.context.sessionId!,
+                db,
+              ),
+            ).toMatchObject({ availability: 'unavailable' });
             await recordManagedCloudEnvironment(
               {
                 ...report,
@@ -2931,8 +2944,12 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             throw Error('Missing browser grant after health publication');
           const targetId = grant.target_id;
           expect(
-            await readDEntrySidebarBrowserAvailability(firstIdentity, db),
-          ).toBe('available');
+            await readDEntrySidebarBrowserStatus(
+              firstIdentity,
+              f.context.sessionId!,
+              db,
+            ),
+          ).toMatchObject({ availability: 'available' });
           const browser = await chromium.launch({ chromiumSandbox: true });
           const context = await browser.newContext({
             viewport: { width: 960, height: 540 },
@@ -2985,7 +3002,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           let queuedResult: Promise<unknown> | undefined;
           let queuedBrowser:
             Awaited<ReturnType<typeof chromium.launch>> | undefined;
-          async function queueOtherEmployee() {
+          let queuedStartEntered = false;
+          const releaseQueuedStart = deferred();
+          async function prepareOtherEmployee() {
             const session = f.b;
             const requestId = 'sidebar-other-employee';
             const input = {
@@ -3094,66 +3113,118 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   )})`;
               },
             );
-            const start = await prepare(
-              {
-                ...authority,
-                runId,
-                requestId: randomUUID(),
-                arguments: input,
-                claim: {
-                  ...claim,
-                  session,
-                  executionId,
-                  attemptId,
-                  taskId: runId,
-                  taskClaimId: armed.claimId,
-                  callId,
-                  witnessId,
-                  argumentsDigest,
-                  skillPins: [
-                    {
-                      id: browserSkill.source.id,
-                      revision: browserSkill.revision,
-                    },
-                  ],
-                  callKey: runtimePolicyDigest([
-                    session.nativeSessionId,
-                    1,
+            const createOpening = dEntryBrowserRuns.createDEntryBrowserRun;
+            const observeStart = revokeHandoff
+              ? vi
+                  .spyOn(dEntryBrowserRuns, 'createDEntryBrowserRun')
+                  .mockImplementation(async (...args) => {
+                    const opening = await createOpening(...args);
+                    const start = opening.ledger.startOperation;
+                    vi.spyOn(
+                      opening.ledger,
+                      'startOperation',
+                    ).mockImplementationOnce(async (receipt) => {
+                      queuedStartEntered = true;
+                      await releaseQueuedStart.promise;
+                      return start(receipt);
+                    });
+                    return opening;
+                  })
+              : undefined;
+            try {
+              const start = await prepare(
+                {
+                  ...authority,
+                  runId,
+                  requestId: randomUUID(),
+                  arguments: input,
+                  claim: {
+                    ...claim,
+                    session,
+                    executionId,
+                    attemptId,
+                    taskId: runId,
+                    taskClaimId: armed.claimId,
                     callId,
-                  ]),
-                  expiresAt: new Date(Date.now() + 60_000).toISOString(),
+                    witnessId,
+                    argumentsDigest,
+                    skillPins: [
+                      {
+                        id: browserSkill.source.id,
+                        revision: browserSkill.revision,
+                      },
+                    ],
+                    callKey: runtimePolicyDigest([
+                      session.nativeSessionId,
+                      1,
+                      callId,
+                    ]),
+                    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+                  },
                 },
-              },
-              {
-                async browser(options) {
-                  expect(browser.isConnected()).toBe(false);
-                  options.onStarting?.();
-                  queuedBrowser = await chromium.launch({
-                    chromiumSandbox: true,
-                  });
-                  const secondContext = await queuedBrowser.newContext({
-                    serviceWorkers: 'block',
-                  });
-                  await secondContext.route('**/*', (route) =>
-                    route.fulfill({
-                      contentType: 'text/html; charset=utf-8',
-                      body: '<title>Second employee</title><article>Queue B started after Queue A</article>',
-                    }),
-                  );
-                  return attachControlledContext(
-                    secondContext,
-                    queuedBrowser,
-                    options,
-                    async () => {},
-                  );
+                {
+                  async browser(options) {
+                    expect(browser.isConnected()).toBe(false);
+                    options.onStarting?.();
+                    queuedBrowser = await chromium.launch({
+                      chromiumSandbox: true,
+                    });
+                    const secondContext = await queuedBrowser.newContext({
+                      serviceWorkers: 'block',
+                    });
+                    await secondContext.route('**/*', (route) =>
+                      route.fulfill({
+                        contentType: 'text/html; charset=utf-8',
+                        body: '<title>Second employee</title><article>Queue B started after Queue A</article>',
+                      }),
+                    );
+                    return attachControlledContext(
+                      secondContext,
+                      queuedBrowser,
+                      options,
+                      async () => {},
+                    );
+                  },
                 },
-              },
-            );
-            queuedResult = start();
-            void queuedResult.catch(() => {});
-            return runId;
+              );
+              return { runId, start };
+            } finally {
+              observeStart?.mockRestore();
+            }
           }
           let beforeInputClear: (() => Promise<void>) | undefined;
+          const cleanUpSidebarScenario = async (scenarioFailure: unknown) => {
+            releaseQueuedStart.resolve();
+            const cleanup = await Promise.allSettled([
+              gateway.close(),
+              server.listening
+                ? new Promise<void>((resolve, reject) =>
+                    server.close((error) =>
+                      error ? reject(error) : resolve(),
+                    ),
+                  )
+                : undefined,
+              stopDEntryBrowserWorkspaces(),
+            ]);
+            await Promise.allSettled([opened, queuedResult]);
+            cleanup.push(
+              ...(await Promise.allSettled([
+                queuedBrowser?.close(),
+                browser.close(),
+              ])),
+            );
+            const cleanupErrors = cleanup.flatMap((result) =>
+              result.status === 'rejected' ? [result.reason] : [],
+            );
+            if (cleanupErrors.length)
+              throw new AggregateError(
+                scenarioFailure === undefined
+                  ? cleanupErrors
+                  : [scenarioFailure, ...cleanupErrors],
+                'Sidebar browser integration cleanup failed',
+              );
+          };
+          let scenarioFailure: unknown;
           try {
             const start = await prepare(authority, {
               browser: async (options) => {
@@ -3223,6 +3294,29 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             const rollback = Error('read-only authority fixture rollback');
             await expect(
               db.begin(async (tx) => {
+                // The caller already resolved its identity before the login changed.
+                await tx`update allrice_sessions set revoked_at=clock_timestamp()
+                  where id=${f.context.sessionId!}`;
+                await expect(
+                  readDEntrySidebarBrowser(
+                    pausedIdentity,
+                    f.context.sessionId!,
+                    pausedTarget,
+                    tx,
+                  ),
+                ).resolves.toBeNull();
+                await expect(
+                  readDEntrySidebarBrowserStatus(
+                    pausedIdentity,
+                    f.context.sessionId!,
+                    tx,
+                  ),
+                ).resolves.toEqual({ availability: 'denied', view: null });
+                throw rollback;
+              }),
+            ).rejects.toBe(rollback);
+            await expect(
+              db.begin(async (tx) => {
                 await tx`update allrice_runs set state='canceled' where id=${runId}`;
                 await expect(
                   readDEntrySidebarBrowser(
@@ -3235,10 +3329,22 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 throw rollback;
               }),
             ).rejects.toBe(rollback);
+            const unconfirmed = {
+              id: paused.id,
+              mode: 'unconfirmed',
+              address: null,
+            };
             await expect(
               db.begin(async (tx) => {
-                await tx`update allrice_runtime_operations set lease_expires_at=clock_timestamp()-interval '1 second'
-                  where id=(select (execution_context->>'operationId')::uuid from allrice_browser_workspaces where id=${paused.id})`;
+                await tx`update allrice_execution_targets set timeout_seconds=1 where id=${targetId}`;
+                await tx`update allrice_managed_browser_tasks
+                  set created_at=clock_timestamp()-interval '3 seconds',started_at=clock_timestamp()-interval '2 seconds'
+                  where run_id=${runId} and target_id=${targetId}`;
+                expect(
+                  await tx`select lease_expires_at>clock_timestamp() as active
+                  from allrice_runtime_operations
+                  where id=(select (execution_context->>'operationId')::uuid from allrice_browser_workspaces where id=${paused.id})`,
+                ).toEqual([{ active: true }]);
                 await expect(
                   readDEntrySidebarBrowser(
                     pausedIdentity,
@@ -3248,15 +3354,48 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   ),
                 ).resolves.toBeNull();
                 await expect(
-                  readDEntrySidebarBrowser(
+                  readDEntrySidebarBrowserStatus(
                     pausedIdentity,
                     f.context.sessionId!,
-                    undefined,
+                    tx,
+                  ),
+                ).resolves.toMatchObject({ view: unconfirmed });
+                throw rollback;
+              }),
+            ).rejects.toBe(rollback);
+            await expect(
+              db.begin(async (tx) => {
+                await tx`update allrice_browser_workspaces set state='close_pending',desired_control='closed'
+                  where id=${paused.id}`;
+                await expect(
+                  readDEntrySidebarBrowserStatus(
+                    pausedIdentity,
+                    f.context.sessionId!,
                     tx,
                   ),
                 ).resolves.toMatchObject({
-                  view: { id: paused.id, mode: 'unconfirmed', address: null },
+                  view: { id: paused.id, mode: 'closing', address: null },
                 });
+                await tx`update allrice_runtime_operations set lease_expires_at=clock_timestamp()-interval '1 second'
+                  where id=(select (execution_context->>'operationId')::uuid from allrice_browser_workspaces where id=${paused.id})`;
+                await expect(
+                  readDEntrySidebarBrowserStatus(
+                    pausedIdentity,
+                    f.context.sessionId!,
+                    tx,
+                  ),
+                ).resolves.toMatchObject({ view: unconfirmed });
+                // A still-visible fence cannot attach after loss of the lease.
+                await tx`update allrice_browser_workspaces set state='paused',desired_control='paused'
+                  where id=${paused.id}`;
+                await expect(
+                  readDEntrySidebarBrowser(
+                    pausedIdentity,
+                    f.context.sessionId!,
+                    pausedTarget,
+                    tx,
+                  ),
+                ).resolves.toBeNull();
                 throw rollback;
               }),
             ).rejects.toBe(rollback);
@@ -3417,7 +3556,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               await db`select origin from allrice_sidebar_browser_logins where owner_id=${personId}`,
             ).toEqual([{ origin: 'https://example.com' }]);
             expect(humanViewer.socket.readyState).toBe(WebSocket.CLOSED);
-            const secondRunId = await queueOtherEmployee();
+            const { runId: secondRunId, start: startQueued } =
+              await prepareOtherEmployee();
             const secondIdentity = {
               organizationId,
               workspaceId,
@@ -3428,21 +3568,49 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               employeeVersionId: f.b.preset.employeeVersionId,
             };
             expect(
-              await readDEntrySidebarBrowserAvailability(secondIdentity, db),
-            ).toBe('available');
+              await readDEntrySidebarBrowserStatus(
+                secondIdentity,
+                f.context.sessionId!,
+                db,
+              ),
+            ).toMatchObject({ availability: 'available' });
+            await expect(
+              db.begin(async (tx) => {
+                // Check approval waiting before the dispatch closure can issue a lease.
+                const waiting = await tx`update allrice_runtime_operations o
+                  set snapshot=jsonb_set(o.snapshot,'{status}','"waiting_user"')
+                  from allrice_browser_workspaces w
+                  where o.id=(w.execution_context->>'operationId')::uuid and w.run_id=${secondRunId}
+                    and o.lease_expires_at is null
+                  returning o.id`;
+                expect(waiting).toHaveLength(1);
+                await expect(
+                  readDEntrySidebarBrowserStatus(
+                    secondIdentity,
+                    f.context.sessionId!,
+                    tx,
+                  ),
+                ).resolves.toMatchObject({
+                  view: { mode: 'queued', occupyingEmployee: null },
+                });
+                throw rollback;
+              }),
+            ).rejects.toBe(rollback);
+            queuedResult = startQueued();
+            void queuedResult.catch(() => {});
+            if (revokeHandoff)
+              await expect.poll(() => queuedStartEntered).toBe(true);
             await expect
-              .poll(
-                async () =>
-                  (
-                    await readDEntrySidebarBrowser(
-                      secondIdentity,
-                      f.context.sessionId!,
-                      undefined,
-                      db,
-                    )
-                  )?.view,
+              .poll(() =>
+                readDEntrySidebarBrowserStatus(
+                  secondIdentity,
+                  f.context.sessionId!,
+                  db,
+                ),
               )
-              .toMatchObject({ mode: 'queued', occupyingEmployee: 'Queue A' });
+              .toMatchObject({
+                view: { mode: 'queued', occupyingEmployee: 'Queue A' },
+              });
             expect(queuedBrowser).toBeUndefined();
 
             const clickDetails = (
@@ -3617,6 +3785,38 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               await expect(readHandoff).rejects.toThrow(
                 'BROWSER_CONTROL_CHANGED',
               );
+              // Join shutdown while the second employee's lease has no start
+              // acknowledgment. Revocation must settle it without launching.
+              const stopping = stopDEntryBrowserWorkspaces();
+              releaseQueuedStart.resolve();
+              await expect(stopping).resolves.toBeUndefined();
+              await expect(queuedResult).rejects.toThrow(
+                'BROWSER_CONTROLLER_UNAVAILABLE',
+              );
+              expect(queuedBrowser).toBeUndefined();
+              expect(browser.isConnected()).toBe(false);
+              const stopped = await db`
+                select w.state,t.status,w.stopped_at is not null as stopped
+                from allrice_browser_workspaces w
+                join allrice_managed_browser_tasks t on t.id=w.task_id
+                where w.run_id in (${runId},${secondRunId})`;
+              expect(stopped).toEqual([
+                { state: 'closed', status: 'canceled', stopped: true },
+                { state: 'closed', status: 'canceled', stopped: true },
+              ]);
+              expect(
+                await db`
+                select i.receipt#>'{evidence,output,notExecuted}' as not_executed,
+                  exists(select 1 from allrice_runtime_operation_events e
+                    where e.operation_id=i.operation_id and e.payload#>>'{signal,type}'='operation.started') as started,
+                  exists(select 1 from allrice_runtime_operation_receipts r
+                    where r.operation_id=i.operation_id and r.payload->>'kind'='execution_preflight') as start_receipt
+                from allrice_browser_workspaces w
+                join allrice_browser_operation_inputs i on i.operation_id=(w.execution_context->>'operationId')::uuid
+                where w.run_id=${secondRunId}`,
+              ).toEqual([
+                { not_executed: true, started: false, start_receipt: false },
+              ]);
               return;
             }
             await expect(readHandoff).resolves.toMatchObject({
@@ -3792,8 +3992,12 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             }
             await expect.poll(() => queuedBrowser?.isConnected()).toBe(false);
             expect(
-              await readDEntrySidebarBrowserAvailability(secondIdentity, db),
-            ).toBe('unavailable');
+              await readDEntrySidebarBrowserStatus(
+                secondIdentity,
+                f.context.sessionId!,
+                db,
+              ),
+            ).toMatchObject({ availability: 'unavailable' });
             await expect
               .poll(async () => {
                 const [stopped] =
@@ -3862,17 +4066,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 status: 'canceled',
               })),
             );
+          } catch (error) {
+            scenarioFailure = error;
+            throw error;
           } finally {
-            await gateway.close();
-            if (server.listening)
-              await new Promise<void>((resolve, reject) =>
-                server.close((error) => (error ? reject(error) : resolve())),
-              );
-            await stopDEntryBrowserWorkspaces();
-            await opened?.catch(() => {});
-            await queuedResult?.catch(() => {});
-            await queuedBrowser?.close();
-            await browser.close();
+            await cleanUpSidebarScenario(scenarioFailure);
           }
           return;
         }

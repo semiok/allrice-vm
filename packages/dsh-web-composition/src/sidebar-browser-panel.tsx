@@ -53,7 +53,7 @@ function loginSiteOrigin(address: string | null) {
 }
 const statusLabels = {
   starting: '正在打开',
-  queued: '等待接力',
+  queued: '等待启动',
   agent: 'AI 浏览中',
   login: '等待接管',
   taking_over: '正在接管',
@@ -79,12 +79,14 @@ export function SidebarBrowserCard({
   const [expanded, setExpanded] = useState(false);
   if (!view || view.mode === 'closed') return null;
   const mode = view.mode;
+  const waitingForCapacity =
+    mode === 'queued' && Boolean(view.occupyingEmployee);
   return (
     <div className={css.thread} data-allrice-sidebar-browser-card="">
       <div className={css.threadRow}>
         <DisclosureRow
           icon={<IconGlobeOutlineRegular size={15} />}
-          title={`云端浏览器 · ${statusLabels[mode]}`}
+          title={`云端浏览器 · ${waitingForCapacity ? '等待接力' : statusLabels[mode]}`}
           open={expanded}
           expandable
           expandOnRowClick
@@ -97,7 +99,7 @@ export function SidebarBrowserCard({
                 ? '需要登录后继续 · 接管后可直接扫码或输入'
                 : mode === 'human'
                   ? '隐私保护中 · 画面与输入不进入 AI'
-                  : mode === 'queued'
+                  : waitingForCapacity
                     ? '当前浏览结束后自动为你接力'
                     : '可在右栏查看页面与当前进度'}
             </div>
@@ -653,14 +655,14 @@ export function SidebarBrowserPanel({
       {mode === 'queued' && (
         <div className={css.empty} role="status">
           <IconQueueOutlineRegular size={24} />
-          <strong>
-            云端浏览器正由
-            {view?.occupyingEmployee
-              ? ` ${view.occupyingEmployee} `
-              : '同账号的其他任务'}
-            使用中
-          </strong>
-          <span>结束后自动为你接力</span>
+          {view?.occupyingEmployee ? (
+            <>
+              <strong>云端浏览器正由 {view.occupyingEmployee} 使用中</strong>
+              <span>结束后自动为你接力</span>
+            </>
+          ) : (
+            <strong>等待浏览器任务启动</strong>
+          )}
         </div>
       )}
       {availability === 'unavailable' && (

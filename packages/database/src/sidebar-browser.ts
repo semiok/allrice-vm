@@ -9,29 +9,24 @@ import type { Sql, TransactionSql } from 'postgres';
 import { getDatabase } from './core/client.ts';
 import { browserControlEnabled } from './browser-control-authority.ts';
 import {
-  hasVocationalBrowserSkill,
   hasVocationalBrowserSkillFromFacts,
   vocationalBrowserSkillFactsQuery,
 } from './employees/development-cloud-grants.ts';
 
-export async function readDEntrySidebarBrowserAvailability(
+type Availability = 'available' | 'unavailable' | 'denied';
+
+type AvailabilityRow = {
+  online: boolean;
+  entitled: boolean;
+  has_grant: boolean;
+  default_target: { state: string; profile: unknown } | null;
+};
+
+function sidebarBrowserAvailabilityQuery(
+  db: Sql | TransactionSql,
   identity: DEntryIdentity,
-  db = getDatabase(),
-): Promise<'available' | 'unavailable' | 'denied'> {
-  if (
-    !sidebarBrowserEnabled() ||
-    !browserControlEnabled() ||
-    !identity.threadId
-  )
-    return 'denied';
-  const [authority] = await db<
-    {
-      online: boolean;
-      entitled: boolean;
-      has_grant: boolean;
-      default_target: { state: string; profile: unknown } | null;
-    }[]
-  >`
+) {
+  return db<AvailabilityRow[]>`
     with grants as (
       select g.enabled and g.revoked_at is null
         and g.profile->>'network' is distinct from 'local_sites'
@@ -57,7 +52,9 @@ export async function readDEntrySidebarBrowserAvailability(
         order by (state<>'revoked') desc,(state='online') desc,created_at desc,id limit 1
       ) end as default_target
     from grants`;
-  if (!authority) return 'denied';
+}
+
+function sidebarBrowserAvailability(authority: AvailabilityRow): Availability {
   if (!authority.entitled) {
     // Health publication can provision the first target and grant for an
     // eligible employee. Explicitly disabled authority stays denied.
@@ -69,7 +66,6 @@ export async function readDEntrySidebarBrowserAvailability(
         return 'denied';
     }
   }
-  if (!(await hasVocationalBrowserSkill(db, identity))) return 'denied';
   return authority.online ? 'available' : 'unavailable';
 }
 
@@ -82,10 +78,9 @@ type Row = {
   task_status: string;
   address: string | null;
   occupying_employee: string | null;
-  vocational_skill: Parameters<typeof hasVocationalBrowserSkillFromFacts>[0];
 };
 
-async function readSidebarBrowserRow(
+function sidebarBrowserRowQuery(
   db: Sql | TransactionSql,
   identity: DEntryIdentity,
   loginSessionId: string,
@@ -93,29 +88,31 @@ async function readSidebarBrowserRow(
 ) {
   const authority = db`
     r.state='running' and t.cancel_requested_at is null and w.expires_at>clock_timestamp()
-    and g.version=w.grant_version and g.enabled and g.revoked_at is null and g.transport='cloud'
+    and g.owner_id=w.owner_id and g.version=w.grant_version and g.enabled and g.revoked_at is null
+    and g.transport='cloud' and g.profile=w.profile
     and g.profile->>'network' is distinct from 'local_sites' and execution.id is not null
     and o.id is not null and o.snapshot->>'cancelRequestId' is null`;
   const live = db`
     (${authority}) and t.status='running'
-    and o.snapshot->>'status'='running' and o.lease_expires_at>clock_timestamp()`;
+    and o.snapshot->>'status'='running' and o.lease_expires_at>clock_timestamp()
+    and coalesce(t.started_at,clock_timestamp())+execution.timeout_seconds*interval '1 second'>clock_timestamp()`;
   const queued = db`
     (${authority}) and t.status='queued' and w.state='starting'
-    and (o.snapshot->>'status'='ready' or
+    and (o.snapshot->>'status' in ('ready','waiting_user') or
       (o.snapshot->>'status' in ('dispatched','running') and o.lease_expires_at>clock_timestamp()))`;
-  const [row] = await db<Row[]>`
+  const closing = db`
+    o.lease_expires_at>clock_timestamp()
+    and o.snapshot->>'status' in ('dispatched','running','cancel_requested')`;
+  return db<Row[]>`
     select w.id,w.grant_id,t.target_id,w.control_fence,t.status task_status,
-      case when w.stopped_at is null
-        and (w.state not in ('closed','close_pending','unknown') or (w.state='closed' and t.status='running'))
-        and not coalesce((${live}) or (${queued}),false)
-        then 'unknown' else w.state end state,
+      case when w.stopped_at is null and case
+        when w.state='close_pending' then not coalesce((${closing}),false)
+        when w.state='closed' then t.status='running' and not coalesce((${live}),false)
+        when w.state='unknown' then false
+        else not coalesce((${live}) or (${queued}),false)
+        end then 'unknown' else w.state end state,
       case when w.state='agent' and (${live}) then w.observation->>'url' end address,
-      ${
-        target
-          ? db`(select row_to_json(facts) from (${vocationalBrowserSkillFactsQuery(db, identity)}) facts)`
-          : db`null`
-      } as vocational_skill,
-      case when (${queued}) then (
+      case when (${queued}) and o.snapshot->>'status'<>'waiting_user' then (
         select left(coalesce(employee.profile->>'name',version.name),200)
         from allrice_runs active_run
         join allrice_managed_browser_tasks busy on busy.run_id=active_run.id
@@ -169,16 +166,15 @@ async function readSidebarBrowserRow(
     order by (w.stopped_at is null and (w.state<>'closed' or t.status='running')) desc,
       (t.status='running' and w.state not in ('closed','unknown')) desc,
       (w.state not in ('closed','unknown')) desc,w.created_at desc,w.id desc limit 1`;
-  return row;
 }
 
-/** The request boundary supplies a server-resolved DSH identity. Targeted reads
- * also prove the current execution and browser skill before returning a view. */
-export async function readDEntrySidebarBrowser(
+/** Evaluate the login, employee capability and view in the same read snapshot.
+ * Targeted reads only need the exact execution grant, so skip tenant availability. */
+async function readCurrentSidebarBrowser(
   identity: DEntryIdentity,
   loginSessionId: string,
-  target?: Pick<SidebarBrowserBinding, 'id' | 'fence'>,
-  db: Sql | TransactionSql = getDatabase(),
+  target: Pick<SidebarBrowserBinding, 'id' | 'fence'> | undefined,
+  db: Sql | TransactionSql,
 ) {
   if (
     !sidebarBrowserEnabled() ||
@@ -186,12 +182,63 @@ export async function readDEntrySidebarBrowser(
     !identity.threadId
   )
     return null;
-  const row = await readSidebarBrowserRow(db, identity, loginSessionId, target);
-  if (
-    !row ||
-    (target && !hasVocationalBrowserSkillFromFacts(row.vocational_skill))
-  )
+  const [current] = await db<
+    {
+      browser: Row | null;
+      availability: AvailabilityRow | null;
+      skill: Parameters<typeof hasVocationalBrowserSkillFromFacts>[0];
+    }[]
+  >`
+    select (select row_to_json(browser) from (${sidebarBrowserRowQuery(db, identity, loginSessionId, target)}) browser) as browser,
+      (select row_to_json(skill) from (${vocationalBrowserSkillFactsQuery(db, identity)}) skill) as skill,
+      ${target ? db`null` : db`(select row_to_json(availability) from (${sidebarBrowserAvailabilityQuery(db, identity)}) availability)`} as availability
+    from allrice_sessions login
+    where login.id=${loginSessionId} and login.user_id=${identity.personId}
+      and login.revoked_at is null and login.expires_at>clock_timestamp()`;
+  if (!current || !hasVocationalBrowserSkillFromFacts(current.skill))
     return null;
+  const availability = current.availability
+    ? sidebarBrowserAvailability(current.availability)
+    : 'available';
+  return {
+    availability,
+    observed:
+      availability === 'available' && current.browser
+        ? describeSidebarBrowser(current.browser)
+        : null,
+  };
+}
+
+export async function readDEntrySidebarBrowser(
+  identity: DEntryIdentity,
+  loginSessionId: string,
+  target?: Pick<SidebarBrowserBinding, 'id' | 'fence'>,
+  db: Sql | TransactionSql = getDatabase(),
+) {
+  return (
+    (await readCurrentSidebarBrowser(identity, loginSessionId, target, db))
+      ?.observed ?? null
+  );
+}
+
+export async function readDEntrySidebarBrowserStatus(
+  identity: DEntryIdentity,
+  loginSessionId: string,
+  db: Sql | TransactionSql = getDatabase(),
+) {
+  const current = await readCurrentSidebarBrowser(
+    identity,
+    loginSessionId,
+    undefined,
+    db,
+  );
+  return {
+    availability: current?.availability ?? 'denied',
+    view: current?.observed?.view ?? null,
+  };
+}
+
+function describeSidebarBrowser(row: Row) {
   const mode =
     row.task_status === 'queued' && row.state === 'starting'
       ? 'queued'

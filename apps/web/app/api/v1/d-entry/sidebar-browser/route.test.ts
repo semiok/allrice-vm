@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { beforeEach, expect, it, vi } from 'vitest';
 import {
-  readDEntrySidebarBrowserAvailability,
+  readDEntrySidebarBrowserStatus,
   clearSidebarBrowserLogins,
   readDEntrySidebarBrowser,
 } from '@allrice/database';
@@ -13,7 +13,7 @@ vi.mock('@allrice/database', async (original) => ({
   browserControlEnabled: () => true,
   requireDEntryNativeIdentity: async (_context: unknown, selection: unknown) =>
     selection,
-  readDEntrySidebarBrowserAvailability: vi.fn(),
+  readDEntrySidebarBrowserStatus: vi.fn(),
   clearSidebarBrowserLogins: vi.fn(async () => []),
   readDEntrySidebarBrowser: vi.fn(async () => null),
 }));
@@ -33,14 +33,18 @@ for (const key of [
 beforeEach(() => {
   vi.clearAllMocks();
   vi.stubEnv('ALLRICE_SIDEBAR_BROWSER_ENABLED', '1');
-  vi.mocked(readDEntrySidebarBrowserAvailability).mockResolvedValue(
-    'available',
-  );
+  vi.mocked(readDEntrySidebarBrowserStatus).mockResolvedValue({
+    availability: 'available',
+    view: null,
+  });
   return () => vi.unstubAllEnvs();
 });
 
 it('hides sidebar status from an employee without a current browser capability', async () => {
-  vi.mocked(readDEntrySidebarBrowserAvailability).mockResolvedValue('denied');
+  vi.mocked(readDEntrySidebarBrowserStatus).mockResolvedValue({
+    availability: 'denied',
+    view: null,
+  });
   expect((await GET(new Request(url))).status).toBe(404);
   expect(readDEntrySidebarBrowser).not.toHaveBeenCalled();
 });
@@ -59,12 +63,13 @@ it('hides a direct browser view after its binding loses authority', async () => 
 });
 
 it('keeps a provisional browser entry hidden until its default grant exists', async () => {
-  vi.mocked(readDEntrySidebarBrowserAvailability)
-    .mockResolvedValueOnce('unavailable')
-    .mockResolvedValueOnce('available');
+  vi.mocked(readDEntrySidebarBrowserStatus)
+    .mockResolvedValueOnce({ availability: 'unavailable', view: null })
+    .mockResolvedValueOnce({ availability: 'available', view: null });
   expect((await GET(new Request(url))).status).toBe(503);
   expect((await GET(new Request(url))).status).toBe(200);
-  expect(readDEntrySidebarBrowser).toHaveBeenCalledOnce();
+  expect(readDEntrySidebarBrowserStatus).toHaveBeenCalledTimes(2);
+  expect(readDEntrySidebarBrowser).not.toHaveBeenCalled();
 });
 
 function posted(chunks: string[]) {
@@ -84,7 +89,10 @@ function posted(chunks: string[]) {
 }
 
 it('accepts a bounded login deletion stream even after browser access ends', async () => {
-  vi.mocked(readDEntrySidebarBrowserAvailability).mockResolvedValue('denied');
+  vi.mocked(readDEntrySidebarBrowserStatus).mockResolvedValue({
+    availability: 'denied',
+    view: null,
+  });
   expect((await posted(['{"origin":', 'null}'])).status).toBe(200);
   expect(clearSidebarBrowserLogins).toHaveBeenCalledWith(
     { sessionId: 'login' },

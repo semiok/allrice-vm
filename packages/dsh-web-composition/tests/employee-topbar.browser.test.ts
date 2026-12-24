@@ -757,10 +757,29 @@ suite('installed employee topbar and native Start', () => {
       browserView = {
         ...browserView!,
         mode: 'queued',
-        occupyingEmployee: '自媒体内容官',
+        occupyingEmployee: null,
       };
       await sidebarSocket!.close({ code: 1000 });
+      await panel.getByText('等待浏览器任务启动', { exact: true }).waitFor();
+      expect(await panel.getByText('结束后自动为你接力').count()).toBe(0);
+      const sessionCard = page.locator('[data-allrice-sidebar-browser-card]');
+      await sessionCard
+        .getByText('云端浏览器 · 等待启动', { exact: true })
+        .click();
+      await sessionCard
+        .getByText('可在右栏查看页面与当前进度', { exact: true })
+        .waitFor();
+      expect(
+        await sessionCard.getByText('当前浏览结束后自动为你接力').count(),
+      ).toBe(0);
+      browserView = { ...browserView, occupyingEmployee: '自媒体内容官' };
       await panel.getByText('云端浏览器正由 自媒体内容官 使用中').waitFor();
+      await sessionCard
+        .getByText('云端浏览器 · 等待接力', { exact: true })
+        .waitFor();
+      await sessionCard
+        .getByText('当前浏览结束后自动为你接力', { exact: true })
+        .waitFor();
       await shot('sidebar-browser-1440-light-queue');
       browserView = { ...browserView, mode: 'closed' };
       await panel.getByText('云端实例已释放', { exact: true }).waitFor();

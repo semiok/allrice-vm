@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import type { Dir } from 'node:fs';
 import {
   lstat,
   mkdir,
+  opendir,
   readFile,
   readdir,
   readlink,
@@ -24,7 +26,7 @@ import {
 const run = promisify(execFile);
 const stopProofBatchSize = 64;
 const stopProofRetentionMs = 7 * 24 * 60 * 60 * 1000;
-let lastStopProof: string | undefined;
+let stopProofScan: { root: string; directory: Dir } | undefined;
 let lastStartProof: string | undefined;
 const leaseProofSchema = z.strictObject({
   workspaceId: UuidSchema,
@@ -181,17 +183,56 @@ export async function recoverDEntryBrowserStartCancellations(
   await unlink(path).catch(() => {});
 }
 
+function isMissing(error: unknown) {
+  return (
+    error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    error.code === 'ENOENT'
+  );
+}
+
 function readProofDirectory(root: string) {
   return readdir(root).catch((error: unknown) => {
-    if (
-      error &&
-      typeof error === 'object' &&
-      'code' in error &&
-      error.code === 'ENOENT'
-    )
-      return [];
+    if (isMissing(error)) return [];
     throw error;
   });
+}
+
+async function closeStopProofScan() {
+  const scan = stopProofScan;
+  stopProofScan = undefined;
+  await scan?.directory.close();
+}
+
+async function readStopProofBatch(root: string) {
+  if (stopProofScan && stopProofScan.root !== root) await closeStopProofScan();
+  if (!stopProofScan) {
+    try {
+      stopProofScan = {
+        root,
+        directory: await opendir(root, { bufferSize: stopProofBatchSize }),
+      };
+    } catch (error) {
+      if (isMissing(error)) return [];
+      throw error;
+    }
+  }
+  const files: string[] = [];
+  try {
+    for (let count = 0; count < stopProofBatchSize; count++) {
+      const entry = await stopProofScan.directory.read();
+      if (!entry) {
+        await closeStopProofScan();
+        break;
+      }
+      if (entry.isFile()) files.push(entry.name);
+    }
+    return files;
+  } catch (error) {
+    await closeStopProofScan();
+    throw error;
+  }
 }
 
 /** A lost DB receipt can be recovered from a proven exited process group on
@@ -199,37 +240,40 @@ function readProofDirectory(root: string) {
 export async function recoverSidebarBrowserStops(
   isOwned: (id: string) => boolean,
 ) {
-  if (!sidebarBrowserEnabled()) return;
+  if (!sidebarBrowserEnabled()) {
+    await closeStopProofScan();
+    return;
+  }
   const root = proofDirectory();
-  const files = await readProofDirectory(root);
-  files.sort();
-  const next = files.findIndex(
-    (file) => !lastStopProof || file > lastStopProof,
-  );
-  const start = next < 0 ? 0 : next;
-  const selected = files.slice(start, start + stopProofBatchSize);
-  lastStopProof = selected.at(-1);
+  const selected = await readStopProofBatch(root);
   const now = Date.now();
-  const filesById = new Map<
-    string,
-    {
-      path: string;
-      stat: Awaited<ReturnType<typeof lstat>>;
-      expired: boolean;
-    }
-  >();
+  const candidates: {
+    id: string;
+    path: string;
+    stat: Awaited<ReturnType<typeof lstat>>;
+    temporary: boolean;
+    expired: boolean;
+  }[] = [];
   const proofs: Parameters<typeof recordRecoveredDEntryBrowserStops>[0] = [];
   for (const file of selected) {
-    const id = UuidSchema.safeParse(
-      file.endsWith('.json') ? file.slice(0, -5) : '',
-    );
+    const parts = file.split('.');
+    const temporary =
+      parts.length === 3 &&
+      parts[2] === 'tmp' &&
+      UuidSchema.safeParse(parts[1]).success;
+    if (!temporary && (parts.length !== 2 || parts[1] !== 'json')) continue;
+    const id = UuidSchema.safeParse(parts[0]);
     if (!id.success || isOwned(id.data)) continue;
     const path = join(root, file);
     const stat = await lstat(path).catch(() => null);
     if (!stat?.isFile()) continue;
     const old = now - stat.mtimeMs >= stopProofRetentionMs;
-    const entry = { path, stat, expired: false };
-    filesById.set(id.data, entry);
+    const entry = { id: id.data, path, stat, temporary, expired: false };
+    candidates.push(entry);
+    if (temporary) {
+      entry.expired = old;
+      continue;
+    }
     if (stat.size > 2048) {
       entry.expired = old;
       continue;
@@ -269,12 +313,15 @@ export async function recoverSidebarBrowserStops(
   }
   const [accepted, missing] = await Promise.all([
     recordRecoveredDEntryBrowserStops(proofs),
-    readMissingSidebarBrowserStopWorkspaces([...filesById.keys()]),
+    readMissingSidebarBrowserStopWorkspaces(
+      candidates.filter(({ temporary }) => !temporary).map(({ id }) => id),
+    ),
   ]);
   const removable = new Set([...accepted, ...missing]);
   await Promise.all(
-    [...filesById].map(async ([id, entry]) => {
-      if (!entry.expired && !removable.has(id)) return;
+    candidates.map(async (entry) => {
+      if (!entry.expired && (entry.temporary || !removable.has(entry.id)))
+        return;
       const current = await lstat(entry.path).catch(() => null);
       if (
         current?.isFile() &&
@@ -282,7 +329,7 @@ export async function recoverSidebarBrowserStops(
         current.ino === entry.stat.ino &&
         current.mtimeMs === entry.stat.mtimeMs &&
         current.size === entry.stat.size &&
-        !isOwned(id)
+        !isOwned(entry.id)
       )
         await unlink(entry.path).catch(() => {});
     }),

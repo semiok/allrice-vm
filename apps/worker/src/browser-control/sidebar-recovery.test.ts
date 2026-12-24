@@ -79,7 +79,7 @@ it('recovers an exited browser process group after the healthy Worker releases o
   }
 });
 
-it('sweeps confirmed missing and expired unusable proofs without dropping recoverable leases', async () => {
+it('sweeps abandoned proofs and temporary writes in bounded batches and preserves recoverable leases', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sidebar-orphan-proof-'));
   const directory = join(root, 'sidebar-browser-stops');
   await mkdir(directory);
@@ -90,6 +90,11 @@ it('sweeps confirmed missing and expired unusable proofs without dropping recove
   const recent = randomUUID();
   const recoverable = randomUUID();
   const owned = randomUUID();
+  const temporaryProofs = Array.from(
+    { length: 66 },
+    () => `${randomUUID()}.${randomUUID()}.tmp`,
+  );
+  const freshTemporary = `${randomUUID()}.${randomUUID()}.tmp`;
   const expiredAt = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
   const write = (id: string, value: string) =>
     writeFile(join(directory, `${id}.json`), value);
@@ -120,15 +125,28 @@ it('sweeps confirmed missing and expired unusable proofs without dropping recove
         age(recoverable),
       ),
       write(owned, oldProof(owned, false)).then(() => age(owned)),
+      writeFile(join(directory, freshTemporary), '{truncated'),
+      ...temporaryProofs.map(async (name) => {
+        const path = join(directory, name);
+        await writeFile(path, '{truncated');
+        await utimes(path, expiredAt, expiredAt);
+      }),
     ]);
     readMissing.mockImplementation(async (ids) =>
       ids.filter((id) => id === missing),
     );
     recover.mockResolvedValue([]);
-    for (let sweep = 0; sweep < 2; sweep++)
-      await recoverSidebarBrowserStops((id) => id === owned);
-    expect(await readdir(directory)).toEqual(
-      [recent, recoverable, owned].map((id) => `${id}.json`).sort(),
+    const isOwned = (id: string) => id === owned;
+    await recoverSidebarBrowserStops(isOwned);
+    const remaining = new Set(await readdir(directory));
+    expect(temporaryProofs.some((file) => remaining.has(file))).toBe(true);
+    for (let sweep = 0; sweep < 3; sweep++)
+      await recoverSidebarBrowserStops(isOwned);
+    expect((await readdir(directory)).sort()).toEqual(
+      [
+        ...[recent, recoverable, owned].map((id) => `${id}.json`),
+        freshTemporary,
+      ].sort(),
     );
     expect(recover).toHaveBeenCalledWith([
       expect.objectContaining({ workspaceId: recoverable }),
