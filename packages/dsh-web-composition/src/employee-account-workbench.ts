@@ -23,7 +23,6 @@ import type {
 import type { ModelSelection } from '@deepseek-ai/dsh-api-remotes/client';
 import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client';
 import type {
-  AccountDraftCleanupScope,
   EmployeeDraftHandoff,
   EmployeeDraftHandoffScope,
   EmployeeDraftHandoffSnapshot,
@@ -193,7 +192,6 @@ export interface EmployeeAccountWorkbenchPort {
   stopOpeningHistory?(root: AccountWorkbenchRoot): boolean;
   readonly sessionMuxBudget?: EmployeeSessionMuxBudget;
   readonly loginSessionId?: string;
-  readonly withdrawnDraftScope?: AccountDraftCleanupScope;
   readonly sidebarBrowserEnabled?: boolean;
   readonly firstPrompt?: AccountFirstPromptTracker;
   captureDraftSelection?(
@@ -396,27 +394,26 @@ export function bindEmployeeAccountWorkbench(
       const watchedRoots = new WeakSet<AccountWorkbenchRoot>();
       const conversation = native.conversation as ConversationController;
       const parkedAttachments = new Map<string, EmployeeDraftHandoffSnapshot>();
+      const parkedDraftKey = (scope: EmployeeDraftHandoffScope) =>
+        scope.threadId + '/' + scope.employeeVersionId;
       const offDraftHandoff = port.bindDraftHandoff?.(() => {
-        const drafts = new Map(
-          [...parkedAttachments].filter(([, { scope }]) =>
-            draftScopeCurrent(scope),
-          ),
-        );
+        const drafts = new Map(parkedAttachments);
         const root = activeRoot();
         if (root) {
           const scope = draftScope(root);
+          const key = parkedDraftKey(scope);
           if (
             draftScopeCurrent(scope) &&
-            (scope.unpublished || drafts.has(scope.threadId))
+            (scope.unpublished || drafts.has(key))
           ) {
-            const parked = drafts.get(scope.threadId);
-            drafts.delete(scope.threadId);
+            const parked = drafts.get(key);
+            drafts.delete(key);
             const nativeDraft =
               parked?.editor &&
               readNativeDraftValue(scope.nativeSessionId, parked.editor.text);
             const pendingPrefill =
               request?.prefillThreadId === scope.threadId && request.prefill;
-            drafts.set(scope.threadId, {
+            drafts.set(key, {
               files: [],
               ...parked,
               scope,
@@ -1476,7 +1473,8 @@ export function bindEmployeeAccountWorkbench(
           let snapshot = input.state.getSnapshot();
           const scope = draftScope(root);
           if (!draftScopeCurrent(scope)) return;
-          if (!scope.unpublished && checkpoint !== undefined) {
+          const key = parkedDraftKey(scope);
+          if (tracker?.wasAccepted(root) && checkpoint !== undefined) {
             checkpoint = undefined;
             writeDraftCheckpoint(port.loginSessionId, storedScope);
           }
@@ -1564,7 +1562,8 @@ export function bindEmployeeAccountWorkbench(
             snapshot.attachmentIds,
           );
           const files = attachments.map(({ file }) => file);
-          if (scope.unpublished || files.length || submitted) {
+          const dirty = occupiedInput(snapshot);
+          if (scope.unpublished || dirty || submitted) {
             const handoff: EmployeeDraftHandoffSnapshot = {
               scope,
               files,
@@ -1606,12 +1605,9 @@ export function bindEmployeeAccountWorkbench(
                 },
               }),
             };
-            parkedAttachments.set(scope.threadId, handoff);
+            parkedAttachments.set(key, handoff);
             queueMicrotask(() => {
-              if (
-                !signal.aborted &&
-                parkedAttachments.get(scope.threadId) === handoff
-              ) {
+              if (!signal.aborted && parkedAttachments.get(key) === handoff) {
                 handoff.nativeDraft = readNativeDraftValue(
                   scope.nativeSessionId,
                   snapshot.draft,
@@ -1634,8 +1630,7 @@ export function bindEmployeeAccountWorkbench(
                 }
               }
             });
-          } else parkedAttachments.delete(scope.threadId);
-          const dirty = occupiedInput(snapshot);
+          } else parkedAttachments.delete(key);
           if (dirty !== observedDrafts.get(root)) {
             observedDrafts.set(root, dirty);
             port.protectBlankDraft?.(root, dirty);
@@ -1797,17 +1792,15 @@ export function bindEmployeeAccountWorkbench(
         transferred?: EmployeeDraftHandoff,
         persisted?: DraftInput,
       ) {
-        const { threadId } = root.target;
-        const parked = parkedAttachments.get(threadId);
-        parkedAttachments.delete(threadId);
         const scope = draftScope(root);
         if (!draftScopeCurrent(scope)) return;
+        const key = parkedDraftKey(scope);
+        const parked = parkedAttachments.get(key);
+        parkedAttachments.delete(key);
         const input = native.conversation.input.for(binding.ctx);
         const saved: EmployeeDraftHandoff | undefined =
           transferred ??
-          (parked && parked.scope.employeeVersionId === scope.employeeVersionId
-            ? parked
-            : undefined) ??
+          parked ??
           (persisted
             ? { files: [], nativeDraft: JSON.stringify(persisted) }
             : undefined);
@@ -3565,9 +3558,6 @@ export function bindEmployeeAccountWorkbench(
       );
       const offDirectory = port.subscribeDirectory(() => {
         reconcileDirectoryQueryScopes();
-        for (const [threadId, snapshot] of parkedAttachments)
-          if (!draftScopeCurrent(snapshot.scope))
-            parkedAttachments.delete(threadId);
         refreshSidebarCatalog(
           request?.signal.aborted ? undefined : request?.creationReceipt,
         );

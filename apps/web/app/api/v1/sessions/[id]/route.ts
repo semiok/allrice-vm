@@ -1,8 +1,8 @@
 import {
-  DEntrySelectionInputSchema,
   DEntrySessionChangeSchema,
   DEntrySessionChangeResultSchema,
-  UuidSchema,
+  accountThreadStartupSchema,
+  accountSocketQuerySchema,
 } from '@allrice/contracts';
 import {
   DataAccessError,
@@ -22,7 +22,10 @@ import {
   requestAccountWorkbench,
   requestDEntryWorker,
 } from '../../../../../lib/d-entry/native-worker';
-import { dEntryErrorResponse } from '../../../../../lib/d-entry/responses';
+import {
+  dEntryErrorResponse,
+  identityDenialResponse,
+} from '../../../../../lib/d-entry/responses';
 import { bindBrowserReply } from '../../../../../lib/d-entry/account-workbench-http';
 import { browserAccountPublication } from '../../../../../lib/d-entry/brand-media-portal';
 
@@ -62,16 +65,16 @@ export async function PATCH(
   const query = new URL(request.url).searchParams;
   const entry = query.getAll('entry');
   if (entry.length) {
+    const expectedSession =
+      request.headers.get('x-allrice-expected-session-id')?.toLowerCase() ??
+      null;
     try {
       const context = await authenticateNativeRequest(request);
-      const expected = request.headers.get('x-allrice-expected-viewer-id');
-      if (expected && expected !== context.actor.id)
-        throw new DataAccessError('authorization_denied');
-      const expectedSession = request.headers.get(
-        'x-allrice-expected-session-id',
-      );
       if (expectedSession !== null && expectedSession !== context.sessionId)
         throw new DataAccessError('authentication_required');
+      const expected = request.headers.get('x-allrice-expected-viewer-id');
+      if (expected && expected.toLowerCase() !== context.actor.id)
+        throw new DataAccessError('authorization_denied');
       if (
         entry.length !== 1 ||
         entry[0] !== '4.0' ||
@@ -79,9 +82,7 @@ export async function PATCH(
         query.getAll('employeeInstanceId').length !== 1
       )
         throw new SyntaxError('Invalid session entry');
-      const selection = DEntrySelectionInputSchema.extend({
-        threadId: UuidSchema,
-      }).parse({
+      const selection = accountThreadStartupSchema.parse({
         workspaceId: workspaceId(request),
         employeeInstanceId: query.get('employeeInstanceId'),
         threadId: (await route.params).id,
@@ -94,7 +95,10 @@ export async function PATCH(
         'history',
       );
       const rawAccount = request.headers.get('x-allrice-account-id');
-      const account = rawAccount === null ? null : UuidSchema.parse(rawAccount);
+      const account =
+        rawAccount === null
+          ? null
+          : accountSocketQuerySchema.shape.accountId.parse(rawAccount);
       if ('unavailable' in change && (account === null || !expectedSession))
         throw new DataAccessError('authorization_denied');
       const publication = account
@@ -182,7 +186,10 @@ export async function PATCH(
         );
       return Response.json({ session }, options);
     } catch (error) {
-      return dEntryErrorResponse(error);
+      return (
+        identityDenialResponse(error, expectedSession, 410) ??
+        dEntryErrorResponse(error)
+      );
     }
   }
   try {

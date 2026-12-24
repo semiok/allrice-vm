@@ -17,7 +17,6 @@ import {
   UsernameSchema,
   ChangePasswordInputSchema,
   UuidSchema,
-  type AccountEntryDraftScope,
   type Membership,
   type RequestContext,
   type Role,
@@ -63,27 +62,38 @@ export class IdentityError extends Error {
       | 'authorization_denied'
       | 'portal_account_mismatch'
       | 'tenant_context_invalid',
-    public readonly tenantDenial?: {
-      loginSessionId: string;
-      scope: AccountEntryDraftScope;
-    },
+    public readonly loginSessionId?: string,
   ) {
     super(code);
   }
 }
 
-/** An organization-level refusal covers the login only if there is no other active tenant. */
-export async function readOrganizationDraftDenial(
-  { organizationId, personId }: { organizationId: string; personId: string },
-  sql: ReturnType<typeof getDatabase> | postgres.TransactionSql = getDatabase(),
+export async function findWritableOrganizationWorkspace(
+  context: Pick<
+    RequestContext,
+    'actor' | 'organizationId' | 'workspaceId' | 'sessionId'
+  >,
 ) {
-  const [other] = await sql`select 1 from allrice_memberships m
-    join allrice_organizations o on o.id=m.organization_id and o.archived_at is null
-    where m.user_id=${personId} and m.active and m.organization_id<>${organizationId}
-      and (m.workspace_id is null or exists(select 1 from allrice_workspaces w
-        where w.id=m.workspace_id and w.organization_id=m.organization_id and w.archived_at is null))
-    limit 1`;
-  return other ? { organizationId } : ('account' as const);
+  if (context.actor.type !== 'user') return null;
+  const { workspaceId } = context;
+  const sessionId = context.sessionId ?? null;
+  const sql = getDatabase();
+  const [workspace] = await sql<{ id: string }[]>`
+    select w.id from allrice_workspaces w
+    join allrice_organizations o
+      on o.id=w.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
+    join allrice_users u on u.id=${context.actor.id} and u.status='active'
+    where w.organization_id=${context.organizationId} and w.archived_at is null
+      and (${workspaceId}::uuid is null or w.id=${workspaceId})
+      and (${sessionId}::uuid is null or exists(select 1 from allrice_sessions s
+        where s.id=${sessionId} and s.user_id=u.id and s.revoked_at is null
+          and s.expires_at>clock_timestamp()))
+      and exists (select 1 from allrice_memberships m
+        where m.organization_id=w.organization_id and m.user_id=u.id
+          and m.active and m.role in ('admin','member')
+          and (m.workspace_id is null or m.workspace_id=w.id))
+    order by (w.id=${context.workspaceId}) desc nulls last,w.created_at,w.id limit 1`;
+  return workspace?.id ?? null;
 }
 
 function derivePassword(password: string, salt: Buffer) {
@@ -531,7 +541,7 @@ async function resolveSessionContext(
     join allrice_organizations o on o.id=m.organization_id and o.archived_at is null
     where m.user_id = ${session.user_id} and m.active = true
       and (m.workspace_id is null or exists (select 1 from allrice_workspaces w
-        where w.id=m.workspace_id and w.archived_at is null))
+        where w.id=m.workspace_id and w.organization_id=m.organization_id and w.archived_at is null))
     order by m.created_at, m.id
   `;
   const organizationId = tenant.organizationId
@@ -574,22 +584,7 @@ async function resolveSessionContext(
         requestId: null,
       });
     }
-    const [previous] = selectedOrganization
-      ? await sql`select 1 from allrice_memberships
-          where user_id=${session.user_id} and organization_id=${selectedOrganization}
-          limit 1`
-      : [];
-    throw new IdentityError(
-      'tenant_context_invalid',
-      !memberships.length
-        ? { loginSessionId: session.id, scope: 'account' }
-        : previous && selectedOrganization
-          ? {
-              loginSessionId: session.id,
-              scope: { organizationId: selectedOrganization },
-            }
-          : undefined,
-    );
+    throw new IdentityError('tenant_context_invalid', session.id);
   }
   let selectedWorkspace: string | null = null;
   if (tenant.workspaceId) {
@@ -610,18 +605,19 @@ async function resolveSessionContext(
       throw new IdentityError('tenant_context_invalid');
     }
     const selected = workspaceId.data.toLowerCase();
-    const [workspace] = await sql<{ archived: boolean }[]>`
-      select archived_at is not null as archived from allrice_workspaces
-      where id = ${selected}
-        and organization_id = ${selectedOrganization}
-    `;
     const permitted = memberships.some(
       (membership) =>
         membership.organization_id === selectedOrganization &&
         (membership.workspace_id === null ||
           membership.workspace_id === selected),
     );
-    if (!workspace || workspace.archived || !permitted) {
+    const [workspace] = permitted
+      ? await sql<{ archived: boolean }[]>`
+          select archived_at is not null as archived from allrice_workspaces
+          where id=${selected} and organization_id=${selectedOrganization}
+        `
+      : [];
+    if (!workspace || workspace.archived) {
       if (options?.auditTenantDenials)
         await recordAudit({
           organizationId: selectedOrganization,
@@ -634,13 +630,7 @@ async function resolveSessionContext(
           reason: 'workspace_membership_missing',
           requestId: null,
         });
-      throw new IdentityError(
-        'tenant_context_invalid',
-        workspace && {
-          loginSessionId: session.id,
-          scope: { workspaceId: selected },
-        },
-      );
+      throw new IdentityError('tenant_context_invalid', session.id);
     }
     selectedWorkspace = selected;
   }

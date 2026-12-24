@@ -2,7 +2,7 @@ const portalNavigationPath =
   /^\/(chatflow|runtime-console|workspace|employees|automation)(\/|$)/;
 export const referenceShortLinkPath = /^\/r\/[A-Za-z0-9_-]{22}$/;
 const sensitiveNavigationKey =
-  /^(?:password|pass|pwd|token|session_?token|access_?token|refresh_?token|id_?token|authorization|cookie|allrice_session|api_?key|secret)$/i;
+  /^(?:password|pass|pwd|token|session_?token|access_?token|refresh_?token|id_?token|authorization|cookie|allrice_session|api_?key|secret|__allrice_login)$/i;
 
 export const portalNavigationPatterns = JSON.stringify([
   portalNavigationPath.source,

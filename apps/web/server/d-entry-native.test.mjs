@@ -8,13 +8,11 @@ import { URLSearchParams } from 'node:url';
 import {
   accountBrowserPresencePing,
   accountDocumentRoutingHeader,
-  accountEntryDraftScopeHeader,
   accountEntrySessionHeader,
   accountFramePrefix,
   accountMuxSeatStream,
   accountMuxStreamLimit,
   accountPortalDeadlineHeader,
-  accountSelectionDeniedHeader,
 } from '@allrice/contracts';
 import {
   accountNavigationClaimPrefix,
@@ -225,25 +223,13 @@ it('classifies root documents before Next and requires publication at the final 
 const deniedEntryEmployee = randomUUID();
 const deniedEntryThread = randomUUID();
 it.each([
-  [
-    'workspace withdrawal',
-    new DEntryAccountBrowserRevoked('workspace'),
-    403,
-    'workspace',
-  ],
-  [
-    'account withdrawal',
-    new DEntryAccountBrowserRevoked('account'),
-    403,
-    'account',
-  ],
+  ['workspace withdrawal', new DEntryAccountBrowserRevoked(), 403],
   [
     'withdrawn employee',
     new DEntryAccountPublicationSourceDenied('authorization_denied', {
       employeeInstanceId: deniedEntryEmployee,
     }),
     403,
-    { employeeInstanceId: deniedEntryEmployee },
   ],
   [
     'archived thread',
@@ -252,13 +238,12 @@ it.each([
       threadId: deniedEntryThread,
     }),
     403,
-    { employeeInstanceId: deniedEntryEmployee, threadId: deniedEntryThread },
   ],
-  ['expired login', new DataAccessError('authentication_required'), 401, null],
-  ['unconfirmed failure', new Error('database unavailable'), 503, null],
+  ['expired login', new DataAccessError('authentication_required'), 401],
+  ['unconfirmed failure', new Error('database unavailable'), 503],
 ])(
-  'keeps only the confirmed draft scope at an entry HTTP handoff with %s',
-  async (_reason, error, status, expectedScope) => {
+  'sends a login receipt only after confirmed expiry at the HTTP handoff (%s)',
+  async (_reason, error, status) => {
     const f = await fixture();
     const { organizationId, workspaceId, personId } = f.worker.identity;
     const loginSessionId = randomUUID();
@@ -295,29 +280,21 @@ it.each([
     const denied = await entry();
     expect(denied.status).toBe(status);
     expect(denied.headers.get(accountEntrySessionHeader)).toBe(
-      status === 503 ? null : loginSessionId,
+      status === 401 ? loginSessionId : null,
     );
-    expect(
-      JSON.parse(denied.headers.get(accountEntryDraftScopeHeader) ?? 'null'),
-    ).toEqual(
-      expectedScope === 'workspace'
-        ? { workspaceId }
-        : expectedScope && typeof expectedScope === 'object'
-          ? { workspaceId, ...expectedScope }
-          : expectedScope,
-    );
+    expect(denied.headers.has('x-allrice-entry-draft-scope')).toBe(false);
     expect(await denied.text()).toBe('');
     bind = false;
     const unbound = await entry();
     expect(unbound.status).toBe(503);
     expect(unbound.headers.has(accountEntrySessionHeader)).toBe(false);
-    expect(unbound.headers.has(accountEntryDraftScopeHeader)).toBe(false);
+    expect(unbound.headers.has('x-allrice-entry-draft-scope')).toBe(false);
     expect(await unbound.text()).toBe('');
   },
 );
 
 it.each(['prepare', 'first-entry', 'bootstrap'])(
-  'keeps transient %s publication failure retryable and scopes confirmed account withdrawal',
+  'keeps transient %s publication failure retryable and refuses withdrawn authority',
   async (endpoint) => {
     const f = await fixture();
     const { organizationId, workspaceId, personId } = f.worker.identity;
@@ -349,12 +326,16 @@ it.each(['prepare', 'first-entry', 'bootstrap'])(
       });
     const unavailable = await request();
     expect(unavailable.status).toBe(503);
-    expect(unavailable.headers.has(accountSelectionDeniedHeader)).toBe(false);
+    expect(unavailable.headers.has('x-allrice-account-selection-denied')).toBe(
+      false,
+    );
     expect(await unavailable.text()).toBe('');
-    failure = new DEntryAccountBrowserRevoked('account');
+    failure = new DEntryAccountBrowserRevoked();
     const denied = await request();
     expect(denied.status).toBe(403);
-    expect(denied.headers.get(accountSelectionDeniedHeader)).toBe('account');
+    expect(denied.headers.has('x-allrice-account-selection-denied')).toBe(
+      false,
+    );
     expect(await denied.text()).toBe('');
   },
 );
@@ -402,7 +383,7 @@ it.each([
   },
 );
 
-it('carries confirmed workspace authority loss on an ordinary RPC final publication', async () => {
+it('refuses withdrawn workspace authority at ordinary RPC publication', async () => {
   const f = await fixture();
   const { organizationId, workspaceId, personId } = f.worker.identity;
   f.server.on('request', (request, response) => {
@@ -429,7 +410,7 @@ it('carries confirmed workspace authority loss on an ordinary RPC final publicat
         response.end('{"value":"private"}');
       },
       async () => {
-        throw new DEntryAccountBrowserRevoked('workspace');
+        throw new DEntryAccountBrowserRevoked();
       },
     );
   });
@@ -441,9 +422,7 @@ it('carries confirmed workspace authority loss on an ordinary RPC final publicat
     },
   );
   expect(reply.status).toBe(410);
-  expect(reply.headers.get(accountEntryDraftScopeHeader)).toBe(
-    JSON.stringify({ workspaceId }),
-  );
+  expect(reply.headers.has('x-allrice-entry-draft-scope')).toBe(false);
   expect(await reply.text()).toBe('');
 });
 
@@ -1534,7 +1513,9 @@ it.for([
     expect((await closed)[0]).toBe(announce ? 4403 : closeCode);
     expect(frames).toEqual([
       'native reply frame',
-      ...(noticeExpected ? ['allrice-account-v1 {"type":"revoked"}'] : []),
+      ...(noticeExpected || announce
+        ? ['allrice-account-v1 {"type":"revoked"}']
+        : []),
     ]);
   },
 );
@@ -1653,7 +1634,7 @@ async function openAccountMuxFixture() {
   };
 }
 
-it('relays a scoped Worker withdrawal ahead of queued publication and closes the browser', async () => {
+it('relays a Worker withdrawal ahead of queued publication and closes the browser', async () => {
   const f = await openAccountMuxFixture();
   const gate = deferred();
   const release = deferred();
@@ -1679,14 +1660,14 @@ it('relays a scoped Worker withdrawal ahead of queued publication and closes the
     f.revoke(draftScope);
     expect((await closed)[0]).toBe(4403);
     expect(frames).toEqual([
-      accountFramePrefix + JSON.stringify({ type: 'revoked', draftScope }),
+      accountFramePrefix + JSON.stringify({ type: 'revoked' }),
     ]);
   } finally {
     release.resolve();
   }
 });
 
-it('delivers a scoped Worker terminal received during the upgrade before closing the browser', async () => {
+it('delivers a Worker terminal received during the upgrade before closing the browser', async () => {
   let terminal;
   const f = await fixture((url, options) => {
     const socket = new WebSocket(url, options);
@@ -1724,7 +1705,9 @@ it('delivers a scoped Worker terminal received during the upgrade before closing
   const frames = [];
   browser.on('message', (frame) => frames.push(frame.toString()));
   expect((await once(browser, 'close'))[0]).toBe(4403);
-  expect(frames).toEqual([terminal]);
+  expect(frames).toEqual([
+    accountFramePrefix + JSON.stringify({ type: 'revoked' }),
+  ]);
 });
 
 it('publishes an account-only terminal after a model disclosure source is denied', async () => {
@@ -3875,8 +3858,10 @@ it('invalidates navigation guard locally before sending release ping and blocks 
     },
   );
   expect(deniedReply.status).toBe(503);
-  expect(deniedReply.headers.has(accountEntryDraftScopeHeader)).toBe(false);
-  expect(deniedReply.headers.has(accountSelectionDeniedHeader)).toBe(false);
+  expect(deniedReply.headers.has('x-allrice-entry-draft-scope')).toBe(false);
+  expect(deniedReply.headers.has('x-allrice-account-selection-denied')).toBe(
+    false,
+  );
   expect(await deniedReply.text()).toBe('');
   expect(httpNativeWriteCount).toBe(0);
   await vi.waitFor(() => expect(releases).toContain(claims[3].claimId));
@@ -3890,12 +3875,7 @@ it('invalidates navigation guard locally before sending release ping and blocks 
     },
   );
   expect(targetReply.status).toBe(403);
-  expect(
-    JSON.parse(targetReply.headers.get(accountEntryDraftScopeHeader)),
-  ).toEqual({
-    workspaceId: f.worker.identity.workspaceId,
-    employeeInstanceId: selectedEmployee,
-  });
+  expect(targetReply.headers.has('x-allrice-entry-draft-scope')).toBe(false);
   expect(await targetReply.text()).toBe('');
   expect(httpNativeWriteCount).toBe(0);
   await vi.waitFor(() => expect(releases).toContain(claims[4].claimId));

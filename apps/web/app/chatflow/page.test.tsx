@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEntrySelectionInputSchema,
   encodeReferenceShortId,
@@ -34,6 +34,10 @@ const entry = vi.hoisted(() => ({
   savedSelection: vi.fn(),
   attempt: vi.fn(),
   assertSelection: vi.fn(),
+  assertNative: vi.fn(),
+  releasedOrganization: vi.fn(),
+  writableWorkspace: vi.fn(),
+  organizationDenial: vi.fn(),
   startup: vi.fn(),
   prime: vi.fn(),
 }));
@@ -42,6 +46,10 @@ vi.mock('@allrice/database', async (importOriginal) => ({
   prepareDEntryEntryAssignments: entry.prepareAssignments,
   isDEntryFirstEmployee: entry.first,
   requireDEntryAccountStartupIdentity: entry.assertSelection,
+  requireDEntryNativeIdentity: entry.assertNative,
+  readDEntryOrganizationRelease: entry.releasedOrganization,
+  findWritableOrganizationWorkspace: entry.writableWorkspace,
+  readOrganizationDraftDenial: entry.organizationDenial,
   findExistingDEntryAccountThread: (
     context: Parameters<typeof Database.findExistingDEntryAccountThread>[0],
     selection: Parameters<typeof Database.findExistingDEntryAccountThread>[1],
@@ -71,7 +79,19 @@ vi.mock('next/navigation', () => ({
 }));
 vi.mock('../../lib/identity/session', async (original) => ({
   ...(await original<typeof Session>()),
-  getRequestContext: entry.context,
+  getRequestContext: async (
+    request: Request,
+    target?: {
+      organizationId: string;
+      workspaceId: string;
+    },
+  ) => {
+    const context = await entry.context(request, target);
+    if (!context || !target) return context;
+    if (context.workspaceId && context.workspaceId !== target.workspaceId)
+      return null;
+    return { ...context, ...target };
+  },
   requireRequestContext: async () => {
     const context = await entry.context();
     if (!context) throw new DataAccessError('authentication_required');
@@ -139,6 +159,12 @@ async function openEntry(selectors: Record<string, string | string[]> = {}) {
 }
 
 describe('ChatFlow 4.2 default entry routing', () => {
+  beforeEach(() => {
+    entry.releasedOrganization.mockResolvedValue({ released: true });
+    entry.organizationDenial.mockResolvedValue('account');
+    entry.writableWorkspace.mockResolvedValue(null);
+    entry.assertNative.mockResolvedValue(undefined);
+  });
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.resetAllMocks();
@@ -409,7 +435,8 @@ describe('ChatFlow 4.2 default entry routing', () => {
     const input = { searchParams: Promise.resolve({}) };
     await expect(ChatFlowPage(input)).rejects.toThrow('/');
     const denied = await EmployeeNativeEntryPage(input);
-    expect(denied.props).toEqual({ status: 'denied' });
+    expect(denied.type).toBe(EmployeeAccountEntry);
+    expect(denied.props).toEqual({});
     expect(entry.find).not.toHaveBeenCalled();
   });
 

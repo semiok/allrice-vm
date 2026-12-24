@@ -40,26 +40,17 @@ export function startAccountDocument(
     if (recovering) return;
     recovering = true;
     await entry.close();
-    await finishAccountDraftCleanup(draftCleanup);
+    await finishAccountDraftCleanup(
+      draftCleanup,
+      reason === 'denied' ? { saving: true } : undefined,
+    );
     const query = new URLSearchParams(location.search);
     query.delete('mode');
     if (reason === 'sign-in') {
       const next = '/?' + query.toString();
       location.replace('/login?' + new URLSearchParams({ next }));
     } else {
-      const denied = workbench.withdrawnDraftScope;
-      const destination =
-        reason === 'failed'
-          ? query
-          : new URLSearchParams(
-              denied?.employeeInstanceId && {
-                workspaceId: denied.workspaceId,
-                employeeInstanceId: denied.employeeInstanceId,
-                ...(denied.threadId
-                  ? { threadId: denied.threadId }
-                  : { mode: 'draft' }),
-              },
-            );
+      const destination = reason === 'failed' ? query : new URLSearchParams();
       destination.set('openError', reason);
       location.replace('/?' + destination.toString());
     }

@@ -2,13 +2,23 @@ import { Button, StatusNotice } from '@allrice/ui/workbench';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 
-function DraftCleanupRetry({ retry }: { retry(): void }) {
+function DraftCleanupRetry({
+  retry,
+  saving,
+}: {
+  retry(): void;
+  saving?: true;
+}) {
   const button = useRef<HTMLElement>(null);
   const [pending, setPending] = useState(false);
   useLayoutEffect(() => button.current?.focus(), []);
   return (
     <StatusNotice tone="danger">
-      <p>暂时无法清理本地会话草稿，请重试。</p>
+      <p>
+        {saving
+          ? '暂时无法保存未发送的草稿。请在浏览器存储可用后重试。'
+          : '暂时无法清理本地会话草稿，请重试。'}
+      </p>
       <Button
         ref={button}
         loading={pending}
@@ -26,7 +36,7 @@ function DraftCleanupRetry({ retry }: { retry(): void }) {
 /** Keep the retired document closed until storage cleanup settles. */
 export async function finishAccountDraftCleanup(
   cleanup: () => Promise<boolean>,
-  options?: { keepEntry?: true },
+  options?: { keepEntry?: true; saving?: true },
 ) {
   if (await cleanup()) return;
   const shield = document.body.querySelector(
@@ -45,7 +55,13 @@ export async function finishAccountDraftCleanup(
   try {
     do {
       await new Promise<void>((retry) => {
-        view.render(<DraftCleanupRetry key={attempt++} retry={retry} />);
+        view.render(
+          <DraftCleanupRetry
+            key={attempt++}
+            retry={retry}
+            saving={options?.saving}
+          />,
+        );
       });
     } while (!(await cleanup()));
   } finally {

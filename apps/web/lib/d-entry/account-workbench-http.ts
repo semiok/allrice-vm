@@ -18,7 +18,6 @@ import {
   accountDraftModelCatalogEndpoint,
   accountDraftModelCatalogInput,
   accountDraftStartupSchema,
-  accountEntryDraftScopeHeader,
   accountEntrySessionHeader,
   accountModelSelectionRevisionHeader,
   accountFirstEntryRequest,
@@ -28,7 +27,6 @@ import {
   accountPreparationResult,
   accountStartupSelectionSchema,
   accountStartupTarget,
-  type AccountEntryDraftScope,
   type AccountStartupSelection,
   accountPreviewMaxBytes,
   accountSteerQueuedSchema,
@@ -50,9 +48,6 @@ import {
   DEntryAccountPublicationSchema,
   EmployeeInstanceError,
   IdentityError,
-  readContentPrincipal,
-  readDEntryOrganizationRelease,
-  readOrganizationDraftDenial,
   requireDEntryAccountStartupIdentity,
   requireDEntryNativeIdentity,
   findExistingDEntryAccountThread,
@@ -62,7 +57,6 @@ import {
 import { cookies } from 'next/headers';
 import { z } from 'zod';
 import {
-  getRequestContext,
   requireRequestContext,
   sessionCookieName,
   sessionCookieOptions,
@@ -94,7 +88,6 @@ import {
   accountRpcSchema,
   accountSelectReceiptSchema,
   accountSelectSchema,
-  accountSelectionDeniedHeader,
   accountSocketQuerySchema,
   accountStatusSchema,
   type AccountDirectory,
@@ -119,7 +112,7 @@ import {
   readStartupProfileAssetUrls,
 } from './released-profile-assets';
 import { publicProfileModules } from './public-profile-warmup';
-import { dEntryErrorResponse } from './responses';
+import { dEntryErrorResponse, identityDenialResponse } from './responses';
 
 async function currentAccountRequest(request: Request) {
   const context = await requireRequestContext(request);
@@ -498,7 +491,7 @@ export function parseAccountEntryQuery(query: URLSearchParams) {
     );
     if (!draft.success || openError === 'missing') return null;
     return {
-      selectors,
+      selectors: new URLSearchParams(draft.data),
       openError,
       proof,
       workspaceId: draft.data.workspaceId,
@@ -509,9 +502,16 @@ export function parseAccountEntryQuery(query: URLSearchParams) {
     return openError === 'missing' ? null : { selectors, openError, proof };
   if (selectors.size === 1 && selectors.has('workspaceId')) {
     if (openError === 'missing') return null;
-    const workspace = UuidSchema.safeParse(selectors.get('workspaceId'));
+    const workspace = DEntrySelectionInputSchema.shape.workspaceId.safeParse(
+      selectors.get('workspaceId'),
+    );
     return workspace.success
-      ? { selectors, openError, proof, workspaceId: workspace.data }
+      ? {
+          selectors: new URLSearchParams({ workspaceId: workspace.data }),
+          openError,
+          proof,
+          workspaceId: workspace.data,
+        }
       : null;
   }
   const selected = DEntrySelectionInputSchema.safeParse(
@@ -519,7 +519,7 @@ export function parseAccountEntryQuery(query: URLSearchParams) {
   );
   return selected.success && (openError !== 'missing' || selected.data.threadId)
     ? {
-        selectors,
+        selectors: new URLSearchParams(selected.data),
         openError,
         proof,
         workspaceId: selected.data.workspaceId,
@@ -567,66 +567,18 @@ export function accountEntryFailureStatus(error: unknown) {
   return 'failed';
 }
 
-function draftDenialHeaders(scope: AccountEntryDraftScope) {
-  return {
-    [accountEntryDraftScopeHeader]: JSON.stringify(scope),
-    [accountSelectionDeniedHeader]:
-      scope === 'account'
-        ? scope
-        : 'organizationId' in scope
-          ? 'organization'
-          : scope.threadId
-            ? 'thread'
-            : scope.employeeInstanceId
-              ? 'employee'
-              : 'workspace',
-  };
-}
-
-async function accountWorkspaceDenial(context: RequestContext) {
-  const identity = {
-    organizationId: context.organizationId,
-    personId: context.actor.id,
-  };
-  const release = await readDEntryOrganizationRelease(identity);
-  if (!release.released) return readOrganizationDraftDenial(identity);
-  if (context.workspaceId && !(await readContentPrincipal(context))?.writable)
-    return { workspaceId: context.workspaceId };
-}
-
-/** Reauthorize the target independently of a rejected directory or URL marker. */
-async function accountStartupDenial(
+/** Reauthorize the requested target after an inconclusive Worker refusal. */
+async function accountStartupDenied(
   context: RequestContext,
-  { workspaceId, employeeInstanceId, threadId }: DEntrySelectionInput,
-): Promise<AccountEntryDraftScope | undefined> {
+  selection: DEntrySelectionInput,
+) {
   try {
-    await requireDEntryNativeIdentity(context, {
-      workspaceId,
-      employeeInstanceId,
-      ...(threadId && { threadId }),
-    });
-    return;
+    await requireDEntryNativeIdentity(context, selection);
+    return false;
   } catch (error) {
     if (accountEntryFailureStatus(error) !== 'denied') throw error;
+    return true;
   }
-  if (threadId) {
-    try {
-      await requireDEntryNativeIdentity(context, {
-        workspaceId,
-        employeeInstanceId,
-      });
-      return { workspaceId, employeeInstanceId, threadId };
-    } catch (error) {
-      if (accountEntryFailureStatus(error) !== 'denied') throw error;
-    }
-  }
-  const denied = await accountWorkspaceDenial(context);
-  if (denied) return denied;
-  if (
-    context.workspaceId === workspaceId ||
-    (await readContentPrincipal({ ...context, workspaceId }))?.writable
-  )
-    return { workspaceId, employeeInstanceId };
 }
 
 function entryProof(token: string, value: string) {
@@ -696,45 +648,16 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
     selectors,
   } = parsed;
   const identity = { organizationId, sessionId };
-  async function entryDenial() {
-    try {
-      const selected =
-        workspaceId && workspaceId !== context.workspaceId
-          ? await getRequestContext(
-              request,
-              { organizationId, workspaceId },
-              signal,
-            )
-          : context;
-      if (!selected || selected.sessionId !== sessionId) return;
-      return await (requested
-        ? accountStartupDenial(selected, requested)
-        : accountWorkspaceDenial(selected));
-    } catch (error) {
-      if (
-        error instanceof IdentityError &&
-        error.tenantDenial?.loginSessionId === sessionId
-      )
-        return error.tenantDenial?.scope;
-      if (accountEntryFailureStatus(error) === 'failed') throw error;
-    }
-  }
-  const entryFailure = async (
-    status: ReturnType<typeof accountEntryFailureStatus>,
-  ) => {
-    const scope = status === 'denied' ? await entryDenial() : undefined;
+  function entryFailure(status: ReturnType<typeof accountEntryFailureStatus>) {
     return reply(
       new Response(null, {
         status: status === 'sign-in' ? 401 : status === 'denied' ? 403 : 503,
-        headers: {
-          ...(status !== 'failed' && {
-            [accountEntrySessionHeader]: sessionId,
-          }),
-          ...(scope && draftDenialHeaders(scope)),
-        },
+        ...(status === 'sign-in' && {
+          headers: { [accountEntrySessionHeader]: sessionId },
+        }),
       }),
     );
-  };
+  }
   const attempt = openError && (await cookies()).get(entryAttemptCookie)?.value;
   const reported =
     (openError === 'failed' || openError === 'denied') &&
@@ -751,17 +674,10 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
         (await findDEntryCreationWorkspace(context));
       signal.throwIfAborted();
       if (!found) return entryFailure('denied');
-      const scope = await entryDenial();
       return reply(
         new Response(null, {
           status: 409,
-          headers: {
-            'x-allrice-entry-recover': '1',
-            ...(scope && {
-              [accountEntrySessionHeader]: sessionId,
-              ...draftDenialHeaders(scope),
-            }),
-          },
+          headers: { 'x-allrice-entry-recover': '1' },
         }),
       );
     } catch (error) {
@@ -773,23 +689,12 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
     data: AccountEntryView,
     workspace: string,
     sources: DEntryAccountPublicationSource[] = [],
-    denied?: AccountEntryDraftScope,
   ) {
     signal.throwIfAborted();
     // Protected entry props are published through the same final ServerResponse
     // gate as the workbench document. RSC never carries these values.
     bindUnownedBrowserScope(request, input, workspace, sources);
-    return reply(
-      Response.json(
-        data,
-        denied && {
-          headers: {
-            [accountEntrySessionHeader]: sessionId,
-            ...draftDenialHeaders(denied),
-          },
-        },
-      ),
-    );
+    return reply(Response.json(data));
   }
 
   if (workspaceId && context.workspaceId && context.workspaceId !== workspaceId)
@@ -927,7 +832,6 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
       },
       startup.workspaceId,
       [accountStartupTarget(startup)],
-      replace ? await entryDenial() : undefined,
     );
   } catch (error) {
     if (signal.aborted) return reply(new Response(null, { status: 499 }));
@@ -966,12 +870,27 @@ export function accountDraftSelection<
   };
 }
 
+const accountIdentityDenialStatus = new Map([
+  ['entry', 403],
+  ['status', 403],
+  ['select', 403],
+  ['prepare', 403],
+  ['first-entry', 403],
+  ['renew', 410],
+  ['rpc', 410],
+  ['bundle', 410],
+  ['attachment', 410],
+  ['delegation', 410],
+  ['steer-queued', 410],
+]);
+
 export async function controlAccountWorkbench(
   request: Request,
   operation: string,
 ) {
   const started = performance.now();
-  const expectedSession = request.headers.get('x-allrice-expected-session-id');
+  const expectedSession =
+    request.headers.get('x-allrice-expected-session-id')?.toLowerCase() ?? null;
   let entryToken: string | undefined;
   function measure(timingId: string | undefined, checkpoint: string) {
     if (timingId)
@@ -986,7 +905,11 @@ export async function controlAccountWorkbench(
     if (!sameOriginBrowserWrite(request))
       throw new DataAccessError('authorization_denied');
     const input = await currentAccountRequest(request);
-    if (expectedSession && expectedSession !== input.context.sessionId)
+    if (
+      operation !== 'steer-queued' &&
+      expectedSession &&
+      expectedSession !== input.context.sessionId
+    )
       throw new DataAccessError('authentication_required');
     switch (operation) {
       case 'entry':
@@ -994,10 +917,7 @@ export async function controlAccountWorkbench(
           return reply(new Response(null, { status: 503 }));
         return await renderAccountEntry(request, input);
       case 'renew': {
-        if (
-          request.headers.get('x-allrice-expected-session-id') !==
-          input.context.sessionId
-        )
+        if (expectedSession !== input.context.sessionId)
           throw new DataAccessError('authentication_required');
         const { selection, vmId, manifestSha256 } = z
           .strictObject({
@@ -1014,9 +934,6 @@ export async function controlAccountWorkbench(
           return reply(
             new Response(null, {
               status: 410,
-              headers: draftDenialHeaders({
-                workspaceId: selection.workspaceId,
-              }),
             }),
           );
         let upstream: Response;
@@ -1029,15 +946,8 @@ export async function controlAccountWorkbench(
             error instanceof DEntryWorkerProblem &&
             [403, 404].includes(error.status)
           ) {
-            const denied = await accountStartupDenial(input.context, selection);
-            return reply(
-              new Response(
-                null,
-                denied
-                  ? { status: 410, headers: draftDenialHeaders(denied) }
-                  : { status: 503 },
-              ),
-            );
+            const denied = await accountStartupDenied(input.context, selection);
+            return reply(new Response(null, { status: denied ? 410 : 503 }));
           }
           throw error;
         }
@@ -1082,10 +992,7 @@ export async function controlAccountWorkbench(
       case 'first-entry': {
         entryToken = input.token;
         const fields = accountFirstEntryRequest.parse(await request.json());
-        if (
-          request.headers.get('x-allrice-expected-session-id') !==
-          input.context.sessionId
-        )
+        if (expectedSession !== input.context.sessionId)
           throw new DataAccessError('authentication_required');
         if (
           input.context.workspaceId &&
@@ -1125,10 +1032,7 @@ export async function controlAccountWorkbench(
       case 'prepare': {
         entryToken = input.token;
         const fields = accountPreparationRequest.parse(await request.json());
-        if (
-          request.headers.get('x-allrice-expected-session-id') !==
-          input.context.sessionId
-        )
+        if (expectedSession !== input.context.sessionId)
           throw new DataAccessError('authentication_required');
         if (
           input.context.workspaceId &&
@@ -1143,20 +1047,12 @@ export async function controlAccountWorkbench(
             error instanceof DEntryWorkerProblem &&
             [403, 404].includes(error.status)
           ) {
-            const denied = await accountStartupDenial(
+            const denied = await accountStartupDenied(
               input.context,
               fields.selection,
             );
             return reply(
-              new Response(
-                null,
-                denied
-                  ? {
-                      status: error.status,
-                      headers: draftDenialHeaders(denied),
-                    }
-                  : { status: 503 },
-              ),
+              new Response(null, { status: denied ? error.status : 503 }),
             );
           }
           throw error;
@@ -1182,7 +1078,7 @@ export async function controlAccountWorkbench(
         )
           throw new DataAccessError('authorization_denied');
         const query = accountAttachmentQuerySchema
-          .extend({ accountId: UuidSchema })
+          .extend({ accountId: accountStatusSchema.shape.accountId })
           .parse(exactProfileQuery(request.url));
         const upload = await requestAccountAttachment(
           input,
@@ -1345,30 +1241,10 @@ export async function controlAccountWorkbench(
           fields.selection.workspaceId,
         );
         measure(fields.timingId, 'forward');
-        let upstream: Response;
-        try {
-          upstream = await requestAccountWorkbench(input, operation, {
-            ...accountDraftSelection(fields, request.headers.get('cookie')),
-            portalExpiresAt,
-          });
-        } catch (error) {
-          if (
-            !(error instanceof DEntryWorkerProblem) ||
-            ![403, 404].includes(error.status)
-          )
-            throw error;
-          const denied = await accountStartupDenial(
-            input.context,
-            fields.selection,
-          );
-          if (!denied) return reply(new Response(null, { status: 503 }));
-          const response = dEntryErrorResponse(error);
-          for (const [name, value] of Object.entries(
-            draftDenialHeaders(denied),
-          ))
-            response.headers.set(name, value);
-          return reply(response);
-        }
+        const upstream = await requestAccountWorkbench(input, operation, {
+          ...accountDraftSelection(fields, request.headers.get('cookie')),
+          portalExpiresAt,
+        });
         if (accountRenewal(upstream))
           return await renewedDocument(request, upstream, input, {
             accountId: fields.accountId,
@@ -1534,14 +1410,15 @@ export async function controlAccountWorkbench(
       }
       case 'steer-queued': {
         if (
-          request.headers.get('x-allrice-expected-viewer-id') !==
+          request.headers.get('x-allrice-expected-viewer-id')?.toLowerCase() !==
             input.context.actor.id ||
-          request.headers.get('x-allrice-expected-session-id') !==
-            input.context.sessionId ||
-          request.headers.get('x-allrice-expected-organization-id') !==
-            input.context.organizationId ||
-          request.headers.get('x-allrice-expected-workspace-id') !==
-            (input.context.workspaceId ?? '')
+          expectedSession !== input.context.sessionId ||
+          request.headers
+            .get('x-allrice-expected-organization-id')
+            ?.toLowerCase() !== input.context.organizationId ||
+          request.headers
+            .get('x-allrice-expected-workspace-id')
+            ?.toLowerCase() !== (input.context.workspaceId ?? '')
         ) {
           return reply(
             Response.json(
@@ -1658,43 +1535,24 @@ export async function controlAccountWorkbench(
         return reply(new Response(null, { status: 404 }));
     }
   } catch (error) {
-    if (
-      ['entry', 'renew', 'prepare', 'first-entry', 'status', 'select'].includes(
-        operation,
-      ) &&
-      error instanceof IdentityError &&
-      error.tenantDenial
-    ) {
-      if (
-        expectedSession &&
-        expectedSession !== error.tenantDenial.loginSessionId
-      )
-        return reply(new Response(null, { status: 401 }));
-      return reply(
-        new Response(null, {
-          status: operation === 'renew' ? 410 : 403,
-          headers: {
-            ...draftDenialHeaders(error.tenantDenial.scope),
-            ...(operation === 'entry' && {
-              [accountEntrySessionHeader]: error.tenantDenial.loginSessionId,
-            }),
-          },
-        }),
+    const denialStatus = accountIdentityDenialStatus.get(operation);
+    if (denialStatus) {
+      const denied = identityDenialResponse(
+        error,
+        expectedSession,
+        denialStatus,
+        operation === 'entry',
       );
+      if (denied) return reply(denied);
     }
     if (
       error instanceof DEntryWorkerProblem &&
+      operation !== 'attachment' &&
       ((operation === 'status' && error.status === 403) || error.status === 410)
     )
       return reply(
         new Response(null, {
           status: error.status,
-          ...(error.draftScope && {
-            headers:
-              error.draftScope === 'workspace'
-                ? { [accountSelectionDeniedHeader]: error.draftScope }
-                : draftDenialHeaders(error.draftScope),
-          }),
         }),
       );
     const response = reply(dEntryErrorResponse(error));
@@ -2036,7 +1894,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       // Appending preserves invalid duplicate keys instead of repairing them.
       query.append(
         'openError',
-        [403, 404].includes(response.status) ? 'denied' : 'failed',
+        [403, 404, 410].includes(response.status) ? 'denied' : 'failed',
       );
     }
     const redirect = reply(

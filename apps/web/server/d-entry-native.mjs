@@ -48,8 +48,6 @@ import {
   accountDirectoryPublicationSources,
   DataAccessError,
   DEntryA2WriteFrozenError,
-  DEntryAccountBrowserRevoked,
-  DEntryAccountDirectoryDenied,
   DEntryAccountHostLeaseBusy,
   DEntryAccountModelPolicyBusy,
   DEntryAccountPublicationSchema,
@@ -891,13 +889,10 @@ export function createDEntryNativeGateway({
               if (accountCloseCode === 4401) return;
               noteClose('worker-revoked');
               accountCloseCode = 4403;
-              if (revoked.draftScope) {
-                // The terminal carries the cleanup authority. Queue it before
-                // closing, without waiting on the revoked publication queue.
-                pendingRevocation = message;
-                deliverRevocation();
-                return;
-              }
+              pendingRevocation =
+                accountFramePrefix + JSON.stringify({ type: 'revoked' });
+              deliverRevocation();
+              return;
             }
             try {
               if (
@@ -2153,23 +2148,9 @@ export function createDEntryNativeGateway({
                   const accessClose = accountAccessFailureCloseCode(error);
                   if (accountCloseCode === 4401 || accessClose === 4401)
                     closeAccountPeer(4401);
-                  else if (accountCloseCode === 4403 || accessClose === 4403) {
-                    const draftScope =
-                      error instanceof DEntryAccountDirectoryDenied
-                        ? error.draftScope
-                        : error instanceof DEntryAccountBrowserRevoked &&
-                            error.draftScope
-                          ? error.draftScope === 'workspace'
-                            ? { workspaceId: input.selection.workspaceId }
-                            : error.draftScope
-                          : undefined;
-                    if (draftScope && peer.readyState === WebSocket.OPEN)
-                      peer.send(
-                        accountFramePrefix +
-                          JSON.stringify({ type: 'revoked', draftScope }),
-                      );
+                  else if (accountCloseCode === 4403 || accessClose === 4403)
                     closeAccountPeer(4403);
-                  } else if (accountCloseCode === 1012) closeAccountPeer(1012);
+                  else if (accountCloseCode === 1012) closeAccountPeer(1012);
                   else closeAccountPeer(1011);
                   await browserClosed;
                 })

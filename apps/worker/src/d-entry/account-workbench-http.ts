@@ -30,7 +30,6 @@ import {
   accountBrowserPresencePing,
   accountBundleSchema,
   accountDirectorySchema,
-  accountEntryDraftScopeHeader,
   accountFirstEntryRequest,
   accountPreparationRequest,
   accountPreparationResult,
@@ -44,7 +43,6 @@ import {
   accountPortalDeadlineHeader,
   accountPromptMaxEnvelopeBytes,
   accountRpcSchema,
-  accountSelectionDeniedHeader,
   accountSelectReceiptSchema,
   accountSelectSchema,
   accountSessionChangeSchema,
@@ -396,7 +394,7 @@ const inputs = {
   }),
   rpc: accountRpcSchema.safeExtend({
     organizationId,
-    workspaceId: UuidSchema.optional(),
+    workspaceId: DEntrySelectionInputSchema.shape.workspaceId.optional(),
     timingId: z.uuidv4().optional(),
   }),
   'session-change': accountSessionChangeSchema.extend({
@@ -437,15 +435,6 @@ function needsBrowserDenialProof(error: unknown) {
   );
 }
 
-function tenantDraftDenial(error: unknown) {
-  return error instanceof IdentityError ? error.tenantDenial?.scope : undefined;
-}
-
-function tenantDenialKind(error: IdentityError) {
-  const scope = tenantDraftDenial(error);
-  if (!scope || scope === 'account' || 'organizationId' in scope) return scope;
-  return 'workspace' as const;
-}
 export function accountNeedsPreparation(error: unknown) {
   return (
     error instanceof DEntryNativeUnavailable ||
@@ -916,7 +905,8 @@ export function createDEntryAccountWorkbenchHandlers(
       observe?: true;
       cancellableReads?: true;
       delegationWorkspace?: string;
-      renew?: { signal: AbortSignal; workspaceId?: string };
+      workspaceId?: string | undefined;
+      renew?: { signal: AbortSignal };
     },
   ) {
     const observation = options?.observe
@@ -924,37 +914,61 @@ export function createDEntryAccountWorkbenchHandlers(
       : undefined;
     const cancellableReads = options?.cancellableReads;
     const delegationWorkspace = options?.delegationWorkspace;
+    const workspaceId = options?.workspaceId;
     const read = <T>(active: AbortSignal, load: () => Promise<T>) =>
       cancellableReads ? observeAccountRead(active, load) : load();
-    const login = await read(signal, () =>
-      context(token, org, delegationWorkspace, signal, observation),
-    );
-    function matchesLogin(
+    function matchesAddress(
       facts: DocumentAddress | undefined,
     ): facts is DocumentAddress {
       return Boolean(
         facts &&
         facts.scope.accountId === id &&
         facts.scope.organizationId === org &&
+        (!workspaceId || workspaceId === facts.scope.workspaceId),
+      );
+    }
+    const login = await read(signal, () =>
+      context(token, org, delegationWorkspace, signal, observation),
+    ).catch(async (error: unknown) => {
+      if (
+        error instanceof IdentityError &&
+        error.code === 'tenant_context_invalid' &&
+        error.loginSessionId
+      ) {
+        // Authentication can prove withdrawal before a live document admits
+        // the request. Bind that proof to the same login and account address.
+        const facts =
+          (await read(signal, async () => owner.lookup(id))) ??
+          owner.expired?.(id);
+        if (
+          matchesAddress(facts) &&
+          facts.loginSessionId === error.loginSessionId
+        )
+          throw new RetiredAccountBrowserRevoked();
+      }
+      throw error;
+    });
+    function matchesLogin(
+      facts: DocumentAddress | undefined,
+    ): facts is DocumentAddress {
+      return Boolean(
+        matchesAddress(facts) &&
         facts.loginSessionId === login.sessionId &&
         facts.personId === login.actor.id,
       );
     }
     async function renew(facts: DocumentAddress): Promise<never> {
       const caller = options?.renew;
-      if (
-        !caller ||
-        (caller.workspaceId && caller.workspaceId !== facts.scope.workspaceId)
-      )
-        throw denied();
+      if (!caller) throw denied();
       return renewDocument(token, facts, caller.signal, cancellableReads);
     }
-    const document = await read(signal, async () => owner.lookup(id));
-    if (!document && options?.renew) {
+    const found = await read(signal, async () => owner.lookup(id));
+    if (!found && options?.renew) {
       const expired = owner.expired?.(id);
       if (matchesLogin(expired)) await renew(expired);
     }
-    if (!matchesLogin(document) || !document) throw denied();
+    if (!matchesLogin(found) || !found) throw denied();
+    const document = found;
     const lifetime = createLinkedAbortSignal([signal, document.revoked]);
     const active = lifetime.signal;
     function explainAuthorityDenial(
@@ -966,10 +980,10 @@ export function createDEntryAccountWorkbenchHandlers(
     ): Promise<never> {
       return explainBrowserDenial(
         {
-          organizationId: document!.scope.organizationId,
-          workspaceId: document!.scope.workspaceId,
-          personId: document!.personId,
-          loginSessionId: document!.loginSessionId,
+          organizationId: document.scope.organizationId,
+          workspaceId: document.scope.workspaceId,
+          personId: document.personId,
+          loginSessionId: document.loginSessionId,
           ...portal,
         },
         token,
@@ -988,17 +1002,17 @@ export function createDEntryAccountWorkbenchHandlers(
       if (dependencies.owner() !== owner) throw unavailable();
       await dependencies.assertOpen(cancellableReads ? check : undefined);
       const current = await (
-        delegationWorkspace === document!.scope.workspaceId
+        delegationWorkspace === document.scope.workspaceId
           ? read(check, () => Promise.resolve(login))
           : read(check, () =>
-              context(token, org, document!.scope.workspaceId, check, options),
+              context(token, org, document.scope.workspaceId, check, options),
             )
       ).catch((error: unknown) => {
         if (
           error instanceof IdentityError &&
           error.code === 'tenant_context_invalid'
         )
-          throw new DEntryAccountBrowserRevoked(tenantDenialKind(error));
+          throw new DEntryAccountBrowserRevoked();
         if (
           error instanceof DataAccessError &&
           error.code === 'authentication_required'
@@ -1007,17 +1021,17 @@ export function createDEntryAccountWorkbenchHandlers(
         throw error;
       });
       if (
-        current.sessionId !== document!.loginSessionId ||
-        current.actor.id !== document!.personId
+        current.sessionId !== document.loginSessionId ||
+        current.actor.id !== document.personId
       )
         throw denied();
-      if (selecting && document!.selectionChecksCurrent && !project) {
+      if (selecting && document.selectionChecksCurrent && !project) {
         check.throwIfAborted();
         return current;
       }
       try {
         if (project)
-          await document!.assertCurrent(
+          await document.assertCurrent(
             current,
             check,
             cancellableReads,
@@ -1064,7 +1078,7 @@ export function createDEntryAccountWorkbenchHandlers(
         error instanceof IdentityError &&
         error.code === 'tenant_context_invalid'
       )
-        throw new RetiredAccountBrowserRevoked(tenantDenialKind(error));
+        throw new RetiredAccountBrowserRevoked();
       if (
         !(error instanceof DataAccessError) ||
         error.code !== 'authentication_required'
@@ -1081,7 +1095,7 @@ export function createDEntryAccountWorkbenchHandlers(
         signal,
       ).catch((cause: unknown) => {
         if (cause instanceof DEntryAccountBrowserRevoked)
-          throw new RetiredAccountBrowserRevoked(cause.draftScope);
+          throw new RetiredAccountBrowserRevoked();
         throw cause;
       });
     });
@@ -1170,9 +1184,9 @@ export function createDEntryAccountWorkbenchHandlers(
         DEntryAccountPublicationSchema.shape.accountKind.parse(
           request.headers[accountPublicationKindHeader],
         );
-      const publicationWorkspace = UuidSchema.optional().parse(
-        request.headers['x-allrice-workspace-id'],
-      );
+      const publicationWorkspace = DEntrySelectionInputSchema.shape.workspaceId
+        .optional()
+        .parse(request.headers['x-allrice-workspace-id']);
       const capture = publicationCapture.getStore()!;
       async function publishProof(
         proof: DEntryAccountPublication,
@@ -1438,13 +1452,21 @@ export function createDEntryAccountWorkbenchHandlers(
       if (navigation && !intent) throw denied();
       await intent?.activate();
       const observedNavigation = Boolean(brandMedia || navigation);
-      if (
-        !brandMedia &&
-        !navigation &&
-        operation !== 'delegation' &&
-        !(await dependencies.authenticate(token))
-      )
-        throw new DataAccessError('authentication_required');
+      if (!brandMedia && !navigation && operation !== 'delegation') {
+        try {
+          if (!(await dependencies.authenticate(token)))
+            throw new DataAccessError('authentication_required');
+        } catch (error) {
+          // The login can still be valid after losing its last tenant. Let
+          // scoped admission bind that refusal to the intended document.
+          if (
+            !(error instanceof IdentityError) ||
+            error.code !== 'tenant_context_invalid' ||
+            !error.loginSessionId
+          )
+            throw error;
+        }
+      }
       if (attachmentRequestId) {
         const {
           organizationId: organization,
@@ -1466,13 +1488,9 @@ export function createDEntryAccountWorkbenchHandlers(
           organization,
           accountId,
           budget.signal,
+          { workspaceId: publicationWorkspace },
         );
         const { document, active, current } = admission;
-        if (
-          publicationWorkspace &&
-          document.scope.workspaceId !== publicationWorkspace
-        )
-          throw denied();
         explainDocumentDenial = () =>
           admission.explainAuthorityDenial(signal, {
             accountKind,
@@ -1628,6 +1646,7 @@ export function createDEntryAccountWorkbenchHandlers(
             organizationId,
             value.accountId,
             signal,
+            { workspaceId: selection.workspaceId },
           );
           const current = await admission.current(signal);
           if (
@@ -1698,6 +1717,10 @@ export function createDEntryAccountWorkbenchHandlers(
       const rpc = operation === 'rpc' ? inputs.rpc.parse(body) : undefined;
       const delegation =
         operation === 'delegation' ? inputs.delegation.parse(body) : undefined;
+      const sessionChange =
+        operation === 'session-change'
+          ? inputs['session-change'].parse(body)
+          : undefined;
       const rpcMessage =
         rpc && clientRequestSchema.parse(JSON.parse(rpc.envelope));
       if (rpc && rpcMessage?.method !== rpc.endpoint) throw denied();
@@ -1744,11 +1767,12 @@ export function createDEntryAccountWorkbenchHandlers(
         observationSignalLink?.signal ?? operationSignal;
       signal.throwIfAborted();
       const requestedWorkspace =
-        operation === 'status'
-          ? inputs.status.parse(body).workspaceId
+        operation === 'status' || operation === 'retire'
+          ? inputs[operation].parse(body).workspaceId
           : (selectionRequest?.selection.workspaceId ??
             brandMedia?.selection.workspaceId ??
             delegation?.workspaceId ??
+            sessionChange?.selection.workspaceId ??
             rpc?.workspaceId ??
             publicationWorkspace);
       if (publicationWorkspace && requestedWorkspace !== publicationWorkspace)
@@ -1759,30 +1783,30 @@ export function createDEntryAccountWorkbenchHandlers(
         organizationId,
         accountId,
         observationSignal,
-        renewable
-          ? {
-              ...(observedNavigation && {
-                observe: true as const,
-              }),
-              ...((observedNavigation || promptRpc) && {
-                cancellableReads: true as const,
-              }),
-              renew: {
-                signal: brandMedia
-                  ? bootstrapSignal
-                  : (promptBudget?.signal ?? signal),
-                ...(requestedWorkspace && {
-                  workspaceId: requestedWorkspace,
-                }),
-              },
-            }
-          : delegation
+        {
+          workspaceId: requestedWorkspace,
+          ...(renewable
             ? {
-                observe: true,
-                cancellableReads: true,
-                delegationWorkspace: delegation.workspaceId,
+                ...(observedNavigation && {
+                  observe: true as const,
+                }),
+                ...((observedNavigation || promptRpc) && {
+                  cancellableReads: true as const,
+                }),
+                renew: {
+                  signal: brandMedia
+                    ? bootstrapSignal
+                    : (promptBudget?.signal ?? signal),
+                },
               }
-            : undefined,
+            : delegation
+              ? {
+                  observe: true,
+                  cancellableReads: true,
+                  delegationWorkspace: delegation.workspaceId,
+                }
+              : {}),
+        },
       );
       const { document, current, active, renew, explainAuthorityDenial } =
         admission;
@@ -1808,11 +1832,6 @@ export function createDEntryAccountWorkbenchHandlers(
           )
         : await authorize(active);
       measure('authorized');
-      if (
-        requestedWorkspace &&
-        requestedWorkspace !== document.scope.workspaceId
-      )
-        throw denied();
       statusAdmitted = statusBound;
       const directory = (value: unknown) => {
         const result = accountDirectorySchema.parse(value);
@@ -1844,10 +1863,6 @@ export function createDEntryAccountWorkbenchHandlers(
         return { signal: active, assert };
       }
       if (operation === 'retire') {
-        if (
-          inputs.retire.parse(body).workspaceId !== document.scope.workspaceId
-        )
-          throw denied();
         if (!document.retire) throw unavailable();
         await document.retire();
         if (!response.destroyed)
@@ -2058,16 +2073,14 @@ export function createDEntryAccountWorkbenchHandlers(
           },
         );
         if (!response.writableEnded && !response.destroyed) throw unavailable();
-      } else if (operation === 'session-change') {
-        const input = inputs['session-change'].parse(body);
+      } else if (sessionChange) {
+        const input = sessionChange;
         if (input.portalExpiresAt !== undefined)
           portalExpiresAt = Math.min(
             portalExpiresAt ?? Infinity,
             input.portalExpiresAt,
           );
         assertPortal();
-        if (input.selection.workspaceId !== document.scope.workspaceId)
-          throw denied();
         if (!document.changeSession) throw unavailable();
         const documentOwner = capture.owner;
         const snapshot = () =>
@@ -2589,31 +2602,6 @@ export function createDEntryAccountWorkbenchHandlers(
         : documentRevoked
           ? 410
           : undefined;
-      if (!response.headersSent && (statusDenied || documentRevoked)) {
-        const scope =
-          failure instanceof DEntryAccountDirectoryDenied
-            ? failure.draftScope
-            : tenantDraftDenial(failure);
-        if (scope)
-          response.setHeader(
-            accountEntryDraftScopeHeader,
-            JSON.stringify(scope),
-          );
-        else if (
-          failure instanceof DEntryAccountBrowserRevoked &&
-          failure.draftScope
-        )
-          if (typeof failure.draftScope === 'string')
-            response.setHeader(
-              accountSelectionDeniedHeader,
-              failure.draftScope,
-            );
-          else
-            response.setHeader(
-              accountEntryDraftScopeHeader,
-              JSON.stringify(failure.draftScope),
-            );
-      }
       if (attachmentRequestId) {
         if (!request.complete && !response.headersSent)
           response.setHeader('connection', 'close');
@@ -2647,32 +2635,14 @@ export function createDEntryAccountWorkbenchHandlers(
       : dEntryHttpProblem(error).status;
   }
 
-  function closePeer(
-    peer: WebSocket,
-    status: number,
-    revoked?: AbortSignal,
-    failure?: unknown,
-    workspaceId?: string,
-  ) {
+  function closePeer(peer: WebSocket, status: number, revoked?: AbortSignal) {
     if (peer.readyState !== WebSocket.OPEN) return;
     const revokedStatus = revoked?.aborted
       ? muxFailureStatus(revoked.reason)
       : undefined;
     if (status === 401 || revokedStatus === 401) peer.close(4401);
     else if (status === 404 || revokedStatus === 404) {
-      function scopeOf(cause: unknown) {
-        if (cause instanceof DEntryAccountDirectoryDenied)
-          return cause.draftScope;
-        if (cause instanceof DEntryAccountBrowserRevoked && cause.draftScope)
-          return cause.draftScope === 'workspace'
-            ? workspaceId && { workspaceId }
-            : cause.draftScope;
-        return tenantDraftDenial(cause);
-      }
-      const draftScope = scopeOf(revoked?.reason) ?? scopeOf(failure);
-      peer.send(
-        accountFramePrefix + JSON.stringify({ type: 'revoked', draftScope }),
-      );
+      peer.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
       peer.close(4403);
     } else if (
       revoked?.aborted &&
@@ -2701,21 +2671,9 @@ export function createDEntryAccountWorkbenchHandlers(
     const signal = signalLink.signal;
     const connection: { peer?: WebSocket } = {};
     let firstCloseCause: string | undefined;
-    function closeMux(
-      cause: string,
-      status: number,
-      revoked?: AbortSignal,
-      failure?: unknown,
-    ) {
+    function closeMux(cause: string, status: number, revoked?: AbortSignal) {
       firstCloseCause ??= cause;
-      if (connection.peer)
-        closePeer(
-          connection.peer,
-          status,
-          revoked,
-          failure,
-          document?.scope.workspaceId,
-        );
+      if (connection.peer) closePeer(connection.peer, status, revoked);
     }
     let document: DEntryAccountDocument | undefined;
     let admission: Awaited<ReturnType<typeof enter>> | undefined;
@@ -2764,7 +2722,7 @@ export function createDEntryAccountWorkbenchHandlers(
         scope.organizationId,
         scope.accountId,
         signal,
-        { observe: true },
+        { observe: true, workspaceId: scope.workspaceId },
       );
       const { active } = admission;
       // The shared PostgreSQL listener can have been opened during a previous
@@ -2778,7 +2736,6 @@ export function createDEntryAccountWorkbenchHandlers(
           ),
         );
       document = admission.document;
-      if (scope.workspaceId !== document.scope.workspaceId) throw denied();
       using carrier = document.registerBrowserCarrier?.(() => {
         firstCloseCause ??= 'carrier-retired';
         const { peer } = connection;
@@ -2900,7 +2857,6 @@ export function createDEntryAccountWorkbenchHandlers(
               'authority-check',
               muxFailureStatus(error),
               admitted.revoked,
-              error,
             );
             stop.abort(error);
           }
@@ -2976,7 +2932,6 @@ export function createDEntryAccountWorkbenchHandlers(
                 'browser-presence',
                 confirmed === 401 ? confirmed : status,
                 admitted.revoked,
-                failure,
               );
               stop.abort(failure);
             }
@@ -3434,12 +3389,7 @@ export function createDEntryAccountWorkbenchHandlers(
             (!delivery.aborted || sent !== undefined) &&
             ws.readyState === WebSocket.OPEN
           ) {
-            closeMux(
-              'publication',
-              muxFailureStatus(error),
-              admitted.revoked,
-              error,
-            );
+            closeMux('publication', muxFailureStatus(error), admitted.revoked);
             stop.abort(error);
           }
           throw error;
@@ -3616,12 +3566,7 @@ export function createDEntryAccountWorkbenchHandlers(
               .catch((cause: unknown) => cause)
           : error;
         if (!active.aborted && ws.readyState === WebSocket.OPEN) {
-          closeMux(
-            'directory',
-            muxFailureStatus(failure),
-            admitted.revoked,
-            failure,
-          );
+          closeMux('directory', muxFailureStatus(failure), admitted.revoked);
           stop.abort(failure);
         }
         return failure;
@@ -3756,7 +3701,7 @@ export function createDEntryAccountWorkbenchHandlers(
               status +
               ' Account Workbench\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
           );
-      } else closeMux('mux', muxFailureStatus(error), document?.revoked, error);
+      } else closeMux('mux', muxFailureStatus(error), document?.revoked);
     } finally {
       // An in-flight select can still observe this peer after mux exits.
       stop.abort();

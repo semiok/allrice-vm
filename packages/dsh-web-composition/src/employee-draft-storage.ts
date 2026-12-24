@@ -608,12 +608,7 @@ export function installEmployeeDraftStorage({
 export function installAccountWorkbenchDraftStorage(
   port: Pick<
     EmployeeAccountWorkbenchPort,
-    | 'signal'
-    | 'principal'
-    | 'getDirectory'
-    | 'subscribeDirectory'
-    | 'loginSessionId'
-    | 'initial'
+    'signal' | 'principal' | 'getDirectory' | 'loginSessionId' | 'initial'
   >,
 ) {
   if (installed || window !== window.top)
@@ -692,40 +687,6 @@ export function installAccountWorkbenchDraftStorage(
     accountTabKey(key) ? session : undefined,
   );
   guardStorageMethods(local, session, mapKey, accountTabKey);
-  const employeeVersions = () =>
-    new Map(
-      port
-        .getDirectory()
-        ?.workspace.employees.map((employee) => [
-          (employee.instanceId ?? employee.id).toLowerCase(),
-          employee.currentVersion.id,
-        ]),
-    );
-  let versions = employeeVersions();
-  const offDirectory = port.subscribeDirectory(() => {
-    // Document retirement clears the directory before notifying its listeners.
-    // Only a live directory can withdraw an employee's stored drafts.
-    if (port.signal.aborted || !port.getDirectory()) return;
-    const next = employeeVersions();
-    const retired = new Set(
-      [...versions].flatMap(([id, version]) =>
-        next.get(id) === version ? [] : [id],
-      ),
-    );
-    versions = next;
-    if (!retired.size) return;
-    for (let index = session.length - 1; index >= 0; index--) {
-      const key = session.key(index);
-      if (
-        key?.startsWith(loginPrefix) &&
-        retired.has(
-          key.slice(loginPrefix.length).split('/')[3]?.toLowerCase() ?? '',
-        )
-      )
-        session.removeItem(key);
-    }
-  });
-  port.signal.addEventListener('abort', offDirectory, { once: true });
   const initial =
     'threadId' in port.initial
       ? findAccountWorkbenchRoot(

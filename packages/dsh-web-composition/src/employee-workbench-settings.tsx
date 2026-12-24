@@ -63,10 +63,14 @@ function AccountActions({
         return;
       }
       if (signal.aborted) return;
-      if (!response.ok) {
-        confirmed = response.status === 401;
+      if (!response.ok && response.status !== 401) {
         throw Error('Logout failed');
       }
+      if (response.status === 204)
+        broadcastAuthEpoch('logout', undefined, loginSessionId);
+      await finishAccountDraftCleanup(() =>
+        clearLoginDraftHandoffs(loginSessionId),
+      );
       await goToLogin(signal);
       confirmed = true;
     } catch {
@@ -94,7 +98,7 @@ function AccountActions({
               return;
             broadcastAuthEpoch('logout', undefined, loginSessionId);
             await finishAccountDraftCleanup(() =>
-              clearLoginDraftHandoffs(loginSessionId, true),
+              clearLoginDraftHandoffs(loginSessionId),
             );
             if (!signal.aborted) window.top?.location.replace('/');
           },

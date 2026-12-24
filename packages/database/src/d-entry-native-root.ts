@@ -9,6 +9,7 @@ import {
   ChatSessionSchema,
   DEntryIdentitySchema,
   DEntrySelectionInputSchema,
+  DEntryThreadSelectionInputSchema,
   DEntryTaskTerminalOutcomeSchema,
   dEntryNewSessionTitle,
   type DEntrySessionChangeSchema,
@@ -887,9 +888,7 @@ export async function getDEntryHistoryRootPin(
   context: RequestContext,
   input: unknown,
 ): Promise<DEntryHistoryRootPin | null> {
-  const selection = DEntrySelectionInputSchema.extend({
-    threadId: UuidSchema,
-  }).parse(input);
+  const selection = DEntryThreadSelectionInputSchema.parse(input);
   const identity = await resolveDEntryIdentity(context, selection, 'history');
   return readPin(getDatabase(), identity, true);
 }
@@ -1933,9 +1932,7 @@ export async function ensureDEntryNativeRoot(
     create(signal: AbortSignal): Promise<DEntryNativeRootCreation>;
   },
 ) {
-  const selection = DEntrySelectionInputSchema.extend({
-    threadId: UuidSchema,
-  }).parse(input);
+  const selection = DEntryThreadSelectionInputSchema.parse(input);
   const operationId = UuidSchema.parse(creation.operationId);
   const host = hostSchema.parse(creation.host);
   const birthArtifact =

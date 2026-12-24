@@ -105,6 +105,7 @@ export async function POST(request: Request) {
       return Response.json({
         user: result.user,
         portal: { key: portal.key, kind: portal.kind },
+        sessionId: databaseSession.id,
         homePath: portal.homePath,
         revoked: revokedLoginSessionId,
       });
@@ -120,6 +121,7 @@ export async function POST(request: Request) {
     });
     return Response.json({
       user: result.user,
+      sessionId: result.session.id,
       homePath: admin ? '/runtime-console' : '/',
       revoked: revokedLoginSessionId,
     });

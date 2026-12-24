@@ -32,14 +32,20 @@ export function employeeEntryQuery(query: string, prepare: boolean) {
   const selection = DEntrySelectionInputSchema.safeParse(
     Object.fromEntries(params),
   );
-  const operation = UuidSchema.optional().safeParse(rawOperation ?? undefined);
+  const operation = DEntrySelectionInputSchema.shape.threadId.safeParse(
+    rawOperation ?? undefined,
+  );
   if (
     !selection.success ||
     !operation.success ||
     (operation.data && selection.data.threadId)
   )
     throw new EmployeeEntryError(400);
-  return { params, selection: selection.data, operationId: operation.data };
+  return {
+    params: new URLSearchParams(selection.data),
+    selection: selection.data,
+    operationId: operation.data,
+  };
 }
 
 /** If a proxy strips document headers, the prepared URL can land here again. */
@@ -75,8 +81,8 @@ export function rememberAccountDraftHistory(
   const params = new URL(href, location.href).searchParams;
   if (params.get('mode') !== 'draft') return;
   try {
-    const workspaceId = params.get('workspaceId');
-    const employeeId = params.get('employeeInstanceId');
+    const workspaceId = params.get('workspaceId')?.toLowerCase();
+    const employeeId = params.get('employeeInstanceId')?.toLowerCase();
     const opened = openedAccountDraftSchema.safeParse(
       history.state?.allriceOpenedDraft,
     );
@@ -112,11 +118,14 @@ export function consumeAccountDraftHistory(
     if (
       Array.isArray(marker) &&
       marker[0] === loginSessionId &&
-      marker[1] === selection.workspaceId &&
-      marker[2] === selection.employeeInstanceId
+      typeof marker[1] === 'string' &&
+      marker[1].toLowerCase() === selection.workspaceId &&
+      typeof marker[2] === 'string' &&
+      marker[2].toLowerCase() === selection.employeeInstanceId
     )
       return {
-        threadId: UuidSchema.safeParse(marker[3]).data,
+        threadId: DEntrySelectionInputSchema.shape.threadId.safeParse(marker[3])
+          .data,
         employeeVersionId: UuidSchema.safeParse(marker[4]).data,
       };
   } catch {

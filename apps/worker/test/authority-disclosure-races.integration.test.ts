@@ -20,6 +20,7 @@ import * as PrincipalHost from '@allrice/d-entry-principal/host';
 import {
   accountBrowserPresencePing,
   accountAttachmentRequestIdHeader,
+  accountFramePrefix,
   accountMuxSeatStream,
   accountMuxStreamLimit,
   accountPortalDeadlineHeader,
@@ -1627,6 +1628,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             headers: {
               ...requestHeaders,
               cookie: 'allrice_session=' + retiredLogin.token,
+              'x-allrice-expected-session-id': retiredLogin.id,
             },
             body: JSON.stringify({
               accountId: status === 404 ? randomUUID() : scope.accountId,
@@ -2200,7 +2202,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(loseAtDirectory).toHaveBeenCalledOnce();
             expect(frames).toEqual(
               expected === 4403
-                ? ['allrice-account-v1 {"type":"revoked"}']
+                ? [
+                    accountFramePrefix +
+                      JSON.stringify({
+                        type: 'revoked',
+                      }),
+                  ]
                 : [],
             );
             expect(active.receipts).toEqual([]);
@@ -2972,7 +2979,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         heldSelect.resume!.resolve();
       }
       const staleSelect = await pendingSelect;
-      expect(staleSelect.status).toBe(403);
+      // The old navigation lost its publication lease. The target's authority
+      // was never withdrawn, so a new navigation can retry without draft loss.
+      expect(staleSelect.status).toBe(503);
+      expect(staleSelect.headers.has('x-allrice-entry-draft-scope')).toBe(
+        false,
+      );
+      expect(
+        staleSelect.headers.has('x-allrice-account-selection-denied'),
+      ).toBe(false);
       expect(await staleSelect.text()).toBe('');
       expect(heldSelect.receipts).toEqual([{ kind: 'worker-handoff' }]);
 

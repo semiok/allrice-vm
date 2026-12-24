@@ -379,7 +379,7 @@ it('opens BrandMedia using a Worker receipt bound to its final publication scope
 
     const wrongLogin = open();
     wrongLogin.headers.set('x-allrice-expected-session-id', randomUUID());
-    expect((await POST(wrongLogin, route)).status).toBe(403);
+    expect((await POST(wrongLogin, route)).status).toBe(401);
     expect(relay).toHaveBeenCalledOnce();
 
     relay.mockResolvedValueOnce(

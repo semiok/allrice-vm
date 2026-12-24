@@ -51,7 +51,7 @@ import {
   matchesSkillDispatchFence,
   SkillAuthorityError,
 } from './d-entry-skill-fence.ts';
-import { hashOpaqueToken, readOrganizationDraftDenial } from './identity.ts';
+import { hashOpaqueToken } from './identity.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
 import { readEmployeeMaterialsSciencePackAuthority } from './science-citation-gate.ts';
 import { ScienceReviewBoardError } from './science-review-board-error.ts';
@@ -364,11 +364,9 @@ async function lockBrowser(
   const [authorized] = await tx<
     {
       remaining: number | null;
-      organization_live: boolean;
       workspace_live: boolean;
       person_live: boolean;
       workspace_member: boolean;
-      organization_member: boolean;
       all_workspaces: boolean;
     }[]
   >`
@@ -397,39 +395,20 @@ async function lockBrowser(
       order by m.id ${workspaceIds.length === 1 ? tx`limit 1` : tx``} for share of m
     )
     select (select (1000 * extract(epoch from (login.expires_at - clock_timestamp())))::float8 from login) as remaining,
-      exists(select from organization) as organization_live,
       exists(select from workspace where id=${workspaceId}) as workspace_live,
       exists(select from person) as person_live,
       exists(select from member m where m.workspace_id is null or m.workspace_id=${workspaceId}) as workspace_member,
-      exists(select from member) or exists(
-        select from allrice_memberships m
-        where m.organization_id=${organizationId} and m.user_id=${personId} and m.active
-          and (m.workspace_id is null or exists(select from allrice_workspaces w
-            where w.id=m.workspace_id and w.organization_id=m.organization_id and w.archived_at is null))
-      ) as organization_member,
       (select count(*) from workspace w where exists (
         select from member m where m.workspace_id is null or m.workspace_id=w.id
       ))=${workspaceIds.length} as all_workspaces`;
   const received = performance.now();
   if (!authorized) throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
-  if (!authorized.person_live) throw new DEntryAccountBrowserRevoked('account');
+  if (!authorized.person_live) throw new DEntryAccountBrowserRevoked();
   const { remaining, all_workspaces } = authorized;
-  const revokedScope =
-    !authorized.organization_live || !authorized.organization_member
-      ? await readOrganizationDraftDenial(scope, tx)
-      : undefined;
-  // A global refusal and login expiry both retire the entire login. A
-  // workspace or organization refusal must never mask confirmed expiry.
-  if (revokedScope === 'account')
-    throw new DEntryAccountBrowserRevoked(revokedScope);
   if (remaining === null || remaining <= 0)
     return { publishBefore: -Infinity, confirmedExpiredAt: -Infinity };
-  if (
-    revokedScope ||
-    !authorized.workspace_live ||
-    !authorized.workspace_member
-  )
-    throw new DEntryAccountBrowserRevoked(revokedScope ?? 'workspace');
+  if (!authorized.workspace_live || !authorized.workspace_member)
+    throw new DEntryAccountBrowserRevoked();
   if (!all_workspaces) throw new DEntryAccountPublicationSourceDenied();
   if (!Number.isFinite(remaining))
     throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
@@ -443,9 +422,7 @@ async function lockBrowser(
 }
 
 export class DEntryAccountBrowserRevoked extends DataAccessError {
-  constructor(
-    readonly draftScope?: 'account' | 'workspace' | { organizationId: string },
-  ) {
+  constructor() {
     super('authorization_denied');
   }
 }
@@ -453,7 +430,7 @@ export class DEntryAccountBrowserRevoked extends DataAccessError {
 export class DEntryAccountPublicationSourceDenied extends DataAccessError {
   constructor(
     code: 'authorization_denied' | 'not_found' = 'authorization_denied',
-    readonly draftScope?: { employeeInstanceId: string; threadId?: string },
+    readonly selection?: { employeeInstanceId: string; threadId?: string },
   ) {
     super(code);
   }
@@ -473,7 +450,7 @@ async function lockBrowserRelease(
       tx,
     );
     if (admin !== (scope.accountKind === 'platform_admin'))
-      throw new DEntryAccountBrowserRevoked('account');
+      throw new DEntryAccountBrowserRevoked();
   }
   if (
     !hasDEntryPersonRelease(
@@ -481,9 +458,7 @@ async function lockBrowserRelease(
       scope,
     )
   )
-    throw new DEntryAccountBrowserRevoked(
-      await readOrganizationDraftDenial(scope, tx),
-    );
+    throw new DEntryAccountBrowserRevoked();
 }
 
 /** Classify a refusal for an already-bound document or peer. This read
@@ -1814,16 +1789,6 @@ export async function publishDEntryAccountOutput(
   } catch (error) {
     // A disconnect can reject BEGIN before its callback returns. Use the
     // facts already established for this frame to decide its close reason.
-    if (
-      confirmedDenial instanceof DEntryAccountBrowserRevoked &&
-      confirmedDenial.draftScope === 'account'
-    )
-      throw confirmedDenial;
-    if (
-      error instanceof DEntryAccountBrowserRevoked &&
-      error.draftScope === 'account'
-    )
-      throw error;
     if (
       portalExpired() ||
       performance.now() >=

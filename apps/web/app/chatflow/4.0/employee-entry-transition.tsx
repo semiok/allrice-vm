@@ -16,16 +16,12 @@ import {
   accountFirstEntryResult,
   accountPreparationResult,
   UuidSchema,
-  type AccountEntryDraftScope,
+  loginLandingSessionParam,
   type AccountStartupSelection,
 } from '@allrice/contracts';
 import { finishAccountDraftCleanup } from '../../../../../packages/dsh-web-composition/src/employee-draft-cleanup';
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
-import {
-  clearAccountDraftHandoff,
-  clearLoginDraftHandoffs,
-  clearOrganizationDraftHandoffs,
-} from '../../../lib/d-entry/account-draft-handoff';
+import { clearLoginDraftHandoffs } from '../../../lib/d-entry/account-draft-handoff';
 import {
   authEpochRetiresDocument,
   broadcastAuthEpoch,
@@ -39,10 +35,6 @@ import {
   waitForPrewarmPoll,
 } from '../../../lib/d-entry/entry-client';
 import type { AccountEntryView } from '../../../lib/d-entry/account-workbench-http';
-import {
-  readAccountStartupDenial,
-  readAccountEntryDraftScope,
-} from '../../../lib/d-entry/account-workbench-wire';
 import {
   accountLongPollObservedThresholdMs,
   accountPrepareRequestTimeoutMs,
@@ -64,27 +56,6 @@ const browserHasPortal = () =>
   typeof document !== 'undefined' && !!document.body;
 const serverHasPortal = () => false;
 const entryAuthSourceId = createAuthAuthoritySourceId();
-
-function finishEntryDraftDenial(
-  sessionId: string,
-  scope?: AccountEntryDraftScope,
-  keepEntry?: true,
-) {
-  if (!scope) return;
-  return finishAccountDraftCleanup(
-    () =>
-      scope === 'account'
-        ? clearLoginDraftHandoffs(sessionId)
-        : 'organizationId' in scope
-          ? clearOrganizationDraftHandoffs(sessionId, scope.organizationId)
-          : clearAccountDraftHandoff(
-              { ...scope, loginSessionId: sessionId },
-              undefined,
-              true,
-            ),
-    { keepEntry },
-  );
-}
 
 type EntryClientTimingPhase =
   | 'first-prepare-start'
@@ -191,7 +162,7 @@ function useAccountEntryLifetime(
       onAuthEpochChanged(message) {
         const loginSessionId = readLoginSessionId?.();
         if (!authEpochRetiresDocument(message, loginSessionId)) return;
-        const retired = message.revokedLoginSessionId ?? loginSessionId;
+        const retired = message.revokedLoginSessionId;
         hide();
         if (retired)
           void finishAccountDraftCleanup(() =>
@@ -274,7 +245,7 @@ function useEntryLogout(
         signal.throwIfAborted();
         if (sessionId)
           await finishAccountDraftCleanup(() =>
-            clearLoginDraftHandoffs(sessionId, revoked),
+            clearLoginDraftHandoffs(sessionId),
           );
         signal.throwIfAborted();
         if (revoked) broadcastAuthEpoch('logout', entryAuthSourceId, sessionId);
@@ -341,6 +312,11 @@ export function EmployeeAccountEntry({
     const controller = new AbortController();
     const signal = AbortSignal.any([login, controller.signal]);
     const query = new URLSearchParams(window.location.search);
+    const expected = UuidSchema.safeParse(
+      window.history.state?.[loginLandingSessionParam] ??
+        query.get(loginLandingSessionParam),
+    ).data;
+    query.delete(loginLandingSessionParam);
     query.delete('prepare', '1');
     const search = query.toString();
     async function resolve() {
@@ -348,6 +324,9 @@ export function EmployeeAccountEntry({
         '/api/v1/d-entry/account/entry' + (search ? '?' + search : ''),
         {
           method: 'POST',
+          ...(expected && {
+            headers: { 'x-allrice-expected-session-id': expected },
+          }),
           credentials: 'same-origin',
           cache: 'no-store',
           redirect: 'error',
@@ -360,22 +339,14 @@ export function EmployeeAccountEntry({
       signal.throwIfAborted();
       const deniedLogin =
         UuidSchema.safeParse(response.headers.get(accountEntrySessionHeader))
-          .data ?? session.current;
+          .data ??
+        session.current ??
+        expected;
       if (response.status === 401) {
         if (deniedLogin)
           await finishAccountDraftCleanup(() =>
             clearLoginDraftHandoffs(deniedLogin),
           );
-      } else if (
-        [200, 403, 404, 409].includes(response.status) &&
-        deniedLogin
-      ) {
-        session.current = deniedLogin;
-        await finishEntryDraftDenial(
-          deniedLogin,
-          readAccountEntryDraftScope(response),
-          true,
-        );
       }
       signal.throwIfAborted();
       if (response.status === 401) {
@@ -561,12 +532,10 @@ export function EmployeeAccountOpening({
           );
         controller.abort();
         stop();
-        await finishEntryDraftDenial(
-          sessionId,
-          response.status === 401
-            ? 'account'
-            : readAccountStartupDenial(response, selection),
-        );
+        if (response.status === 401)
+          await finishAccountDraftCleanup(() =>
+            clearLoginDraftHandoffs(sessionId),
+          );
         login.throwIfAborted();
         window.location.replace(
           response.status === 401
@@ -763,12 +732,10 @@ export function EmployeeAccountInitialSetup({
       if ([401, 403, 404].includes(response.status)) {
         controller.abort();
         stop();
-        await finishEntryDraftDenial(
-          sessionId,
-          response.status === 401
-            ? 'account'
-            : readAccountStartupDenial(response, { workspaceId }),
-        );
+        if (response.status === 401)
+          await finishAccountDraftCleanup(() =>
+            clearLoginDraftHandoffs(sessionId),
+          );
         login.throwIfAborted();
         window.location.replace(
           response.status === 401

@@ -7,6 +7,7 @@ import {
 } from '../../../../../lib/identity/session';
 import { identityErrorResponse } from '../../../../../lib/identity/responses';
 import { authenticationRequiredProblem } from '../../../../../lib/api-error-response';
+import { revokedLoginSessionHeader } from '../../../../../lib/d-entry/auth-authority-broadcast';
 import {
   portalSessionCookieName,
   portalSessionCookieOptions,
@@ -26,9 +27,13 @@ export async function POST(request: Request) {
     )
       return authenticationRequiredProblem();
     await changePassword(context, await request.json());
+    const headers = context.sessionId
+      ? { [revokedLoginSessionHeader]: context.sessionId }
+      : undefined;
     // A scoped workbench response can arrive after another tab logs in.
     // The database has revoked the exact login, so do not overwrite its cookies.
-    if (expectedSession !== null) return new Response(null, { status: 204 });
+    if (expectedSession !== null)
+      return new Response(null, { status: 204, headers });
     const store = await cookies();
     store.set(sessionCookieName, '', {
       ...sessionCookieOptions,
@@ -38,7 +43,7 @@ export async function POST(request: Request) {
       ...portalSessionCookieOptions,
       expires: new Date(0),
     });
-    return new Response(null, { status: 204 });
+    return new Response(null, { status: 204, headers });
   } catch (error) {
     return identityErrorResponse(error);
   }

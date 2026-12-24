@@ -8,14 +8,19 @@ export const ExecutionGenerationSchema = z.enum(['3.x', '4.0']);
 export type ExecutionGeneration = z.infer<typeof ExecutionGenerationSchema>;
 
 // Selectors only. Tenant/person/native owner and transport targets are host facts.
+const selectorUuid = UuidSchema.transform((id) => id.toLowerCase());
 export const DEntrySelectionInputSchema = z
   .object({
-    workspaceId: UuidSchema,
-    employeeInstanceId: UuidSchema,
-    threadId: UuidSchema.optional(),
+    workspaceId: selectorUuid,
+    employeeInstanceId: selectorUuid,
+    threadId: selectorUuid.optional(),
   })
   .strict();
 export type DEntrySelectionInput = z.infer<typeof DEntrySelectionInputSchema>;
+export const DEntryThreadSelectionInputSchema =
+  DEntrySelectionInputSchema.extend({
+    threadId: selectorUuid,
+  });
 
 export const DEntryIdentitySchema = z
   .object({
@@ -401,7 +406,7 @@ export type DEntryNativePrewarmStatus = z.infer<
 export const DEntryNativeResourceRequestSchema = z
   .object({
     organizationId: UuidSchema,
-    selection: DEntrySelectionInputSchema.extend({ threadId: UuidSchema }),
+    selection: DEntryThreadSelectionInputSchema,
     nativeSessionId: z.string().min(1),
   })
   .strict();
@@ -423,7 +428,7 @@ export type DEntryNativeResourceFacts = z.infer<
 
 export const DEntryNativeRpcRequestSchema = z
   .object({
-    selection: DEntrySelectionInputSchema.extend({ threadId: UuidSchema }),
+    selection: DEntryThreadSelectionInputSchema,
     endpoint: z.string().min(1),
     payload: z.unknown(),
   })
@@ -441,7 +446,7 @@ export const DEntrySessionChangeSchema = z.union([
 ]);
 export const DEntrySessionChangeRequestSchema =
   DEntryNativeOwnerRequestSchema.extend({
-    selection: DEntrySelectionInputSchema.extend({ threadId: UuidSchema }),
+    selection: DEntryThreadSelectionInputSchema,
     change: DEntrySessionChangeSchema,
   });
 export const DEntrySessionActivitySchema = z.object({

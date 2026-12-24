@@ -13846,15 +13846,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           // Exercise actual origin-storage denial in the top-level account
           // document. This does not model a particular browser extension.
           await page.addInitScript(() => {
-            for (const key of ['localStorage', 'sessionStorage'])
+            let blocked = true;
+            window.addEventListener(
+              'a8-allow-origin-storage',
+              () => {
+                blocked = false;
+              },
+              { once: true },
+            );
+            for (const key of ['localStorage', 'sessionStorage'] as const) {
+              const original = window[key];
               Object.defineProperty(window, key, {
+                configurable: true,
                 get() {
-                  throw new DOMException(
-                    'Storage is unavailable',
-                    'SecurityError',
-                  );
+                  if (blocked)
+                    throw new DOMException(
+                      'Storage is unavailable',
+                      'SecurityError',
+                    );
+                  return original;
                 },
               });
+            }
           });
           phase = 'storage-denied';
           await page.reload();
@@ -17402,6 +17415,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           } finally {
             page.off('request', recordOldRootRead);
           }
+          const unsentDraft = '回收原生视图前可继续保存的本地输入';
+          await createdEditor.fill(unsentDraft);
           // Record the retired document's shield before the normal navigation.
           const retirementPrefix = 'A8 account retirement ';
           await page.evaluate((prefix) => {
@@ -17468,8 +17483,46 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           } finally {
             allowDeniedNavigation.resolve();
           }
+          const saveNotice = page.getByRole('alert').filter({
+            hasText: '暂时无法保存未发送的草稿',
+          });
+          await saveNotice.waitFor();
+          expect(deniedLocation(new URL(page.url()))).toBe(false);
+          await page.evaluate(() => {
+            window.dispatchEvent(new Event('a8-allow-origin-storage'));
+          });
+          await saveNotice.getByRole('button', { name: '重试' }).click();
           await page.waitForURL(deniedLocation, { timeout: 15_000 });
           await createdEditor.waitFor({ state: 'hidden' });
+          expect(
+            await page.evaluate(
+              (prefix) =>
+                new Promise<unknown>((resolve, reject) => {
+                  const open = indexedDB.open('allrice-account-new', 1);
+                  open.onerror = () => reject(open.error);
+                  open.onsuccess = () => {
+                    const db = open.result;
+                    const read = db
+                      .transaction('intents')
+                      .objectStore('intents')
+                      .getAll(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+                    read.onerror = () => reject(read.error);
+                    read.onsuccess = () => {
+                      db.close();
+                      resolve(read.result.map((draft) => draft.editor?.text));
+                    };
+                  };
+                }),
+              'allrice:account-draft-handoff:v2:' +
+                [
+                  login.id,
+                  workspaceId,
+                  employeeInstanceId,
+                  created.threadId,
+                ].join(':') +
+                ':',
+            ),
+          ).toContain(unsentDraft);
           expect(
             calls.filter(
               ({ method, status }) =>

@@ -69,6 +69,8 @@ import { updateQueuedMessage } from '../../../../packages/database/src/conversat
 import { GET } from '../../app/api/v1/d-entry/identity/route';
 import { POST } from '../../app/api/v1/d-entry/admission/route';
 import { POST as controlAccount } from '../../app/api/v1/d-entry/account/[operation]/route';
+import EmployeeNativeEntryPage from '../../app/chatflow/4.0/employee-entry-page';
+import { EmployeeAccountEntry } from '../../app/chatflow/4.0/employee-entry-transition';
 import { POST as createNativeRoot } from '../../app/api/v1/d-entry/native-root/route';
 import { PATCH } from '../../app/api/v1/sessions/[id]/route';
 import { POST as createBusinessThread } from '../../app/api/v1/sessions/route';
@@ -130,6 +132,7 @@ import {
   createDEntryAuthorityFeed,
   watchDEntryNativeAuthority,
   watchDEntryHistoryAuthority,
+  withDEntryAccountHttpPublication,
 } from '@allrice/database';
 import { authorizeFixturePlatformAdministrator } from '../../../../packages/database/src/platform-authority.fixture.ts';
 import {
@@ -152,9 +155,11 @@ import { dEntryNativePrewarmPort } from '../../../worker/src/d-entry/native-prew
 
 const cookie = vi.hoisted(() => ({
   token: '',
+  headers: new Headers(),
   storage: null as StoragePort | null,
 }));
 vi.mock('next/headers', () => ({
+  headers: async () => cookie.headers,
   cookies: async () => ({
     get: (name: string) =>
       name === 'allrice_session' && cookie.token
@@ -223,6 +228,7 @@ suite(
     }, 120000);
     beforeEach(() => {
       cookie.token = '';
+      cookie.headers = new Headers();
     });
     async function expectEmployeeQuota(response: Response, message: string) {
       expect(response.status).toBe(409);
@@ -4154,6 +4160,130 @@ suite(
       } finally {
         await fixture.db`update allrice_memberships set active=true where id=${f.membership}`;
       }
+    });
+
+    function postAccountEntry(
+      query: Record<string, string> = {},
+      headers = cookie.headers,
+    ) {
+      const request = new Request(
+        'https://allrice.test/api/v1/d-entry/account/entry?' +
+          new URLSearchParams(query),
+        { method: 'POST', headers },
+      );
+      request.headers.set('origin', 'https://allrice.test');
+      return withDEntryAccountHttpPublication(() =>
+        controlAccount(request, {
+          params: Promise.resolve({ operation: 'entry' }),
+        }),
+      );
+    }
+
+    it.each([
+      'account',
+      'organization',
+      'read-only',
+      'read-only-workspace',
+    ] as const)(
+      'resolves %s access withdrawal through the real homepage and entry POST',
+      async (loss) => {
+        const f = await enabledFour();
+        try {
+          if (loss === 'organization') {
+            const other = await setup();
+            await fixture.db`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
+              values(${other.org},${other.workspace},${f.user},'member')`;
+            await updateDEntryReleasePolicy(f.context, {
+              ...f.policy,
+              selections: [
+                ...f.policy.selections,
+                { organizationId: other.org, personId: f.user },
+              ],
+            });
+            cookie.token = f.login.token;
+            cookie.headers.set('x-allrice-organization-id', f.org);
+            await fixture.db`update allrice_organizations set archived_at=clock_timestamp() where id=${f.org}`;
+          } else if (loss === 'account') {
+            await fixture.db`update allrice_memberships set active=false where id=${f.membership}`;
+          } else {
+            await fixture.db`update allrice_memberships set role='viewer' where id=${f.membership}`;
+            if (loss === 'read-only-workspace') {
+              const writableWorkspace = randomUUID();
+              await fixture.db`insert into allrice_workspaces(id,organization_id,slug,name)
+                values(${writableWorkspace},${f.org},'still-writable','Still writable')`;
+              await fixture.db`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
+                values(${f.org},${writableWorkspace},${f.user},'member')`;
+              cookie.headers.set('x-allrice-workspace-id', f.workspace);
+            }
+          }
+          const entry = await EmployeeNativeEntryPage({
+            searchParams: Promise.resolve({}),
+          });
+          expect(entry.type).toBe(EmployeeAccountEntry);
+          expect(entry.props).toEqual({});
+          const denied = await postAccountEntry();
+          expect(denied.status).toBe(403);
+          expect(denied.headers.has('x-allrice-entry-draft-scope')).toBe(false);
+          expect(await denied.text()).toBe('');
+          if (loss === 'organization') {
+            const recover = await postAccountEntry(f.selection, new Headers());
+            expect(recover.status).toBe(409);
+            expect(recover.headers.get('x-allrice-entry-recover')).toBe('1');
+          }
+        } finally {
+          await clearPublished();
+        }
+      },
+    );
+
+    it('restores the exact admitted thread from UUIDs with mixed case', async () => {
+      const f = await enabledFour();
+      try {
+        const fact = creation(f);
+        await ensureDEntryNativeRoot(f.context, f.selection, f.identity, {
+          operationId: randomUUID(),
+          host: fact.host,
+          signal: new AbortController().signal,
+          create: async () => fact,
+        });
+        const response = await postAccountEntry({
+          workspaceId: f.selection.workspaceId.toUpperCase(),
+          employeeInstanceId: f.selection.employeeInstanceId.toUpperCase(),
+          threadId: f.selection.threadId.toUpperCase(),
+        });
+        expect(response.status).toBe(200);
+        expect(response.headers.has('x-allrice-entry-draft-scope')).toBe(false);
+        expect(await response.json()).toMatchObject({
+          kind: 'opening',
+          selection: f.selection,
+          href: '/?' + new URLSearchParams(f.selection),
+        });
+      } finally {
+        await clearPublished();
+      }
+    });
+
+    it('keeps workspace existence and membership history out of a tenant refusal', async () => {
+      const f = await setup();
+      const workspaceId = randomUUID();
+      await fixture.db`insert into allrice_workspaces(id,organization_id,slug,name)
+        values(${workspaceId},${f.org},'withdrawal-scope','Withdrawal scope')`;
+      const read = (workspaceId: string) =>
+        authenticateSession(f.login.token, {
+          organizationId: f.org,
+          workspaceId,
+        });
+      for (const id of [workspaceId, randomUUID()])
+        await expect(read(id)).rejects.toMatchObject({
+          code: 'tenant_context_invalid',
+          loginSessionId: f.login.id,
+        });
+      await fixture.db`insert into allrice_memberships(organization_id,workspace_id,user_id,role,active)
+        values(${f.org},${workspaceId},${f.user},'member',false)`;
+      await expect(read(workspaceId)).rejects.toMatchObject({
+        code: 'tenant_context_invalid',
+        loginSessionId: f.login.id,
+      });
     });
 
     it.each([

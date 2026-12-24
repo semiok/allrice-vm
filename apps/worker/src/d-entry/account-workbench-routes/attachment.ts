@@ -1,6 +1,7 @@
 import {
   accountAttachmentBinary,
   accountAttachmentQuerySchema,
+  accountSocketQuerySchema,
   type RequestContext,
   UuidSchema,
 } from '@allrice/contracts';
@@ -25,7 +26,10 @@ export function parseAttachmentRoute(
   const params = Object.fromEntries(url.searchParams);
   if (url.searchParams.size !== Object.keys(params).length) throw denied();
   return accountAttachmentQuerySchema
-    .extend({ organizationId: UuidSchema, accountId: UuidSchema })
+    .extend({
+      organizationId: UuidSchema,
+      accountId: accountSocketQuerySchema.shape.accountId,
+    })
     .parse(params);
 }
 

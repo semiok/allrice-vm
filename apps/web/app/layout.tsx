@@ -14,6 +14,7 @@ import { DshIconSprite } from '../components/theme/dsh-icon-sprite';
 import { FocusController } from '../components/theme/focus-controller';
 import { readFrameworkRolloutPolicy } from '../lib/framework/rollout';
 import { themeScript } from '../lib/theme/theme-script';
+import { loginLandingScript } from '../lib/portal/login-landing';
 
 const thirdPartyErrorGuard = `
 (() => {
@@ -72,6 +73,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       suppressHydrationWarning
     >
       <head>
+        <script dangerouslySetInnerHTML={{ __html: loginLandingScript }} />
         <script dangerouslySetInnerHTML={{ __html: thirdPartyErrorGuard }} />
       </head>
       <body suppressHydrationWarning>

@@ -1739,6 +1739,126 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       }
     }, 40_000);
 
+    it('saves the local composer after a directory withdrawal followed by a carrier denial', async () => {
+      const { page, bootstrap, first } = await open();
+      const { employeeInstanceId, threadId, nativeSessionId } = first.root;
+      const composer = page.locator(
+        `[data-conversation-session="${nativeSessionId}"]`,
+      );
+      const editor = composer.locator('[data-composer-input]');
+      const draft = '目录撤回前还未发送的草稿';
+      const image = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1v8AAAAASUVORK5CYII=',
+        'base64',
+      );
+      try {
+        await editor.fill(draft);
+        await composer.locator('input[type="file"]').setInputFiles({
+          name: 'draft.png',
+          mimeType: 'image/png',
+          buffer: image,
+        });
+        await composer
+          .getByRole('button', { name: '移除图片 draft.png' })
+          .waitFor();
+        const { directory } = bootstrap;
+        const checkpoint = JSON.stringify({ text: draft });
+        const nativeKey = await page.evaluate(
+          ({ scope, version, checkpoint }) => {
+            const login = window.__ALLRICE_ACCOUNT_WORKBENCH__?.loginSessionId;
+            if (!login || !version) throw Error('Missing draft identity');
+            const key =
+              'allrice:d-entry:conversation:v1:' +
+              [
+                login,
+                scope.organizationId,
+                scope.personId,
+                scope.workspaceId,
+                scope.employeeInstanceId,
+                scope.threadId,
+                version,
+                'editor-checkpoint',
+              ].join('/');
+            sessionStorage.setItem(key, checkpoint);
+            return key;
+          },
+          {
+            scope: first.root,
+            version: directory.workspace.employees.find(
+              (employee) => employee.instanceId === employeeInstanceId,
+            )?.currentVersion.id,
+            checkpoint,
+          },
+        );
+        await page.evaluate((next) => window.__f0Document.publish(next), {
+          ...directory,
+          revision: directory.revision + 1,
+          roots: directory.roots.filter((root) => root.threadId !== threadId),
+          workspace: {
+            ...directory.workspace,
+            employees: directory.workspace.employees.filter(
+              (employee) => employee.instanceId !== employeeInstanceId,
+            ),
+            sessions: directory.workspace.sessions.filter(
+              (row) => row.id !== threadId,
+            ),
+          },
+        });
+        await editor.waitFor({ state: 'hidden' });
+        expect(
+          await page.evaluate(() => window.__f0Document.hasAuthority()),
+        ).toBe(true);
+        expect(
+          await page.evaluate((key) => sessionStorage.getItem(key), nativeKey),
+        ).toBe(checkpoint);
+        await page.evaluate(() => window.__f0Document.withdraw('revoked'));
+        await expect
+          .poll(
+            () =>
+              page.evaluate(() => {
+                if (!sessionStorage.getItem('allrice:account-draft-handoff:v2'))
+                  return;
+                return new Promise<unknown>((resolve, reject) => {
+                  const open = indexedDB.open('allrice-account-new', 1);
+                  open.onerror = () => reject(open.error);
+                  open.onsuccess = () => {
+                    const db = open.result;
+                    const read = db
+                      .transaction('intents')
+                      .objectStore('intents')
+                      .getAll();
+                    read.onerror = () => reject(read.error);
+                    read.onsuccess = () => {
+                      db.close();
+                      const handoff = read.result.find((value) =>
+                        value?.files?.some(
+                          (file: File) => file.name === 'draft.png',
+                        ),
+                      );
+                      resolve(
+                        handoff && {
+                          draft: handoff.editor.text,
+                          files: handoff.files.map((file: File) => ({
+                            name: file.name,
+                            size: file.size,
+                          })),
+                        },
+                      );
+                    };
+                  };
+                });
+              }),
+            { timeout: 5_000 },
+          )
+          .toEqual({
+            draft,
+            files: [{ name: 'draft.png', size: image.length }],
+          });
+      } finally {
+        await page.close();
+      }
+    }, 20_000);
+
     it('cancels a superseded history selection when opening a hidden native root', async () => {
       const {
         page,
@@ -2038,7 +2158,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       }
     }, 30_000);
 
-    it.each(['free', 'scheduled', 'withdrawn'])(
+    it.each(['free', 'scheduled', 'withdrawn', 'unproved', 'retryable'])(
       'reacquires the exact acknowledged new session before retrying its history when it is %s',
       async (availability) => {
         const {
@@ -2090,11 +2210,18 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             ) {
               await heldRestore.promise;
             } else if (
-              availability === 'withdrawn' &&
+              ['withdrawn', 'unproved', 'retryable'].includes(availability) &&
               operationId &&
               selection.threadId === operationId
             ) {
-              return route.fulfill({ status: 404 });
+              return route.fulfill({
+                status:
+                  availability === 'withdrawn'
+                    ? 403
+                    : availability === 'unproved'
+                      ? 404
+                      : 503,
+              });
             }
             const threadId = creating ?? selection.threadId;
             const privateRoot =
@@ -2175,6 +2302,20 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           expect((await reopening).postDataJSON()).not.toHaveProperty(
             'operationId',
           );
+          if (['withdrawn', 'unproved', 'retryable'].includes(availability)) {
+            await retry.waitFor();
+            const sameReceipt = page.waitForRequest(
+              (request) =>
+                request.url().endsWith(controls + 'select') &&
+                request.postDataJSON()?.selection?.threadId === operationId,
+            );
+            await retry.click();
+            expect((await sameReceipt).postDataJSON()).not.toHaveProperty(
+              'operationId',
+            );
+            expect(creates).toBe(1);
+            return;
+          }
           if (availability !== 'free') {
             await page.getByText('当前会话不可用', { exact: true }).waitFor();
             expect(creates).toBe(1);

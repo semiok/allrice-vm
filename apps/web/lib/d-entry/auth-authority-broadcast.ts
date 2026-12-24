@@ -12,6 +12,10 @@ import { UuidSchema } from '@allrice/contracts';
 export const AUTH_AUTHORITY_CHANNEL = 'allrice:auth-authority';
 const authorityStoragePrefix = AUTH_AUTHORITY_CHANNEL + ':';
 export const AUTH_AUTHORITY_STORAGE_KEY = authorityStoragePrefix + 'epoch';
+export const authLoginPath = '/api/v1/auth/login';
+export const revokedLoginSessionHeader = 'x-allrice-revoked-session-id';
+export const authStorageAreas = ['sessionStorage', 'localStorage'] as const;
+export const authRevocationLifetimeMs = 7 * 24 * 60 * 60 * 1_000;
 
 export interface AuthEpochMessage {
   readonly epoch: string;
@@ -84,35 +88,50 @@ function parseAuthEpochMessage(raw: unknown): AuthEpochMessage | null {
   }
 }
 
-/** A fallback login can finish before any account application is running. */
+function withAuthStorage(access: (storage: Storage) => void) {
+  for (const name of authStorageAreas) {
+    try {
+      const storage = globalThis[name];
+      if (storage) access(storage);
+    } catch {
+      // The other store and the current tab's pending set can still be used.
+    }
+  }
+}
+
+/** A login can finish before any account application is running. */
 export async function finishFallbackLoginDraftCleanup(
   clear: (loginSessionId: string) => Promise<boolean>,
+  pending = new Set<string>(),
 ) {
-  try {
-    const pending: string[] = [];
-    for (let index = 0; index < localStorage.length; index++) {
-      const key = localStorage.key(index);
+  withAuthStorage((storage) => {
+    const expired: string[] = [];
+    for (let index = 0; index < storage.length; index++) {
+      const key = storage.key(index);
       if (!key?.startsWith(authorityStoragePrefix)) continue;
       const login = UuidSchema.safeParse(
         key.slice(authorityStoragePrefix.length),
       );
       if (!login.success) continue;
-      const message = parseAuthEpochMessage(localStorage.getItem(key));
-      if (
-        message?.kind === 'login' &&
-        message.revokedLoginSessionId === login.data
-      )
-        pending.push(login.data);
+      const message = parseAuthEpochMessage(storage.getItem(key));
+      if (message?.revokedLoginSessionId !== login.data) continue;
+      if (message.at && Date.now() - message.at >= authRevocationLifetimeMs)
+        expired.push(key);
+      else pending.add(login.data);
     }
-    await Promise.all(
-      pending.map(async (id) => {
-        if (await clear(id))
-          localStorage.removeItem(authorityStoragePrefix + id);
-      }),
-    );
-  } catch {
-    // A subsequent account entry keeps the cleanup pending when storage fails.
+    for (const key of expired) storage.removeItem(key);
+  });
+  for (const id of pending) {
+    if (!(await clear(id).catch(() => false))) return false;
+    pending.delete(id);
+    // A reopened tab still needs the receipt for its private sessionStorage.
+    try {
+      globalThis.sessionStorage?.removeItem(authorityStoragePrefix + id);
+    } catch {
+      // The durable notice remains available on the next attempt.
+    }
   }
+  return true;
 }
 
 export function broadcastAuthEpoch(
@@ -138,6 +157,13 @@ export function broadcastAuthEpoch(
   } catch {
     // BroadcastChannel may be blocked in restricted contexts; localStorage below backs it up.
   }
+  if (revokedLoginSessionId)
+    withAuthStorage((storage) =>
+      storage.setItem(
+        authorityStoragePrefix + revokedLoginSessionId,
+        serialized,
+      ),
+    );
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(AUTH_AUTHORITY_STORAGE_KEY, serialized);

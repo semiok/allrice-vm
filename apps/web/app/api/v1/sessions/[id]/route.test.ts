@@ -1,18 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import {
   accountPublicationHeader,
+  IdentityError,
   withDEntryAccountHttpPublication,
 } from '@allrice/database';
 import { expect, it, vi } from 'vitest';
 import { PATCH } from './route';
 
 const upstream = vi.hoisted(() => vi.fn());
+const authenticate = vi.hoisted(() => vi.fn(async () => context));
 vi.mock('../../../../../lib/d-entry/native-worker', async (original) => ({
   ...(await original<object>()),
   requestAccountWorkbench: upstream,
 }));
 vi.mock('../../../../../lib/d-entry/native-request', () => ({
-  authenticateNativeRequest: async () => context,
+  authenticateNativeRequest: authenticate,
   currentNativeRequest: async () => ({ context }),
 }));
 
@@ -44,6 +46,40 @@ const receipt = {
   },
   sources: [source],
 };
+
+it.each([true, false])(
+  'returns the Web first-hop withdrawal only for the expected login (%s)',
+  async (sameLogin) => {
+    authenticate.mockRejectedValueOnce(
+      new IdentityError('tenant_context_invalid', context.sessionId),
+    );
+    const query = new URLSearchParams({
+      entry: '4.0',
+      workspaceId,
+      employeeInstanceId,
+    });
+    const response = await PATCH(
+      new Request(
+        'http://example.test/api/v1/sessions/' + threadId + '?' + query,
+        {
+          method: 'PATCH',
+          headers: {
+            'x-allrice-account-id': accountId,
+            'x-allrice-expected-session-id': (sameLogin
+              ? context.sessionId
+              : randomUUID()
+            ).toUpperCase(),
+          },
+          body: JSON.stringify({ title: 'A new title' }),
+        },
+      ),
+      { params: Promise.resolve({ id: threadId }) },
+    );
+    expect(response.status).toBe(sameLogin ? 410 : 401);
+    expect(response.headers.has('x-allrice-entry-draft-scope')).toBe(false);
+    expect(await response.text()).toBe('');
+  },
+);
 
 it('binds account session activity to the original browser and rejects a different source', async () => {
   const href = new URL('http://example.test/api/v1/sessions/' + threadId);

@@ -10,7 +10,6 @@ import {
   UuidSchema,
   hasDEntryPersonRelease,
   sameDEntryIdentity,
-  type AccountEntryDraftScope,
   type DEntryIdentity,
   type DEntryAccountDirectory,
   type RequestContext,
@@ -28,10 +27,7 @@ import {
   getEmployeeInstanceForHistory,
 } from './employees/employee-instances.ts';
 import type { SessionAuthorityRead } from './workspace/service.ts';
-import {
-  readOrganizationDraftDenial,
-  requireCurrentWorkspaceWriteAuthority,
-} from './identity.ts';
+import { requireCurrentWorkspaceWriteAuthority } from './identity.ts';
 import {
   readDEntryOrganizationRelease,
   readDEntryReleasePolicy,
@@ -123,7 +119,7 @@ export class DEntrySavedThreadUnavailable extends DataAccessError {
 }
 
 export class DEntryAccountDirectoryDenied extends DataAccessError {
-  constructor(readonly draftScope: AccountEntryDraftScope) {
+  constructor() {
     super('authorization_denied');
   }
 }
@@ -909,10 +905,7 @@ export async function readDEntryEmployeeDirectoryProjection(
       identity,
       sql,
     );
-    if (!released)
-      throw new DEntryAccountDirectoryDenied(
-        await readOrganizationDraftDenial(identity, sql),
-      );
+    if (!released) throw new DEntryAccountDirectoryDenied();
     const principal = await readContentPrincipal(scope, sql);
     if (!principal) {
       if (employee) throw new DataAccessError('authorization_denied');
@@ -927,7 +920,7 @@ export async function readDEntryEmployeeDirectoryProjection(
         ))
       )
         throw new DataAccessError('authentication_required');
-      throw new DEntryAccountDirectoryDenied({ workspaceId });
+      throw new DEntryAccountDirectoryDenied();
     }
     if (
       options.accountVmId &&
@@ -953,10 +946,7 @@ export async function readDEntryEmployeeDirectoryProjection(
       (employee || options.requireEmployeeAnchor) &&
       !employeeIds.includes(identity.employeeInstanceId.toLowerCase())
     )
-      throw new DEntryAccountDirectoryDenied({
-        workspaceId: identity.workspaceId,
-        employeeInstanceId: identity.employeeInstanceId,
-      });
+      throw new DEntryAccountDirectoryDenied();
     signal.throwIfAborted();
     const threadId = options.documentOnly ? identity.threadId : null;
     const account = options.accountVmId

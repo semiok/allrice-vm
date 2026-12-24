@@ -1,12 +1,13 @@
 'use client';
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { finishAccountDraftCleanup } from '../../../../packages/dsh-web-composition/src/employee-draft-cleanup';
+import { loginLandingSessionParam, UuidSchema } from '@allrice/contracts';
 import {
   accountDraftStorageLayout,
   clearLoginDraftHandoffs,
 } from '../../lib/d-entry/account-draft-handoff';
 import {
+  authLoginPath,
   broadcastAuthEpoch,
   finishFallbackLoginDraftCleanup,
 } from '../../lib/d-entry/auth-authority-broadcast';
@@ -30,6 +31,7 @@ export function LoginForm(props: {
     adminHost: 'allrice-admin.bplabs.xyz',
   };
   const formRef = useRef<LoginFormElementWithFallback | null>(null);
+  const ownRevokedLogins = useRef(new Set<string>());
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
@@ -63,8 +65,7 @@ export function LoginForm(props: {
     const data = new FormData(event.currentTarget);
     try {
       const account = String(data.get('username') ?? '').trim();
-      if (await formRef.current?.__allriceLoginFallback?.retry(account)) return;
-      const response = await fetch('/api/v1/auth/login', {
+      const response = await fetch(authLoginPath, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -78,22 +79,38 @@ export function LoginForm(props: {
         const result = (await response.json()) as {
           homePath?: string;
           revoked?: string;
+          sessionId?: string;
         };
-        const revokedLoginSessionId = result.revoked;
-        broadcastAuthEpoch('login', undefined, revokedLoginSessionId);
+        const revokedLoginSessionId = UuidSchema.safeParse(
+          result.revoked,
+        ).data?.toLowerCase();
+        const pendingRevokedLogins =
+          formRef.current?.__allriceLoginFallback?.pendingRevokedLogins ??
+          ownRevokedLogins.current;
         if (revokedLoginSessionId)
-          await finishAccountDraftCleanup(() =>
-            clearLoginDraftHandoffs(revokedLoginSessionId),
-          );
-        await finishFallbackLoginDraftCleanup(clearLoginDraftHandoffs);
-        window.location.assign(
+          pendingRevokedLogins.add(revokedLoginSessionId);
+        broadcastAuthEpoch('login', undefined, revokedLoginSessionId);
+        if (
+          !(await finishFallbackLoginDraftCleanup(
+            clearLoginDraftHandoffs,
+            pendingRevokedLogins,
+          ))
+        )
+          throw Error(loginUnavailable);
+        const destination = new URL(
           loginDestination(
             new URLSearchParams(window.location.search).get('next'),
             result.homePath ?? props.bootstrap?.homePath ?? '/',
             window.location.origin,
             entry.employee || result.homePath === '/',
           ),
+          window.location.origin,
         );
+        destination.searchParams.set(
+          loginLandingSessionParam,
+          UuidSchema.parse(result.sessionId),
+        );
+        window.location.assign(destination.href);
       } else {
         const body = await response.json().catch(() => null);
         setError(loginFailure(response.status, body?.error?.code, entry));
