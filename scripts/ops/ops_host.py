@@ -1,5 +1,7 @@
 """Platform service proof and commands for the installation named by site.json."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import hashlib
 from http.client import HTTPConnection, HTTPException
@@ -25,6 +27,14 @@ class OpsError(Exception):
 def require(condition, code):
     if not condition:
         raise OpsError(code)
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return 'sha256:' + digest.hexdigest()
 
 
 def launch(args, *, env=None, stdin=None, capture=True, limit=120, lock=None):
@@ -195,10 +205,8 @@ class Host:
                 info = path.lstat()
                 require(path.is_file() and not path.is_symlink() and info.st_uid == 0
                         and not info.st_mode & 0o022, 'OPS_STORAGE_PLATFORM_POLICY_INVALID')
-            with helper.open('rb') as deployed, (bundle / 'scripts/ops/allrice-storage-linux').open('rb') as sealed:
-                require(hashlib.file_digest(deployed, 'sha256').digest() ==
-                        hashlib.file_digest(sealed, 'sha256').digest(),
-                        'OPS_STORAGE_HELPER_RELEASE_MISMATCH')
+            require(file_sha256(helper) == file_sha256(bundle / 'scripts/ops/allrice-storage-linux'),
+                    'OPS_STORAGE_HELPER_RELEASE_MISMATCH')
             configured = json.loads(policy.read_text())
             require(configured['diskRoot'] == release['diskRoot']
                     and configured['workerUid'] == worker.pw_uid

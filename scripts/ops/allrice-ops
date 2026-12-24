@@ -11,7 +11,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 
-from ops_backup import backup, components, pg_environment, read_restore_target, restore_copy, restore_target
+from ops_backup import backup, components, pg_environment, publish_retired_backup, read_restore_target, restore_copy, restore_target
 from ops_host import Host, OpsError, SERVICE_ROLES, require
 from ops_state import Installation, atomic_json, load, operator_file, sealed_path, sync_directory
 
@@ -88,13 +88,18 @@ def finish(install, result, phase):
     sync_directory(install.state)
 
 
-def physical_drain(install, host, release, env, result):
+def maintenance_token(install):
     # The token is a current platform login. It travels only over stdin and
     # the authenticated local maintenance socket, never over a process argv.
+    path = operator_file(sealed_path(install.site['maintenanceTokenFile']), secret=True)
+    token = path.read_bytes()
+    require(0 < len(token) <= 4096, 'OPS_MAINTENANCE_TOKEN_INVALID')
+    return token
+
+
+def physical_drain(install, host, release, env, result):
     try:
-        token_path = operator_file(sealed_path(install.site['maintenanceTokenFile']), secret=True)
-        token = token_path.read_bytes()
-        require(0 < len(token) <= 4096, 'OPS_MAINTENANCE_TOKEN_INVALID')
+        token = maintenance_token(install)
         worker, _identity = host.health('worker', env, release)
         web, _identity = host.health('web', env, release)
     except (OpsError, OSError, ValueError, KeyError):
@@ -147,13 +152,27 @@ def recover_rollback(install, host, pending, active, requested):
             'OPS_RECOVERY_ADMISSION_UNKNOWN')
     manifest = install.release_dir(prior) / 'release.json'
     db_command(install, release, env, 'compatible', manifest)
-    require(host.proof('worker') is None, 'OPS_RECOVERY_WORKER_STILL_LIVE')
+    expected = pending.get('handoff', {}).get('wake') or pending.get('shutdownClaim', {}).get('wake')
+    require(expected is not None, 'OPS_RECOVERY_SCHEDULE_HANDOFF_UNKNOWN')
+    if host.proof('worker') is not None:
+        # An installed candidate may start its Worker before the Web startup
+        # fails. Join that exact owner's drain under the still-closed gate.
+        require(active['current'] != prior and pending['phase'] == 'starting-candidate',
+                'OPS_RECOVERY_WORKER_STILL_LIVE')
+        candidate, candidate_env = install.verify_installed(active['current'])
+
+        def record_recovery_claim(receipt):
+            require(receipt.get('wake') == expected, 'OPS_RECOVERY_SCHEDULE_HANDOFF_CHANGED')
+            pending['recoveryShutdownClaim'] = receipt
+            atomic_json(install.transaction_path, pending)
+
+        host.drain(install.release_dir(active['current']), candidate_env, candidate,
+                   maintenance_token(install), record_recovery_claim)
     host.stop_web()
     host.verify_runtime_gone()
     host.verify_storage_offline(release)
     quiet = db_command(install, release, env, 'quiet')
-    expected = pending.get('handoff', {}).get('wake') or pending.get('shutdownClaim', {}).get('wake')
-    require(expected is not None and quiet['wake'] == expected,
+    require(quiet['wake'] == expected,
             'OPS_RECOVERY_SCHEDULE_HANDOFF_CHANGED')
     start(install, host, release, env, active['previous'] if active['current'] == prior else None,
           expected)
@@ -173,6 +192,7 @@ def doctor(install):
         'runtime': {},
         'backup': {'state': 'UNKNOWN'},
         'admission': {'state': 'UNKNOWN'},
+        'retirement': load(install.retired) if install.retired.exists() else None,
     }
     last_backup = install.state / 'last-backup.json'
     if last_backup.exists():
@@ -230,9 +250,27 @@ def run(options):
     install = Installation(options.root, readonly=options.action == 'doctor')
     if options.action == 'doctor':
         return doctor(install)
-    require(not install.retired.exists(), 'OPS_INSTALLATION_RETIRED')
     host = Host(install.site, install.lock)
     active = install.active()
+    if install.retired.exists():
+        require(options.action == 'backup' and options.retire_source,
+                'OPS_INSTALLATION_RETIRED')
+        retired = load(install.retired)
+        require(active and active['current'] == retired['manifestDigest']
+                and read_restore_target(options.restore_target) == retired['restoreTarget'],
+                'OPS_BACKUP_PUBLICATION_TARGET_CHANGED')
+        release, _env = install.verify_installed(active['current'])
+        host.verify_runtime_gone()
+        host.verify_storage_offline(release)
+        pending = load(install.transaction_path) if install.transaction_path.exists() else None
+        require(pending is None or pending['operationId'] == retired['operationId'],
+                'OPS_BACKUP_PUBLICATION_UNCONFIRMED')
+        receipt = publish_retired_backup(install, retired, options.destination)
+        atomic_json(install.state / 'last-backup.json', {'state': 'VERIFIED', **receipt})
+        if pending:
+            finish(install, {**pending, 'backup': receipt}, 'complete')
+        print(json.dumps(receipt, sort_keys=True))
+        return 0
     if install.transaction_path.exists():
         require(options.action == 'rollback', 'OPS_UNFINISHED_OPERATION')
         return recover_rollback(install, host, load(install.transaction_path), active,

@@ -939,7 +939,8 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
         // to us. A formal mount or another transaction remains untouched.
         await this.platform.detach(this.image(disk), mount, signal);
       } else if (state.state !== 'absent') {
-        throw new PersonVmError('CLEANUP_INCOMPLETE');
+        if (!this.platform.detachResidue) throw new PersonVmError('CLEANUP_INCOMPLETE');
+        await this.platform.detachResidue(this.image(disk), mount, signal);
       }
       await this.verifyOffline(disk, signal);
       const existing = await privatePersonVmDirectory(mount);

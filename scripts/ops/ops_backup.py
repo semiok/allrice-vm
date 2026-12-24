@@ -15,7 +15,7 @@ import sys
 from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
-from ops_host import require
+from ops_host import file_sha256 as checksum, require
 from ops_state import atomic_json, load, operator_file, sealed_path, sync_directory
 
 
@@ -56,11 +56,6 @@ def components(install, env, release):
             require(sealed_path(reference['stateRoot']).is_relative_to(schedule_root),
                     'OPS_SCHEDULE_STORAGE_OUTSIDE_BACKUP')
     return components
-
-
-def checksum(path):
-    with path.open('rb') as stream:
-        return 'sha256:' + hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def restore_target(install, installation_id):
@@ -199,16 +194,45 @@ def backup(install, env, release, operation_id, destination, quiet, target_insta
         'payload': checksum(stage / 'data.age'), 'keys': checksum(stage / 'keys.age'),
         'wake': quiet['wake'],
     })
-    if target_installation:
-        # Persist retirement before signing any transfer of launch ownership.
-        atomic_json(install.retired, {'operationId': operation_id,
-                                     'manifestDigest': release['manifestDigest'],
-                                     'restoreTarget': target_installation})
     install.control(['seal-backup', stage, install.site['instancePrivateKey']])
     verified = install.control(['verify-backup', stage, install.site['instancePublicKey']])
+    for name in ('backup.json', 'backup.sig'):
+        with (stage / name).open('rb') as stream:
+            os.fsync(stream.fileno())
+    sync_directory(stage)
+    sync_directory(stage.parent)
+    if target_installation:
+        # The signed transfer stays in private staging until retirement is
+        # durable. Record both locations so interrupted publication can resume.
+        atomic_json(install.retired, {'operationId': operation_id,
+                                     'manifestDigest': release['manifestDigest'],
+                                     'restoreTarget': target_installation,
+                                     'staging': str(stage), 'destination': str(target)})
     os.rename(stage, target)
     sync_directory(target.parent)
     return verified
+
+
+def publish_retired_backup(install, retired, destination):
+    target = sealed_path(destination)
+    stage = sealed_path(retired['staging'])
+    require(target == sealed_path(retired['destination']) and stage.parent == target.parent
+            and stage.name.startswith('.allrice-backup-'), 'OPS_BACKUP_PUBLICATION_TARGET_CHANGED')
+    published = target.exists()
+    require(published != stage.exists(), 'OPS_BACKUP_PUBLICATION_UNCONFIRMED')
+    directory = target if published else stage
+    info = directory.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+            'OPS_BACKUP_PUBLICATION_OWNER_CHANGED')
+    receipt = install.control(['verify-backup', directory, install.site['instancePublicKey']])
+    require(receipt['sourceRetired'] and receipt['operationId'] == retired['operationId']
+            and receipt['releaseDigest'] == retired['manifestDigest']
+            and receipt['restoreTarget'] == retired['restoreTarget'],
+            'OPS_BACKUP_PUBLICATION_RECEIPT_CHANGED')
+    if not published:
+        os.rename(stage, target)
+    sync_directory(target.parent)
+    return receipt
 
 
 def restore_copy(install, path, env, release, wanted):

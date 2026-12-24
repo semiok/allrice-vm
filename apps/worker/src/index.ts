@@ -458,6 +458,12 @@ function refreshCodexProviderStatus() {
 }
 
 let codexAuthorizationTask: Promise<void> | null = null;
+let codexAuthorizationRecovered = false;
+async function recoverProviderAuthorization() {
+  if (codexAuthorizationRecovered) return;
+  await recoverCodexAuthorizationFlows();
+  codexAuthorizationRecovered = true;
+}
 function codexAuthorizationTick() {
   if (
     codexAuthorizationTask ||
@@ -467,6 +473,7 @@ function codexAuthorizationTick() {
   )
     return;
   codexAuthorizationTask = runProducer('provider_authorization', async () => {
+    await recoverProviderAuthorization();
     await codexAuthorizationBroker.tick();
   })
     .catch(() => console.error('[MET-167] authorization lifecycle failed'))
@@ -994,7 +1001,7 @@ let authorizationRecoveryAdmitted = false;
 try {
   await runProducer('provider_authorization', async () => {
     authorizationRecoveryAdmitted = true;
-    await recoverCodexAuthorizationFlows();
+    await recoverProviderAuthorization();
   });
   if (authorizationRecoveryAdmitted)
     authorizationRecoveryObservation.complete();

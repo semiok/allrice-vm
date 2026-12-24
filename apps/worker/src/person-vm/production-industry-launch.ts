@@ -140,6 +140,7 @@ export function createProductionIndustryLaunch(input: {
           version: original.version,
           memoryMiB: original.launch?.memoryMiB,
           digest: stoppedDiskDigest(bytes),
+          workDigest: await hashStoppedWorkDisk(mount, signal),
         };
       });
       if (!proof) return;
@@ -149,7 +150,7 @@ export function createProductionIndustryLaunch(input: {
       const controlsHost = native.readonlyCommandMemoryDirectory.hostDirectory;
       const result = await resign.apply({
         phase: 'stopped', transition,
-        operationId: operationId([row.vmId, proof.digest, transition, scope.profile.memoryMiB]),
+        operationId: operationId([row.vmId, proof.digest, proof.workDigest, transition, scope.profile.memoryMiB]),
         scope: { vmId: row.vmId, organizationId: row.organizationId, personId: row.personId },
         tier: row.diskTier,
         originalDigest: proof.digest,
@@ -161,6 +162,7 @@ export function createProductionIndustryLaunch(input: {
           const file = await readPersonVmWorkDiskFile(mount, signal);
           if (file.inode !== proof.work.reference.inode) throw retryable();
           const digest = await hashStoppedWorkDisk(mount, signal);
+          if (digest !== proof.workDigest) throw retryable();
           return { storageDigest: digest, workDigest: digest };
         },
         original: {
