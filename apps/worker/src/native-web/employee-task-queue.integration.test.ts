@@ -18614,16 +18614,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const entered = deferred();
         const release = deferred();
         const backends = new Set<number>();
-        const readers = Array.from({ length: poolSize }, () =>
-          pool.begin(async (tx) => {
-            const [row] = await tx<
+        // Prove every business connection can be leased without having the
+        // probe itself open the transactions the Guest barrier is checking.
+        const readers = Array.from({ length: poolSize }, async () => {
+          const reader = await pool.reserve();
+          try {
+            const [row] = await reader<
               { pid: number }[]
             >`select pg_backend_pid() as pid`;
             backends.add(row!.pid);
             if (backends.size === poolSize) entered.resolve();
             await release.promise;
-          }),
-        );
+          } finally {
+            reader.release();
+          }
+        });
         try {
           await waitForPromptFact(
             Promise.race([entered.promise, Promise.all(readers)]),
@@ -18678,14 +18683,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           String(db.options.connection.application_name),
           String(pool.options.connection.application_name),
         ];
-        const [txStats] = await db<{ idle_in_tx: string }[]>`
-          select count(*)::text as idle_in_tx
+        const idleTransactions = await db<{ pid: number; query: string }[]>`
+          select pid, query
           from pg_stat_activity
           where datname = current_database()
             and application_name = any(${appNames}::text[])
             and state = 'idle in transaction'
             and pid <> pg_backend_pid()`;
-        expect(Number(txStats!.idle_in_tx)).toBe(0);
+        expect(idleTransactions).toEqual([]);
         const [lockStats] = await db<{ advisory: string }[]>`
           select count(*)::text as advisory
           from pg_locks l
