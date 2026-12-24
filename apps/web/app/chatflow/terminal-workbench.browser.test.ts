@@ -47,6 +47,7 @@ type FixtureState = {
   interruptAuthorization?: () => void;
   endAuthorization?: () => void;
   authorizationRevoked?: boolean;
+  revokedReconnectCloseCode?: number;
   screenRequests: number;
   inputs: Array<{ type: string; sequence: number; data?: string }>;
   shells: Array<{ path: string; args: string[]; name: string }>;
@@ -195,6 +196,9 @@ suite('official terminal browser adapter', { timeout: 30000 }, () => {
           readyState: number;
           send: (data: string) => void;
           close: (code?: number) => void;
+          ping: () => void;
+          once(event: 'pong', handler: () => void): void;
+          once(event: 'close', handler: (code: number) => void): void;
           on: (event: 'message', handler: (raw: Buffer) => void) => void;
         }) => {
           state.connections++;
@@ -220,11 +224,20 @@ suite('official terminal browser adapter', { timeout: 30000 }, () => {
             });
             client.close(4009);
           };
-          state.endAuthorization = () => client.close(4403);
-          if (state.authorizationRevoked) {
-            client.close(4403);
-            return;
-          }
+          // Model the Bridge's explicit revocation of an established terminal.
+          const revokeAuthorization = () =>
+            send({
+              version: 1,
+              type: 'terminal.ended',
+              error: {
+                code: 'terminal/unavailable',
+                message: 'HUMAN_TERMINAL_AUTHORIZATION_REVOKED',
+              },
+            });
+          state.endAuthorization = () => {
+            if (state.authorizationRevoked) revokeAuthorization();
+            else client.close(4403);
+          };
           const deliver = (requestId: string, stream: Stream) => {
             if (
               (state.streamMode === 'push' || stream.credit) &&
@@ -277,15 +290,31 @@ suite('official terminal browser adapter', { timeout: 30000 }, () => {
               ...(state.streamMode === 'push' ? { streamMode: 'push' } : {}),
             });
           };
-          if (state.authorize) void state.authorize.then(ready);
+          if (state.authorizationRevoked) {
+            // Wait for the browser to complete the WebSocket upgrade before
+            // sending the denial close, without granting terminal access.
+            client.once('close', (code) => {
+              state.revokedReconnectCloseCode = code;
+            });
+            client.once('pong', () => client.close(4403));
+            client.ping();
+          } else if (state.authorize) void state.authorize.then(ready);
           else ready();
           client.on('message', (raw) => {
             try {
-              if (!authorized)
-                throw Error('Request before fresh authorization');
               const frame = WorkbenchTerminalBrowserFrameSchema.parse(
                 JSON.parse(raw.toString()),
               );
+              if (state.authorizationRevoked) {
+                if (
+                  frame.type === 'terminal.input' &&
+                  frame.input.type === 'write'
+                )
+                  state.inputs.push(frame.input);
+                return;
+              }
+              if (!authorized)
+                throw Error('Request before fresh authorization');
               if (frame.type === 'terminal.cancel') {
                 streams.delete(frame.requestId);
                 return;
@@ -873,14 +902,20 @@ suite('official terminal browser adapter', { timeout: 30000 }, () => {
     try {
       const input = f.page.locator('[data-sidebar-terminal] textarea');
       await expect.poll(() => input.isEditable()).toBe(true);
+      await expect
+        .poll(() => f.page.locator('.xterm-rows').textContent())
+        .toContain('native%');
       f.state.authorizationRevoked = true;
       f.state.endAuthorization!();
       await f.page.getByText('连接已结束', { exact: true }).waitFor();
+      await expect.poll(() => input.isEditable()).toBe(false);
+      expect(f.state.connections).toBe(1);
       await f.page
         .getByRole('button', { name: '重新验证并连接', exact: true })
         .click();
-      await expect.poll(() => f.state.connections).toBe(2);
+      await expect.poll(() => f.state.revokedReconnectCloseCode).toBe(4403);
       await f.page.getByText('连接已结束', { exact: true }).waitFor();
+      expect(f.state.connections).toBe(2);
       expect(f.state.readyConnections).toBe(1);
       expect(f.state.creates).toBe(1);
       expect(await input.isEditable()).toBe(false);
