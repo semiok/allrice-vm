@@ -6,7 +6,6 @@ import {
   type EmployeePluginSelectionAdmission,
 } from './employee-detail-plugins';
 import { createElement, useSyncExternalStore, type ReactNode } from 'react';
-import { flushSync } from 'react-dom';
 import {
   Button,
   StatusNotice,
@@ -403,6 +402,7 @@ export function bindEmployeeAccountWorkbench(
       if (active.aborted) return;
       const listeners = new Set<() => void>();
       let sidebarSnapshot: EmployeeSidebarSnapshot | null = null;
+      let deferredSidebar: { order: number } | undefined;
       let selected: EmployeeAccountActiveRoot | null = null;
       const reauthorize = new Set<string>();
       const revokedBindings = new WeakSet<
@@ -664,6 +664,12 @@ export function bindEmployeeAccountWorkbench(
         const activeNativeTarget =
           target?.threadId === activeId ? target : undefined;
         const previous = sidebarSnapshot;
+        // Defer the warm selection highlight. Directory and authority changes
+        // still publish any new sidebar data before the next paint.
+        const deferHighlight =
+          deferredSidebar?.order === selectionOrder &&
+          current &&
+          native.layout.panelInfo.getSnapshot().activePanelId === null;
         if (
           active.aborted ||
           !workspace ||
@@ -677,15 +683,16 @@ export function bindEmployeeAccountWorkbench(
           publishedSidebar !== sidebar ||
           previous.tree.workspace !== workspace ||
           previous.error !== error ||
-          previous.tree.activeId !== activeId ||
-          previous.tree.activeEmployeeAssignmentId !==
-            activeEmployeeAssignmentId ||
-          previous.tree.pendingEmployeeAssignmentId !==
-            pendingEmployeeAssignmentId ||
-          previous.activeNativeEmployee?.sessionId !==
-            activeNativeTarget?.nativeSessionId ||
-          previous.activeNativeEmployee?.employeeInstanceId !==
-            activeNativeTarget?.employeeInstanceId
+          (!deferHighlight &&
+            (previous.tree.activeId !== activeId ||
+              previous.tree.activeEmployeeAssignmentId !==
+                activeEmployeeAssignmentId ||
+              previous.tree.pendingEmployeeAssignmentId !==
+                pendingEmployeeAssignmentId ||
+              previous.activeNativeEmployee?.sessionId !==
+                activeNativeTarget?.nativeSessionId ||
+              previous.activeNativeEmployee?.employeeInstanceId !==
+                activeNativeTarget?.employeeInstanceId))
         ) {
           publishedSidebar = sidebar;
           const sessions = sidebar.sessions.filter(
@@ -2092,24 +2099,48 @@ export function bindEmployeeAccountWorkbench(
         }
         if (!focus) return;
         const order = selectionOrder;
-        const focusCurrent = () => {
-          if (
-            order === selectionOrder &&
-            !view.signal.aborted &&
-            getSelected() === view &&
-            native.layout.panelInfo.getSnapshot().activePanelId === null &&
-            native.sessions.binding(id) === binding &&
-            port.isHostSelectionCurrent?.(view.root.target) !== false
-          )
-            input.focus();
-        };
-        if (afterWarmMount)
-          queueMicrotask(() => {
-            if (native.sidebarRight.mounted.getSnapshot() === id)
-              focusCurrent();
-            else requestAnimationFrame(focusCurrent);
+        const canFocus = () =>
+          order === selectionOrder &&
+          !view.signal.aborted &&
+          getSelected() === view &&
+          native.layout.panelInfo.getSnapshot().activePanelId === null &&
+          native.sessions.binding(id) === binding &&
+          port.isHostSelectionCurrent?.(view.root.target) !== false;
+        if (!afterWarmMount) {
+          requestAnimationFrame(() => {
+            if (canFocus()) input.focus();
           });
-        else requestAnimationFrame(focusCurrent);
+          return;
+        }
+
+        // DSH selects the layout before React attaches the native editor.
+        const editorSelector =
+          `[data-conversation-variant="main"][data-conversation-session="${CSS.escape(id)}"] ` +
+          '[data-composer-input][contenteditable="true"]';
+        let waiting = true;
+        const observer = new MutationObserver(focusMountedEditor);
+        const timeout = setTimeout(stop, 1_000);
+        function stop() {
+          waiting = false;
+          observer.disconnect();
+          clearTimeout(timeout);
+          view.signal.removeEventListener('abort', stop);
+        }
+        function focusMountedEditor() {
+          if (!waiting) return;
+          if (!canFocus()) return stop();
+          if (!document.querySelector(editorSelector)) return;
+          stop();
+          input.focus();
+        }
+        observer.observe(document.documentElement, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ['contenteditable', 'data-conversation-session'],
+        });
+        view.signal.addEventListener('abort', stop, { once: true });
+        queueMicrotask(focusMountedEditor);
       }
 
       function startNewSession(
@@ -2878,10 +2909,9 @@ export function bindEmployeeAccountWorkbench(
                 opening.restoredModel = result?.ok === true;
               }
               opening.opened = true;
-              // Reveal the admitted native editor in the same batch as the
-              // completed history read and the opening overlay's removal.
-              if (confirmedWarmDraft && resumeOpen) flushSync(resumeOpen);
-              else resumeOpen?.();
+              // Reveal the admitted editor through the native layout once
+              // its history and the exact workspace membership are ready.
+              resumeOpen?.();
               return;
             } catch (error) {
               reason = error;
@@ -3013,6 +3043,8 @@ export function bindEmployeeAccountWorkbench(
             if (!preparation.opened) return 'opening';
           }
           committing = true;
+          const sidebarPause = confirmedWarmDraft ? { order } : undefined;
+          if (sidebarPause) deferredSidebar = sidebarPause;
           try {
             const draft: { ready?: Promise<void> } = {};
             const outcome = commit(
@@ -3130,6 +3162,14 @@ export function bindEmployeeAccountWorkbench(
           } finally {
             committing = false;
             if (signal.aborted) cancel();
+            if (sidebarPause)
+              queueMicrotask(() => {
+                requestAnimationFrame(() => {
+                  if (deferredSidebar !== sidebarPause) return;
+                  deferredSidebar = undefined;
+                  if (!active.aborted) publish();
+                });
+              });
           }
         }
         if (!initial || preparingNew)
@@ -3791,11 +3831,16 @@ export function bindEmployeeAccountWorkbench(
         if (activeRoot() === root) withdrawCurrent(true, false);
       });
       const offPanel = native.layout.panelInfo.subscribe(() => {
+        const panelId = native.layout.panelInfo.getSnapshot().activePanelId;
+        if (deferredSidebar && panelId !== null) {
+          deferredSidebar = undefined;
+          publish();
+        }
         if (
           !active.aborted &&
           withdrawn &&
           (!request || request.signal.aborted) &&
-          native.layout.panelInfo.getSnapshot().activePanelId === null
+          panelId === null
         )
           native.layout.selectPanel(unavailable);
       });
