@@ -1265,8 +1265,10 @@ export async function controlAccountWorkbench(
           fields.selection.workspaceId,
         );
         if (
-          fields.selection.threadId &&
-          fields.selection.threadId !== receipt.threadId
+          (fields.selection.threadId &&
+            fields.selection.threadId !== receipt.threadId) ||
+          (receipt.nativeDraft &&
+            (!fields.draft || fields.operationId !== receipt.threadId))
         )
           throw new DataAccessError('authorization_denied');
         if (

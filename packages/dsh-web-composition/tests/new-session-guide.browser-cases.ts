@@ -254,7 +254,17 @@ export async function verifyDraftComposerParity(
             .poll(() => (text ? editor.innerText() : editor.textContent()))
             .toBe(text);
           await page.mouse.move(0, 0);
-          const local = await read(draft, true);
+          let local = await read(draft, true);
+          const shadow = stock[index]!.card[3];
+          // The native workspace-picker stroke can still be present while
+          // the new composer replaces that view. Sample the settled card.
+          if (local.card[3] !== shadow)
+            await expect
+              .poll(async () => {
+                local = await read(draft, true);
+                return local.card[3];
+              })
+              .toBe(shadow);
           results.push({
             width,
             theme,

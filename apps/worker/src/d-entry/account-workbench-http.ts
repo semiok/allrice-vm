@@ -2041,6 +2041,8 @@ export function createDEntryAccountWorkbenchHandlers(
           async (receipt, commitSelection) => {
             const result = accountSelectReceiptSchema.parse(receipt);
             if (
+              (result.nativeDraft &&
+                (!draft || operationId !== result.threadId)) ||
               (selection.threadId && selection.threadId !== result.threadId) ||
               (operationId && operationId !== result.threadId) ||
               !result.directory.roots.some(
@@ -2056,7 +2058,7 @@ export function createDEntryAccountWorkbenchHandlers(
               login,
               accountId,
               focus.signal,
-              { threadId: result.threadId, directory: selected },
+              { ...result, directory: selected },
               {
                 sources: [],
                 bodySources: accountDirectoryPublicationSources(selected),

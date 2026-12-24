@@ -20,6 +20,7 @@ import {
   accountStartupSelectionSchema,
   accountStartupTarget,
   loginLandingSessionParam,
+  type AccountNativeDraftCatalog,
   type AccountStartupSelection,
   DEntryPageUnarySchema,
   DEntryPromptRequestIdSchema,
@@ -37,7 +38,10 @@ import {
   type EmployeeInstance,
   type DEntrySelectionInput,
 } from '@allrice/contracts';
-import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
+import type {
+  AccountNativeDraftView,
+  EmployeeAccountWorkbenchPort,
+} from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
 import {
   readDraftModelSelection,
   readDraftCheckpoint,
@@ -115,7 +119,7 @@ import {
 } from './account-first-prompt';
 import {
   createAccountScheduleDirectory,
-  scheduleManagerId,
+  markScheduleManagerRead,
   getScheduleDirectory,
 } from './schedule-directory';
 import {
@@ -1262,6 +1266,12 @@ export function createAccountWorkbenchBrowser(
   };
   let socket: WebSocket | undefined;
   let stopOpeningHistory: ((root: AccountWorkbenchRoot) => boolean) | undefined;
+  let publishNativeDraft:
+    | ((
+        draft: AccountNativeDraftCatalog,
+        current: AccountNativeDraftView,
+      ) => void)
+    | undefined;
   let closed: Promise<void> | undefined;
   let muxSeats: ReturnType<typeof createAccountMuxSeats> | undefined;
   const muxListeners = new Set<() => void>();
@@ -3786,6 +3796,12 @@ export function createAccountWorkbenchBrowser(
         }
       }
       hostRoot = current;
+      if (receipt.nativeDraft && createId) {
+        const liveCatalog = options.readNativeDraftCatalog?.(
+          receipt.nativeDraft,
+        );
+        if (liveCatalog) publishNativeDraft?.(receipt.nativeDraft, liveCatalog);
+      }
       if (options.draft) staleRenewedDraft = false;
       selectTiming.watchEditable(
         current.signal,
@@ -5825,7 +5841,7 @@ export function createAccountWorkbenchBrowser(
       return new Response(null, { status: 403 });
     }
     const message = dEntryNativeRequestEnvelope.parse(JSON.parse(envelope));
-    const manager = scheduleManagerId();
+    const manager = markScheduleManagerRead();
     const effectiveArgs = manager
       ? { ...message.payload.args, includeUnopened: true }
       : message.payload.args;
@@ -6868,6 +6884,54 @@ export function createAccountWorkbenchBrowser(
         }
         const peer = navigationPeer;
         socket = connecting;
+        publishNativeDraft = (draft, current) => {
+          if (
+            signal.aborted ||
+            socket !== connecting ||
+            connecting.readyState !== WebSocket.OPEN ||
+            peer.controller.signal.aborted
+          )
+            return;
+          const { workspace, hasSession } = current;
+          const { sessionId } = draft.session;
+          // Keep any other members already delivered by the native stream.
+          // A newer native projection always wins over the creation receipt.
+          const member = workspace?.sessionIds.includes(sessionId);
+          if (
+            workspace &&
+            !member &&
+            Date.parse(workspace.updatedAt) >
+              Date.parse(draft.workspace.updatedAt)
+          )
+            return;
+          function feed(
+            address: '$events' | 'workspace/follow',
+            value: object,
+          ) {
+            for (const [streamId, stream] of recoverableStreams) {
+              if (stream.address !== address || !stream.opened) continue;
+              connecting.dispatchEvent(
+                new MessageEvent('message', {
+                  data: JSON.stringify({ type: 'item', streamId, value }),
+                }),
+              );
+            }
+          }
+          if (!member)
+            feed('workspace/follow', {
+              type: 'upsert',
+              workspace: {
+                ...draft.workspace,
+                sessionIds: [sessionId, ...(workspace?.sessionIds ?? [])],
+              },
+            });
+          if (!hasSession)
+            feed('$events', {
+              type: 'emit',
+              event: 'api-session/added',
+              args: [draft.session],
+            });
+        };
         stopOpeningHistory = (root) => {
           if (
             signal.aborted ||

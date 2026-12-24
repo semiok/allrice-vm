@@ -5,6 +5,7 @@ import {
   sameDEntryAccountHost,
   DEntryAccountWorkbenchRootSchema,
   DEntryPageRpcRequestSchema,
+  type AccountNativeDraftCatalog,
   type DEntryAccountBootstrap,
   type DEntryAccountDirectory,
   type DEntryAccountWorkbenchRoot,
@@ -1275,8 +1276,19 @@ export function createStageAAccountWorkbenchOwner(input: {
           };
           // The native root authority rechecks the login, employee preset,
           // cutover and exact Host in SQL before creating or pinning the root.
+          const sessions = checked.sessions;
+          let nativeDraft: AccountNativeDraftCatalog | undefined;
           const stored = await createEmployeeSessionAuthority(
-            checked.sessions,
+            draft && operationId
+              ? {
+                  ...sessions,
+                  async create(args) {
+                    const created = await sessions.create(args);
+                    nativeDraft = created.nativeDraft;
+                    return created;
+                  },
+                }
+              : sessions,
             checked.host,
             true,
           ).open(
@@ -1299,6 +1311,7 @@ export function createStageAAccountWorkbenchOwner(input: {
               ...address,
               nativeSessionId: stored.nativeSessionId,
             }),
+            nativeDraft,
             enrollment: {
               employee,
               nativeWorkspaceId,
@@ -1317,6 +1330,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         return {
           chosen,
           root,
+          nativeDraft: undefined,
           ...(checked?.revoked && {
             enrollment: {
               employee,
@@ -1594,6 +1608,9 @@ export function createStageAAccountWorkbenchOwner(input: {
             const receipt = {
               threadId: prepared.chosen.threadId,
               directory: { revision: mark, ...snapshot },
+              ...(prepared.nativeDraft && {
+                nativeDraft: prepared.nativeDraft,
+              }),
             };
             const commit = () => {
               signal.throwIfAborted();

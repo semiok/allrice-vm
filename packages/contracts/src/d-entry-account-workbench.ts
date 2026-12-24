@@ -168,10 +168,46 @@ export const accountSelectSchema = z.strictObject({
   navigation: accountNavigationSchema.optional(),
 });
 
-export const accountSelectReceiptSchema = z.strictObject({
-  threadId: UuidSchema,
-  directory: accountDirectorySchema,
+// The Guest confirms the exact membership of a freshly allocated blank.
+export const accountNativeDraftCatalogSchema = z.strictObject({
+  session: z.strictObject({
+    sessionId: z.string().min(1).max(256),
+    updatedAt: z.number().nonnegative(),
+    agentAvailable: z.literal(true),
+    blank: z.literal(true),
+    running: z.literal(false),
+  }),
+  workspace: z.strictObject({
+    workspaceId: z.string().min(1).max(256),
+    path: z.string(),
+    title: z.string(),
+    createdAt: z.iso.datetime(),
+    updatedAt: z.iso.datetime(),
+  }),
 });
+export type AccountNativeDraftCatalog = z.infer<
+  typeof accountNativeDraftCatalogSchema
+>;
+
+export const accountSelectReceiptSchema = z
+  .strictObject({
+    threadId: UuidSchema,
+    directory: accountDirectorySchema,
+    nativeDraft: accountNativeDraftCatalogSchema.optional(),
+  })
+  .refine(
+    ({ threadId, directory, nativeDraft }) =>
+      !nativeDraft ||
+      (directory.roots.some(
+        (root) =>
+          root.threadId === threadId &&
+          root.nativeSessionId === nativeDraft.session.sessionId &&
+          root.nativeWorkspaceId === nativeDraft.workspace.workspaceId,
+      ) &&
+        directory.workspace.sessions.some(
+          (row) => row.id === threadId && row.awaitingFirstPrompt === true,
+        )),
+  );
 
 export const accountPortalDeadlineHeader =
   'x-allrice-account-portal-expires-at';

@@ -177,7 +177,11 @@ export function subscribeScheduleDirectory(notify: () => void) {
 
 const managerKey = Symbol.for('allrice.d-entry.schedule-manager');
 
-type ScheduleManager = { id: string; controller: AbortController };
+type ScheduleManager = {
+  id: string;
+  controller: AbortController;
+  requested: boolean;
+};
 
 function scheduleManager(): ScheduleManager | undefined {
   return Reflect.get(document, managerKey);
@@ -188,6 +192,7 @@ export function registerScheduleManager() {
   const manager = {
     id: crypto.randomUUID(),
     controller: new AbortController(),
+    requested: false,
   };
   Reflect.set(document, managerKey, manager);
   return () => {
@@ -201,8 +206,13 @@ export function scheduleManagerSignal(): AbortSignal | undefined {
   return scheduleManager()?.controller.signal;
 }
 
-// Account reads belong to the authorized catalog service even when the
-// requesting manager unmounts. The mount ID only partitions burst caching.
-export function scheduleManagerId(): string | undefined {
-  return scheduleManager()?.id;
+export function markScheduleManagerRead(): string | undefined {
+  const manager = scheduleManager();
+  if (!manager) return;
+  manager.requested = true;
+  return manager.id;
+}
+
+export function scheduleManagerHasRequestedCatalog(): boolean {
+  return scheduleManager()?.requested === true;
 }

@@ -35,6 +35,7 @@ import {
   getSchedulePresentation,
   hasAccountScheduleDirectory,
   registerScheduleManager,
+  scheduleManagerHasRequestedCatalog,
   subscribeScheduleDirectory,
 } from '../../../apps/web/lib/d-entry/schedule-directory';
 import {
@@ -320,10 +321,10 @@ function wrapSchedule(
     useEffect(() => {
       if (!manager) return;
       let mounted = true;
-      // The native catalog may already have a passive subscriber. Refresh
-      // once the manager is mounted even when its first response is pending.
+      // The first native subscriber may already have requested a manager
+      // catalog. Only upgrade a read that began before the panel mounted.
       queueMicrotask(() => {
-        if (mounted)
+        if (mounted && !scheduleManagerHasRequestedCatalog())
           void readDirectory().catch(() => {
             if (mounted) setFailure(true);
           });
@@ -331,7 +332,7 @@ function wrapSchedule(
       return () => {
         mounted = false;
       };
-    }, [readDirectory]);
+    }, [manager, readDirectory]);
 
     useEffect(() => {
       if (

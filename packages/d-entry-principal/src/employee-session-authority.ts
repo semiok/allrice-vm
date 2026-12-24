@@ -1,5 +1,6 @@
 import {
   sameDEntryEmployeeSessionTarget,
+  type AccountNativeDraftCatalog,
   type DEntryEmployeePresetSnapshot,
   type DEntryEmployeeSessionBinding,
   type DEntryEmployeeSessionTarget,
@@ -31,7 +32,9 @@ export type DEntryEmployeeSessionNativePort = Readonly<{
   }): Promise<{
     sessionId: string;
     agentPreset?: string;
+    freshBirth?: true;
     observation?: DEntryNativeEmployeeSessionObservation;
+    nativeDraft?: AccountNativeDraftCatalog;
   }>;
   inspect(
     sessionId: string,

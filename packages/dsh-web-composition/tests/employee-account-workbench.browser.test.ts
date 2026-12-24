@@ -50,6 +50,8 @@ import {
   dEntryNewSessionTitle,
   dEntryProjectionChanges,
   isDEntryHostReadingEndpoint,
+  accountNativeDraftCatalogSchema,
+  type AccountNativeDraftCatalog,
 } from '@allrice/contracts';
 import type {
   DEntryPageInput,
@@ -4073,11 +4075,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const explicitCreates: Array<(typeof directory.roots)[number]> = [];
           const warmFixtureTiming: { checkpoint: string; elapsedMs: number }[] =
             [];
+          let warmDraftCatalog:
+            { sessionId?: string; resume: Promise<void> } | undefined;
           async function addFixtureRoot(
             target: (typeof directory.roots)[number],
             prepareThread: () => Promise<string>,
             draft = false,
             targetEmployee = target.employeeInstanceId,
+            readNativeDraft?: (
+              sessionId: string,
+              workspaceId: string,
+            ) => Promise<void>,
           ) {
             const startedAt = performance.now();
             const measure = (checkpoint: string) => {
@@ -4122,7 +4130,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }),
             );
             measure('native-created');
-            const threadId = await prepareThread();
+            const [threadId] = await Promise.all([
+              prepareThread(),
+              readNativeDraft?.(sessionId, nativeWorkspaceId),
+            ]);
             measure('thread-prepared');
             const root = {
               ...target,
@@ -4364,6 +4375,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
                 return receipt;
               }
+              let nativeDraft: AccountNativeDraftCatalog | undefined;
               const root = await addFixtureRoot(
                 target ?? directory.roots[0]!,
                 async () => {
@@ -4395,9 +4407,53 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 },
                 request.draft === true,
                 selection.employeeInstanceId,
+                request.draft
+                  ? async (sessionId, workspaceId) => {
+                      const stream = streamNative(
+                        {
+                          scopeId: randomUUID(),
+                          endpoint: 'workspace/follow',
+                          args: {},
+                        },
+                        signal,
+                      );
+                      for await (const frame of stream) {
+                        const workspace = frame.value.value.items.find(
+                          (row: {
+                            workspaceId: string;
+                            sessionIds: string[];
+                          }) =>
+                            row.workspaceId === workspaceId &&
+                            row.sessionIds.includes(sessionId),
+                        );
+                        if (!workspace)
+                          throw Error('Fixture native draft was not attached');
+                        const { path, title, createdAt, updatedAt } = workspace;
+                        nativeDraft = accountNativeDraftCatalogSchema.parse({
+                          session: {
+                            sessionId,
+                            updatedAt: Date.parse(updatedAt),
+                            agentAvailable: true,
+                            blank: true,
+                            running: false,
+                          },
+                          workspace: {
+                            workspaceId,
+                            path,
+                            title,
+                            createdAt,
+                            updatedAt,
+                          },
+                        });
+                        return;
+                      }
+                    }
+                  : undefined,
               );
               const { threadId } = root;
               explicitCreates.push(root);
+              if (warmDraftCatalog && nativeDraft)
+                warmDraftCatalog.sessionId = root.nativeSessionId;
               if (request.draft) await beforeDraftPublication?.(threadId);
               if (request.draft && beforeDraftPublication) {
                 await refreshFixtureTitles!();
@@ -4410,6 +4466,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   ...snapshot,
                   revision: snapshot.revision + (request.draft ? 1 : 0),
                 },
+                ...(nativeDraft && { nativeDraft }),
               };
               await publish!(receipt, () => {
                 directory.revision = Math.max(
@@ -4574,6 +4631,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   // The Worker's release receipts cover only its own streams.
                   if (frame.streamId === 'allrice-account-mux-seats-v1') return;
                   const value = frame.value;
+                  const held = warmDraftCatalog;
+                  if (
+                    held?.sessionId &&
+                    ((value?.event === 'api-session/added' &&
+                      value.args?.[0]?.sessionId === held.sessionId) ||
+                      (value?.type === 'upsert' &&
+                        value.workspace?.sessionIds?.includes(held.sessionId)))
+                  )
+                    await whileFixtureOpen(held.resume);
                   if (
                     value?.type === 'projection' &&
                     dEntryProjectionChanges
@@ -17083,18 +17149,30 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const plus = page.getByRole('button', {
               name: /和 产品策划 开新会话/,
             });
-            durations.push(
-              await timeIdleNewSessionClick(page, plus, {
-                differentFrom: prior.nativeSessionId,
-                measureDistribution,
-              }).catch((error: unknown) => {
-                console.info('Warm idle new Session timing', {
-                  workerFixture: warmFixtureTiming,
-                  browser: warmBrowserTiming,
-                });
-                throw error;
-              }),
-            );
+            // The real Guest still supplies the stream frames. Hold its
+            // duplicate catalog delivery until the new editor receives focus.
+            const releaseCatalog = Promise.withResolvers<void>();
+            const held: NonNullable<typeof warmDraftCatalog> = {
+              resume: releaseCatalog.promise,
+            };
+            warmDraftCatalog = held;
+            try {
+              durations.push(
+                await timeIdleNewSessionClick(page, plus, {
+                  differentFrom: prior.nativeSessionId,
+                  measureDistribution,
+                }),
+              );
+            } catch (error) {
+              console.info('Warm idle new Session timing', {
+                workerFixture: warmFixtureTiming,
+                browser: warmBrowserTiming,
+              });
+              throw error;
+            } finally {
+              warmDraftCatalog = undefined;
+              releaseCatalog.resolve();
+            }
             const focused = await page.evaluate(
               () =>
                 (
@@ -17102,6 +17180,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     { active?: string } | undefined
                 )?.active,
             );
+            if (durations.length === 1) expect(held.sessionId).toBe(focused);
             const blank = explicitCreates.find(
               ({ nativeSessionId }) => nativeSessionId === focused,
             )!;

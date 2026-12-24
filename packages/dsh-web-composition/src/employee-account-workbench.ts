@@ -30,6 +30,7 @@ import type {
 import {
   DEntrySelectionInputSchema,
   accountStartupSelectionSchema,
+  type AccountNativeDraftCatalog,
   type AccountStartupSelection,
   type DEntrySelectionInput,
   type DEntryDelegationTeam,
@@ -180,6 +181,13 @@ export interface EmployeeWorkbenchQueryHub {
 type BlankCreationPhase =
   'empty' | 'draft' | 'sending' | 'accepted' | 'retired';
 
+export type AccountNativeDraftView = {
+  readonly workspace?: AccountNativeDraftCatalog['workspace'] & {
+    readonly sessionIds: readonly string[];
+  };
+  readonly hasSession: boolean;
+};
+
 export interface EmployeeAccountWorkbenchPort {
   readonly principal: AccountWorkbenchPrincipal;
   readonly signal: AbortSignal;
@@ -284,6 +292,9 @@ export interface EmployeeAccountWorkbenchPort {
       readonly blankReuseReady?: () => boolean;
       readonly waitForBlankReuse?: (signal: AbortSignal) => Promise<void>;
       readonly onCreationClaimed?: (threadId: string) => void;
+      readonly readNativeDraftCatalog?: (
+        draft: AccountNativeDraftCatalog,
+      ) => AccountNativeDraftView | undefined;
       readonly onBlankReuseClaimed?: (
         threadId: string,
         restoringOwnedDraft?: boolean,
@@ -3510,6 +3521,26 @@ export function bindEmployeeAccountWorkbench(
                   },
                   blankReuseReady: () => scheduleReady,
                   waitForBlankReuse,
+                  readNativeDraftCatalog(draft) {
+                    const { sessionId } = draft.session;
+                    const workspaces = native.workspaces.list.getSnapshot();
+                    if (
+                      workspaces.phase !== 'ready' ||
+                      workspaces.archivedSessionIds.some(
+                        (id) => id === sessionId,
+                      )
+                    )
+                      return;
+                    return {
+                      workspace: workspaces.items.find(
+                        ({ workspaceId }) =>
+                          workspaceId === draft.workspace.workspaceId,
+                      ),
+                      hasSession: native.sessions.list
+                        .getSnapshot()
+                        .ids.some((id) => id === sessionId),
+                    };
+                  },
                 }),
               });
           void selectedThread
