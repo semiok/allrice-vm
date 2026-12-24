@@ -16378,10 +16378,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
               void managerCatalog.catch(() => {});
               await openAutomations();
-              await (await managerCatalog).finished();
-              // The mount's HTTP receipt can be superseded before the native
-              // catalog settles. Use the picker action's scoped read when it
-              // needs to populate the employee directory.
+              const authorizedCatalog = await (await managerCatalog).json();
+              expect(authorizedCatalog.result.ok).toBe(true);
+              expect(
+                authorizedCatalog.scheduleDirectory.employees.length,
+              ).toBeGreaterThan(1);
+              // The mount's receipt can be superseded before the native
+              // catalog settles. The picker uses its own scoped read when needed.
               await page.waitForFunction(
                 ({ threadId, nativeSessionId }) => {
                   const catalog = window.__a6Observed?.inspectSidebar(
