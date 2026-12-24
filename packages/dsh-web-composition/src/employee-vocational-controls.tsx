@@ -270,6 +270,7 @@ export function VocationalEmployeePicker({
     ids: readonly string[],
     enabled: boolean,
     receipt: EmployeeBindingReceipt,
+    scope: 'all' | 'selected',
   ): Promise<boolean>;
   flat?: boolean;
   collapsible?: boolean;
@@ -282,10 +283,16 @@ export function VocationalEmployeePicker({
   const statusIds = useId();
   const [open, setOpen] = useState(false);
   if (!available && !changes.size) return null;
-  function update(ids: readonly string[], enabled: boolean) {
+  function update(
+    ids: readonly string[],
+    enabled: boolean,
+    scope: 'all' | 'selected',
+  ) {
     if (!available || disabled || busy || saving) return;
     if (commit)
-      void save(ids, enabled, (receipt) => commit(ids, enabled, receipt));
+      void save(ids, enabled, (receipt) =>
+        commit(ids, enabled, receipt, scope),
+      );
     else onChange?.(ids, enabled);
   }
   return (
@@ -325,7 +332,7 @@ export function VocationalEmployeePicker({
                   changes.get(choice.id)?.confirmed === undefined),
             )}
             disabled={!available || disabled || bulkDisabled || busy || saving}
-            onChange={update}
+            onChange={(ids, enabled) => update(ids, enabled, 'all')}
           />
         </div>
       )}
@@ -388,7 +395,9 @@ export function VocationalEmployeePicker({
                       rowChange.confirmed === undefined) ||
                     undefined
                   }
-                  onCheckedChange={(enabled) => update([id], enabled)}
+                  onCheckedChange={(enabled) =>
+                    update([id], enabled, 'selected')
+                  }
                 />
               </li>
             );

@@ -30,6 +30,10 @@ import {
 import { createBrowserArtifacts } from './browser-artifacts';
 import { startInstalledProfile } from './installed-profile';
 import { routeManagedAccountEntry } from './managed-account-boot.fixture';
+import {
+  exerciseVocationalMcp,
+  installVocationalMcpFixture,
+} from './fixtures/vocational-mcp-browser';
 
 const uuid = (sequence: number) =>
   'd3020000-0000-4000-8000-' + String(sequence).padStart(12, '0');
@@ -1085,6 +1089,17 @@ export function registerVocationalCatalogTests() {
             }
           });
           await routeManagedAccountEntry(page, host.origin);
+          const mcpFixture = await installVocationalMcpFixture(
+            page,
+            { ...target, origin: host.origin, loginSessionId: uuid(8) },
+            [
+              {
+                employeeInstanceId: target.employeeInstanceId,
+                displayName: '小 A',
+              },
+              { employeeInstanceId: peer, displayName: '产品策划' },
+            ],
+          );
           const dockKey = `dsh.sidebar-right.v1.${target.nativeSessionId}`;
           const storedDockKey =
             'allrice:d-entry:conversation:v1:' +
@@ -2079,6 +2094,7 @@ export function registerVocationalCatalogTests() {
           });
           failPeerModules = true;
           await brandDirectoryChanged();
+          expect(mcpFixture.directoryReads()).toBe(0);
           await select(/^员工启停 /);
           await brandStatus
             .getByRole('button', { name: '重新读取启用状态' })
@@ -3038,6 +3054,11 @@ export function registerVocationalCatalogTests() {
             withdrawnIndustry.resolve();
           }
 
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await exerciseVocationalMcp(page, shelf, mcpFixture, peer, {
+            directory: join(out, 'mcp-services-1440.png'),
+            employee: join(out, 'mcp-employee-bindings-1440.png'),
+          });
           await select(/^通用技能 /);
           await page.setViewportSize({ width: 390, height: 844 });
           await add.click();

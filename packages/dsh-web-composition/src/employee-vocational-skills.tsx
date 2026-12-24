@@ -125,12 +125,23 @@ import {
   vocationalPluginVariant,
 } from './employee-vocational-panel-cache';
 import css from './employee-vocational-catalog.module.css';
+import {
+  McpEmployeeBindings,
+  mcpEmployeeRows,
+} from './employee-vocational-mcp/employee-bindings';
+import { useVocationalMcpServices } from './employee-vocational-mcp/use-mcp-services';
+import {
+  McpServiceDialog,
+  McpServiceDirectory,
+  McpServiceFeedback,
+} from './employee-vocational-mcp/view';
 
 export const vocationalSkillsPanel = 'allrice.vocational-skills' as MainPanelId;
 
 const sections = [
   ['skills', '通用技能'],
   ['plugins', '应用插件'],
+  ['mcp', 'MCP 服务'],
   ['solutions', '行业能力'],
   ['employees', '员工启停'],
 ] as const;
@@ -145,7 +156,7 @@ type SelectedEmployeeState = {
   employeeId: string;
   selectedId: string;
 };
-type EmployeeGroupKey = 'skills' | 'plugins' | 'solutions';
+type EmployeeGroupKey = 'skills' | 'plugins' | 'mcp' | 'solutions';
 
 const employeeRoster = (employees: readonly ShelfEmployee[]) =>
   employees.map(({ id }) => id).sort();
@@ -914,6 +925,14 @@ function VocationalView({
   const [catalog, setCatalog] = useState(() =>
     cache.get<VocationalCatalog>(scope, 'skills'),
   );
+  const mcp = useVocationalMcpServices({
+    cache,
+    scope,
+    scopeSignal,
+    enabled: section === 'mcp' || section === 'employees',
+    employeeTab: section === 'employees',
+    canManage: catalog?.canManageModules === true,
+  });
   const lastWritable = useRef(catalog?.canManageModules);
   const [loadFailed, setLoadFailed] = useState<'retry' | 'error'>();
   const [catalogVerified, setCatalogVerified] = useState(false);
@@ -1572,6 +1591,7 @@ function VocationalView({
   const counts: Record<Section, number | undefined> = {
     skills: catalog ? allSkills.length : undefined,
     plugins: plugins.length + 1,
+    mcp: undefined,
     solutions: industryPackages.length,
     employees: employees.length,
   };
@@ -1759,6 +1779,13 @@ function VocationalView({
   }
 
   function tabContent() {
+    if (section === 'mcp')
+      return (
+        <>
+          <McpServiceFeedback mcp={mcp} />
+          <McpServiceDirectory mcp={mcp} />
+        </>
+      );
     if (section === 'solutions')
       return (
         <EmployeeVocationalIndustry
@@ -1860,6 +1887,9 @@ function VocationalView({
       return { item, detail, label };
     });
     const activePlugins = plugins.filter(({ installed }) => installed);
+    const mcpReady = mcp.activeServices.every(
+      (service) => !!mcp.matrix(service),
+    );
 
     if (!activeEmployee)
       return (
@@ -1890,6 +1920,10 @@ function VocationalView({
       const solutionEnabled = industryPackages.filter(
         ({ enabledEmployeeIds }) => enabledEmployeeIds.includes(employee.id),
       ).length;
+      const mcpRows = mcpEmployeeRows(mcp, employee.id);
+      const mcpEnabled = mcpRows.filter(
+        ({ binding }) => binding.enabled,
+      ).length;
       return {
         enabledFor,
         employeePlugins,
@@ -1897,9 +1931,12 @@ function VocationalView({
         generalEnabled,
         pluginEnabled,
         solutionEnabled,
-        totalCount: pluginsReady
-          ? generalEnabled + pluginEnabled + solutionEnabled
-          : '—',
+        mcpRows,
+        mcpEnabled,
+        totalCount:
+          pluginsReady && mcpReady
+            ? generalEnabled + pluginEnabled + solutionEnabled + mcpEnabled
+            : '—',
       };
     }
 
@@ -2007,6 +2044,7 @@ function VocationalView({
     return (
       <>
         {pluginFeedback()}
+        <McpServiceFeedback mcp={mcp} />
         <VocationalCategorySidebar
           label="员工列表"
           categories={employees.map((employee) => {
@@ -2040,6 +2078,8 @@ function VocationalView({
               generalEnabled,
               pluginEnabled,
               solutionEnabled,
+              mcpRows,
+              mcpEnabled,
             } = employeeSummaryData(employee);
             const pluginChoices = employeePlugins.flatMap(
               ({ plugin, choice }) =>
@@ -2075,6 +2115,8 @@ function VocationalView({
                       <span className={css.employeeSummary}>
                         已启用：技能 {generalEnabled} · 插件{' '}
                         {pluginsReady ? pluginEnabled : '—'}
+                        {mcp.activeServices.length > 0 &&
+                          ` · MCP ${mcpReady ? mcpEnabled : '—'}`}
                         {industryPackages.length > 0 &&
                           ` · 行业 ${solutionEnabled}`}
                       </span>
@@ -2188,6 +2230,18 @@ function VocationalView({
                       </p>
                     ),
                   )}
+                  {mcp.activeServices.length > 0 &&
+                    renderEmployeeGroup(
+                      'mcp',
+                      'MCP 服务',
+                      mcpReady ? `${mcpEnabled} / ${mcpRows.length}` : '—',
+                      <McpEmployeeBindings
+                        mcp={mcp}
+                        employee={employee}
+                        rows={mcpRows}
+                        disabled={employeeBatch}
+                      />,
+                    )}
                   {industryPackages.length > 0 &&
                     renderEmployeeGroup(
                       'solutions',
@@ -2363,6 +2417,7 @@ function VocationalView({
           ))}
         </Tabs>
       </VocationalPage>
+      {!host?.layer && <McpServiceDialog mcp={mcp} stageDraft={stageDraft} />}
       {host?.layer && (
         <EmployeeVocationalSkillLayer
           key={host.layer.navigationKey}

@@ -11,7 +11,13 @@ import {
 } from './employee-vocational-skills-http';
 
 export type VocationalPanelRead =
-  'skills' | 'brand-media' | 'team-task' | 'subagent' | 'industry-packs';
+  | 'skills'
+  | 'brand-media'
+  | 'team-task'
+  | 'subagent'
+  | 'industry-packs'
+  | 'mcp-services'
+  | 'mcp-employees';
 
 export function vocationalPluginVariant(
   roster: readonly string[],
@@ -125,6 +131,7 @@ type PanelReadOptions<T> = {
   roster?: readonly string[];
   project?: (value: T) => { value: T; roster: readonly string[] };
   observe?: (value: T, producer: PanelRead) => void;
+  onFailure?: (error: unknown) => void;
 };
 
 function waitForRead<T>(result: Promise<T>, signal: AbortSignal) {
@@ -376,6 +383,69 @@ export class VocationalPanelCache {
       Date.now() - entry.receivedAt < this.freshMs
       ? entry
       : undefined;
+  }
+
+  #retireRead(key: string) {
+    const request = this.#pendingRead(key);
+    if (!request) return;
+    request.discard = true;
+    request.controller.abort();
+  }
+
+  cancel(
+    scope: VocationalSkillScope,
+    resource: VocationalPanelRead,
+    variant?: string,
+  ) {
+    this.#retireRead(readKey(scope, resource, variant));
+  }
+
+  evict(
+    scope: VocationalSkillScope,
+    resource: VocationalPanelRead,
+    variant?: string,
+  ) {
+    const key = readKey(scope, resource, variant);
+    this.#retireRead(key);
+    const entry = this.#entries.get(key);
+    if (entry) this.#evictEntry(key, entry);
+    else {
+      const queryScope = this.#queryHub?.peekEmployeeScope(
+        scope.workspaceId,
+        scope.employeeInstanceId,
+        'vocational',
+      );
+      if (queryScope && !queryScope.signal.aborted)
+        void queryScope.evict(key).catch(() => {});
+    }
+  }
+
+  replace<T>(
+    scope: VocationalSkillScope,
+    resource: VocationalPanelRead,
+    expected: T,
+    next: T,
+    variant?: string,
+    roster?: readonly string[],
+  ) {
+    const key = readKey(scope, resource, variant);
+    const entry = this.#entries.get(key);
+    if (!entry || entry.value !== expected || this.blocked(scope)) return false;
+    this.#retireRead(key);
+    this.#entries.set(key, {
+      ...entry,
+      value: next,
+      roster: roster ?? entry.roster,
+      receivedAt: Date.now(),
+    });
+    const queryScope = this.#queryHub?.peekEmployeeScope(
+      scope.workspaceId,
+      scope.employeeInstanceId,
+      'vocational',
+    );
+    if (queryScope && !queryScope.signal.aborted)
+      void queryScope.setData(key, next).catch(() => {});
+    return true;
   }
 
   hasFresh(
@@ -1014,7 +1084,8 @@ export class VocationalPanelCache {
             for (const listener of this.#listeners) listener();
           }
         }
-        this.readFailed(scope, resource, error);
+        if (options?.onFailure) options.onFailure(error);
+        else this.readFailed(scope, resource, error);
       }
       throw error;
     } finally {

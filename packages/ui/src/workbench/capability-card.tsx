@@ -37,6 +37,7 @@ type StandardCapabilityCardProps = CapabilityCardContent &
 type DirectoryCapabilityCardProps = CapabilityCardContent & {
   layout: 'directory';
   status?: 'available' | 'installed' | 'builtin';
+  actionLabel?: string;
   disabled?: boolean;
   onDetails: Action;
   onManage?: Action;
@@ -107,6 +108,7 @@ function DirectoryCapabilityCard({
   meta,
   media,
   status,
+  actionLabel,
   disabled,
   busy,
   onDetails,
@@ -144,7 +146,7 @@ function DirectoryCapabilityCard({
                   onManage(event);
                 }}
               >
-                {directoryActionLabel[status]}
+                {actionLabel ?? directoryActionLabel[status]}
               </Button>
             ) : (
               <span className={styles.directoryCardMeta}>

@@ -41,6 +41,45 @@ const scope = {
 };
 const signal = new AbortController().signal;
 
+it('keeps an MCP employee receipt ahead of a slow read and isolates it to the current login', async () => {
+  const cache = new VocationalPanelCache();
+  const resource = 'mcp-employees';
+  const variant = 'notion-1';
+  const before = { enabled: true };
+  const draft = { enabled: false };
+  const receipt = { enabled: false };
+  await cache.load(scope, resource, signal, async () => before, { variant });
+  const started = Promise.withResolvers<void>();
+  const stale = Promise.withResolvers<typeof before>();
+  const reading = cache.load(
+    scope,
+    resource,
+    signal,
+    () => {
+      started.resolve();
+      return stale.promise;
+    },
+    { variant, revalidate: true },
+  );
+  const discarded = expect(reading).rejects.toMatchObject({
+    name: 'AbortError',
+  });
+  await started.promise;
+
+  expect(cache.replace(scope, resource, before, draft, variant)).toBe(true);
+  expect(cache.replace(scope, resource, draft, receipt, variant)).toBe(true);
+  stale.resolve(before);
+  await discarded;
+  expect(cache.get(scope, resource, variant)).toBe(receipt);
+  expect(
+    cache.get({ ...scope, loginSessionId: 'new-login' }, resource, variant),
+  ).toBeUndefined();
+
+  cache.evict(scope, resource, variant);
+  expect(cache.replace(scope, resource, receipt, before, variant)).toBe(false);
+  expect(cache.get(scope, resource, variant)).toBeUndefined();
+});
+
 const openingScope = {
   ...scope,
   employeeInstanceId: '00000000-0000-4000-8000-000000000100',
