@@ -9,6 +9,7 @@ import {
   sealMaterialsScienceMedia,
   sealBackupReceipt,
   restoreHostLayout,
+  readRestoreArtifactProof,
   authorizeBackupRestore,
   sealDisasterRestoreGrant,
   verifyBackupReceipt,
@@ -131,7 +132,7 @@ switch (action) {
       diskRoot: verified.configuration.disk?.root,
       keyRoot: verified.configuration.disk?.keyRoot,
       capacityGiB: verified.configuration.disk?.capacityGiB,
-      layout: restoreHostLayout(verified.configuration),
+      layout: { ...restoreHostLayout(verified.configuration), artifactProof: await readRestoreArtifactProof(verified.configuration) },
     };
     break;
   }

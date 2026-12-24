@@ -3,10 +3,20 @@ import { lstat, open, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { PersonVmError } from './contract.ts';
-import { DiskPoolLedger, privatePersonVmDirectory, syncDiskPoolDirectory } from './disk-pool-ledger.ts';
-import { matchesStockManifest, readStockFileReceipts } from './disk-file-identity.ts';
+import {
+  DiskPoolLedger,
+  privatePersonVmDirectory,
+  syncDiskPoolDirectory,
+} from './disk-pool-ledger.ts';
+import {
+  matchesStockManifest,
+  readStockFileReceipts,
+} from './disk-file-identity.ts';
 import type { EncryptedPersonVmDisk, PersonDisk } from './encrypted-disk.ts';
-import { createPersonVmStorageProvider, type PersonVmStoragePlatform } from './storage-provider.ts';
+import {
+  createPersonVmStorageProvider,
+  type PersonVmStoragePlatform,
+} from './storage-provider.ts';
 
 type Plan = Awaited<ReturnType<EncryptedPersonVmDisk['planRestoreIdentity']>>;
 type Identity = Pick<Plan, 'original' | 'imageReceipt' | 'keyReceipt'>;
@@ -49,7 +59,12 @@ export async function readRestoredDiskJournal<T>(
       throw invalid();
     const bytes = await file.readFile();
     if (bytes.length !== stat.size) throw invalid();
-    return JSON.parse(bytes.toString());
+    const value = JSON.parse(bytes.toString()) as T;
+    // The previous process may have renamed this record before syncing its
+    // parent. Reestablish durability before changing another filesystem.
+    await file.sync();
+    await syncDiskPoolDirectory(dirname(path));
+    return value;
   } finally {
     await file.close();
   }

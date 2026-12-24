@@ -578,6 +578,55 @@ const restorePath = z
       path !== '/' &&
       !path.includes('\0'),
   );
+const bareDigest = z.string().regex(/^[a-f0-9]{64}$/);
+const artifactRelocationProof = z.strictObject({
+  descriptorSha256: bareDigest,
+  descriptorContent: digest,
+  candidateSha256: bareDigest.optional(),
+  candidateContent: digest.optional(),
+});
+
+function normalizedRestoreContent(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(normalizedRestoreContent).join(',') + ']';
+  if (value && typeof value === 'object')
+    return '{' + Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+      .map(([key, item]) => JSON.stringify(key) + ':' + normalizedRestoreContent(item)).join(',') + '}';
+  return JSON.stringify(value);
+}
+
+/** Prove exactly which sealed metadata changes when the same Guest release
+ * and same runtime disk are mounted at a different installation root. */
+export async function readRestoreArtifactProof(
+  raw: Awaited<ReturnType<typeof readInstalledRelease>>['configuration'],
+) {
+  const layout = restoreHostLayout(raw);
+  const native = raw.native as {
+    readonlyDshDirectory: { sealedManifestSha256: string };
+    readonlyDshRuntimeDisk?: { candidateSha256: string };
+  };
+  const descriptor = await boundedRead(layout.descriptorPath, 1024 * 1024);
+  const descriptorSha256 = releaseDigest(descriptor).slice(7);
+  if (descriptorSha256 !== native.readonlyDshDirectory.sealedManifestSha256)
+    invalid('RESTORE_DESCRIPTOR_CHECKSUM');
+  const { hostDirectory, ...content } = JSON.parse(descriptor.toString());
+  if (hostDirectory !== layout.dshDirectory) invalid('RESTORE_DESCRIPTOR_LOCATION');
+  const proof = {
+    descriptorSha256,
+    descriptorContent: releaseDigest(normalizedRestoreContent(content)),
+  };
+  if (!layout.runtimeDisk) return artifactRelocationProof.parse(proof);
+  const candidate = await boundedRead(layout.runtimeDisk.candidatePath, 1024 * 1024);
+  const candidateSha256 = releaseDigest(candidate).slice(7);
+  if (candidateSha256 !== native.readonlyDshRuntimeDisk?.candidateSha256)
+    invalid('RESTORE_RUNTIME_CANDIDATE_CHECKSUM');
+  const { source, ...candidateFields } = JSON.parse(candidate.toString());
+  const { descriptorSha256: sourceDigest, ...sourceFields } = source;
+  if (sourceDigest !== descriptorSha256) invalid('RESTORE_RUNTIME_SOURCE_CHECKSUM');
+  return artifactRelocationProof.parse({ ...proof, candidateSha256,
+    candidateContent: releaseDigest(normalizedRestoreContent({ ...candidateFields, source: sourceFields })),
+  });
+}
+
 export const RestoreHostLayoutSchema = z.strictObject({
   diskRoot: restorePath,
   descriptorPath: restorePath,
@@ -585,6 +634,7 @@ export const RestoreHostLayoutSchema = z.strictObject({
   controlsHost: restorePath,
   artifactRoot: restorePath,
   industryRoot: restorePath,
+  artifactProof: artifactRelocationProof.optional(),
   runtimeDisk: z
     .strictObject({ diskPath: restorePath, candidatePath: restorePath })
     .optional(),

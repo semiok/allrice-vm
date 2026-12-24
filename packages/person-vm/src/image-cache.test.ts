@@ -2211,6 +2211,19 @@ it.skipIf(
       journalRoot,
       prepareFormal: prepare,
     };
+    async function assertOfflineAfterTest() {
+    try {
+      for (const disk of files) {
+        await target.verifyOffline(disk, AbortSignal.timeout(10_000));
+        await source.verifyOffline(disk, AbortSignal.timeout(10_000));
+      }
+    } catch (cause) {
+      roots.splice(roots.indexOf(f.root), 1);
+      throw Error('Isolated APFS restore cleanup unconfirmed: ' + f.root, {
+        cause,
+      });
+    }
+    }
     try {
       faults.afterRename = (_from, to) => {
         if (to === target.poolFiles(files[0]!).manifest) {
@@ -2249,17 +2262,7 @@ it.skipIf(
       }
     } finally {
       faults.afterRename = undefined;
-      try {
-        for (const disk of files) {
-          await target.verifyOffline(disk, AbortSignal.timeout(10_000));
-          await source.verifyOffline(disk, AbortSignal.timeout(10_000));
-        }
-      } catch (cause) {
-        roots.splice(roots.indexOf(f.root), 1);
-        throw Error('Isolated APFS restore cleanup unconfirmed: ' + f.root, {
-          cause,
-        });
-      }
+      await assertOfflineAfterTest();
     }
   },
 );

@@ -1362,32 +1362,31 @@ type RestoreLayout = Readonly<{
   artifactRoot: string;
   industryRoot: string;
   runtimeDisk?: { diskPath: string; candidatePath: string };
+  artifactProof?: Readonly<{
+    descriptorSha256: string;
+    descriptorContent: string;
+    candidateSha256?: string;
+    candidateContent?: string;
+  }>;
 }>;
 
 function readonlyContent(raw: unknown) {
-  const {
-    hostDirectory: _directory,
-    descriptorPath: _descriptor,
-    runtimeDiskPath: _disk,
-    runtimeCandidatePath: _candidate,
-    launch,
-    ...rest
-  } = object(raw);
-  const {
-    workDisk: _work,
-    mountProbe,
-    readOnlyVolumes,
-    ...resources
-  } = object(launch);
-  if (!Array.isArray(readOnlyVolumes) || !_work) invalid();
-  const { hostPath: _probe, ...probe } = object(mountProbe);
+  const { launch, ...reference } = object(raw);
+  for (const key of ['hostDirectory', 'descriptorPath', 'runtimeDiskPath', 'runtimeCandidatePath',
+    'sealedManifestSha256', 'descriptorSha256', 'runtimeCandidateSha256'])
+    delete reference[key];
+  const { workDisk, mountProbe, readOnlyVolumes, ...resources } = object(launch);
+  if (!Array.isArray(readOnlyVolumes) || !workDisk) invalid();
+  const probe = { ...object(mountProbe) };
+  delete probe.hostPath;
   return {
-    ...rest,
+    ...reference,
     launch: {
       ...resources,
       mountProbe: probe,
       readOnlyVolumes: readOnlyVolumes.map((volume) => {
-        const { hostPath: _path, ...content } = object(volume);
+        const content = { ...object(volume) };
+        delete content.hostPath;
         return content;
       }),
     },
@@ -1412,6 +1411,11 @@ export function assertResignTransition(
   if (transition === 'restore-rebind') {
     if (
       ![3, 4].includes(Number(oldVersion)) ||
+      (oldScope.descriptorPath === newScope.descriptorPath &&
+        (oldScope.descriptorSha256 !== newScope.descriptorSha256 ||
+          oldScope.sealedManifestSha256 !== newScope.sealedManifestSha256)) ||
+      (oldScope.runtimeCandidatePath === newScope.runtimeCandidatePath &&
+        oldScope.runtimeCandidateSha256 !== newScope.runtimeCandidateSha256) ||
       !isDeepStrictEqual(
         readonlyContent(previous),
         readonlyContent(replacement),
@@ -1490,6 +1494,23 @@ export function rebindRestoredReadonlyReference(
       return restored;
     };
     const { original, restored } = layouts;
+    const before = original.artifactProof;
+    const after = restored.artifactProof;
+    const disk = Object.hasOwn(saved, 'runtimeDiskSha256');
+    if (before || after) {
+      if (!before || !after ||
+          before.descriptorContent !== after.descriptorContent ||
+          saved.sealedManifestSha256 !== before.descriptorSha256 ||
+          saved.descriptorSha256 !== before.descriptorSha256 ||
+          (disk && (!before.candidateContent || before.candidateContent !== after.candidateContent ||
+            !digest(after.candidateSha256) || saved.runtimeCandidateSha256 !== before.candidateSha256)))
+        invalid();
+      Object.assign(next, {
+        sealedManifestSha256: after.descriptorSha256,
+        descriptorSha256: after.descriptorSha256,
+        ...(disk && { runtimeCandidateSha256: after.candidateSha256 }),
+      });
+    }
     move(
       mapping.original.hostPath,
       join(
@@ -1520,7 +1541,7 @@ export function rebindRestoredReadonlyReference(
       const { artifactId, digest: checksum } = volume;
       if (
         typeof artifactId !== 'string' ||
-        !/^[a-z0-9][a-z0-9-]{0,63}$/.test(artifactId) ||
+        !PERSON_VM_INDUSTRY_ARTIFACT_ID_PATTERN.test(artifactId) ||
         !digest(checksum)
       )
         invalid();

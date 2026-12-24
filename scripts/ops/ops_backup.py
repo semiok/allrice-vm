@@ -16,7 +16,9 @@ from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 from ops_host import file_sha256 as checksum, require
-from ops_state import atomic_json, load, operator_file, sealed_path, sync_directory
+from ops_state import (
+    atomic_json, durable_directory, durable_state, load, operator_file, sealed_path, sync_directory,
+)
 
 
 def pg_environment(url, *, maintenance=False):
@@ -92,10 +94,10 @@ def read_restore_target(path):
     return value
 
 
-def claim_restore(install, authority, operation_id):
+def claim_restore(install, authority, operation_id, *, existing=False):
     receipt = authority['receipt']
-    directory = Path('/var/lib/allrice-ops' if sys.platform == 'linux' else '/var/db/allrice-ops') / 'restores'
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = Path('/var/lib' if sys.platform == 'linux' else '/var/db').resolve() / 'allrice-ops' / 'restores'
+    durable_directory(directory)
     for parent in (directory, directory.parent):
         info = parent.lstat()
         require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
@@ -104,6 +106,10 @@ def claim_restore(install, authority, operation_id):
     body = json.dumps({'root': str(install.root), 'target': authority['restoreTarget'],
                        'source': receipt['installationId'], 'digest': authority['digest'],
                        'operationId': operation_id}, sort_keys=True).encode()
+    if existing:
+        require(operator_file(claim, secret=True).read_bytes() == body, 'OPS_RESTORE_ALREADY_CLAIMED')
+        durable_state(claim)
+        return
     with tempfile.NamedTemporaryFile(dir=directory, prefix='.claim-') as record:
         record.write(body)
         record.flush()
@@ -113,7 +119,7 @@ def claim_restore(install, authority, operation_id):
         except FileExistsError:
             require(operator_file(claim, secret=True).read_bytes() == body,
                     'OPS_RESTORE_ALREADY_CLAIMED')
-        sync_directory(directory)
+        durable_state(claim)
 
 
 def database_keys(env):
@@ -305,6 +311,7 @@ def restore_database(install, env, dump, scratch, operation_id, digest):
     if final:
         require(marked(final) and lookup(stage) is None, 'OPS_RESTORE_DATABASE_EXISTS')
         return
+    require(dump is not None, 'OPS_RESTORE_DATABASE_COMMIT_UNCONFIRMED')
     found = lookup(stage)
     if not found:
         install.run(['createdb', '--maintenance-db', 'postgres', '--template', 'template0',
@@ -328,10 +335,35 @@ def restore_database(install, env, dump, scratch, operation_id, digest):
     require(marked(lookup(name)), 'OPS_RESTORE_DATABASE_COMMIT_UNCONFIRMED')
 
 
-def entry_identity(path):
+def entry_identity(path, device=None):
     info = path.lstat()
-    require(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode), 'OPS_RESTORE_PATH_CHANGED')
-    return [info.st_dev, info.st_ino]
+    require((stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+            and (device is None or info.st_dev == device), 'OPS_RESTORE_PATH_CHANGED')
+    return info.st_ino
+
+
+def volume_identity(install, path):
+    if sys.platform == 'darwin':
+        rows = install.run(['/bin/df', '-P', path]).decode().splitlines()
+        require(len(rows) == 2, 'OPS_RESTORE_VOLUME_UNKNOWN')
+        device = rows[1].split()[0]
+        value = plistlib.loads(install.run(['/usr/sbin/diskutil', 'info', '-plist', device]))
+        volume = value.get('VolumeUUID')
+    else:
+        value = json.loads(install.run(['findmnt', '--json', '--target', path, '--output', 'UUID']))
+        rows = value.get('filesystems', [])
+        volume = rows[0].get('uuid') if len(rows) == 1 else None
+    require(isinstance(volume, str) and UUID(volume).int != 0, 'OPS_RESTORE_VOLUME_UNKNOWN')
+    return volume.lower()
+
+
+def component_record(install, destination, path):
+    record = load(operator_file(path, secret=True))
+    require(record['path'] == str(destination) and record['root'] ==
+            [volume_identity(install, destination), entry_identity(destination)],
+            'OPS_RESTORE_COMPONENT_REPLACED')
+    durable_state(path)
+    return record
 
 
 def durable_tree(path):
@@ -345,14 +377,13 @@ def durable_tree(path):
 
 
 def copy_component(install, archive, destination, journal, operation_id, name):
-    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-    root_identity = entry_identity(destination)
+    durable_directory(destination)
+    root_identity = [volume_identity(install, destination), entry_identity(destination)]
+    device = destination.stat().st_dev
     stage = destination / ('.allrice-restore-' + operation_id)
     record_path = journal / (name + '.json')
     if record_path.exists():
-        record = load(operator_file(record_path, secret=True))
-        require(record['path'] == str(destination) and record['root'] == root_identity,
-                'OPS_RESTORE_COMPONENT_REPLACED')
+        record = component_record(install, destination, record_path)
     else:
         require(archive is not None and all(path == stage for path in destination.iterdir()),
                 'OPS_RESTORE_ROOT_NOT_EMPTY')
@@ -374,7 +405,7 @@ def copy_component(install, archive, destination, journal, operation_id, name):
         record = {
             'path': str(destination), 'root': root_identity,
             'owner': [mode.st_uid, mode.st_gid, stat.S_IMODE(mode.st_mode)],
-            'entries': {entry.name: entry_identity(entry) for entry in files.iterdir()},
+            'entries': {entry.name: entry_identity(entry, device) for entry in files.iterdir()},
         }
         atomic_json(record_path, record)
     files = stage / 'files'
@@ -384,14 +415,15 @@ def copy_component(install, archive, destination, journal, operation_id, name):
         entry = destination / name
         staged = files / name
         if not entry.exists():
-            require(entry_identity(staged) == expected, 'OPS_RESTORE_STAGED_FILE_CHANGED')
+            require(entry_identity(staged, device) == expected, 'OPS_RESTORE_STAGED_FILE_CHANGED')
             os.rename(staged, entry)
-        require(not staged.exists() and entry_identity(entry) == expected,
+        require(not staged.exists() and entry_identity(entry, device) == expected,
                 'OPS_RESTORE_COMPONENT_REPLACED')
     os.chown(destination, *record['owner'][:2])
     destination.chmod(record['owner'][2])
     sync_directory(destination)
     if files.exists():
+        sync_directory(files)
         files.rmdir()
         sync_directory(stage)
     if stage.exists():
@@ -404,7 +436,7 @@ def restore_copy(install, source, env, release, authority, operation_id, journal
     data = components(install, env, release)
     complete = journal / 'copy-complete.json'
     if complete.exists():
-        require(load(operator_file(complete, secret=True)) == authority, 'OPS_RESTORE_SOURCE_CHANGED')
+        verify_restored_copy(install, env, release, authority, operation_id, journal)
         return
     scratch = journal / 'copy'
     if scratch.exists():
@@ -434,3 +466,25 @@ def restore_copy(install, source, env, release, authority, operation_id, journal
         atomic_json(complete, authority)
     finally:
         shutil.rmtree(scratch)
+
+
+def verify_restored_copy(install, env, release, authority, operation_id, journal, *, admission_open=False):
+    claim_restore(install, authority, operation_id, existing=True)
+    complete = journal / 'copy-complete.json'
+    require(load(operator_file(complete, secret=True)) == authority, 'OPS_RESTORE_SOURCE_CHANGED')
+    durable_state(complete)
+    restore_database(install, env, None, journal, operation_id, authority['digest'])
+    for name, destination in components(install, env, release).items():
+        record = component_record(install, destination, journal / (name + '.json'))
+        if admission_open:
+            continue
+        current = {entry.name for entry in destination.iterdir()}
+        # A rebind may still own its exact private mount following interruption.
+        if name == 'disks':
+            mine = re.compile(r'\.resign-' + re.escape(operation_id) + r'-[a-f0-9-]{36}')
+            current = {entry for entry in current if not mine.fullmatch(entry)}
+        require(current == set(record['entries']), 'OPS_RESTORE_UNACCOUNTED_FILE')
+        device = destination.stat().st_dev
+        for entry, expected in record['entries'].items():
+            require(entry_identity(destination / entry, device) == expected,
+                    'OPS_RESTORE_COMPONENT_REPLACED')

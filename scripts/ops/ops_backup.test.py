@@ -1,16 +1,19 @@
 import os
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 import shutil
 import subprocess
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from ops_backup import copy_component, pg_environment, restore_database
 from ops_host import OpsError
+
+ops = SourceFileLoader('allrice_ops_test', str(Path(__file__).with_name('allrice-ops'))).load_module()
 
 
 class RestoreCommands:
@@ -70,6 +73,27 @@ class RestoreTest(unittest.TestCase):
         (destination / 'displaced').mkdir()
         with self.assertRaisesRegex(OpsError, 'OPS_RESTORE_UNACCOUNTED_FILE'):
             copy_component(self.install, None, destination, journal, operation, 'disks')
+
+    def test_gate_rechecks_the_worker_after_database_handoff_verification(self):
+        install, host = Mock(), Mock()
+        release, env, wake = {'manifestDigest': 'current'}, {}, {'count': 1}
+        owners = {'web': ('web-process', 'web-boot'), 'worker': ('worker-process', 'worker-boot')}
+        host.proof.side_effect = lambda role: owners[role][0]
+        host.health.side_effect = lambda role, _env, _release: (owners[role][0], {
+            'bootId': owners[role][1], 'personVmRecovery': 'host-ready',
+        })
+        with patch.object(ops, 'db_command', return_value=wake) as verified:
+            with self.assertRaisesRegex(OpsError, 'OPS_SUCCESSOR_SCHEDULER_UNCONFIRMED'):
+                ops.verify_and_open(install, host, release, env, wake, owners, release_window=True)
+            verified.assert_called_once_with(install, release, env, 'wake-window')
+        install.gate.assert_not_called()
+        host.health.side_effect = lambda role, _env, _release: (owners[role][0], {
+            'bootId': owners[role][1], 'personVmRecovery': 'wake-ready',
+        })
+        with patch.object(ops, 'db_command', return_value=wake) as verified:
+            ops.verify_and_open(install, host, release, env, wake, owners)
+            verified.assert_called_once_with(install, release, env, 'wake')
+        install.gate.assert_called_once_with('open', release)
 
     @unittest.skipUnless(os.environ.get('ALLRICE_OPS_RESTORE_TEST_DATABASE_URL'), 'isolated PostgreSQL required')
     def test_committed_pg_import_is_published_once_after_interruption(self):

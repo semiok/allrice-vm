@@ -7,6 +7,7 @@ import {
   authorizeBackupRestore,
   sealDisasterRestoreGrant,
   readInstalledRelease,
+  readRestoreArtifactProof,
   releaseDigest,
   sealBackupReceipt,
   sealReleaseBundle,
@@ -307,5 +308,43 @@ it('accepts an ordinary backup only with independent signed source fencing and e
     await expect(
       authorizeBackupRestore(root, publicKeyFile, wrong, recoveryPublic),
     ).rejects.toThrow('DISASTER_RESTORE_AUTHORITY_MISMATCH');
+  });
+});
+
+
+it('binds restore descriptor and runtime candidate content across verified installation paths', async () => {
+  await withBundle(async ({ root }) => {
+    async function artifacts(label: string, version: string) {
+      const directory = join(root, label, 'public');
+      const descriptorPath = join(dirname(directory), 'descriptor.json');
+      const diskPath = join(dirname(directory), 'runtime.ext4');
+      const candidatePath = join(dirname(directory), 'candidate.json');
+      await mkdir(directory, { recursive: true });
+      const bytes = JSON.stringify({ version, hostDirectory: directory, treeSha256: 'a'.repeat(64) });
+      const sealedManifestSha256 = releaseDigest(bytes).slice(7);
+      await writeFile(descriptorPath, bytes);
+      const candidate = JSON.stringify({
+        source: { descriptorSha256: sealedManifestSha256, version }, disk: { sha256: 'b'.repeat(64) },
+      });
+      await writeFile(candidatePath, candidate);
+      return {
+        disk: { root: join(root, label, 'disk') },
+        native: {
+          readonlyDshDirectory: { hostDirectory: directory, descriptorPath, sealedManifestSha256 },
+          readonlyDshRuntimeDisk: { diskPath, candidatePath, candidateSha256: releaseDigest(candidate).slice(7) },
+          readonlyCommandMemoryDirectory: { hostDirectory: join(root, label, 'controls') },
+          accountLaunch: { artifactRoot: join(root, label, 'volumes') },
+        },
+      };
+    }
+    const source = await readRestoreArtifactProof(await artifacts('source', 'same'));
+    const target = await readRestoreArtifactProof(await artifacts('target', 'same'));
+    expect(source.descriptorContent).toBe(target.descriptorContent);
+    expect(source.candidateContent).toBe(target.candidateContent);
+    expect(source.descriptorSha256).not.toBe(target.descriptorSha256);
+    expect(source.candidateSha256).not.toBe(target.candidateSha256);
+    const changed = await readRestoreArtifactProof(await artifacts('modified-content', 'changed'));
+    expect(changed.descriptorContent).not.toBe(source.descriptorContent);
+    expect(changed.candidateContent).not.toBe(source.candidateContent);
   });
 });

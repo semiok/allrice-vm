@@ -15,6 +15,7 @@ import {
   ACCOUNT_WORK_DISK_NAME,
   rebindRestoredReadonlyReference,
   retainedReadonlyMounts,
+  type SavedWorkDisk,
 } from './readonly-artifact.ts';
 import { resignSystemDiskPending } from './resign-system-disk.ts';
 import {
@@ -169,7 +170,7 @@ async function setup(
             { ...old, launch: { ...old.launch, workDisk: originalWork } },
             {
               original:
-                originalWork as import('./readonly-artifact.ts').SavedWorkDisk,
+                originalWork as SavedWorkDisk,
               restored: {
                 hostPath: join(
                   restoredLayout.diskRoot,

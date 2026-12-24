@@ -1907,7 +1907,7 @@ export class PersonVmService
         !roster ||
         !wakeEmployees.size ||
         wakeEmployees.size !== wake.employeeInstanceIds.length ||
-        (retainedStartup && !selectedEmployee) ||
+        (retainedStartup && !accountWake && !selectedEmployee) ||
         [...wakeEmployees].some((id) => {
           const employee = wake.roster.entries.find(
             (entry) => entry.employeeInstanceId === id,

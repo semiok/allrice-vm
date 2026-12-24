@@ -14,10 +14,10 @@ sys.dont_write_bytecode = True
 
 from ops_backup import (
     authorize_restore, backup, components, database_admin_environment, database_keys, pg_environment,
-    publish_retired_backup, read_restore_target, restore_copy, restore_target,
+    publish_retired_backup, read_restore_target, restore_copy, restore_target, verify_restored_copy,
 )
 from ops_host import Host, OpsError, SERVICE_ROLES, require
-from ops_state import Installation, atomic_json, load, operator_file, sealed_path, sync_directory
+from ops_state import Installation, atomic_json, durable_state, load, operator_file, sealed_path, sync_directory
 
 
 def release_process(install, release, env, executable, *args, capture=False):
@@ -58,25 +58,36 @@ def assert_same_storage(install, active, active_env, candidate, candidate_env):
             'OPS_PERSISTENT_DATABASE_TARGET_CHANGED')
 
 
+def verify_and_open(install, host, release, env, expected_wake, owners, *, release_window=False):
+    if expected_wake is not None:
+        received = db_command(install, release, env, 'wake-window' if release_window else 'wake')
+        require(received == expected_wake, 'OPS_SCHEDULE_HANDOFF_CHANGED')
+    for role in reversed(SERVICE_ROLES):
+        proof, identity = host.health(role, env, release)
+        require((proof, identity['bootId']) == owners[role], 'OPS_SUCCESSOR_OWNER_CHANGED')
+        if role == 'worker':
+            require(identity['personVmRecovery'] in ('host-ready', 'wake-ready') and
+                    (not expected_wake or not expected_wake['count'] or
+                     identity['personVmRecovery'] == 'wake-ready'),
+                    'OPS_SUCCESSOR_SCHEDULER_UNCONFIRMED')
+    require(all(host.proof(role) == owners[role][0] for role in SERVICE_ROLES),
+            'OPS_SUCCESSOR_OWNER_CHANGED')
+    install.gate('open', release)
+
+
 def start(install, host, release, env, previous, expected_wake=None, *, release_window=False):
     digest = release['manifestDigest']
     host.verify_runtime_gone()
     host.verify_storage_offline(release)
     install.gate('closed', release)
     install.point_at(digest, previous)
+    owners = {}
     for role in SERVICE_ROLES:
         host.start(role)
-        _, identity = host.await_healthy(role, env, release,
+        proof, identity = host.await_healthy(role, env, release,
             wake_ready=bool(role == 'worker' and expected_wake and expected_wake['count']))
-        if role == 'worker':
-            require(identity['personVmRecovery'] in ('host-ready', 'wake-ready') and
-                    (not expected_wake or not expected_wake['count'] or
-                     identity['personVmRecovery'] == 'wake-ready'),
-                    'OPS_SUCCESSOR_SCHEDULER_UNCONFIRMED')
-    if expected_wake is not None:
-        received = db_command(install, release, env, 'wake-window' if release_window else 'wake')
-        require(received == expected_wake, 'OPS_SCHEDULE_HANDOFF_CHANGED')
-    install.gate('open', release)
+        owners[role] = (proof, identity['bootId'])
+    verify_and_open(install, host, release, env, expected_wake, owners, release_window=release_window)
 
 
 def finish(install, result, phase):
@@ -108,6 +119,9 @@ def physical_drain(install, host, release, env, result):
 
     def record_claim(receipt):
         nonlocal claim_started
+        if result['action'] in ('deploy', 'rollback') and receipt.get('wake', {}).get('count'):
+            require(db_command(install, release, env, 'wake-window') == receipt['wake'],
+                    'OPS_SCHEDULE_HANDOFF_CHANGED')
         result['shutdownClaim'] = receipt
         atomic_json(install.transaction_path, {**result, 'phase': 'worker-shutdown-claimed'})
         claim_started = True
@@ -258,19 +272,15 @@ def resume_restored_services(install, host, candidate, env, wake):
     require(gate['sourceSha'] == candidate['manifest']['sourceSha']
             and gate['manifestDigest'] == digest and gate['state'] in ('open', 'closed'),
             'OPS_RESTORE_ADMISSION_CHANGED')
+    owners = {}
     for role in SERVICE_ROLES:
         if host.proof(role) is None:
             host.start(role)
-        _, identity = host.await_healthy(role, env, candidate, wake_ready=bool(
+        proof, identity = host.await_healthy(role, env, candidate, wake_ready=bool(
             role == 'worker' and gate['state'] == 'closed' and wake['count']))
-        if role == 'worker' and gate['state'] == 'closed':
-            require(identity['personVmRecovery'] in ('host-ready', 'wake-ready') and
-                    (not wake['count'] or identity['personVmRecovery'] == 'wake-ready'),
-                    'OPS_SUCCESSOR_SCHEDULER_UNCONFIRMED')
+        owners[role] = (proof, identity['bootId'])
     if gate['state'] == 'closed':
-        require(db_command(install, candidate, env, 'wake') == wake,
-                'OPS_RESTORE_SCHEDULE_HANDOFF_CHANGED')
-        install.gate('open', candidate)
+        verify_and_open(install, host, candidate, env, wake, owners)
 
 
 def run_restore(install, host, options, active):
@@ -283,6 +293,10 @@ def run_restore(install, host, options, active):
         require(active is None or pending['phase'] == 'starting-restore', 'OPS_RESTORE_WRITER_LIVE')
     candidate, env = install.stage(options.bundle, options.host_config)
     authority = authorize_restore(install, options.source, options.disaster_authorization, candidate)
+    bundle = install.release_dir(candidate['manifestDigest'])
+    protocol = install.run([bundle / 'native/node/bin/node',
+        bundle / 'apps/worker/dist/person-vm/restore-installation.js', '--protocol'])
+    require(protocol.strip() == b'allrice-restore-rebind-v1', 'OPS_RESTORE_EXECUTOR_INCOMPATIBLE')
     source = authority['receipt']
     result = {
         'operationId': pending['operationId'] if pending else str(uuid.uuid4()),
@@ -299,6 +313,7 @@ def run_restore(install, host, options, active):
     if pending:
         require(result == {key: value for key, value in pending.items() if key != 'phase'},
                 'OPS_RESTORE_RETRY_INPUT_CHANGED')
+        durable_state(install.transaction_path)
     else:
         atomic_json(install.transaction_path, {**result, 'phase': 'prepared'})
     phase = pending['phase'] if pending else 'prepared'
@@ -310,13 +325,17 @@ def run_restore(install, host, options, active):
     os.chown(journal, -1, install.site['runtimeGid'])
     journal.chmod(0o750)
     sync_directory(install.state)
-    bundle = install.release_dir(candidate['manifestDigest'])
     if phase == 'prepared':
         host.preflight(bundle, candidate, env)
         host.install_units(install.root)
         host.verify_runtime_gone()
         restore_copy(install, options.source, env, candidate, authority, result['operationId'], journal)
         atomic_json(install.transaction_path, {**result, 'phase': 'restored-offline'})
+    is_open = active is not None and load(operator_file(install.admission))['state'] == 'open'
+    verify_restored_copy(install, env, candidate, authority, result['operationId'], journal,
+                         admission_open=is_open)
+    if not is_open:
+        db_command(install, candidate, env, 'restored-schedules', install.site['scheduleRoot'])
     if phase != 'starting-restore':
         host.verify_runtime_gone()
         rebind = journal / 'rebind'

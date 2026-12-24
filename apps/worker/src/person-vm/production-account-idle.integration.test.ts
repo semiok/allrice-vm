@@ -53,6 +53,7 @@ import {
   createDEntryCutoverGateStore,
   createDEntryTaskQueue,
   createPostgresPersonVmScheduledWakeStore,
+  readAccountScheduleWakeRoster,
   readDEntryTeamReturns,
   withDEntryAccountFirstModelDispatch,
   type DEntryTaskClaim,
@@ -73,6 +74,7 @@ import {
   PersonVmError,
   PersonVmHostCapacityUnavailable,
   PersonVmService,
+  type PersonVmRuntimePort,
   PostgresPersonVmStore,
 } from '@allrice/person-vm';
 import {
@@ -169,6 +171,7 @@ import {
 import {
   createProductionScheduledWake,
   createProductionScheduledWakeSource,
+  createProductionRetainedWake,
 } from './production-scheduled-wake.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
 import * as upgradeFence from './production-upgrade-fence.js';
@@ -4386,7 +4389,9 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     };
   }
 
-  it('drains an Account Host with recurring and once wakes, then the gated successor claims the exact stopped epoch once', async () => {
+  it.each(['scheduled', 'foreground', 'revoked employee', 'denied stop retry'] as const)(
+    'drains an Account Host with recurring and once wakes and claims the stopped epoch once (%s)',
+    async (scenario) => {
     const f = await setup({ scheduledHandoff: true });
     const workspaceId = f.tenant.workspace;
     const login = await createSession(f.binding.personId);
@@ -4397,41 +4402,47 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     if (!context) throw Error('Missing fixture login');
     await f.db`update person_virtual_machines set verified_web_slot_capacity=2
       where person_id=${f.binding.personId}`;
-    const employee = await createEmployeeInstance(context, {
-      workspaceId,
-      expectedOwnerId: f.binding.personId,
-      requestId: randomUUID(),
-      profile: { name: 'Schedule handoff' },
-    });
-    const thread = await createChatSession(
-      context,
-      {
+    async function scheduleRoot() {
+      const employee = await createEmployeeInstance(context, {
         workspaceId,
-        employeeInstanceId: employee.id,
-        title: 'Schedule handoff',
-      },
-      { executionGeneration: '4.0' },
-    );
-    const sessionId = SessionId(randomUUID());
-    const workspace = randomUUID();
-    const preset = dEntryEmployeeAgentPresetId(
-      employee.id,
-      employee.revision,
-      employee.source.employeeVersionId,
-    );
-    await f.db.begin(async (tx) => {
-      await tx`insert into allrice_d_entry_employee_presets
-        (id,organization_id,workspace_id,person_id,employee_instance_id,employee_revision,employee_version_id,instructions)
-        values (${preset},${f.binding.organizationId},${workspaceId},${f.binding.personId},
-          ${employee.id},${employee.revision},${employee.source.employeeVersionId},'fixture')`;
-      await tx`insert into allrice_d_entry_employee_root_claims
-        (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
-        values (${thread.id},${randomUUID()},${f.binding.vmId},${workspace},${preset})`;
-      await tx`insert into allrice_d_entry_employee_sessions
-        (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,native_workspace_id,cwd,preset_id)
-        values (${f.binding.vmId},${sessionId},${f.binding.organizationId},${workspaceId},${f.binding.personId},
-          ${employee.id},${thread.id},${workspace},${'/work/employees/' + employee.id},${preset})`;
-    });
+        expectedOwnerId: f.binding.personId,
+        requestId: randomUUID(),
+        profile: { name: 'Schedule handoff' },
+      });
+      const thread = await createChatSession(
+        context,
+        {
+          workspaceId,
+          employeeInstanceId: employee.id,
+          title: 'Schedule handoff',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const sessionId = SessionId(randomUUID());
+      const workspace = randomUUID();
+      const preset = dEntryEmployeeAgentPresetId(
+        employee.id,
+        employee.revision,
+        employee.source.employeeVersionId,
+      );
+      await f.db.begin(async (tx) => {
+        await tx`insert into allrice_d_entry_employee_presets
+          (id,organization_id,workspace_id,person_id,employee_instance_id,employee_revision,employee_version_id,instructions)
+          values (${preset},${f.binding.organizationId},${workspaceId},${f.binding.personId},
+            ${employee.id},${employee.revision},${employee.source.employeeVersionId},'fixture')`;
+        await tx`insert into allrice_d_entry_employee_root_claims
+          (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+          values (${thread.id},${randomUUID()},${f.binding.vmId},${workspace},${preset})`;
+        await tx`insert into allrice_d_entry_employee_sessions
+          (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,native_workspace_id,cwd,preset_id)
+          values (${f.binding.vmId},${sessionId},${f.binding.organizationId},${workspaceId},${f.binding.personId},
+            ${employee.id},${thread.id},${workspace},${'/work/employees/' + employee.id},${preset})`;
+      });
+    return { employee, sessionId };
+    }
+    const once = await scheduleRoot();
+    const recurring = scenario === 'revoked employee' ? await scheduleRoot() : once;
+    const sessionId = once.sessionId;
     const upcoming = Date.now() + 20 * 60_000;
     const first = {
       id: ScheduleId('once'),
@@ -4452,8 +4463,8 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         'recurring',
       ),
       status: 'active',
-      target: first.target,
-      involvedSessionIds: [sessionId],
+      target: { kind: 'session', sessionId: recurring.sessionId },
+      involvedSessionIds: [recurring.sessionId],
     } satisfies ScheduleCatalogEntry;
     f.setCatalog([first, repeat]);
     const lifetime = new AbortController();
@@ -4463,17 +4474,16 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     );
     const successorReady = vi.fn<
       NonNullable<
-        import('@allrice/person-vm').PersonVmRuntimePort['assertScheduledReady']
+        PersonVmRuntimePort['assertScheduledReady']
       >
     >(async (_binding, _signal, expected) => {
-      expect(expected?.map(({ id }) => id).sort()).toEqual([
-        'once',
-        'recurring',
-      ]);
+      expect(expected?.map(({ id }) => id).sort()).toEqual(
+        scenario === 'revoked employee' ? ['recurring'] : ['once', 'recurring'],
+      );
     });
     const successorOpened = vi.fn<
       NonNullable<
-        import('@allrice/person-vm').PersonVmRuntimePort['afterAccountPhysicalStart']
+        PersonVmRuntimePort['afterAccountPhysicalStart']
       >
     >(async (binding) => {
       const { record } = await f.account.reserve(binding);
@@ -4483,10 +4493,13 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     const successor = new PersonVmService({
       ...f.h.options,
       store: f.store,
+      retainedWake: createProductionRetainedWake(scheduleStore),
       nativeWeb: {
-        prepare: async () => {
-          throw Error('requires scheduled authority');
-        },
+        prepare: async () => f.db.begin(async (tx) => {
+          const current = await readAccountScheduleWakeRoster(tx, f.binding, [sessionId]);
+          if (scenario !== 'foreground' || !current) throw Error('requires scheduled authority');
+          return current.roster;
+        }),
       },
       native: {
         ...f.h.native,
@@ -4546,13 +4559,48 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         wake.prepareAccountUpgradeStop(request, signal, async (tx, active) => {
           await assertDEntryCutoverAdmission(tx, 'account', active);
         });
+      if (scenario === 'denied stop retry') {
+        const lock = deferred();
+        const ready = deferred();
+        let holder: Promise<unknown> | undefined;
+        try {
+          await expect(f.drain({
+            async prepareWake(request, signal) {
+              const plan = await prepareWake(request, signal);
+              holder = f.db.begin(async (tx) => {
+                await tx`select id from allrice_employee_instances where id=${once.employee.id} for update`;
+                ready.resolve();
+                await lock.promise;
+              });
+              await ready.promise;
+              return plan;
+            },
+          })).rejects.toBeDefined();
+          expect(await f.store.read(f.binding.personId)).toMatchObject({ phase: 'running' });
+        } finally {
+          lock.resolve();
+          await holder;
+        }
+        expect(await scheduleStore.readUpgradeHandoff(vmSignal())).toMatchObject({ count: 0 });
+      }
       await f.drain({ prepareWake });
       expect(await f.account.read(f.binding.personId)).toMatchObject({
         phase: 'stopped',
       });
-      const [plan] = await f.db`update person_vm_scheduled_wakes
-        set wake_at=clock_timestamp()-interval '1 second'
-        where person_id=${f.binding.personId} returning plan_id`;
+      const [plan] = scenario === 'foreground'
+        ? await f.db`select plan_id from person_vm_scheduled_wakes
+            where person_id=${f.binding.personId} and state='waiting' order by updated_at desc limit 1`
+        : await f.db`update person_vm_scheduled_wakes
+            set wake_at=clock_timestamp()-interval '30 minutes' where plan_id=(
+              select plan_id from person_vm_scheduled_wakes where person_id=${f.binding.personId}
+                and state='waiting' order by updated_at desc limit 1
+            ) returning plan_id`;
+      if (scenario === 'revoked employee') {
+        await f.db`update allrice_employee_instances set archived_at=clock_timestamp()
+          where id=${once.employee.id}`;
+        expect(await f.db`select state from person_vm_scheduled_wakes where plan_id=${plan!.plan_id}`)
+          .toEqual([{ state: 'blocked' }]);
+      }
       expect(plan?.plan_id).toBeDefined();
       const proof = await scheduleStore.readUpgradeHandoff(vmSignal());
       expect(proof.count).toBe(1);
@@ -4569,6 +4617,9 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       expect(await scheduleStore.readUpgradeHandoff(vmSignal())).toEqual(proof);
       expect(successorOpened).not.toHaveBeenCalled();
       admit = true;
+      if (scenario === 'foreground') {
+        await expect(successor.start(context, vmSignal())).resolves.toMatchObject({ phase: 'running' });
+      }
       await vi.waitFor(
         () => expect(successorReady).toHaveBeenCalledOnce(),
         9000,
@@ -4592,6 +4643,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     } finally {
       lifetime.abort();
       await wake.close();
+      await f.db`delete from person_vm_scheduled_wakes where person_id=${f.binding.personId}`;
     }
   }, 25_000);
 

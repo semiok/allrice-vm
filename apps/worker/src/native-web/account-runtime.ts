@@ -20,6 +20,7 @@ import {
   withDatabaseShortRead,
 } from '@allrice/database';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
+import type { NativeWebOwner } from './owner.js';
 import { DEntryNativeHostReplaced } from '../d-entry/native-owner.js';
 import {
   MicrosandboxPersonVm,
@@ -40,6 +41,7 @@ import {
   type PersonVmLaunchProfile,
   type PersonVmManagedJob,
   type PersonVmRuntimePort,
+  type PersonVmWakeStartup,
   type PersonVmStartingScope,
   type PersonVmStartupTimingObserver,
   type PersonVmStore,
@@ -133,7 +135,7 @@ export type StageAAccountGuestControl = Readonly<{
   activity(signal: AbortSignal): Promise<PersonVmActivity>;
   assertScheduledReady(
     signal: AbortSignal,
-    expected?: import('@allrice/person-vm').PersonVmWakeStartup['accountSchedules'],
+    expected?: PersonVmWakeStartup['accountSchedules'],
   ): Promise<void>;
 }>;
 
@@ -166,7 +168,7 @@ export interface StageAAccountControlPort {
     quiet: boolean;
     busy?: boolean;
     catalog?: Awaited<
-      ReturnType<import('./owner.js').NativeWebOwner['readScheduleCatalog']>
+      ReturnType<NativeWebOwner['readScheduleCatalog']>
     >;
   }>;
   idleSampleCurrent?(host: DEntryAccountHostKey, revision: number): boolean;

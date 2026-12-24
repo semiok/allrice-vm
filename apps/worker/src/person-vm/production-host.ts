@@ -921,13 +921,9 @@ export function createProductionPersonVmHost(input: {
       );
       const readUpgradeWake = async (
         signal: AbortSignal,
-        releaseWindow = false,
       ) => {
         if (!formal) return undefined;
-        const proof = await wakeStore.readUpgradeHandoff(
-          signal,
-          releaseWindow ? PERSON_VM_RELEASE_WAKE_RESERVE_MS : undefined,
-        );
+        const proof = await wakeStore.readUpgradeHandoff(signal);
         // An installed successor must have the live wake runner for this lane.
         if (proof.count && !scheduledWake)
           throw new PersonVmError('ACTIVITY_UNKNOWN');
@@ -2694,7 +2690,7 @@ export function createProductionPersonVmHost(input: {
             // Recovery of a joined stop can publish a previously invisible
             // wake without preparing a plan during this drain attempt.
             await assertNoCommittedWake(verifying);
-            const wake = await readUpgradeWake(verifying, true);
+            const wake = await readUpgradeWake(verifying);
             const receipt = Object.freeze({
               stopped: candidates.length,
               ...(wake && { wake }),
@@ -2768,7 +2764,7 @@ export function createProductionPersonVmHost(input: {
               if (
                 receipt.wake &&
                 !isDeepStrictEqual(
-                  await readUpgradeWake(signal, true),
+                  await readUpgradeWake(signal),
                   receipt.wake,
                 )
               )

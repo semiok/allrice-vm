@@ -1,6 +1,8 @@
 /** Offline CLI, invoked with the dedicated installation's database connection. */
 import { createHash } from 'node:crypto';
-import { readFile, readdir } from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { readFile, readdir, realpath, stat } from 'node:fs/promises';
+import { isAbsolute, relative } from 'node:path';
 import { deploymentProfile } from '@allrice/contracts/deployment';
 import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
@@ -40,6 +42,10 @@ async function quiet(sql: Sql) {
     ) active
   `;
   if (physical?.active !== false) throw Error('OPS_VM_OWNER_NOT_RETIRED');
+  const [controls] = await sql<{ live: boolean }[]>`
+    select exists(select 1 from allrice_native_once_partitions where not closed) live
+  `;
+  if (controls?.live !== false) throw Error('OPS_SCHEDULE_WRITER_NOT_RETIRED');
   return database.name;
 }
 
@@ -61,6 +67,27 @@ async function compatible(sql: DB, releasePath: string) {
   };
 }
 
+async function verifyRestoredScheduleStorage(sql: Sql, root: string) {
+  const controls = await sql<{ partition_id: string; reference: unknown; closed: boolean }[]>`
+    select partition_id,reference,closed from allrice_native_once_partitions order by partition_id
+  `;
+  for (const row of controls) {
+    const kind = row.partition_id === 'allrice-once-v1' ? 'ONCE'
+      : row.partition_id === 'allrice-recurring-v1' ? 'RECURRING' : undefined;
+    const reference = z.object({ stateRoot: z.string() }).parse(row.reference);
+    const path = reference.stateRoot;
+    const child = relative(root, path);
+    if (!row.closed || !kind || !isAbsolute(path) || child === '..' ||
+        child.startsWith('../') || isAbsolute(child) || await realpath(path) !== path ||
+        !(await stat(path)).isDirectory())
+      throw Error('OPS_RESTORE_SCHEDULE_STORAGE_UNCONFIRMED');
+    if (process.env[`ALLRICE_NATIVE_${kind}_ENABLED`] === '1' &&
+        !isDeepStrictEqual(row.reference, JSON.parse(process.env[`ALLRICE_NATIVE_${kind}_REFERENCE`] ?? 'null')))
+      throw Error('OPS_RESTORE_SCHEDULE_REFERENCE_CHANGED');
+  }
+  return { partitions: controls.length };
+}
+
 async function run(command: string, args: string[]) {
   if (deploymentProfile() === 'dev') throw Error('OPS_PRODUCTION_PROFILE_REQUIRED');
   const db = getDatabase();
@@ -79,6 +106,8 @@ async function run(command: string, args: string[]) {
         return activation;
       });
     }
+    case 'restored-schedules':
+      return verifyRestoredScheduleStorage(db, z.string().min(1).parse(args[0]));
     case 'quiet':
       return {
         database: await quiet(db),

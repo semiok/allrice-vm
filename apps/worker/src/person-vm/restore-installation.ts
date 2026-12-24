@@ -7,6 +7,7 @@ import {
   closeDatabase,
   getDatabase,
   readInstalledRelease,
+  readRestoreArtifactProof,
   restoreHostLayout,
   RestoreHostLayoutSchema,
 } from '@allrice/database';
@@ -27,7 +28,12 @@ import {
 } from '@allrice/person-vm';
 import { assertNoPreviousWorker } from './production-upgrade-fence.js';
 import { parseProductionHostConfiguration } from './production-config.js';
-import { stoppedDiskDigest, readStoppedVmSeal, hashStoppedWorkDisk, readStoppedNativeName } from './stopped-launch-files.js';
+import {
+  stoppedDiskDigest,
+  readStoppedVmSeal,
+  hashStoppedWorkDisk,
+  readStoppedNativeName,
+} from './stopped-launch-files.js';
 
 const installationRoot = fileURLToPath(
   new URL('../../../../', import.meta.url),
@@ -67,7 +73,14 @@ async function restore(
   const sourceLayout = RestoreHostLayoutSchema.parse(
     JSON.parse(await readFile(layoutFile, 'utf8')),
   );
-  const targetLayout = restoreHostLayout(release.configuration);
+  const projected = restoreHostLayout(release.configuration);
+  const proof = await readRestoreArtifactProof(release.configuration);
+  const targetLayout = { ...projected, artifactProof: proof };
+  if (!sourceLayout.artifactProof) {
+    if (!isDeepStrictEqual(sourceLayout, projected))
+      throw Error('OPS_RESTORE_SOURCE_ARTIFACT_PROOF_REQUIRED');
+    sourceLayout.artifactProof = proof;
+  }
   const sql = getDatabase();
   const signal = AbortSignal.timeout(12 * 60 * 60_000);
   const assertPhysicalStopped = (vmId?: string) =>
@@ -89,13 +102,15 @@ async function restore(
     if (result?.live !== false) throw Error('OPS_RESTORE_WRITER_UNCONFIRMED');
   };
   await assertStopped();
-  const disks = await sql<{
-    vmId: string;
-    personId: string;
-    organizationId: string;
-    tier: 'warm' | 'cold';
-    nativeCreated: boolean;
-  }[]>`
+  const disks = await sql<
+    {
+      vmId: string;
+      personId: string;
+      organizationId: string;
+      tier: 'warm' | 'cold';
+      nativeCreated: boolean;
+    }[]
+  >`
     select vm_id "vmId",person_id "personId",organization_id "organizationId",
       disk_tier tier,native_created "nativeCreated"
     from person_virtual_machines where disk_retained order by vm_id
@@ -114,9 +129,11 @@ async function restore(
       imageDigest,
       platform,
       memoryMiB,
-      readOnlyVolumes: readOnlyVolumes.map(
-        ({ hostPath: _host, ...volume }) => volume,
-      ),
+      readOnlyVolumes: readOnlyVolumes.map((volume) => {
+        const content = { ...volume };
+        Reflect.deleteProperty(content, 'hostPath');
+        return content;
+      }),
     });
     const key = JSON.stringify(profile);
     const seen = verifiers.get(key);
@@ -295,20 +312,27 @@ async function restore(
   return { operationId, disks: disks.length, rebound };
 }
 
-try {
-  console.info(
-    JSON.stringify(
-      await restore(
-        UuidSchema.parse(process.argv.at(2)),
-        process.argv[3]!,
-        process.argv[4]!,
+if (process.argv[2] === '--protocol') {
+  console.info('allrice-restore-rebind-v1');
+} else {
+  try {
+    console.info(
+      JSON.stringify(
+        await restore(
+          UuidSchema.parse(process.argv.at(2)),
+          process.argv[3]!,
+          process.argv[4]!,
+        ),
       ),
-    ),
-  );
-} catch (error) {
-  console.error(error instanceof Error && error.message.startsWith('OPS_')
-    ? error.message : 'OPS_RESTORE_REBIND_UNCONFIRMED');
-  process.exitCode = 1;
-} finally {
-  await closeDatabase();
+    );
+  } catch (error) {
+    console.error(
+      error instanceof Error && error.message.startsWith('OPS_')
+        ? error.message
+        : 'OPS_RESTORE_REBIND_UNCONFIRMED',
+    );
+    process.exitCode = 1;
+  } finally {
+    await closeDatabase();
+  }
 }

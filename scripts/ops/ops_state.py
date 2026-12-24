@@ -23,6 +23,20 @@ def sync_directory(path):
         os.close(directory)
 
 
+def durable_directory(path, mode=0o700):
+    if not path.exists():
+        durable_directory(path.parent, mode)
+        path.mkdir(mode=mode, exist_ok=True)
+    require(path.is_dir() and path == path.resolve(), 'OPS_DIRECTORY_IDENTITY_UNKNOWN')
+    sync_directory(path.parent)
+
+
+def durable_state(path):
+    with operator_file(path, secret=True).open('rb') as stream:
+        os.fsync(stream.fileno())
+    sync_directory(path.parent)
+
+
 def atomic_json(path, value, mode=0o600):
     staging = path.parent / ('.' + path.name + '-' + uuid.uuid4().hex)
     with os.fdopen(os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode), 'w') as stream:

@@ -8,7 +8,7 @@ import type {
   PersonVmBootstrapScope,
   PersonVmMemoryGuestPlan,
 } from './guest-bootstrap.ts';
-import type { PersonVmWebStartup } from './web-endpoints.ts';
+import type { PersonVmWebStartup, PersonVmWakeStartup } from './web-endpoints.ts';
 
 export const PERSON_VM_CONTRACT_VERSION = 1 as const;
 // Compatibility aliases; defaults are defined only by platform configuration.
@@ -169,7 +169,7 @@ export interface PersonVmRuntimePort {
   assertScheduledReady?(
     binding: PersonVmBinding,
     signal: AbortSignal,
-    expected?: import('./web-endpoints.ts').PersonVmWakeStartup['accountSchedules'],
+    expected?: PersonVmWakeStartup['accountSchedules'],
   ): Promise<void>;
   /** 401/reachable is NOT ready. Must prove authenticated editor + send capability. */
   readiness(
