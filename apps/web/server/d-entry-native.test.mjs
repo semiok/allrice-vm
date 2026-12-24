@@ -402,6 +402,51 @@ it.each([
   },
 );
 
+it('carries confirmed workspace authority loss on an ordinary RPC final publication', async () => {
+  const f = await fixture();
+  const { organizationId, workspaceId, personId } = f.worker.identity;
+  f.server.on('request', (request, response) => {
+    void handleDEntryBrowserHttp(
+      request,
+      response,
+      () => {
+        bindDEntryAccountHttpPublication({
+          organizationId,
+          workspaceId,
+          personId,
+          loginSessionId: randomUUID(),
+          owner: {
+            accountId: randomUUID(),
+            vmId: randomUUID(),
+            instanceId: randomUUID(),
+            leaseEpoch: 1,
+            generation: randomUUID(),
+            jobId: 'fixture-account-job',
+          },
+          sources: [],
+        });
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end('{"value":"private"}');
+      },
+      async () => {
+        throw new DEntryAccountBrowserRevoked('workspace');
+      },
+    );
+  });
+  const reply = await globalThis.fetch(
+    f.origin + '/api/v1/d-entry/account/rpc',
+    {
+      method: 'POST',
+      headers: { cookie: 'allrice_session=original_browser_session_token' },
+    },
+  );
+  expect(reply.status).toBe(410);
+  expect(reply.headers.get(accountEntryDraftScopeHeader)).toBe(
+    JSON.stringify({ workspaceId }),
+  );
+  expect(await reply.text()).toBe('');
+});
+
 it.each([
   [
     'lock contention',

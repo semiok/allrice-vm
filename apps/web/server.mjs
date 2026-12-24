@@ -259,22 +259,14 @@ export function handleDEntryBrowserHttp(
       let packDisabled = false;
       if (scope && token) {
         if (error instanceof DEntryAccountBrowserRevoked) {
-          if (
-            statusRead ||
-            accountRenewal ||
-            accountSelection ||
-            openingAccountApi
-          )
-            if (typeof error.draftScope === 'string')
-              selectionDraftScope = error.draftScope;
-            else entryDraftScope = error.draftScope;
+          if (typeof error.draftScope === 'string')
+            selectionDraftScope = error.draftScope;
+          entryDraftScope =
+            error.draftScope === 'workspace'
+              ? { workspaceId: scope.workspaceId }
+              : error.draftScope;
           if (accountEntry) {
             status = 403;
-            if (error.draftScope)
-              entryDraftScope =
-                error.draftScope === 'workspace'
-                  ? { workspaceId: scope.workspaceId }
-                  : error.draftScope;
           } else if (citationRecheck) {
             status = 403;
             panelAccessLoss = 'workspace';

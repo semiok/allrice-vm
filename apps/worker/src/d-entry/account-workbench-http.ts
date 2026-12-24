@@ -2968,7 +2968,7 @@ export function createDEntryAccountWorkbenchHandlers(
                 !(error instanceof DEntryAccountBrowserRevoked) &&
                 !(error instanceof DEntryAccountDirectoryDenied)
                   ? await admission!
-                      .explainAuthorityDenial(checking)
+                      .explainAuthorityDenial(checking, { portalExpiresAt })
                       .catch((cause: unknown) => cause)
                   : error;
               const confirmed = muxFailureStatus(failure);

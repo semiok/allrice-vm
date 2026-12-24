@@ -52,6 +52,7 @@ import {
   IdentityError,
   readContentPrincipal,
   readDEntryOrganizationRelease,
+  readOrganizationDraftDenial,
   requireDEntryAccountStartupIdentity,
   requireDEntryNativeIdentity,
   findExistingDEntryAccountThread,
@@ -583,17 +584,12 @@ function draftDenialHeaders(scope: AccountEntryDraftScope) {
 }
 
 async function accountWorkspaceDenial(context: RequestContext) {
-  const release = await readDEntryOrganizationRelease({
+  const identity = {
     organizationId: context.organizationId,
     personId: context.actor.id,
-  });
-  if (!release.released)
-    return context.memberships.some(
-      (member) =>
-        member.active && member.organizationId !== context.organizationId,
-    )
-      ? { organizationId: context.organizationId }
-      : ('account' as const);
+  };
+  const release = await readDEntryOrganizationRelease(identity);
+  if (!release.released) return readOrganizationDraftDenial(identity);
   if (context.workspaceId && !(await readContentPrincipal(context))?.writable)
     return { workspaceId: context.workspaceId };
 }

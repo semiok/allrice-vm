@@ -28,7 +28,10 @@ import {
   getEmployeeInstanceForHistory,
 } from './employees/employee-instances.ts';
 import type { SessionAuthorityRead } from './workspace/service.ts';
-import { requireCurrentWorkspaceWriteAuthority } from './identity.ts';
+import {
+  readOrganizationDraftDenial,
+  requireCurrentWorkspaceWriteAuthority,
+} from './identity.ts';
 import {
   readDEntryOrganizationRelease,
   readDEntryReleasePolicy,
@@ -906,7 +909,10 @@ export async function readDEntryEmployeeDirectoryProjection(
       identity,
       sql,
     );
-    if (!released) throw new DEntryAccountDirectoryDenied('account');
+    if (!released)
+      throw new DEntryAccountDirectoryDenied(
+        await readOrganizationDraftDenial(identity, sql),
+      );
     const principal = await readContentPrincipal(scope, sql);
     if (!principal) {
       if (employee) throw new DataAccessError('authorization_denied');

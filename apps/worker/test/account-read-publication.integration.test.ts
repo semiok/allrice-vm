@@ -461,6 +461,23 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         }),
       ).resolves.toMatchObject({ organizationId: otherOrganization });
       await f.db`update allrice_memberships set active=true where id=${f.fixture.membership}`;
+      const releasePolicy = (
+        allowed: typeof selections,
+      ) => f.db`update allrice_settings
+        set value=${f.db.json({ revision: randomUUID(), defaultGeneration: '3.x', selections: allowed })}
+        where scope_type='system' and key=${dEntryReleasePolicyKey}`;
+      await releasePolicy([
+        ...selections.filter(
+          (selection) =>
+            selection.organizationId !== organizationId ||
+            selection.personId !== personId,
+        ),
+        { organizationId: otherOrganization, personId },
+      ]);
+      await expect(directory(f.root.employeeInstanceId)).rejects.toMatchObject({
+        draftScope: { organizationId },
+      });
+      await releasePolicy(selections);
       await f.db`update allrice_sessions set revoked_at=now() where id=${loginSessionId}`;
       await expect(publish()).rejects.toMatchObject({
         code: 'authentication_required',

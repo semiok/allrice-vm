@@ -204,11 +204,13 @@ suite('auth submission before and after hydration', () => {
   );
 
   it.each([
-    { destination: '/automation', blocked: false },
-    { destination: '/runtime-console', blocked: true },
+    { destination: '/automation', blocked: false, changed: '' },
+    { destination: '/runtime-console', blocked: true, changed: '' },
+    { destination: '/runtime-console', blocked: true, changed: 'fallback' },
+    { destination: '/automation', blocked: true, changed: 'hydrated' },
   ])(
-    'clears the revoked login before fallback navigation to $destination',
-    async ({ destination, blocked }) => {
+    'clears the revoked login before fallback navigation to $destination ($changed)',
+    async ({ destination, blocked, changed }) => {
       const context = await browser.newContext();
       const revoked = '61468671-380e-427e-b12a-39250a5708d6';
       const current = 'ad660f3c-abe2-41f9-9a3f-ce2326eb27b4';
@@ -259,21 +261,36 @@ suite('auth submission before and after hydration', () => {
           );
         await page.route('**/app.js', (route) => route.abort());
         let requests = 0;
+        const admin = destination === '/runtime-console';
         await page.route('**/api/v1/auth/login', (route) => {
           requests++;
+          const account = route.request().postDataJSON().username;
           return route.fulfill({
+            headers: { 'set-cookie': 'fixture-login=' + account + '; Path=/' },
             json: {
-              homePath: blocked ? '/runtime-console' : '/',
+              homePath: admin ? '/runtime-console' : '/',
               revoked: revoked.toUpperCase(),
             },
           });
         });
         await page.goto(
-          `${origin}/login?${new URLSearchParams({ next: destination, ...(blocked && { admin: '1' }) })}`,
+          `${origin}/login?${new URLSearchParams({ next: destination, ...(admin && { admin: '1' }) })}`,
         );
         await page.evaluate(
-          ({ revoked, current, handoff, draftKey, blocked }) => {
-            if (blocked) {
+          ({ revoked, current, handoff, draftKey, blocked, changed }) => {
+            if (changed === 'hydrated') {
+              const remove = Storage.prototype.removeItem;
+              Storage.prototype.removeItem = function (key) {
+                if (key.startsWith(draftKey + revoked)) {
+                  Storage.prototype.removeItem = remove;
+                  throw new DOMException(
+                    'Draft write temporarily failed',
+                    'UnknownError',
+                  );
+                }
+                remove.call(this, key);
+              };
+            } else if (blocked) {
               const bound = IDBKeyRange.bound;
               IDBKeyRange.bound = () => {
                 IDBKeyRange.bound = bound;
@@ -299,7 +316,7 @@ suite('auth submission before and after hydration', () => {
               'current',
             );
           },
-          { revoked, current, handoff, draftKey, blocked },
+          { revoked, current, handoff, draftKey, blocked, changed },
         );
         const form = page.locator('form');
         await expect
@@ -316,10 +333,24 @@ suite('auth submission before and after hydration', () => {
           expect(
             await page.evaluate((key) => sessionStorage.getItem(key), handoff),
           ).toContain(revoked);
+          if (changed === 'hydrated') {
+            await page.unroute('**/app.js');
+            await page.addScriptTag({ url: origin + '/app.js' });
+            await expect
+              .poll(() => form.getAttribute('data-allrice-login-fallback'))
+              .toBeNull();
+          }
+          if (changed)
+            await form.locator('[name="username"]').fill('synthetic-other');
           await form.locator('[type="submit"]').click();
         }
         await page.waitForURL(origin + destination);
-        expect(requests).toBe(1);
+        expect(requests).toBe(changed ? 2 : 1);
+        expect(
+          (await context.cookies(origin)).find(
+            ({ name }) => name === 'fixture-login',
+          )?.value,
+        ).toBe(changed ? 'synthetic-other' : 'synthetic-user');
         const state = await page.evaluate(
           async ({ revoked, current, handoff, draftKey, blocked }) => ({
             keys: await new Promise<IDBValidKey[]>((done, fail) => {

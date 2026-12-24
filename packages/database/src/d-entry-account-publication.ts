@@ -51,7 +51,7 @@ import {
   matchesSkillDispatchFence,
   SkillAuthorityError,
 } from './d-entry-skill-fence.ts';
-import { hashOpaqueToken } from './identity.ts';
+import { hashOpaqueToken, readOrganizationDraftDenial } from './identity.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
 import { readEmployeeMaterialsSciencePackAuthority } from './science-citation-gate.ts';
 import { ScienceReviewBoardError } from './science-review-board-error.ts';
@@ -416,7 +416,7 @@ async function lockBrowser(
   const { remaining, all_workspaces } = authorized;
   const revokedScope =
     !authorized.organization_live || !authorized.organization_member
-      ? await revokedOrganizationScope(tx, scope)
+      ? await readOrganizationDraftDenial(scope, tx)
       : undefined;
   // A global refusal and login expiry both retire the entire login. A
   // workspace or organization refusal must never mask confirmed expiry.
@@ -448,22 +448,6 @@ export class DEntryAccountBrowserRevoked extends DataAccessError {
   ) {
     super('authorization_denied');
   }
-}
-
-async function revokedOrganizationScope(
-  tx: TransactionSql,
-  {
-    organizationId,
-    personId,
-  }: Pick<DEntryAccountPublication, 'organizationId' | 'personId'>,
-) {
-  const [other] = await tx`select 1 from allrice_memberships m
-    join allrice_organizations o on o.id=m.organization_id and o.archived_at is null
-    where m.user_id=${personId} and m.active and m.organization_id<>${organizationId}
-      and (m.workspace_id is null or exists(select 1 from allrice_workspaces w
-        where w.id=m.workspace_id and w.organization_id=m.organization_id and w.archived_at is null))
-    limit 1`;
-  return other ? { organizationId } : ('account' as const);
 }
 
 export class DEntryAccountPublicationSourceDenied extends DataAccessError {
@@ -498,7 +482,7 @@ async function lockBrowserRelease(
     )
   )
     throw new DEntryAccountBrowserRevoked(
-      await revokedOrganizationScope(tx, scope),
+      await readOrganizationDraftDenial(scope, tx),
     );
 }
 

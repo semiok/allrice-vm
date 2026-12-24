@@ -72,6 +72,20 @@ export class IdentityError extends Error {
   }
 }
 
+/** An organization-level refusal covers the login only if there is no other active tenant. */
+export async function readOrganizationDraftDenial(
+  { organizationId, personId }: { organizationId: string; personId: string },
+  sql: ReturnType<typeof getDatabase> | postgres.TransactionSql = getDatabase(),
+) {
+  const [other] = await sql`select 1 from allrice_memberships m
+    join allrice_organizations o on o.id=m.organization_id and o.archived_at is null
+    where m.user_id=${personId} and m.active and m.organization_id<>${organizationId}
+      and (m.workspace_id is null or exists(select 1 from allrice_workspaces w
+        where w.id=m.workspace_id and w.organization_id=m.organization_id and w.archived_at is null))
+    limit 1`;
+  return other ? { organizationId } : ('account' as const);
+}
+
 function derivePassword(password: string, salt: Buffer) {
   return new Promise<Buffer>((resolve, reject) => {
     scrypt(password, salt, 64, passwordParameters, (error, derivedKey) => {

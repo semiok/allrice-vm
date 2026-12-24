@@ -5,6 +5,7 @@ import {
   UuidSchema,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import { AUTH_AUTHORITY_CHANNEL } from './auth-authority-broadcast';
 export const accountIntentStore = 'intents';
 const accountIntentDatabase = 'allrice-account-new';
 export const accountDraftContinuationKey =
@@ -21,6 +22,7 @@ export const accountDraftStorageLayout = JSON.stringify([
   accountIntentDatabase,
   accountIntentStore,
   /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.source,
+  AUTH_AUTHORITY_CHANNEL,
 ]);
 const scopeSchema = z.object({
   workspaceId: UuidSchema,
