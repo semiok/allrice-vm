@@ -463,6 +463,7 @@ export function bindEmployeeVocationalSkills(
         }
         scope={scope}
         scopeSignal={scopeSignal}
+        workspaceSignal={readSignal}
         cache={cache}
         recovery={recovery}
         brandEnabled={brandEnabled}
@@ -863,6 +864,7 @@ function VocationalView({
   initialPackId,
   scope,
   scopeSignal,
+  workspaceSignal,
   cache,
   recovery,
   brandEnabled,
@@ -880,6 +882,7 @@ function VocationalView({
   initialPackId?: string;
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
+  workspaceSignal: AbortSignal;
   cache: VocationalPanelCache;
   recovery: VocationalRecovery;
   brandEnabled: boolean;
@@ -925,14 +928,6 @@ function VocationalView({
   const [catalog, setCatalog] = useState(() =>
     cache.get<VocationalCatalog>(scope, 'skills'),
   );
-  const mcp = useVocationalMcpServices({
-    cache,
-    scope,
-    scopeSignal,
-    enabled: section === 'mcp' || section === 'employees',
-    employeeTab: section === 'employees',
-    canManage: catalog?.canManageModules === true,
-  });
   const lastWritable = useRef(catalog?.canManageModules);
   const [loadFailed, setLoadFailed] = useState<'retry' | 'error'>();
   const [catalogVerified, setCatalogVerified] = useState(false);
@@ -1081,6 +1076,16 @@ function VocationalView({
     : undefined;
   const canManagePlugins =
     catalog?.canManageModules === true && catalogVerified && !loadFailed;
+  const mcp = useVocationalMcpServices({
+    cache,
+    scope,
+    scopeSignal,
+    workspaceSignal,
+    enabled: section === 'mcp' || section === 'employees',
+    employeeTab: section === 'employees',
+    canManage: canManagePlugins,
+    fallbackFocus: () => heading.current,
+  });
   const brand = useVocationalBrandMedia({
     scope,
     scopeSignal,
@@ -1143,7 +1148,13 @@ function VocationalView({
           lastWritable.current !== undefined &&
           lastWritable.current !== next.canManageModules
         ) {
-          cache.invalidate('brand-media', 'subagent', 'industry-packs');
+          cache.invalidate(
+            'brand-media',
+            'subagent',
+            'industry-packs',
+            'mcp-services',
+            'mcp-employees',
+          );
           setPluginSelection(undefined);
         }
         lastWritable.current = next.canManageModules;
@@ -2466,7 +2477,13 @@ function VocationalView({
       onSkillWriteStarted={invalidateSkills}
       onSkillWriteAuthorityLost={() => {
         lastWritable.current = false;
-        cache.invalidate('brand-media', 'subagent', 'industry-packs');
+        cache.invalidate(
+          'brand-media',
+          'subagent',
+          'industry-packs',
+          'mcp-services',
+          'mcp-employees',
+        );
         setPluginSelection(undefined);
         setCatalog(
           (current) =>

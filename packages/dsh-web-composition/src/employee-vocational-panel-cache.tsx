@@ -328,15 +328,16 @@ export class VocationalPanelCache {
   hasReads(scope: VocationalSkillScope) {
     if (!scope.loginSessionId || this.blocked(scope)) return false;
     const key = scopeKey(scope);
+    const workspace = workspaceKey(scope);
+    const matches = (read: PanelReadAddress) =>
+      isWorkspaceRead(read.resource)
+        ? read.workspace === workspace
+        : read.scope === key;
     for (const entry of this.#entries.values())
-      if (
-        entry.scope === key &&
-        Date.now() - entry.receivedAt < this.#lifetimeMs
-      )
+      if (matches(entry) && Date.now() - entry.receivedAt < this.#lifetimeMs)
         return true;
     for (const request of this.#requests)
-      if (request.scope === key && !request.controller.signal.aborted)
-        return true;
+      if (matches(request) && !request.controller.signal.aborted) return true;
     const tracked = this.#trackedScopes.get(employeeKey(scope));
     if (tracked && this.#queryHub) {
       const queryScope = this.#queryHub.peekEmployeeScope(
@@ -424,10 +425,13 @@ export class VocationalPanelCache {
     variant?: string,
   ) {
     const key = readKey(scope, resource, variant);
+    const pending = this.#pendingRead(key);
     this.#retireRead(key);
     const entry = this.#entries.get(key);
     if (entry) this.#evictEntry(key, entry);
-    else if (!isWorkspaceRead(resource)) {
+    else if (isWorkspaceRead(resource)) {
+      if (pending) this.#publishWorkspaceChange();
+    } else {
       const queryScope = this.#queryHub?.peekEmployeeScope(
         scope.workspaceId,
         scope.employeeInstanceId,
@@ -441,15 +445,48 @@ export class VocationalPanelCache {
   evictWorkspaceResource(
     scope: VocationalSkillScope,
     resource: 'mcp-services' | 'mcp-employees',
+    exceptVariant?: string,
   ) {
     const workspace = workspaceKey(scope);
+    const except =
+      exceptVariant === undefined
+        ? undefined
+        : readKey(scope, resource, exceptVariant);
     for (const request of this.#requests) {
-      if (request.workspace === workspace && request.resource === resource)
+      if (
+        request.workspace === workspace &&
+        request.resource === resource &&
+        request.key !== except
+      )
         this.#retireRead(request.key);
     }
     for (const [key, entry] of this.#entries) {
-      if (entry.workspace === workspace && entry.resource === resource)
-        this.#evictEntry(key, entry);
+      if (
+        entry.workspace === workspace &&
+        entry.resource === resource &&
+        key !== except
+      )
+        this.#evictEntry(key, entry, true);
+    }
+  }
+
+  #reconcileMcpRoster(
+    scope: VocationalSkillScope,
+    variant: string,
+    roster: readonly string[],
+  ) {
+    const workspace = workspaceKey(scope);
+    const eligible = new Set(roster);
+    // Eligibility is shared by all MCP services in the workspace.
+    for (const entry of this.#entries.values()) {
+      if (
+        entry.workspace === workspace &&
+        entry.resource === 'mcp-employees' &&
+        entry.roster?.some((employee) => !eligible.has(employee))
+      ) {
+        this.evictWorkspaceResource(scope, 'mcp-employees', variant);
+        break;
+      }
     }
   }
 
@@ -465,6 +502,8 @@ export class VocationalPanelCache {
     const entry = this.#entries.get(key);
     if (!entry || entry.value !== expected || this.blocked(scope)) return false;
     this.#retireRead(key);
+    if (resource === 'mcp-employees' && roster && variant !== undefined)
+      this.#reconcileMcpRoster(scope, variant, roster);
     this.#entries.set(key, {
       ...entry,
       value: next,
@@ -503,6 +542,11 @@ export class VocationalPanelCache {
     return (value?: T, roster?: readonly string[]) => {
       if (this.#updates.get(key) !== update) return false;
       this.#updates.delete(key);
+      if (!this.#entries.has(key)) {
+        // A roster change retired the projection. Read only after the PUT settles.
+        this.#publishWorkspaceChange();
+        return false;
+      }
       if (value !== undefined)
         return this.replace(
           scope,
@@ -515,6 +559,10 @@ export class VocationalPanelCache {
       this.evict(scope, resource, variant);
       return false;
     };
+  }
+
+  isUpdatingMcpEmployees(scope: VocationalSkillScope, variant: string) {
+    return this.#updates.has(readKey(scope, 'mcp-employees', variant));
   }
 
   hasFresh(
@@ -769,9 +817,9 @@ export class VocationalPanelCache {
     if (view) view.revision++;
   }
 
-  #evictEntry(key: string, entry: PanelReadAddress) {
+  #evictEntry(key: string, entry: PanelReadAddress, preserveUpdate = false) {
     const removed = this.#entries.delete(key);
-    this.#updates.delete(key);
+    if (!preserveUpdate) this.#updates.delete(key);
     if (isWorkspaceRead(entry.resource)) {
       if (removed) this.#publishWorkspaceChange();
       return;
@@ -815,6 +863,8 @@ export class VocationalPanelCache {
           'team-task',
           'subagent',
           'industry-packs',
+          'mcp-services',
+          'mcp-employees',
         );
       }
       return current;
@@ -853,6 +903,8 @@ export class VocationalPanelCache {
     resources: readonly VocationalPanelRead[],
     refreshIndustry: boolean,
   ) {
+    if (!resources.length || resources.includes('mcp-employees'))
+      this.#updates.clear();
     if (!resources.length) {
       this.#resetEpoch += 1;
     } else {
@@ -1030,8 +1082,11 @@ export class VocationalPanelCache {
     // A consumer may leave the tab while the document still owns this read.
     // Keep the producer available so the next consumer joins the same request.
     if (scope.loginSessionId) {
-      const updating = this.#entries.get(key);
-      if (updating && this.#updates.has(key)) return updating.value as T;
+      if (this.#updates.has(key)) {
+        const updating = this.#entries.get(key);
+        if (updating) return updating.value as T;
+        throw new DOMException('Employee update in progress', 'AbortError');
+      }
       const pending = this.#pendingRead(key);
       if (pending) return waitForRead(pending.result as Promise<T>, signal);
       const entry = this.#freshEntry(key);
@@ -1084,8 +1139,7 @@ export class VocationalPanelCache {
       deadline.throwIfAborted();
       const received = await waitForRead(read(deadline), deadline);
       deadline.throwIfAborted();
-      // Monotonic writeEpoch guard: drop responses superseded by an intervening
-      // write, invalidation, or access-loss eviction (P0-2).
+      // A write or authority change can supersede a producer before it publishes.
       if (
         request.discard ||
         capturedResetEpoch !== this.#resetEpoch ||
@@ -1097,6 +1151,12 @@ export class VocationalPanelCache {
       const value = projection ? projection.value : received;
       let industryChanged = false;
       if (scope.loginSessionId && options?.store !== false) {
+        if (
+          resource === 'mcp-employees' &&
+          projection &&
+          options?.variant !== undefined
+        )
+          this.#reconcileMcpRoster(scope, options.variant, projection.roster);
         this.#entries.delete(key);
         this.#entries.set(key, {
           scope: request.scope,
@@ -1127,14 +1187,14 @@ export class VocationalPanelCache {
           tracked.keys.add(key);
         }
         if (this.#entries.size > maxEntries) {
-          const oldest = this.#entries.entries().next().value;
-          if (oldest) {
-            const [oldestKey, oldestEntry] = oldest;
+          for (const [oldestKey, oldestEntry] of this.#entries) {
+            if (this.#updates.has(oldestKey)) continue;
             this.#evictEntry(oldestKey, oldestEntry);
             if (oldestEntry.resource === 'industry-packs') {
               this.#retireIndustryView(oldestEntry.scope);
               industryChanged = true;
             }
+            break;
           }
         }
       }

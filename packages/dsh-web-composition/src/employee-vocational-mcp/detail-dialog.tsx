@@ -131,7 +131,7 @@ export function McpServiceDetailDialog({
             key={task}
             variant="outline"
             className={css.workflowExample}
-            disabled={!onExampleTask}
+            disabled={!onExampleTask || busy}
             onClick={() => {
               if (onExampleTask?.(task)) onClose();
               else setDraftBlocked(true);

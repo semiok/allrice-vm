@@ -17,7 +17,8 @@ export function finishMcpAuthorization(
   signal.throwIfAborted();
   if (popup.closed) return Promise.resolve('closed');
   const remaining = Date.parse(expiresAt) - Date.now();
-  if (remaining <= 0) return Promise.resolve('expired');
+  if (!Number.isFinite(remaining) || remaining <= 0)
+    return Promise.resolve('expired');
 
   return new Promise((resolve, reject) => {
     // The opener carries no credentials. A message can only request a refresh.
@@ -44,7 +45,10 @@ export function finishMcpAuthorization(
     const checkClosed = window.setInterval(() => {
       if (popup.closed) finish('closed');
     }, 500);
-    const expiry = window.setTimeout(() => finish('expired'), remaining);
+    const expiry = window.setTimeout(
+      () => finish('expired'),
+      Math.min(remaining, 2_147_483_647),
+    );
     window.addEventListener('message', receive);
     signal.addEventListener('abort', abort, { once: true });
     try {

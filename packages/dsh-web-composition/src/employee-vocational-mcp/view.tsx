@@ -13,9 +13,11 @@ export function McpServiceFeedback({ mcp }: { mcp: McpPanel }) {
     <div className={css.peopleNotice}>
       <StatusNotice tone={mcp.directoryError ? 'danger' : 'neutral'}>
         {mcp.notice ?? mcp.unavailable}{' '}
-        <Button variant="outline" onClick={mcp.refresh}>
-          {mcp.directoryError ? '重试' : '刷新连接状态'}
-        </Button>
+        {mcp.refresh && (
+          <Button variant="outline" onClick={mcp.refresh}>
+            {mcp.directoryError ? '重试' : '刷新连接状态'}
+          </Button>
+        )}
       </StatusNotice>
     </div>
   );
