@@ -857,9 +857,12 @@ export function registerVocationalCatalogTests() {
                 brandShelfReads++;
                 expect(new Set(ids)).toEqual(
                   new Set(
-                    denyPeerModule && !ids.includes(peer)
-                      ? [target.employeeInstanceId]
-                      : [target.employeeInstanceId, peer],
+                    mcpFixture
+                      .workspaceEmployeeIds()
+                      .filter(
+                        (id) =>
+                          id !== peer || !denyPeerModule || ids.includes(peer),
+                      ),
                   ),
                 );
                 await heldPluginStatus;

@@ -35,7 +35,7 @@ export async function installVocationalMcpFixture(
   const generations = new Map<McpServiceAppKey, number>();
   const active = new Set<McpServiceAppKey>();
   const labels = new Map<McpServiceAppKey, string>();
-  const roster = [...employees];
+  let roster = [...employees];
   const eligible = new Set(
     roster.map(({ employeeInstanceId }) => employeeInstanceId),
   );
@@ -296,6 +296,14 @@ document.getElementById('complete').onclick = () => {
       roster.push(employee);
       eligible.add(employee.employeeInstanceId);
     },
+    removeEmployeeFromDirectory(employeeId: string) {
+      roster = roster.filter(
+        ({ employeeInstanceId }) => employeeInstanceId !== employeeId,
+      );
+      eligible.delete(employeeId);
+    },
+    workspaceEmployeeIds: () =>
+      roster.map(({ employeeInstanceId }) => employeeInstanceId),
     removeEmployee(employeeId: string) {
       eligible.delete(employeeId);
     },
@@ -942,6 +950,6 @@ export async function exerciseVocationalMcp(
   await employees.click();
   expect(await employeeGroup.count()).toBe(0);
   await selectOwner();
-  fixture.removeEmployee(recruited.employeeInstanceId);
+  fixture.removeEmployeeFromDirectory(recruited.employeeInstanceId);
   await updateWorkspace({ removedEmployeeId: recruited.employeeInstanceId });
 }
