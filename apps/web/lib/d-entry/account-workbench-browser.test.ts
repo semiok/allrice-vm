@@ -2387,21 +2387,16 @@ it.each(['thread', 'employee', 'workspace', 'account'] as const)(
       })),
       () => true,
     );
+    const marker = 'allrice:account-draft-handoff:v2';
+    const overlay = new Map<string, string>();
     if (scope === 'thread') {
       // Renewal wrote its pointer to the backing store before this context switched to memory.
-      const marker = 'allrice:account-draft-handoff:v2';
-      const stale = new Map([[marker, JSON.stringify([pointers[0]])]]);
+      overlay.set(marker, JSON.stringify([pointers[0]]));
       vi.stubGlobal('sessionStorage', {
         length: 0,
-        getItem: (key: string) => stale.get(key) ?? null,
-        setItem(key: string, value: string) {
-          tab.set(key, value);
-          stale.delete(key);
-        },
-        removeItem(key: string) {
-          tab.delete(key);
-          stale.delete(key);
-        },
+        getItem: (key: string) => overlay.get(key) ?? null,
+        setItem: (key: string, value: string) => overlay.set(key, value),
+        removeItem: (key: string) => overlay.delete(key),
       });
     }
     const original = fetch;
@@ -2429,11 +2424,19 @@ it.each(['thread', 'employee', 'workspace', 'account'] as const)(
         pointers.slice(removed).map(({ id }) => id),
       );
       for (const [index, pointer] of pointers.entries()) {
+        if (scope === 'thread') overlay.set(marker, JSON.stringify([pointer]));
         const result = await consumeAccountDraftHandoff(
           pointer,
           new AbortController().signal,
+          true,
+          undefined,
+          undefined,
+          backing,
         );
         expect(result?.files.length).toBe(index < removed ? undefined : 1);
+        expect(readAccountDraftHandoffs(backing).map(({ id }) => id)).toEqual(
+          pointers.slice(Math.max(removed, index + 1)).map(({ id }) => id),
+        );
       }
       expect(f.workbench.withdrawnDraftScope?.workspaceId).toBe(
         scope === 'account' ? undefined : first.workspaceId,

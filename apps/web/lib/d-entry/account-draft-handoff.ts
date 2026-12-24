@@ -232,9 +232,8 @@ function readPointer<T>(
   schema: z.ZodType<T>,
   storage?: Pick<Storage, 'getItem'>,
 ) {
-  if (storage) return parsePointer(storage.getItem(key), schema);
   try {
-    return parsePointer(sessionStorage.getItem(key), schema);
+    return parsePointer((storage ?? sessionStorage).getItem(key), schema);
   } catch {
     return undefined;
   }
@@ -251,16 +250,28 @@ export function captureAccountDraftStorage() {
     'sessionStorage',
   )?.get;
   let storage: Storage | undefined;
-  const backing = () =>
-    (storage ??= (
-      readOriginal ? readOriginal.call(globalThis) : globalThis.sessionStorage
-    ) as Storage | undefined);
+  let accessDenied = false;
+  const backing = () => {
+    if (storage) return storage;
+    try {
+      storage = (
+        readOriginal ? readOriginal.call(globalThis) : globalThis.sessionStorage
+      ) as Storage | undefined;
+      accessDenied = false;
+      return storage;
+    } catch (error) {
+      accessDenied =
+        error instanceof DOMException && error.name === 'SecurityError';
+      throw error;
+    }
+  };
   try {
     backing();
   } catch {
     // The original accessor can become available after an in-memory adapter is installed.
   }
   return {
+    accessDenied: () => accessDenied,
     getItem: (key: string) =>
       getItem
         ? getItem.call(backing(), key)
@@ -310,7 +321,9 @@ function updateDraftPointer(
     if (visible && visible.getItem(key) !== after) write(visible, after);
     return true;
   } catch {
-    return false;
+    // An inaccessible tab can finish revocation once the shared bytes are
+    // removed. Its next authorized document prunes stale login namespaces.
+    return backing.accessDenied();
   }
 }
 
@@ -324,7 +337,7 @@ function updateDraftTabStorage(
       const storage = read();
       if (storage) update(storage);
     } catch {
-      cleared = false;
+      if (!backing.accessDenied()) cleared = false;
     }
   }
   return cleared;
@@ -371,14 +384,6 @@ export async function purgeLegacyAccountDraftHandoff(
   return cleared && tabCleared;
 }
 
-function removePointer(key: string) {
-  try {
-    sessionStorage.removeItem(key);
-  } catch {
-    // The attachment store can be available even if session storage is blocked.
-  }
-}
-
 async function discardDrafts(keys: readonly string[]) {
   if (!keys.length) return true;
   return updateDraftStore((store) => {
@@ -387,6 +392,22 @@ async function discardDrafts(keys: readonly string[]) {
     () => true,
     () => false,
   );
+}
+
+async function discardHandoffPointers(
+  pointers: readonly AccountDraftHandoffPointer[],
+) {
+  const cleared = await discardDrafts(
+    pointers.flatMap((pointer) => [
+      draftAttachmentKey(pointer),
+      handoffPrefix + pointer.id,
+    ]),
+  );
+  for (const pointer of pointers) {
+    if (cleared) pendingDraftDeletes.delete(pointer.id);
+    else pendingDraftDeletes.set(pointer.id, pointer);
+  }
+  return cleared;
 }
 
 export async function saveAccountDraftHandoffs(
@@ -413,7 +434,8 @@ export async function saveAccountDraftHandoffs(
     );
     let obsolete: AccountDraftHandoffPointer[];
     try {
-      const existing = readAccountDraftHandoffs(storage);
+      const existing =
+        parsePointer(storage.getItem(handoffKey), z.array(pointerSchema)) ?? [];
       obsolete = existing.filter(
         (pointer) =>
           !pointer.deferred &&
@@ -426,23 +448,16 @@ export async function saveAccountDraftHandoffs(
       );
       storage.setItem(handoffKey, JSON.stringify([...retained, ...pointers]));
     } catch (error) {
-      await discardDrafts(
-        drafts.map(({ pointer }) => draftAttachmentKey(pointer)),
-      );
+      await discardHandoffPointers(drafts.map(({ pointer }) => pointer));
       throw error;
     }
-    await discardDrafts([
-      ...obsolete.flatMap((pointer) => [
-        draftAttachmentKey(pointer),
-        handoffPrefix + pointer.id,
-      ]),
-      ...drafts.flatMap(({ pointer }) =>
-        kept.has(pointer.id) ? [] : [draftAttachmentKey(pointer)],
-      ),
+    await discardHandoffPointers([
+      ...obsolete,
+      ...drafts.map(({ pointer }) => pointer).filter(({ id }) => !kept.has(id)),
     ]);
     return;
   }
-  await discardDrafts(drafts.map(({ pointer }) => draftAttachmentKey(pointer)));
+  await discardHandoffPointers(drafts.map(({ pointer }) => pointer));
 }
 
 async function readDraft(
@@ -491,6 +506,7 @@ export async function consumeAccountDraftHandoff(
   consume = true,
   allow?: (payload: EmployeeDraftHandoff) => boolean,
   deferred?: true,
+  backing = captureAccountDraftStorage(),
 ) {
   const { id } = pointer;
   const permitted =
@@ -513,19 +529,15 @@ export async function consumeAccountDraftHandoff(
     draft = await readDraft(handoffPrefix + id, signal, consume, permitted);
   const { value, retained } = draft;
   if (consume) {
-    try {
-      const pointers = readAccountDraftHandoffs();
+    updateDraftPointer(backing, handoffKey, (raw) => {
+      const pointers = parsePointer(raw, z.array(pointerSchema)) ?? [];
       const remaining = retained
         ? pointers.map((pointer) =>
             pointer.id === id ? { ...pointer, deferred: true } : pointer,
           )
         : pointers.filter((pointer) => pointer.id !== id);
-      if (remaining.length)
-        sessionStorage.setItem(handoffKey, JSON.stringify(remaining));
-      else removePointer(handoffKey);
-    } catch {
-      // The record remains subject to its tab and authorization checks.
-    }
+      return remaining.length ? JSON.stringify(remaining) : null;
+    });
   }
   if (retained) return;
   const payload = payloadSchema.safeParse(value);
@@ -539,6 +551,7 @@ export async function readLegacyAccountDraft(
   signal: AbortSignal,
   consume = false,
   allow?: (payload: LegacyAccountDraft) => boolean,
+  backing = captureAccountDraftStorage(),
 ) {
   const { value, retained } = await readDraft(
     legacyKey + ':' + id,
@@ -551,8 +564,10 @@ export async function readLegacyAccountDraft(
       }),
   );
   if (retained) return;
-  if (consume && readLegacyAccountDraftHandoff()?.id === id)
-    removePointer(legacyKey);
+  if (consume)
+    updateDraftPointer(backing, legacyKey, (raw) =>
+      parsePointer(raw, legacyPointerSchema)?.id === id ? null : raw,
+    );
   const payload = legacyDraftSchema.safeParse(value);
   return payload.success ? payload.data : undefined;
 }
@@ -574,16 +589,10 @@ export async function purgeAccountDraftHandoffs(
     (pointer) => !keep?.(pointer),
   );
   const [cleared, legacyCleared, continuationCleared] = await Promise.all([
-    discardDrafts(
-      pending.flatMap((pointer) => [
-        draftAttachmentKey(pointer),
-        handoffPrefix + pointer.id,
-      ]),
-    ),
+    discardHandoffPointers(pending),
     keep ? true : purgeLegacyAccountDraftHandoff(undefined, backing),
     keep ? true : clearDraftContinuation(backing, () => true),
   ]);
-  if (cleared) for (const { id } of pending) pendingDraftDeletes.delete(id);
   return cleared && legacyCleared && continuationCleared && tabCleared;
 }
 

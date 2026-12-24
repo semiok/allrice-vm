@@ -1384,7 +1384,7 @@ export function createAccountWorkbenchBrowser(
     sameDraftLogin(pointer) &&
     !!pointer.employeeVersionId &&
     pointer.employeeVersionId === startupVersion(pointer.employeeInstanceId);
-  const handoffs = readAccountDraftHandoffs();
+  const handoffs = readAccountDraftHandoffs(draftStorage);
   const previousHandoff = handoffs.findLast(
     (saved) =>
       currentDraftPointer(saved) &&
@@ -1392,7 +1392,7 @@ export function createAccountWorkbenchBrowser(
       saved.employeeInstanceId === bootstrap.initial.employeeInstanceId &&
       !('threadId' in bootstrap.initial),
   );
-  const legacyPointer = readLegacyAccountDraftHandoff();
+  const legacyPointer = readLegacyAccountDraftHandoff(draftStorage);
   const previousLegacy =
     legacyPointer?.loginSessionId === loginSessionId &&
     legacyPointer.workspaceId === bootstrap.initial.workspaceId
@@ -1425,12 +1425,12 @@ export function createAccountWorkbenchBrowser(
   function clearContinuedDraft() {
     continuedDraft = undefined;
     try {
-      sessionStorage.removeItem(accountDraftContinuationKey);
+      draftStorage.removeItem(accountDraftContinuationKey);
     } catch {
       // A stored intent still requires the same login, employee and version.
     }
   }
-  const renewedDraft = readAccountDraftContinuation();
+  const renewedDraft = readAccountDraftContinuation(draftStorage);
   if (renewedDraft) {
     clearContinuedDraft();
     const startup = bootstrap.initial;
@@ -2213,8 +2213,15 @@ export function createAccountWorkbenchBrowser(
             workspace &&
             employeeChoice(workspace, pointer.employeeInstanceId)
               ?.currentVersion.id === pointer.employeeVersionId;
-          if (readAccountDraftHandoffs().some((pointer) => !keep(pointer))) {
-            void purgeAccountDraftHandoffs((pointer) => Boolean(keep(pointer)));
+          if (
+            readAccountDraftHandoffs(draftStorage).some(
+              (pointer) => !keep(pointer),
+            )
+          ) {
+            void purgeAccountDraftHandoffs(
+              (pointer) => Boolean(keep(pointer)),
+              draftStorage,
+            );
           }
         }
         publishSelectedAddress();
@@ -3313,6 +3320,7 @@ export function createAccountWorkbenchBrowser(
           !pointer.deferred ||
           !sameDraftLogin(pointer) ||
           !sameSelection(pointer, root.target),
+        draftStorage,
       );
     }
     const scope = blankScope(root.target);
@@ -3483,7 +3491,7 @@ export function createAccountWorkbenchBrowser(
     const legacy =
       options.create &&
       previousLegacy?.employeeInstanceId === selection.employeeInstanceId &&
-      readLegacyAccountDraftHandoff()?.id === previousLegacy.id
+      readLegacyAccountDraftHandoff(draftStorage)?.id === previousLegacy.id
         ? await readLegacyAccountDraft(previousLegacy.id, active).catch(
             () => undefined,
           )
@@ -3505,7 +3513,9 @@ export function createAccountWorkbenchBrowser(
       !catalogSelection.threadId &&
       previousHandoff?.employeeInstanceId === selection.employeeInstanceId &&
       previousHandoff.employeeVersionId === employeeVersionId &&
-      readAccountDraftHandoffs().some(({ id }) => id === previousHandoff.id)
+      readAccountDraftHandoffs(draftStorage).some(
+        ({ id }) => id === previousHandoff.id,
+      )
         ? previousHandoff.threadId
         : undefined;
     const preferred =
@@ -5143,10 +5153,11 @@ export function createAccountWorkbenchBrowser(
     hasDraftHandoff(scope) {
       return (
         handoffAllowed &&
-        (readAccountDraftHandoffs().some((pointer) =>
+        (readAccountDraftHandoffs(draftStorage).some((pointer) =>
           belongsToDraft(pointer, scope),
         ) ||
-          (readLegacyAccountDraftHandoff()?.id === previousLegacy?.id &&
+          (readLegacyAccountDraftHandoff(draftStorage)?.id ===
+            previousLegacy?.id &&
             previousLegacy?.employeeInstanceId === scope.employeeInstanceId))
       );
     },
@@ -5165,15 +5176,15 @@ export function createAccountWorkbenchBrowser(
           .id !== scope.employeeVersionId
       )
         return;
-      const matching = readAccountDraftHandoffs().filter((pointer) =>
-        belongsToDraft(pointer, scope),
+      const matching = readAccountDraftHandoffs(draftStorage).filter(
+        (pointer) => belongsToDraft(pointer, scope),
       );
       const saved =
         matching.findLast((pointer) => !pointer.deferred) ?? matching.at(-1);
       if (saved?.deferred && !allow) return;
       const legacyPointer =
         previousLegacy?.employeeInstanceId === scope.employeeInstanceId &&
-        readLegacyAccountDraftHandoff()?.id === previousLegacy.id
+        readLegacyAccountDraftHandoff(draftStorage)?.id === previousLegacy.id
           ? previousLegacy
           : undefined;
       const id = saved?.id ?? legacyPointer?.id;
@@ -5205,6 +5216,7 @@ export function createAccountWorkbenchBrowser(
             consume,
             (payload) => canRestore() && (!allow || allow(payload)),
             saved.deferred,
+            draftStorage,
           );
         if (!legacyPointer) return;
         const legacy = await readLegacyAccountDraft(legacyPointer.id, lifetime);
@@ -5229,6 +5241,7 @@ export function createAccountWorkbenchBrowser(
                     files: payload.files,
                     legacy: { ...payload, handoffId: legacyPointer.id },
                   })),
+              draftStorage,
             )
           : legacy;
         if (!consumed) return;

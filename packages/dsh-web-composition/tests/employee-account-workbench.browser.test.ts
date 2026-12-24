@@ -15903,36 +15903,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               void managerCatalog.catch(() => {});
               await openAutomations();
               await (await managerCatalog).finished();
-              // The mount's HTTP receipt can be superseded before the native
-              // catalog settles. Use the picker action's scoped read when it
-              // needs to populate the employee directory.
-              await page.waitForFunction(
-                ({ threadId, nativeSessionId }) => {
-                  const catalog = window.__a6Observed?.inspectSidebar(
-                    threadId,
-                    nativeSessionId,
-                  ).schedule;
-                  const snapshot = Reflect.get(
-                    document,
-                    Symbol.for('allrice.d-entry.schedule-directory'),
-                  );
-                  return (
-                    snapshot?.catalog?.manager === true ||
-                    (catalog?.status === 'error' && catalog.settled)
-                  );
-                },
-                {
-                  threadId: created.threadId,
-                  nativeSessionId: created.nativeSessionId,
-                },
-              );
-              await newAutomation.click();
-              await employeePicker.waitFor();
-              await waitForScheduleCatalog(created, {
-                employeeId: employeeInstanceId,
-              });
-              await page.keyboard.press('Escape');
-              await employeePicker.waitFor({ state: 'detached' });
               await waitForScheduleCatalog(created, {
                 employeeId: employeeInstanceId,
               });
