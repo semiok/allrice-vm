@@ -11,7 +11,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, expect, it } from 'vitest';
-import { retainedReadonlyMounts } from './readonly-artifact.ts';
+import {
+  ACCOUNT_WORK_DISK_NAME,
+  rebindRestoredReadonlyReference,
+  retainedReadonlyMounts,
+} from './readonly-artifact.ts';
 import { resignSystemDiskPending } from './resign-system-disk.ts';
 import {
   createPersonVmResignSwitchover,
@@ -34,7 +38,11 @@ const newImage =
   'sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
 const ref = (image: string) => 'docker.io/library/node@' + image;
 
-async function setup(rotateBase = false, anotherOperation?: string) {
+async function setup(
+  rotateBase = false,
+  anotherOperation?: string,
+  transition?: 'industry-enable' | 'restore-rebind',
+) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'resign-unit-')));
   roots.push(root);
   const scope = {
@@ -61,9 +69,9 @@ async function setup(rotateBase = false, anotherOperation?: string) {
   }
   function reference(label: string) {
     const artifactSha256 = digest(label);
-    const imageDigest = label === 'old' ? oldImage : newImage;
+    const imageDigest = label === 'old' || transition ? oldImage : newImage;
     return {
-      version: 2,
+      version: transition ? 3 : 2,
       vmId: scope.vmId,
       personId: scope.personId,
       artifactSha256,
@@ -74,13 +82,13 @@ async function setup(rotateBase = false, anotherOperation?: string) {
       hostDirectory: join(root, artifactSha256, 'public'),
       descriptorPath: join(root, artifactSha256, 'descriptor.json'),
       guestDirectory: '/opt/allrice/dsh/' + artifactSha256,
-      ...(rotateBase && {
+      ...((rotateBase || transition) && {
         organizationId: scope.organizationId,
         launch: {
           imageRef: ref(imageDigest),
           imageDigest,
           platform: 'linux/arm64',
-          memoryMiB: 512,
+          memoryMiB: transition ? 2048 : 512,
           mountProbe: {
             hostPath: join(root, 'probe.ext4'),
             sha256: digest('probe'),
@@ -92,7 +100,92 @@ async function setup(rotateBase = false, anotherOperation?: string) {
     };
   }
   const old = reference('old');
-  const next = reference('new');
+  const workPath = join(root, ACCOUNT_WORK_DISK_NAME);
+  const bytes = Buffer.from('retained account data');
+  if (transition) await writeFile(workPath, bytes, { mode: 0o600 });
+  const controlsDigest = digest('controls');
+  const originalLayout = {
+    diskRoot: join(root, 'old-disks'),
+    dshDirectory: old.hostDirectory,
+    descriptorPath: old.descriptorPath,
+    controlsHost: join(root, 'old-controls', controlsDigest),
+    artifactRoot: join(root, 'old-artifacts'),
+    industryRoot: join(root, 'old-media'),
+  };
+  const restoredLayout = {
+    diskRoot: join(root, 'new-disks'),
+    dshDirectory: join(root, 'new', old.artifactSha256, 'public'),
+    descriptorPath: join(root, 'new', old.artifactSha256, 'descriptor.json'),
+    controlsHost: join(root, 'new/controls', controlsDigest),
+    artifactRoot: join(root, 'new/artifacts'),
+    industryRoot: join(root, 'new/media'),
+  };
+  if (transition === 'restore-rebind') {
+    Object.assign(old, { commandMemorySha256: controlsDigest });
+    old.launch!.workDisk = {
+      hostPath: join(
+        originalLayout.diskRoot,
+        'mounts',
+        scope.vmId,
+        ACCOUNT_WORK_DISK_NAME,
+      ),
+      inode: '30',
+    };
+    old.launch!.mountProbe.hostPath = join(
+      originalLayout.artifactRoot,
+      '.mount-probe',
+      old.launch!.mountProbe.sha256,
+      'volume.ext4',
+    );
+  }
+  const volume = {
+    artifactId: 'science',
+    digest: digest('data'),
+    hostPath: join(root, 'industry/volume.ext4'),
+    guestMount: '/opt/science/data',
+    kind: 'disk',
+    format: 'raw',
+    fsType: 'ext4',
+    mode: 'ro',
+    role: 'data',
+  } as const;
+  const originalWork = {
+    ...old.launch?.workDisk,
+    accountImage: { volumeUuid: randomUUID(), inode: '99' },
+  };
+  const next =
+    transition === 'industry-enable'
+      ? {
+          ...old,
+          version: 4,
+          launch: {
+            ...old.launch!,
+            memoryMiB: 4096,
+            readOnlyVolumes: [volume],
+          },
+        }
+      : transition === 'restore-rebind'
+        ? rebindRestoredReadonlyReference(
+            { ...old, launch: { ...old.launch, workDisk: originalWork } },
+            {
+              original:
+                originalWork as import('./readonly-artifact.ts').SavedWorkDisk,
+              restored: {
+                hostPath: join(
+                  restoredLayout.diskRoot,
+                  'mounts',
+                  scope.vmId,
+                  ACCOUNT_WORK_DISK_NAME,
+                ),
+                inode: '30',
+                accountImage: { volumeUuid: randomUUID(), inode: '456' },
+              },
+              layouts: { original: originalLayout, restored: restoredLayout },
+            },
+          )
+        : reference('new');
+  if (transition === 'restore-rebind')
+    Object.assign(old.launch!, { workDisk: originalWork });
   const raw = Buffer.from(JSON.stringify(old, null, 2) + '\n');
   await writeFile(path, raw, { mode: 0o600 });
   const endpointManifest = {
@@ -121,10 +214,13 @@ async function setup(rotateBase = false, anotherOperation?: string) {
   };
   const config = JSON.stringify({
     name: nativeName,
-    ...(rotateBase && {
+    ...((rotateBase || transition) && {
       image: imageSpec,
       manifest_digest: oldImage,
-      resources: { memory_mib: 512, max_memory_mib: 512 },
+      resources: {
+        memory_mib: old.launch!.memoryMiB,
+        max_memory_mib: old.launch!.memoryMiB,
+      },
       env: [
         { key: 'NODE_VERSION', value: '22.23.2' },
         { key: 'OTHER', value: 'same' },
@@ -152,14 +248,14 @@ async function setup(rotateBase = false, anotherOperation?: string) {
         ],
       },
     },
-    mounts: retainedReadonlyMounts(old),
+    mounts: retainedReadonlyMounts(old, originalLayout.controlsHost),
     untouched: { ports: [8888], image: 'retained' },
   });
   const overrides = JSON.stringify({
     config_digest: [...createHash('sha256').update(config).digest()],
     caller_config_overrides: {
       spec: {
-        mounts: retainedReadonlyMounts(old),
+        mounts: retainedReadonlyMounts(old, originalLayout.controlsHost),
         labels: { owned: 'true' },
         ...(rotateBase && { image: imageSpec, env: [true, []] }),
       },
@@ -215,6 +311,7 @@ async function setup(rotateBase = false, anotherOperation?: string) {
     tier: 'warm',
     phase: 'stopped',
     operationId,
+    transition,
     signal: new AbortController().signal,
     async assertStopped() {
       if (!stopped) throw Error('writer open');
@@ -223,17 +320,22 @@ async function setup(rotateBase = false, anotherOperation?: string) {
       return nativeName;
     },
     async readStorage() {
-      return { storageDigest, workDigest };
+      return {
+        storageDigest,
+        workDigest: transition ? digest(await readFile(workPath)) : workDigest,
+      };
     },
     ...(rotateBase && { readSystemDisk: async () => systemPath }),
     original: {
-      controlsHost: '',
+      controlsHost:
+        transition === 'restore-rebind' ? originalLayout.controlsHost : '',
       async verify(value) {
         expect(value).toEqual(old);
       },
     },
     candidate: {
-      controlsHost: '',
+      controlsHost:
+        transition === 'restore-rebind' ? restoredLayout.controlsHost : '',
       ...(rotateBase && {
         rollbackJournalContract: 1,
         systemDisk: {
@@ -259,6 +361,9 @@ async function setup(rotateBase = false, anotherOperation?: string) {
   return {
     runner,
     request,
+    original: old,
+    workPath,
+    bytes,
     path,
     systemPath,
     backing,
@@ -733,4 +838,63 @@ it('rejects a non-UUID operation before reaching the mount adapter', async () =>
     f.runner.inspectOriginal({ ...f.request, operationId: '../other' }),
   ).rejects.toThrow('vm_resign_operation_id');
   expect(f.writableMounts()).toBe(0);
+});
+
+it('rewrites a stopped Microsandbox SQLite catalog and seal across both industry directions', async () => {
+  const reverseOperation = randomUUID();
+  const x = await setup(false, reverseOperation, 'industry-enable');
+  const source = x.readCatalog();
+  await expect(x.runner.apply(x.request)).resolves.toMatchObject({
+    status: 'applied',
+  });
+  const enabled = await readFile(x.path);
+  expect(JSON.parse(enabled.toString())).toEqual(x.next);
+  const nextCatalog = x.readCatalog();
+  const config = JSON.parse(String(nextCatalog?.config));
+  expect(config.resources).toMatchObject({
+    memory_mib: 4096,
+    max_memory_mib: 4096,
+  });
+  expect(config.mounts).toEqual(retainedReadonlyMounts(x.next));
+  const caller = JSON.parse(String(nextCatalog?.overrides));
+  expect(caller.caller_config_overrides.spec.mounts).toEqual(config.mounts);
+  expect(caller.config_digest).toEqual([
+    ...createHash('sha256').update(String(nextCatalog?.config)).digest(),
+  ]);
+  expect(await readFile(x.workPath)).toEqual(x.bytes);
+
+  await expect(
+    x.runner.apply({
+      ...x.request,
+      operationId: reverseOperation,
+      transition: 'industry-disable',
+      originalDigest: 'sha256:' + digest(enabled),
+      original: x.request.candidate!,
+      candidate: { ...x.request.original, prepare: async () => x.original },
+    }),
+  ).resolves.toMatchObject({ status: 'applied' });
+  expect(JSON.parse(await readFile(x.path, 'utf8'))).toEqual(x.original);
+  expect(x.readCatalog()).toEqual(source);
+  expect(await readFile(x.workPath)).toEqual(x.bytes);
+});
+
+it('replays a restore after the relocated catalog published and the original seal survived', async () => {
+  const x = await setup(false, undefined, 'restore-rebind');
+  await expect(x.runner.apply(x.request)).resolves.toMatchObject({
+    status: 'applied',
+  });
+  const finished = x.readCatalog();
+  const mounts = JSON.parse(String(finished?.config)).mounts;
+  const hosts = mounts.map(({ host }: { host: string }) => host);
+  expect(
+    hosts.filter((path: string) => /\/new(\/|-disks)/.test(path)),
+  ).toHaveLength(4);
+  expect(hosts.every((path: string) => !/\/old-/.test(path))).toBe(true);
+  await writeFile(x.path, x.raw);
+  await expect(x.runner.apply(x.request)).resolves.toMatchObject({
+    status: 'applied',
+  });
+  expect(x.readCatalog()).toEqual(finished);
+  expect(JSON.parse(await readFile(x.path, 'utf8'))).toEqual(x.next);
+  expect(await readFile(x.workPath)).toEqual(x.bytes);
 });

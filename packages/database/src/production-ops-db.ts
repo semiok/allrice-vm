@@ -11,7 +11,10 @@ import {
   readNativeJournalContractHighWater,
 } from './native-journal-contract-store.ts';
 import { ReleaseBundleManifestSchema } from './release-bundle.ts';
-import { createPostgresPersonVmScheduledWakeStore } from './capabilities/person-vm-scheduled-wake.ts';
+import {
+  createPostgresPersonVmScheduledWakeStore,
+  PERSON_VM_RELEASE_WAKE_RESERVE_MS,
+} from './capabilities/person-vm-scheduled-wake.ts';
 
 type DB = ReturnType<typeof getDatabase>;
 type Sql = DB | TransactionSql;
@@ -82,7 +85,13 @@ async function run(command: string, args: string[]) {
         wake: await createPostgresPersonVmScheduledWakeStore(db).readUpgradeHandoff(AbortSignal.timeout(5_000)),
       };
     case 'wake':
-      return createPostgresPersonVmScheduledWakeStore(db).readUpgradeHandoff(AbortSignal.timeout(5_000));
+    case 'wake-window':
+      return createPostgresPersonVmScheduledWakeStore(db).readUpgradeHandoff(
+        AbortSignal.timeout(5_000),
+        command === 'wake-window'
+          ? PERSON_VM_RELEASE_WAKE_RESERVE_MS
+          : undefined,
+      );
     default:
       throw Error('OPS_DATABASE_ACTION_UNKNOWN');
   }

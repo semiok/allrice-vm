@@ -1,3 +1,5 @@
+import type { PersonVmBinding } from './contract.ts';
+import { assertStoppedResignWebEndpoints } from './web-endpoints.ts';
 import { createHash } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -313,4 +315,44 @@ export async function withResignCatalog<T>(
   } finally {
     db.close();
   }
+}
+
+/** Check the backed-up catalog against the source mount table and compute its
+ * exact target layout before any inventory is published. */
+export async function assertRestorableCatalog(input: {
+  mount: string;
+  name: string;
+  scope: Pick<PersonVmBinding, 'vmId' | 'personId' | 'organizationId'>;
+  original: unknown;
+  replacement: unknown;
+  sourceControls: string;
+  targetControls: string;
+}) {
+  const {
+    mount,
+    name,
+    scope,
+    original,
+    replacement,
+    sourceControls,
+    targetControls,
+  } = input;
+  const record = await withResignCatalog(mount, name, false, (catalog) =>
+    catalog.read(),
+  );
+  const candidate = replaceResignMounts(
+    record,
+    original,
+    replacement,
+    sourceControls,
+    targetControls,
+    false,
+    'restore-rebind',
+  );
+  await assertStoppedResignWebEndpoints(
+    join(mount, 'microsandbox'),
+    scope,
+    name,
+    JSON.parse(candidate.config),
+  );
 }

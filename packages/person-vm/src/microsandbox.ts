@@ -618,6 +618,7 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
     signal: AbortSignal,
     egress?: PersonVmEgressReceipt,
     onDispatch?: () => void,
+    authorize?: PersonVmIdleStopDispatch,
   ): Promise<NativeStartFence | void>;
   stop(
     binding: PersonVmBinding,
@@ -881,17 +882,22 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     if (!paths) throw new PersonVmError('PROVIDER_FAILED');
     return this.runWithPaths(paths, args, signal, readNonzeroExit);
   }
-  private dispatchStart(
+  private async dispatchStart(
     binding: PersonVmBinding,
     args: string[],
     signal: AbortSignal,
     onDispatch?: () => void,
+    authorize?: PersonVmIdleStopDispatch,
   ) {
     const paths = this.homes.get(binding.vmId);
     if (!paths) throw new PersonVmError('PROVIDER_FAILED');
-    signal.throwIfAborted();
-    onDispatch?.();
-    return this.runWithPaths(paths, args, signal);
+    const launch = async (active: AbortSignal) => {
+      active.throwIfAborted();
+      onDispatch?.();
+      await this.runWithPaths(paths, args, active);
+    };
+    if (authorize) await authorize(signal, launch);
+    else await launch(signal);
   }
   private runWithPaths(
     paths: NativePaths,
@@ -2218,6 +2224,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     web?: PersonVmWebEndpointReceipt,
     onDispatch?: () => void,
+    authorize?: PersonVmIdleStopDispatch,
   ): Promise<NativeStartFence | void> {
     const timing = this.options.onStartupTiming;
     const policy = this.options.restartMemory;
@@ -2255,6 +2262,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
               ['start', this.name(binding)],
               active,
               onDispatch,
+              authorize,
             ),
           ),
         (durationMs) => ({ phase: 'msbStart', durationMs }),
@@ -2361,7 +2369,13 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     await measurePersonVmStartupTiming(
       () =>
         this.withWorkDisk(binding, stopped.artifact, active, (custody) =>
-          this.dispatchStart(binding, ['start', name], custody, onDispatch),
+          this.dispatchStart(
+            binding,
+            ['start', name],
+            custody,
+            onDispatch,
+            authorize,
+          ),
         ),
       (durationMs) => ({ phase: 'msbStart', durationMs }),
       timing,
@@ -2482,18 +2496,32 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     egress?: PersonVmEgressReceipt,
     onDispatch?: () => void,
+    authorize?: PersonVmIdleStopDispatch,
   ) {
     if (receipt.upgrade === 'pending') {
       if (!egress) throw new PersonVmError('EGRESS_UNAVAILABLE');
-      return this.restoreWebUpgrade(receipt, egress, signal, onDispatch);
+      return this.restoreWebUpgrade(
+        receipt,
+        egress,
+        signal,
+        onDispatch,
+        authorize,
+      );
     }
-    return this.startNative(receipt.binding, signal, receipt, onDispatch);
+    return this.startNative(
+      receipt.binding,
+      signal,
+      receipt,
+      onDispatch,
+      authorize,
+    );
   }
   private async restoreWebUpgrade(
     web: PersonVmWebEndpointReceipt,
     egress: PersonVmEgressReceipt,
     signal: AbortSignal,
     onDispatch?: () => void,
+    authorize?: PersonVmIdleStopDispatch,
   ) {
     const timing = this.options.onStartupTiming;
     const { binding } = web;
@@ -2607,6 +2635,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
               ],
               custody,
               onDispatch,
+              authorize,
             ),
           ),
         (durationMs) => ({ phase: 'msbStart', durationMs }),
@@ -2641,7 +2670,13 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         ),
       );
       assertWebEndpointInspection(inspection, target, web, false);
-      capacity = await this.startNative(binding, signal, web, onDispatch);
+      capacity = await this.startNative(
+        binding,
+        signal,
+        web,
+        onDispatch,
+        authorize,
+      );
     } else throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
     await capacity?.assertCurrent();
     (capacity?.signal ?? signal).throwIfAborted();

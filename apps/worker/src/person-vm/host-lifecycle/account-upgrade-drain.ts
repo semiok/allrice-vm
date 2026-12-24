@@ -28,6 +28,7 @@ import {
   type PersonVmService,
   type PersonVmStore,
 } from '@allrice/person-vm';
+import { readNativeScheduleObservations } from '../../native-schedule-observation.js';
 import type { StageAAccountControlPort } from '../../native-web/account-runtime.js';
 import type { BusinessTransaction } from '../production-dentry-business.js';
 import type { AccountCrashStopAuthority } from './account-crash-recovery.js';
@@ -220,9 +221,15 @@ export function sampleActiveAccountUpgrade(
   native: Pick<StageAAccountControlPort, 'readIdleSample'>,
   host: DEntryAccountHostKey,
   signal: AbortSignal,
+  scheduledHandoff?: true,
 ) {
   return sampleAccountUpgrade(signal, async () => {
-    const sample = await native.readIdleSample?.(host, signal);
+    const sample = await native.readIdleSample?.(
+      host,
+      signal,
+      undefined,
+      scheduledHandoff,
+    );
     if (sample?.busy)
       throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
     if (!sample?.quiet) throw unknown();
@@ -239,15 +246,109 @@ export function createAccountUpgradeActivity(input: {
     'readIdleSample' | 'idleSampleCurrent'
   >;
   predecessor?: Pick<MicrosandboxPersonVm, 'inspectAccountGuestJob'>;
-}): NonNullable<
-  ConstructorParameters<typeof PersonVmService>[0]['upgradeActivity']
-> {
+  scheduledHandoff?: true;
+}) {
   function assertCurrent(host: DEntryAccountHostKey, revision: number) {
     if (!input.native.idleSampleCurrent?.(host, revision)) throw unknown();
   }
 
   const predecessor = input.predecessor;
+  async function observe(binding: PersonVmBinding, signal: AbortSignal) {
+    return sampleAccountUpgrade(signal, async () => {
+      const [physical, record] = await joinAccountUpgradeReads([
+        input.vmStore.read(binding.personId),
+        input.accountStore.read(binding.personId),
+      ] as const);
+      signal.throwIfAborted();
+      const readNative = input.native.readIdleSample;
+      if (
+        !readNative ||
+        !physical?.instanceId ||
+        !physical.leaseOwner ||
+        physical.phase !== 'running' ||
+        !physical.nativeCreated ||
+        !physical.diskRetained ||
+        !sameDEntryAccountVm(binding, {
+          ...physical,
+          instanceId: physical.instanceId,
+        }) ||
+        record?.phase !== 'running' ||
+        !record.jobId ||
+        !sameDEntryAccountVm(binding, record.key)
+      )
+        throw unknown();
+      const { key: host } = record;
+
+        const owner = physical.leaseOwner;
+        assertQueueCanDrain(
+          await readAccountDrainBlockers(host, signal, {
+            owner,
+          }),
+        );
+
+      // The native control reads the exact job's sessions, PTYs, team work and
+      // schedule catalog using its read-only physical-lease authority.
+      const census = await readNative(
+        host,
+        signal,
+        { owner },
+        input.scheduledHandoff,
+      );
+      const first = await observations(census.catalog, signal);
+      if (census.busy)
+        throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
+      if (!census.quiet) throw unknown();
+      // An occurrence may leave the catalog after entering a Session's
+      // inbox. Require two matching catalogs and a quiet Session census.
+      const sample = await readNative(
+        host,
+        signal,
+        { owner },
+        input.scheduledHandoff,
+      );
+      const catalog = await observations(sample.catalog, signal);
+      signal.throwIfAborted();
+      if (sample.busy)
+        throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
+      if (
+        !sample.quiet ||
+        sample.revision !== census.revision ||
+        first?.fingerprint !== catalog?.fingerprint ||
+        (input.scheduledHandoff && !catalog)
+      )
+        throw unknown();
+      assertCurrent(host, sample.revision);
+      rememberAccountUpgradeLease(binding, owner);
+      const at = new Date().toISOString();
+      return {
+        host,
+        catalog: sample.catalog,
+        activity: {
+          binding,
+          state: 'known' as const,
+          observedAt: at,
+          activeTurns: 0,
+          activeJobs: 0,
+          activeSubtasks: 0,
+          pendingApprovals: 0,
+        },
+        coverage: {
+          state: 'sampled' as const,
+          cursor: {
+            sourceId: host.generation,
+            revision: String(sample.revision),
+          },
+          from: at,
+          through: at,
+          idleSince: at,
+        },
+        activeScheduleDeliveries: 0,
+        scheduleFingerprints: catalog ? [catalog.fingerprint] : [],
+      };
+    });
+  }
   return {
+    observe,
     ...(predecessor && {
       async observeJoinedPredecessor(scope, mount, owner) {
         const { binding, signal } = scope;
@@ -292,82 +393,6 @@ export function createAccountUpgradeActivity(input: {
         });
       },
     }),
-    observe(binding, signal) {
-      return sampleAccountUpgrade(signal, async () => {
-        const [physical, record] = await joinAccountUpgradeReads([
-          input.vmStore.read(binding.personId),
-          input.accountStore.read(binding.personId),
-        ] as const);
-        signal.throwIfAborted();
-        const readNative = input.native.readIdleSample;
-        if (
-          !readNative ||
-          !physical?.instanceId ||
-          !physical.leaseOwner ||
-          physical.phase !== 'running' ||
-          !physical.nativeCreated ||
-          !physical.diskRetained ||
-          !sameDEntryAccountVm(binding, {
-            ...physical,
-            instanceId: physical.instanceId,
-          }) ||
-          record?.phase !== 'running' ||
-          !record.jobId ||
-          !sameDEntryAccountVm(binding, record.key)
-        )
-          throw unknown();
-        const { key: host } = record;
-
-        const owner = physical.leaseOwner;
-        assertQueueCanDrain(
-          await readAccountDrainBlockers(host, signal, {
-            owner,
-          }),
-        );
-
-        // The native control reads the exact job's sessions, PTYs, team work and
-        // schedule catalog using its read-only physical-lease authority.
-        const census = await readNative(host, signal, { owner });
-        if (census.busy)
-          throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
-        if (!census.quiet) throw unknown();
-        // Native reads activity before the catalog. A once schedule may leave
-        // that catalog inactive just after delivering into a native session.
-        // Read activity again after proving the catalog has no enabled entry.
-        const sample = await readNative(host, signal, { owner });
-        signal.throwIfAborted();
-        if (sample.busy)
-          throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
-        if (!sample.quiet || sample.revision !== census.revision)
-          throw unknown();
-        assertCurrent(host, sample.revision);
-        rememberAccountUpgradeLease(binding, owner);
-        const at = new Date().toISOString();
-        return {
-          activity: {
-            binding,
-            state: 'known',
-            observedAt: at,
-            activeTurns: 0,
-            activeJobs: 0,
-            activeSubtasks: 0,
-            pendingApprovals: 0,
-          },
-          coverage: {
-            state: 'sampled',
-            cursor: {
-              sourceId: host.generation,
-              revision: String(sample.revision),
-            },
-            from: at,
-            through: at,
-            idleSince: at,
-          },
-          activeScheduleDeliveries: 0,
-          scheduleFingerprints: [],
-        };
-      });
-    },
     assertSampleCurrent(binding, cursor, signal) {
       signal.throwIfAborted();
       assertCurrent(
@@ -375,7 +400,21 @@ export function createAccountUpgradeActivity(input: {
         Number(cursor.revision),
       );
     },
-  };
+  } satisfies NonNullable<
+    ConstructorParameters<typeof PersonVmService>[0]['upgradeActivity']
+  >;
+}
+
+function observations(
+  catalog: Awaited<
+    ReturnType<NonNullable<StageAAccountControlPort['readIdleSample']>>
+  >['catalog'],
+  signal: AbortSignal,
+) {
+  return (
+    catalog &&
+    readNativeScheduleObservations({ catalog: async () => catalog }, signal)
+  );
 }
 
 function withAccountUpgradeCutover(
@@ -421,6 +460,10 @@ export function withAccountUpgradeAuthority(
   );
 }
 
+type PrepareUpgradeWake = Parameters<
+  PersonVmService['stopRunningForUpgrade']
+>[4];
+
 export function stopAccountForUpgrade(input: {
   vm: Pick<PersonVmService, 'stopRunningForUpgrade'>;
   binding: PersonVmBinding;
@@ -436,6 +479,7 @@ export function stopAccountForUpgrade(input: {
     tx?: BusinessTransaction,
   ): Promise<void>;
   assertNoCommittedWake(signal: AbortSignal): Promise<void>;
+  prepareWake?: PrepareUpgradeWake;
   predecessor?: { generation: string };
   admission?: Pick<PersonVmAdmissionHost, 'recoverFencedPredecessorPermits'>;
   recoverDetachedVm?(
@@ -445,6 +489,7 @@ export function stopAccountForUpgrade(input: {
   ): Promise<boolean>;
 }) {
   const requestId = randomUUID();
+  let wake: ReturnType<PrepareUpgradeWake> | undefined;
   const { recoverDetachedVm, admission, predecessor } = input;
   const verify: PredecessorPermitRecovery['verify'] = (
     tx,
@@ -503,9 +548,11 @@ export function stopAccountForUpgrade(input: {
         authorize,
         async (request, signal) => {
           await request.assertStopCurrent(signal);
+          if (input.prepareWake && !predecessor) {
+            wake ??= input.prepareWake(request, signal);
+            return { ...(await wake), beforeStop: closeBrowsers };
+          }
           return {
-            // The final Account Host sample must prove there are no enabled
-            // schedules. A committed legacy wake still belongs to its owner.
             nextWakeAt: null,
             scheduleFingerprints: [],
             beforeStop: closeBrowsers,

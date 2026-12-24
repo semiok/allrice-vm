@@ -6,12 +6,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import uuid
 
 sys.dont_write_bytecode = True
 
-from ops_backup import backup, components, pg_environment, publish_retired_backup, read_restore_target, restore_copy, restore_target
+from ops_backup import (
+    authorize_restore, backup, components, database_admin_environment, database_keys, pg_environment,
+    publish_retired_backup, read_restore_target, restore_copy, restore_target,
+)
 from ops_host import Host, OpsError, SERVICE_ROLES, require
 from ops_state import Installation, atomic_json, load, operator_file, sealed_path, sync_directory
 
@@ -29,14 +33,7 @@ def db_command(install, release, env, action, *args):
 
 
 def create_database(install, env):
-    target = pg_environment(env['DATABASE_URL'])
-    admin_path = operator_file(sealed_path(install.site['databaseAdminUrlFile']), secret=True)
-    admin_url = admin_path.read_text().strip()
-    # Administration can use another role, but must connect to the exact same
-    # PostgreSQL instance as the installation's application role.
-    admin = pg_environment(admin_url, maintenance=True)
-    require((target['PGHOST'], target['PGPORT']) == (admin['PGHOST'], admin['PGPORT']),
-            'OPS_DATABASE_ADMIN_TARGET_CHANGED')
+    target, admin = database_admin_environment(install, env)
     install.run(['createdb', '--maintenance-db', 'postgres', '--owner',
                  target['PGUSER'], '--', target['PGDATABASE']],
                 env={**admin, 'PGDATABASE': 'postgres'})
@@ -61,7 +58,7 @@ def assert_same_storage(install, active, active_env, candidate, candidate_env):
             'OPS_PERSISTENT_DATABASE_TARGET_CHANGED')
 
 
-def start(install, host, release, env, previous, expected_wake=None):
+def start(install, host, release, env, previous, expected_wake=None, *, release_window=False):
     digest = release['manifestDigest']
     host.verify_runtime_gone()
     host.verify_storage_offline(release)
@@ -69,14 +66,15 @@ def start(install, host, release, env, previous, expected_wake=None):
     install.point_at(digest, previous)
     for role in SERVICE_ROLES:
         host.start(role)
-        _, identity = host.await_healthy(role, env, release)
+        _, identity = host.await_healthy(role, env, release,
+            wake_ready=bool(role == 'worker' and expected_wake and expected_wake['count']))
         if role == 'worker':
             require(identity['personVmRecovery'] in ('host-ready', 'wake-ready') and
                     (not expected_wake or not expected_wake['count'] or
                      identity['personVmRecovery'] == 'wake-ready'),
                     'OPS_SUCCESSOR_SCHEDULER_UNCONFIRMED')
     if expected_wake is not None:
-        received = db_command(install, release, env, 'wake')
+        received = db_command(install, release, env, 'wake-window' if release_window else 'wake')
         require(received == expected_wake, 'OPS_SCHEDULE_HANDOFF_CHANGED')
     install.gate('open', release)
 
@@ -246,6 +244,105 @@ def doctor(install):
     ) else 4
 
 
+def resume_restored_services(install, host, candidate, env, wake):
+    digest = candidate['manifestDigest']
+    active = install.active()
+    if active is None:
+        host.verify_runtime_gone()
+        host.verify_storage_offline(candidate)
+        install.gate('closed', candidate)
+        install.point_at(digest)
+    else:
+        require(active == {'current': digest, 'previous': None}, 'OPS_RESTORE_RELEASE_CHANGED')
+    gate = load(operator_file(install.admission))
+    require(gate['sourceSha'] == candidate['manifest']['sourceSha']
+            and gate['manifestDigest'] == digest and gate['state'] in ('open', 'closed'),
+            'OPS_RESTORE_ADMISSION_CHANGED')
+    for role in SERVICE_ROLES:
+        if host.proof(role) is None:
+            host.start(role)
+        _, identity = host.await_healthy(role, env, candidate, wake_ready=bool(
+            role == 'worker' and gate['state'] == 'closed' and wake['count']))
+        if role == 'worker' and gate['state'] == 'closed':
+            require(identity['personVmRecovery'] in ('host-ready', 'wake-ready') and
+                    (not wake['count'] or identity['personVmRecovery'] == 'wake-ready'),
+                    'OPS_SUCCESSOR_SCHEDULER_UNCONFIRMED')
+    if gate['state'] == 'closed':
+        require(db_command(install, candidate, env, 'wake') == wake,
+                'OPS_RESTORE_SCHEDULE_HANDOFF_CHANGED')
+        install.gate('open', candidate)
+
+
+def run_restore(install, host, options, active):
+    pending = load(operator_file(install.transaction_path, secret=True)) if install.transaction_path.exists() else None
+    if pending is None:
+        require(active is None, 'OPS_INSTALLATION_ALREADY_ACTIVE')
+    else:
+        require(pending['action'] == 'restore' and pending['phase'] in
+                ('prepared', 'restored-offline', 'starting-restore'), 'OPS_UNFINISHED_OPERATION')
+        require(active is None or pending['phase'] == 'starting-restore', 'OPS_RESTORE_WRITER_LIVE')
+    candidate, env = install.stage(options.bundle, options.host_config)
+    authority = authorize_restore(install, options.source, options.disaster_authorization, candidate)
+    source = authority['receipt']
+    result = {
+        'operationId': pending['operationId'] if pending else str(uuid.uuid4()),
+        'action': 'restore',
+        'candidate': candidate['manifestDigest'],
+        'installationId': candidate['installation']['installationId'],
+        'backupOperationId': source['operationId'],
+        'databaseKeysDigest': hashlib.sha256(json.dumps(database_keys(env), sort_keys=True).encode()).hexdigest(),
+        'handoff': authority,
+        'dataRoots': {name: str(path) for name, path in components(install, env, candidate).items()},
+        'database': {key: value for key, value in pg_environment(env['DATABASE_URL']).items()
+                     if key != 'PGPASSWORD'},
+    }
+    if pending:
+        require(result == {key: value for key, value in pending.items() if key != 'phase'},
+                'OPS_RESTORE_RETRY_INPUT_CHANGED')
+    else:
+        atomic_json(install.transaction_path, {**result, 'phase': 'prepared'})
+    phase = pending['phase'] if pending else 'prepared'
+    journal = install.state / ('restore-' + result['operationId'])
+    journal.mkdir(mode=0o750, exist_ok=True)
+    info = journal.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+            and not info.st_mode & 0o027, 'OPS_RESTORE_JOURNAL_INVALID')
+    os.chown(journal, -1, install.site['runtimeGid'])
+    journal.chmod(0o750)
+    sync_directory(install.state)
+    bundle = install.release_dir(candidate['manifestDigest'])
+    if phase == 'prepared':
+        host.preflight(bundle, candidate, env)
+        host.install_units(install.root)
+        host.verify_runtime_gone()
+        restore_copy(install, options.source, env, candidate, authority, result['operationId'], journal)
+        atomic_json(install.transaction_path, {**result, 'phase': 'restored-offline'})
+    if phase != 'starting-restore':
+        host.verify_runtime_gone()
+        rebind = journal / 'rebind'
+        rebind.mkdir(mode=0o700, exist_ok=True)
+        custody = rebind.lstat()
+        require(stat.S_ISDIR(custody.st_mode) and custody.st_uid in (os.geteuid(), install.site['workerUid'])
+                and not custody.st_mode & 0o077, 'OPS_RESTORE_REBIND_JOURNAL_INVALID')
+        os.chown(rebind, install.site['workerUid'], install.site['runtimeGid'])
+        layout = journal / 'layout.json'
+        atomic_json(layout, authority.get('layout', candidate['layout']), 0o640)
+        os.chown(layout, -1, install.site['runtimeGid'])
+        sync_directory(journal)
+        install.run(['/usr/bin/sudo', '-n', '-u', install.site['workerUser'], '--',
+                     '/usr/bin/python3', bundle / 'scripts/ops/exec-with-environment.py',
+                     bundle / 'native/node/bin/node', bundle / 'apps/worker/dist/person-vm/restore-installation.js',
+                     result['operationId'], rebind, layout], stdin=json.dumps(env).encode(),
+                    capture=False, limit=86400)
+        quiet = db_command(install, candidate, env, 'quiet')
+        require(quiet['wake'] == source['wake'], 'OPS_RESTORE_SCHEDULE_HANDOFF_CHANGED')
+        atomic_json(install.transaction_path, {**result, 'phase': 'starting-restore'})
+    resume_restored_services(install, host, candidate, env, source['wake'])
+    finish(install, result, 'complete')
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
 def run(options):
     install = Installation(options.root, readonly=options.action == 'doctor')
     if options.action == 'doctor':
@@ -271,18 +368,20 @@ def run(options):
             finish(install, {**pending, 'backup': receipt}, 'complete')
         print(json.dumps(receipt, sort_keys=True))
         return 0
+    if options.action == 'restore':
+        return run_restore(install, host, options, active)
     if install.transaction_path.exists():
         require(options.action == 'rollback', 'OPS_UNFINISHED_OPERATION')
         return recover_rollback(install, host, load(install.transaction_path), active,
                                 options.release)
     result = {'operationId': str(uuid.uuid4()), 'action': options.action}
     current = current_env = None
-    if options.action in ('init', 'restore'):
+    if options.action == 'init':
         require(active is None, 'OPS_INSTALLATION_ALREADY_ACTIVE')
     else:
         require(active is not None, 'OPS_INSTALLATION_NOT_ACTIVE')
         current, current_env = install.verify_installed(active['current'])
-    if options.action in ('init', 'deploy', 'restore'):
+    if options.action in ('init', 'deploy'):
         candidate, env = install.stage(options.bundle, options.host_config)
     elif options.action == 'rollback':
         digest = options.release or active['previous']
@@ -307,7 +406,7 @@ def run(options):
             require(target_installation['installationId'] != current['installation']['installationId'],
                     'OPS_RESTORE_TARGET_IS_SOURCE')
 
-    if options.action in ('init', 'restore'):
+    if options.action == 'init':
         host.install_units(install.root)
         host.verify_runtime_gone()
 
@@ -338,22 +437,6 @@ def run(options):
         require(quiet['wake']['count'] == 0, 'OPS_INITIAL_SCHEDULE_NOT_EMPTY')
         db_command(install, candidate, env, 'open-initial', scope)
         start(install, host, candidate, env, None, quiet['wake'])
-    elif options.action == 'restore':
-        receipt = restore_copy(install, options.source, env, candidate,
-                               lambda: create_database(install, env))
-        atomic_json(install.transaction_path, {**result, 'phase': 'restored-offline', 'source': receipt})
-        bundle = install.release_dir(candidate['manifestDigest'])
-        worker_user = install.site['workerUser']
-        install.run(['/usr/bin/sudo', '-n', '-u', worker_user, '--',
-                     '/usr/bin/python3', bundle / 'scripts/ops/exec-with-environment.py',
-                     bundle / 'native/node/bin/node',
-                     bundle / 'apps/worker/dist/person-vm/restore-installation.js',
-                     result['operationId']], stdin=json.dumps(env).encode(),
-                    capture=False, limit=86400)
-        quiet = db_command(install, candidate, env, 'quiet')
-        require(quiet['wake'] == receipt['wake'], 'OPS_RESTORE_SCHEDULE_HANDOFF_CHANGED')
-        start(install, host, candidate, env, None, quiet['wake'])
-        result['backupOperationId'] = receipt['operationId']
     else:
         quiet = physical_drain(install, host, current, current_env, result)
         result['handoff'] = quiet
@@ -376,7 +459,7 @@ def run(options):
                 atomic_json(install.transaction_path, {**result, 'phase': 'before-migration'})
                 prepare_database(install, candidate, env)
             atomic_json(install.transaction_path, {**result, 'phase': 'starting-candidate'})
-            start(install, host, candidate, env, active['current'], quiet['wake'])
+            start(install, host, candidate, env, active['current'], quiet['wake'], release_window=True)
     finish(install, result, 'complete')
     print(json.dumps(result, sort_keys=True))
     return 0
@@ -392,6 +475,7 @@ def parse():
         task.add_argument('--host-config', required=True)
         if action == 'restore':
             task.add_argument('--source', required=True)
+            task.add_argument('--disaster-authorization')
     actions.add_parser('rollback').add_argument('--release')
     backup_action = actions.add_parser('backup')
     backup_action.add_argument('--destination', required=True)

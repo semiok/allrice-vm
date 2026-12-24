@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   createHash,
   createPrivateKey,
@@ -568,6 +569,59 @@ export async function verifyMaterialsScienceMedia(
   return expected;
 }
 
+const restorePath = z
+  .string()
+  .refine(
+    (path) =>
+      isAbsolute(path) &&
+      resolve(path) === path &&
+      path !== '/' &&
+      !path.includes('\0'),
+  );
+export const RestoreHostLayoutSchema = z.strictObject({
+  diskRoot: restorePath,
+  descriptorPath: restorePath,
+  dshDirectory: restorePath,
+  controlsHost: restorePath,
+  artifactRoot: restorePath,
+  industryRoot: restorePath,
+  runtimeDisk: z
+    .strictObject({ diskPath: restorePath, candidatePath: restorePath })
+    .optional(),
+});
+export type RestoreHostLayout = z.infer<typeof RestoreHostLayoutSchema>;
+
+export function restoreHostLayout(
+  raw: Awaited<ReturnType<typeof readInstalledRelease>>['configuration'],
+) {
+  const { disk, native } = raw as {
+    disk: { root: string };
+    native: {
+      readonlyDshDirectory: { descriptorPath: string; hostDirectory: string };
+      readonlyCommandMemoryDirectory: { hostDirectory: string };
+      accountLaunch: { artifactRoot: string; industryArtifactRoot?: string };
+      readonlyDshRuntimeDisk?: { diskPath: string; candidatePath: string };
+    };
+  };
+  const runtime = native.readonlyDshRuntimeDisk;
+  return RestoreHostLayoutSchema.parse({
+    diskRoot: disk.root,
+    descriptorPath: native.readonlyDshDirectory.descriptorPath,
+    dshDirectory: native.readonlyDshDirectory.hostDirectory,
+    controlsHost: native.readonlyCommandMemoryDirectory.hostDirectory,
+    artifactRoot: native.accountLaunch.artifactRoot,
+    industryRoot:
+      native.accountLaunch.industryArtifactRoot ??
+      native.accountLaunch.artifactRoot,
+    ...(runtime && {
+      runtimeDisk: {
+        diskPath: runtime.diskPath,
+        candidatePath: runtime.candidatePath,
+      },
+    }),
+  });
+}
+
 const backupReceipt = z.strictObject({
   version: z.literal(2),
   kind: z.literal('allrice-backup'),
@@ -580,6 +634,7 @@ const backupReceipt = z.strictObject({
   createdAt: z.iso.datetime(),
   payload: digest,
   keys: digest,
+  layout: RestoreHostLayoutSchema.optional(),
   wake: z.strictObject({ count: z.number().int().nonnegative(), digest }),
 });
 const restoreTarget = z.strictObject({ installationId: z.uuid(), hostIdentity: digest, instanceKey: digest });
@@ -618,12 +673,114 @@ export async function sealBackupReceipt(directory: string, privateKeyFile: strin
   return receipt;
 }
 
-export async function verifyBackupReceipt(directory: string, publicKeyFile: string) {
+async function readBackupReceipt(directory: string, publicKeyFile: string) {
   const root = await realpath(directory);
-  const receipt = BackupReceiptSchema.parse(JSON.parse((await signedBytes(
-    join(root, 'backup.json'), join(root, 'backup.sig'), publicKeyFile, 64 * 1024,
-  )).toString()));
-  for (const [path, checksum] of [['data.age', receipt.payload], ['keys.age', receipt.keys]] as const)
-    if ((await fingerprint(join(root, path))).checksum !== checksum) invalid('BACKUP_FILE');
-  return receipt;
+  const signed = await signedBytes(
+    join(root, 'backup.json'),
+    join(root, 'backup.sig'),
+    publicKeyFile,
+    64 * 1024,
+  );
+  const receipt = BackupReceiptSchema.parse(JSON.parse(signed.toString()));
+  for (const [path, checksum] of [
+    ['data.age', receipt.payload],
+    ['keys.age', receipt.keys],
+  ] as const)
+    if ((await fingerprint(join(root, path))).checksum !== checksum)
+      invalid('BACKUP_FILE');
+  return { receipt, digest: releaseDigest(signed) };
+}
+
+export async function verifyBackupReceipt(
+  directory: string,
+  publicKeyFile: string,
+) {
+  return (await readBackupReceipt(directory, publicKeyFile)).receipt;
+}
+
+const disasterRestoreGrant = z.strictObject({
+  version: z.literal(1),
+  kind: z.literal('allrice-disaster-restore'),
+  backupDigest: digest,
+  sourceInstallationId: z.uuid(),
+  restoreTarget,
+  // The disaster authority has fenced the source installation's ability to
+  // write, including reboot/failover. Reference the operator's durable record.
+  sourceFenceReference: z.string().min(1).max(512).trim(),
+  sourceLayout: RestoreHostLayoutSchema.optional(),
+});
+
+export async function sealDisasterRestoreGrant(
+  directory: string,
+  privateKeyFile: string,
+) {
+  const root = await realpath(directory);
+  const value = disasterRestoreGrant.parse(
+    JSON.parse(
+      (
+        await boundedRead(join(root, 'authorization.json'), 64 * 1024)
+      ).toString(),
+    ),
+  );
+  return {
+    digest: await signBytes(
+      value,
+      join(root, 'restore.json'),
+      join(root, 'restore.sig'),
+      privateKeyFile,
+    ),
+  };
+}
+
+export async function authorizeBackupRestore(
+  directory: string,
+  sourceKey: string,
+  grant?: string,
+  recoveryKey?: string,
+) {
+  const { receipt, digest } = await readBackupReceipt(directory, sourceKey);
+  if (receipt.sourceRetired) {
+    if (grant) invalid('RESTORE_AUTHORITY_CONFLICT');
+    return {
+      receipt,
+      digest,
+      restoreTarget: receipt.restoreTarget,
+      layout: receipt.layout,
+    };
+  }
+  if (!grant || !recoveryKey) invalid('DISASTER_RESTORE_AUTHORITY_REQUIRED');
+  const [source, recovery] = await Promise.all(
+    [sourceKey, recoveryKey].map(async (file) =>
+      createPublicKey(await boundedRead(await realpath(file), 16 * 1024)),
+    ),
+  );
+  if (source!.equals(recovery!)) invalid('DISASTER_RESTORE_AUTHORITY_REQUIRED');
+  const root = await realpath(grant);
+  const authority = disasterRestoreGrant.parse(
+    JSON.parse(
+      (
+        await signedBytes(
+          join(root, 'restore.json'),
+          join(root, 'restore.sig'),
+          recoveryKey,
+          64 * 1024,
+        )
+      ).toString(),
+    ),
+  );
+  if (
+    authority.backupDigest !== digest ||
+    authority.sourceInstallationId !== receipt.installationId ||
+    (authority.sourceLayout &&
+      receipt.layout &&
+      !isDeepStrictEqual(authority.sourceLayout, receipt.layout))
+  )
+    invalid('DISASTER_RESTORE_AUTHORITY_MISMATCH');
+  return {
+    receipt,
+    digest,
+    restoreTarget: authority.restoreTarget,
+    layout: receipt.layout ?? authority.sourceLayout,
+    authorization: authority,
+  };
 }

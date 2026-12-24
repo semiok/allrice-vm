@@ -169,6 +169,7 @@ export interface PersonVmRuntimePort {
   assertScheduledReady?(
     binding: PersonVmBinding,
     signal: AbortSignal,
+    expected?: import('./web-endpoints.ts').PersonVmWakeStartup['accountSchedules'],
   ): Promise<void>;
   /** 401/reachable is NOT ready. Must prove authenticated editor + send capability. */
   readiness(

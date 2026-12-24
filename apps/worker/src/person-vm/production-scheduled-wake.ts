@@ -1,8 +1,12 @@
 import { createHash } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { UuidSchema } from '@allrice/contracts';
+import { sameDEntryAccountHost, UuidSchema } from '@allrice/contracts';
+import type { createAccountUpgradeActivity } from './host-lifecycle/account-upgrade-drain.js';
 import {
+  accountScheduleWakeRef,
+  assertDEntryCutoverOpen,
+  readAccountScheduleWakeRoster,
   createPostgresNativeScheduleObservationLedger,
   createPostgresPersonVmScheduledWakeStore,
   readCompletePersonVmWakeRoster,
@@ -14,6 +18,7 @@ import {
 } from '@allrice/database';
 import {
   PersonVmError,
+  PersonVmUpgradeBlocked,
   sameVmBinding,
   type PersonVmIdleStopRequest,
   type PersonVmBinding,
@@ -74,7 +79,7 @@ function claimAuthority(
       if (!startup) throw new PersonVmError('AUTHORIZATION_DENIED');
       return startup;
     },
-    async withCurrentAuthority(digest, active, work) {
+    async withCurrentAuthority(digest, active, work, transaction) {
       active.throwIfAborted();
       const completed = await store.withClaimAuthority(
         claim,
@@ -84,6 +89,7 @@ function claimAuthority(
             throw new PersonVmError('AUTHORIZATION_DENIED');
           return { result: await work(dispatchSignal) };
         },
+        transaction,
       );
       if (!completed) throw new PersonVmError('AUTHORIZATION_DENIED');
       return completed.result;
@@ -130,8 +136,9 @@ export function createProductionScheduledWakeSource(
   vm: Pick<PersonVmService, 'startRetainedForSchedule'>,
   employeeMaxRunning: number,
   db = getDatabase(),
+  lane: 'account' | 'legacy' = 'legacy',
 ): ProductionScheduledWakeSource {
-  const store = createPostgresPersonVmScheduledWakeStore(db);
+  const store = createPostgresPersonVmScheduledWakeStore(db, lane);
   return {
     async assertDeliverable({ binding }, profiles, signal) {
       signal.throwIfAborted();
@@ -220,11 +227,13 @@ export function createProductionScheduledWake(input: {
   lifetime: AbortSignal;
   admissionOpen?: () => boolean;
   minimumLeadMs?: number;
+  account?: Pick<ReturnType<typeof createAccountUpgradeActivity>, 'observe'>;
 }) {
   const stopped = new AbortController();
   const lifetime = AbortSignal.any([input.lifetime, stopped.signal]);
   const pending = new Set<Promise<unknown>>();
-  const store = createPostgresPersonVmScheduledWakeStore(input.database);
+  const lane = input.account ? 'account' : 'legacy';
+  const store = createPostgresPersonVmScheduledWakeStore(input.database, lane);
   const ledger = createPostgresNativeScheduleObservationLedger(input.database);
   let runner: Promise<void> | undefined;
   let tick: Promise<boolean> | undefined;
@@ -495,8 +504,144 @@ export function createProductionScheduledWake(input: {
     return operation;
   }
 
+  /** The Account Host owns one authenticated native catalog for all its
+   * employees. Only published, currently authorized roots enter the ledger. */
+  async function prepareAccountUpgradeStop(
+    request: Parameters<
+      Parameters<PersonVmService['stopRunningForUpgrade']>[4]
+    >[0],
+    caller: AbortSignal,
+    authorize: NonNullable<
+      Parameters<typeof store.withPreparedStopAuthority>[5]
+    >,
+  ): ReturnType<Parameters<PersonVmService['stopRunningForUpgrade']>[4]> {
+    const uncertain = () =>
+      new PersonVmUpgradeBlocked('ACTIVITY_UNKNOWN', 'PENDING_DELIVERY');
+    const signal = AbortSignal.any([caller, lifetime]);
+    if (!paused || !input.account) throw uncertain();
+    const account = input.account;
+    const { binding, requestId } = request;
+    await request.assertStopCurrent(signal);
+    const sample = await account.observe(binding, signal);
+    const catalog = sample.catalog;
+    if (!catalog || sample.scheduleFingerprints.length !== 1) throw uncertain();
+    const activeItems = catalog.filter(({ status }) => status === 'active');
+    const scheduleFingerprints = sample.scheduleFingerprints;
+    if (!activeItems.length) {
+      return {
+        nextWakeAt: null,
+        scheduleFingerprints,
+        async dispatch(active, stop) {
+          await request.assertStopCurrent(active);
+          let joined: Promise<void> | undefined;
+          const dispatch = async (tx: Parameters<typeof authorize>[0]) => {
+            await authorize(tx, active);
+            joined = stop(active);
+            void joined.catch(() => {});
+          };
+          try {
+            if (!request.withLeaseTransaction) throw uncertain();
+            await request.withLeaseTransaction(dispatch);
+          } finally {
+            await joined;
+          }
+        },
+      };
+    }
+    if (activeItems.some(({ target }) => target.kind !== 'session'))
+      throw uncertain();
+    const sessions = activeItems.map(({ target }) => {
+      if (target.kind !== 'session') throw uncertain();
+      return target.sessionId;
+    });
+    const census = await withBoundedPersonVmWakeAuthorityRead(
+      input.database,
+      signal,
+      (tx) => readAccountScheduleWakeRoster(tx, binding, sessions),
+    );
+    if (!census) throw uncertain();
+    const grouped = new Map<string, typeof activeItems>();
+    for (const entry of activeItems) {
+      if (entry.target.kind !== 'session') throw uncertain();
+      const employee = census.roots.get(entry.target.sessionId);
+      if (!employee) throw uncertain();
+      const entries = grouped.get(employee.employeeInstanceId) ?? [];
+      entries.push(entry);
+      grouped.set(employee.employeeInstanceId, entries);
+    }
+    const engine = createPersonVmScheduledWake(
+      options(async () => {
+        const profiles = census.roster.entries.map((employee) => ({
+          origin: {
+            ...binding,
+            ...employee,
+            bindingRef: accountScheduleWakeRef + sample.host.generation,
+          },
+          receiptId: receiptId(requestId, employee.employeeInstanceId),
+          schedule: {
+            catalog: async () => grouped.get(employee.employeeInstanceId)!,
+          },
+        }));
+        return {
+          profiles,
+          assertCurrent: request.assertStopCurrent,
+          async confirmObservations(_, active) {
+            const current = await account.observe(binding, active);
+            if (
+              !sameDEntryAccountHost(current.host, sample.host) ||
+              current.coverage.cursor.revision !==
+                sample.coverage.cursor.revision ||
+              current.scheduleFingerprints[0] !== scheduleFingerprints[0]
+            )
+              throw uncertain();
+            await request.assertStopCurrent(active);
+          },
+          async assertDeliverable(batches, active) {
+            await input.source.assertDeliverable(
+              { ...request, scheduledRoster: census.roster },
+              profiles.map(({ origin }, index) => ({
+                origin,
+                batch: batches[index]!,
+              })),
+              active,
+            );
+          },
+        };
+      }),
+    );
+    const plan = await engine.prepareStopWithWake(binding, requestId, signal);
+    if (!('ok' in plan) || !plan.nextWakeAt) throw uncertain();
+    return {
+      nextWakeAt: plan.nextWakeAt,
+      scheduleFingerprints,
+      async dispatch(active, stop) {
+        await request.assertStopCurrent(active);
+        let joined: Promise<void> | undefined;
+        try {
+          const dispatched = await store.withPreparedStopAuthority(
+            binding,
+            census.roster,
+            requestId,
+            active,
+            async (locked) => {
+              locked.throwIfAborted();
+              joined = stop(active);
+              void joined.catch(() => {});
+            },
+            authorize,
+            sessions,
+          );
+          if (!dispatched) throw uncertain();
+        } finally {
+          await joined;
+        }
+      },
+    };
+  }
+
   return {
     assertScheduledIdleCurrent,
+    prepareAccountUpgradeStop,
     nextCommittedWakeAt: store.nextCommittedWakeAt,
     dispatchScheduledIdleStop,
     dispatchUpgradeStop,
@@ -520,9 +665,18 @@ export function createProductionScheduledWake(input: {
       lifetime.throwIfAborted();
       runner ??= (async () => {
         while (!lifetime.aborted) {
-          if (!paused && (input.admissionOpen?.() ?? true)) {
+          if (!paused) {
             try {
-              tick = wake.runDueOnce(lifetime);
+              tick =
+                (input.admissionOpen?.() ?? true)
+                  ? wake.runDueOnce(lifetime)
+                  : (async () => {
+                      // Candidate health probes must never consume a claim while
+                      // its signed installation gate is still closed.
+                      await assertDEntryCutoverOpen(lane, lifetime);
+                      await store.readUpgradeHandoff(lifetime);
+                      return false;
+                    })();
               await tick;
               lastCompletedTick = performance.now();
             } catch {

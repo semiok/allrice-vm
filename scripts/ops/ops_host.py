@@ -259,7 +259,7 @@ class Host:
         for line in census.splitlines():
             owner, _pid, command = line.strip().split(maxsplit=2)
             if owner in owners:
-                require(not (re.search(r'/apps/(worker/dist/index\.js|web/server\.mjs)(\s|$)', command)
+                require(not (re.search(r'/apps/(worker/dist/(index|person-vm/restore-installation)\.js|web/server\.mjs)(\s|$)', command)
                              or re.search(r'\b(?:msb|msb-linux-aarch64) machine\b', command)),
                         'OPS_PREVIOUS_WRITER_OR_VM_LIVE')
 
@@ -316,11 +316,14 @@ class Host:
             identity = {**identity, 'personVmRecovery': recovery['state']}
         return process, identity
 
-    def await_healthy(self, role, environment, expected):
+    def await_healthy(self, role, environment, expected, *, wake_ready=False):
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             try:
-                return self.health(role, environment, expected)
+                proof, identity = self.health(role, environment, expected)
+                require(not wake_ready or identity.get('personVmRecovery') == 'wake-ready',
+                        'OPS_SUCCESSOR_SCHEDULER_UNCONFIRMED')
+                return proof, identity
             except (OSError, OpsError):
                 time.sleep(0.5)
         raise OpsError('OPS_RELEASE_READINESS_UNCONFIRMED')

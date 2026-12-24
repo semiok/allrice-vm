@@ -1,4 +1,5 @@
-/** Isolated stopped-host restore command. Only signed media reaches this call. */
+/** Isolated stopped-host restore command. Only authorized, signed media reaches this call. */
+import { readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -6,31 +7,78 @@ import {
   closeDatabase,
   getDatabase,
   readInstalledRelease,
+  restoreHostLayout,
+  RestoreHostLayoutSchema,
 } from '@allrice/database';
 import { UuidSchema } from '@allrice/contracts';
 import {
   ACCOUNT_WORK_DISK_NAME,
+  assertRestorableCatalog,
+  checkedPersonVmLaunchProfile,
   createPersonVmResignSwitchover,
+  createRetainedGuestArtifactVerifier,
   readPersonVmWorkDiskFile,
+  readRestoredDiskJournal,
   rebindRestoredDiskInventory,
   rebindRestoredReadonlyReference,
+  recordRestoredDiskJournal,
+  type ReadOnlyVolume,
   type SavedWorkDisk,
 } from '@allrice/person-vm';
 import { assertNoPreviousWorker } from './production-upgrade-fence.js';
 import { parseProductionHostConfiguration } from './production-config.js';
 import { stoppedDiskDigest, readStoppedVmSeal, hashStoppedWorkDisk, readStoppedNativeName } from './stopped-launch-files.js';
 
-const installationRoot = fileURLToPath(new URL('../../../../', import.meta.url)).replace(/\/$/, '');
-async function restore(operationId: string) {
+const installationRoot = fileURLToPath(
+  new URL('../../../../', import.meta.url),
+).replace(/\/$/, '');
+const uncertain = () => Error('OPS_RESTORE_VM_IDENTITY_UNCONFIRMED');
+type Seal = {
+  version: 3 | 4;
+  vmId: string;
+  personId: string;
+  organizationId: string;
+  launch: {
+    workDisk: SavedWorkDisk;
+    imageRef: string;
+    imageDigest: string;
+    platform: 'linux/arm64';
+    memoryMiB: number;
+    readOnlyVolumes: readonly (ReadOnlyVolume & { hostPath: string })[];
+  };
+};
+type Evidence = {
+  original: Seal;
+  originalDigest: string;
+  workDigest: string;
+  restored: SavedWorkDisk;
+};
+
+async function restore(
+  operationId: string,
+  journalRoot: string,
+  layoutFile: string,
+) {
   const release = await readInstalledRelease(installationRoot);
-  const { configuration } = parseProductionHostConfiguration(release.configuration, release.employeePortSlots);
+  const { configuration } = parseProductionHostConfiguration(
+    release.configuration,
+    release.employeePortSlots,
+  );
+  const sourceLayout = RestoreHostLayoutSchema.parse(
+    JSON.parse(await readFile(layoutFile, 'utf8')),
+  );
+  const targetLayout = restoreHostLayout(release.configuration);
   const sql = getDatabase();
   const signal = AbortSignal.timeout(12 * 60 * 60_000);
-  const assertStopped = async (vmId?: string) => {
+  const assertPhysicalStopped = (vmId?: string) =>
+    assertNoPreviousWorker(
+      configuration.disk.root,
+      signal,
+      vmId ? { vmId, nativeBinary: configuration.native.binary } : undefined,
+    );
+  const assertStopped = async () => {
     signal.throwIfAborted();
-    await assertNoPreviousWorker(configuration.disk.root, signal, vmId
-      ? { vmId, nativeBinary: configuration.native.binary }
-      : undefined);
+    await assertPhysicalStopped();
     const [result] = await sql<{ live: boolean }[]>`
       select exists (select 1 from pg_stat_activity
         where datname=current_database() and pid<>pg_backend_pid() and backend_type='client backend')
@@ -52,84 +100,211 @@ async function restore(operationId: string) {
       disk_tier tier,native_created "nativeCreated"
     from person_virtual_machines where disk_retained order by vm_id
   `;
+  const byId = new Map(disks.map((disk) => [disk.vmId, disk]));
+  const { native } = configuration;
+  const verifiers = new Map<
+    string,
+    ReturnType<typeof createRetainedGuestArtifactVerifier>
+  >();
+  function verifier(original: Seal) {
+    const { imageRef, imageDigest, platform, memoryMiB, readOnlyVolumes } =
+      original.launch;
+    const profile = checkedPersonVmLaunchProfile({
+      imageRef,
+      imageDigest,
+      platform,
+      memoryMiB,
+      readOnlyVolumes: readOnlyVolumes.map(
+        ({ hostPath: _host, ...volume }) => volume,
+      ),
+    });
+    const key = JSON.stringify(profile);
+    const seen = verifiers.get(key);
+    if (seen) return seen;
+    const launch = native.accountLaunch;
+    if (!launch || profile.imageRef !== native.image) throw uncertain();
+    const verify = createRetainedGuestArtifactVerifier({
+      image: native.image,
+      directory: native.readonlyDshDirectory,
+      disk: native.readonlyDshRuntimeDisk,
+      controls: native.readonlyCommandMemoryDirectory,
+      launch: {
+        artifactRoot: launch.artifactRoot,
+        probeSha256: launch.probeSha256,
+        industryArtifactRoot: launch.industryArtifactRoot,
+        resolveProfile: () => profile,
+      },
+    });
+    verifiers.set(key, verify);
+    return verify;
+  }
+  const evidencePath = (vmId: string) =>
+    join(journalRoot, UuidSchema.parse(vmId) + '.json');
+  function replacement(evidence: Evidence) {
+    return rebindRestoredReadonlyReference(evidence.original, {
+      original: evidence.original.launch.workDisk,
+      restored: evidence.restored,
+      layouts: { original: sourceLayout, restored: targetLayout },
+    });
+  }
   const { runtime, formal } = await rebindRestoredDiskInventory(
-    configuration.disk, disks.map(({ vmId, tier }) => ({ vmId, tier })),
-    signal, assertStopped,
+    configuration.disk,
+    disks.map(({ vmId, tier }) => ({ vmId, tier })),
+    signal,
+    assertStopped,
+    {
+      operationId,
+      journalRoot,
+      async prepareFormal({ vmId }, custody) {
+        const disk = byId.get(vmId)!;
+        await assertPhysicalStopped(vmId);
+        await custody.withOriginalMount(async (mount) => {
+          // An interrupted system-disk replacement is not an offline source
+          // snapshot, even if one of its artifact references parses.
+          const pending = await lstat(
+            join(mount, 'microsandbox', '.allrice-dsh-system-disk-pending'),
+          ).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== 'ENOENT') throw error;
+          });
+          if (pending) throw uncertain();
+          if (!disk.nativeCreated) return;
+          const bytes = await readStoppedVmSeal(mount);
+          const original: Seal = JSON.parse(bytes.toString());
+          const saved = original.launch?.workDisk;
+          const prior = custody.original;
+          const oldBacking =
+            prior.version === 1
+              ? { device: prior.device, inode: prior.inode }
+              : { volumeUuid: prior.volumeUuid, inode: prior.inode };
+          const file = await readPersonVmWorkDiskFile(mount, signal);
+          if (
+            original.vmId !== vmId ||
+            original.personId !== disk.personId ||
+            original.organizationId !== disk.organizationId ||
+            ![3, 4].includes(original.version) ||
+            !saved ||
+            saved.inode !== file.inode ||
+            (!isDeepStrictEqual(saved.accountImage, oldBacking) &&
+              !(
+                prior.version === 2 &&
+                prior.legacyDevice &&
+                isDeepStrictEqual(saved.accountImage, {
+                  device: prior.legacyDevice,
+                  inode: prior.inode,
+                })
+              ))
+          )
+            throw uncertain();
+          const evidence: Evidence = {
+            original,
+            originalDigest: stoppedDiskDigest(bytes),
+            restored: {
+              hostPath: join(
+                targetLayout.diskRoot,
+                'mounts',
+                vmId,
+                ACCOUNT_WORK_DISK_NAME,
+              ),
+              inode: file.inode,
+              accountImage: custody.imageReceipt,
+            },
+            workDigest: await hashStoppedWorkDisk(mount, signal),
+          };
+          const candidate = replacement(evidence);
+          await verifier(original)(candidate, disk, signal, {
+            reference: evidence.restored,
+          });
+          await assertRestorableCatalog({
+            mount,
+            name: await readStoppedNativeName(mount, vmId),
+            scope: disk,
+            original,
+            replacement: candidate,
+            sourceControls: sourceLayout.controlsHost,
+            targetControls: targetLayout.controlsHost,
+          });
+          await recordRestoredDiskJournal(evidencePath(vmId), evidence);
+        });
+      },
+    },
   );
   const resign = createPersonVmResignSwitchover(runtime);
-  const controlsHost = configuration.native.readonlyCommandMemoryDirectory.hostDirectory;
   let rebound = 0;
   for (const { vmId, personId, organizationId, tier, nativeCreated } of disks) {
     if (!nativeCreated) continue;
+    const evidence = await readRestoredDiskJournal<Evidence>(
+      evidencePath(vmId),
+    );
     const custody = formal.get(vmId)!;
-    const oldBacking = custody.original.version === 1
-      ? { device: custody.original.device, inode: custody.original.inode }
-      : { volumeUuid: custody.original.volumeUuid, inode: custody.original.inode };
-    const initial = await runtime.withReleaseReadOnlyMount({ vmId, tier }, signal, async (mount) => {
-      const originalBytes = await readStoppedVmSeal(mount);
-      const original = JSON.parse(originalBytes.toString());
-      const saved = original.launch?.workDisk as SavedWorkDisk | undefined;
-      if (original.vmId !== vmId || original.personId !== personId ||
-          original.organizationId !== organizationId || !saved ||
-          (!isDeepStrictEqual(saved.accountImage, oldBacking) &&
-            !(custody.original.version === 2 && custody.original.legacyDevice &&
-              isDeepStrictEqual(saved.accountImage, {
-                device: custody.original.legacyDevice, inode: custody.original.inode,
-              }))))
-        throw Error('OPS_RESTORE_VM_IDENTITY_UNCONFIRMED');
-      const file = await readPersonVmWorkDiskFile(mount, signal);
-      const restored = {
-        hostPath: join(configuration.disk.root, 'mounts', vmId, ACCOUNT_WORK_DISK_NAME),
-        inode: file.inode,
-        accountImage: custody.imageReceipt,
-      };
-      return {
-        originalDigest: stoppedDiskDigest(originalBytes), original, saved, restored,
-        applied: rebindRestoredReadonlyReference(original, { original: saved, restored }),
-        workDigest: await hashStoppedWorkDisk(mount, signal),
-      };
-    });
+    if (
+      !evidence ||
+      !isDeepStrictEqual(evidence.restored.accountImage, custody.imageReceipt)
+    )
+      throw uncertain();
+    const scope = { vmId, personId, organizationId };
+    const candidate = replacement(evidence);
+    const verify = verifier(evidence.original);
     const result = await resign.apply({
       phase: 'stopped',
       transition: 'restore-rebind',
       operationId,
-      scope: { vmId, personId, organizationId },
+      scope,
       tier,
-      originalDigest: initial.originalDigest,
+      originalDigest: evidence.originalDigest,
       imageInode: custody.imageReceipt.inode,
       signal,
-      assertStopped: () => assertStopped(vmId),
+      assertStopped: () => assertPhysicalStopped(vmId),
       readNativeName: (mount) => readStoppedNativeName(mount, vmId),
       async readStorage(mount) {
+        const work = await readPersonVmWorkDiskFile(mount, signal);
         const workDigest = await hashStoppedWorkDisk(mount, signal);
-        if (workDigest !== initial.workDigest) throw Error('OPS_RESTORE_WORK_DISK_CHANGED');
+        if (
+          work.inode !== evidence.restored.inode ||
+          workDigest !== evidence.workDigest
+        )
+          throw Error('OPS_RESTORE_WORK_DISK_CHANGED');
         return { storageDigest: workDigest, workDigest };
       },
       original: {
-        controlsHost,
+        controlsHost: sourceLayout.controlsHost,
         async verify(reference) {
-          if (!isDeepStrictEqual(reference, initial.original))
-            throw Error('OPS_RESTORE_ORIGINAL_SEAL_CHANGED');
+          if (!isDeepStrictEqual(reference, evidence.original))
+            throw uncertain();
         },
       },
       candidate: {
-        controlsHost,
-        async prepare() { return initial.applied; },
+        controlsHost: targetLayout.controlsHost,
+        async prepare() {
+          return candidate;
+        },
         async verify(reference) {
-          if (!isDeepStrictEqual(reference, initial.applied))
-            throw Error('OPS_RESTORE_CANDIDATE_SEAL_CHANGED');
+          await verify(reference, scope, signal, {
+            reference: evidence.restored,
+          });
         },
       },
     });
-    if (result.status !== 'applied' && !isDeepStrictEqual(initial.original, initial.applied))
+    if (
+      result.status !== 'applied' &&
+      !isDeepStrictEqual(evidence.original, candidate)
+    )
       throw Error('OPS_RESTORE_REBIND_UNCONFIRMED');
     rebound++;
   }
+  await assertStopped();
   return { operationId, disks: disks.length, rebound };
 }
 
 try {
-  console.info(JSON.stringify(await restore(UuidSchema.parse(process.argv.at(2)))));
+  console.info(
+    JSON.stringify(
+      await restore(
+        UuidSchema.parse(process.argv.at(2)),
+        process.argv[3]!,
+        process.argv[4]!,
+      ),
+    ),
+  );
 } catch (error) {
   console.error(error instanceof Error && error.message.startsWith('OPS_')
     ? error.message : 'OPS_RESTORE_REBIND_UNCONFIRMED');

@@ -12,6 +12,10 @@ const before = {
   launch: {
     memoryMiB: 2048,
     readOnlyVolumes: [],
+    mountProbe: {
+      hostPath: '/artifacts/.mount-probe/hash/volume.ext4',
+      sha256: 'a'.repeat(64),
+    },
     imageRef: 'example@sha256:' + 'a'.repeat(64),
     platform: 'linux/arm64',
     workDisk: work,

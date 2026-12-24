@@ -38,7 +38,8 @@ type Capture = {
 };
 type StartResult = 'ready' | 'not-started' | 'denied' | 'stale' | 'unknown';
 type Options = {
-  ledger: Pick<Ledger, 'commitBatch'>;
+  ledger: Pick<Ledger, 'commitBatch'> &
+    Partial<Pick<Ledger, 'commitSnapshots'>>;
   store: WakeStore;
   leadMs?: number;
   now?: () => Date;
@@ -148,18 +149,18 @@ export function createPersonVmScheduledWake(input: Options) {
         }
 
         reason = 'WAKE_PLAN_UNCONFIRMED';
-        for (const [index, { origin, receiptId }] of profiles.entries()) {
-          await input.ledger.commitBatch(
-            {
-              kind: 'snapshot',
-              receiptId,
-              origin,
-              batch: batches[index]!,
-              invalidateReceiptIds: [],
-            },
-            signal,
-          );
-        }
+        const snapshots = profiles.map(({ origin, receiptId }, index) => ({
+          kind: 'snapshot' as const,
+          receiptId,
+          origin,
+          batch: batches[index]!,
+          invalidateReceiptIds: [],
+        }));
+        if (input.ledger.commitSnapshots)
+          await input.ledger.commitSnapshots(snapshots, signal);
+        else
+          for (const snapshot of snapshots)
+            await input.ledger.commitBatch(snapshot, signal);
         await captured.assertCurrent(signal);
         signal.throwIfAborted();
         if (!canWait()) return { blocked: true, reason: 'SCHEDULE_TOO_CLOSE' };

@@ -44,6 +44,18 @@ allrice-ops --root /absolute/site doctor
 
 `backup` 在停写后固化数据库、账号盘与库存、对象存储、运行目录、调度和独立封装的密钥。异机交接先从空目标安装的 `doctor` 输出中保存 `restoreTarget` 对象，再在源机执行 `backup --retire-source --restore-target /absolute/target.json`。源机将该目标写入有签名的退役回执，目标机在导入前按回执登记唯一接管。目标端使用同宿主格式、相同的服务 UID/GID、专用空库和隔离数据根。恢复保留原账号和 VM 标识，重绑实际磁盘身份。恢复前后核对同一发布摘要、调度摘要与数据库加密密钥。
 
+普通灾备备份需要独立的接管授权。先在故障处置系统中对源安装执行持久隔离并记录凭据，确保源机重启或故障转移后也无法恢复写入。目标站点在 `site.json` 配置独立的 `disasterRecoveryPublicKey`。离线接管签名方把以下字段写入授权目录的 `authorization.json`。
+
+- `version: 1` 和 `kind: "allrice-disaster-restore"`
+- `backupDigest` 为备份原始 `backup.json` 文件的 `sha256:` 摘要
+- `sourceInstallationId` 为备份中的安装 ID，`restoreTarget` 为目标机 `doctor` 输出的接管对象
+- `sourceFenceReference` 为源安装持久隔离凭据的编号
+- 旧备份未封签源路径时，由接管签名方核实后可填写 `sourceLayout`。同路径恢复可沿用已封签的目标布局
+
+使用已验证发布包的 `node scripts/ops/release.mjs seal-disaster-restore /absolute/authorization /absolute/recovery-private-key.pem` 生成授权，然后在 `restore` 命令追加 `--disaster-authorization /absolute/authorization`。同一备份只应签发给一个目标安装。若恢复中断，重试完全相同的 `restore` 命令。恢复使用原操作 UUID，核对 PG 导入标记、目录 inode 和每个 VM 的重签阶段后继续。PG 恢复账号需能创建暂存库并将其改名为目标库。
+
+发版在继续关闭准入时由后继 Worker 验证调度账本。放行前要求最近一次定时至少还有两分钟，已经超过窗口的发版保持关闭，进入原有回滚恢复流程。DSH 继续负责定时发生和持久化回执。长时间灾难停机后的周期补跑遵循 DSH 的原生语义。
+
 源机已退役但备份目录尚未发布时，用原目标文件和原目的地重试同一条备份命令。运维工具核对原操作回执后发布已加密的备份。
 
 `state/operation.json` 保存未完成动作和最近已确认阶段，完成回执按操作 UUID 落盘。遇到未知 writer、未确认挂载、调度无后继或未完成动作时保持准入关闭。用 `doctor` 读取当前指针、实际启动身份、PG 契约和部署锁状态。

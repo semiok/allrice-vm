@@ -914,11 +914,32 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
     signal: AbortSignal,
     inspect: ReleaseMountOperation<T>,
   ) {
-    const mount = join(
+    const mount = this.resignMount(disk, operationId);
+    return this.withReleaseMount(disk, signal, inspect, { mount, writable });
+  }
+
+  private resignMount(disk: PersonDisk, operationId: string) {
+    return join(
       this.options.root,
       `.resign-${checkedId(operationId)}-${checkedId(disk.vmId)}`,
     );
-    return this.withReleaseMount(disk, signal, inspect, { mount, writable });
+  }
+
+  private async recoverReleaseMount(
+    disk: PersonDisk,
+    mount: string,
+    signal: AbortSignal,
+  ) {
+    const state = await this.mountState(disk, signal, undefined, mount);
+    if (state.state === 'attached') {
+      // Only the exact image at this operation's private point is ours.
+      await this.platform.detach(this.image(disk), mount, signal);
+    } else if (state.state !== 'absent') {
+      if (!this.platform.detachResidue)
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      await this.platform.detachResidue(this.image(disk), mount, signal);
+    }
+    await this.verifyOffline(disk, signal);
   }
 
   private async withReleaseMount<T>(
@@ -926,23 +947,21 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
     signal: AbortSignal,
     inspect: ReleaseMountOperation<T>,
     managed?: { mount: string; writable: boolean },
+    restore?: {
+      disk: PersonDisk;
+      image: PersonVmDiskIdentity;
+      imageReceipt: VerifiedDiskImage;
+    },
   ) {
-    const observed = await this.inspectExisting(disk.vmId, signal);
+    const observed = restore
+      ? { state: 'ready' as const, ...restore }
+      : await this.inspectExisting(disk.vmId, signal);
     if (observed.state !== 'ready' || observed.disk.tier !== disk.tier)
       throw new PersonVmError('CLEANUP_INCOMPLETE');
     let mount: string;
     if (managed) {
       mount = managed.mount;
-      const state = await this.mountState(disk, signal, undefined, mount);
-      if (state.state === 'attached') {
-        // Only the exact image at this transaction's private point belongs
-        // to us. A formal mount or another transaction remains untouched.
-        await this.platform.detach(this.image(disk), mount, signal);
-      } else if (state.state !== 'absent') {
-        if (!this.platform.detachResidue) throw new PersonVmError('CLEANUP_INCOMPLETE');
-        await this.platform.detachResidue(this.image(disk), mount, signal);
-      }
-      await this.verifyOffline(disk, signal);
+      await this.recoverReleaseMount(disk, mount, signal);
       const existing = await privatePersonVmDirectory(mount);
       if (!existing) await mkdir(mount, { mode: 0o700 });
       if (
@@ -1052,43 +1071,89 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
   }
   /** An isolated restore uses the authenticated original manifest to map
    * to the restored image/key. An ordinary attach never takes this path. */
-  async planRestoreIdentity(disk: PersonDisk, signal: AbortSignal) {
+  async planRestoreIdentity(
+    disk: PersonDisk,
+    signal: AbortSignal,
+    operationId: string,
+    prior?: {
+      original: DiskManifest;
+      imageReceipt: VolumeFileReceipt;
+      keyReceipt: VolumeFileReceipt;
+    },
+  ) {
     const path = this.manifest(disk.vmId);
+    const mount = this.resignMount(disk, operationId);
     const volume = await this.volume.read(signal);
-    const original = await readDiskManifest(path, volume.device);
-    if (original?.receipt.vmId !== disk.vmId || original.receipt.erasingKey)
+    const seen = await readDiskManifest(path, volume.device);
+    const original = prior?.original ?? seen?.receipt;
+    if (original?.vmId !== disk.vmId || original.erasingKey || !seen)
       throw new PersonVmError('CLEANUP_INCOMPLETE');
     const identity = await this.imageIdentity(disk, volume.device);
     const other = await this.imageIdentity({
       ...disk, tier: disk.tier === 'warm' ? 'cold' : 'warm',
     }, volume.device);
     const key = await this.keyIdentity(disk.vmId, signal);
-    if (!identity || other || !key) throw new PersonVmError('CLEANUP_INCOMPLETE');
+    if (!identity || other || !key)
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    const imageReceipt = {
+      volumeUuid: volume.volumeUuid,
+      inode: identity.inode,
+    };
+    const keyReceipt = { volumeUuid: key.volume.volumeUuid, inode: key.inode };
+    const next: DiskManifest = {
+      vmId: disk.vmId,
+      version: 2,
+      ...imageReceipt,
+      ...(original.poolClaimId && {
+        poolClaimId: original.poolClaimId,
+        poolSource: original.poolSource,
+      }),
+    };
+    if (
+      (!isDeepStrictEqual(seen.receipt, original) &&
+        !isDeepStrictEqual(seen.receipt, next)) ||
+      (prior &&
+        (!isDeepStrictEqual(prior.imageReceipt, imageReceipt) ||
+          !isDeepStrictEqual(prior.keyReceipt, keyReceipt)))
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    await this.recoverReleaseMount(disk, mount, signal);
     const check = async () => {
       await this.verifyOffline(disk, signal);
       await this.verifyImageKey(disk, signal);
-      if (!isDeepStrictEqual(original, await readDiskManifest(path, volume.device)) ||
-          !isDeepStrictEqual(identity, await this.imageIdentity(disk, volume.device)) ||
-          !isDeepStrictEqual(key, await this.keyIdentity(disk.vmId, signal)))
+      if (
+        !isDeepStrictEqual(seen, await readDiskManifest(path, volume.device)) ||
+        !isDeepStrictEqual(
+          identity,
+          await this.imageIdentity(disk, volume.device),
+        ) ||
+        !isDeepStrictEqual(key, await this.keyIdentity(disk.vmId, signal))
+      )
         throw new PersonVmError('CLEANUP_INCOMPLETE');
     };
     await check();
-    const imageReceipt = { volumeUuid: volume.volumeUuid, inode: identity.inode };
-    const keyReceipt = { volumeUuid: key.volume.volumeUuid, inode: key.inode };
     return {
-      original: original.receipt,
+      original,
       imageReceipt,
       keyReceipt,
-      async assertCurrent() { await check(); },
-      apply: () => this.replaceManifest(path, {
-        vmId: disk.vmId,
-        version: 2,
-        ...imageReceipt,
-        ...(original.receipt.poolClaimId && {
-          poolClaimId: original.receipt.poolClaimId,
-          poolSource: original.receipt.poolSource,
-        }),
-      }, signal, check),
+      withOriginalMount: <T>(inspect: ReleaseMountOperation<T>) =>
+        this.withReleaseMount(
+          disk,
+          signal,
+          inspect,
+          { mount, writable: false },
+          {
+            disk,
+            image: identity,
+            imageReceipt,
+          },
+        ),
+      apply: async () => {
+        if (isDeepStrictEqual(seen.receipt, next)) {
+          await check();
+          await syncDiskPoolDirectory(dirname(path));
+        } else await this.replaceManifest(path, next, signal, check);
+      },
     };
   }
 

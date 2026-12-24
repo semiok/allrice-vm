@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { realpath } from 'node:fs/promises';
 import { PersonVmError } from './contract.ts';
 import { hostEnvironment, runCommand, type CommandRunner } from './process.ts';
 
@@ -53,6 +54,41 @@ export function apfsDiskPlatform(root: string, run: CommandRunner = runCommand):
     },
     async detach(_path, mount, signal) {
       await image(['detach', mount], signal);
+    },
+    async detachResidue(path, _mount, signal) {
+      const inventory = await parse(
+        await image(['info', '-plist'], signal),
+        signal,
+      );
+      if (!Array.isArray(inventory?.images))
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      const canonical = await realpath(path);
+      const candidates = [];
+      for (const entry of inventory.images) {
+        const filename = entry?.['image-path'];
+        if (typeof filename !== 'string')
+          throw new PersonVmError('CLEANUP_INCOMPLETE');
+        const observed = await realpath(filename).catch(
+          (error: NodeJS.ErrnoException) => {
+            if (error.code !== 'ENOENT') throw error;
+          },
+        );
+        if (observed === canonical) candidates.push(entry);
+      }
+      if (!candidates.length) return;
+      const entities = candidates[0]?.['system-entities'];
+      const device = entities?.[0]?.['dev-entry'];
+      // An attachment may survive interruption before hdiutil mounts it.
+      // Never detach an image mounted away from the operation's own point.
+      if (
+        candidates.length !== 1 ||
+        !Array.isArray(entities) ||
+        entities.some((entity) => !entity || entity['mount-point']) ||
+        typeof device !== 'string' ||
+        !/^\/dev\/disk[0-9]+$/.test(device)
+      )
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      await image(['detach', device], signal);
     },
   };
 }

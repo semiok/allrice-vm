@@ -8,6 +8,9 @@ import {
   InstallationConfigurationSchema,
   sealMaterialsScienceMedia,
   sealBackupReceipt,
+  restoreHostLayout,
+  authorizeBackupRestore,
+  sealDisasterRestoreGrant,
   verifyBackupReceipt,
   sealReleaseBundle,
   sealReleaseInstallation,
@@ -94,6 +97,12 @@ switch (action) {
   case 'verify-backup':
     result = await verifyBackupReceipt(...args);
     break;
+  case 'authorize-restore':
+    result = await authorizeBackupRestore(...args);
+    break;
+  case 'seal-disaster-restore':
+    result = await sealDisasterRestoreGrant(...args);
+    break;
   case 'seal-media':
     result = { digest: await sealMaterialsScienceMedia(...args) };
     break;
@@ -122,6 +131,7 @@ switch (action) {
       diskRoot: verified.configuration.disk?.root,
       keyRoot: verified.configuration.disk?.keyRoot,
       capacityGiB: verified.configuration.disk?.capacityGiB,
+      layout: restoreHostLayout(verified.configuration),
     };
     break;
   }

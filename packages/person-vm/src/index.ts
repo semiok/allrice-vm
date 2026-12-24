@@ -191,4 +191,9 @@ export { readPublicImageFlatRoot } from './image-cache.ts';
 
 export * from './storage-provider.ts';
 export * from './linux-process-proof.ts';
-export { rebindRestoredDiskInventory } from './restore-disk-inventory.ts';
+export {
+  rebindRestoredDiskInventory,
+  readRestoredDiskJournal,
+  recordRestoredDiskJournal,
+} from './restore-disk-inventory.ts';
+export { assertRestorableCatalog } from './resign-catalog.ts';

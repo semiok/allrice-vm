@@ -30,6 +30,7 @@ import {
   dEntryRuntimeArtifactFromVerifiedGuest,
   createPostgresPersonVmScheduledWakeStore,
   productionAdmissionOpen,
+  PERSON_VM_RELEASE_WAKE_RESERVE_MS,
   getDatabase,
   observePersonVmAdmissionLock,
   openDatabaseNotifications,
@@ -162,6 +163,7 @@ import { ProductionPersonVmArtifactsUnavailable } from './production-artifacts.j
 import {
   createProductionScheduledWake,
   createProductionRetainedWake,
+  createProductionScheduledWakeSource,
   type PersonVmWakePreparation,
   type ProductionScheduledWakeSource,
 } from './production-scheduled-wake.js';
@@ -910,12 +912,22 @@ export function createProductionPersonVmHost(input: {
       // The shared client supplies trusted connection options only. Every
       // actual store/admission operation opens its own dedicated SQL client.
       const trustedDatabase = accountDatabase ?? getDatabase();
-      const wakeStore =
-        createPostgresPersonVmScheduledWakeStore(trustedDatabase);
       const formal = deploymentProfile() !== 'dev';
-      const readUpgradeWake = async (signal: AbortSignal) => {
+      const accountScheduledHandoff =
+        input.account && formal ? true : undefined;
+      const wakeStore = createPostgresPersonVmScheduledWakeStore(
+        trustedDatabase,
+        input.account ? 'account' : 'legacy',
+      );
+      const readUpgradeWake = async (
+        signal: AbortSignal,
+        releaseWindow = false,
+      ) => {
         if (!formal) return undefined;
-        const proof = await wakeStore.readUpgradeHandoff(signal);
+        const proof = await wakeStore.readUpgradeHandoff(
+          signal,
+          releaseWindow ? PERSON_VM_RELEASE_WAKE_RESERVE_MS : undefined,
+        );
         // An installed successor must have the live wake runner for this lane.
         if (proof.count && !scheduledWake)
           throw new PersonVmError('ACTIVITY_UNKNOWN');
@@ -1053,7 +1065,7 @@ export function createProductionPersonVmHost(input: {
         diskPool,
         nativeWeb: personNativeWebRoster,
         employeeMaxRunning: employeeRuntime?.maxRunning,
-        ...(!input.account && {
+        ...((!input.account || accountScheduledHandoff) && {
           retainedWake: createProductionRetainedWake(wakeStore),
         }),
         egress,
@@ -1270,6 +1282,7 @@ export function createProductionPersonVmHost(input: {
           providers,
           vm: vmOptions,
           upgradeVmReader: accountReaders.vm,
+          scheduledHandoff: accountScheduledHandoff,
           store: accountStore,
           control: accountControl.control,
           waitForStartupMemory: input.account.waitForStartupMemory,
@@ -1731,15 +1744,27 @@ export function createProductionPersonVmHost(input: {
         });
       }
       lifetime.throwIfAborted();
-      if (!accountWorkbench && bound.scheduledWake) {
+      const wakeSource = accountScheduledHandoff
+        ? createProductionScheduledWakeSource(
+            vm,
+            providers.employeeRuntimeSettings.employeeMaxRunning,
+            trustedDatabase,
+            'account',
+          )
+        : bound.scheduledWake;
+      if (wakeSource && (!accountWorkbench || accountScheduledHandoff)) {
         const wake = createProductionScheduledWake({
           startup,
           database: trustedDatabase,
           admissionOpen: productionAdmissionOpen,
           openedActivityOwnerForStop: startup.openedActivityOwnerForStop,
-          source: bound.scheduledWake,
-          minimumLeadMs: getIdleScheduleGuardMs(
-            providers.configuration.lifecycle,
+          source: wakeSource,
+          ...(accountWorkbench && {
+            account: { observe: accountWorkbench.observeUpgradeActivity },
+          }),
+          minimumLeadMs: Math.max(
+            getIdleScheduleGuardMs(providers.configuration.lifecycle),
+            accountScheduledHandoff ? 2 * PERSON_VM_RELEASE_WAKE_RESERVE_MS : 0,
           ),
           lifetime,
         });
@@ -2233,6 +2258,22 @@ export function createProductionPersonVmHost(input: {
           recoverDetachedVm: (requestId, active, authorize) =>
             recoverDetachedVm(binding, requestId, active, authorize),
           assertNoCommittedWake,
+          ...(accountScheduledHandoff &&
+            scheduledWake && {
+              prepareWake: (request, active) =>
+                scheduledWake!.prepareAccountUpgradeStop(
+                  request,
+                  active,
+                  (tx, checking) =>
+                    withAccountUpgradeAuthority(
+                      trustedDatabase,
+                      context,
+                      checking,
+                      async () => {},
+                      tx,
+                    ),
+                ),
+            }),
         });
       }
       return Object.freeze({
@@ -2653,7 +2694,7 @@ export function createProductionPersonVmHost(input: {
             // Recovery of a joined stop can publish a previously invisible
             // wake without preparing a plan during this drain attempt.
             await assertNoCommittedWake(verifying);
-            const wake = await readUpgradeWake(verifying);
+            const wake = await readUpgradeWake(verifying, true);
             const receipt = Object.freeze({
               stopped: candidates.length,
               ...(wake && { wake }),
@@ -2724,7 +2765,13 @@ export function createProductionPersonVmHost(input: {
               if ((await store.listUpgradeCandidates(signal)).length)
                 throw new PersonVmError('CLEANUP_INCOMPLETE');
               await assertNoCommittedWake(signal);
-              if (receipt.wake && !isDeepStrictEqual(await readUpgradeWake(signal), receipt.wake))
+              if (
+                receipt.wake &&
+                !isDeepStrictEqual(
+                  await readUpgradeWake(signal, true),
+                  receipt.wake,
+                )
+              )
                 throw new PersonVmError('ACTIVITY_UNKNOWN');
               if (
                 upgradeDrained !== receipt ||

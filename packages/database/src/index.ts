@@ -579,6 +579,9 @@ export * from './capabilities/native-schedule-observation-ledger.ts';
 export {
   createPostgresPersonVmScheduledWakeStore,
   PERSON_VM_WAKE_CLAIM_MS,
+  PERSON_VM_RELEASE_WAKE_RESERVE_MS,
+  accountScheduleWakeRef,
+  readAccountScheduleWakeRoster,
   readCompletePersonVmWakeRoster,
   readPersonVmEmployeeInstructions,
   readLockedPersonVmEmployeeInstructions,

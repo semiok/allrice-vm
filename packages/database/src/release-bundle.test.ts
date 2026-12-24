@@ -1,9 +1,11 @@
-import { generateKeyPairSync } from 'node:crypto';
-import { chmod, cp, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  authorizeBackupRestore,
+  sealDisasterRestoreGrant,
   readInstalledRelease,
   releaseDigest,
   sealBackupReceipt,
@@ -206,5 +208,104 @@ describe.skipIf(!['darwin', 'linux'].includes(process.platform))('offline releas
       }));
       await expect(verifyBackupReceipt(root, publicKeyFile)).rejects.toThrow('RELEASE_BUNDLE_SIGNATURE');
     });
+  });
+});
+
+it('accepts an ordinary backup only with independent signed source fencing and exact snapshot custody', async () => {
+  await withBundle(async ({ root, privateKeyFile, publicKeyFile }) => {
+    const layout = {
+      diskRoot: '/source/disks',
+      descriptorPath: '/source/descriptor',
+      dshDirectory: '/source/dsh',
+      controlsHost: '/source/controls',
+      artifactRoot: '/source/volumes',
+      industryRoot: '/source/media',
+      runtimeDisk: {
+        diskPath: '/source/runtime.ext4',
+        candidatePath: '/source/candidate.json',
+      },
+    };
+    const snapshot = {
+      version: 2,
+      kind: 'allrice-backup',
+      sourceRetired: false,
+      layout,
+      operationId: randomUUID(),
+      installationId: randomUUID(),
+      releaseDigest: releaseDigest('release'),
+      host: process.platform + '-arm64',
+      workerUid: 501,
+      runtimeGid: 501,
+      createdAt: new Date().toISOString(),
+      payload: releaseDigest('data'),
+      keys: releaseDigest('keys'),
+      wake: { count: 1, digest: releaseDigest('wake audit') },
+    };
+    await writeFile(join(root, 'snapshot.json'), JSON.stringify(snapshot));
+    await writeFile(join(root, 'data.age'), 'data');
+    await writeFile(join(root, 'keys.age'), 'keys');
+    await sealBackupReceipt(root, privateKeyFile);
+    await expect(authorizeBackupRestore(root, publicKeyFile)).rejects.toThrow(
+      'DISASTER_RESTORE_AUTHORITY_REQUIRED',
+    );
+
+    const recovery = generateKeyPairSync('ed25519');
+    const recoveryPrivate = join(dirname(root), 'recovery-private.pem');
+    const recoveryPublic = join(dirname(root), 'recovery-public.pem');
+    await writeFile(
+      recoveryPrivate,
+      recovery.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      { mode: 0o600 },
+    );
+    await writeFile(
+      recoveryPublic,
+      recovery.publicKey.export({ type: 'spki', format: 'pem' }),
+    );
+    const restoreTarget = {
+      installationId: randomUUID(),
+      hostIdentity: releaseDigest('target host'),
+      instanceKey: releaseDigest('target key'),
+    };
+    const grant = {
+      version: 1,
+      kind: 'allrice-disaster-restore',
+      sourceFenceReference: 'incident-1/source-isolation',
+      backupDigest: releaseDigest(await readFile(join(root, 'backup.json'))),
+      sourceInstallationId: snapshot.installationId,
+      restoreTarget,
+    };
+    const authorization = join(dirname(root), 'authorization');
+    await mkdir(authorization);
+    await writeFile(
+      join(authorization, 'authorization.json'),
+      JSON.stringify(grant),
+    );
+    await sealDisasterRestoreGrant(authorization, recoveryPrivate);
+    await expect(
+      authorizeBackupRestore(root, publicKeyFile, authorization, publicKeyFile),
+    ).rejects.toThrow('DISASTER_RESTORE_AUTHORITY_REQUIRED');
+    await expect(
+      authorizeBackupRestore(
+        root,
+        publicKeyFile,
+        authorization,
+        recoveryPublic,
+      ),
+    ).resolves.toMatchObject({
+      receipt: { ...snapshot },
+      digest: grant.backupDigest,
+      restoreTarget,
+      layout,
+    });
+    const wrong = join(dirname(root), 'different-snapshot');
+    await mkdir(wrong);
+    await writeFile(
+      join(wrong, 'authorization.json'),
+      JSON.stringify({ ...grant, backupDigest: releaseDigest('other') }),
+    );
+    await sealDisasterRestoreGrant(wrong, recoveryPrivate);
+    await expect(
+      authorizeBackupRestore(root, publicKeyFile, wrong, recoveryPublic),
+    ).rejects.toThrow('DISASTER_RESTORE_AUTHORITY_MISMATCH');
   });
 });

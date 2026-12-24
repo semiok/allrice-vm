@@ -13,6 +13,7 @@ import ScheduleService, {
   createEveryScheduleRecord,
   ScheduleId,
   type ScheduleTask,
+  type ScheduleCatalogEntry,
 } from '@deepseek-ai/dsh-schedule';
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
@@ -51,6 +52,7 @@ import {
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
   createDEntryTaskQueue,
+  createPostgresPersonVmScheduledWakeStore,
   readDEntryTeamReturns,
   withDEntryAccountFirstModelDispatch,
   type DEntryTaskClaim,
@@ -164,6 +166,10 @@ import {
   readScheduledMessage,
   // @ts-expect-error The sealed native Guest proof reader is JavaScript.
 } from '../../dsh/allrice-native-web-owner.mjs';
+import {
+  createProductionScheduledWake,
+  createProductionScheduledWakeSource,
+} from './production-scheduled-wake.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
 import * as upgradeFence from './production-upgrade-fence.js';
 import {
@@ -4147,6 +4153,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     confirmHost?: false;
     predecessor?: true;
     gatewayPort?: number;
+    scheduledHandoff?: true;
     verifyDetached?: Parameters<typeof createAccountUpgradeLeaseFence>[1];
   }) {
     const { db } = fixture;
@@ -4177,6 +4184,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     const readers = createAccountUpgradeReaders(db, store, account);
 
     let scheduleEnabled = false;
+    let catalog: ScheduleCatalogEntry[] = [];
     let joinUnconfirmed = false;
     let revision = 0;
     const native = {
@@ -4185,13 +4193,23 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           _host: DEntryAccountHostKey,
           _signal: AbortSignal,
           frozen?: { owner: string },
-        ): Promise<{ quiet: boolean; revision: number; busy?: boolean }> => {
+          handoff?: true,
+        ): Promise<{
+          quiet: boolean;
+          revision: number;
+          busy?: boolean;
+          catalog?: ScheduleCatalogEntry[];
+        }> => {
           expect(_host).toEqual(host);
           expect(frozen?.owner).toBeTruthy();
           expect((await store.read(host.personId))?.leaseOwner).toBe(
             frozen?.owner,
           );
-          return { quiet: !scheduleEnabled, revision };
+          return {
+            quiet: handoff || !scheduleEnabled,
+            revision,
+            ...(handoff && { catalog }),
+          };
         },
       ),
       idleSampleCurrent: (_host: DEntryAccountHostKey, sampled: number) =>
@@ -4239,6 +4257,13 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       : h.disk;
     // Preserve late fixture hooks on the actual physical detach.
     if (disk !== h.disk) disk.detach = (...args) => h.disk.detach(...args);
+    const upgradeActivity = createAccountUpgradeActivity({
+      vmStore: readers.vm,
+      accountStore: readers.account,
+      native,
+      scheduledHandoff: options?.scheduledHandoff,
+      ...(options?.predecessor && { predecessor: { inspectAccountGuestJob } }),
+    });
     const vm = new PersonVmService({
       ...h.options,
       disk: withAccountUpgradeDetachReceipt(disk, () => db),
@@ -4273,14 +4298,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           });
         },
       },
-      upgradeActivity: createAccountUpgradeActivity({
-        vmStore: readers.vm,
-        accountStore: readers.account,
-        native,
-        ...(options?.predecessor && {
-          predecessor: { inspectAccountGuestJob },
-        }),
-      }),
+      upgradeActivity,
       ...(options?.confirmHost !== false && { observeOwnedStop: confirmStop }),
     });
     async function confirmStop() {
@@ -4293,6 +4311,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       recoverPermits?: true;
       authorize?: () => Promise<void>;
       beforeDispatch?: () => void | Promise<void>;
+      prepareWake?: Parameters<typeof stopAccountForUpgrade>[0]['prepareWake'];
       signal?: AbortSignal;
       withDispatchAuthority?: Parameters<
         typeof stopAccountForUpgrade
@@ -4310,6 +4329,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           withBrowserFence: idle.withUpgradeBrowserFence,
           ...(options?.recoverPermits && { admission }),
           authorize: options?.authorize ?? (async () => {}),
+          prepareWake: options?.prepareWake,
           ...(options?.recoverDetachedVm && {
             recoverDetachedVm: options.recoverDetachedVm,
           }),
@@ -4342,6 +4362,12 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       drain,
       native,
       inspectAccountGuestJob,
+      upgradeActivity,
+      setCatalog(rows: ScheduleCatalogEntry[]) {
+        catalog = rows;
+        scheduleEnabled = rows.some(({ status }) => status === 'active');
+        revision++;
+      },
       holdOldGuest: () => {
         oldJobExited = false;
       },
@@ -4359,6 +4385,215 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       },
     };
   }
+
+  it('drains an Account Host with recurring and once wakes, then the gated successor claims the exact stopped epoch once', async () => {
+    const f = await setup({ scheduledHandoff: true });
+    const workspaceId = f.tenant.workspace;
+    const login = await createSession(f.binding.personId);
+    const context = await authenticateSession(login.token, {
+      organizationId: f.binding.organizationId,
+      workspaceId,
+    });
+    if (!context) throw Error('Missing fixture login');
+    await f.db`update person_virtual_machines set verified_web_slot_capacity=2
+      where person_id=${f.binding.personId}`;
+    const employee = await createEmployeeInstance(context, {
+      workspaceId,
+      expectedOwnerId: f.binding.personId,
+      requestId: randomUUID(),
+      profile: { name: 'Schedule handoff' },
+    });
+    const thread = await createChatSession(
+      context,
+      {
+        workspaceId,
+        employeeInstanceId: employee.id,
+        title: 'Schedule handoff',
+      },
+      { executionGeneration: '4.0' },
+    );
+    const sessionId = SessionId(randomUUID());
+    const workspace = randomUUID();
+    const preset = dEntryEmployeeAgentPresetId(
+      employee.id,
+      employee.revision,
+      employee.source.employeeVersionId,
+    );
+    await f.db.begin(async (tx) => {
+      await tx`insert into allrice_d_entry_employee_presets
+        (id,organization_id,workspace_id,person_id,employee_instance_id,employee_revision,employee_version_id,instructions)
+        values (${preset},${f.binding.organizationId},${workspaceId},${f.binding.personId},
+          ${employee.id},${employee.revision},${employee.source.employeeVersionId},'fixture')`;
+      await tx`insert into allrice_d_entry_employee_root_claims
+        (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+        values (${thread.id},${randomUUID()},${f.binding.vmId},${workspace},${preset})`;
+      await tx`insert into allrice_d_entry_employee_sessions
+        (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,native_workspace_id,cwd,preset_id)
+        values (${f.binding.vmId},${sessionId},${f.binding.organizationId},${workspaceId},${f.binding.personId},
+          ${employee.id},${thread.id},${workspace},${'/work/employees/' + employee.id},${preset})`;
+    });
+    const upcoming = Date.now() + 20 * 60_000;
+    const first = {
+      id: ScheduleId('once'),
+      kind: 'at',
+      status: 'active',
+      scheduledAt: new Date(upcoming).toISOString(),
+      target: { kind: 'session', sessionId },
+      involvedSessionIds: [sessionId],
+      prompt: 'fixture once',
+      title: 'once',
+    } satisfies ScheduleCatalogEntry;
+    const repeat = {
+      ...createEveryScheduleRecord(
+        ScheduleId('recurring'),
+        'fixture recurring',
+        15 * 60,
+        upcoming,
+        'recurring',
+      ),
+      status: 'active',
+      target: first.target,
+      involvedSessionIds: [sessionId],
+    } satisfies ScheduleCatalogEntry;
+    f.setCatalog([first, repeat]);
+    const lifetime = new AbortController();
+    const scheduleStore = createPostgresPersonVmScheduledWakeStore(
+      f.db,
+      'account',
+    );
+    const successorReady = vi.fn<
+      NonNullable<
+        import('@allrice/person-vm').PersonVmRuntimePort['assertScheduledReady']
+      >
+    >(async (_binding, _signal, expected) => {
+      expect(expected?.map(({ id }) => id).sort()).toEqual([
+        'once',
+        'recurring',
+      ]);
+    });
+    const successorOpened = vi.fn<
+      NonNullable<
+        import('@allrice/person-vm').PersonVmRuntimePort['afterAccountPhysicalStart']
+      >
+    >(async (binding) => {
+      const { record } = await f.account.reserve(binding);
+      await f.account.registerJob(record.key, randomUUID());
+      await f.account.publishReady(record.key);
+    });
+    const successor = new PersonVmService({
+      ...f.h.options,
+      store: f.store,
+      nativeWeb: {
+        prepare: async () => {
+          throw Error('requires scheduled authority');
+        },
+      },
+      native: {
+        ...f.h.native,
+        observesStartDispatch: true,
+        async startWithWebEndpoints(
+          receipt,
+          active,
+          _egress,
+          onDispatch,
+          authorize,
+        ) {
+          if (!authorize) throw Error('Missing native dispatch authority');
+          await authorize(active, async (locked) => {
+            onDispatch?.();
+            await f.h.native.start(receipt.binding, locked);
+          });
+        },
+        async prepareWebEndpoints(binding, roster) {
+          const port = { hostPort: 32840, guestPort: 32841 };
+          return {
+            binding,
+            rosterDigest: roster.digest,
+            slots: [port],
+            endpoints: roster.entries.map((entry) => ({ ...entry, ...port })),
+          };
+        },
+        async assertWebEndpoints() {},
+      },
+      runtime: {
+        ...f.h.runtime,
+        async retireAfterNativeStop() {},
+        afterAccountPhysicalStart: successorOpened,
+        assertScheduledReady: successorReady,
+      },
+    });
+    const source = createProductionScheduledWakeSource(
+      successor,
+      2,
+      f.db,
+      'account',
+    );
+    let admit = false;
+    const wake = createProductionScheduledWake({
+      startup: { activityCatalogs: () => [] },
+      database: f.db,
+      account: f.upgradeActivity,
+      source,
+      lifetime: lifetime.signal,
+      admissionOpen: () => admit,
+    });
+    try {
+      await wake.pause(vmSignal());
+      const prepareWake = (
+        request: Parameters<typeof wake.prepareAccountUpgradeStop>[0],
+        signal: AbortSignal,
+      ) =>
+        wake.prepareAccountUpgradeStop(request, signal, async (tx, active) => {
+          await assertDEntryCutoverAdmission(tx, 'account', active);
+        });
+      await f.drain({ prepareWake });
+      expect(await f.account.read(f.binding.personId)).toMatchObject({
+        phase: 'stopped',
+      });
+      const [plan] = await f.db`update person_vm_scheduled_wakes
+        set wake_at=clock_timestamp()-interval '1 second'
+        where person_id=${f.binding.personId} returning plan_id`;
+      expect(plan?.plan_id).toBeDefined();
+      const proof = await scheduleStore.readUpgradeHandoff(vmSignal());
+      expect(proof.count).toBe(1);
+      const restarted = createProductionScheduledWake({
+        startup: { activityCatalogs: () => [] },
+        database: f.db,
+        account: f.upgradeActivity,
+        source,
+        lifetime: lifetime.signal,
+        admissionOpen: () => admit,
+      });
+      restarted.start();
+      await vi.waitFor(() => expect(restarted.readyForRecovery()).toBe(true));
+      expect(await scheduleStore.readUpgradeHandoff(vmSignal())).toEqual(proof);
+      expect(successorOpened).not.toHaveBeenCalled();
+      admit = true;
+      await vi.waitFor(
+        () => expect(successorReady).toHaveBeenCalledOnce(),
+        9000,
+      );
+      await vi.waitFor(async () =>
+        expect(
+          await scheduleStore.readUpgradeHandoff(vmSignal()),
+        ).toMatchObject({ count: 0 }),
+      );
+      expect(await f.store.read(f.binding.personId)).toMatchObject({
+        phase: 'running',
+        leaseEpoch: f.binding.leaseEpoch + 1,
+      });
+      expect(
+        await f.db`select state,attempts from person_vm_scheduled_wakes
+        where plan_id=${plan!.plan_id}`,
+      ).toEqual([{ state: 'ready', attempts: 1 }]);
+      expect(await scheduleStore.claim(300_000)).toBeNull();
+      expect(successorOpened).toHaveBeenCalledOnce();
+      await restarted.close();
+    } finally {
+      lifetime.abort();
+      await wake.close();
+    }
+  }, 25_000);
 
   async function predecessorGatewayPermit(
     f: Awaited<ReturnType<typeof setup>>,

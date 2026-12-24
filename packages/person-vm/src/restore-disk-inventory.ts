@@ -1,6 +1,6 @@
-import { open, readFile, readdir, rename, rm } from 'node:fs/promises';
-import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, open, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { PersonVmError } from './contract.ts';
 import { DiskPoolLedger, privatePersonVmDirectory, syncDiskPoolDirectory } from './disk-pool-ledger.ts';
@@ -9,9 +9,85 @@ import type { EncryptedPersonVmDisk, PersonDisk } from './encrypted-disk.ts';
 import { createPersonVmStorageProvider, type PersonVmStoragePlatform } from './storage-provider.ts';
 
 type Plan = Awaited<ReturnType<EncryptedPersonVmDisk['planRestoreIdentity']>>;
+type Identity = Pick<Plan, 'original' | 'imageReceipt' | 'keyReceipt'>;
+type Update = { name: string; before: string; next: string };
+type Inventory = {
+  version: 1;
+  scope: {
+    operationId: string;
+    root: string;
+    keyRoot: string;
+    disks: readonly PersonDisk[];
+  };
+  formal: [string, Identity][];
+  stock: [string, Identity][];
+  updates: Update[];
+};
+
 const invalid = () => new PersonVmError('CLEANUP_INCOMPLETE');
 
-/** Called on a verified copy exclusively owned by the restore operation. */
+export async function readRestoredDiskJournal<T>(
+  path: string,
+): Promise<T | undefined> {
+  const file = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  ).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  });
+  if (!file) return;
+  try {
+    const stat = await file.stat();
+    if (
+      !stat.isFile() ||
+      stat.nlink !== 1 ||
+      (stat.mode & 0o777) !== 0o600 ||
+      stat.uid !== process.getuid?.() ||
+      stat.size > 32 * 1024 * 1024
+    )
+      throw invalid();
+    const bytes = await file.readFile();
+    if (bytes.length !== stat.size) throw invalid();
+    return JSON.parse(bytes.toString());
+  } finally {
+    await file.close();
+  }
+}
+
+async function publish(
+  path: string,
+  staging: string,
+  contents: string,
+  assert?: () => Promise<void>,
+) {
+  await rm(staging, { force: true });
+  try {
+    const file = await open(staging, 'wx', 0o600);
+    try {
+      await file.writeFile(contents);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await assert?.();
+    await rename(staging, path);
+    await syncDiskPoolDirectory(dirname(path));
+  } finally {
+    await rm(staging, { force: true });
+  }
+}
+
+export function recordRestoredDiskJournal(path: string, value: unknown) {
+  return publish(path, path + '.tmp', JSON.stringify(value));
+}
+
+function identity({ original, imageReceipt, keyReceipt }: Plan): Identity {
+  return { original, imageReceipt, keyReceipt };
+}
+
+/** Validate every source seal and persist its custody before changing the
+ * outer manifests. Replay only the original or exact published identities. */
 export async function rebindRestoredDiskInventory(
   configuration: {
     root: string;
@@ -22,82 +98,177 @@ export async function rebindRestoredDiskInventory(
   disks: readonly PersonDisk[],
   signal: AbortSignal,
   assertStopped: () => Promise<void>,
+  restore: {
+    operationId: string;
+    journalRoot: string;
+    prepareFormal(disk: PersonDisk, plan: Plan): Promise<void>;
+  },
 ) {
+  const { operationId, journalRoot } = restore;
+  if ((await privatePersonVmDirectory(journalRoot)) !== journalRoot)
+    throw invalid();
   const { runtime } = createPersonVmStorageProvider(configuration);
   const stock = createPersonVmStorageProvider({
     ...configuration,
     root: join(configuration.root, '.preprovision-images'),
     keyRoot: join(configuration.keyRoot, '.preprovision-keys'),
   }).runtime;
-  const ledger = new DiskPoolLedger(configuration.root);
-  const snapshot = await ledger.read(signal, true);
+  const scope = {
+    operationId,
+    root: configuration.root,
+    keyRoot: configuration.keyRoot,
+    disks,
+  };
+  const journal = join(journalRoot, 'inventory.json');
+  const previous = await readRestoredDiskJournal<Inventory>(journal);
+  if (
+    previous &&
+    (previous.version !== 1 || !isDeepStrictEqual(previous.scope, scope))
+  )
+    throw invalid();
   const formal = new Map<string, Plan>();
-  const byRef = new Map<string, Plan>();
+  const stockPlans = new Map<string, Plan>();
   const recorded = new Set(disks.map(({ vmId }) => vmId));
   const found = new Set(await runtime.listFormalDiskIds(signal));
   if (recorded.size !== disks.length || !isDeepStrictEqual(recorded, found))
     throw invalid();
-  for (const disk of disks)
-    formal.set(disk.vmId, await runtime.planRestoreIdentity(disk, signal));
-  for (const [vmId, claim] of snapshot.bound) {
-    const plan = formal.get(vmId);
-    if (!plan) continue; // historical claim whose disk has since been purged
-    if (plan.original.poolClaimId !== claim.intent.id ||
-        plan.original.poolSource !== claim.source)
-      throw invalid();
-    byRef.set(claim.ref, plan);
+  const priorFormal = new Map(previous?.formal);
+  if (previous && priorFormal.size !== disks.length) throw invalid();
+  await assertStopped();
+  for (const disk of disks) {
+    const prior = priorFormal.get(disk.vmId);
+    if (previous && !prior) throw invalid();
+    formal.set(
+      disk.vmId,
+      await runtime.planRestoreIdentity(disk, signal, operationId, prior),
+    );
   }
-  for (const [vmId, plan] of formal)
-    if (plan.original.poolClaimId && !snapshot.bound.has(vmId))
-      throw invalid();
+
   const remainingStock = new Set(await stock.listFormalDiskIds(signal));
-  for (const { entry } of snapshot.slots) {
-    if (!entry || ['bound', 'retired', 'released-before-write'].includes(entry.state)) continue;
-    if (entry.state !== 'ready' || !remainingStock.delete(entry.ref) || byRef.has(entry.ref))
-      throw invalid();
-    byRef.set(entry.ref, await stock.planRestoreIdentity({ vmId: entry.ref, tier: 'warm' }, signal));
+  const ledgerRoot = await privatePersonVmDirectory(
+    join(configuration.root, '.preprovision-ledger'),
+  );
+  const updates: Update[] = previous?.updates ?? [];
+  const staging = ledgerRoot && join(ledgerRoot, '.stage-' + operationId);
+  if (previous) {
+    for (const [ref, prior] of previous.stock) {
+      if (!remainingStock.delete(ref) || !prior) throw invalid();
+      stockPlans.set(
+        ref,
+        await stock.planRestoreIdentity(
+          { vmId: ref, tier: 'warm' },
+          signal,
+          operationId,
+          prior,
+        ),
+      );
+    }
+  } else {
+    const ledger = new DiskPoolLedger(configuration.root);
+    const snapshot = await ledger.read(signal, true);
+    const byRef = new Map<string, Plan>();
+    for (const [vmId, claim] of snapshot.bound) {
+      const plan = formal.get(vmId);
+      if (!plan) continue; // historical claim whose disk has since been purged
+      if (
+        plan.original.poolClaimId !== claim.intent.id ||
+        plan.original.poolSource !== claim.source
+      )
+        throw invalid();
+      byRef.set(claim.ref, plan);
+    }
+    for (const [vmId, plan] of formal)
+      if (plan.original.poolClaimId && !snapshot.bound.has(vmId))
+        throw invalid();
+    for (const { entry } of snapshot.slots) {
+      if (
+        !entry ||
+        ['bound', 'retired', 'released-before-write'].includes(entry.state)
+      )
+        continue;
+      if (
+        entry.state !== 'ready' ||
+        !remainingStock.delete(entry.ref) ||
+        byRef.has(entry.ref)
+      )
+        throw invalid();
+      const plan = await stock.planRestoreIdentity(
+        { vmId: entry.ref, tier: 'warm' },
+        signal,
+        operationId,
+      );
+      stockPlans.set(entry.ref, plan);
+      byRef.set(entry.ref, plan);
+    }
+    if (ledgerRoot)
+      for (const name of await readdir(ledgerRoot)) {
+        signal.throwIfAborted();
+        if (name.startsWith('.stage-')) throw invalid();
+        if (!/^[0-2]\.\d+\.json$/.test(name)) continue;
+        const before = await readFile(join(ledgerRoot, name), 'utf8');
+        const entry = JSON.parse(before);
+        const plan = byRef.get(entry.ref);
+        if (!plan || typeof entry.proof !== 'string') continue;
+        const proof = JSON.parse(entry.proof);
+        const original = readStockFileReceipts(proof);
+        if (!matchesStockManifest(plan.original, original.image, true))
+          throw invalid();
+        updates.push({
+          name,
+          before,
+          next: JSON.stringify({
+            ...entry,
+            proof: JSON.stringify({
+              ...proof,
+              image: plan.imageReceipt,
+              key: plan.keyReceipt,
+            }),
+          }),
+        });
+      }
   }
   if (remainingStock.size) throw invalid();
-  const ledgerRoot = await privatePersonVmDirectory(join(configuration.root, '.preprovision-ledger'));
-  const updates = [];
-  if (ledgerRoot) for (const name of await readdir(ledgerRoot)) {
-    signal.throwIfAborted();
-    if (name.startsWith('.stage-')) throw invalid();
-    if (!/^[0-2]\.\d+\.json$/.test(name)) continue;
+  for (const { name, before, next } of updates) {
+    if (!ledgerRoot || !/^[0-2]\.\d+\.json$/.test(name)) throw invalid();
     const path = join(ledgerRoot, name);
-    const before = await readFile(path, 'utf8');
-    const entry = JSON.parse(before);
-    const plan = byRef.get(entry.ref);
-    if (!plan || typeof entry.proof !== 'string') continue;
-    const proof = JSON.parse(entry.proof);
-    const original = readStockFileReceipts(proof);
-    if (!matchesStockManifest(plan.original, original.image, true))
+    const info = await lstat(path);
+    if (
+      !info.isFile() ||
+      info.nlink !== 1 ||
+      info.uid !== process.getuid?.() ||
+      (info.mode & 0o777) !== 0o600
+    )
       throw invalid();
-    const next = JSON.stringify({
-      ...entry, proof: JSON.stringify({ ...proof, image: plan.imageReceipt, key: plan.keyReceipt }),
-    });
-    updates.push({ path, before, next });
+    const current = await readFile(path, 'utf8');
+    if (current !== before && current !== next) throw invalid();
+  }
+  if (!previous) {
+    for (const disk of disks)
+      await restore.prepareFormal(disk, formal.get(disk.vmId)!);
+    await assertStopped();
+    await recordRestoredDiskJournal(journal, {
+      version: 1,
+      scope,
+      updates,
+      formal: [...formal].map(([id, plan]) => [id, identity(plan)]),
+      stock: [...stockPlans].map(([id, plan]) => [id, identity(plan)]),
+    } satisfies Inventory);
   }
   await assertStopped();
-  for (const plan of new Set([...byRef.values(), ...formal.values()]))
+  for (const plan of [...formal.values(), ...stockPlans.values()])
     await plan.apply();
-  for (const { path, before, next } of updates) {
-    const staging = join(ledgerRoot!, '.restore-' + randomUUID());
-    try {
-      const file = await open(staging, 'wx', 0o600);
-      try {
-        await file.writeFile(next);
-        await file.sync();
-      } finally {
-        await file.close();
-      }
+  for (const { name, before, next } of updates) {
+    const path = join(ledgerRoot!, name);
+    if ((await readFile(path, 'utf8')) === next) continue;
+    await publish(path, staging!, next, async () => {
       signal.throwIfAborted();
-      if (before !== await readFile(path, 'utf8')) throw invalid();
-      await rename(staging, path);
-      await syncDiskPoolDirectory(ledgerRoot!);
-    } finally {
-      await rm(staging, { force: true });
-    }
+      if (before !== (await readFile(path, 'utf8'))) throw invalid();
+    });
+  }
+  if (staging) {
+    await rm(staging, { force: true });
+    await syncDiskPoolDirectory(ledgerRoot!);
+    await new DiskPoolLedger(configuration.root).read(signal, true);
   }
   for (const disk of disks) {
     const seen = await runtime.inspect(disk.vmId, signal);

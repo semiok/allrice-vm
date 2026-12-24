@@ -92,7 +92,8 @@ def read_restore_target(path):
     return value
 
 
-def claim_restore(install, receipt):
+def claim_restore(install, authority, operation_id):
+    receipt = authority['receipt']
     directory = Path('/var/lib/allrice-ops' if sys.platform == 'linux' else '/var/db/allrice-ops') / 'restores'
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     for parent in (directory, directory.parent):
@@ -100,8 +101,9 @@ def claim_restore(install, receipt):
         require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
                 'OPS_RESTORE_CLAIM_DIRECTORY_INVALID')
     claim = directory / (receipt['operationId'] + '.json')
-    body = json.dumps({'root': str(install.root), 'target': receipt['restoreTarget'],
-                       'source': receipt['installationId']}, sort_keys=True).encode()
+    body = json.dumps({'root': str(install.root), 'target': authority['restoreTarget'],
+                       'source': receipt['installationId'], 'digest': authority['digest'],
+                       'operationId': operation_id}, sort_keys=True).encode()
     with tempfile.NamedTemporaryFile(dir=directory, prefix='.claim-') as record:
         record.write(body)
         record.flush()
@@ -193,6 +195,7 @@ def backup(install, env, release, operation_id, destination, quiet, target_insta
         'runtimeGid': install.site['runtimeGid'],
         'payload': checksum(stage / 'data.age'), 'keys': checksum(stage / 'keys.age'),
         'wake': quiet['wake'],
+        'layout': release['layout'],
     })
     sync_directory(stage)
     sync_directory(stage.parent)
@@ -252,40 +255,182 @@ def publish_retired_backup(install, retired, destination):
     return receipt
 
 
-def restore_copy(install, path, env, release, wanted):
+def authorize_restore(install, path, grant, release):
     path = sealed_path(path)
-    receipt = install.control(['verify-backup', path, install.site['backupSourcePublicKey']])
-    require(receipt['sourceRetired'] and receipt['releaseDigest'] == release['manifestDigest']
+    source_key = operator_file(sealed_path(install.site['backupSourcePublicKey']))
+    args = ['authorize-restore', path, source_key]
+    if grant:
+        args += [sealed_path(grant), operator_file(sealed_path(install.site['disasterRecoveryPublicKey']))]
+    authority = install.control(args)
+    receipt = authority['receipt']
+    require(receipt['releaseDigest'] == release['manifestDigest']
             and receipt['host'] == release['manifest']['target']
             and receipt['workerUid'] == install.site['workerUid']
             and receipt['runtimeGid'] == install.site['runtimeGid']
             and receipt['installationId'] != release['installation']['installationId'],
-            'OPS_RESTORE_SOURCE_FENCE_OR_RELEASE_MISMATCH')
-    require(receipt['restoreTarget'] == restore_target(install, release['installation']['installationId']),
+            'OPS_RESTORE_RELEASE_OR_INSTALLATION_MISMATCH')
+    require(authority['restoreTarget'] == restore_target(install, release['installation']['installationId']),
             'OPS_RESTORE_TARGET_MISMATCH')
+    return authority
+
+
+def database_admin_environment(install, env):
+    target = pg_environment(env['DATABASE_URL'])
+    admin_path = operator_file(sealed_path(install.site['databaseAdminUrlFile']), secret=True)
+    admin = pg_environment(admin_path.read_text().strip(), maintenance=True)
+    require((target['PGHOST'], target['PGPORT']) == (admin['PGHOST'], admin['PGPORT']),
+            'OPS_DATABASE_ADMIN_TARGET_CHANGED')
+    return target, {**admin, 'PGDATABASE': 'postgres'}
+
+
+def restore_database(install, env, dump, scratch, operation_id, digest):
+    target, admin = database_admin_environment(install, env)
+    name = target['PGDATABASE']
+    stage = 'allrice_restore_' + UUID(operation_id).hex
+    marker = 'allrice restore ' + operation_id + ' ' + digest
+    require(stage != name, 'OPS_RESTORE_DATABASE_TARGET_INVALID')
+    psql = ['psql', '-X', '-w', '-Atq', '-v', 'ON_ERROR_STOP=1']
+
+    def lookup(database):
+        result = install.run([*psql, '-v', 'database=' + database], env=admin, stdin=b"""
+            select json_build_object('owner',pg_get_userbyid(datdba),'marker',shobj_description(oid,'pg_database'))
+            from pg_database where datname=:'database';
+        """).strip()
+        return json.loads(result) if result else None
+
+    def marked(record):
+        return record == {'owner': target['PGUSER'], 'marker': marker}
+
+    final = lookup(name)
+    if final:
+        require(marked(final) and lookup(stage) is None, 'OPS_RESTORE_DATABASE_EXISTS')
+        return
+    found = lookup(stage)
+    if not found:
+        install.run(['createdb', '--maintenance-db', 'postgres', '--template', 'template0',
+                     '--owner', target['PGUSER'], '--', stage], env=admin)
+        found = lookup(stage)
+    require(found and found['owner'] == target['PGUSER'] and found['marker'] in (None, marker),
+            'OPS_RESTORE_STAGING_DATABASE_CHANGED')
+    if not marked(found):
+        require(dump is not None, 'OPS_RESTORE_DATABASE_DUMP_REQUIRED')
+        commands = scratch / 'postgres.sql'
+        install.run(['pg_restore', '--exit-on-error', '--no-owner', '--no-privileges',
+                     '--file', commands, dump], limit=86400)
+        # The dump and this ownership marker commit in the same transaction.
+        # The final database name is published only after that exact commit.
+        install.run([*psql, '--single-transaction', '-f', commands,
+                     '-c', f"COMMENT ON DATABASE {stage} IS '{marker}'"],
+                    env={**target, 'PGDATABASE': stage}, capture=False, limit=86400)
+    require(marked(lookup(stage)), 'OPS_RESTORE_DATABASE_COMMIT_UNCONFIRMED')
+    install.run([*psql, '-v', 'stage=' + stage, '-v', 'target=' + name], env=admin,
+                stdin=b'alter database :"stage" rename to :"target";\n')
+    require(marked(lookup(name)), 'OPS_RESTORE_DATABASE_COMMIT_UNCONFIRMED')
+
+
+def entry_identity(path):
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode), 'OPS_RESTORE_PATH_CHANGED')
+    return [info.st_dev, info.st_ino]
+
+
+def durable_tree(path):
+    for entry in path.iterdir():
+        if entry.is_dir():
+            durable_tree(entry)
+        else:
+            with entry.open('rb') as file:
+                os.fsync(file.fileno())
+    sync_directory(path)
+
+
+def copy_component(install, archive, destination, journal, operation_id, name):
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root_identity = entry_identity(destination)
+    stage = destination / ('.allrice-restore-' + operation_id)
+    record_path = journal / (name + '.json')
+    if record_path.exists():
+        record = load(operator_file(record_path, secret=True))
+        require(record['path'] == str(destination) and record['root'] == root_identity,
+                'OPS_RESTORE_COMPONENT_REPLACED')
+    else:
+        require(archive is not None and all(path == stage for path in destination.iterdir()),
+                'OPS_RESTORE_ROOT_NOT_EMPTY')
+        stage.mkdir(mode=0o700, exist_ok=True)
+        info = stage.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+                'OPS_RESTORE_STAGE_INVALID')
+        files = stage / 'files'
+        if files.exists():
+            # Only this operation's private, unpublished extraction is retried.
+            shutil.rmtree(files)
+        extract_archive(install, archive, files)
+        require(not any(path == files / stage.name for path in files.iterdir()),
+                'OPS_RESTORE_STAGE_NAME_COLLISION')
+        durable_tree(files)
+        sync_directory(stage)
+        sync_directory(destination)
+        mode = files.stat()
+        record = {
+            'path': str(destination), 'root': root_identity,
+            'owner': [mode.st_uid, mode.st_gid, stat.S_IMODE(mode.st_mode)],
+            'entries': {entry.name: entry_identity(entry) for entry in files.iterdir()},
+        }
+        atomic_json(record_path, record)
+    files = stage / 'files'
+    require(all(path == stage or path.name in record['entries'] for path in destination.iterdir()),
+            'OPS_RESTORE_UNACCOUNTED_FILE')
+    for name, expected in record['entries'].items():
+        entry = destination / name
+        staged = files / name
+        if not entry.exists():
+            require(entry_identity(staged) == expected, 'OPS_RESTORE_STAGED_FILE_CHANGED')
+            os.rename(staged, entry)
+        require(not staged.exists() and entry_identity(entry) == expected,
+                'OPS_RESTORE_COMPONENT_REPLACED')
+    os.chown(destination, *record['owner'][:2])
+    destination.chmod(record['owner'][2])
+    sync_directory(destination)
+    if files.exists():
+        files.rmdir()
+        sync_directory(stage)
+    if stage.exists():
+        stage.rmdir()
+    sync_directory(destination)
+
+
+def restore_copy(install, source, env, release, authority, operation_id, journal):
+    claim_restore(install, authority, operation_id)
     data = components(install, env, release)
-    require(all(not path.exists() or not any(path.iterdir()) for path in data.values()),
-            'OPS_RESTORE_ROOT_NOT_EMPTY')
-    claim_restore(install, receipt)
-    with tempfile.TemporaryDirectory(dir=install.state, prefix='restore-copy-') as temporary:
-        directory = Path(temporary)
-        payload = directory / 'payload.tar'
-        keys = directory / 'keys.tar'
-        for source, output, identity in [('data', payload, 'backupIdentityFile'),
-                                         ('keys', keys, 'backupKeyIdentityFile')]:
+    complete = journal / 'copy-complete.json'
+    if complete.exists():
+        require(load(operator_file(complete, secret=True)) == authority, 'OPS_RESTORE_SOURCE_CHANGED')
+        return
+    scratch = journal / 'copy'
+    if scratch.exists():
+        # The installation lock is inherited by copy subprocesses. These
+        # plaintext copies are private and solely owned by this transaction.
+        shutil.rmtree(scratch)
+    scratch.mkdir(mode=0o700)
+    try:
+        for name, identity in [('data', 'backupIdentityFile'), ('keys', 'backupKeyIdentityFile')]:
+            envelope = scratch / (name + '.age')
+            shutil.copyfile(sealed_path(source) / envelope.name, envelope)
+            require(checksum(envelope) == authority['receipt']['payload' if name == 'data' else 'keys'],
+                    'OPS_RESTORE_BACKUP_CHANGED')
+            archive = scratch / (name + '.tar')
             install.run([install.site['age'], '-d', '-i', sealed_path(install.site[identity]),
-                         '-o', output, path / (source + '.age')], limit=86400)
-        content = directory / 'content'
-        key_content = directory / 'key-content'
-        extract_archive(install, payload, content)
-        extract_archive(install, keys, key_content)
-        require(load(key_content / 'database-keys.json') == database_keys(env),
+                         '-o', archive, envelope], limit=86400)
+            envelope.unlink()
+            extract_archive(install, archive, scratch / name)
+            archive.unlink()
+        require(load(scratch / 'keys/database-keys.json') == database_keys(env),
                 'OPS_RESTORE_DATABASE_ENCRYPTION_KEY_CHANGED')
-        wanted()
-        install.run(['pg_restore', '--exit-on-error', '--single-transaction', '--no-owner',
-                     '--no-privileges', '-d', pg_environment(env['DATABASE_URL'])['PGDATABASE'],
-                     content / 'postgres.dump'], env=pg_environment(env['DATABASE_URL']), limit=86400)
+        restore_database(install, env, scratch / 'data/postgres.dump', scratch,
+                         operation_id, authority['digest'])
         for name, destination in data.items():
-            extract_archive(install, (key_content if name == 'keys' else content) / (name + '.tar'),
-                            destination)
-    return receipt
+            archive = scratch / ('keys' if name == 'keys' else 'data') / (name + '.tar')
+            copy_component(install, archive, destination, journal, operation_id, name)
+        atomic_json(complete, authority)
+    finally:
+        shutil.rmtree(scratch)

@@ -607,6 +607,7 @@ it('resumes startup and wake if a drain recovery makes a wake eligible', async (
     dispatchUpgradeStop: vi.fn(),
     prepareStopWithWake: vi.fn(),
     prepareUpgradeStop: vi.fn(),
+    prepareAccountUpgradeStop: vi.fn(),
     readyForRecovery: vi.fn(() => false),
   };
   io.upgradeWake.mockReturnValueOnce(wake);
@@ -657,6 +658,7 @@ it('requires an exact explicit shutdown claim and leaves every committed wake wi
     dispatchUpgradeStop: vi.fn(),
     prepareStopWithWake: vi.fn(),
     prepareUpgradeStop: vi.fn(),
+    prepareAccountUpgradeStop: vi.fn(),
     readyForRecovery: vi.fn(() => false),
   };
   io.upgradeWake.mockReturnValueOnce(wake);
@@ -714,6 +716,7 @@ it('joins the claimed wake before fencing its next epoch on ordinary shutdown', 
     dispatchUpgradeStop: vi.fn(),
     prepareStopWithWake: vi.fn(),
     prepareUpgradeStop: vi.fn(),
+    prepareAccountUpgradeStop: vi.fn(),
     readyForRecovery: vi.fn(() => false),
   });
   vi.spyOn(
