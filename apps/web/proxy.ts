@@ -13,11 +13,19 @@ import {
   portalAuthEnabled,
   resolvePortal,
   isEmployeePortalHost,
+  isSinglePortalHost,
+  isAdminConsolePath,
 } from './lib/portal/config';
 import {
   portalSessionCookieName,
   verifyPortalSession,
 } from './lib/portal/session';
+
+import {
+  browserSessionCookieName,
+  deploymentPortal,
+  productionPortalOrigin,
+} from './server/portal-hosts.mjs';
 
 const publicPaths = new Set([
   // Opaque state only relays to the originating tenant; that callback verifies
@@ -103,12 +111,15 @@ export function portalGate(request: NextRequest) {
     response.headers.set('Referrer-Policy', 'no-referrer');
     return response;
   }
-  const unified = isUnifiedPortalHost(request.headers.get('host'));
-  if (
-    isEmployeePortalHost(request.headers.get('host')) &&
-    /^\/runtime-console(\/|$)/.test(request.nextUrl.pathname)
-  )
-    return NextResponse.redirect(new URL('/', request.url));
+  const host = request.headers.get('host');
+  const origin = productionPortalOrigin(host);
+  if (deploymentPortal() && !origin)
+    return new NextResponse('Unknown AllRice portal host', { status: 421 });
+  const base = origin ?? request.url;
+  const unified = isUnifiedPortalHost(host);
+  const adminPath = isAdminConsolePath(request.nextUrl.pathname);
+  if (isEmployeePortalHost(host) && adminPath)
+    return NextResponse.redirect(new URL('/', base));
   if (!portalAuthEnabled() && !unified) return undefined;
 
   const portal = resolvePortal(request.headers.get('host'));
@@ -155,10 +166,12 @@ export function portalGate(request: NextRequest) {
   // This is only a navigation gate. Every API verifies the database session and
   // current authority; possession of a cookie never grants platform admin access.
   if (unified) {
-    if (request.cookies.get('allrice_session')?.value) return undefined;
+    if (request.cookies.get(browserSessionCookieName())?.value) return undefined;
     if (request.nextUrl.pathname.startsWith('/api/'))
       return authenticationRequiredProblem();
-    const login = new URL('/login', request.url);
+    const login = new URL('/login', base);
+    if (adminPath && isSinglePortalHost(host))
+      login.searchParams.set('view', 'admin');
     if (request.nextUrl.pathname !== '/login')
       login.searchParams.set(
         'next',

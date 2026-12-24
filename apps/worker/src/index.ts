@@ -87,6 +87,7 @@ import {
   recordWorkerCapabilities,
   removeWorkerCapabilities,
   readServiceBuildIdentity,
+  productionAdmissionOpen,
   readDevMaintenance,
   installDevProducerLifecycle,
   readDevProducerLifecycle,
@@ -641,7 +642,7 @@ const personVmDeleteHttp = createProductionPersonVmDeleteHttp({
 });
 const server = createServer(async (request, response) => {
   if (
-    (stopping || upgradeQuiescing()) &&
+    (stopping || upgradeQuiescing() || !productionAdmissionOpen()) &&
     !request.url?.startsWith('/health/')
   ) {
     response.writeHead(503, { connection: 'close' }).end();
@@ -679,8 +680,9 @@ const server = createServer(async (request, response) => {
         let maintenance;
         try {
           maintenance = await readDevMaintenance();
-          for (const control of nativeScheduleControls)
-            await control.observeMaintenance(maintenance);
+          if (productionAdmissionOpen())
+            for (const control of nativeScheduleControls)
+              await control.observeMaintenance(maintenance);
         } catch {
           await Promise.allSettled(
             nativeScheduleControls.map((control) => control.stop()),
@@ -798,7 +800,7 @@ const queueTicks = createCoalescedTick(
   async () => {
     await accountUpgradeAdmission.run(runQueueTick);
   },
-  () => !stopping && !accountUpgradeAdmission.frozen && readiness.ready,
+  () => !stopping && !accountUpgradeAdmission.frozen && readiness.ready && productionAdmissionOpen(),
 );
 function tick() {
   return queueTicks.tick();
@@ -845,7 +847,7 @@ const automationTicks = createCoalescedTick(
   async () => {
     await accountUpgradeAdmission.run(runAutomationTick);
   },
-  () => !stopping && !accountUpgradeAdmission.frozen && readiness.ready,
+  () => !stopping && !accountUpgradeAdmission.frozen && readiness.ready && productionAdmissionOpen(),
 );
 function automationTick() {
   return automationTicks.tick();
@@ -1064,7 +1066,8 @@ server.on('upgrade', (request, socket, head) => {
       () => socket.destroy(),
     );
   };
-  if (stopping || upgradeQuiescing()) return reject('503 Service Unavailable');
+  if (stopping || upgradeQuiescing() || !productionAdmissionOpen())
+    return reject('503 Service Unavailable');
   const endpoint = [
     dEntryAccount,
     dEntryPageMux,

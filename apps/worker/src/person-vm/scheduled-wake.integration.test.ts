@@ -1048,6 +1048,22 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
     expect(await x.runDue()).toBe(false);
   });
 
+  it('hands off a due stopped wake and rejects an in-flight claim', async () => {
+    const x = await retainedFixture();
+    const successor = x.f.store();
+    await x.makeDue();
+    const prior = await x.store.readUpgradeHandoff(signal);
+    expect(prior).toEqual({ count: 1, digest: expect.stringMatching(/^sha256:/) });
+    await expect(successor.readUpgradeHandoff(signal)).resolves.toEqual(prior);
+    const claim = await x.store.claim(300_000);
+    expect(claim?.planId).toBe(x.planId);
+    await expect(successor.readUpgradeHandoff(signal)).rejects.toMatchObject({
+      code: 'ACTIVITY_UNKNOWN',
+    });
+    await expect(x.store.settle(claim!, { state: 'ready' })).resolves.toBe(true);
+    await expect(successor.readUpgradeHandoff(signal)).resolves.toMatchObject({ count: 0 });
+  });
+
   it('restores the background retry deadline when a foreground capacity check refuses the new epoch', async () => {
     const x = await retainedFixture(1);
     await fixture(); // A separate VM still owns the one physical slot.

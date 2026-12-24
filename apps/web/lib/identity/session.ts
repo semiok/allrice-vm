@@ -13,6 +13,8 @@ import {
 
 import {
   isUnifiedPortalHost,
+  isPlatformAdminPortalPath,
+  isSinglePortalHost,
   portalAuthEnabled,
   resolvePortal,
   portalAccountKind,
@@ -22,15 +24,22 @@ import {
   verifyPortalSession,
 } from '../portal/session';
 
-export const sessionCookieName = 'allrice_session';
+import {
+  browserSessionCookieName,
+  deploymentPortal,
+  productionPortalOrigin,
+} from '../../server/portal-hosts.mjs';
+
+export const sessionCookieName = browserSessionCookieName();
 
 export const sessionCookieOptions = {
   httpOnly: true,
   // OAuth uses a top-level GET callback with single-use state bound to this user.
   sameSite: 'lax' as const,
   secure:
-    process.env.NODE_ENV === 'production' &&
-    process.env.ALLRICE_PORTAL_SECURE_COOKIE !== '0',
+    !!deploymentPortal() ||
+    (process.env.NODE_ENV === 'production' &&
+      process.env.ALLRICE_PORTAL_SECURE_COOKIE !== '0'),
   path: '/',
 };
 
@@ -44,7 +53,7 @@ export function bindRequestContext(request: Request) {
   const token = cookieStore.get(sessionCookieName)?.value;
   const portalToken = cookieStore.get(portalSessionCookieName)?.value;
   return (target?: RequestTarget) =>
-    authenticateRequest(headers, token, portalToken, target);
+    authenticateRequest(headers, new URL(request.url).pathname, token, portalToken, target);
 }
 
 /** target is an authoritative server-side resource scope, never request input. */
@@ -59,6 +68,7 @@ export async function getRequestContext(
   try {
     const context = await authenticateRequest(
       request.headers,
+      new URL(request.url).pathname,
       cookieStore.get(sessionCookieName)?.value,
       cookieStore.get(portalSessionCookieName)?.value,
       target,
@@ -90,6 +100,7 @@ export async function getRequestContext(
 
 async function authenticateRequest(
   headers: Headers,
+  pathname: string,
   token: string | undefined,
   portalToken: string | undefined,
   target?: RequestTarget,
@@ -100,6 +111,7 @@ async function authenticateRequest(
   const read = <T>(authenticate: () => Promise<T>) =>
     signal ? withQueuedDatabaseRead(signal, authenticate) : authenticate();
   const host = headers.get('host');
+  if (deploymentPortal() && !productionPortalOrigin(host)) return null;
   if (portalAuthEnabled() && !isUnifiedPortalHost(host)) {
     const portal = resolvePortal(host);
     if (!portal) return null;
@@ -132,8 +144,14 @@ async function authenticateRequest(
       return admin === (portal.kind === 'platform_admin') ? context : null;
     });
   }
-  const kind = portalAccountKind(host);
+  const single = isSinglePortalHost(host);
+  const kind = portalAccountKind(host, single && isPlatformAdminPortalPath(pathname));
   return read(async () => {
+    if (single && !target &&
+        ['/api/v1/auth/session', '/api/v1/auth/password'].includes(pathname)) {
+      const platform = await authenticatePlatformSession(token);
+      if (platform) return platform;
+    }
     const context =
       kind === 'platform_admin'
         ? await authenticatePlatformSession(token)

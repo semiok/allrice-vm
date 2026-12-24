@@ -1,0 +1,47 @@
+# AllRice 独享宿主机运维
+
+`allrice-ops` 面向一台独享安装。正式服务使用 V2 发布包和目标机签署的安装封签。M1 日常开发继续使用现有的 `deploy-dev` 与 V1 构建身份。
+
+## 离线制品
+
+在与目标一致的 ARM64 构建机上编译 Web、Worker、DB CLI 和两个 DSH Web profile。用干净的提交和锁定依赖生成制品。制造机准备以下输入目录。
+
+- `native/node/bin/node`、`native/bin/msb`、`native/bin/agentd` 与平台的 `native/lib/libkrunfw.so` 或 `libkrunfw.5.dylib`。
+- `guest/oci`、`guest/cache/<manifest-sha256>`、`guest/runtime/<disk-sha256>`、`guest/volumes/empty-work.ext4` 与 `guest/volumes/.mount-probe/<sha256>/volume.ext4`。保留运行时磁盘与工作盘模板的只读模式。
+- `browsers` 内放入随 Worker 锁定的 Playwright Chromium 及 headless shell。`system` 内放入目标平台的基础系统依赖。另提供 SBOM 和第三方声明。
+- 科研介质的每块卷位于 `<artifactId>/<sha256>/volume.ext4`。介质随其独立封签保存为 `sha256:<media-digest>` 目录。
+
+```sh
+node scripts/ops/release.mjs seal-media /absolute/media-input /absolute/manufacturing-key.pem
+node scripts/ops/release.mjs manufacture /absolute/new-bundle /absolute/asset-input /absolute/manufacturing-key.pem sha256:<media-digest>
+node scripts/ops/release.mjs verify /absolute/new-bundle /absolute/manufacturing-trust.pem
+```
+
+安装机配置制造公钥与独立的实例签名密钥。将经可信渠道取到的运维程序及其编译依赖安装到管理员所有的工具目录，服务从该目录调用启动器。客户侧使用签名发布包中的 Node 和 DB CLI。科研包启用时，`ALLRICE_MATERIALS_MEDIA_ROOT` 与 Host 的 `industryArtifactRoot` 指向同一个已验签的介质目录。
+
+## 安装配置
+
+在新建的管理员所有数据根放置 `site.json`。其中 `installation` 承载 UUID、`cloud` 或 `onprem`、宿主平台、Portal、VM 容量预算、管理员邮箱集合及能力清单。双域使用 `{mode:"split",employeeOrigin,adminOrigin}`，单域使用 `{mode:"single",origin}`。URL 必须是准确的 HTTPS origin。来宾资源从发布包复制到安装根的 `guest-artifacts/<guestManifestDigest>`，Host 的工作模板、探针和 OCI 私有缓存来源使用该稳定目录。单域的员工入口为 `/login`，平台管理员入口为 `/login?view=admin`。
+
+`site.json` 包含 `servicePrefix`、`workerUser`、`webUser`、`workerUid`、`runtimeGid`、`operatorNode`、`environmentFile`、`releasePublicKey`、`instancePublicKey`、`instancePrivateKey`、`databaseAdminUrlFile`、`maintenanceTokenFile`、`scheduleRoot`、`tar` 和 `age`。路径均为规范绝对路径。备份配置使用 `backupRecipient`、`backupKeyRecipient`，恢复端另配 `backupSourcePublicKey`、`backupIdentityFile`、`backupKeyIdentityFile`。两个备份密钥分权保管。
+
+`environmentFile` 是管理员私有 JSON 键值表。配置专属 PG 连接、Web 与 Worker 端口、对象存储、DSH 运行目录以及执行目录。初始化使用 `ALLRICE_BOOTSTRAP_ADMIN_USERNAME`、`ALLRICE_BOOTSTRAP_ADMIN_EMAIL`、`ALLRICE_BOOTSTRAP_ADMIN_PASSWORD_FILE` 创建控制面账号。配置 TLS 反代，保留外部 Host 和 WebSocket 升级头，关闭 SSE 缓冲。Worker 和 Web 对反代仅监听 loopback。启用项目预览时需要独立预览域。
+
+Linux 需 ARM64 KVM、cryptsetup、XFS、e2fsprogs、sudo 和已安装的 PostgreSQL 17 + pgvector。安装管理员所有的 `/usr/local/libexec/allrice-storage-linux`，在管理员所有的 `/etc/allrice/storage.json` 配置 `diskRoot`、`workerUid`、`workerGid`、`capacityGiB`，只授权 Worker 用户以 sudo 调用该程序。服务用户需能打开 KVM。存储辅助进程与 VM 运行在同一 mount namespace。
+
+## 六个动作
+
+```sh
+allrice-ops --root /absolute/site init --bundle /absolute/bundle --host-config /absolute/host.json
+allrice-ops --root /absolute/site deploy --bundle /absolute/candidate --host-config /absolute/candidate-host.json
+allrice-ops --root /absolute/site rollback
+allrice-ops --root /absolute/site backup --destination /absolute/new-backup
+allrice-ops --root /absolute/new-site restore --bundle /absolute/bundle --host-config /absolute/new-host.json --source /absolute/backup
+allrice-ops --root /absolute/site doctor
+```
+
+发版先关闭准入，再向已核对 PID 和 boot ID 的 Worker 领取排空回执。候选通过迁移兼容、物理退出、调度交接及双服务健康核验后开放准入。回滚仍须通过迁移和 Journal 契约门禁。
+
+`backup` 在停写后固化数据库、账号盘与库存、对象存储、运行目录、调度和独立封装的密钥。异机恢复需要源机用 `backup --retire-source` 签出所有权交接，目标端使用同宿主格式、相同的服务 UID/GID、专用空库和隔离数据根。恢复保留原账号和 VM 标识，重绑实际磁盘身份。源安装进入持久退役态。恢复前后核对同一发布摘要与调度摘要。
+
+`state/operation.json` 保存未完成动作和最近已确认阶段，完成回执按操作 UUID 落盘。遇到未知 writer、未确认挂载、调度无后继或未完成动作时保持准入关闭。用 `doctor` 读取当前指针、实际启动身份、PG 契约和部署锁状态。

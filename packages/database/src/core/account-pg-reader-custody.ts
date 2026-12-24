@@ -757,7 +757,7 @@ export function createAccountPgReaderCustody(
         stopped.signal.aborted ||
         signal?.aborted ||
         (!confirmed &&
-          (!fence.clientPort || !port || process.platform !== 'darwin'))
+          (!fence.clientPort || !port || !['darwin', 'linux'].includes(process.platform)))
       )
         return false;
       using link = createLinkedAbortSignal(

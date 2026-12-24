@@ -1,3 +1,4 @@
+import { deploymentProfile } from '@allrice/contracts/deployment';
 import { constants, type BigIntStats } from 'node:fs';
 import {
   lstat,
@@ -464,24 +465,28 @@ function createReadonlyDiskHashCache() {
 export function createReadonlyVolumeResolver(
   root: string,
   probeSha256: string,
+  industryRoot = root,
 ) {
   if (
     !digest(probeSha256) ||
     !isAbsolute(root) ||
     resolve(root) !== root ||
     root === '/' ||
-    /[:,\0\s]/.test(root)
+    /[:,\0\s]/.test(root) ||
+    !isAbsolute(industryRoot) || resolve(industryRoot) !== industryRoot ||
+    industryRoot === '/' || /[:,\0\s]/.test(industryRoot)
   )
     invalid();
   const verifyDisk = createReadonlyDiskHashCache();
   async function resolveDisk(
+    artifactRoot: string,
     artifactId: string,
     sha256: string,
     signal: AbortSignal,
     observe?: (sample: ReadonlyVolumeTiming) => void,
   ) {
     signal.throwIfAborted();
-    const artifact = join(root, artifactId);
+    const artifact = join(artifactRoot, artifactId);
     const directory = join(artifact, sha256);
     const hostPath = join(directory, 'volume.ext4');
     await publishedDirectory(artifact);
@@ -509,12 +514,14 @@ export function createReadonlyVolumeResolver(
     try {
       profile = checkedPersonVmLaunchProfile(profile);
       await publishedDirectory(root);
+      if (industryRoot !== root && profile.readOnlyVolumes.length)
+        await publishedDirectory(industryRoot);
       // Only the Host release builder supplies this digest. The sealed raw
       // control image contains the statically linked readonly-mount-probe.
       const requested = [
-        resolveDisk('.mount-probe', probeSha256, signal, observe),
+        resolveDisk(root, '.mount-probe', probeSha256, signal, observe),
         ...profile.readOnlyVolumes.map((volume) =>
-          resolveDisk(volume.artifactId, volume.digest, signal, observe),
+          resolveDisk(industryRoot, volume.artifactId, volume.digest, signal, observe),
         ),
       ] as const;
       // Drain the actual reads before leaving this operation's timing scope.
@@ -657,6 +664,9 @@ function keys(value: Record<string, unknown>, expected: string[]) {
 }
 function owned(s: BigIntStats) {
   if (!process.getuid || s.uid !== BigInt(process.getuid())) invalid();
+}
+function publishedOwner(stat: BigIntStats) {
+  if (stat.uid !== 0n || deploymentProfile() === 'dev') owned(stat);
 }
 function mode(s: BigIntStats) {
   return Number(s.mode & 0o7777n);
@@ -1014,7 +1024,7 @@ export function checkedReadonlyDshRuntimeDisk(
 }
 
 function diskIdentity(stat: BigIntStats) {
-  owned(stat);
+  publishedOwner(stat);
   if (!stat.isFile() || mode(stat) !== 0o444 || stat.nlink !== 1n) invalid();
   return [
     stat.dev,
@@ -1110,7 +1120,7 @@ export function createReadonlyDshDiskVerifier(
 
 async function publishedDirectory(path: string) {
   const s = await lstat(path, { bigint: true });
-  owned(s);
+  publishedOwner(s);
   if (!s.isDirectory() || mode(s) & 0o022 || (await realpath(path)) !== path)
     invalid();
 }
@@ -1127,7 +1137,8 @@ async function metadataFile(
   );
   try {
     const s = await fd.stat({ bigint: true });
-    owned(s);
+    if (expectedMode === 0o444 || expectedMode === 0o555) publishedOwner(s);
+    else owned(s);
     if (
       !s.isFile() ||
       s.nlink !== 1n ||
@@ -1334,12 +1345,65 @@ type ReadonlyVmScope = Pick<
   PersonVmBinding,
   'vmId' | 'personId' | 'organizationId'
 >;
-type SavedWorkDisk = Readonly<{
+export type SavedWorkDisk = Readonly<{
   hostPath: string;
   inode: string;
   accountImage:
     PersonVmDiskIdentity | Pick<VerifiedDiskImage, 'volumeUuid' | 'inode'>;
 }>;
+
+export type ResignTransition = 'industry-enable' | 'industry-disable' | 'restore-rebind';
+
+export function assertResignTransition(
+  transition: ResignTransition,
+  previous: unknown,
+  replacement: unknown,
+) {
+  const { version: oldVersion, launch: oldLaunch, ...oldScope } = object(previous);
+  const { version: newVersion, launch: newLaunch, ...newScope } = object(replacement);
+  if (!isDeepStrictEqual(oldScope, newScope) ||
+      ![3, 4].includes(Number(oldVersion)) || ![3, 4].includes(Number(newVersion)))
+    invalid();
+  const {
+    memoryMiB: oldMemory, readOnlyVolumes: oldVolumes, workDisk: oldWork, ...oldRuntime
+  } = object(oldLaunch);
+  const {
+    memoryMiB: newMemory, readOnlyVolumes: newVolumes, workDisk: newWork, ...newRuntime
+  } = object(newLaunch);
+  if (!isDeepStrictEqual(oldRuntime, newRuntime) ||
+      !Array.isArray(oldVolumes) || !Array.isArray(newVolumes))
+    invalid();
+  if (transition === 'restore-rebind') {
+    if (oldVersion !== newVersion || oldMemory !== newMemory ||
+        !isDeepStrictEqual(oldVolumes, newVolumes) || !oldWork || !newWork)
+      invalid();
+    return;
+  }
+  const unchanged = (volumes: unknown[]) =>
+    volumes.filter((volume) => object(volume).role === undefined);
+  const enabling = transition === 'industry-enable';
+  if (oldVersion !== (enabling ? 3 : 4) || newVersion !== (enabling ? 4 : 3) ||
+      !isDeepStrictEqual(oldWork, newWork) ||
+      !isDeepStrictEqual(unchanged(oldVolumes), unchanged(newVolumes)) ||
+      (enabling
+        ? newVolumes.length <= oldVolumes.length || oldVolumes.length !== unchanged(oldVolumes).length
+        : oldVolumes.length <= newVolumes.length || newVolumes.length !== unchanged(newVolumes).length))
+    invalid();
+}
+
+/** Prepare a relocation only from a separately verified snapshot mapping.
+ * Both physical paths are operator evidence, never values from a guest or a request. */
+export function rebindRestoredReadonlyReference(
+  previous: unknown,
+  mapping: Readonly<{ original: SavedWorkDisk; restored: SavedWorkDisk }>,
+) {
+  const saved = object(previous);
+  const launch = object(saved.launch);
+  if (!isDeepStrictEqual(launch.workDisk, mapping.original)) invalid();
+  const rebound = { ...saved, launch: { ...launch, workDisk: mapping.restored } };
+  assertResignTransition('restore-rebind', previous, rebound);
+  return rebound;
+}
 
 function expectedReadonlyArtifactReference(
   binding: ReadonlyVmScope,
@@ -1411,6 +1475,7 @@ export function createRetainedGuestArtifactVerifier(config: {
   launch?: {
     artifactRoot: string;
     probeSha256: string;
+    industryArtifactRoot?: string;
     resolveProfile(organizationId: string): PersonVmLaunchProfile;
   };
 }) {
@@ -1424,6 +1489,7 @@ export function createRetainedGuestArtifactVerifier(config: {
     createReadonlyVolumeResolver(
       config.launch.artifactRoot,
       config.launch.probeSha256,
+      config.launch.industryArtifactRoot,
     );
   type Work = { reference: SavedWorkDisk; legacyDevice?: string };
   async function resolve(
@@ -1493,6 +1559,7 @@ export function createRetainedGuestArtifactVerifier(config: {
       binding: ReadonlyVmScope,
       signal: AbortSignal,
       work?: Work,
+      transition?: Exclude<ResignTransition, 'restore-rebind'>,
     ) {
       const previous = object(raw);
       const baseUpgrade =
@@ -1501,7 +1568,7 @@ export function createRetainedGuestArtifactVerifier(config: {
           object(previous.launch).imageRef,
           config.image,
         );
-      if (baseUpgrade && disk?.provision !== 'disk') invalid();
+      if (baseUpgrade && (transition || disk?.provision !== 'disk')) invalid();
       const { saved, expected } = await resolve(
         raw,
         binding,
@@ -1529,7 +1596,10 @@ export function createRetainedGuestArtifactVerifier(config: {
           : saved.organizationId !== undefined || saved.launch !== undefined)
       )
         invalid();
-      if (!work) return expected;
+      if (!work) {
+        if (transition) invalid();
+        return expected;
+      }
       const old = object(saved.launch);
       const next = expected.launch ?? invalid();
       const oldWork = old.workDisk;
@@ -1543,6 +1613,11 @@ export function createRetainedGuestArtifactVerifier(config: {
           }))
       )
         invalid();
+      if (transition) {
+        const replacement = { ...expected, launch: { ...next, workDisk: oldWork as SavedWorkDisk } };
+        assertResignTransition(transition, saved, replacement);
+        return replacement;
+      }
       if (
         (baseUpgrade
           ? old.imageDigest !== String(old.imageRef).split('@')[1]

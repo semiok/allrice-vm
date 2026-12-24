@@ -326,6 +326,21 @@ export class PersonVmService
           signal: AbortSignal,
         ): Promise<RetainedWakeClaim>;
       };
+      withLaunchProfile?<T>(
+        organizationId: string,
+        signal: AbortSignal,
+        work: () => Promise<T>,
+      ): Promise<T>;
+      assertLaunchProfileCurrent?(
+        organizationId: string,
+        signal: AbortSignal,
+        transaction: TransactionSql,
+      ): Promise<void>;
+      reconcileStoppedLaunch?(
+        row: VmRecord,
+        signal: AbortSignal,
+        assertStopped: () => Promise<void>,
+      ): Promise<void>;
       nativeCapacityAccounting?: boolean;
       /** Register the exact saved epoch before a start can touch its disk. */
       observeOwnedStart?: (
@@ -428,6 +443,7 @@ export class PersonVmService
       recoverIdleStop: (binding, assertAuthority, signal) =>
         this.recoverIdleStop(binding, assertAuthority, signal),
       idleStopped: (binding) => this.options.observeOwnedStop?.(binding),
+      withLaunchProfile: this.options.withLaunchProfile,
       startOwned: async (context, lease, signal) => {
         await this.identity(context, 'start', signal);
         if (!lease.row) throw new PersonVmError('NOT_FOUND');
@@ -1459,9 +1475,12 @@ export class PersonVmService
       });
     // Keep foreground protection active across both Phase A (leased start)
     // and Phase B (ensurePostStartAccount) so pool refill never races boot.
-    return this.options.diskPool
+    const execute = () => this.options.diskPool
       ? this.options.diskPool.inForeground(run)
       : run();
+    return this.options.withLaunchProfile
+      ? this.options.withLaunchProfile(context.organizationId, signal, execute)
+      : execute();
   }
 
   private async ensurePostStartAccount(
@@ -1815,6 +1834,13 @@ export class PersonVmService
     await lease.assertAdmissionOpen(true);
     if (assertAuthority) await assertAuthority(signal);
     if (this.workerDrain) throw new PersonVmError('RUNTIME_NOT_READY');
+    if (row.nativeCreated && this.options.reconcileStoppedLaunch)
+      await this.options.reconcileStoppedLaunch(row, signal, async () => {
+        await lease.guard();
+        if ((row.phase !== 'stopped' && row.phase !== 'cold') || row.egressReceipt)
+          throw new PersonVmError('CLEANUP_INCOMPLETE');
+        signal.throwIfAborted();
+      });
     const previousBinding = row.instanceId ? bindingOf(row) : undefined;
     const retained =
       !scheduled &&
@@ -2247,6 +2273,12 @@ export class PersonVmService
               await assertStartupAuthority(active);
             }
             const saveRunning = async (current: AbortSignal) => {
+              if (this.options.assertLaunchProfileCurrent) {
+                if (!lease.withTransaction) throw new PersonVmError('RUNTIME_NOT_READY');
+                await lease.withTransaction((tx) =>
+                  this.options.assertLaunchProfileCurrent!(row.organizationId, current, tx),
+                );
+              }
               current.throwIfAborted();
               row.phase = 'running';
               row.verifiedWebSlotCapacity =

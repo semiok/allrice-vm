@@ -671,6 +671,7 @@ type MicrosandboxPersonVmOptions = {
     resolveProfile?(organizationId: string): PersonVmLaunchProfile;
     artifactRoot: string;
     probeSha256: string;
+    industryArtifactRoot?: string;
     /** Original digest-bound OCI bytes when no verified public cache is selected. */
     imageProof?: LaunchImageProof;
     /** Optional on the legacy launch path, required for the A2 account layout. */
@@ -775,6 +776,7 @@ function checkMicrosandboxPersonVmConfiguration(
     resolveVolumes = createReadonlyVolumeResolver(
       options.launch.artifactRoot,
       options.launch.probeSha256,
+      options.launch.industryArtifactRoot,
     );
     if (
       launch.imageRef !== options.image ||

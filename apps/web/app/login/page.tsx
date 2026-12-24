@@ -3,6 +3,7 @@ import {
   adminPortalAuthority,
   employeePortalAuthority,
   isEmployeePortalHost,
+  isSinglePortalHost,
   portalAuthEnabled,
   portalPublicView,
   resolvePortal,
@@ -14,18 +15,25 @@ import './login-v1.css';
 
 export const dynamic = 'force-dynamic';
 
-export default async function LoginPage() {
+export default async function LoginPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ view?: string | string[] }>;
+}) {
   const host = (await headers()).get('host');
-  const portal = portalAuthEnabled() ? resolvePortal(host) : null;
+  const single = isSinglePortalHost(host);
+  const adminView = single && (await searchParams).view === 'admin';
+  const portal = portalAuthEnabled() ? resolvePortal(host, adminView) : null;
   const publicPortal = portal ? portalPublicView(portal) : null;
-  const bootstrap = publicPortal
+  const bootstrap = publicPortal?.username
     ? {
         username: publicPortal.username,
         homePath: publicPortal.homePath,
       }
     : undefined;
   const entry = {
-    employee: isEmployeePortalHost(host),
+    employee: isEmployeePortalHost(host) || (single && !adminView),
+    adminView,
     employeeHost: employeePortalAuthority(),
     adminHost: adminPortalAuthority(),
   };

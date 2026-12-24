@@ -333,6 +333,7 @@ export { repositoryMergeRequestGate } from './platform-repository-merge-authorit
 export {
   MAX_SERVICE_BUILD_MANIFEST_BYTES,
   readServiceBuildIdentity,
+  installedServiceFile,
   readSealedPersonVmHostConfiguration,
   readServicePersonVmEmployeePortSlots,
   verifyServiceBuildIdentity,
@@ -628,3 +629,6 @@ export {
   readEmployeeMarketReceipt,
   hireFromEmployeeMarket,
 } from './employees/employee-market.ts';
+
+export * from './release-bundle.ts';
+export { productionAdmissionOpen } from './production-admission.ts';

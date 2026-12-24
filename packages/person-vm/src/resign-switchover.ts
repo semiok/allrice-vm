@@ -4,9 +4,10 @@ import { lstat, open, readdir, realpath, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { PersonVmBinding } from './contract.ts';
-import type { ApfsPersonVmDisk, PersonDisk } from './encrypted-disk.ts';
+import type { PersonDisk } from './encrypted-disk.ts';
+import type { PersonVmDiskMaintenancePort } from './storage-provider.ts';
 import { syncDiskPoolDirectory } from './disk-pool-ledger.ts';
-import { READONLY_ARTIFACT_REFERENCE } from './readonly-artifact.ts';
+import { READONLY_ARTIFACT_REFERENCE, type ResignTransition } from './readonly-artifact.ts';
 import {
   replaceResignMounts,
   resumableMountRecord,
@@ -39,6 +40,7 @@ type Receipt = Readonly<{
   version: 1;
   state: 'prepared';
   operationId: string;
+  transition?: ResignTransition;
   scope: Scope;
   backing: Backing;
   nativeName: string;
@@ -56,6 +58,7 @@ type Receipt = Readonly<{
 
 export type PersonVmResignRequest = Readonly<{
   phase: 'stopped';
+  transition?: ResignTransition;
   operationId: string;
   scope: Scope;
   tier: PersonDisk['tier'];
@@ -348,7 +351,7 @@ export async function finalizePersonVmResignSystemDisk(
 }
 
 export function createPersonVmResignSwitchover(
-  disks: Pick<ApfsPersonVmDisk, 'withResignMount'>,
+  disks: Pick<PersonVmDiskMaintenancePort, 'withResignMount'>,
 ) {
   async function run(
     action: 'prepare' | 'apply' | 'rollback' | 'inspect' | 'inspectOriginal',
@@ -433,6 +436,7 @@ export function createPersonVmResignSwitchover(
             durable?.version === 1 &&
               durable.state === 'prepared' &&
               durable.operationId === operationId &&
+              durable.transition === input.transition &&
               isDeepStrictEqual(durable.scope, scope) &&
               isDeepStrictEqual(durable.backing, backing) &&
               durable.original.digest === input.originalDigest,
@@ -528,6 +532,7 @@ export function createPersonVmResignSwitchover(
               input.original.controlsHost,
               candidate.controlsHost,
               Boolean(newSystemDisk),
+              input.transition,
             ),
           );
           referenceBytes(next);
@@ -536,6 +541,7 @@ export function createPersonVmResignSwitchover(
             state: 'prepared',
             scope,
             operationId,
+            ...(input.transition && { transition: input.transition }),
             backing,
             nativeName,
             storageDigest,
@@ -589,7 +595,8 @@ export function createPersonVmResignSwitchover(
         }
         requireResign(
           intent.nativeName === nativeName &&
-            intent.storageDigest === storageDigest,
+            intent.storageDigest === storageDigest &&
+            (!input.transition || intent.workDigest === workDigest),
           'storage_changed',
         );
         const isOldSeal = current.digest === intent.original.digest;

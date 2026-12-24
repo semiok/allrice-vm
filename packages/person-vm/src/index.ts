@@ -71,6 +71,7 @@ export {
   type PersonVmStore,
   type PersonVmSqlFactory,
   type VmHold,
+  type VmRecord,
   type PersonVmLeaseOwner,
   type PersonVmLeaseFencePort,
 } from './store.ts';
@@ -133,6 +134,10 @@ export {
   COMMAND_MEMORY_STATE_ROOT,
   checkedReadonlyCommandMemoryDirectory,
   createRetainedGuestArtifactVerifier,
+  rebindRestoredReadonlyReference,
+  type ResignTransition,
+  type SavedWorkDisk,
+  READONLY_ARTIFACT_REFERENCE,
   assertLaunchImagePlatform,
   checkedPersonVmLaunchProfile,
   INDUSTRY_VM_MEMORY_MIB,
@@ -183,3 +188,7 @@ export {
   type PersonVmResignRequest,
 } from './resign-switchover.ts';
 export { readPublicImageFlatRoot } from './image-cache.ts';
+
+export * from './storage-provider.ts';
+export * from './linux-process-proof.ts';
+export { rebindRestoredDiskInventory } from './restore-disk-inventory.ts';

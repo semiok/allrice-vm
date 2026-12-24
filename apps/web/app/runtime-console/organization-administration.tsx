@@ -60,8 +60,10 @@ const companyTabs: { id: OrganizationView; label: string }[] = [
 ];
 
 export function OrganizationAdministration({
+  employeeHost,
   onNavigationStateChange,
 }: {
+  employeeHost?: string;
   onNavigationStateChange?: (state: { busy: boolean; dirty: boolean }) => void;
 } = {}) {
   const [organizations, setOrganizations] = useState<ManagedOrganization[]>([]);
@@ -402,6 +404,7 @@ export function OrganizationAdministration({
                   <OrganizationPeople
                     key={selected.id}
                     organization={selected}
+                    employeeHost={employeeHost}
                     onBusy={setPeopleBusy}
                     onChanged={() => void load()}
                   />
@@ -427,7 +430,7 @@ export function OrganizationAdministration({
       )}
       {!selected && !loading && !editor && (
         <p className={styles.empty}>
-          新建公司后，即可添加员工。员工从 allrice.bplabs.xyz 登录。
+          新建公司后，即可添加员工。{employeeHost && `员工从 ${employeeHost} 登录。`}
         </p>
       )}
     </section>
@@ -435,11 +438,13 @@ export function OrganizationAdministration({
 }
 
 export function OrganizationPeople({
+  employeeHost,
   organization,
   onBusy,
   onChanged,
 }: {
   organization: ManagedOrganization;
+  employeeHost?: string;
   onBusy: (busy: boolean) => void;
   onChanged: () => void;
 }) {
@@ -1142,7 +1147,7 @@ export function OrganizationPeople({
         <p className={styles.empty}>没有匹配的员工。可以添加员工或批量导入。</p>
       )}
       <footer className={styles.listFooter}>
-        <span>员工从 allrice.bplabs.xyz 登录</span>
+        {employeeHost && <span>员工从 {employeeHost} 登录</span>}
         {next ? (
           <AdminButton
             variant="quiet"

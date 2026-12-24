@@ -218,6 +218,7 @@ export function createProductionScheduledWake(input: {
   openedActivityOwnerForStop?(binding: PersonVmBinding): boolean;
   source: ProductionScheduledWakeSource;
   lifetime: AbortSignal;
+  admissionOpen?: () => boolean;
   minimumLeadMs?: number;
 }) {
   const stopped = new AbortController();
@@ -519,7 +520,7 @@ export function createProductionScheduledWake(input: {
       lifetime.throwIfAborted();
       runner ??= (async () => {
         while (!lifetime.aborted) {
-          if (!paused) {
+          if (!paused && (input.admissionOpen?.() ?? true)) {
             try {
               tick = wake.runDueOnce(lifetime);
               await tick;

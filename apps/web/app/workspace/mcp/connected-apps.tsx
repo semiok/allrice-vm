@@ -68,6 +68,7 @@ function WorkspaceConnections({
   const [snapshot, setSnapshot] = useState<{
     connections: McpConnection[];
     githubOAuthReady: boolean;
+    availableApps: Record<McpAppId, boolean>;
     scope: ConnectionScope;
   }>();
   const [error, setError] = useState('');
@@ -131,6 +132,7 @@ function WorkspaceConnections({
       let expected = expectedScope.current;
       let cursor: string | null = null;
       let githubOAuthReady = false;
+      let availableApps = { github: true, linear: true };
       const connections: McpConnection[] = [];
       try {
         do {
@@ -181,8 +183,13 @@ function WorkspaceConnections({
             setError('登录已变化，请重新读取应用连接。');
             return false;
           }
-          if (!cursor)
+          if (!cursor) {
             githubOAuthReady = body.apps?.github?.oauthReady === true;
+            availableApps = {
+              github: body.apps?.github?.available !== false,
+              linear: body.apps?.linear?.available !== false,
+            };
+          }
           connections.push(
             ...McpConnectionSchema.array().parse(body.connections),
           );
@@ -192,7 +199,7 @@ function WorkspaceConnections({
           cursor = next;
         } while (cursor);
         if (!active() || !expected) return false;
-        setSnapshot({ connections, githubOAuthReady, scope: expected });
+        setSnapshot({ connections, githubOAuthReady, availableApps, scope: expected });
         return true;
       } catch (cause) {
         if (active())
@@ -396,14 +403,14 @@ function WorkspaceConnections({
       <p>
         连接你的应用，让员工在你的授权范围内使用。个人连接仅你可用，断开共享应用只影响你自己。
       </p>
-      {snapshot && (
+      {snapshot && Object.values(snapshot.availableApps).some(Boolean) && (
         <div className={styles.presets} aria-label="默认应用">
           {(
             Object.entries(MCP_APPS) as [
               McpAppId,
               (typeof MCP_APPS)[McpAppId],
             ][]
-          ).map(([appId, app]) => {
+          ).filter(([appId]) => snapshot.availableApps[appId]).map(([appId, app]) => {
             const added = connections.some(
               (c) => !c.shared && !c.removed && c.endpoint === app.endpoint,
             );

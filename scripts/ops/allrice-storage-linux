@@ -1,0 +1,325 @@
+#!/usr/bin/python3 -I
+"""Privileged Person VM storage operations for a single Linux installation."""
+
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+POLICY = '/etc/allrice/storage.json'
+COMMANDS = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
+VM_ID = r'[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
+OID = re.compile(VM_ID)
+LOOP = re.compile(r'/dev/loop[0-9]+')
+UUID = re.compile(r'[a-f0-9-]{36}')
+
+
+def require(condition):
+    if not condition:
+        raise ValueError('storage ownership or device identity unconfirmed')
+
+
+def run(*args, key=None, fds=(), timeout=45):
+    return subprocess.run(
+        args, input=key, stdin=subprocess.DEVNULL if key is None else None,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+        env=COMMANDS, pass_fds=fds, timeout=timeout,
+    ).stdout.decode('utf-8', errors='strict').strip()
+
+
+def private_policy():
+    require(os.geteuid() == 0)
+    with os.fdopen(os.open(POLICY, os.O_RDONLY | os.O_NOFOLLOW)) as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not (info.st_mode & 0o022))
+        policy = json.load(stream)
+    root = Path(policy['diskRoot'])
+    require(root.is_absolute() and root == root.resolve(strict=True))
+    uid = policy['workerUid']
+    gid = policy['workerGid']
+    limit = policy['capacityGiB']
+    require(type(uid) is int and type(gid) is int and uid > 0 and gid > 0)
+    require(type(limit) is int and limit > 0)
+    require(os.environ.get('SUDO_UID') == str(uid))
+    return root, uid, gid, limit
+
+
+@contextmanager
+def open_entry(root, path, uid, flags, directory=False):
+    relative = path.relative_to(root)
+    fd = os.open(root, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in relative.parts[:-1]:
+            require(part not in ('.', '..'))
+            child = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        leaf = os.open(relative.name, flags | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        try:
+            if flags & os.O_EXCL:
+                os.fchown(leaf, uid, -1)
+            st = os.fstat(leaf)
+            require(st.st_uid == uid and stat.S_IMODE(st.st_mode) == (0o700 if directory else 0o600))
+            require(stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and 1 <= st.st_nlink <= 2)
+            require(Path(os.readlink(f'/proc/self/fd/{leaf}')) == path)
+            yield leaf
+        finally:
+            os.close(leaf)
+    finally:
+        os.close(fd)
+
+
+def image_location(base, raw):
+    path = Path(raw)
+    relative = path.relative_to(base)
+    parts = relative.parts
+    root = base
+    if parts and parts[0] == '.preprovision-images':
+        root = base / parts[0]
+        parts = parts[1:]
+    require(len(parts) == 2 and parts[0] in ('warm', 'cold'))
+    require(parts[1].endswith('.luks.img'))
+    vm_id = parts[1][:-len('.luks.img')]
+    require(OID.fullmatch(vm_id) is not None)
+    require(path == root / parts[0] / (vm_id + '.luks.img'))
+    return path, root, vm_id
+
+
+def mount_location(root, vm_id, raw):
+    target = Path(raw)
+    leaf = target.name
+    require(
+        target == root / 'mounts' / vm_id
+        or (target.parent == root and re.fullmatch(r'allrice-release-disk-[A-Za-z0-9]{6}', leaf))
+        or (target.parent == root and re.fullmatch(rf'\.resign-{VM_ID}-{vm_id}', leaf))
+    )
+    return target
+
+
+def loop_devices():
+    result = json.loads(run('losetup', '--list', '--json', '--output', 'NAME,BACK-FILE,BACK-INO,BACK-MAJ:MIN'))
+    rows = result['loopdevices']
+    require(isinstance(rows, list))
+    for row in rows:
+        require(LOOP.fullmatch(row['name']) and Path(row['back-file']).is_absolute())
+    return rows
+
+
+def image_loops(fd):
+    info = os.fstat(fd)
+    dev = f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}'
+    return [row['name'] for row in loop_devices()
+            if int(row['back-ino']) == info.st_ino and row['back-maj:min'] == dev]
+
+
+def mount_entries():
+    def decode(raw):
+        return re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), raw)
+
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        prefix, suffix = line.split(' - ', 1)
+        mount_id, _, device, root, target, options, *_ = prefix.split()
+        fs_type, _, *_ = suffix.split()
+        yield dict(id=mount_id, dev=device, root=decode(root), target=decode(target),
+                   options=options.split(','), type=fs_type)
+
+
+def loop_holders(loop):
+    return list((Path('/sys/class/block') / Path(loop).name / 'holders').iterdir())
+
+
+def inventory():
+    mounts = list(mount_entries())
+    images = []
+    for row in loop_devices():
+        identities = [
+            (holder / 'dev').read_text().strip()
+            for holder in loop_holders(row['name'])
+        ]
+        images.append({
+            'image-path': row['back-file'],
+            'system-entities': [{'mount-point': item['target']}
+                                for item in mounts if item['dev'] in identities],
+        })
+    return images
+
+
+def mapping(loop, crypt_name):
+    holders = loop_holders(loop)
+    require(len(holders) == 1)
+    holder, = holders
+    luks_uuid = run('cryptsetup', 'luksUUID', loop)
+    require(UUID.fullmatch(luks_uuid))
+    require(
+        (holder / 'dm/name').read_text().strip() == crypt_name
+        and (holder / 'dm/uuid').read_text().strip()
+        == f"CRYPT-LUKS2-{luks_uuid.replace('-', '')}-{crypt_name}"
+    )
+    return (holder / 'dev').read_text().strip()
+
+
+def read_key():
+    key = sys.stdin.buffer.read(97)
+    require(re.fullmatch(rb'[a-f0-9]{96}', key))
+    return key
+
+
+def dm_open(loop, name, key, readonly=False):
+    run('cryptsetup', 'open', '--type', 'luks2', '--key-file', '-',
+        *(['--readonly'] if readonly else []), loop, name, key=key)
+    return mapping(loop, name)
+
+
+def loop_open(fd, readonly=False):
+    require(not image_loops(fd))
+    loop = run('losetup', '--find', '--show', '--nooverlap',
+               *(['--read-only'] if readonly else []), f'/proc/self/fd/{fd}', fds=(fd,))
+    require(LOOP.fullmatch(loop) and image_loops(fd) == [loop])
+    return loop
+
+
+def loop_close(fd, loop):
+    require(image_loops(fd) == [loop] and not loop_holders(loop))
+    run('losetup', '--detach', loop)
+    if image_loops(fd):
+        run('udevadm', 'settle', '--timeout=5')
+    require(not image_loops(fd))
+
+
+@contextmanager
+def setup_devices(fd, key, readonly=False, create=False):
+    loop = loop_open(fd, readonly)
+    name = 'allrice-' + Path(loop).name
+    try:
+        if create:
+            run('cryptsetup', 'luksFormat', '--type', 'luks2', '--batch-mode',
+                '--key-file', '-', loop, key=key)
+        device = dm_open(loop, name, key, readonly)
+        yield loop, name, device
+    except BaseException:
+        # Never close another holder or a mapping with a live mount. Leave the
+        # exact loop and attachment discoverable for stopped-owner recovery.
+        if loop_holders(loop):
+            device = mapping(loop, name)
+            if any(item['dev'] == device for item in mount_entries()):
+                raise
+            run('cryptsetup', 'close', name)
+        loop_close(fd, loop)
+        raise
+
+
+def verify_xfs(device, target_fd):
+    target = f'/proc/self/fd/{target_fd}'
+    info = run('xfs_info', device)
+    require(re.search(r'\breflink=1(?:\s|$)', info))
+    require(UUID.fullmatch(run('blkid', '-p', '-s', 'UUID', '-o', 'value', device)))
+    return target
+
+
+def create_image(fd, uid, gid, capacity, key):
+    os.ftruncate(fd, capacity * (1024 ** 3))
+    with setup_devices(fd, key, create=True) as (loop, name, _device):
+        mapper = '/dev/mapper/' + name
+        run('mkfs.xfs', '-q', '-m', 'reflink=1', mapper)
+        with tempfile.TemporaryDirectory(prefix='allrice-format-', dir='/run') as target:
+            run('mount', '-i', '-t', 'xfs', '-o', 'nosuid,nodev', mapper, target)
+            try:
+                os.chmod(target, 0o700)
+                os.chown(target, uid, gid)
+            finally:
+                run('umount', '-i', target)
+        run('cryptsetup', 'close', name)
+        loop_close(fd, loop)
+        os.fsync(fd)
+
+
+def attach_image(root, target, fd, uid, readonly, key):
+    require(not any(item['target'] == str(target) for item in mount_entries()))
+    with open_entry(root, target, uid, os.O_PATH | os.O_DIRECTORY, directory=True) as point:
+        require(not os.listdir(f'/proc/self/fd/{point}'))
+        with setup_devices(fd, key, readonly=readonly) as (_loop, name, device):
+            mapper = '/dev/mapper/' + name
+            point_path = verify_xfs(mapper, point)
+            options = 'nosuid,nodev'
+            if readonly:
+                # A dirty log cannot be treated as a valid offline snapshot.
+                run('xfs_repair', '-n', mapper, timeout=300)
+                options += ',ro,norecovery'
+            run('mount', '-c', '-i', '-t', 'xfs', '-o', options,
+                mapper, point_path, fds=(point,))
+            mounts = [item for item in mount_entries() if item['dev'] == device]
+            require(len(mounts) == 1 and mounts[0]['target'] == str(target)
+                    and mounts[0]['root'] == '/' and mounts[0]['type'] == 'xfs'
+                    and ('ro' in mounts[0]['options']) == readonly)
+
+
+def unmount_image(root, target, fd, uid):
+    loops = image_loops(fd)
+    require(len(loops) == 1)
+    loop, = loops
+    name = 'allrice-' + Path(loop).name
+    device = mapping(loop, name)
+    mounts = [item for item in mount_entries() if item['dev'] == device]
+    require(len(mounts) == 1 and mounts[0]['target'] == str(target)
+            and mounts[0]['root'] == '/' and mounts[0]['type'] == 'xfs')
+    with open_entry(root, target, uid, os.O_PATH | os.O_DIRECTORY, directory=True) as point:
+        info = os.fstat(point)
+        require(f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}' == device)
+        mount_id = dict(line.split(':', 1) for line in
+                        Path(f'/proc/self/fdinfo/{point}').read_text().splitlines())['mnt_id'].strip()
+        require(mount_id == mounts[0]['id'])
+    # Do not force or lazily detach a live filesystem. Verify both the mount
+    # table and the backing inode after the kernel has released the mapper.
+    run('umount', '-i', '-c', str(target))
+    require(not any(item['dev'] == device or item['target'] == str(target) for item in mount_entries()))
+    run('cryptsetup', 'close', name)
+    loop_close(fd, loop)
+
+
+def main():
+    root, uid, gid, limit = private_policy()
+    action, *args = sys.argv[1:]
+    lock = os.open('/run/allrice-storage-linux.lock', os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        info = os.fstat(lock)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if action == 'inventory':
+            require(not args)
+            print(json.dumps(inventory()))
+            return
+        require(action in ('create', 'verify-key', 'mount', 'mount-readonly', 'unmount'))
+        require(len(args) == (1 if action == 'verify-key' else 2))
+        path, store, vm_id = image_location(root, args[0])
+        if action == 'create':
+            capacity = int(args[1])
+            require(0 < capacity <= limit)
+            with open_entry(root, path, uid, os.O_RDWR | os.O_CREAT | os.O_EXCL) as fd:
+                create_image(fd, uid, gid, capacity, read_key())
+        elif action == 'verify-key':
+            with open_entry(root, path, uid, os.O_RDONLY) as fd:
+                run('cryptsetup', 'open', '--type', 'luks2', '--test-passphrase',
+                    '--key-file', '-', f'/proc/self/fd/{fd}', key=read_key(), fds=(fd,))
+        else:
+            target = mount_location(store, vm_id, args[1])
+            with open_entry(root, path, uid, os.O_RDONLY if action != 'mount' else os.O_RDWR) as fd:
+                if action == 'unmount':
+                    unmount_image(root, target, fd, uid)
+                else:
+                    attach_image(root, target, fd, uid, action == 'mount-readonly', read_key())
+    finally:
+        os.close(lock)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, KeyError, subprocess.SubprocessError, TypeError, IndexError) as error:
+        print(f'allrice-storage-linux: {type(error).__name__}: storage operation unconfirmed', file=sys.stderr)
+        sys.exit(1)

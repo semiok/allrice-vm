@@ -1,3 +1,5 @@
+import { installationAllows } from './deployment.ts';
+
 /** Implemented employee capabilities default on in development. Explicit 0 is
  * reserved for an operational shutdown; UI and executors share this decision. */
 export const employeeRuntimeFeatureFlags = [
@@ -22,6 +24,10 @@ export function runtimeFeatureEnabled(
     | 'ALLRICE_SANDBOX_NETWORK_ENABLED',
   environment: Record<string, string | undefined> = process.env,
 ) {
+  if (name === 'ALLRICE_CLOUD_MCP_ENABLED' && !installationAllows('cloudMcp', environment))
+    return false;
+  if (name === 'ALLRICE_CLOUD_RUNNER_ENABLED' && !installationAllows('cloudRunner', environment))
+    return false;
   // Staged rollout: development mode never grants new outbound access by itself.
   if (name === 'ALLRICE_SANDBOX_NETWORK_ENABLED')
     return environment[name] === '1';

@@ -1,6 +1,12 @@
 import { handleMcpServicesHttpPublication } from './server/mcp-services-publication.mjs';
 import { createCloudProjectPreviewTransport } from './server/cloud-project-preview.mjs';
-import { portalEntries } from './server/portal-hosts.mjs';
+import {
+  deploymentPortal,
+  portalEntries,
+  previewPortalOrigins,
+  productionPortalOrigin,
+  readBrowserSessionCookie,
+} from './server/portal-hosts.mjs';
 import {
   accountAttachmentRequestIdHeader,
   accountDocumentRoutingHeader,
@@ -38,6 +44,7 @@ import {
   installDevProducerLifecycle,
   pingDatabase,
   readServiceBuildIdentity,
+  productionAdmissionOpen,
   publishDEntryAccountOutput,
   withDEntryAccountHttpPublication,
 } from '@allrice/database';
@@ -157,13 +164,7 @@ function accountHttpPath(request) {
 }
 
 function browserSession(request) {
-  const matches = String(request.headers.cookie ?? '')
-    .split(';')
-    .map((cookie) => cookie.trim())
-    .filter((cookie) => cookie.startsWith('allrice_session='));
-  if (matches.length !== 1) return;
-  const token = matches[0].slice('allrice_session='.length);
-  if (/^[A-Za-z0-9_-]{16,4096}$/.test(token)) return token;
+  return readBrowserSessionCookie(request.headers.cookie);
 }
 
 /** Bind the actual document request to the login that finished local cleanup.
@@ -596,6 +597,7 @@ export class AllRiceHttpServer extends Server {
   nativeFollowGateway = null;
   dEntryNativeGateway = null;
   sidebarBrowserGateway = null;
+  formalPortal = null;
   #upgradeSockets = new Set();
   closeUpgrades() {
     for (const socket of this.#upgradeSockets) socket.destroy();
@@ -605,6 +607,17 @@ export class AllRiceHttpServer extends Server {
       const socket = args[1];
       this.#upgradeSockets.add(socket);
       socket.once('close', () => this.#upgradeSockets.delete(socket));
+      if (this.formalPortal && !productionAdmissionOpen()) {
+        rejectHttpOnlyUpgrade(...args);
+        return true;
+      }
+      if (this.formalPortal && !this.previewGateway?.matches(args[0])) {
+        const { host, origin } = args[0].headers;
+        if (!origin || productionPortalOrigin(host) !== origin) {
+          rejectHttpOnlyUpgrade(...args);
+          return true;
+        }
+      }
     }
     if (
       event === 'upgrade' &&
@@ -629,6 +642,10 @@ export class AllRiceHttpServer extends Server {
       (event === 'request' || event === 'upgrade') &&
       this.previewGateway?.matches(args[0])
     ) {
+      if (event === 'request' && this.formalPortal && !productionAdmissionOpen()) {
+        args[1].writeHead(503, { 'cache-control': 'no-store' }).end();
+        return true;
+      }
       void this.previewGateway[event === 'request' ? 'request' : 'upgrade'](
         ...args,
       );
@@ -675,7 +692,8 @@ export async function startAllRiceWeb({
   await app.prepare();
   // After prepare, so Next's .env files count: a malformed or conflicting portal
   // host list stops startup here (requests refuse it too, in any start mode).
-  portalEntries();
+  server.formalPortal = deploymentPortal();
+  if (!server.formalPortal) portalEntries();
   if (verifyManagedResignStartup) {
     try {
       await pingDatabase();
@@ -711,6 +729,15 @@ export async function startAllRiceWeb({
     });
   }
   server.on('request', (req, res) => {
+    if (server.formalPortal && !productionPortalOrigin(req.headers.host)) {
+      res.writeHead(421).end('Unknown AllRice portal host');
+      return;
+    }
+    const health = ['/api/health/live', '/api/health/ready'].includes(req.url);
+    if (server.formalPortal && !health && !productionAdmissionOpen()) {
+      res.writeHead(503, { 'cache-control': 'no-store' }).end();
+      return;
+    }
     const run = () =>
       handleLoginLanding(req, res, () =>
         handleMcpServicesHttpPublication(req, res, () =>
@@ -748,15 +775,11 @@ export async function startAllRiceWeb({
     process.env.ALLRICE_PROJECT_PREVIEW_SUFFIX &&
     (transportServer.bridgeGateway || cloudPreview)
   ) {
+    const { employeeOrigin, adminOrigin } = previewPortalOrigins();
     transportServer.previewGateway = createProjectPreviewGateway({
       suffix: process.env.ALLRICE_PROJECT_PREVIEW_SUFFIX,
-      mainOrigin: new URL(
-        process.env.ALLRICE_PUBLIC_URL ?? 'https://allrice.bplabs.xyz',
-      ).origin,
-      adminOrigin: new URL(
-        process.env.ALLRICE_ADMIN_PUBLIC_URL ??
-          'https://allrice-admin.bplabs.xyz',
-      ).origin,
+      mainOrigin: employeeOrigin,
+      adminOrigin,
       resolveAccess: resolveProjectPreviewAccess,
       transport: {
         openPreview: (input) => {

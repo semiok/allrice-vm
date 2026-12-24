@@ -25,6 +25,7 @@ import {
   resolvePortal,
   portalAccountKind,
 } from '../../../../../lib/portal/config';
+import { deploymentPortal, productionPortalOrigin } from '../../../../../server/portal-hosts.mjs';
 import {
   createPortalSession,
   portalSessionCookieName,
@@ -46,7 +47,16 @@ async function replaceBrowserSession() {
 
 export async function POST(request: Request) {
   try {
-    const accountKind = portalAccountKind(request.headers.get('host'));
+    const host = request.headers.get('host');
+    if (deploymentPortal() && !productionPortalOrigin(host))
+      return apiProblem({
+        status: 421,
+        code: 'AUTHORIZATION_DENIED',
+        message: 'Unknown AllRice portal host',
+        retryable: false,
+      });
+    const adminView = new URL(request.url).searchParams.get('view') === 'admin';
+    const accountKind = portalAccountKind(host, adminView);
     if (
       portalAuthEnabled() &&
       !isUnifiedPortalHost(request.headers.get('host'))
@@ -111,9 +121,9 @@ export async function POST(request: Request) {
       });
     }
     const result = await login(await request.json(), undefined, accountKind);
-    const admin = await isPlatformAdmin({
-      actor: { type: 'user', id: result.user.id },
-    });
+    const admin = accountKind
+      ? accountKind === 'platform_admin'
+      : await isPlatformAdmin({ actor: { type: 'user', id: result.user.id } });
     const { store, revokedLoginSessionId } = await replaceBrowserSession();
     store.set(sessionCookieName, result.session.token, {
       ...sessionCookieOptions,

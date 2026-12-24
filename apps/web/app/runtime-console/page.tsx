@@ -1,5 +1,19 @@
+import { cookies } from 'next/headers';
+import { redirect } from 'next/navigation';
+import { authenticatePlatformSession } from '@allrice/database';
+import { sessionCookieName } from '../../lib/identity/session';
+import { employeePortalAuthority } from '../../lib/portal/config';
+import { deploymentPortal } from '../../server/portal-hosts.mjs';
 import { RuntimeConsole } from './runtime-console';
 
-export default function RuntimeConsolePage() {
-  return <RuntimeConsole />;
+export const dynamic = 'force-dynamic';
+
+export default async function RuntimeConsolePage() {
+  const portal = deploymentPortal();
+  if (portal) {
+    const token = (await cookies()).get(sessionCookieName)?.value;
+    if (!token || !(await authenticatePlatformSession(token)))
+      redirect(portal.mode === 'single' ? '/login?view=admin' : '/login');
+  }
+  return <RuntimeConsole employeeHost={employeePortalAuthority()} />;
 }

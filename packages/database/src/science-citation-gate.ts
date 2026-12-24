@@ -1,3 +1,4 @@
+import { installationAllows } from '@allrice/contracts/deployment';
 /**
  * 4.2.5 L1 Science Citation Gate storage ledger and historical warning recovery.
  *
@@ -484,6 +485,7 @@ export async function isOrganizationMaterialsSciencePackEnabled(
   organizationIdInput: string,
   sql: Sql = getDatabase(),
 ): Promise<boolean> {
+  if (!installationAllows('materialsScience')) return false;
   const organizationId = UuidSchema.parse(organizationIdInput).toLowerCase();
   const [row] = await sql<{ enabled: boolean }[]>`
     select enabled
@@ -517,6 +519,9 @@ export async function readEmployeeMaterialsSciencePackAuthority(
         'pack_not_enabled' | 'employee_unavailable' | 'authority_unavailable';
     }
 > {
+  if (!installationAllows('materialsScience'))
+    return { enabled: false, reason: 'pack_not_enabled' };
+
   signal?.throwIfAborted();
   const organizationId = UuidSchema.parse(scope.organizationId).toLowerCase();
   const workspaceId = UuidSchema.parse(scope.workspaceId).toLowerCase();

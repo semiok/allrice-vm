@@ -1,6 +1,8 @@
+import { deploymentProfile, installationAllows, portalOrigins, productionPortalConfiguration } from '@allrice/contracts/deployment';
 import type postgres from 'postgres';
 import {
   GithubMcpSettingsSchema,
+  GITHUB_MCP_CALLBACK_PATH,
   UpdateGithubMcpSettingsSchema,
   McpError,
   type RequestContext,
@@ -29,7 +31,17 @@ async function read(sql: Sql): Promise<Stored | null> {
 }
 /** Public readiness contains no client credentials; only read after workspace authorization. */
 export async function githubMcpOAuthReady(sql: Sql = getDatabase()) {
-  return !!(await read(sql))?.secret;
+  if (!installationAllows('github')) return false;
+  const installed = await read(sql);
+  return !!installed?.secret && approvedGithubCallback(installed.callbackUrl);
+}
+function approvedGithubCallback(value: string) {
+  if (deploymentProfile() === 'dev') return true;
+  const parsed = URL.parse(value);
+  return !!process.env.ALLRICE_MCP_CREDENTIAL_KEY &&
+    !!parsed &&
+    parsed.href === portalOrigins(productionPortalConfiguration()).employeeOrigin +
+      GITHUB_MCP_CALLBACK_PATH;
 }
 export async function getGithubMcpSettings(
   context: RequestContext,
@@ -55,6 +67,8 @@ export async function updateGithubMcpSettings(
   } = {},
 ) {
   const value = UpdateGithubMcpSettingsSchema.parse(input);
+  if (!approvedGithubCallback(value.callbackUrl)) throw new McpError('MCP_DENIED');
+
   const db = options.database ?? getDatabase();
   await db.begin(async (tx) => {
     const actor = await requirePlatformAdmin(context, tx);
@@ -92,8 +106,9 @@ export async function readGithubMcpOAuthClient(
   sql: Sql,
   credentialKey: Buffer,
 ) {
+  if (!installationAllows('github')) throw new McpError('MCP_CREDENTIAL_UNAVAILABLE');
   const data = await read(sql);
-  if (!data) throw new McpError('MCP_CREDENTIAL_UNAVAILABLE');
+  if (!data || !approvedGithubCallback(data.callbackUrl)) throw new McpError('MCP_CREDENTIAL_UNAVAILABLE');
   return {
     callbackUrl: data.callbackUrl,
     clientInformation: {

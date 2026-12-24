@@ -8,6 +8,8 @@ import {
   readPlatformPersonVmConfiguration,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import { deploymentProfile } from '@allrice/contracts/deployment';
+import { readInstalledRelease, type InstallationConfiguration } from './release-bundle.ts';
 import { platformRepository } from './platform-repository-credential-contracts.ts';
 
 const checksum = z.string().regex(/^sha256:[a-f0-9]{64}$/);
@@ -89,9 +91,7 @@ export const ServiceBuildManifestSchema = manifestBodySchema
   .extend({ manifestDigest: checksum })
   .strict();
 export type ServiceBuildManifest = z.infer<typeof ServiceBuildManifestSchema>;
-export interface ServiceBuildIdentity {
-  version: 1;
-  environment: 'dev';
+interface ServiceIdentity {
   repository: ServiceBuildManifest['repository'];
   repositoryId: ServiceBuildManifest['repositoryId'];
   service: ServiceBuildRole;
@@ -108,6 +108,14 @@ export interface ServiceBuildIdentity {
   nodeVersion: string;
   protocols: ServiceBuildManifest['protocols'];
 }
+export type ServiceBuildIdentity = ServiceIdentity & (
+  | { version: 1; environment: 'dev' }
+  | { version: 2; environment: 'prod'; installationId: string; profile: InstallationConfiguration['profile'] }
+);
+
+type InstalledRelease = Awaited<ReturnType<typeof readInstalledRelease>>;
+const installedServiceSeals = new Map<ServiceBuildRole, InstalledRelease>();
+
 const digest = (value: string | Buffer) =>
   'sha256:' + createHash('sha256').update(value).digest('hex');
 const fileDigest = (files: ServiceBuildManifest['files']) =>
@@ -461,13 +469,49 @@ export async function verifyServiceBuildIdentity(input: {
 }): Promise<ServiceBuildIdentity | null> {
   role.parse(input.service);
   if (input.bootId !== undefined) z.uuid().parse(input.bootId);
-  // Next development serves .next/dev and source reloads; a retained production
-  // build in the same worktree cannot attest that running development process.
-  if (input.mode !== 'production') return null;
+  const profile = deploymentProfile();
+  // Next development serves unsealed bytes from .next/dev.
+  if (input.mode !== 'production') {
+    if (profile !== 'dev') throw Error('PRODUCTION_BUILD_IDENTITY_REQUIRED');
+    return null;
+  }
   const entrypoint = await realpath(input.entrypoint);
   const ending = serviceEntrypoints[input.service];
-  if (!entrypoint.endsWith(ending)) return null;
+  if (!entrypoint.endsWith(ending)) {
+    if (profile !== 'dev') throw Error('PRODUCTION_BUILD_IDENTITY_REQUIRED');
+    return null;
+  }
   const root = entrypoint.slice(0, -ending.length);
+  if (profile !== 'dev') {
+    const sealed = await readInstalledRelease(root);
+    const { manifest } = sealed;
+    const artifact = sealed.files.get(relative(root, entrypoint));
+    if (!artifact || (input.claimedSha && input.claimedSha !== manifest.sourceSha))
+      throw Error('PRODUCTION_BUILD_IDENTITY_INVALID');
+    if (process.argv[1] && await realpath(process.argv[1]) === entrypoint)
+      installedServiceSeals.set(input.service, sealed);
+    return {
+      version: 2,
+      environment: 'prod',
+      installationId: sealed.installation.installationId,
+      profile: sealed.installation.profile,
+      repository: manifest.repository,
+      repositoryId: manifest.repositoryId,
+      mode: 'production',
+      service: input.service,
+      sourceSha: manifest.sourceSha,
+      sourceTree: manifest.sourceTree,
+      manifestDigest: sealed.manifestDigest,
+      artifactDigest: artifact.checksum,
+      runtimeGraphDigest: manifest.runtimeGraphDigest,
+      webBuildId: manifest.webBuildId,
+      protocols: { identity: 1, ordinaryConsumer: 1, releaseAdmission: 'disabled' },
+      bootId: input.bootId ?? randomUUID(),
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+      nodeVersion: process.version,
+    };
+  }
   let bytes: Buffer;
   try {
     bytes = await bytesAt(root, buildManifestPath, input.observe);
@@ -572,7 +616,7 @@ async function readSealedPersonVmHostFile(
   service: ServiceBuildRole,
   build: Pick<
     ServiceBuildIdentity,
-    'mode' | 'manifestDigest' | 'sourceSha' | 'sourceTree'
+    'mode' | 'manifestDigest' | 'sourceSha' | 'sourceTree' | 'version'
   >,
   signal?: AbortSignal,
   launcher = process.argv[1],
@@ -592,6 +636,17 @@ async function readSealedPersonVmHostFile(
     const ending = serviceEntrypoints[service];
     if (!entrypoint.endsWith(ending)) throw Error('DEV_BUILD_IDENTITY_INVALID');
     const root = entrypoint.slice(0, -ending.length);
+    if (build.version === 2) {
+      const seal = installedServiceSeals.get(service) ?? await readInstalledRelease(root, process.env, signal);
+      if (seal.root !== root || seal.manifestDigest !== expectedDigest ||
+          seal.manifest.sourceSha !== sourceSha || seal.manifest.sourceTree !== sourceTree)
+        throw Error('PRODUCTION_BUILD_IDENTITY_INVALID');
+      return {
+        configuration: seal.configuration,
+        employeePortSlots: seal.employeePortSlots,
+        manifestDigest: seal.manifestDigest,
+      };
+    }
     const manifestBytes = await bytesAt(root, buildManifestPath);
     signal?.throwIfAborted();
     if (manifestBytes.length > MAX_SERVICE_BUILD_MANIFEST_BYTES)
@@ -736,4 +791,16 @@ export async function readServicePersonVmEmployeePortSlots() {
   if (!build) return fallback;
   const sealed = await readSealedPersonVmHostFile(service, build);
   return sealed?.employeePortSlots ?? fallback;
+}
+
+/** The running V2 process can consume files from its already verified bundle. */
+export function installedServiceFile(
+  build: ServiceBuildIdentity,
+  path: string,
+) {
+  if (build.version === 1) return undefined;
+  const release = installedServiceSeals.get(build.service);
+  if (release?.manifestDigest !== build.manifestDigest)
+    throw Error('PRODUCTION_BUILD_IDENTITY_INVALID');
+  return release.files.get(path);
 }

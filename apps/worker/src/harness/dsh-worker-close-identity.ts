@@ -31,7 +31,6 @@ export async function observeDshWorkerCloseIdentity(input: {
   if (sealed) {
     if (
       sealed.service !== 'worker' ||
-      sealed.environment !== 'dev' ||
       sealed.mode !== 'production' ||
       sealed.bootId !== input.workerBootId ||
       sealed.pid !== process.pid ||
@@ -39,7 +38,7 @@ export async function observeDshWorkerCloseIdentity(input: {
     )
       fail();
     return Object.freeze({
-      kind: 'sealed-dev-close-v1' as const,
+      kind: sealed.version === 1 ? 'sealed-dev-close-v1' as const : 'sealed-release-close-v2' as const,
       identity: Object.freeze({
         workerId: input.workerId,
         workerBootId: input.workerBootId,

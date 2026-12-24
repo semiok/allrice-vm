@@ -176,7 +176,7 @@ function tenantBridgeStatusLabel(tenant: TenantRuntimeItem) {
   return '未配置 AllRice 助手';
 }
 
-export function RuntimeConsole() {
+export function RuntimeConsole({ employeeHost }: { employeeHost?: string } = {}) {
   const [organizationNavigation, setOrganizationNavigation] = useState({
     busy: false,
     dirty: false,
@@ -595,6 +595,7 @@ export function RuntimeConsole() {
         <TechnicalAssistant />
       ) : view === 'tenants' ? (
         <OrganizationAdministration
+          employeeHost={employeeHost}
           onNavigationStateChange={setOrganizationNavigation}
         />
       ) : view === 'employees' ? (

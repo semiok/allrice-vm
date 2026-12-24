@@ -1,3 +1,4 @@
+import { installationAllows } from '@allrice/contracts/deployment';
 /**
  * 4.2.5 Industry Pack storage & opt-out inheritance gatekeeper.
  *
@@ -296,6 +297,21 @@ export async function listAdminOrganizationIndustryPacks(
 }
 
 /** Platform admin atomic toggle / memory tier update for a tenant organization's industry pack. */
+export async function readOrganizationIndustryLaunch(
+  database: Db | postgres.TransactionSql,
+  organizationId: string,
+  packId: IndustryPackId,
+) {
+  const [row] = await database<Pick<OrgPackRow,
+    'enabled' | 'revision' | 'pack_version' | 'release_digest' | 'memory_tier_mib'
+  >[]>`
+    select enabled,revision,pack_version,release_digest,memory_tier_mib
+    from allrice_organization_industry_packs
+    where organization_id=${UuidSchema.parse(organizationId)} and pack_id=${packId}
+  `;
+  return row ?? null;
+}
+
 export async function setOrganizationIndustryPack(
   context: RequestContext,
   organizationInput: string,
@@ -634,7 +650,7 @@ export async function listMeIndustryPacks(
         tx,
         false,
       );
-      const enabledPacks = await tx<OrgPackRow[]>`
+      const enabledPacks = installationAllows('materialsScience') ? await tx<OrgPackRow[]>`
         select
           organization_id,
           pack_id,
@@ -650,7 +666,7 @@ export async function listMeIndustryPacks(
         from allrice_organization_industry_packs
         where organization_id = ${organizationId}
           and enabled = true
-        order by pack_id`;
+        order by pack_id` : [];
 
       if (!enabledPacks.length) {
         return {

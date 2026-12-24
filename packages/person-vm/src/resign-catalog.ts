@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  assertResignTransition,
+  type ResignTransition,
   retainedNodeImageUpgrade,
   retainedReadonlyMounts,
 } from './readonly-artifact.ts';
@@ -53,7 +55,12 @@ export function replaceResignMounts(
   previousControlsHost: string,
   controlsHost: string,
   replaceSystemDisk = false,
+  transition?: ResignTransition,
 ): ResignMountRecord {
+  if (transition) {
+    if (replaceSystemDisk) incompatible();
+    assertResignTransition(transition, previous, next);
+  }
   const config = object(JSON.parse(record.config));
   const oldRef = object(previous);
   const mounts = Array.isArray(config.mounts)
@@ -61,6 +68,7 @@ export function replaceResignMounts(
     : incompatible();
   let imageFields:
     { image: unknown; manifest_digest: unknown; env: unknown } | undefined;
+  let resourceFields: { resources: Record<string, unknown> } | undefined;
   if (oldRef.launch !== undefined) {
     const launch = object(oldRef.launch);
     const image = object(object(config.image).Oci);
@@ -73,6 +81,11 @@ export function replaceResignMounts(
     )
       incompatible();
     const target = object(object(next).launch);
+    if (target.memoryMiB !== launch.memoryMiB) {
+      if (transition !== 'industry-enable' && transition !== 'industry-disable')
+        incompatible();
+      resourceFields = { resources: { ...resources, memory_mib: target.memoryMiB, max_memory_mib: target.memoryMiB } };
+    }
     if (
       target.imageRef !== launch.imageRef ||
       target.imageDigest !== launch.imageDigest
@@ -114,9 +127,9 @@ export function replaceResignMounts(
     a.length === b.length &&
     b.every((entry) => a.some((mount) => isDeepStrictEqual(entry, mount)));
   if (!sameMounts(mounts, oldMounts)) incompatible();
-  const changed = Boolean(imageFields) || !sameMounts(mounts, newMounts);
+  const changed = Boolean(imageFields || resourceFields) || !sameMounts(mounts, newMounts);
   const updated = changed
-    ? JSON.stringify({ ...config, ...imageFields, mounts: newMounts })
+    ? JSON.stringify({ ...config, ...imageFields, ...resourceFields, mounts: newMounts })
     : record.config;
   if (record.overrides === null) return { config: updated, overrides: null };
   const envelope = object(JSON.parse(record.overrides));
@@ -143,6 +156,9 @@ export function replaceResignMounts(
     (!Array.isArray(spec.mounts) || !sameMounts(spec.mounts, oldMounts))
   )
     incompatible();
+  if (resourceFields && spec.resources !== undefined &&
+      !isDeepStrictEqual(spec.resources, config.resources))
+    incompatible();
   if (!changed) return record;
   return {
     config: updated,
@@ -154,6 +170,7 @@ export function replaceResignMounts(
         spec: {
           ...spec,
           ...(imageFields && { image: imageFields.image }),
+          ...(resourceFields && spec.resources !== undefined && resourceFields),
           ...(spec.mounts !== undefined && { mounts: newMounts }),
         },
       },

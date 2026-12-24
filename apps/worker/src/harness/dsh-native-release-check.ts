@@ -48,8 +48,9 @@ import {
 } from '@allrice/database';
 import {
   ACCOUNT_WORK_DISK_NAME,
-  ApfsPersonVmDisk,
-  FilePersonVmKeyStore,
+  createPersonVmStorageProvider,
+  supportsPersonVmStoragePlatform,
+  type PersonVmDiskMaintenancePort,
   MicrosandboxPersonVm,
   PersonVmError,
   createRetainedGuestArtifactVerifier,
@@ -797,7 +798,12 @@ async function checkVmSnapshot(
 ) {
   const tier = session.diskTier;
   if (!tier) throw Error('vm_source_image_identity');
-  const sourcePath = join(diskRoot, tier, vm.vmId + '.sparseimage');
+  const sourceDisk = candidate?.disk ?? createPersonVmStorageProvider({
+    root: diskRoot,
+    keyRoot: diskRoot,
+    capacityGiB: 1,
+  }).maintenance;
+  const { path: sourcePath } = sourceDisk.describe({ vmId: vm.vmId, tier });
   const assertSource = async () => {
     if (
       nativeRootDigest(await dEntrySourceImageIdentity(sourcePath)) !==
@@ -945,7 +951,7 @@ async function readSnapshotSeal(vm: Pick<VmSnapshot, 'root'>) {
 }
 
 export async function verifyActualVmStorage(
-  disks: ApfsPersonVmDisk,
+  disks: Pick<PersonVmDiskMaintenancePort, 'withReleaseReadOnlyMount' | 'withResignMount'>,
   vm: Pick<
     VmSnapshot,
     | 'vmId'
@@ -965,7 +971,7 @@ export async function verifyActualVmStorage(
   operationId?: string,
 ) {
   type MountInputs = Parameters<
-    Parameters<ApfsPersonVmDisk['withReleaseReadOnlyMount']>[2]
+    Parameters<PersonVmDiskMaintenancePort['withReleaseReadOnlyMount']>[2]
   >;
   const inspect = async (...[mount, image, receipt]: MountInputs) => {
     if (
@@ -1496,6 +1502,7 @@ async function readCandidateVmHost(
           profile: profiles.platform,
           artifactRoot: accountLaunch.artifactRoot,
           probeSha256: accountLaunch.probeSha256,
+          industryArtifactRoot: accountLaunch.industryArtifactRoot,
           imageProof: accountLaunch.imageProof,
         },
       }),
@@ -1512,7 +1519,7 @@ function makeReleaseVmHost(
   const { disk, native, lifecycle, memory, egress } = configuration;
   if (
     !egress ||
-    (disk.preprovision?.enabled && process.platform !== 'darwin') ||
+    (disk.preprovision?.enabled && !supportsPersonVmStoragePlatform(disk.preprovision.platform)) ||
     (lane === 'legacy' && native.accountLaunch?.industryVm)
   )
     throw Error('vm_candidate_host_configuration');
@@ -1531,15 +1538,12 @@ function makeReleaseVmHost(
   } catch {
     throw Error('vm_candidate_memory_budget');
   }
-  const disks = new ApfsPersonVmDisk({
-    ...disk,
-    keys: new FilePersonVmKeyStore(disk.keyRoot),
-  });
+  const disks = createPersonVmStorageProvider(disk);
   let accountLaunchVerified = false;
   async function verifyAccountLaunch(signal: AbortSignal) {
     if (accountLaunchVerified) return;
     await verifyProductionAccountLaunch(
-      disks,
+      disks.runtime,
       configuration,
       profiles.platform,
       signal,
@@ -1554,7 +1558,7 @@ function makeReleaseVmHost(
   return {
     configuration,
     root: disk.root,
-    disk: disks,
+    disk: disks.maintenance,
     native,
     lifecycle,
     platformMemory,
@@ -1579,6 +1583,7 @@ function retainedVmHost(host: CandidateVmHost, dshVersion?: string) {
   const launch = accountLaunch && {
     artifactRoot: accountLaunch.artifactRoot,
     probeSha256: accountLaunch.probeSha256,
+          industryArtifactRoot: accountLaunch.industryArtifactRoot,
     resolveProfile: profiles.resolve,
   };
   return {
@@ -2054,7 +2059,7 @@ async function measureStoppedRetention(
       owner,
       tier,
       async (guard) => {
-        const source = join(candidate.root, tier, vmId + '.sparseimage');
+        const source = candidate.disk.describe({ vmId, tier }).path;
         const sourceImage = await dEntrySourceImageIdentity(source);
         const originalMount = join(candidate.root, 'mounts', vmId);
         const signal = AbortSignal.timeout(180_000);
@@ -2654,7 +2659,7 @@ async function runStoppedResign(
     step: keyof typeof operation,
   ) => {
     const originalMount = join(originalHost.root, 'mounts', vm.vmId);
-    const source = join(originalHost.root, tier, vm.vmId + '.sparseimage');
+    const source = originalHost.disk.describe({ vmId: vm.vmId, tier }).path;
     const signal = AbortSignal.timeout(600_000);
     return withStoppedResignLease(sql, vm, tier, async (assertStopped) => {
       if (

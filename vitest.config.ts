@@ -124,6 +124,9 @@ export default defineConfig({
             import.meta.url,
           ),
         ),
+        '@allrice/contracts/deployment': fileURLToPath(
+          new URL('./packages/contracts/src/deployment.ts', import.meta.url),
+        ),
         '@allrice/contracts/mcp-services': fileURLToPath(
           new URL('./packages/contracts/src/mcp-services.ts', import.meta.url),
         ),

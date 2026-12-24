@@ -1,3 +1,4 @@
+import { deploymentProfile } from '@allrice/contracts/deployment';
 import { createHash } from 'node:crypto';
 import { constants, type BigIntStats } from 'node:fs';
 import {
@@ -55,7 +56,8 @@ async function statIfPresent(path: string) {
 function owner(s: BigIntStats, mode: bigint) {
   return (
     process.getuid &&
-    BigInt(process.getuid()) === s.uid &&
+    (BigInt(process.getuid()) === s.uid ||
+      (mode === 0o444n && s.uid === 0n && deploymentProfile() !== 'dev')) &&
     (s.mode & 0o7777n) === mode
   );
 }

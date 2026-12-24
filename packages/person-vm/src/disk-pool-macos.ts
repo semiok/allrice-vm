@@ -53,6 +53,8 @@ import {
 } from './disk-pool-platform.ts';
 import {
   ApfsPersonVmDisk,
+  type EncryptedPersonVmDisk,
+  type EncryptedPersonVmDiskOptions,
   FilePersonVmKeyStore,
   privateDirectory,
   type PersonDisk,
@@ -100,8 +102,6 @@ type StockVolumes = Readonly<{ image: StorageVolume; key: StorageVolume }>;
 const MAX_STOCK_PROOF_CHARS = 4096;
 const MAX_INFLATED_CACHE_SEED_BYTES = 64 * 1024;
 
-// hdiutil(1) documents 1 MiB allocation increments for default single-file UDSP.
-const sparseImageBandBytes = 1024n * 1024n;
 const roundBytes = (bytes: bigint, block: bigint) =>
   ((bytes + block - 1n) / block) * block;
 
@@ -114,12 +114,16 @@ type StockStorageOptions = Readonly<{
   keyRoot: string;
   capacityGiB: number;
   runner?: CommandRunner;
+  createDisk?: (options: EncryptedPersonVmDiskOptions) => EncryptedPersonVmDisk;
 }>;
+function makeDisk(options: StockStorageOptions, input: EncryptedPersonVmDiskOptions) {
+  return options.createDisk?.(input) ?? new ApfsPersonVmDisk(input);
+}
 function stockStorage(options: StockStorageOptions) {
   const root = join(options.root, '.preprovision-images');
   const keyRoot = join(options.keyRoot, '.preprovision-keys');
   const keys = new FilePersonVmKeyStore(keyRoot);
-  const disk = new ApfsPersonVmDisk({
+  const disk = makeDisk(options, {
     root,
     keys,
     capacityGiB: options.capacityGiB,
@@ -349,7 +353,7 @@ function placement(
 }
 
 async function verifyAnonymousStock(
-  disk: ApfsPersonVmDisk,
+  disk: EncryptedPersonVmDisk,
   keys: FilePersonVmKeyStore,
   ref: string,
   volumes: StockVolumes,
@@ -421,9 +425,9 @@ async function verifyAnonymousStock(
 
 function bindingFiles(
   claim: DiskPoolClaim,
-  stockDisk: ApfsPersonVmDisk,
+  stockDisk: EncryptedPersonVmDisk,
   stockKeys: FilePersonVmKeyStore,
-  formalDisk: ApfsPersonVmDisk,
+  formalDisk: EncryptedPersonVmDisk,
   formalKeys: FilePersonVmKeyStore,
   volumes: StockVolumes,
 ) {
@@ -527,12 +531,12 @@ function bindingFiles(
 
 /** APFS images and keys move by preserving their inodes. The normal VM
  * manifest is published last, after the temporary key reference is gone. */
-export class MacosPersonVmDiskPool implements DiskPoolPlatform {
+export class FilePersonVmDiskPool implements DiskPoolPlatform {
   readonly source: string;
   private readonly stockRoot: string;
   private readonly stockKeyRoot: string;
   private readonly stockKeys: FilePersonVmKeyStore;
-  private readonly stockDisk: ApfsPersonVmDisk;
+  private readonly stockDisk: EncryptedPersonVmDisk;
   private readonly imageVolume: DiskStorageVolume;
   private readonly keyVolume: DiskStorageVolume;
   private readonly imageCache: PublicImageCache;
@@ -547,12 +551,13 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       root: string;
       keyRoot: string;
       capacityGiB: number;
-      disk: ApfsPersonVmDisk;
+      disk: EncryptedPersonVmDisk;
       keys: FilePersonVmKeyStore;
       image: string;
       imageCache: PublicImageCache;
       workTemplate?: AccountWorkDiskTemplate;
       runner?: CommandRunner;
+      createDisk?: StockStorageOptions['createDisk'];
     }>,
   ) {
     const stock = stockStorage(options);
@@ -637,7 +642,7 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
         )
           return false;
         const formalKeys = new FilePersonVmKeyStore(options.keyRoot);
-        const formalDisk = new ApfsPersonVmDisk({
+        const formalDisk = makeDisk(options, {
           ...options,
           keys: formalKeys,
         });
@@ -775,9 +780,9 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     // growth headroom before reserving stock. Actual growth is checked
     // after formatting/mount and around every bounded copy write.
     const initialWindow =
-      roundBytes(seedBytes, sparseImageBandBytes) +
-      roundBytes(this.workSeedBytes ?? 0n, sparseImageBandBytes) +
-      2n * sparseImageBandBytes;
+      roundBytes(seedBytes, this.stockDisk.allocationBandBytes) +
+      roundBytes(this.workSeedBytes ?? 0n, this.stockDisk.allocationBandBytes) +
+      2n * this.stockDisk.allocationBandBytes;
     signal.throwIfAborted();
     if (reserveBytes < initialWindow) throw new DiskPoolBudgetExceeded();
   }
@@ -836,7 +841,7 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       // prior guest fsync in the backing allocation before the next 16 MiB
       // stride (or exact partial tail) is written (Opus P2-3).
       const growth =
-        roundBytes(chunk, sparseImageBandBytes) + sparseImageBandBytes;
+        roundBytes(chunk, this.stockDisk.allocationBandBytes) + this.stockDisk.allocationBandBytes;
       const fixed =
         allocatedBytes + growth > reserveBytes ||
         guest.bavail * bsize < chunk + bsize;
@@ -1246,3 +1251,5 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     );
   }
 }
+
+export { FilePersonVmDiskPool as MacosPersonVmDiskPool };

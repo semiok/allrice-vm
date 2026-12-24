@@ -48,10 +48,17 @@ export function runCentralMaintenanceProbe() {
 
 export async function captureMaintenanceDiagnosticRuntime(
   identity: ServiceBuildIdentity | null,
-) {
+): Promise<{
+  root: string;
+  entry: string;
+  identity: ServiceBuildIdentity;
+  mapping: ReturnType<typeof MaintenanceSourceMappingSchema.parse>;
+  mappingBytesDigest: string;
+} | null> {
   const ending = '/apps/worker/dist/index.js';
   if (
     !identity ||
+    identity.environment !== 'dev' ||
     identity.service !== 'worker' ||
     identity.mode !== 'production' ||
     !process.argv[1]

@@ -1,3 +1,5 @@
+import { runtimeFeatureEnabled } from '@allrice/contracts';
+import { deploymentProfile, installationAllows } from '@allrice/contracts/deployment';
 import {
   MemberConnectionMutationSchema,
   ConnectMcpAppSchema,
@@ -71,6 +73,18 @@ async function memberContext(request: Request) {
   return context;
 }
 
+async function availableApps() {
+  const dev = deploymentProfile() === 'dev';
+  const installed = runtimeFeatureEnabled('ALLRICE_CLOUD_MCP_ENABLED');
+  const oauthReady = (dev || installed) && await githubMcpOAuthReady();
+  return {
+    dev, installed, oauthReady,
+    github: dev || oauthReady,
+    linear: dev || (installed && installationAllows('linear') &&
+      !!process.env.ALLRICE_MCP_CREDENTIAL_KEY),
+  };
+}
+
 export async function GET(request: Request) {
   try {
     const context = await memberContext(request);
@@ -87,7 +101,8 @@ export async function GET(request: Request) {
       memberManaged: true,
       browserLoginSessionId: context.sessionId,
     });
-    const oauthReady = await githubMcpOAuthReady();
+    const available = await availableApps();
+    const { dev, installed, oauthReady } = available;
     const rows = page
       ? await store.list(context, workspaceId, page)
       : await store.list(context, workspaceId);
@@ -99,7 +114,11 @@ export async function GET(request: Request) {
           organizationId: context.organizationId,
           workspaceId,
         },
-        connections: page ? rows.slice(0, mcpConnectionPageSize) : rows,
+        connections: (page ? rows.slice(0, mcpConnectionPageSize) : rows)
+          .filter((row) => dev || (installed &&
+            (row.endpoint !== MCP_APPS.github.endpoint || available.github) &&
+            (row.endpoint !== MCP_APPS.linear.endpoint || available.linear))),
+
         ...(page && {
           nextCursor:
             rows.length > mcpConnectionPageSize
@@ -107,8 +126,8 @@ export async function GET(request: Request) {
               : null,
         }),
         apps: {
-          github: { oauthReady },
-          linear: { oauthReady: true },
+          github: { oauthReady, available: available.github },
+          linear: { oauthReady: available.linear, available: available.linear },
         },
       },
       { headers },
@@ -128,6 +147,9 @@ export async function PATCH(request: Request) {
     const input = MemberConnectionMutationSchema.parse(
       await readInput(request),
     );
+    if (deploymentProfile() !== 'dev' && !runtimeFeatureEnabled('ALLRICE_CLOUD_MCP_ENABLED') &&
+        input.action !== 'disconnect' && input.action !== 'delete')
+      throw new McpError('MCP_UNAVAILABLE');
     const store = createMcpStore({
       memberManaged: true,
       browserLoginSessionId: context.sessionId,
@@ -185,6 +207,8 @@ export async function POST(request: Request) {
       throw new McpError('MCP_DENIED');
     const context = await memberContext(request);
     const input = ConnectMcpAppSchema.parse(await readInput(request));
+    if (!(await availableApps())[input.appId])
+      throw new McpError('MCP_UNAVAILABLE');
     const store = createMcpStore({
       memberManaged: true,
       browserLoginSessionId: context.sessionId,

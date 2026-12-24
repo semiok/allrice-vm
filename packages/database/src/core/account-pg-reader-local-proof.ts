@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { readdir, readFile, readlink } from 'node:fs/promises';
+import { readLinuxProcesses } from '@allrice/person-vm';
 import { promisify } from 'node:util';
 
 async function osRead(file: string, args: string[], signal: AbortSignal) {
@@ -13,6 +15,15 @@ async function osRead(file: string, args: string[], signal: AbortSignal) {
 }
 
 async function processes(signal: AbortSignal, environment = false) {
+  if (process.platform === 'linux')
+    return (await readLinuxProcesses(signal, {
+      environment, allUsers: !environment,
+    })).map(({ pid, parent, uid, live, argv, environment: owner }) => ({
+      pid, parent, uid, live,
+      command: environment
+        ? [...argv, ...(owner ?? []).filter((entry) => entry.startsWith('ALLRICE_ACCOUNT_PG_READER_OWNER='))].join(' ')
+        : argv[0]?.split('/').at(-1) ?? '',
+    }));
   const rows = await osRead(
     '/bin/ps',
     [
@@ -43,7 +54,7 @@ export async function legacyReaderOwnerExited(
   owner: string,
   signal: AbortSignal,
 ) {
-  if (process.platform !== 'darwin') return 'unknown';
+  if (process.platform !== 'darwin' && process.platform !== 'linux') return 'unknown';
   const marker = `ALLRICE_ACCOUNT_PG_READER_OWNER=${owner}`;
   const rows = await processes(signal, true);
   const sameOwner = (command: string) =>
@@ -92,7 +103,7 @@ export async function sampleLocalPostmaster(
   backendPid: number,
   signal: AbortSignal,
 ) {
-  if (process.platform !== 'darwin') return;
+  if (process.platform !== 'darwin' && process.platform !== 'linux') return;
   const rows = await processes(signal);
   const parent = rows.find(({ pid }) => pid === backendPid)?.parent;
   if (
@@ -100,19 +111,42 @@ export async function sampleLocalPostmaster(
     !rows.some(
       ({ pid, uid, command, live }) =>
         pid === parent &&
-        uid === process.getuid?.() &&
+        (process.platform === 'linux' || uid === process.getuid?.()) &&
         command === 'postgres' &&
         live,
     )
   )
     return;
-  const listen = await osRead(
-    '/usr/sbin/lsof',
-    ['-nP', '-Fp', `-iTCP:${port}`, '-sTCP:LISTEN'],
-    signal,
-  );
-  const owners = listen.filter((line) => /^p\d+$/.test(line));
-  if (owners.length !== 1 || owners[0] !== `p${parent}`) return;
+  if (process.platform === 'linux') {
+    try {
+      const tables = await Promise.all(['/proc/net/tcp', '/proc/net/tcp6'].map((path) =>
+        readFile(path, { encoding: 'utf8', signal }),
+      ));
+      const inodes = tables.flatMap((table) => {
+        if (!table.includes('local_address')) throw Error('PG_LISTENERS_UNKNOWN');
+        return table.split('\n').slice(1).flatMap((line) => {
+          const fields = line.trim().split(/\s+/);
+          return fields[3] === '0A' && Number.parseInt(fields[1]?.split(':')[1] ?? '', 16) === port
+            ? [`socket:[${fields[9]}]`] : [];
+        });
+      });
+      const directory = `/proc/${parent}/fd`;
+      const descriptors = await readdir(directory);
+      const owned = new Set(await Promise.all(descriptors.map((fd) => readlink(directory + '/' + fd))));
+      if (!inodes.length || inodes.some((inode) => !owned.has(inode))) return;
+    } catch {
+      signal.throwIfAborted();
+      return;
+    }
+  } else {
+    const listen = await osRead(
+      '/usr/sbin/lsof',
+      ['-nP', '-Fp', `-iTCP:${port}`, '-sTCP:LISTEN'],
+      signal,
+    );
+    const owners = listen.filter((line) => /^p\d+$/.test(line));
+    if (owners.length !== 1 || owners[0] !== `p${parent}`) return;
+  }
   return {
     parent,
     children: rows

@@ -1,0 +1,220 @@
+"""Durable, single-owner installation state and verified release staging."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import uuid
+
+from ops_host import OpsError, launch, require
+
+MANIFEST = re.compile(r'sha256:[a-f0-9]{64}')
+
+
+def sync_directory(path):
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def atomic_json(path, value, mode=0o600):
+    staging = path.parent / ('.' + path.name + '-' + uuid.uuid4().hex)
+    with os.fdopen(os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode), 'w') as stream:
+        os.fchmod(stream.fileno(), mode)
+        json.dump(value, stream, sort_keys=True)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(staging, path)
+    sync_directory(path.parent)
+
+
+def load(path):
+    return json.loads(path.read_text())
+
+
+def sealed_path(raw):
+    path = Path(raw)
+    require(path.is_absolute() and path == path.resolve(),
+            'OPS_CONFIGURATION_PATH_INVALID')
+    return path
+
+
+def operator_file(path, secret=False):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and not (info.st_mode & (0o077 if secret else 0o022)),
+            'OPS_CONFIGURATION_FILE_INVALID')
+    require(info.st_uid in (0, os.geteuid()), 'OPS_CONFIGURATION_OWNER_INVALID')
+    return path
+
+
+class Installation:
+    def __init__(self, root, *, readonly=False):
+        self.root = sealed_path(root)
+        self.state = self.root / 'state'
+        self.releases = self.root / 'releases'
+        self.instances = self.root / 'instances'
+        self.guest_artifacts = self.root / 'guest-artifacts'
+        self.site = load(operator_file(self.root / 'site.json'))
+        self.admission = self.state / 'admission.json'
+        self.active_path = self.state / 'active.json'
+        self.transaction_path = self.state / 'operation.json'
+        self.retired = self.state / 'retired.json'
+        require(self.site['installation']['profile'] in ('cloud', 'onprem'),
+                'OPS_INSTALLATION_PROFILE_INVALID')
+        self.lock = None
+        if not readonly:
+            info = self.root.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022,
+                    'OPS_ROOT_NOT_OPERATOR_OWNED')
+            for directory in (self.state, self.releases, self.instances, self.guest_artifacts):
+                try:
+                    directory.mkdir(mode=0o750)
+                    os.chown(directory, -1, self.site['runtimeGid'])
+                    directory.chmod(0o750)
+                except FileExistsError:
+                    pass
+                current = directory.lstat()
+                require(directory == directory.resolve() and stat.S_ISDIR(current.st_mode)
+                        and current.st_uid == os.geteuid() and not current.st_mode & 0o022,
+                        'OPS_ROOT_ALIAS')
+            self.lock = os.open(self.state / 'operation.lock',
+                                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            self._validate_lock(self.lock)
+            try:
+                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(self.lock)
+                raise OpsError('OPS_OPERATION_LOCK_HELD') from None
+
+    def _validate_lock(self, fd):
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and info.st_uid == self.root.stat().st_uid,
+                'OPS_OPERATION_LOCK_UNKNOWN')
+
+    def lock_state(self):
+        try:
+            fd = os.open(self.state / 'operation.lock', os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                self._validate_lock(fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return 'FREE'
+            finally:
+                os.close(fd)
+        except BlockingIOError:
+            return 'HELD'
+        except (OSError, OpsError):
+            return 'UNKNOWN'
+
+    def run(self, args, **kwargs):
+        return launch(args, lock=self.lock, **kwargs)
+
+    def control(self, args, *, env=None):
+        node = sealed_path(self.site['operatorNode'])
+        script = Path(__file__).resolve().with_name('release.mjs')
+        return json.loads(self.run([node, script, *args], env=env, limit=7200))
+
+    def release_dir(self, digest):
+        require(MANIFEST.fullmatch(digest), 'OPS_RELEASE_DIGEST_INVALID')
+        return self.releases / digest
+
+    def environment(self, digest):
+        installation = self.site['installation']
+        portal = installation['portal']
+        env = load(operator_file(sealed_path(self.site['environmentFile']), secret=True))
+        require(all(isinstance(value, str) for value in env.values()) and
+                not (set(env) & {'NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'PATH'}),
+                'OPS_SERVICE_ENVIRONMENT_INVALID')
+        return {
+            **env,
+            'ALLRICE_DEPLOYMENT_PROFILE': installation['profile'],
+            'ALLRICE_PORTAL_MODE': portal['mode'],
+            'ALLRICE_PUBLIC_URL': portal.get('origin', portal.get('employeeOrigin')),
+            'ALLRICE_ADMIN_PUBLIC_URL': portal.get('origin', portal.get('adminOrigin')),
+            'ALLRICE_PLATFORM_ADMIN_EMAILS': ','.join(installation['administratorEmails']),
+            'ALLRICE_INSTALLATION_CAPABILITIES': ','.join(installation['capabilities']),
+            'ALLRICE_RELEASE_PUBLIC_KEY_FILE': self.site['releasePublicKey'],
+            'ALLRICE_INSTALLATION_PUBLIC_KEY_FILE': self.site['instancePublicKey'],
+            'ALLRICE_INSTALLATION_DIRECTORY': str(self.instances / digest),
+            'ALLRICE_OPS_ADMISSION_FILE': str(self.admission),
+            'ALLRICE_RELEASE_MANIFEST_DIGEST': digest,
+            'ALLRICE_WORKER_HOST': '127.0.0.1',
+            'NODE_ENV': 'production',
+            'ALLRICE_DEV_MAINTENANCE_ENABLED': '0',
+            'PLAYWRIGHT_BROWSERS_PATH': str(self.release_dir(digest) / 'browsers'),
+        }
+
+    def verify_installed(self, digest):
+        bundle = self.release_dir(digest)
+        env = self.environment(digest)
+        verified = self.control(['verify-installation', bundle], env=env)
+        require(verified['manifestDigest'] == digest, 'OPS_RELEASE_DIGEST_CHANGED')
+        return verified, {**env, 'ALLRICE_RELEASE_SHA': verified['manifest']['sourceSha']}
+
+    def stage(self, source, host_config):
+        origin = sealed_path(source)
+        verified = self.control(['verify', origin, self.site['releasePublicKey']])
+        digest = verified['manifestDigest']
+        bundle = self.release_dir(digest)
+        if not bundle.exists():
+            stage = self.releases / ('.incoming-' + uuid.uuid4().hex)
+            shutil.copytree(origin, stage, symlinks=True)
+            for current, dirs, files in os.walk(stage, followlinks=False):
+                Path(current).chmod(0o755)
+                for child in files:
+                    path = Path(current) / child
+                    if not path.is_symlink():
+                        mode = path.stat().st_mode
+                        path.chmod(0o444 | (0o111 if mode & 0o111 else 0)
+                                   | (0o200 if mode & 0o200 else 0))
+            copy = self.control(['verify', stage, self.site['releasePublicKey']])
+            require(copy['manifestDigest'] == digest, 'OPS_COPY_DIGEST_CHANGED')
+            os.rename(stage, bundle)
+            sync_directory(self.releases)
+        guest = self.guest_artifacts / verified['manifest']['guestManifestDigest']
+        if not guest.exists():
+            temporary = self.guest_artifacts / ('.incoming-' + uuid.uuid4().hex)
+            shutil.copytree(bundle / 'guest', temporary, symlinks=True)
+            os.rename(temporary, guest)
+            sync_directory(self.guest_artifacts)
+        instance = self.instances / digest
+        if not instance.exists():
+            staging = self.instances / ('.incoming-' + uuid.uuid4().hex)
+            staging.mkdir(mode=0o750)
+            atomic_json(staging / 'configuration.json', self.site['installation'])
+            source_config = operator_file(sealed_path(host_config))
+            atomic_json(staging / 'person-vm-host.json', load(source_config), 0o640)
+            self.control(['seal-installation', bundle, self.site['releasePublicKey'],
+                          staging, staging / 'configuration.json', self.site['instancePrivateKey']])
+            for name in ('installation.json', 'installation.sig', 'person-vm-host.json'):
+                os.chown(staging / name, -1, self.site['runtimeGid'])
+                (staging / name).chmod(0o640)
+            os.chown(staging, -1, self.site['runtimeGid'])
+            staging.chmod(0o750)
+            os.rename(staging, instance)
+            sync_directory(self.instances)
+        staged = self.verify_installed(digest)
+        media = verified['manifest'].get('materialsScienceMediaDigest')
+        if 'materialsScience' in self.site['installation']['capabilities']:
+            self.control(['verify-media', staged[1]['ALLRICE_MATERIALS_MEDIA_ROOT'],
+                          self.site['releasePublicKey'], media])
+        return staged
+
+    def active(self):
+        return load(self.active_path) if self.active_path.exists() else None
+
+    def point_at(self, digest, previous=None):
+        atomic_json(self.active_path, {'current': digest, 'previous': previous}, 0o644)
+
+    def gate(self, state, release):
+        atomic_json(self.admission, {
+            'state': state, 'sourceSha': release['manifest']['sourceSha'],
+            'manifestDigest': release['manifestDigest'],
+        }, 0o644)

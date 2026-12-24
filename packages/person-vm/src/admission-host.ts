@@ -228,6 +228,11 @@ export class PersonVmAdmissionHost
         signal: AbortSignal,
       ): Promise<boolean>;
       idleStopped(binding: PersonVmBinding): void | Promise<void>;
+      withLaunchProfile?<T>(
+        organizationId: string,
+        signal: AbortSignal,
+        work: () => Promise<T>,
+      ): Promise<T>;
       startOwned(
         context: RequestContext,
         lease: VmLease,
@@ -2109,7 +2114,7 @@ export class PersonVmAdmissionHost
           continue;
         }
         try {
-          return await this.options.store.withLease(
+          const start = () => this.options.store.withLease(
             previousBinding.personId,
             { now: this.options.now, ttlMs: this.options.leaseTtlMs },
             async (owned) => {
@@ -2141,6 +2146,9 @@ export class PersonVmAdmissionHost
               );
             },
           );
+          return await (this.options.withLaunchProfile
+            ? this.options.withLaunchProfile(context.organizationId, current, start)
+            : start());
         } catch (error) {
           if (
             !(error instanceof PersonVmError) ||

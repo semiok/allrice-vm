@@ -23,7 +23,8 @@ const legacyKey = 'allrice:account-draft-handoff:v1';
 const handoffKey = 'allrice:account-draft-handoff:v2';
 const handoffPrefix = handoffKey + ':';
 export const accountNativeDraftPrefix = 'allrice:d-entry:conversation:v1:';
-export const accountDraftStorageLayout = JSON.stringify([
+export function loginDraftStorageLayout(loginPath: string) {
+  return JSON.stringify([
   handoffKey,
   legacyKey,
   accountDraftContinuationKey,
@@ -32,11 +33,14 @@ export const accountDraftStorageLayout = JSON.stringify([
   accountIntentStore,
   /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.source,
   AUTH_AUTHORITY_CHANNEL,
-  authLoginPath,
+  loginPath,
   loginLandingSessionParam,
   authStorageAreas,
   authRevocationLifetimeMs,
 ]);
+}
+
+export const accountDraftStorageLayout = loginDraftStorageLayout(authLoginPath);
 const scopeSchema = z.object({
   workspaceId: UuidSchema,
   employeeInstanceId: UuidSchema,

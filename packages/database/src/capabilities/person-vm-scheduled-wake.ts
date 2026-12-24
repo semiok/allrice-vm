@@ -601,6 +601,45 @@ export function withBoundedPersonVmWakeAuthorityRead<T>(
  * lifecycle lease and establish current authority independently of this store. */
 export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
   return {
+    /** Transfer only a stopped VM's durable plan and receipts. A claim or a
+     * joined stop awaiting publication still belongs to the old scheduler. */
+    async readUpgradeHandoff(signal: AbortSignal) {
+      return withBoundedPersonVmWakeAuthorityRead(sql, signal, async (tx, active) => {
+        const rows = await tx<{
+          vm_id: string;
+          instance_id: string;
+          lease_epoch: string;
+          plan_id: string;
+          receipt_ids: string[];
+          target_at: Date | null;
+          wake_at: Date | null;
+          retry_at: Date | null;
+          attempts: number;
+          transferable: boolean;
+        }[]>`
+          select p.vm_id,p.instance_id,p.lease_epoch,p.plan_id,p.receipt_ids,
+            p.target_at,p.wake_at,p.retry_at,p.attempts,
+            p.state='waiting' and vm.phase in ('stopped','cold')
+              and vm.egress_receipt is null and vm.lease_owner is null
+              and receipt.result='succeeded' as transferable
+          from person_vm_scheduled_wakes p
+          left join person_virtual_machines vm on vm.person_id=p.person_id
+            and vm.vm_id=p.vm_id and vm.organization_id=p.organization_id
+            and vm.instance_id=p.instance_id and vm.lease_epoch=p.lease_epoch
+            and vm.disk_retained
+          left join lateral (${wakeReceipt(tx, true)}) receipt on ${wakePlanMatchesReceipt(tx)}
+          where p.state in ('claimed','waiting','unknown') and p.revoked_at is null
+          order by p.person_id
+        `;
+        active.throwIfAborted();
+        const blocked = rows.filter(({ transferable }) => transferable !== true);
+        if (blocked.length) throw new PersonVmError('ACTIVITY_UNKNOWN');
+        return {
+          count: rows.length,
+          digest: 'sha256:' + createHash('sha256').update(JSON.stringify(rows)).digest('hex'),
+        };
+      });
+    },
     /** Includes joined native stops awaiting lifecycle publication. Release
      * must leave their recovery and wake with the current Worker. */
     async nextCommittedWakeAt(signal: AbortSignal): Promise<Date | null> {

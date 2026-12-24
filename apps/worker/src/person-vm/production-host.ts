@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import { deploymentProfile } from '@allrice/contracts/deployment';
 import {
   createAccountUpgradeMaintenance,
   reclaimStoppedAccountPermits,
@@ -27,6 +29,7 @@ import {
   createDEntryAuthorityFeed,
   dEntryRuntimeArtifactFromVerifiedGuest,
   createPostgresPersonVmScheduledWakeStore,
+  productionAdmissionOpen,
   getDatabase,
   observePersonVmAdmissionLock,
   openDatabaseNotifications,
@@ -70,7 +73,6 @@ import {
 import {
   createLinkedAbortSignal,
   withLinkedAbortSignal,
-  MacosPersonVmDiskPool,
   PersonVmError,
   PersonVmUpgradeBlocked,
   PersonVmDiskPool,
@@ -286,7 +288,11 @@ type BoundSources = Awaited<ReturnType<ProductionPersonVmHostSources['bind']>>;
 const UPGRADE_HANDOFF_MS = 30_000;
 const UPGRADE_WAIT_MS = 120_000;
 const ACTIVE_TASK_WAIT_MS = 30_000;
-type UpgradeDrainReceipt = Readonly<{ stopped: number; expiresAt: string }>;
+type UpgradeDrainReceipt = Readonly<{
+  stopped: number;
+  expiresAt: string;
+  wake?: { count: number; digest: string };
+}>;
 
 export interface ProductionPersonVmHost {
   readonly upgradeDrainTimeoutMs?: number;
@@ -906,7 +912,20 @@ export function createProductionPersonVmHost(input: {
       const trustedDatabase = accountDatabase ?? getDatabase();
       const wakeStore =
         createPostgresPersonVmScheduledWakeStore(trustedDatabase);
+      const formal = deploymentProfile() !== 'dev';
+      const readUpgradeWake = async (signal: AbortSignal) => {
+        if (!formal) return undefined;
+        const proof = await wakeStore.readUpgradeHandoff(signal);
+        // An installed successor must have the live wake runner for this lane.
+        if (proof.count && !scheduledWake)
+          throw new PersonVmError('ACTIVITY_UNKNOWN');
+        return proof;
+      };
       const assertNoCommittedWake = async (signal: AbortSignal) => {
+        if (formal) {
+          await readUpgradeWake(signal);
+          return;
+        }
         const wakeAt = await (scheduledWake ?? wakeStore).nextCommittedWakeAt(
           signal,
         );
@@ -1024,6 +1043,11 @@ export function createProductionPersonVmHost(input: {
         store,
         authority: current.authority,
         native: providers.native,
+        ...(providers.industryLaunch && {
+          withLaunchProfile: providers.industryLaunch.withLaunchProfile,
+          assertLaunchProfileCurrent: providers.industryLaunch.assertCurrent,
+          reconcileStoppedLaunch: providers.industryLaunch.reconcileStoppedLaunch,
+        }),
         ...(budget !== undefined && { nativeCapacityAccounting: true }),
         disk: providers.disk,
         diskPool,
@@ -1656,7 +1680,7 @@ export function createProductionPersonVmHost(input: {
           let cursor: Parameters<typeof readDEntryBacklogWakeBatch>[0] = null;
           while (!lifetime.aborted) {
             try {
-              if (!pauseIdle && !gracefulStop) {
+              if (!pauseIdle && !gracefulStop && productionAdmissionOpen()) {
                 const demand = await withAccountUpgradeDatabase(
                   trustedDatabase,
                   lifetime,
@@ -1711,6 +1735,7 @@ export function createProductionPersonVmHost(input: {
         const wake = createProductionScheduledWake({
           startup,
           database: trustedDatabase,
+          admissionOpen: productionAdmissionOpen,
           openedActivityOwnerForStop: startup.openedActivityOwnerForStop,
           source: bound.scheduledWake,
           minimumLeadMs: getIdleScheduleGuardMs(
@@ -2047,6 +2072,7 @@ export function createProductionPersonVmHost(input: {
         }
       }).catch(() => {}); // Host close aborts and joins the inventory loop.
       const { disk } = providers.configuration;
+      const { inventory } = providers.storage;
       if (accountWorkbench) {
         const refillProofLocks = store.diskPoolLocks(diskRoot, {
           cancelReadOnAbort: true,
@@ -2060,7 +2086,7 @@ export function createProductionPersonVmHost(input: {
             diskPool.checkRefillSettled(
               signal,
               (slots, active) =>
-                MacosPersonVmDiskPool.verifyStockInventory(disk, slots, active),
+                inventory.verifyStockInventory(slots, active),
               refillProofLocks,
             ),
           observe: (event) =>
@@ -2321,6 +2347,8 @@ export function createProductionPersonVmHost(input: {
                 },
               );
             await assertNoCommittedWake(active);
+            if (receipt.wake && !isDeepStrictEqual(await readUpgradeWake(active), receipt.wake))
+              throw new PersonVmError('ACTIVITY_UNKNOWN');
             if ((await store.listUpgradeCandidates(active)).length)
               throw new PersonVmError('CLEANUP_INCOMPLETE');
             if (
@@ -2503,7 +2531,7 @@ export function createProductionPersonVmHost(input: {
                     );
                     if (!('ok' in plan))
                       throw new PersonVmError('ACTIVITY_UNKNOWN');
-                    if (plan.nextWakeAt !== null)
+                    if (plan.nextWakeAt !== null && !formal)
                       throw new PersonVmError('RUNTIME_NOT_READY');
                     return {
                       nextWakeAt: plan.nextWakeAt,
@@ -2625,8 +2653,10 @@ export function createProductionPersonVmHost(input: {
             // Recovery of a joined stop can publish a previously invisible
             // wake without preparing a plan during this drain attempt.
             await assertNoCommittedWake(verifying);
+            const wake = await readUpgradeWake(verifying);
             const receipt = Object.freeze({
               stopped: candidates.length,
+              ...(wake && { wake }),
               expiresAt: new Date(
                 Date.now() + UPGRADE_HANDOFF_MS,
               ).toISOString(),
@@ -2694,6 +2724,8 @@ export function createProductionPersonVmHost(input: {
               if ((await store.listUpgradeCandidates(signal)).length)
                 throw new PersonVmError('CLEANUP_INCOMPLETE');
               await assertNoCommittedWake(signal);
+              if (receipt.wake && !isDeepStrictEqual(await readUpgradeWake(signal), receipt.wake))
+                throw new PersonVmError('ACTIVITY_UNKNOWN');
               if (
                 upgradeDrained !== receipt ||
                 Date.now() >= Date.parse(receipt.expiresAt)

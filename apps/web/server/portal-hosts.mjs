@@ -1,5 +1,10 @@
 import process from 'node:process';
 import { URL } from 'node:url';
+import {
+  deploymentProfile,
+  portalOrigins,
+  productionPortalConfiguration,
+} from '@allrice/contracts/deployment';
 
 /** Built-in entries of the shared deployment. */
 export const builtInEmployeeHosts = ['allrice.bplabs.xyz'];
@@ -102,4 +107,46 @@ export function portalEntries(env = process.env) {
       `portal hosts listed as both employee and admin entries: ${both.join(', ')}`,
     );
   return { employee, admin };
+}
+
+// Formal installations use only the two signed, canonical public origins.
+export function deploymentPortal(env = process.env) {
+  if (deploymentProfile(env) === 'dev') return null;
+  const configuration = productionPortalConfiguration(env);
+  return { mode: configuration.mode, ...portalOrigins(configuration) };
+}
+
+export function productionPortalOrigin(host, env = process.env) {
+  const portal = deploymentPortal(env);
+  if (!portal || typeof host !== 'string' || !entryPattern.test(host.toLowerCase()))
+    return null;
+  const origin = URL.parse(`https://${host}`)?.origin;
+  return [portal.employeeOrigin, portal.adminOrigin].includes(origin) ? origin : null;
+}
+
+export function previewPortalOrigins(env = process.env) {
+  const portal = deploymentPortal(env);
+  if (portal) return portal;
+  const entries = portalEntries(env);
+  return {
+    employeeOrigin: new URL(
+      env.ALLRICE_PUBLIC_URL ?? `https://${entries.employee[0]?.authority ?? builtInEmployeeHosts[0]}`,
+    ).origin,
+    adminOrigin: new URL(
+      env.ALLRICE_ADMIN_PUBLIC_URL ?? `https://${entries.admin[0]?.authority ?? builtInAdminHosts[0]}`,
+    ).origin,
+  };
+}
+
+export function browserSessionCookieName(env = process.env) {
+  return deploymentProfile(env) === 'dev' ? 'allrice_session' : '__Host-allrice_session';
+}
+
+export function readBrowserSessionCookie(raw, env = process.env) {
+  const prefix = browserSessionCookieName(env) + '=';
+  const matches = String(raw ?? '').split(';').map((cookie) => cookie.trim())
+    .filter((cookie) => cookie.startsWith(prefix));
+  if (matches.length !== 1) return undefined;
+  const token = matches[0].slice(prefix.length);
+  return /^[A-Za-z0-9_-]{16,4096}$/.test(token) ? token : undefined;
 }

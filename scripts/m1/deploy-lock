@@ -3,7 +3,7 @@
 # while deploying, restarting or installing tools, never while waiting or validating.
 # Never poll: if busy, stop and say so.
 #
-#   deploy-lock status                                  who holds it; exit 0 free / 3 held
+#   deploy-lock status                                  who holds it; exit 0 free / 3 held / 4 unknown
 #   deploy-lock run <task> [--wait <s>] -- <command…>   run <command> while holding the lock
 #
 # It is a kernel lock (flock) on ~/allrice40-dev/.local/deploy.lock that <command> and all
@@ -29,17 +29,23 @@ json.dump({"task":task,"pid":int(pid),"startedAt":int(time.time()),"command":" "
 os.replace(p+".tmp",p)' "$OWNER" "$@"
 }
 
-mkdir -p "$(dirname "$LOCK")"
 case "${1:-}" in
   status)
-    if lock_held "$LOCK"; then describe; exit 3; fi
-    echo "deploy lock is free" ;;
+    mkdir -p "$(dirname "$LOCK")" || die "deploy lock state UNKNOWN" 4
+    lock_state=0
+    probe_lock "$LOCK" || lock_state=$?
+    case "$lock_state" in
+      0) describe; exit 3 ;;
+      1) echo "deploy lock is free" ;;
+      *) die "deploy lock state UNKNOWN" 4 ;;
+    esac ;;
   run)
     shift; task=${1:-}; shift || true
     [[ "$task" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]] || die "usage: deploy-lock run <task> [--wait <s>] -- <command…>" 2
     wait=0; if [ "${1:-}" = --wait ]; then wait=${2:?}; shift 2; fi
     [ "${1:-}" = -- ] || die "usage: deploy-lock run <task> [--wait <s>] -- <command…>" 2
     shift; [ $# -ge 1 ] || die "no command given" 2
+    mkdir -p "$(dirname "$LOCK")"
     exec 9>>"$LOCK"
     flock_fd 9 "$wait" || { describe >&2; exit 3; }
     write_owner "$task" $$ "$@"
