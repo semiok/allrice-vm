@@ -1,8 +1,14 @@
 import vm from 'node:vm';
 import { gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
+import { accountDraftStorageLayout } from '../../lib/d-entry/account-draft-handoff';
 import { loginDestination } from '../../lib/portal/login-destination';
-import { loginFailure, loginUnavailable } from './login-failure';
+import { portalNavigationPatterns } from '../../lib/portal/navigation-query';
+import {
+  loginFailure,
+  loginFallbackCopy,
+  loginUnavailable,
+} from './login-failure';
 import {
   LOGIN_FALLBACK_TIMEOUT_MS,
   buildLoginFallbackScript,
@@ -100,6 +106,17 @@ async function runFallbackSubmit(params: {
       return selectors[sel] ?? null;
     },
   });
+  form.setAttribute(
+    'data-lf-copy',
+    loginFallbackCopy(
+      params.options?.entry ?? {
+        employeeHost: 'allrice.bplabs.xyz',
+        adminHost: 'allrice-admin.bplabs.xyz',
+      },
+    ),
+  );
+  form.setAttribute('data-lf-nav', portalNavigationPatterns);
+  form.setAttribute('data-lf-storage', accountDraftStorageLayout);
 
   const parsedUrl = new URL(params.pageUrl);
   const assigned: string[] = [];

@@ -6,12 +6,21 @@ import {
 } from '@allrice/contracts';
 import { z } from 'zod';
 export const accountIntentStore = 'intents';
+const accountIntentDatabase = 'allrice-account-new';
 export const accountDraftContinuationKey =
   'allrice:account-draft-continuation:v1';
 const legacyKey = 'allrice:account-draft-handoff:v1';
 const handoffKey = 'allrice:account-draft-handoff:v2';
 const handoffPrefix = handoffKey + ':';
 export const accountNativeDraftPrefix = 'allrice:d-entry:conversation:v1:';
+export const accountDraftStorageLayout = JSON.stringify([
+  handoffKey,
+  legacyKey,
+  accountDraftContinuationKey,
+  accountNativeDraftPrefix,
+  accountIntentDatabase,
+  accountIntentStore,
+]);
 const scopeSchema = z.object({
   workspaceId: UuidSchema,
   employeeInstanceId: UuidSchema,
@@ -189,7 +198,7 @@ function draftAttachmentKey(pointer: DraftAttachmentKey) {
 
 export function openAccountIntentDatabase() {
   return new Promise<IDBDatabase>((resolve, reject) => {
-    const request = globalThis.indexedDB?.open('allrice-account-new', 1);
+    const request = globalThis.indexedDB?.open(accountIntentDatabase, 1);
     if (!request)
       return reject(
         new DOMException('浏览器会话存储不可用。', 'NotSupportedError'),
@@ -755,9 +764,14 @@ function clearNativeDrafts(
   return removeNativeDrafts(storage, (key) => {
     if (!key.startsWith(prefix)) return false;
     if (!scope) return true;
-    const [, , workspace, employee, thread] = key
-      .slice(prefix.length)
-      .split('/');
+    const path = key.slice(prefix.length).split('/');
+    if (path.length === 2 && path[1]?.startsWith('dsh.'))
+      return (
+        !scope.employeeInstanceId &&
+        !scope.threadId &&
+        path[0]?.toLowerCase() === scope.workspaceId.toLowerCase()
+      );
+    const [, , workspace, employee, thread] = path;
     return (
       workspace?.toLowerCase() === scope.workspaceId.toLowerCase() &&
       (!scope.employeeInstanceId ||
@@ -806,6 +820,7 @@ export function pruneOtherLoginNativeDrafts(
 export async function clearAccountDraftHandoff(
   scope?: AccountDraftCleanupScope & { loginSessionId?: string },
   storage = captureAccountDraftStorage(),
+  confirmedWithdrawal = false,
 ) {
   if (!scope) {
     const tabCleared = updateDraftTabStorage(storage, (tab) => {
@@ -861,7 +876,7 @@ export async function clearAccountDraftHandoff(
     handoffs,
     scope.threadId ? true : purgeLegacyAccountDraftHandoff(matches, storage),
   ]);
-  if (pointersInaccessible && scope.loginSessionId) {
+  if ((confirmedWithdrawal || pointersInaccessible) && scope.loginSessionId) {
     const prefix = scopeDraftPrefix({
       ...scope,
       loginSessionId: scope.loginSessionId,

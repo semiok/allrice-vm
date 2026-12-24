@@ -45,10 +45,6 @@ interface SerializedFallbackConfig {
   b: boolean;
   /** Whether this host is the employee entry (forbids /runtime-console redirect). */
   e: boolean;
-  /** Employee portal authority for wrong-entry copy. */
-  eh: string;
-  /** Admin portal authority for wrong-entry copy. */
-  ah: string;
   /** Default home path when API response omits homePath. */
   h: string;
   /** Timeout in milliseconds before activating slow-hydration fallback. */
@@ -70,24 +66,29 @@ const FALLBACK_RUNTIME_SOURCE = [
   'lb=Q("[data-lf=label]"),ar=Q("[data-lf=arrow]"),pi=Q(\'input[name="password"]\'),',
   'pt=Q(".auth-password-toggle"),ps=Q("[data-lf=slash]"),er=Q("[data-lf=err]"),',
   'st=Q("[data-lf=status]"),ms=Q("[data-lf=msg]"),rb=Q("[data-lf=reload]"),',
-  'hy=0,md="",pn=0,dn=0,sp=0,et="",ls=[],tm=0,un="暂时登录不了，请稍后再试。",',
-  'pr=/^\\/(chatflow|runtime-console|workspace|employees|automation)(\\/|$)/,',
-  'sr=/^\\/r\\/[A-Za-z0-9_-]{22}$/,',
-  'xr=/^(?:password|pass|pwd|token|session_?token|access_?token|refresh_?token|id_?token|authorization|cookie|allrice_session|api_?key|secret)$/i,',
+  'hy=0,md="",pn=0,dn=0,sp=0,et="",ls=[],tm=0,C=JSON.parse(f.getAttribute("data-lf-copy")),',
+  'un=C[0],id=/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,',
+  '[pr,sr,xr]=JSON.parse(f.getAttribute("data-lf-nav")).map((s,i)=>new RegExp(s,i===2?"i":"")),',
   'ip=p=>p==="/"||pr.test(p)||sr.test(p),',
   'sq=u=>{let p=new P(u.search);for(let k of[...p.keys()])if(xr.test(k))p.delete(k);let n=p.get("next");if(n){try{let t=new U(n,u.origin);if(t.origin!==u.origin||!ip(t.pathname))p.delete("next");else{t.searchParams.delete("next");p.set("next",t.pathname+sq(t))}}catch{p.delete("next")}}let s=p.toString();return s?"?"+s:""},',
   'go=(n,fb)=>{if(n)try{let t=new U(n,l.origin),p=t.pathname;if(t.origin===l.origin&&ip(p)&&(c.e?!/^\\/runtime-console(\\/|$)/.test(p):p!=="/"))return p+sq(t)}catch{}return fb},',
-  'fc=(s,k)=>s===403&&k==="AUTHORIZATION_DENIED"?"此账号无法登录这个入口。管理员请从 "+c.ah+" 登录；员工请从 "+c.eh+" 登录。":(s===401&&k==="AUTHENTICATION_REQUIRED")||(s===400&&k==="VALIDATION_FAILED")?"账号或密码不对，请检查后重新输入。":s===429?"尝试次数太多，请稍后再试。":un,',
-  'sy=()=>{let b=!!(pn||dn);sb.disabled=b;if(lb)lb.textContent=b?"登录中…":"登录";H(ar,b)},',
+  'fc=(s,k)=>C[s===403&&k==="AUTHORIZATION_DENIED"?1:s===401&&k==="AUTHENTICATION_REQUIRED"||s===400&&k==="VALIDATION_FAILED"?2:s===429?3:0],',
+  'sy=()=>{let b=!!(pn||dn);sb.disabled=b;if(lb)lb.textContent=C[b?4:5];H(ar,b)},',
   'se=t=>{et=t;if(er){er.textContent=t||" ";er.hidden=!t}},',
   'nf=r=>{for(let fn of[...ls])fn(r)},',
   'ff=t=>{pn=0;dn=0;et=t;if(hy){nf({ok:false,error:t});return}se(t);sy()},',
-  'op=()=>{if(hy||!md||!pi||!pt)return;sp=!sp;pi.type=sp?"text":"password";A(pt,"aria-label",sp?"隐藏密码":"显示密码");A(pt,"aria-pressed",sp?"true":"false");H(ps,!sp)},',
+  'op=()=>{if(hy||!md||!pi||!pt)return;sp=!sp;pi.type=sp?"text":"password";A(pt,"aria-label",C[sp?6:7]);A(pt,"aria-pressed",sp?"true":"false");H(ps,!sp)},',
   'rl=()=>l.reload(),',
-  'os=ev=>{if(hy)return;ev.preventDefault();if(!md||pn||dn)return;pn=1;sy();se("");let fd=new FormData(f),ac=String(fd.get("username")||"").trim(),pw=fd.get("password");fetch("/api/v1/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(!c.b&&ac.includes("@")?{email:ac,password:pw}:{username:ac,password:pw})}).then(r=>r.ok?r.json().then(j=>{let h=j?.homePath;c.e||=h==="/";let dst=go(new P(l.search).get("next"),go(h,c.h));dn=1;pn=0;try{let k="allrice:auth-authority",revoked=j?.revoked,m=JSON.stringify({epoch:Math.random()+"",kind:"login",sourceId:"fb",revoked});try{w.localStorage.setItem(k+":"+(revoked||"epoch"),m)}catch{}if(w.BroadcastChannel){let b=new w.BroadcastChannel(k);b.postMessage(m);b.close()}}catch{}l.assign(dst);nf({ok:true})}):r.json().catch(()=>null).then(j=>ff(fc(r.status,j?.error?.code)))).catch(()=>ff(un))},',
+  // Remove only the revoked login's session data and committed attachments.
+  'cl=async r=>{let [k,v,c,g,b,a]=JSON.parse(f.getAttribute("data-lf-storage")),old,p=k+":"+r+":";',
+  'try{let s=w.sessionStorage,own=x=>x?.loginSessionId?.toLowerCase()===r;g+=r+"/";',
+  'for(let i=s.length;i--;){let n=s.key(i);if(n?.startsWith(g))s.removeItem(n)}',
+  'for(let n of[k,v,c])try{let x=JSON.parse(s.getItem(n));if(Array.isArray(x)&&n===k){let keep=x.filter(y=>!own(y));if(keep.length)s.setItem(n,JSON.stringify(keep));else s.removeItem(n)}else if(own(x)){if(n===v&&id.test(x.id))old=v+":"+x.id;s.removeItem(n)}}catch{}}catch{}',
+  'try{await new Promise(ok=>{let q=w.indexedDB.open(b,1);q.onupgradeneeded=()=>q.result.createObjectStore(a);q.onerror=q.onblocked=()=>ok();q.onsuccess=()=>{let d=q.result;try{let t=d.transaction(a,"readwrite"),s=t.objectStore(a);t.oncomplete=t.onabort=()=>{d.close();ok()};s.delete(w.IDBKeyRange.bound(p,p+"\\uffff"));if(old)s.delete(old)}catch{d.close();ok()}}})}catch{}},',
+  'os=ev=>{if(hy)return;ev.preventDefault();if(!md||pn||dn)return;pn=1;sy();se("");let fd=new FormData(f),ac=String(fd.get("username")||"").trim(),pw=fd.get("password");fetch("/api/v1/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(!c.b&&ac.includes("@")?{email:ac,password:pw}:{username:ac,password:pw})}).then(r=>r.ok?r.json().then(async j=>{let h=j?.homePath;c.e||=h==="/";let dst=go(new P(l.search).get("next"),go(h,c.h)),revoked=id.test(j?.revoked)?j.revoked.toLowerCase():void 0;dn=1;pn=0;try{let k="allrice:auth-authority",m=JSON.stringify({epoch:Math.random()+"",kind:"login",sourceId:"fb",revoked});try{w.localStorage.setItem(k+":"+(revoked||"epoch"),m)}catch{}if(w.BroadcastChannel){let b=new w.BroadcastChannel(k);b.postMessage(m);b.close()}}catch{}if(revoked)await cl(revoked);l.assign(dst);nf({ok:true})}):r.json().catch(()=>null).then(j=>ff(fc(r.status,j?.error?.code)))).catch(()=>ff(un))},',
   'hn=()=>!!d.querySelector(\'script[src*="/_next/static/"],link[href*="/_next/static/"]\'),',
   'ic=r=>{if(!r)return 0;try{let u=new U(r,l.href);return u.origin===l.origin&&(u.pathname.startsWith(N)||(!hn()&&u.pathname!==l.pathname))}catch{return 0}},',
-  'ac=m=>{if(hy||md==="degraded"||md===m)return;let first=!md;md=m;if(tm){clearTimeout(tm);tm=0}A(f,B,m);if(first){sy();L(f,"submit",os);L(pt,"click",op);L(rb,"click",rl)}if(st&&ms){A(st,"data-state",m);ms.textContent=m==="degraded"?"部分页面资源加载失败，你仍可直接登录，或刷新页面重试。":"页面脚本加载较慢，已启用快速登录。";st.hidden=false}},',
+  'ac=m=>{if(hy||md==="degraded"||md===m)return;let first=!md;md=m;if(tm){clearTimeout(tm);tm=0}A(f,B,m);if(first){sy();L(f,"submit",os);L(pt,"click",op);L(rb,"click",rl)}if(st&&ms){A(st,"data-state",m);ms.textContent=C[m==="degraded"?8:9];st.hidden=false}},',
   'oe=ev=>{if(hy)return;let t=ev&&ev.target;if(t&&t.tagName==="SCRIPT"){if(ic(t.getAttribute("src")||t.src))ac("degraded");return}if(t&&t.tagName==="LINK"&&t.as==="script"){if(ic(t.getAttribute("href")||t.href))ac("degraded");return}if((ev&&ev.error&&ev.error.name===K)||(ev&&ic(ev.filename)))ac("degraded")},',
   'oj=ev=>{if(!hy&&ev?.reason?.name===K)ac("degraded")},',
   'sub=fn=>{ls.push(fn);return()=>{let i=ls.indexOf(fn);if(i>=0)ls.splice(i,1)}},',
@@ -110,16 +111,9 @@ function serializeForInlineScript(value: unknown): string {
 export function buildLoginFallbackScript(
   options: LoginFallbackOptions = {},
 ): string {
-  const entry = options.entry ?? {
-    employee: true,
-    employeeHost: 'allrice.bplabs.xyz',
-    adminHost: 'allrice-admin.bplabs.xyz',
-  };
   const config: SerializedFallbackConfig = {
     b: Boolean(options.bootstrap),
-    e: entry.employee,
-    eh: entry.employeeHost,
-    ah: entry.adminHost,
+    e: options.entry?.employee ?? true,
     h: options.bootstrap?.homePath ?? '/',
     t:
       typeof options.timeoutMs === 'number' && options.timeoutMs >= 0

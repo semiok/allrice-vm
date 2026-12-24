@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { runInNewContext } from 'node:vm';
 import * as React from 'react';
 import * as ReactDom from 'react-dom';
+import * as ReactDomClient from 'react-dom/client';
 import * as Jsx from 'react/jsx-runtime';
 import { renderToStaticMarkup } from 'react-dom/server';
 import * as Primitives from '@deepseek-ai/dsh-client-ui-primitives';
@@ -122,6 +123,7 @@ it('exports the settings binder from the built module-table artifact and shares 
   const baseline = {
     react: React,
     'react-dom': ReactDom,
+    'react-dom/client': ReactDomClient,
     'react/jsx-runtime': Jsx,
     '@deepseek-ai/dsh-client-ui-primitives': Primitives,
     '@deepseek-ai/dsh-client-ui-primitives/client': PrimitivesClient,
@@ -255,6 +257,7 @@ it('keeps the installed sidebar frame free of panel action spacing and danger st
   const baseline = {
     react: React,
     'react-dom': ReactDom,
+    'react-dom/client': ReactDomClient,
     'react/jsx-runtime': Jsx,
     '@deepseek-ai/dsh-client-ui-primitives': Primitives,
     '@deepseek-ai/dsh-client-ui-primitives/client': PrimitivesClient,

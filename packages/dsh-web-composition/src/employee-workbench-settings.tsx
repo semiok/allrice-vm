@@ -85,15 +85,16 @@ function AccountActions({
           sessionId: loginSessionId,
           signal,
           async onChanged() {
-            broadcastAuthEpoch('logout', undefined, loginSessionId);
             if (
               window.__ALLRICE_ACCOUNT_WORKBENCH__?.confirmLogout?.(
                 loginSessionId,
+                true,
               )
             )
               return;
+            broadcastAuthEpoch('logout', undefined, loginSessionId);
             await finishAccountDraftCleanup(() =>
-              clearLoginDraftHandoffs(loginSessionId),
+              clearLoginDraftHandoffs(loginSessionId, true),
             );
             if (!signal.aborted) window.top?.location.replace('/');
           },

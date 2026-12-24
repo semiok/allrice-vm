@@ -2,10 +2,16 @@ import { renderAccountWorkbenchDocument } from '../../../../lib/d-entry/account-
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { DataAccessError } from '@allrice/database';
+import {
+  DataAccessError,
+  IdentityError,
+  withDEntryAccountHttpPublication,
+} from '@allrice/database';
 import type * as Database from '@allrice/database';
 import {
   accountSelectionDeniedHeader,
+  accountEntryDraftScopeHeader,
+  accountEntrySessionHeader,
   dEntrySavedThreadUnavailable,
   DSH_INSTALLED_DISTRIBUTION,
 } from '@allrice/contracts';
@@ -38,9 +44,11 @@ const authenticated = vi.hoisted(() => vi.fn());
 const requestAccount = vi.hoisted(() => vi.fn());
 const releasedAssets = vi.hoisted(() => vi.fn());
 const authorizeStartup = vi.hoisted(() => vi.fn());
+const authorizeNative = vi.hoisted(() => vi.fn());
 vi.mock('@allrice/database', async (importOriginal) => ({
   ...(await importOriginal<typeof Database>()),
   requireDEntryAccountStartupIdentity: authorizeStartup,
+  requireDEntryNativeIdentity: authorizeNative,
 }));
 vi.mock('next/headers', () => ({
   headers: async () => new Headers(),
@@ -77,10 +85,10 @@ const stamp = '1'.repeat(64);
 const accountId = '00000000-0000-4000-8000-000000000007';
 const vmId = '00000000-0000-4000-8000-000000000008';
 
-it.each(['renew', 'prepare'] as const)(
+it.each(['renew', 'prepare', 'select'] as const)(
   'keeps a still-authorized startup retryable after a rejected directory (%s)',
   async (operation) => {
-    authorizeStartup.mockResolvedValueOnce(undefined);
+    authorizeNative.mockResolvedValueOnce(undefined);
     requestAccount.mockRejectedValueOnce(
       new DEntryWorkerProblem(404, {
         error: {
@@ -103,19 +111,82 @@ it.each(['renew', 'prepare'] as const)(
         body: JSON.stringify(
           operation === 'renew'
             ? { selection, vmId, manifestSha256: stamp }
-            : { selection },
+            : operation === 'select'
+              ? {
+                  selection,
+                  accountId,
+                  navigation: { connectionId: vmId, sequence: 1 },
+                }
+              : { selection },
         ),
       },
     );
     const response = await controlAccountWorkbench(request, operation);
-    expect(authorizeStartup).toHaveBeenCalledExactlyOnceWith(
-      context,
-      selection,
-    );
+    expect(authorizeNative).toHaveBeenCalledExactlyOnceWith(context, selection);
     expect(response.status).toBe(503);
     expect(response.headers.has(accountSelectionDeniedHeader)).toBe(false);
   },
 );
+
+it.each(['account', 'workspace'] as const)(
+  'binds %s authority loss on entry, status and renewal to its proven scope',
+  async (kind) => {
+    const scope =
+      kind === 'account' ? kind : { workspaceId: selection.workspaceId };
+    for (const operation of ['entry', 'status', 'renew']) {
+      authenticated.mockRejectedValueOnce(
+        new IdentityError('tenant_context_invalid', {
+          scope,
+          loginSessionId: context.sessionId,
+        }),
+      );
+      const request = new Request(
+        'https://allrice.test/api/v1/d-entry/account/' + operation,
+        {
+          method: 'POST',
+          headers: { origin: 'https://allrice.test' },
+        },
+      );
+      const response = await withDEntryAccountHttpPublication(() =>
+        controlAccountWorkbench(request, operation),
+      );
+      expect(response.status).toBe(operation === 'renew' ? 410 : 403);
+      expect(response.headers.get(accountEntryDraftScopeHeader)).toBe(
+        JSON.stringify(scope),
+      );
+      expect(response.headers.get(accountSelectionDeniedHeader)).toBe(kind);
+      if (operation === 'entry')
+        expect(response.headers.get(accountEntrySessionHeader)).toBe(
+          context.sessionId,
+        );
+    }
+  },
+);
+
+it('scopes renewal to its requested workspace when the bound workspace differs', async () => {
+  const requested = { ...selection, workspaceId: vmId };
+  const response = await controlAccountWorkbench(
+    new Request('https://allrice.test/api/v1/d-entry/account/renew', {
+      method: 'POST',
+      headers: {
+        origin: 'https://allrice.test',
+        'x-allrice-expected-session-id': context.sessionId,
+      },
+      body: JSON.stringify({
+        selection: requested,
+        vmId,
+        manifestSha256: stamp,
+      }),
+    }),
+    'renew',
+  );
+  expect(response.status).toBe(410);
+  expect(response.headers.get(accountSelectionDeniedHeader)).toBe('workspace');
+  expect(response.headers.get(accountEntryDraftScopeHeader)).toBe(
+    JSON.stringify({ workspaceId: requested.workspaceId }),
+  );
+  expect(requestAccount).not.toHaveBeenCalled();
+});
 
 it('preserves confirmed account withdrawal from the Worker status response', async () => {
   requestAccount.mockRejectedValueOnce(
@@ -306,6 +377,7 @@ function settingsReply(rpcId: string, preference: unknown) {
 beforeEach(() => {
   authenticated.mockReset().mockResolvedValue(context);
   authorizeStartup.mockReset();
+  authorizeNative.mockReset();
   requestAccount
     .mockReset()
     .mockImplementation(async (_input, operation, fields) => {

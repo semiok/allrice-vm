@@ -12,11 +12,11 @@ import { flushSync } from 'react-dom';
 import { Modal } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   accountEntrySessionHeader,
-  accountSelectionDeniedHeader,
   accountStartupTarget,
   accountFirstEntryResult,
   accountPreparationResult,
   UuidSchema,
+  type AccountEntryDraftScope,
   type AccountStartupSelection,
 } from '@allrice/contracts';
 import { finishAccountDraftCleanup } from '../../../../../packages/dsh-web-composition/src/employee-draft-cleanup';
@@ -39,7 +39,7 @@ import {
 } from '../../../lib/d-entry/entry-client';
 import type { AccountEntryView } from '../../../lib/d-entry/account-workbench-http';
 import {
-  accountDeniedDraftScope,
+  readAccountStartupDenial,
   readAccountEntryDraftScope,
 } from '../../../lib/d-entry/account-workbench-wire';
 import {
@@ -63,6 +63,25 @@ const browserHasPortal = () =>
   typeof document !== 'undefined' && !!document.body;
 const serverHasPortal = () => false;
 const entryAuthSourceId = createAuthAuthoritySourceId();
+
+function finishEntryDraftDenial(
+  sessionId: string,
+  scope?: AccountEntryDraftScope,
+  keepEntry?: true,
+) {
+  if (!scope) return;
+  return finishAccountDraftCleanup(
+    () =>
+      scope === 'account'
+        ? clearLoginDraftHandoffs(sessionId)
+        : clearAccountDraftHandoff(
+            { ...scope, loginSessionId: sessionId },
+            undefined,
+            true,
+          ),
+    { keepEntry },
+  );
+}
 
 type EntryClientTimingPhase =
   | 'first-prepare-start'
@@ -344,23 +363,13 @@ export function EmployeeAccountEntry({
           await finishAccountDraftCleanup(() =>
             clearLoginDraftHandoffs(deniedLogin),
           );
-      } else if (
-        (response.status === 403 || response.status === 404) &&
-        deniedLogin
-      ) {
+      } else if ([403, 404, 409].includes(response.status) && deniedLogin) {
         session.current = deniedLogin;
-        const deniedScope = readAccountEntryDraftScope(response);
-        if (deniedScope)
-          await finishAccountDraftCleanup(
-            () =>
-              deniedScope === 'account'
-                ? clearLoginDraftHandoffs(deniedLogin)
-                : clearAccountDraftHandoff({
-                    ...deniedScope,
-                    loginSessionId: deniedLogin,
-                  }),
-            { keepEntry: true },
-          );
+        await finishEntryDraftDenial(
+          deniedLogin,
+          readAccountEntryDraftScope(response),
+          true,
+        );
       }
       signal.throwIfAborted();
       if (response.status === 401) {
@@ -546,14 +555,11 @@ export function EmployeeAccountOpening({
           );
         controller.abort();
         stop();
-        const scope = accountDeniedDraftScope(response, selection);
-        await finishAccountDraftCleanup(() =>
-          response.status === 401 || !scope
-            ? clearLoginDraftHandoffs(sessionId)
-            : clearAccountDraftHandoff({
-                ...scope,
-                loginSessionId: sessionId,
-              }),
+        await finishEntryDraftDenial(
+          sessionId,
+          response.status === 401
+            ? 'account'
+            : readAccountStartupDenial(response, selection),
         );
         login.throwIfAborted();
         window.location.replace(
@@ -751,14 +757,11 @@ export function EmployeeAccountInitialSetup({
       if ([401, 403, 404].includes(response.status)) {
         controller.abort();
         stop();
-        await finishAccountDraftCleanup(() =>
-          response.status === 401 ||
-          response.headers.get(accountSelectionDeniedHeader) === 'account'
-            ? clearLoginDraftHandoffs(sessionId)
-            : clearAccountDraftHandoff({
-                workspaceId,
-                loginSessionId: sessionId,
-              }),
+        await finishEntryDraftDenial(
+          sessionId,
+          response.status === 401
+            ? 'account'
+            : readAccountStartupDenial(response, { workspaceId }),
         );
         login.throwIfAborted();
         window.location.replace(

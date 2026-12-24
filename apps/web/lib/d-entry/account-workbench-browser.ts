@@ -17,7 +17,6 @@ import {
   accountModelSelectionRevisionHeader,
   accountPromptPendingSchema,
   accountPreparationResult,
-  accountSelectionDeniedHeader,
   accountStartupSelectionSchema,
   accountStartupTarget,
   type AccountStartupSelection,
@@ -28,6 +27,7 @@ import {
   type DEntryDraftSkill,
   DEntrySelectionInputSchema,
   UuidSchema,
+  type AccountEntryDraftScope,
   dEntrySavedThreadUnavailable,
   accountAttachmentBinary,
   accountAttachmentUploadPath,
@@ -94,8 +94,7 @@ import {
   type AccountWorkbenchRoot,
 } from './account-workbench';
 import {
-  accountDeniedDraftScope,
-  readAccountEntryDraftScope,
+  readAccountStartupDenial,
   accountFramePrefix,
   accountFrameSchema,
   accountBootstrapSchema,
@@ -2386,12 +2385,16 @@ export function createAccountWorkbenchBrowser(
       denied?: AccountDraftCleanupScope;
       explicitLogout?: boolean;
       preservePersistedDrafts?: boolean;
-    } = reason === 'denied' ? { denied: { workspaceId } } : {},
+    } = {},
   ) {
     if (signal.aborted) return;
     const { denied, explicitLogout, preservePersistedDrafts } = options;
     try {
-      if (reason && !preservePersistedDrafts) {
+      if (
+        reason &&
+        !preservePersistedDrafts &&
+        (reason === 'sign-in' || Object.hasOwn(options, 'denied'))
+      ) {
         withdrawnDraftScope = denied;
         withdrawnDraftWorkspace = denied && directory.getDirectory()?.workspace;
         const saving = handoffWrite;
@@ -2400,6 +2403,7 @@ export function createAccountWorkbenchBrowser(
               clearAccountDraftHandoff(
                 { ...denied, loginSessionId },
                 draftStorage,
+                true,
               )
           : () =>
               clearLoginDraftHandoffs(
@@ -2421,6 +2425,17 @@ export function createAccountWorkbenchBrowser(
       businessReads.abort();
       socket?.close();
     }
+  }
+
+  function retireForDraftDenial(scope?: AccountEntryDraftScope) {
+    if (scope === 'account') return cancel('denied', { denied: undefined });
+    if (
+      scope &&
+      typeof scope === 'object' &&
+      scope.workspaceId.toLowerCase() === workspaceId.toLowerCase()
+    )
+      return cancel('denied', { denied: scope });
+    cancel('denied');
   }
 
   function replaceNativeDocument(target?: DEntrySelectionInput) {
@@ -2457,6 +2472,7 @@ export function createAccountWorkbenchBrowser(
         threadId,
       }).toString();
     }
+    hideRetiredDocument();
     const snapshots = readDraftHandoff?.();
     recoveringSelection = root?.target ?? catalogSelection;
     trackRenewalNavigation(recoveringSelection, () => snapshots);
@@ -2597,7 +2613,8 @@ export function createAccountWorkbenchBrowser(
     // A forbidden operation is distinct from a withdrawn account. The Host
     // sends the withdrawn account receipt on the account socket.
     if (reply.status === 401) cancel('sign-in');
-    if (reply.status === 410) cancel('denied');
+    if (reply.status === 410)
+      retireForDraftDenial(readAccountStartupDenial(reply, { workspaceId }));
     if (
       renew &&
       reply.status === 409 &&
@@ -2615,19 +2632,9 @@ export function createAccountWorkbenchBrowser(
     signal.throwIfAborted();
     caller?.throwIfAborted();
     if (reply.status === 403) {
-      const scope =
-        readAccountEntryDraftScope(reply) ??
-        reply.headers.get(accountSelectionDeniedHeader);
-      if (scope === 'account') return cancel('denied', { denied: undefined });
-      if (scope === 'workspace')
-        return cancel('denied', { denied: { workspaceId } });
-      if (
-        typeof scope === 'object' &&
-        scope &&
-        scope.workspaceId.toLowerCase() === workspaceId.toLowerCase()
-      )
-        return cancel('denied', { denied: scope });
-      return cancel('denied', { preservePersistedDrafts: true });
+      return retireForDraftDenial(
+        readAccountStartupDenial(reply, { workspaceId }),
+      );
     }
     if (reply.status === 404) return renewAccount();
     if (!reply.ok) return;
@@ -3052,7 +3059,7 @@ export function createAccountWorkbenchBrowser(
         renewing.throwIfAborted();
         if (!current()) return;
         if (reply.status === 410) {
-          cancel('denied', { denied: accountDeniedDraftScope(reply, startup) });
+          retireForDraftDenial(readAccountStartupDenial(reply, startup));
           return;
         }
         acceptAccountReply(reply, renewing);
@@ -3088,9 +3095,9 @@ export function createAccountWorkbenchBrowser(
               if (!response || response.status >= 500) return;
               if (response.status === 401) cancel('sign-in');
               if ([403, 404, 410].includes(response.status))
-                cancel('denied', {
-                  denied: accountDeniedDraftScope(response, startup),
-                });
+                retireForDraftDenial(
+                  readAccountStartupDenial(response, startup),
+                );
               active.throwIfAborted();
               if (!response.ok) throw Error('Account preparation unavailable');
               return readAccountReply(
@@ -3749,9 +3756,32 @@ export function createAccountWorkbenchBrowser(
       });
       if (reply.status >= 500)
         throw new TemporarySelectionFailure('Session unavailable');
+      let targetDenied = false;
       if (reply.status === 403 || reply.status === 404) {
-        await purgeDraftHandoff(target);
-        active.throwIfAborted();
+        const denied = readAccountStartupDenial(reply, target);
+        if (denied === 'account' || (denied && !denied.employeeInstanceId)) {
+          retireForDraftDenial(denied);
+          active.throwIfAborted();
+        } else if (
+          denied &&
+          denied.workspaceId.toLowerCase() ===
+            target.workspaceId.toLowerCase() &&
+          denied.employeeInstanceId?.toLowerCase() ===
+            target.employeeInstanceId.toLowerCase() &&
+          (!denied.threadId ||
+            denied.threadId.toLowerCase() ===
+              (target.threadId ?? createId)?.toLowerCase())
+        ) {
+          targetDenied = true;
+          await purgeDraftHandoff(denied, () =>
+            clearAccountDraftHandoff(
+              { ...denied, loginSessionId },
+              draftStorage,
+              true,
+            ),
+          );
+          active.throwIfAborted();
+        }
       }
       if (reply.status === 404 && options.draft && target.threadId) {
         const problem = await reply
@@ -3770,6 +3800,8 @@ export function createAccountWorkbenchBrowser(
         options.restoreOnly &&
         target.threadId
       ) {
+        if (!targetDenied)
+          throw new TemporarySelectionFailure('Session unavailable');
         await retireRejectedBlank();
         throw new DOMException(
           'No saved empty conversation',
@@ -3780,6 +3812,8 @@ export function createAccountWorkbenchBrowser(
         reply.status === 403 ||
         (reply.status === 404 && options.create && target.threadId)
       ) {
+        if (!targetDenied)
+          throw new TemporarySelectionFailure('Session unavailable');
         await retireRejectedBlank();
         throw new DOMException('Session unavailable', 'NotAllowedError');
       }
@@ -7187,7 +7221,8 @@ export function createAccountWorkbenchBrowser(
             const frame = accountFrameSchema.parse(
               JSON.parse(event.data.slice(accountFramePrefix.length)),
             );
-            if (frame.type === 'revoked') return cancel('denied');
+            if (frame.type === 'revoked')
+              return retireForDraftDenial(frame.draftScope);
             const ticket = frame.brandMediaConnectionId;
             if (!ticket || (peer.connectionId && peer.connectionId !== ticket))
               throw Error('Account connection unavailable');

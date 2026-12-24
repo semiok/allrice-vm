@@ -2,11 +2,22 @@
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { finishAccountDraftCleanup } from '../../../../packages/dsh-web-composition/src/employee-draft-cleanup';
-import { clearLoginDraftHandoffs } from '../../lib/d-entry/account-draft-handoff';
-import { broadcastAuthEpoch } from '../../lib/d-entry/auth-authority-broadcast';
+import {
+  accountDraftStorageLayout,
+  clearLoginDraftHandoffs,
+} from '../../lib/d-entry/account-draft-handoff';
+import {
+  broadcastAuthEpoch,
+  finishFallbackLoginDraftCleanup,
+} from '../../lib/d-entry/auth-authority-broadcast';
 import { loginDestination } from '../../lib/portal/login-destination';
+import { portalNavigationPatterns } from '../../lib/portal/navigation-query';
 import type { LoginFormElementWithFallback } from './login-fallback-script';
-import { loginFailure, loginUnavailable } from './login-failure';
+import {
+  loginFailure,
+  loginFallbackCopy,
+  loginUnavailable,
+} from './login-failure';
 
 /** Without `entry` the form acts as an employee entry of the shared deployment. */
 export function LoginForm(props: {
@@ -73,6 +84,7 @@ export function LoginForm(props: {
           await finishAccountDraftCleanup(() =>
             clearLoginDraftHandoffs(revokedLoginSessionId),
           );
+        await finishFallbackLoginDraftCleanup(clearLoginDraftHandoffs);
         window.location.assign(
           loginDestination(
             new URLSearchParams(window.location.search).get('next'),
@@ -100,6 +112,9 @@ export function LoginForm(props: {
       onSubmit={submit}
       className="auth-form"
       data-allrice-login-form=""
+      data-lf-copy={loginFallbackCopy(entry)}
+      data-lf-nav={portalNavigationPatterns}
+      data-lf-storage={accountDraftStorageLayout}
       suppressHydrationWarning
     >
       <label>

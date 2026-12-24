@@ -16939,19 +16939,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const measureDistribution =
             process.env.ALLRICE_RUN_IDLE_OPEN_SAMPLES === '1';
           const warmRoots = [...cohortRoots.values()];
-          // Start with the foreground Session already focused by the cohort.
-          // The optional benchmark still selects every historical Session.
+          // Open the saved Session on the same warm Host after the stress cohort.
+          // A finished DB task can still leave a burst of updates in the old document.
           const foreground = warmRoots.findLast(
             ({ nativeSessionId }) => !burstIds.has(nativeSessionId),
           )!;
           const durations: number[] = [];
           const cleanRefocus: number[] = [];
           for (const prior of measureDistribution ? warmRoots : [foreground]) {
-            if (measureDistribution) {
-              const address = new URL(createdUrl);
-              address.searchParams.set('threadId', prior.threadId);
-              await navigateTo(address.href);
-            }
+            const address = new URL(createdUrl);
+            address.searchParams.set('threadId', prior.threadId);
+            await navigateTo(address.href);
             await waitForFocusedRoot(prior);
             await editor(prior).waitFor();
             const createdBeforeClick = explicitCreates.length;

@@ -159,6 +159,9 @@ type BrandMediaPanelRead = (
 // Worker header or native socket frame.
 const DEntryAccountHttpPublicationSchema =
   DEntryAccountPublicationSchema.extend({
+    selectionTarget: z
+      .strictObject({ employeeInstanceId: UuidSchema, threadId: UuidSchema })
+      .optional(),
     pageHistory: DEntryPageHistoryPublicationSchema.optional(),
     brandMediaPanel: z
       .strictObject({
@@ -186,7 +189,7 @@ const DEntryAccountHttpPublicationSchema =
 export type DEntryAccountPublication = Readonly<
   z.infer<typeof DEntryAccountPublicationSchema>
 >;
-type DEntryAccountHttpPublication = Readonly<
+export type DEntryAccountHttpPublication = Readonly<
   z.infer<typeof DEntryAccountHttpPublicationSchema>
 >;
 export type DEntryAccountPublicationSource = Readonly<
@@ -365,6 +368,7 @@ async function lockBrowser(
       workspace_live: boolean;
       person_live: boolean;
       workspace_member: boolean;
+      organization_member: boolean;
       all_workspaces: boolean;
     }[]
   >`
@@ -395,6 +399,12 @@ async function lockBrowser(
       exists(select from workspace where id=${workspaceId}) as workspace_live,
       exists(select from person) as person_live,
       exists(select from member m where m.workspace_id is null or m.workspace_id=${workspaceId}) as workspace_member,
+      exists(select from member) or exists(
+        select from allrice_memberships m
+        where m.organization_id=${organizationId} and m.user_id=${personId} and m.active
+          and (m.workspace_id is null or exists(select from allrice_workspaces w
+            where w.id=m.workspace_id and w.organization_id=m.organization_id and w.archived_at is null))
+      ) as organization_member,
       (select count(*) from workspace w where exists (
         select from member m where m.workspace_id is null or m.workspace_id=w.id
       ))=${workspaceIds.length} as all_workspaces`;
@@ -407,11 +417,13 @@ async function lockBrowser(
     throw new DEntryAccountBrowserRevoked('account');
   if (!authorized.workspace_live)
     throw new DEntryAccountBrowserRevoked('workspace');
+  if (!authorized.workspace_member)
+    throw new DEntryAccountBrowserRevoked(
+      authorized.organization_member ? 'workspace' : 'account',
+    );
   const { remaining, all_workspaces } = authorized;
   if (remaining === null || remaining <= 0)
     return { publishBefore: -Infinity, confirmedExpiredAt: -Infinity };
-  if (!authorized.workspace_member)
-    throw new DEntryAccountBrowserRevoked('workspace');
   if (!all_workspaces) throw new DEntryAccountPublicationSourceDenied();
   if (!Number.isFinite(remaining))
     throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');

@@ -436,6 +436,15 @@ function needsBrowserDenialProof(error: unknown) {
     (error instanceof PersonVmError && error.code === 'AUTHORIZATION_DENIED')
   );
 }
+
+function tenantDraftDenial(error: unknown) {
+  return error instanceof IdentityError ? error.tenantDenial?.scope : undefined;
+}
+
+function tenantDenialKind(error: IdentityError) {
+  const scope = tenantDraftDenial(error);
+  return scope === 'account' ? scope : scope && ('workspace' as const);
+}
 export function accountNeedsPreparation(error: unknown) {
   return (
     error instanceof DEntryNativeUnavailable ||
@@ -988,7 +997,7 @@ export function createDEntryAccountWorkbenchHandlers(
           error instanceof IdentityError &&
           error.code === 'tenant_context_invalid'
         )
-          throw new DEntryAccountBrowserRevoked();
+          throw new DEntryAccountBrowserRevoked(tenantDenialKind(error));
         if (
           error instanceof DataAccessError &&
           error.code === 'authentication_required'
@@ -1054,7 +1063,7 @@ export function createDEntryAccountWorkbenchHandlers(
         error instanceof IdentityError &&
         error.code === 'tenant_context_invalid'
       )
-        throw new RetiredAccountBrowserRevoked('workspace');
+        throw new RetiredAccountBrowserRevoked(tenantDenialKind(error));
       if (
         !(error instanceof DataAccessError) ||
         error.code !== 'authentication_required'
@@ -2579,22 +2588,22 @@ export function createDEntryAccountWorkbenchHandlers(
         : documentRevoked
           ? 410
           : undefined;
-      if (
-        !response.headersSent &&
-        statusDenied &&
-        failure instanceof DEntryAccountDirectoryDenied
-      )
-        response.setHeader(
-          accountEntryDraftScopeHeader,
-          JSON.stringify(failure.draftScope),
-        );
-      else if (
-        !response.headersSent &&
-        statusDenied &&
-        failure instanceof DEntryAccountBrowserRevoked &&
-        failure.draftScope
-      )
-        response.setHeader(accountSelectionDeniedHeader, failure.draftScope);
+      if (!response.headersSent && (statusDenied || documentRevoked)) {
+        const scope =
+          failure instanceof DEntryAccountDirectoryDenied
+            ? failure.draftScope
+            : tenantDraftDenial(failure);
+        if (scope)
+          response.setHeader(
+            accountEntryDraftScopeHeader,
+            JSON.stringify(scope),
+          );
+        else if (
+          failure instanceof DEntryAccountBrowserRevoked &&
+          failure.draftScope
+        )
+          response.setHeader(accountSelectionDeniedHeader, failure.draftScope);
+      }
       if (attachmentRequestId) {
         if (!request.complete && !response.headersSent)
           response.setHeader('connection', 'close');
@@ -2628,13 +2637,33 @@ export function createDEntryAccountWorkbenchHandlers(
       : dEntryHttpProblem(error).status;
   }
 
-  function closePeer(peer: WebSocket, status: number, revoked?: AbortSignal) {
+  function closePeer(
+    peer: WebSocket,
+    status: number,
+    revoked?: AbortSignal,
+    failure?: unknown,
+    workspaceId?: string,
+  ) {
     if (peer.readyState !== WebSocket.OPEN) return;
     const revokedStatus = revoked?.aborted
       ? muxFailureStatus(revoked.reason)
       : undefined;
     if (status === 404 || revokedStatus === 404) {
-      peer.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
+      function scopeOf(cause: unknown) {
+        if (cause instanceof DEntryAccountDirectoryDenied)
+          return cause.draftScope;
+        if (cause instanceof DEntryAccountBrowserRevoked && cause.draftScope)
+          return cause.draftScope === 'account'
+            ? ('account' as const)
+            : workspaceId
+              ? { workspaceId }
+              : undefined;
+        return tenantDraftDenial(cause);
+      }
+      const draftScope = scopeOf(revoked?.reason) ?? scopeOf(failure);
+      peer.send(
+        accountFramePrefix + JSON.stringify({ type: 'revoked', draftScope }),
+      );
       peer.close(4403);
     } else if (status === 401 || revokedStatus === 401) peer.close(4401);
     else if (
@@ -2664,9 +2693,21 @@ export function createDEntryAccountWorkbenchHandlers(
     const signal = signalLink.signal;
     const connection: { peer?: WebSocket } = {};
     let firstCloseCause: string | undefined;
-    function closeMux(cause: string, status: number, revoked?: AbortSignal) {
+    function closeMux(
+      cause: string,
+      status: number,
+      revoked?: AbortSignal,
+      failure?: unknown,
+    ) {
       firstCloseCause ??= cause;
-      if (connection.peer) closePeer(connection.peer, status, revoked);
+      if (connection.peer)
+        closePeer(
+          connection.peer,
+          status,
+          revoked,
+          failure,
+          document?.scope.workspaceId,
+        );
     }
     let document: DEntryAccountDocument | undefined;
     let admission: Awaited<ReturnType<typeof enter>> | undefined;
@@ -2851,6 +2892,7 @@ export function createDEntryAccountWorkbenchHandlers(
               'authority-check',
               muxFailureStatus(error),
               admitted.revoked,
+              error,
             );
             stop.abort(error);
           }
@@ -3370,7 +3412,12 @@ export function createDEntryAccountWorkbenchHandlers(
             (!delivery.aborted || sent !== undefined) &&
             ws.readyState === WebSocket.OPEN
           ) {
-            closeMux('publication', muxFailureStatus(error), admitted.revoked);
+            closeMux(
+              'publication',
+              muxFailureStatus(error),
+              admitted.revoked,
+              error,
+            );
             stop.abort(error);
           }
           throw error;
@@ -3547,7 +3594,12 @@ export function createDEntryAccountWorkbenchHandlers(
               .catch((cause: unknown) => cause)
           : error;
         if (!active.aborted && ws.readyState === WebSocket.OPEN) {
-          closeMux('directory', muxFailureStatus(failure), admitted.revoked);
+          closeMux(
+            'directory',
+            muxFailureStatus(failure),
+            admitted.revoked,
+            failure,
+          );
           stop.abort(failure);
         }
         return failure;
@@ -3682,7 +3734,7 @@ export function createDEntryAccountWorkbenchHandlers(
               status +
               ' Account Workbench\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
           );
-      } else closeMux('mux', muxFailureStatus(error), document?.revoked);
+      } else closeMux('mux', muxFailureStatus(error), document?.revoked, error);
     } finally {
       // An in-flight select can still observe this peer after mux exits.
       stop.abort();

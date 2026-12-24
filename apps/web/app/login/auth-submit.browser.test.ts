@@ -80,7 +80,9 @@ suite('auth submission before and after hydration', () => {
         response.end(stylesheet.contents);
         return;
       }
-      if (path === '/chatflow' || path === '/') {
+      if (
+        ['/', '/chatflow', '/automation', '/runtime-console'].includes(path)
+      ) {
         response.writeHead(200, { 'content-type': 'text/html' });
         response.end('<p>Logged in</p>');
         return;
@@ -91,8 +93,15 @@ suite('auth submission before and after hydration', () => {
           ? ' data-ds-dark-theme=""'
           : '';
       const extraScript = parsed.searchParams.get('extraScript');
-      const form = createElement(LoginForm);
-      const fallbackScript = buildLoginFallbackScript();
+      const entry = parsed.searchParams.has('admin')
+        ? {
+            employee: false,
+            employeeHost: 'employee.test',
+            adminHost: 'admin.test',
+          }
+        : undefined;
+      const form = createElement(LoginForm, { entry });
+      const fallbackScript = buildLoginFallbackScript({ entry });
       const workspace = createElement(LoginWorkspace, {
         title: '登录工作台',
         subtitle: '欢迎回来，使用你的账号继续。',
@@ -188,6 +197,151 @@ suite('auth submission before and after hydration', () => {
         expect(request.url).toBe(endpoint);
         expect(JSON.parse(request.body).password).toBe(password);
         expect(page.url()).not.toContain(password);
+      } finally {
+        await context.close();
+      }
+    },
+  );
+
+  it.each([
+    { destination: '/automation', blocked: false },
+    { destination: '/runtime-console', blocked: true },
+  ])(
+    'clears the revoked login before fallback navigation to $destination',
+    async ({ destination, blocked }) => {
+      const context = await browser.newContext();
+      const revoked = '61468671-380e-427e-b12a-39250a5708d6';
+      const current = 'ad660f3c-abe2-41f9-9a3f-ce2326eb27b4';
+      const handoff = 'allrice:account-draft-handoff:v2';
+      const oldKey = `${handoff}:${revoked}:orphan`;
+      const currentKey = `${handoff}:${current}:current`;
+      const unrelated = 'allrice:account-new:unrelated';
+      const draftKey = 'allrice:d-entry:conversation:v1:';
+      try {
+        const closed = await context.newPage();
+        await closed.goto(origin + '/automation');
+        await closed.evaluate(
+          ({ oldKey, currentKey, unrelated }) =>
+            new Promise<void>((done, fail) => {
+              const open = indexedDB.open('allrice-account-new', 1);
+              open.onupgradeneeded = () =>
+                open.result.createObjectStore('intents');
+              open.onerror = () => fail(open.error);
+              open.onsuccess = () => {
+                const db = open.result;
+                const tx = db.transaction('intents', 'readwrite');
+                for (const key of [oldKey, currentKey, unrelated])
+                  tx.objectStore('intents').put(
+                    new File(['draft'], 'fixture.txt'),
+                    key,
+                  );
+                tx.onabort = () => fail(tx.error);
+                tx.oncomplete = () => {
+                  db.close();
+                  done();
+                };
+              };
+            }),
+          { oldKey, currentKey, unrelated },
+        );
+        await closed.close();
+        const page = await context.newPage();
+        if (blocked)
+          await page.addInitScript(() =>
+            Object.defineProperty(window, 'localStorage', {
+              get() {
+                throw new DOMException(
+                  'Blocked by browser policy',
+                  'SecurityError',
+                );
+              },
+            }),
+          );
+        await page.route('**/app.js', (route) => route.abort());
+        await page.route('**/api/v1/auth/login', (route) =>
+          route.fulfill({
+            json: {
+              homePath: blocked ? '/runtime-console' : '/',
+              revoked: revoked.toUpperCase(),
+            },
+          }),
+        );
+        await page.goto(
+          `${origin}/login?${new URLSearchParams({ next: destination, ...(blocked && { admin: '1' }) })}`,
+        );
+        await page.evaluate(
+          ({ revoked, current, handoff, draftKey }) => {
+            sessionStorage.setItem(
+              handoff,
+              JSON.stringify([
+                { loginSessionId: revoked },
+                { loginSessionId: current },
+              ]),
+            );
+            sessionStorage.setItem(
+              draftKey + revoked + '/workspace/dsh.saved',
+              'old',
+            );
+            sessionStorage.setItem(
+              draftKey + current + '/workspace/dsh.saved',
+              'current',
+            );
+          },
+          { revoked, current, handoff, draftKey },
+        );
+        const form = page.locator('form');
+        await expect
+          .poll(() => form.getAttribute('data-allrice-login-fallback'))
+          .toMatch(/slow|degraded/);
+        await form.locator('[name="username"]').fill('synthetic-user');
+        await form.locator('[name="password"]').fill(password);
+        await form.locator('[type="submit"]').click();
+        await page.waitForURL(origin + destination);
+        const state = await page.evaluate(
+          async ({ revoked, current, handoff, draftKey, blocked }) => ({
+            keys: await new Promise<IDBValidKey[]>((done, fail) => {
+              const open = indexedDB.open('allrice-account-new', 1);
+              open.onerror = () => fail(open.error);
+              open.onsuccess = () => {
+                const db = open.result;
+                const request = db
+                  .transaction('intents')
+                  .objectStore('intents')
+                  .getAllKeys();
+                request.onerror = () => {
+                  db.close();
+                  fail(request.error);
+                };
+                request.onsuccess = () => {
+                  db.close();
+                  done(request.result);
+                };
+              };
+            }),
+            pointers: JSON.parse(sessionStorage.getItem(handoff) ?? '[]'),
+            revoked: sessionStorage.getItem(
+              draftKey + revoked + '/workspace/dsh.saved',
+            ),
+            current: sessionStorage.getItem(
+              draftKey + current + '/workspace/dsh.saved',
+            ),
+            marker: blocked
+              ? undefined
+              : JSON.parse(
+                  localStorage.getItem('allrice:auth-authority:' + revoked) ??
+                    'null',
+                ),
+          }),
+          { revoked, current, handoff, draftKey, blocked },
+        );
+        expect(state).toMatchObject({
+          keys: [unrelated, currentKey].sort(),
+          pointers: [{ loginSessionId: current }],
+          revoked: null,
+          current: 'current',
+        });
+        if (!blocked)
+          expect(state.marker).toMatchObject({ revoked, kind: 'login' });
       } finally {
         await context.close();
       }

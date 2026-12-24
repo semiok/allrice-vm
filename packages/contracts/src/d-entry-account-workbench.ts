@@ -497,7 +497,10 @@ export const accountFrameSchema = z.discriminatedUnion('type', [
     brandMediaConnectionId: UuidSchema.optional(),
     hostGeneration: UuidSchema.optional(),
   }),
-  z.strictObject({ type: z.literal('revoked') }),
+  z.strictObject({
+    type: z.literal('revoked'),
+    draftScope: accountEntryDraftScopeSchema.optional(),
+  }),
 ]);
 
 const accountAccessRevocationFrame = z.strictObject({

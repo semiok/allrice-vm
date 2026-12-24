@@ -177,6 +177,8 @@ export function handleDEntryBrowserHttp(
     request.method === 'POST' && path === '/api/v1/d-entry/account/status';
   const accountRenewal =
     request.method === 'POST' && path === '/api/v1/d-entry/account/renew';
+  const accountSelection =
+    request.method === 'POST' && path === '/api/v1/d-entry/account/select';
   const accountEntry =
     request.method === 'POST' && path === '/api/v1/d-entry/account/entry';
   const citationRecheck = scienceCitationHttpPath(request.method, path);
@@ -245,6 +247,7 @@ export function handleDEntryBrowserHttp(
         );
       let status =
         accountRenewal ||
+        accountSelection ||
         openingAccountApi ||
         (openingAccount && scope) ||
         citationRecheck
@@ -256,7 +259,12 @@ export function handleDEntryBrowserHttp(
       let packDisabled = false;
       if (scope && token) {
         if (error instanceof DEntryAccountBrowserRevoked) {
-          if (statusRead || accountRenewal || openingAccountApi)
+          if (
+            statusRead ||
+            accountRenewal ||
+            accountSelection ||
+            openingAccountApi
+          )
             selectionDraftScope = error.draftScope;
           if (accountEntry) {
             status = 403;
@@ -278,15 +286,21 @@ export function handleDEntryBrowserHttp(
                 : 403;
           }
         } else if (
-          openingAccountApi &&
           error instanceof DEntryAccountPublicationSourceDenied &&
-          error.draftScope
+          error.draftScope &&
+          (openingAccountApi ||
+            (accountSelection &&
+              scope.selectionTarget?.employeeInstanceId.toLowerCase() ===
+                error.draftScope.employeeInstanceId.toLowerCase() &&
+              (!error.draftScope.threadId ||
+                scope.selectionTarget.threadId.toLowerCase() ===
+                  error.draftScope.threadId.toLowerCase())))
         ) {
           status = 403;
           selectionDraftScope = error.draftScope.threadId
             ? 'thread'
             : 'employee';
-          if (accountEntry)
+          if (accountEntry || accountSelection)
             entryDraftScope = {
               workspaceId: scope.workspaceId,
               ...error.draftScope,

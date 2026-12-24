@@ -415,9 +415,28 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           workspace: { workspaceId },
         },
       );
+      const survivingWorkspace = randomUUID();
+      const survivingMembership = randomUUID();
+      await f.db`insert into allrice_workspaces(id,organization_id,slug,name)
+        values(${survivingWorkspace},${organizationId},'survivor','Surviving workspace')`;
+      await f.db`insert into allrice_memberships(id,organization_id,workspace_id,user_id,role)
+        values(${survivingMembership},${organizationId},${survivingWorkspace},${personId},'member')`;
       await f.db`update allrice_memberships set active=false where id=${f.fixture.membership}`;
       await expect(publish()).rejects.toMatchObject({
         draftScope: 'workspace',
+      });
+      const authenticate = (workspaceId: string) =>
+        authenticateSession(f.login.token, { organizationId, workspaceId });
+      await expect(authenticate(workspaceId)).rejects.toMatchObject({
+        tenantDenial: { loginSessionId, scope: { workspaceId } },
+      });
+      await expect(authenticate(survivingWorkspace)).resolves.toMatchObject({
+        workspaceId: survivingWorkspace,
+      });
+      await f.db`update allrice_memberships set active=false where id=${survivingMembership}`;
+      await expect(publish()).rejects.toMatchObject({ draftScope: 'account' });
+      await expect(authenticate(workspaceId)).rejects.toMatchObject({
+        tenantDenial: { loginSessionId, scope: 'account' },
       });
       await f.db`update allrice_memberships set active=true where id=${f.fixture.membership}`;
       await f.db`update allrice_sessions set revoked_at=now() where id=${loginSessionId}`;

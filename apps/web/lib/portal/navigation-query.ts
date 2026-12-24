@@ -1,6 +1,14 @@
 const portalNavigationPath =
   /^\/(chatflow|runtime-console|workspace|employees|automation)(\/|$)/;
 export const referenceShortLinkPath = /^\/r\/[A-Za-z0-9_-]{22}$/;
+const sensitiveNavigationKey =
+  /^(?:password|pass|pwd|token|session_?token|access_?token|refresh_?token|id_?token|authorization|cookie|allrice_session|api_?key|secret)$/i;
+
+export const portalNavigationPatterns = JSON.stringify([
+  portalNavigationPath.source,
+  referenceShortLinkPath.source,
+  sensitiveNavigationKey.source,
+]);
 
 export function isPortalNavigationPath(pathname: string) {
   return (
@@ -15,12 +23,7 @@ export function isPortalNavigationPath(pathname: string) {
 export function safeNavigationQuery(url: URL) {
   const query = new URLSearchParams(url.search);
   for (const key of [...query.keys()]) {
-    if (
-      /^(?:password|pass|pwd|token|session_?token|access_?token|refresh_?token|id_?token|authorization|cookie|allrice_session|api_?key|secret)$/i.test(
-        key,
-      )
-    )
-      query.delete(key);
+    if (sensitiveNavigationKey.test(key)) query.delete(key);
   }
   const next = query.get('next');
   if (next) {

@@ -414,7 +414,12 @@ function fixture(
           operationId: body.operationId as string | undefined,
           signal: init.signal!,
           deny() {
-            resolve(new Response(null, { status: 403 }));
+            resolve(
+              new Response(null, {
+                status: 403,
+                headers: { [accountSelectionDeniedHeader]: 'thread' },
+              }),
+            );
           },
           loseReceipt() {
             resolve(new Response(null, { status: 503 }));
@@ -2369,7 +2374,11 @@ const draftCleanupScopes = [
   'workspace',
   'account',
   'status-employee',
+  'status-account',
   'status-unscoped',
+  'ws-employee',
+  'ws-account',
+  'ws-unscoped',
 ] as const;
 
 it.each(draftCleanupScopes)(
@@ -2379,6 +2388,10 @@ it.each(draftCleanupScopes)(
     vi.stubGlobal('window', events);
     const tab = new Map<string, string>();
     vi.stubGlobal('sessionStorage', {
+      get length() {
+        return tab.size;
+      },
+      key: (index: number) => [...tab.keys()][index] ?? null,
       getItem: (key: string) => tab.get(key) ?? null,
       setItem: (key: string, value: string) => tab.set(key, value),
       removeItem: (key: string) => tab.delete(key),
@@ -2408,6 +2421,23 @@ it.each(draftCleanupScopes)(
       () => true,
     );
     const marker = 'allrice:account-draft-handoff:v2';
+    // A closed tab no longer has a pointer in this document's storage.
+    const orphan = `${marker}:${login}:${first.workspaceId}:${first.employeeInstanceId}:${first.threadId}:orphan`;
+    const db = await openAccountIntentDatabase();
+    const transaction = db.transaction(accountIntentStore, 'readwrite');
+    transaction
+      .objectStore(accountIntentStore)
+      .put(new File(['orphan'], 'orphan.txt'), orphan);
+    await new Promise<void>((resolve) => {
+      transaction.oncomplete = () => resolve();
+    });
+    const viewKey =
+      accountNativeDraftPrefix +
+      login +
+      '/' +
+      first.workspaceId +
+      '/dsh.sidebar';
+    tab.set(viewKey, 'draft view');
     const overlay = new Map<string, string>();
     if (scope === 'thread') {
       // Renewal wrote its pointer to the backing store before this context switched to memory.
@@ -2419,6 +2449,31 @@ it.each(draftCleanupScopes)(
         removeItem: (key: string) => overlay.delete(key),
       });
     }
+    const proof = scope.endsWith('-employee')
+      ? {
+          workspaceId: first.workspaceId,
+          employeeInstanceId: first.employeeInstanceId,
+        }
+      : scope.endsWith('-account')
+        ? 'account'
+        : undefined;
+    const statusRequested = Promise.withResolvers<void>();
+    const statusReply = Promise.withResolvers<Response>();
+    const statusDenial = () =>
+      new Response(null, {
+        status: 403,
+        headers: proof && {
+          [accountEntryDraftScopeHeader]: JSON.stringify(proof),
+        },
+      });
+    const revokeSocket = () =>
+      f.socket().dispatchEvent(
+        new MessageEvent('message', {
+          data:
+            accountFramePrefix +
+            JSON.stringify({ type: 'revoked', draftScope: proof }),
+        }),
+      );
     const original = fetch;
     vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
       if (path.endsWith('/status')) {
@@ -2429,20 +2484,9 @@ it.each(draftCleanupScopes)(
               headers: { [accountSelectionDeniedHeader]: 'workspace' },
             }),
           );
-        if (scope === 'status-employee')
-          return Promise.resolve(
-            new Response(null, {
-              status: 403,
-              headers: {
-                [accountEntryDraftScopeHeader]: JSON.stringify({
-                  workspaceId: first.workspaceId,
-                  employeeInstanceId: first.employeeInstanceId,
-                }),
-              },
-            }),
-          );
-        if (scope === 'status-unscoped')
-          return Promise.resolve(new Response(null, { status: 403 }));
+        statusRequested.resolve();
+        if (scope.startsWith('ws-')) return statusReply.promise;
+        return Promise.resolve(statusDenial());
       }
       if (path.endsWith('/renew'))
         return Promise.resolve(
@@ -2454,10 +2498,18 @@ it.each(draftCleanupScopes)(
       return original(path, init);
     });
     try {
-      if (scope === 'workspace' || scope.startsWith('status-'))
+      if (scope === 'workspace' || scope.includes('-'))
         events.dispatchEvent(new Event('focus'));
       else f.socket().close(1012);
+      if (scope.startsWith('ws-')) {
+        await statusRequested.promise;
+        if (scope === 'ws-unscoped') f.socket().close(4403);
+        else revokeSocket();
+        expect(f.workbench.signal.reason).toBe('denied');
+        statusReply.resolve(statusDenial());
+      }
       await vi.waitFor(() => expect(f.workbench.signal.reason).toBe('denied'));
+      if (scope.startsWith('status-')) revokeSocket();
       await expect(f.draftCleanup()).resolves.toBe(true);
       const removed = {
         thread: 1,
@@ -2465,8 +2517,21 @@ it.each(draftCleanupScopes)(
         workspace: 3,
         account: 4,
         'status-employee': 2,
+        'status-account': 4,
         'status-unscoped': 0,
+        'ws-employee': 2,
+        'ws-account': 4,
+        'ws-unscoped': 0,
       }[scope];
+      const stored = await new Promise<unknown>((resolve) => {
+        const request = db
+          .transaction(accountIntentStore)
+          .objectStore(accountIntentStore)
+          .get(orphan);
+        request.onsuccess = () => resolve(request.result);
+      });
+      expect(stored instanceof File).toBe(removed === 0);
+      expect(tab.has(viewKey)).toBe(removed < 3);
       expect(readAccountDraftHandoffs(backing).map(({ id }) => id)).toEqual(
         pointers.slice(removed).map(({ id }) => id),
       );
@@ -2486,12 +2551,11 @@ it.each(draftCleanupScopes)(
         );
       }
       expect(f.workbench.withdrawnDraftScope?.workspaceId).toBe(
-        scope === 'account' || scope === 'status-unscoped'
-          ? undefined
-          : first.workspaceId,
+        removed === 4 || removed === 0 ? undefined : first.workspaceId,
       );
     } finally {
       f.cancel();
+      db.close();
     }
   },
 );
@@ -4177,11 +4241,19 @@ it.each(['authorization_denied', 'tenant_context_invalid'] as const)(
       import('../identity/session'),
       import('./account-workbench-http'),
     ]);
+    const f = fixture();
     const principal = vi
       .spyOn(identity, 'requireRequestContext')
-      .mockRejectedValue(new IdentityError(code));
+      .mockRejectedValue(
+        new IdentityError(code, {
+          loginSessionId: f.workbench.loginSessionId!,
+          scope:
+            code === 'authorization_denied'
+              ? 'account'
+              : { workspaceId: f.first.workspaceId },
+        }),
+      );
     try {
-      const f = fixture();
       const original = fetch;
       const reads = f.workbench.queryReadAuthority!();
       const renew = vi.fn(async (path: string, init: RequestInit) => {

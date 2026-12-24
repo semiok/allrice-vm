@@ -2,8 +2,6 @@ import {
   accountEntryDraftScopeHeader,
   accountEntryDraftScopeSchema,
   accountSelectionDeniedHeader,
-  accountStartupTarget,
-  type AccountStartupSelection,
   type DEntryAccountBootstrap,
   type DEntryAccountDirectory,
 } from '@allrice/contracts';
@@ -39,19 +37,28 @@ export function readAccountEntryDraftScope(response: Response) {
   }
 }
 
-export function accountDeniedDraftScope(
+export function readAccountStartupDenial(
   response: Response,
-  selection: AccountStartupSelection,
+  selection: {
+    workspaceId: string;
+    employeeInstanceId?: string;
+    threadId?: string;
+  },
 ) {
+  const proof = readAccountEntryDraftScope(response);
+  if (proof) return proof;
   const scope = response.headers.get(accountSelectionDeniedHeader);
-  if (scope === 'account') return undefined;
+  if (scope === 'account') return scope;
   if (scope === 'workspace') return { workspaceId: selection.workspaceId };
-  if (scope === 'employee')
+  if (
+    selection.employeeInstanceId &&
+    (scope === 'employee' || (scope === 'thread' && selection.threadId))
+  )
     return {
       workspaceId: selection.workspaceId,
       employeeInstanceId: selection.employeeInstanceId,
+      ...(scope === 'thread' && { threadId: selection.threadId }),
     };
-  return accountStartupTarget(selection);
 }
 
 export type AccountBootstrap = DEntryAccountBootstrap;

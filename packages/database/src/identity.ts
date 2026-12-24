@@ -17,6 +17,7 @@ import {
   UsernameSchema,
   ChangePasswordInputSchema,
   UuidSchema,
+  type AccountEntryDraftScope,
   type Membership,
   type RequestContext,
   type Role,
@@ -62,6 +63,10 @@ export class IdentityError extends Error {
       | 'authorization_denied'
       | 'portal_account_mismatch'
       | 'tenant_context_invalid',
+    public readonly tenantDenial?: {
+      loginSessionId: string;
+      scope: AccountEntryDraftScope;
+    },
   ) {
     super(code);
   }
@@ -535,7 +540,7 @@ async function resolveSessionContext(
     throw new IdentityError('tenant_context_invalid');
   }
   const selectedOrganization =
-    organizationId?.data ?? memberships[0]?.organization_id;
+    organizationId?.data.toLowerCase() ?? memberships[0]?.organization_id;
   if (
     !selectedOrganization ||
     !memberships.some(
@@ -555,7 +560,17 @@ async function resolveSessionContext(
         requestId: null,
       });
     }
-    throw new IdentityError('tenant_context_invalid');
+    const [previous] = selectedOrganization
+      ? await sql`select 1 from allrice_memberships
+          where user_id=${session.user_id} and organization_id=${selectedOrganization}
+          limit 1`
+      : [];
+    throw new IdentityError(
+      'tenant_context_invalid',
+      !memberships.length || previous
+        ? { loginSessionId: session.id, scope: 'account' }
+        : undefined,
+    );
   }
   let selectedWorkspace: string | null = null;
   if (tenant.workspaceId) {
@@ -575,19 +590,19 @@ async function resolveSessionContext(
         });
       throw new IdentityError('tenant_context_invalid');
     }
-    const workspaces = await sql<{ id: string }[]>`
-      select id from allrice_workspaces
-      where id = ${workspaceId.data}
+    const selected = workspaceId.data.toLowerCase();
+    const [workspace] = await sql<{ archived: boolean }[]>`
+      select archived_at is not null as archived from allrice_workspaces
+      where id = ${selected}
         and organization_id = ${selectedOrganization}
-        and archived_at is null
     `;
     const permitted = memberships.some(
       (membership) =>
         membership.organization_id === selectedOrganization &&
         (membership.workspace_id === null ||
-          membership.workspace_id === workspaceId.data),
+          membership.workspace_id === selected),
     );
-    if (!workspaces[0] || !permitted) {
+    if (!workspace || workspace.archived || !permitted) {
       if (options?.auditTenantDenials)
         await recordAudit({
           organizationId: selectedOrganization,
@@ -600,9 +615,15 @@ async function resolveSessionContext(
           reason: 'workspace_membership_missing',
           requestId: null,
         });
-      throw new IdentityError('tenant_context_invalid');
+      throw new IdentityError(
+        'tenant_context_invalid',
+        workspace && {
+          loginSessionId: session.id,
+          scope: { workspaceId: selected },
+        },
+      );
     }
-    selectedWorkspace = workspaceId.data;
+    selectedWorkspace = selected;
   }
   const contractMemberships: Membership[] = memberships.map((membership) => ({
     id: membership.id,

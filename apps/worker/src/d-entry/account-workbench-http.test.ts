@@ -19,6 +19,7 @@ import {
   DataAccessError,
   DEntryA2WriteFrozenError,
   DEntryAccountBrowserRevoked,
+  DEntryAccountDirectoryDenied,
   IdentityError,
   type authenticateSession,
 } from '@allrice/database';
@@ -35,8 +36,10 @@ import { AccountSteerUnconfirmedError } from '../native-web/account-host/tasks.j
 import { expect, it, onTestFinished, vi } from 'vitest';
 import {
   accountBrowserPresencePing,
+  accountEntryDraftScopeHeader,
   accountFramePrefix,
   accountPortalDeadlineHeader,
+  accountSelectionDeniedHeader,
 } from '@allrice/contracts';
 import { AccountAuthorityLeaseBusy } from './account-stream-authority.js';
 import {
@@ -1561,6 +1564,49 @@ it.for([
     expect(f.rpc).toHaveBeenCalledOnce();
   },
 );
+
+it.for(['account', 'workspace'] as const)(
+  'carries confirmed %s withdrawal through Worker /status',
+  async (kind, t) => {
+    const f = await fixture(t);
+    const scope =
+      kind === 'account' ? kind : { workspaceId: f.scope.workspaceId };
+    f.authenticate.mockImplementation(async (_token, target) => {
+      if (target?.workspaceId === f.scope.workspaceId)
+        throw new IdentityError('tenant_context_invalid', {
+          loginSessionId: f.original.sessionId!,
+          scope,
+        });
+      return f.original;
+    });
+    const reply = await f.post('status', { workspaceId: f.scope.workspaceId });
+    expect(reply.status).toBe(403);
+    expect(reply.headers.get(accountSelectionDeniedHeader)).toBe(kind);
+  },
+);
+
+it('delivers the same employee withdrawal on the initial mux and on /status', async (t) => {
+  const f = await fixture(t);
+  const draftScope = {
+    workspaceId: f.scope.workspaceId,
+    employeeInstanceId: randomUUID(),
+  };
+  f.readDirectory.mockRejectedValue(
+    new DEntryAccountDirectoryDenied(draftScope),
+  );
+  const peer = f.connect();
+  const closed = once(peer, 'close');
+  const frame = once(peer, 'message');
+  await expect(frame.then(([message]) => String(message))).resolves.toBe(
+    accountFramePrefix + JSON.stringify({ type: 'revoked', draftScope }),
+  );
+  expect((await closed)[0]).toBe(4403);
+  const reply = await f.post('status', { workspaceId: f.scope.workspaceId });
+  expect(reply.status).toBe(403);
+  expect(reply.headers.get(accountEntryDraftScopeHeader)).toBe(
+    JSON.stringify(draftScope),
+  );
+});
 
 it('reads terminal uplink in order without a login activity write per key', async (t) => {
   const f = await fixture(t);

@@ -1594,6 +1594,10 @@ async function openAccountMuxFixture() {
     ...f,
     browser,
     send,
+    revoke: (draftScope) =>
+      peer.send(
+        accountFramePrefix + JSON.stringify({ type: 'revoked', draftScope }),
+      ),
     makeProof,
     sendUplink,
     takeUplink: async () => JSON.parse((await once(peer, 'message'))[0]),
@@ -1603,6 +1607,39 @@ async function openAccountMuxFixture() {
     baseline,
   };
 }
+
+it('relays a scoped Worker withdrawal ahead of queued publication and closes the browser', async () => {
+  const f = await openAccountMuxFixture();
+  const gate = deferred();
+  const release = deferred();
+  f.publishAccount.mockImplementationOnce(
+    async (_proof, _token, signal, write) => {
+      gate.resolve();
+      await release.promise;
+      signal.throwIfAborted();
+      write();
+    },
+  );
+  try {
+    await f.openAccess();
+    const frames = [];
+    f.browser.on('message', (message) => frames.push(message.toString()));
+    const closed = once(f.browser, 'close');
+    f.send({ frame: f.baseline });
+    await gate.promise;
+    const draftScope = {
+      workspaceId: f.worker.identity.workspaceId,
+      employeeInstanceId: f.worker.identity.employeeInstanceId,
+    };
+    f.revoke(draftScope);
+    expect((await closed)[0]).toBe(4403);
+    expect(frames).toEqual([
+      accountFramePrefix + JSON.stringify({ type: 'revoked', draftScope }),
+    ]);
+  } finally {
+    release.resolve();
+  }
+});
 
 it('publishes an account-only terminal after a model disclosure source is denied', async () => {
   const f = await openAccountMuxFixture();
@@ -3608,6 +3645,8 @@ it('invalidates navigation guard locally before sending release ping and blocks 
       sequence,
     },
   });
+  const selectedEmployee = randomUUID();
+  const otherEmployee = randomUUID();
 
   // 1. Direct guard lifecycle: assert passes before release, local guard is ALREADY
   //    invalidated BEFORE worker.ping(release) is invoked, throws immediately after
@@ -3677,9 +3716,22 @@ it('invalidates navigation guard locally before sending release ping and blocks 
       req,
       res,
       async () => {
-        bindDEntryAccountHttpPublication(
-          navScope(publishMode === 'reuse-after-release' ? 3 : 4),
-        );
+        bindDEntryAccountHttpPublication({
+          ...navScope(
+            publishMode === 'reuse-after-release'
+              ? 3
+              : publishMode === 'deny-before-write'
+                ? 4
+                : 5,
+          ),
+          selectionTarget: {
+            employeeInstanceId: selectedEmployee,
+            threadId: accountId,
+          },
+          sources: [selectedEmployee, otherEmployee].map(
+            (employeeInstanceId) => ({ employeeInstanceId }),
+          ),
+        });
         res.writeHead(200, { 'content-type': 'application/json' });
         res.write('{"chunk":1}');
         if (publishMode === 'reuse-after-release') {
@@ -3690,7 +3742,15 @@ it('invalidates navigation guard locally before sending release ping and blocks 
       async (_proof, _token, signal, enqueue) => {
         signal.throwIfAborted();
         if (publishMode === 'deny-before-write')
-          throw new DEntryAccountPublicationSourceDenied();
+          throw new DEntryAccountPublicationSourceDenied(
+            'authorization_denied',
+            { employeeInstanceId: otherEmployee },
+          );
+        if (publishMode === 'deny-target')
+          throw new DEntryAccountPublicationSourceDenied(
+            'authorization_denied',
+            { employeeInstanceId: selectedEmployee },
+          );
         enqueue();
         if (secondAttemptError === undefined) {
           try {
@@ -3728,8 +3788,29 @@ it('invalidates navigation guard locally before sending release ping and blocks 
       headers: { cookie: 'allrice_session=' + token },
     },
   );
-  expect(deniedReply.status).toBe(403);
+  expect(deniedReply.status).toBe(503);
+  expect(deniedReply.headers.has(accountEntryDraftScopeHeader)).toBe(false);
+  expect(deniedReply.headers.has(accountSelectionDeniedHeader)).toBe(false);
   expect(await deniedReply.text()).toBe('');
   expect(httpNativeWriteCount).toBe(0);
   await vi.waitFor(() => expect(releases).toContain(claims[3].claimId));
+
+  publishMode = 'deny-target';
+  const targetReply = await globalThis.fetch(
+    f.origin + '/api/v1/d-entry/account/select',
+    {
+      method: 'POST',
+      headers: { cookie: 'allrice_session=' + token },
+    },
+  );
+  expect(targetReply.status).toBe(403);
+  expect(
+    JSON.parse(targetReply.headers.get(accountEntryDraftScopeHeader)),
+  ).toEqual({
+    workspaceId: f.worker.identity.workspaceId,
+    employeeInstanceId: selectedEmployee,
+  });
+  expect(await targetReply.text()).toBe('');
+  expect(httpNativeWriteCount).toBe(0);
+  await vi.waitFor(() => expect(releases).toContain(claims[4].claimId));
 });
