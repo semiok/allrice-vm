@@ -2847,6 +2847,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const writerBackends = new Set<number>();
     const providerReceived = deferred();
     const peerWriteCommitted = deferred();
+    let providerWrites = 0;
     const resources: (() => Promise<void>)[] = [];
     async function close() {
       const failures: unknown[] = [];
@@ -2903,6 +2904,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const server = createServer((request, reply) => {
         request.on('data', (chunk: Buffer) => body.push(chunk));
         request.once('end', () => {
+          providerWrites++;
           providerReceived.resolve();
           reply.writeHead(200, { 'content-type': 'text/event-stream' });
           reply.end(
@@ -2933,6 +2935,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(database.getDatabase()).toBe(pool);
         expect(transaction).toBeUndefined();
         await options.beforePeerWrite?.(active);
+        let committedBackend: number | undefined;
         await withAccountModelDispatchTransaction(
           true,
           active,
@@ -2954,7 +2957,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               effort,
               (current, assertCurrent, lifetime) => {
                 expect(current).toBe(borrowed);
-                writerBackends.add(backend!.pid);
                 return send(
                   current,
                   () => {
@@ -2966,8 +2968,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               },
               borrowed as Parameters<typeof withRoute>[5],
             );
+            committedBackend = backend!.pid;
           },
         );
+        if (committedBackend === undefined)
+          throw Error('Missing committed writer');
+        // A stale proof can retry on a different backend before any payload is sent.
+        writerBackends.add(committedBackend);
         peerWriteCommitted.resolve();
       };
       const gateway = await gatewayFixture({
@@ -3045,6 +3052,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         wire,
         body,
         writerBackends,
+        get providerWrites() {
+          return providerWrites;
+        },
         firstWrite: Promise.all([
           providerReceived.promise,
           peerWriteCommitted.promise,
@@ -3305,9 +3315,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           for (const peer of peers) {
             expect(peer.body.length).toBeGreaterThan(0);
             expect(peer.writerBackends.size).toBe(1);
+            expect(peer.providerWrites).toBe(1);
           }
         });
         await completed;
+        for (const peer of peers) expect(peer.providerWrites).toBe(1);
       } finally {
         startup.abort();
         const closing = peers.map((peer) => peer.close());
@@ -13988,13 +14000,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     },
   );
 
-  it('commits BrandMedia AI results only on the hidden accepted account Run', async (test) => {
-    brandFixture.published = true;
-    test.onTestFinished(() => {
-      brandFixture.published = false;
-    });
+  it(
+    'commits BrandMedia AI results only on the hidden accepted account Run',
+    // Five sequential native Host startups each have a 20 s startup budget.
+    { timeout: 120_000 },
+    (test) =>
+      joinTestWork(test, async (active, openGate) => {
+        brandFixture.published = true;
+        try {
+          await openGate();
+          await verifyBrandMediaAcceptedRun(active);
+        } finally {
+          brandFixture.published = false;
+        }
+      }),
+  );
 
-    await openModelGate(test);
+  async function verifyBrandMediaAcceptedRun(signal: AbortSignal) {
     const f = await setup({ productionFence: true, historicalEmployee: true });
     const { a: root, context, initial: host, queue } = f;
     const { db, storageRoot } = isolated;
@@ -14787,7 +14809,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         else process.env.ALLRICE_STORAGE_ROOT = oldStorageRoot;
       }
     }
-  }, 75_000);
+  }
 
   it('requires exact A3/A4 native acceptance and applies A5 to the production account model', async (test) => {
     const f = await setup();

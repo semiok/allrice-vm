@@ -6,6 +6,7 @@ import {
   type EmployeePluginSelectionAdmission,
 } from './employee-detail-plugins';
 import { createElement, useSyncExternalStore, type ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import {
   Button,
   StatusNotice,
@@ -2033,6 +2034,7 @@ export function bindEmployeeAccountWorkbench(
         view: EmployeeAccountActiveRoot,
         prefill?: string,
         focus = true,
+        afterWarmMount = false,
       ) {
         if (port.isHostSelectionCurrent?.(view.root.target) === false) return;
         const id = view.root.target
@@ -2058,7 +2060,7 @@ export function bindEmployeeAccountWorkbench(
         }
         if (!focus) return;
         const order = selectionOrder;
-        requestAnimationFrame(() => {
+        const focusCurrent = () => {
           if (
             order === selectionOrder &&
             !view.signal.aborted &&
@@ -2068,7 +2070,14 @@ export function bindEmployeeAccountWorkbench(
             port.isHostSelectionCurrent?.(view.root.target) !== false
           )
             input.focus();
-        });
+        };
+        if (afterWarmMount)
+          queueMicrotask(() => {
+            if (native.sidebarRight.mounted.getSnapshot() === id)
+              focusCurrent();
+            else requestAnimationFrame(focusCurrent);
+          });
+        else requestAnimationFrame(focusCurrent);
       }
 
       function startNewSession(
@@ -2670,6 +2679,7 @@ export function bindEmployeeAccountWorkbench(
         let reclaimedBlank: string | undefined;
         let restoringOwnedDraft = false;
         let confirmingSchedule = false;
+        let confirmedWarmDraft = false;
         const canReuseBlank = (root: AccountWorkbenchRoot) =>
           reusableBlank(root, selection.threadId === root.target.threadId);
 
@@ -2836,7 +2846,10 @@ export function bindEmployeeAccountWorkbench(
                 opening.restoredModel = result?.ok === true;
               }
               opening.opened = true;
-              resumeOpen?.();
+              // Reveal the admitted native editor in the same batch as the
+              // completed history read and the opening overlay's removal.
+              if (confirmedWarmDraft && resumeOpen) flushSync(resumeOpen);
+              else resumeOpen?.();
               return;
             } catch (error) {
               reason = error;
@@ -3028,6 +3041,7 @@ export function bindEmployeeAccountWorkbench(
                     currentView,
                     scheduleReady ? prefill : undefined,
                     options.focusComposer !== false && source !== 'plugin',
+                    confirmedWarmDraft,
                   );
                   if (prefill && !scheduleReady) {
                     const waiting = new AbortController();
@@ -3531,6 +3545,7 @@ export function bindEmployeeAccountWorkbench(
                       )
                     )
                       return;
+                    confirmedWarmDraft = source === 'user';
                     return {
                       workspace: workspaces.items.find(
                         ({ workspaceId }) =>

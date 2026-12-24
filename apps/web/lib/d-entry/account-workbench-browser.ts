@@ -252,6 +252,21 @@ export function createAccountBlankIntents(
     });
   }
 
+  function unavailablePrompt(entries: BlankIntent[], version: string) {
+    return entries.find(
+      (intent): intent is BlankIntent & { requestId: string } =>
+        intent.phase === 'sending' &&
+        !!intent.requestId &&
+        (intent.unavailable === true ||
+          (!!intent.employeeVersionId &&
+            intent.employeeVersionId !== version)) &&
+        (intent.draftOwners?.includes(writer) === true ||
+          intent.draftOwner === writer ||
+          intent.viewOwners?.some((view) => view.writer === viewWriter) ===
+            true),
+    );
+  }
+
   function openDatabase() {
     return (database ??= openAccountIntentDatabase()
       .then((db) => {
@@ -347,6 +362,9 @@ export function createAccountBlankIntents(
         legacyId?: string;
         legacyPublished?: boolean;
         onPublished?: (id: string, restoringOwnedDraft?: boolean) => void;
+        onUnavailablePrompt?: (
+          intent: BlankIntent & { requestId: string },
+        ) => void;
       },
     ) {
       const key = storageKey(scope);
@@ -380,6 +398,16 @@ export function createAccountBlankIntents(
         const retired = new Set(reserved.keys());
         return await access(key, signal, (entries, replace) => {
           if (draft) {
+            if (draft.onUnavailablePrompt) {
+              const pending = unavailablePrompt(
+                entries,
+                draft.employeeVersionId,
+              );
+              if (pending) {
+                draft.onUnavailablePrompt(pending);
+                return;
+              }
+            }
             const draftOwners = (intent: BlankIntent) =>
               intent.draftOwners ??
               (intent.draftOwner ? [intent.draftOwner] : []);
@@ -585,17 +613,7 @@ export function createAccountBlankIntents(
     },
     readUnavailablePrompt(scope: string, version: string, signal: AbortSignal) {
       return access(storageKey(scope), signal, (entries) =>
-        entries.find(
-          (intent) =>
-            intent.phase === 'sending' &&
-            intent.requestId &&
-            (intent.unavailable ||
-              (intent.employeeVersionId &&
-                intent.employeeVersionId !== version)) &&
-            (intent.draftOwners?.includes(writer) ||
-              intent.draftOwner === writer ||
-              intent.viewOwners?.some((view) => view.writer === viewWriter)),
-        ),
+        unavailablePrompt(entries, version),
       );
     },
     change(
@@ -3314,103 +3332,101 @@ export function createAccountWorkbenchBrowser(
         'InvalidStateError',
       );
     if (expiredRenewal && renewedDraft) continuedDraft = undefined;
-    if (options.draft && scope && employeeVersionId && !options.restoreOnly) {
-      const previous = await blankIntents.readUnavailablePrompt(
-        scope,
-        employeeVersionId,
+    async function resolvePreviousPrompt(
+      scope: string,
+      previous: BlankIntent & { requestId: string },
+    ) {
+      const priorSession = previous.unavailable
+        ? '上一个会话'
+        : '上一版本的会话';
+      const identity = {
+        threadId: previous.id,
+        workspaceId,
+        organizationId,
+        personId: viewerId,
+        loginSessionId,
+      };
+      const receiptSignal = AbortSignal.any([
         active,
-      );
-      if (previous?.requestId) {
-        const priorSession = previous.unavailable
-          ? '上一个会话'
-          : '上一版本的会话';
-        const identity = {
-          threadId: previous.id,
-          workspaceId,
-          organizationId,
-          personId: viewerId,
-          loginSessionId,
-        };
-        const receiptSignal = AbortSignal.any([
-          active,
-          AbortSignal.timeout(4_000),
-        ]);
-        const requestId = previous.requestId;
-        const apply = async (
-          outcome: Awaited<ReturnType<typeof readAccountPromptReceipt>>,
-          signal: AbortSignal,
-        ) => {
-          if (outcome.loginRequired) {
-            cancel('sign-in');
-            signal.throwIfAborted();
-          }
-          const phase = outcome.receipt?.nativeAccepted
-            ? 'accepted'
-            : outcome.receipt?.nativeNotAccepted ||
-                outcome.receipt?.state === 'cancelled'
-              ? 'retired'
-              : undefined;
-          if (phase)
-            await blankIntents.change(
-              scope,
-              previous.id,
-              phase,
-              signal,
-              requestId,
-            );
-          return phase;
-        };
-        const outcome = await readAccountPromptReceipt(
-          identity,
-          requestId,
-          receiptSignal,
-        );
-        const phase = await apply(outcome, active);
-        if (outcome.withdrawn)
-          throw new AccountPreviousDraftPending(
-            priorSession + '访问权限已撤回。',
-          );
-        if (!phase) {
-          const abandon = outcome.receipt?.purgedFailure === true;
-          throw new AccountPreviousDraftPending(
-            abandon
-              ? '旧工作空间的磁盘已清除，无法确认上一条消息是否受理。'
-              : previous.unavailable
-                ? '上一个会话的首条消息仍在核对。'
-                : '上一版本的首条消息仍在核对。',
-            outcome.empty || abandon
-              ? async (caller) => {
-                  const checking = AbortSignal.any([
-                    signal,
-                    caller,
-                    AbortSignal.timeout(4_000),
-                  ]);
-                  const settled = await readAccountPromptReceipt(
-                    identity,
-                    requestId,
-                    checking,
-                    !abandon,
-                  );
-                  if (settled.withdrawn) throw Error('首条消息仍在核对。');
-                  if (await apply(settled, checking)) return;
-                  if (!abandon || !settled.receipt?.purgedFailure)
-                    throw Error('首条消息仍在核对。');
-                  // The original failed receipt stays unknown. Retiring its
-                  // local intent never retries or edits that submission.
-                  await blankIntents.change(
-                    scope,
-                    previous.id,
-                    'retired',
-                    checking,
-                    requestId,
-                    undefined,
-                    true,
-                  );
-                }
-              : undefined,
-            abandon,
-          );
+        AbortSignal.timeout(4_000),
+      ]);
+      const requestId = previous.requestId;
+      const apply = async (
+        outcome: Awaited<ReturnType<typeof readAccountPromptReceipt>>,
+        signal: AbortSignal,
+      ) => {
+        if (outcome.loginRequired) {
+          cancel('sign-in');
+          signal.throwIfAborted();
         }
+        const phase = outcome.receipt?.nativeAccepted
+          ? 'accepted'
+          : outcome.receipt?.nativeNotAccepted ||
+              outcome.receipt?.state === 'cancelled'
+            ? 'retired'
+            : undefined;
+        if (phase)
+          await blankIntents.change(
+            scope,
+            previous.id,
+            phase,
+            signal,
+            requestId,
+            undefined,
+            true,
+          );
+        return phase;
+      };
+      const outcome = await readAccountPromptReceipt(
+        identity,
+        requestId,
+        receiptSignal,
+      );
+      const phase = await apply(outcome, active);
+      if (outcome.withdrawn)
+        throw new AccountPreviousDraftPending(
+          priorSession + '访问权限已撤回。',
+        );
+      if (!phase) {
+        const abandon = outcome.receipt?.purgedFailure === true;
+        throw new AccountPreviousDraftPending(
+          abandon
+            ? '旧工作空间的磁盘已清除，无法确认上一条消息是否受理。'
+            : previous.unavailable
+              ? '上一个会话的首条消息仍在核对。'
+              : '上一版本的首条消息仍在核对。',
+          outcome.empty || abandon
+            ? async (caller) => {
+                const checking = AbortSignal.any([
+                  signal,
+                  caller,
+                  AbortSignal.timeout(4_000),
+                ]);
+                const settled = await readAccountPromptReceipt(
+                  identity,
+                  requestId,
+                  checking,
+                  !abandon,
+                );
+                if (settled.withdrawn) throw Error('首条消息仍在核对。');
+                if (await apply(settled, checking)) return;
+                if (!abandon || !settled.receipt?.purgedFailure)
+                  throw Error('首条消息仍在核对。');
+                // The original failed receipt stays unknown. Retiring its
+                // local intent never retries or edits that submission.
+                await blankIntents.change(
+                  scope,
+                  previous.id,
+                  'retired',
+                  checking,
+                  requestId,
+                  undefined,
+                  true,
+                );
+              }
+            : undefined,
+          abandon,
+        );
       }
     }
     const legacy =
@@ -3456,80 +3472,92 @@ export function createAccountWorkbenchBrowser(
     let reusedRoot: AccountWorkbenchRoot | undefined;
     let publishedDraftId: string | undefined;
     let restoringOwnedDraft = false;
-    const claim = () =>
-      scope
-        ? blankIntents.claim(
-            scope,
-            anchor,
-            false,
-            active,
-            (id, crossAnchor, ownDraft) => {
-              const row = directory
-                .getDirectory()
-                ?.workspace.sessions.find((session) => session.id === id);
-              if (!row) {
-                if (
-                  options.draft &&
-                  !options.restoreOnly &&
-                  !ownDraft &&
-                  options.blankReuseReady?.() === false
-                )
-                  return 'checking';
-                return options.draft || !crossAnchor ? 'unpublished' : false;
-              }
+    const claim = async () => {
+      if (!scope) return;
+      for (;;) {
+        const blocked: { prompt?: BlankIntent & { requestId: string } } = {};
+        const claimed = await blankIntents.claim(
+          scope,
+          anchor,
+          false,
+          active,
+          (id, crossAnchor, ownDraft) => {
+            const row = directory
+              .getDirectory()
+              ?.workspace.sessions.find((session) => session.id === id);
+            if (!row) {
               if (
-                row.archivedAt ||
-                row.ownerId !== viewerId ||
-                row.visibility !== 'private' ||
-                row.teamSession ||
-                sessionEmployeeKey(row) !== selection.employeeInstanceId ||
-                (options.draft && row.employeeVersionId !== employeeVersionId)
+                options.draft &&
+                !options.restoreOnly &&
+                !ownDraft &&
+                options.blankReuseReady?.() === false
               )
-                return false;
-              const root = knownRoot({ ...selection, threadId: id });
-              if (options.restoreOnly) return Boolean(root);
-              if (
-                (row.nativeTask &&
-                  !row.awaitingFirstPrompt &&
-                  preferred !== id) ||
-                row.running ||
-                row.activeRunIds?.length ||
-                row.pendingInteraction
-              )
-                return false;
-              if (options.draft) {
-                if (ownDraft && row.awaitingFirstPrompt) return !!root;
-                if (options.blankReuseReady?.() === false) return 'checking';
-                return row.awaitingFirstPrompt
-                  ? !!root && options.reusableBlank?.(root) === true
-                  : preferred === id;
-              }
-              if (!crossAnchor) return true;
-              if (!root || !options.reusableBlank?.(root)) return false;
-              reusedRoot = root;
-              return true;
-            },
-            options.historicalThreadId,
-            lease,
-            options.draft && employeeVersionId
-              ? {
-                  restoreOnly: options.restoreOnly,
-                  preferred,
-                  employeeVersionId,
-                  legacyId: legacy?.operationId,
-                  legacyPublished: Boolean(
-                    legacy?.receivedCreation ||
-                    legacy?.requestId ||
-                    legacy?.checkingReceipt,
-                  ),
-                  onPublished: (id, ownDraft = false) => {
-                    publishedDraftId = id;
-                    restoringOwnedDraft = ownDraft;
+                return 'checking';
+              return options.draft || !crossAnchor ? 'unpublished' : false;
+            }
+            if (
+              row.archivedAt ||
+              row.ownerId !== viewerId ||
+              row.visibility !== 'private' ||
+              row.teamSession ||
+              sessionEmployeeKey(row) !== selection.employeeInstanceId ||
+              (options.draft && row.employeeVersionId !== employeeVersionId)
+            )
+              return false;
+            const root = knownRoot({ ...selection, threadId: id });
+            if (options.restoreOnly) return Boolean(root);
+            if (
+              (row.nativeTask &&
+                !row.awaitingFirstPrompt &&
+                preferred !== id) ||
+              row.running ||
+              row.activeRunIds?.length ||
+              row.pendingInteraction
+            )
+              return false;
+            if (options.draft) {
+              if (ownDraft && row.awaitingFirstPrompt) return !!root;
+              if (options.blankReuseReady?.() === false) return 'checking';
+              return row.awaitingFirstPrompt
+                ? !!root && options.reusableBlank?.(root) === true
+                : preferred === id;
+            }
+            if (!crossAnchor) return true;
+            if (!root || !options.reusableBlank?.(root)) return false;
+            reusedRoot = root;
+            return true;
+          },
+          options.historicalThreadId,
+          lease,
+          options.draft && employeeVersionId
+            ? {
+                restoreOnly: options.restoreOnly,
+                preferred,
+                employeeVersionId,
+                legacyId: legacy?.operationId,
+                legacyPublished: Boolean(
+                  legacy?.receivedCreation ||
+                  legacy?.requestId ||
+                  legacy?.checkingReceipt,
+                ),
+                onPublished: (id, ownDraft = false) => {
+                  publishedDraftId = id;
+                  restoringOwnedDraft = ownDraft;
+                },
+                ...(!options.restoreOnly && {
+                  onUnavailablePrompt: (
+                    prompt: BlankIntent & { requestId: string },
+                  ) => {
+                    blocked.prompt = prompt;
                   },
-                }
-              : undefined,
-          )
-        : undefined;
+                }),
+              }
+            : undefined,
+        );
+        if (!blocked.prompt) return claimed;
+        await resolvePreviousPrompt(scope, blocked.prompt);
+      }
+    };
     let intent = scope ? await claim() : undefined;
     if (intent === 'checking') {
       await options.waitForBlankReuse?.(active);
