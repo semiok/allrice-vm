@@ -127,6 +127,10 @@ export function portalGate(request: NextRequest) {
 
   if (
     publicPaths.has(request.nextUrl.pathname) ||
+    // Relay admits only these GETs; final publication requires the initiating login.
+    (request.method === 'GET' &&
+      (request.nextUrl.pathname === '/api/v1/mcp/oauth/feishu/callback' ||
+        request.nextUrl.pathname === '/api/v1/mcp/oauth/composio/callback')) ||
     // The short-link route authenticates the revision and preserves browser origin.
     (request.method === 'GET' &&
       referenceShortLinkPath.test(request.nextUrl.pathname)) ||

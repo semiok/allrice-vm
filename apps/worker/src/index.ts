@@ -58,6 +58,7 @@ import {
 } from './person-vm/production-host.js';
 import { startCurrentDEntryPersonVmHost } from './person-vm/start-dentry-person-vm-host.js';
 import { createWorkerReadinessResponder } from './worker-readiness.js';
+import { createMcpServicesManagementHttp } from './mcp-services/management-http.js';
 
 import {
   DSH_INSTALLED_DISTRIBUTION,
@@ -606,6 +607,9 @@ const dEntryHttp = createDEntryHttpHandler(
   httpAborter.signal,
 );
 const dEntryAccount = createDEntryAccountWorkbenchHandlers(httpAborter.signal);
+const mcpServicesManagement = createMcpServicesManagementHttp(
+  httpAborter.signal,
+);
 const scienceCitationRecheck = createScienceCitationRecheckHttp(
   httpAborter.signal,
 );
@@ -643,6 +647,7 @@ const server = createServer(async (request, response) => {
     response.writeHead(503, { connection: 'close' }).end();
     return;
   }
+  if (await mcpServicesManagement(request, response)) return;
   if (await personVmDeleteHttp.handle(request, response)) return;
   if (await dEntryProfile.handle(request, response)) return;
   if (await dEntryPageRpc.handle(request, response)) return;

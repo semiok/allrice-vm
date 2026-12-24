@@ -118,6 +118,9 @@ export default defineConfig({
             import.meta.url,
           ),
         ),
+        '@allrice/contracts/mcp-services': fileURLToPath(
+          new URL('./packages/contracts/src/mcp-services.ts', import.meta.url),
+        ),
         '@allrice/contracts': fileURLToPath(
           new URL('./packages/contracts/src/index.ts', import.meta.url),
         ),
@@ -139,6 +142,12 @@ export default defineConfig({
         '@allrice/database/subagent-plugin': fileURLToPath(
           new URL(
             './packages/database/src/subagent-plugin.ts',
+            import.meta.url,
+          ),
+        ),
+        '@allrice/database/mcp-services': fileURLToPath(
+          new URL(
+            './packages/database/src/mcp-services/index.ts',
             import.meta.url,
           ),
         ),
