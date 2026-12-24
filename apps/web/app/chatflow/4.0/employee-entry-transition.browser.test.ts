@@ -193,6 +193,7 @@ suite('4.1 single-document workbench entry', () => {
     ['entry', 404],
     ['entry-no-storage', 403],
     ['entry-without-login-proof', 403],
+    ['entry-without-scope-proof', 403],
     ['entry-workspace-proof', 403],
     ['entry-thread-proof', 403],
     ['prepare', 401],
@@ -208,6 +209,7 @@ suite('4.1 single-document workbench entry', () => {
       const origin = 'http://entry-draft.test';
       const blockedStorage = phase === 'entry-no-storage';
       const unknownLogin = phase === 'entry-without-login-proof';
+      const unknownScope = phase === 'entry-without-scope-proof';
       const workspaceProof = phase === 'entry-workspace-proof';
       const threadProof = phase === 'entry-thread-proof';
       const entryUrl =
@@ -250,6 +252,11 @@ suite('4.1 single-document workbench entry', () => {
             });
           if (url.pathname.endsWith('/account/entry')) {
             if (unknownLogin) return route.fulfill({ status });
+            if (unknownScope)
+              return route.fulfill({
+                status,
+                headers: { [accountEntrySessionHeader]: coldContext.sessionId },
+              });
             if (
               phase === 'entry' ||
               blockedStorage ||
@@ -536,8 +543,9 @@ suite('4.1 single-document workbench entry', () => {
           { key: marker, blockedStorage },
         );
         const preserveSibling = !clearsLogin || replaced;
+        const preserveAll = unknownLogin || unknownScope;
         expect(remaining.pointers).toEqual(
-          unknownLogin
+          preserveAll
             ? [current, other]
             : preserveSibling && !blockedStorage
               ? [other]
@@ -545,7 +553,7 @@ suite('4.1 single-document workbench entry', () => {
         );
         expect(remaining.keys.toSorted()).toEqual(
           [
-            ...(unknownLogin ? [currentKey] : []),
+            ...(preserveAll ? [currentKey] : []),
             ...(preserveSibling ? [otherKey] : []),
             ...(!clearsLogin
               ? [marker + ':' + coldContext.sessionId + ':orphan']

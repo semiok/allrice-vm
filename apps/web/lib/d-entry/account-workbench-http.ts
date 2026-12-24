@@ -18,7 +18,6 @@ import {
   accountDraftModelCatalogEndpoint,
   accountDraftModelCatalogInput,
   accountDraftStartupSchema,
-  accountEntryDraftScopeHeader,
   accountEntrySessionHeader,
   accountModelSelectionRevisionHeader,
   accountFirstEntryRequest,
@@ -676,17 +675,9 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
     reply(
       new Response(null, {
         status: status === 'sign-in' ? 401 : status === 'denied' ? 403 : 503,
-        headers: {
-          ...(status !== 'failed' && {
-            [accountEntrySessionHeader]: sessionId,
-          }),
-          ...(status === 'denied' &&
-            requested && {
-              [accountEntryDraftScopeHeader]: JSON.stringify(
-                accountStartupTarget(requested),
-              ),
-            }),
-        },
+        ...(status !== 'failed' && {
+          headers: { [accountEntrySessionHeader]: sessionId },
+        }),
       }),
     );
   const attempt = openError && (await cookies()).get(entryAttemptCookie)?.value;
