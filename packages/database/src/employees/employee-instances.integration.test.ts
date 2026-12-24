@@ -2380,6 +2380,19 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       second.id,
       first.id,
     ]);
+    await expect(
+      sidebarOrder.reorderEmployeeSidebar(
+        { ...context, organizationId: organizationId.toUpperCase() },
+        {
+          workspaceId: workspaceId.toUpperCase(),
+          requestId: randomUUID(),
+          expectedRevision: initial.revision,
+          employeeInstanceIds: initial.employeeInstanceIds.map((id) =>
+            id.toUpperCase(),
+          ),
+        },
+      ),
+    ).resolves.toEqual({ conflict: false, order: initial });
     const tail = initial.employeeInstanceIds.slice(3);
     const writes = await Promise.all([
       reorder(initial.revision, [first.id, second.id, third.id, ...tail]),
@@ -2623,6 +2636,72 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       configured.mockRestore();
     }
   });
+
+  it('employee market hires against verified capacity when the host seal is unavailable', async () => {
+    const f = await employeeMarketFixture();
+    await f.setCapacity(2);
+    const seal = vi
+      .spyOn(serviceBuildIdentity, 'readServicePersonVmEmployeePortSlots')
+      .mockRejectedValue(new Error('Host seal unavailable'));
+    try {
+      await expect(f.hire()).resolves.toMatchObject({ status: 'hired' });
+      await expect(f.hire()).rejects.toMatchObject({
+        code: 'employee_port_slots_full',
+      });
+      expect(seal).not.toHaveBeenCalled();
+    } finally {
+      seal.mockRestore();
+    }
+  });
+
+  it('returns a retryable response when the create employee route cannot take the owner lock', async () => {
+    const f = await employeeMarketFixture();
+    await f.setCapacity(1);
+    const requestId = randomUUID();
+    const routePath =
+      '../../../../apps/web/app/api/v1/employee-instances/route.ts';
+    const { POST } = await import(routePath);
+    const create = () =>
+      POST(
+        new Request('https://allrice.test/api/v1/employee-instances', {
+          method: 'POST',
+          headers: {
+            origin: 'https://allrice.test',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            workspaceId: f.workspaceId,
+            expectedOwnerId: f.owner.user.id,
+            requestId,
+            profile: { name: 'Lock retry' },
+          }),
+        }),
+      );
+    e3HttpAuth.context = f.context;
+    try {
+      await f.db.begin(async (tx) => {
+        await tx`select id from allrice_users where id=${f.owner.user.id} for no key update`;
+        const reply = await create();
+        expect(reply.status).toBe(503);
+        expect(reply.headers.get('cache-control')).toBe('private, no-store');
+        expect(await reply.json()).toMatchObject({
+          error: {
+            code: 'DEPENDENCY_UNAVAILABLE',
+            retryable: true,
+            message: '任务正在更新执行状态，本次修改未生效。请稍后重试。',
+          },
+        });
+        expect(
+          await tx`select id from allrice_employee_instances where creation_request_id=${requestId}`,
+        ).toEqual([]);
+      });
+      const created = await create();
+      expect(created.status).toBe(201);
+      expect(created.headers.get('cache-control')).toBe('private, no-store');
+    } finally {
+      e3HttpAuth.context = null;
+    }
+  }, 15_000);
 
   it('recognizes market recruitment provenance for disk preparation', async () => {
     const f = await employeeMarketFixture();
@@ -3043,23 +3122,29 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       const begin = f.db.begin.bind(f.db);
       const intercept = vi
         .spyOn(f.db, 'begin')
-        .mockImplementationOnce(begin)
-        .mockImplementationOnce((mode, read) =>
-          begin(mode, async (tx) => {
+        .mockImplementation((...args) => {
+          const [mode, read] = args;
+          if (mode !== 'isolation level read committed read only')
+            return begin(...args);
+          return begin(mode, async (tx) => {
             // Reproduce a delivery transaction that took its first snapshot
             // before the related authorization change committed.
             expect(await readDEntryCutoverState(tx)).toBe('new-open');
             reachedDelivery.resolve();
             await resume.promise;
             return read(tx);
-          }),
-        );
+          });
+        });
       const pending = receiptId
         ? readEmployeeMarketReceipt(f.context, f.workspaceId, receiptId)
         : confirmationId
           ? f.hire('market', confirmationId)
           : f.catalog();
-      void pending.catch(reachedDelivery.reject);
+      void pending.then(
+        () =>
+          reachedDelivery.reject(Error('Market delivery was not intercepted')),
+        reachedDelivery.reject,
+      );
       try {
         await reachedDelivery.promise;
         if (removed === 'industry pack') {

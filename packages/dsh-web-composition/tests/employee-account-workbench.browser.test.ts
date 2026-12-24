@@ -4219,6 +4219,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let publishFixtureDirectory:
             Parameters<DEntryAccountDocument['mux']>[0]['publish'] | undefined;
           let refreshFixtureTitles: (() => Promise<void>) | undefined;
+          let pendingDraftPublication: Promise<void> | undefined;
           let beforeDraftPublication:
             ((draftThreadId: string) => Promise<void>) | undefined;
           const draftRosterRevisions = new Map<string, number>();
@@ -4483,29 +4484,43 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await refreshFixtureTitles!();
                 draftRosterRevisions.set(threadId, directory.revision);
               }
-              const snapshot = browserDirectory(threadId, retainedDraft);
-              const receipt = {
-                threadId,
-                directory: {
-                  ...snapshot,
-                  revision: snapshot.revision + (request.draft ? 1 : 0),
-                },
-                ...(nativeDraft && { nativeDraft }),
-              };
-              await publish!(receipt, () => {
-                directory.revision = Math.max(
-                  directory.revision,
-                  receipt.directory.revision,
-                );
-                if (fixtureAnchors.has(this))
-                  fixtureAnchors.set(this, root.threadId);
-                focusFixtureRoot(
-                  root,
-                  this,
-                  request.draft ? receipt.directory : undefined,
-                );
-              });
-              return receipt;
+              while (request.draft && pendingDraftPublication)
+                await pendingDraftPublication;
+              signal.throwIfAborted();
+              const publication = request.draft
+                ? Promise.withResolvers<void>()
+                : undefined;
+              if (publication) pendingDraftPublication = publication.promise;
+              try {
+                const snapshot = browserDirectory(threadId, retainedDraft);
+                const receipt = {
+                  threadId,
+                  directory: {
+                    ...snapshot,
+                    revision: snapshot.revision + (request.draft ? 1 : 0),
+                  },
+                  ...(nativeDraft && { nativeDraft }),
+                };
+                await publish!(receipt, () => {
+                  directory.revision = Math.max(
+                    directory.revision,
+                    receipt.directory.revision,
+                  );
+                  if (fixtureAnchors.has(this))
+                    fixtureAnchors.set(this, root.threadId);
+                  focusFixtureRoot(
+                    root,
+                    this,
+                    request.draft ? receipt.directory : undefined,
+                  );
+                });
+                return receipt;
+              } finally {
+                if (publication) {
+                  pendingDraftPublication = undefined;
+                  publication.resolve();
+                }
+              }
             },
             async brandMediaBootstrap(next, request, signal, publish) {
               if (benchmarkDocument)
@@ -4594,6 +4609,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     select id, title from allrice_chat_sessions
                     where id in ${db(directory.roots.map((root) => root.threadId))}
                   `;
+                  // A private draft reserves the next directory revision at
+                  // the selection receipt. Publish title changes against the
+                  // committed selection so they cannot steal that revision.
+                  while (pendingDraftPublication) await pendingDraftPublication;
                   const previous = directory.workspace.sessions;
                   const sessions = previous.map((session) => {
                     const title =
@@ -4627,16 +4646,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 publishTitles,
               );
               const stopReceipts = subscribeDEntryTaskWakeups(viewerId, {
-                receive({ acceptedThreadId }) {
-                  const row = directory.workspace.sessions.find(
-                    ({ id }) => id === acceptedThreadId,
-                  );
-                  if (!row?.awaitingFirstPrompt || signal.aborted) return;
-                  delete row.awaitingFirstPrompt;
-                  directory.revision++;
-                  void publish(browserDirectory(fixtureAnchor(this))).catch(
-                    () => {},
-                  );
+                receive: ({ acceptedThreadId }) => {
+                  if (!acceptedThreadId) return;
+                  void (async () => {
+                    while (pendingDraftPublication)
+                      await pendingDraftPublication;
+                    const row = directory.workspace.sessions.find(
+                      ({ id }) => id === acceptedThreadId,
+                    );
+                    if (!row?.awaitingFirstPrompt || signal.aborted) return;
+                    delete row.awaitingFirstPrompt;
+                    directory.revision++;
+                    await publish(browserDirectory(fixtureAnchor(this)));
+                  })().catch(() => {});
                 },
                 rescan() {},
               });
@@ -5709,6 +5731,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           if (selectedScenario === 'market-native-session') {
             phase = selectedScenario;
+            await page.addInitScript(() => {
+              const nativeSessionStorage = window.sessionStorage;
+              const setItem = Storage.prototype.setItem;
+              Storage.prototype.setItem = function (name, value) {
+                if (
+                  this === nativeSessionStorage &&
+                  name.startsWith('allrice.employee-market.request/') &&
+                  !document.documentElement?.hasAttribute(
+                    'data-market-storage-allowed',
+                  )
+                )
+                  throw new DOMException(
+                    'Storage is full',
+                    'QuotaExceededError',
+                  );
+                setItem.call(this, name, value);
+              };
+            });
+            let hiringRequests = 0;
+            page.on('request', (request) => {
+              if (
+                request.method() === 'POST' &&
+                new URL(request.url()).pathname === '/api/v1/employee-market'
+              )
+                hiringRequests++;
+            });
             await page.goto(origin, { waitUntil: 'domcontentloaded' });
             await waitForFocusedRoot(directory.roots[0]!);
             await page
@@ -5724,12 +5772,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await dialog
               .getByRole('button', { name: '招聘团队', exact: true })
               .click();
+            const confirm = page.getByRole('button', {
+              name: '确认招聘',
+              exact: true,
+            });
+            await confirm.click();
             await page
-              .getByRole('button', { name: '确认招聘', exact: true })
-              .click();
+              .getByText(
+                '当前浏览器无法保存招聘请求，请允许保存网站数据后重试。',
+                { exact: true },
+              )
+              .waitFor();
+            expect(hiringRequests).toBe(0);
+            await page.evaluate(() =>
+              document.documentElement.setAttribute(
+                'data-market-storage-allowed',
+                '',
+              ),
+            );
+            await confirm.click();
             await page
               .getByText('已招聘市场团队 · 2 位员工', { exact: true })
               .waitFor();
+            expect(hiringRequests).toBe(1);
             const hires = await db<
               { role_id: string; employee_instance_id: string }[]
             >`
@@ -17410,6 +17475,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await writeFile(join(fixtureFiles, 'release-met308'), '');
             await taskForBrowserRpc.close();
           }
+          await refreshFixtureTitles!();
           phase = 'warm-idle-new-session';
           const measureDistribution =
             process.env.ALLRICE_RUN_IDLE_OPEN_SAMPLES === '1';

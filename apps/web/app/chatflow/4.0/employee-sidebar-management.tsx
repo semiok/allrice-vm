@@ -106,6 +106,10 @@ export interface EmployeeSidebarManagement {
   captureSessionChange?: (id: string) => SessionChangeReceipt;
   onEmployeeChanged(instance: EmployeeInstance): void;
   onDirectoryChanged?(): void;
+  marketReceiptStorage?: Pick<
+    Storage,
+    'length' | 'key' | 'getItem' | 'setItem' | 'removeItem'
+  >;
   onSessionChanged(
     session: Session,
     change?: { title: string },

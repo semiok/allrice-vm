@@ -1391,7 +1391,7 @@ export async function createEmployeeInstance(
     return { result, released, ownerId };
   };
   if (transaction) return (await create(transaction)).result;
-  const created = await getDatabase().begin(async (tx) => {
+  const created = await employeeAccessTransaction(getDatabase(), async (tx) => {
     await tx`set local lock_timeout='500ms'`;
     return create(tx);
   });

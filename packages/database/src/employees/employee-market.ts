@@ -39,7 +39,6 @@ import {
   verifyOfficialSkillPackage,
 } from '../platform-content/vocational-skill-sources.ts';
 import { isOrganizationMaterialsSciencePackEnabled } from '../science-citation-gate.ts';
-import { readServicePersonVmEmployeePortSlots } from '../service-build-identity.ts';
 import { ensureWorkspaceManagedBrowserReady } from '../tenant-employee-access.ts';
 import { prepareTenantCloudGrants } from './development-cloud-grants.ts';
 import {
@@ -61,7 +60,10 @@ import {
   type MarketRole,
 } from './employee-market-templates.ts';
 import { updateEmployeeSidebarMembership } from './employee-sidebar-order.ts';
-import { assertNativeWebEmployeeCapacity } from './native-web-capacity.ts';
+import {
+  assertNativeWebEmployeeCapacity,
+  prepareNativeWebSlots,
+} from './native-web-capacity.ts';
 import {
   current,
   readSelections,
@@ -390,10 +392,12 @@ export async function hireFromEmployeeMarket(
   const skills = [...new Set([...byRole.values()].flat())];
   // File checks happen before the first lock. A replay can use its committed
   // receipt even if the currently shipped bytes subsequently became unreadable.
-  const [slots, ...verification] = await Promise.allSettled([
-    readServicePersonVmEmployeePortSlots(),
-    ...skills.map((skill) => verifyOfficialSkillPackage(skill, read)),
-  ] as const);
+  const [defaultSlots, verification] = await Promise.all([
+    prepareNativeWebSlots(scope),
+    Promise.allSettled(
+      skills.map((skill) => verifyOfficialSkillPackage(skill, read)),
+    ),
+  ]);
   const transaction = employeeAccessTransaction(getDatabase(), async (tx) => {
     await tx`set local lock_timeout='500ms'`;
     const personId = await requireMarketWriteAccess(tx, scope, 'update_user');
@@ -441,9 +445,12 @@ export async function hireFromEmployeeMarket(
       };
     for (const checked of verification)
       if (checked.status === 'rejected') throw checked.reason;
-    if (slots.status === 'rejected') throw slots.reason;
-
-    await assertNativeWebEmployeeCapacity(scope, tx, roles.length, slots.value);
+    await assertNativeWebEmployeeCapacity(
+      scope,
+      tx,
+      roles.length,
+      defaultSlots,
+    );
     const ordinals = await tx<{ role_id: string; ordinal: number }[]>`
       select role_id,max(ordinal)::int ordinal from allrice_employee_market_hires
       where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}

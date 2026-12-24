@@ -307,6 +307,7 @@ export function EmployeeSidebar({
         onOpenEmployeeMarket={
           port.employeeMarket && port.management
             ? () => {
+                cancelAutomationsNavigation?.();
                 ctx.layout.selectPanel(employeeMarketPanel);
                 closeMobile();
               }
@@ -360,8 +361,20 @@ export function EmployeeSidebar({
                       }
                     : undefined
                 }
-                onRename={management?.openRename}
-                onArchiveEmployee={management?.openArchiveConfirmation}
+                onRename={
+                  management &&
+                  ((id, opener) => {
+                    cancelAutomationsNavigation?.();
+                    management.openRename(id, opener);
+                  })
+                }
+                onArchiveEmployee={
+                  management &&
+                  ((id, opener) => {
+                    cancelAutomationsNavigation?.();
+                    void management.openArchiveConfirmation(id, opener);
+                  })
+                }
                 order={management?.order}
                 onNewSession={(id) => {
                   if (!snapshot.tree.pendingEmployeeAssignmentId) closePanel();

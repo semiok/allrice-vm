@@ -47,24 +47,33 @@ type View = 'team' | 'role';
 type Details = { teamId: string; roleId?: string; fromTeam?: boolean };
 const circles = ['①', '②', '③', '④', '⑤'];
 
-function hiddenMarketRequests(prefix: string, teams: readonly Team[]) {
+function hiddenMarketRequests(
+  prefix: string,
+  teams: readonly Team[],
+  receiptStorage: () => Pick<Storage, 'length' | 'key' | 'getItem'>,
+  receiptIds: ReadonlyMap<string, string>,
+) {
   const visible = new Set(
     teams.flatMap((team) => [
       prefix + 'team/' + team.id,
       ...team.roles.map((role) => prefix + 'role/' + role.id),
     ]),
   );
-  const requests: { key: string; id: string }[] = [];
+  const requests = new Map(receiptIds);
   try {
-    for (const key of Object.keys(sessionStorage)) {
-      if (!key.startsWith(prefix) || visible.has(key)) continue;
-      const id = UuidSchema.safeParse(sessionStorage.getItem(key));
-      if (id.success) requests.push({ key, id: id.data });
+    const storage = receiptStorage();
+    for (let index = 0; index < storage.length; index++) {
+      const key = storage.key(index);
+      if (!key?.startsWith(prefix) || requests.has(key)) continue;
+      const id = UuidSchema.safeParse(storage.getItem(key));
+      if (id.success) requests.set(key, id.data);
     }
   } catch {
     /* Storage can be unavailable. */
   }
-  return requests;
+  return [...requests]
+    .filter(([key]) => key.startsWith(prefix) && !visible.has(key))
+    .map(([key, id]) => ({ key, id }));
 }
 
 function Skills({ skills }: { skills: readonly Skill[] }) {
@@ -248,6 +257,8 @@ export function EmployeeMarket({
   onBack(): void;
 }) {
   const { headers, lifetime, onAuthenticationRequired } = management;
+  const receiptStorage = () =>
+    management.marketReceiptStorage ?? sessionStorage;
   const [catalog, setCatalog] = useState<EmployeeMarketCatalog>();
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
@@ -372,7 +383,12 @@ export function EmployeeMarket({
   const operationKey =
     selection && receiptPrefix + selection.kind + '/' + selection.templateId;
   const hiddenRequests = catalog?.canHire
-    ? hiddenMarketRequests(receiptPrefix, teams)
+    ? hiddenMarketRequests(
+        receiptPrefix,
+        teams,
+        receiptStorage,
+        receiptIds.current,
+      )
     : [];
   const recoveringReceipt =
     operationKey && Boolean(readReceiptId(operationKey));
@@ -424,24 +440,29 @@ export function EmployeeMarket({
   function readReceiptId(key: string) {
     let id = receiptIds.current.get(key);
     try {
-      id ??= sessionStorage.getItem(key) ?? undefined;
+      id ??= receiptStorage().getItem(key) ?? undefined;
     } catch {
       /* Storage can be unavailable. */
     }
     return id;
   }
-  function saveReceiptId(key: string, id: string) {
+  function saveReceiptId(key: string) {
     try {
-      sessionStorage.setItem(key, id);
+      const storage = receiptStorage();
+      const outstanding = receiptIds.current.get(key) ?? storage.getItem(key);
+      const id = outstanding ?? crypto.randomUUID();
+      storage.setItem(key, id);
+      if (storage.getItem(key) !== id) throw Error('Receipt was not persisted');
+      receiptIds.current.set(key, id);
+      return { id, outstanding };
     } catch {
       throw Error('当前浏览器无法保存招聘请求，请允许保存网站数据后重试。');
     }
-    receiptIds.current.set(key, id);
   }
   function forgetReceiptId(key: string) {
     receiptIds.current.delete(key);
     try {
-      sessionStorage.removeItem(key);
+      receiptStorage().removeItem(key);
     } catch {
       /* Receipt confirmed. */
     }
@@ -521,9 +542,7 @@ export function EmployeeMarket({
     let outcome: boolean | 'recorded' = false;
     try {
       signal.throwIfAborted();
-      const outstanding = readReceiptId(key);
-      const id = outstanding ?? crypto.randomUUID();
-      saveReceiptId(key, id);
+      const { id, outstanding } = saveReceiptId(key);
       finish = beginEmployeePageWrite(document, key);
       const reply = await fetch('/api/v1/employee-market', {
         method: 'POST',

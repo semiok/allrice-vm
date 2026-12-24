@@ -12,7 +12,7 @@ import { activeDirectoryAssignments } from './employee-directory-sql.ts';
 
 type Scope = { organizationId: string; workspaceId: string; personId: string };
 const key = (scope: Scope) =>
-  `employee-sidebar-order-v1:${scope.organizationId}:${scope.workspaceId}`;
+  `employee-sidebar-order-v1:${scope.organizationId.toLowerCase()}:${scope.workspaceId.toLowerCase()}`;
 
 export function employeeSidebarOrderJoin(tx: TransactionSql, scope: Scope) {
   return tx`left join allrice_settings employee_order
@@ -21,7 +21,8 @@ export function employeeSidebarOrderJoin(tx: TransactionSql, scope: Scope) {
   left join lateral (
     select (employee_order.value->>'revision')::int revision, (
       select ord.position from jsonb_array_elements_text(employee_order.value->'employeeInstanceIds')
-        with ordinality ord(id,position) where ord.id=i.id::text
+        with ordinality ord(id,position) where lower(ord.id)=i.id::text
+      order by ord.position limit 1
     ) position
   ) pref on true`;
 }
@@ -62,15 +63,16 @@ export async function updateEmployeeSidebarMembership(
   operation: 'prepend' | 'remove',
 ) {
   const current = await readSavedOrder(tx, scope);
-  const removing = new Set(ids);
-  const remaining = current.employeeInstanceIds.filter(
-    (id) => !removing.has(id),
-  );
+  const instanceIds = ids.map((id) => id.toLowerCase());
+  const removing = new Set(instanceIds);
+  const remaining = [
+    ...new Set(current.employeeInstanceIds.map((id) => id.toLowerCase())),
+  ].filter((id) => !removing.has(id));
   return writeOrder(
     tx,
     scope,
     current,
-    operation === 'prepend' ? [...ids, ...remaining] : remaining,
+    operation === 'prepend' ? [...instanceIds, ...remaining] : remaining,
   );
 }
 
@@ -80,9 +82,11 @@ export async function reorderEmployeeSidebar(
 ) {
   if (!context.sessionId) throw new DataAccessError('authentication_required');
   const value = EmployeeSidebarOrderInputSchema.parse(input);
-  if (context.workspaceId && context.workspaceId !== value.workspaceId)
+  const workspaceId = value.workspaceId.toLowerCase();
+  if (context.workspaceId && context.workspaceId.toLowerCase() !== workspaceId)
     throw new DataAccessError('authorization_denied');
-  const scopedContext = { ...context, workspaceId: value.workspaceId };
+  const scopedContext = { ...context, workspaceId };
+  const instanceIds = value.employeeInstanceIds.map((id) => id.toLowerCase());
   const database = getDatabase();
   const result = await database.begin(async (tx) => {
     await tx`set local lock_timeout='500ms'`;
@@ -94,7 +98,7 @@ export async function reorderEmployeeSidebar(
     if (!principal?.writable) throw new DataAccessError('authorization_denied');
     const scope = {
       organizationId: context.organizationId,
-      workspaceId: value.workspaceId,
+      workspaceId,
       personId: principal.userId,
     };
     const stored = await readSavedOrder(tx, scope);
@@ -107,16 +111,15 @@ export async function reorderEmployeeSidebar(
       order by pref.position nulls last,i.kind desc,i.created_at,i.id
     `;
     const activeIds = roster.map(({ id }) => id);
-    const submitted = new Set(value.employeeInstanceIds);
+    const submitted = new Set(instanceIds);
     const order = { revision: stored.revision, employeeInstanceIds: activeIds };
     const conflict =
       value.expectedRevision !== stored.revision ||
-      value.employeeInstanceIds.length !== activeIds.length ||
+      instanceIds.length !== activeIds.length ||
       !activeIds.every((id) => submitted.has(id));
     const updated =
-      !conflict &&
-      activeIds.some((id, index) => value.employeeInstanceIds[index] !== id)
-        ? await writeOrder(tx, scope, order, value.employeeInstanceIds)
+      !conflict && activeIds.some((id, index) => instanceIds[index] !== id)
+        ? await writeOrder(tx, scope, order, instanceIds)
         : order;
     if (!(await readContentPrincipal(scopedContext, tx))?.writable)
       throw new DataAccessError('authorization_denied');

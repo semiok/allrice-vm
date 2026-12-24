@@ -35,7 +35,9 @@ export async function GET(request: Request) {
         : await readEmployeeMarketReceipt(context, workspaceId, receiptId);
     return Response.json(result, { headers });
   } catch (error) {
-    return employeeHubErrorResponse(error, { lockUnavailable: true });
+    const response = employeeHubErrorResponse(error, { lockUnavailable: true });
+    response.headers.set('cache-control', headers['cache-control']);
+    return response;
   }
 }
 

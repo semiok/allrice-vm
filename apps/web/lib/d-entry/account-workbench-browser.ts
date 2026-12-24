@@ -5527,6 +5527,7 @@ export function createAccountWorkbenchBrowser(
           invalidateStartupReadRpcs();
           void refreshDirectory();
         },
+        marketReceiptStorage: draftStorage,
         onDirectoryChanged: () => {
           void refreshDirectory();
         },
