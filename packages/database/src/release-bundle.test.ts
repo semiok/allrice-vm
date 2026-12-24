@@ -6,9 +6,11 @@ import { describe, expect, it } from 'vitest';
 import {
   readInstalledRelease,
   releaseDigest,
+  sealBackupReceipt,
   sealReleaseBundle,
   sealReleaseInstallation,
   verifyReleaseBundle,
+  verifyBackupReceipt,
 } from './release-bundle.ts';
 
 const source = { sourceSha: 'a'.repeat(40), sourceTree: 'b'.repeat(40) };
@@ -158,6 +160,39 @@ describe.skipIf(!['darwin', 'linux'].includes(process.platform))('offline releas
       expect((await readInstalledRelease(root, env)).installation.portal).toEqual({ mode: 'single', origin });
       await writeFile(join(retained, 'oci/index.json'), 'modified outside the bundle');
       await expect(readInstalledRelease(root, env)).rejects.toThrow('RELEASE_BUNDLE_GUEST_DIGEST');
+    });
+  });
+
+  it('requires a single signed destination for a retired source', async () => {
+    await withBundle(async ({ root, privateKeyFile, publicKeyFile }) => {
+      await writeFile(join(root, 'data.age'), 'sealed test data');
+      await writeFile(join(root, 'keys.age'), 'sealed test keys');
+      const snapshot = {
+        version: 2, kind: 'allrice-backup', sourceRetired: true,
+        operationId: '54be44c7-c115-4011-8e8c-23bf15d85e52',
+        installationId: 'b2073b4b-414d-45d9-ae38-633bac7432bd',
+        releaseDigest: releaseDigest('release'),
+        host: process.platform + '-arm64',
+        workerUid: 501, runtimeGid: 501,
+        createdAt: new Date().toISOString(),
+        payload: releaseDigest('sealed test data'), keys: releaseDigest('sealed test keys'),
+        wake: { count: 0, digest: releaseDigest('[]') },
+      };
+      const path = join(root, 'snapshot.json');
+      await writeFile(path, JSON.stringify(snapshot));
+      await expect(sealBackupReceipt(root, privateKeyFile)).rejects.toThrow();
+      const restoreTarget = {
+        installationId: '3c954b7b-0214-40c3-8383-447dbe71b3be',
+        hostIdentity: releaseDigest('target host'),
+        instanceKey: releaseDigest('target key'),
+      };
+      await writeFile(path, JSON.stringify({ ...snapshot, restoreTarget }));
+      await sealBackupReceipt(root, privateKeyFile);
+      expect(await verifyBackupReceipt(root, publicKeyFile)).toMatchObject({ restoreTarget });
+      await writeFile(join(root, 'backup.json'), JSON.stringify({
+        ...snapshot, restoreTarget: { ...restoreTarget, hostIdentity: releaseDigest('another host') },
+      }));
+      await expect(verifyBackupReceipt(root, publicKeyFile)).rejects.toThrow('RELEASE_BUNDLE_SIGNATURE');
     });
   });
 });

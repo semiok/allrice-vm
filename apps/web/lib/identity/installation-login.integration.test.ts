@@ -81,7 +81,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')('installed singl
     expect(jar.size).toBe(0);
     expect((await post('normal-employee')).status).toBe(200);
     expect(await getRequestContext(request('/api/v1/admin/organizations'))).toBeNull();
-    expect((await modelPool(request('/api/v1/model-pool'))).status).toBe(200);
+    expect((await modelPool(request('/api/v1/model-pool'))).status).toBe(403);
     expect((await capabilities(request('/api/v1/saas/capabilities'))).status).toBe(200);
 
     const accepted = await post('bootstrap-operator', true);
