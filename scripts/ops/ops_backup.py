@@ -234,8 +234,14 @@ def publish_retired_backup(install, retired, destination):
     info = directory.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
             'OPS_BACKUP_PUBLICATION_OWNER_CHANGED')
-    receipt = (install.control(['verify-backup', target, install.site['instancePublicKey']])
-               if published else seal_backup(install, stage, install.retired))
+    if published:
+        receipt = install.control(['verify-backup', target, install.site['instancePublicKey']])
+    else:
+        require(load(install.retired) == retired, 'OPS_BACKUP_RETIREMENT_CHANGED')
+        # The previous process may have joined the rename before it synced the
+        # state directory. Commit that entry before issuing a portable signature.
+        sync_directory(install.retired.parent)
+        receipt = seal_backup(install, stage, install.retired)
     require(receipt['sourceRetired'] and receipt['operationId'] == retired['operationId']
             and receipt['releaseDigest'] == retired['manifestDigest']
             and receipt['restoreTarget'] == retired['restoreTarget'],
