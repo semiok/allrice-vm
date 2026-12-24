@@ -258,19 +258,31 @@ suite('auth submission before and after hydration', () => {
             }),
           );
         await page.route('**/app.js', (route) => route.abort());
-        await page.route('**/api/v1/auth/login', (route) =>
-          route.fulfill({
+        let requests = 0;
+        await page.route('**/api/v1/auth/login', (route) => {
+          requests++;
+          return route.fulfill({
             json: {
               homePath: blocked ? '/runtime-console' : '/',
               revoked: revoked.toUpperCase(),
             },
-          }),
-        );
+          });
+        });
         await page.goto(
           `${origin}/login?${new URLSearchParams({ next: destination, ...(blocked && { admin: '1' }) })}`,
         );
         await page.evaluate(
-          ({ revoked, current, handoff, draftKey }) => {
+          ({ revoked, current, handoff, draftKey, blocked }) => {
+            if (blocked) {
+              const bound = IDBKeyRange.bound;
+              IDBKeyRange.bound = () => {
+                IDBKeyRange.bound = bound;
+                throw new DOMException(
+                  'Storage temporarily unavailable',
+                  'UnknownError',
+                );
+              };
+            }
             sessionStorage.setItem(
               handoff,
               JSON.stringify([
@@ -287,7 +299,7 @@ suite('auth submission before and after hydration', () => {
               'current',
             );
           },
-          { revoked, current, handoff, draftKey },
+          { revoked, current, handoff, draftKey, blocked },
         );
         const form = page.locator('form');
         await expect
@@ -296,7 +308,18 @@ suite('auth submission before and after hydration', () => {
         await form.locator('[name="username"]').fill('synthetic-user');
         await form.locator('[name="password"]').fill(password);
         await form.locator('[type="submit"]').click();
+        if (blocked) {
+          await expect
+            .poll(() => form.getByRole('alert').textContent())
+            .toBe('暂时登录不了，请稍后再试。');
+          expect(new URL(page.url()).pathname).toBe('/login');
+          expect(
+            await page.evaluate((key) => sessionStorage.getItem(key), handoff),
+          ).toContain(revoked);
+          await form.locator('[type="submit"]').click();
+        }
         await page.waitForURL(origin + destination);
+        expect(requests).toBe(1);
         const state = await page.evaluate(
           async ({ revoked, current, handoff, draftKey, blocked }) => ({
             keys: await new Promise<IDBValidKey[]>((done, fail) => {

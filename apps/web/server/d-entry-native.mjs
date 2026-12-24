@@ -875,6 +875,15 @@ export function createDEntryNativeGateway({
           const retiredAccessStreams = new Map();
           let managedSeats = false;
           const closeAccountFrames = () => accountFrames.emit('close');
+          let pendingRevocation;
+          const deliverRevocation = () => {
+            if (!pendingRevocation || peer?.readyState !== WebSocket.OPEN)
+              return;
+            const terminal = pendingRevocation;
+            pendingRevocation = undefined;
+            peer.send(terminal, { binary: false });
+            closeAccountPeer(4403);
+          };
           const receiveAccountFrame = (message, binary) => {
             if (abort.signal.aborted) return;
             const revoked = readAccountRevocation(message, binary);
@@ -882,11 +891,11 @@ export function createDEntryNativeGateway({
               if (accountCloseCode === 4401) return;
               noteClose('worker-revoked');
               accountCloseCode = 4403;
-              if (revoked.draftScope && peer.readyState === WebSocket.OPEN) {
+              if (revoked.draftScope) {
                 // The terminal carries the cleanup authority. Queue it before
                 // closing, without waiting on the revoked publication queue.
-                peer.send(message, { binary: false });
-                closeAccountPeer(4403);
+                pendingRevocation = message;
+                deliverRevocation();
                 return;
               }
             }
@@ -1158,6 +1167,7 @@ export function createDEntryNativeGateway({
             }
             peer.once('close', stop);
             peer.on('error', stop);
+            deliverRevocation();
             if (brandMedia && publicationPeer && !abort.signal.aborted)
               registerNavigationRelay(
                 publicationPeer,
@@ -2149,9 +2159,9 @@ export function createDEntryNativeGateway({
                         ? error.draftScope
                         : error instanceof DEntryAccountBrowserRevoked &&
                             error.draftScope
-                          ? error.draftScope === 'account'
-                            ? 'account'
-                            : { workspaceId: input.selection.workspaceId }
+                          ? error.draftScope === 'workspace'
+                            ? { workspaceId: input.selection.workspaceId }
+                            : error.draftScope
                           : undefined;
                     if (draftScope && peer.readyState === WebSocket.OPEN)
                       peer.send(

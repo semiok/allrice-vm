@@ -1608,6 +1608,30 @@ it('delivers the same employee withdrawal on the initial mux and on /status', as
   );
 });
 
+it('rechecks a heartbeat denial before choosing the scope of the terminal frame', async (t) => {
+  const f = await fixture(t);
+  const peer = f.connect();
+  await once(peer, 'message');
+  f.assertBrowserEligible.mockRejectedValueOnce(
+    new DataAccessError('authorization_denied'),
+  );
+  f.explainBrowserDenial.mockRejectedValueOnce(
+    new DEntryAccountBrowserRevoked('workspace'),
+  );
+  const frame = once(peer, 'message');
+  const closed = once(peer, 'close');
+  peer.ping(accountBrowserPresencePing);
+  expect(String((await frame)[0])).toBe(
+    accountFramePrefix +
+      JSON.stringify({
+        type: 'revoked',
+        draftScope: { workspaceId: f.scope.workspaceId },
+      }),
+  );
+  expect((await closed)[0]).toBe(4403);
+  expect(f.explainBrowserDenial).toHaveBeenCalledOnce();
+});
+
 it('reads terminal uplink in order without a login activity write per key', async (t) => {
   const f = await fixture(t);
   const received = deferred();

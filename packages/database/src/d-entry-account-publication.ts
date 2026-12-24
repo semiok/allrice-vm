@@ -379,8 +379,10 @@ async function lockBrowser(
       where w.id=any(${workspaceIds}::uuid[]) and w.archived_at is null
       order by w.id for share of w
     ), person as materialized (
+      -- Keep the workspace lock ahead of the login lock even when the
+      -- bound workspace is gone and only the login can still be checked.
       select u.id from allrice_users u where u.id=${personId} and u.status='active'
-        and exists(select from workspace where id=${workspaceId}) for share of u
+        and (select count(*) from workspace)>=0 for share of u
     ), login as materialized (
       select authenticated.expires_at from person u left join lateral (
         select s.expires_at from allrice_sessions s
@@ -410,20 +412,24 @@ async function lockBrowser(
       ))=${workspaceIds.length} as all_workspaces`;
   const received = performance.now();
   if (!authorized) throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
-  if (
-    !authorized.organization_live ||
-    (authorized.workspace_live && !authorized.person_live)
-  )
-    throw new DEntryAccountBrowserRevoked('account');
-  if (!authorized.workspace_live)
-    throw new DEntryAccountBrowserRevoked('workspace');
-  if (!authorized.workspace_member)
-    throw new DEntryAccountBrowserRevoked(
-      authorized.organization_member ? 'workspace' : 'account',
-    );
+  if (!authorized.person_live) throw new DEntryAccountBrowserRevoked('account');
   const { remaining, all_workspaces } = authorized;
+  const revokedScope =
+    !authorized.organization_live || !authorized.organization_member
+      ? await revokedOrganizationScope(tx, scope)
+      : undefined;
+  // A global refusal and login expiry both retire the entire login. A
+  // workspace or organization refusal must never mask confirmed expiry.
+  if (revokedScope === 'account')
+    throw new DEntryAccountBrowserRevoked(revokedScope);
   if (remaining === null || remaining <= 0)
     return { publishBefore: -Infinity, confirmedExpiredAt: -Infinity };
+  if (
+    revokedScope ||
+    !authorized.workspace_live ||
+    !authorized.workspace_member
+  )
+    throw new DEntryAccountBrowserRevoked(revokedScope ?? 'workspace');
   if (!all_workspaces) throw new DEntryAccountPublicationSourceDenied();
   if (!Number.isFinite(remaining))
     throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
@@ -437,9 +443,27 @@ async function lockBrowser(
 }
 
 export class DEntryAccountBrowserRevoked extends DataAccessError {
-  constructor(readonly draftScope?: 'account' | 'workspace') {
+  constructor(
+    readonly draftScope?: 'account' | 'workspace' | { organizationId: string },
+  ) {
     super('authorization_denied');
   }
+}
+
+async function revokedOrganizationScope(
+  tx: TransactionSql,
+  {
+    organizationId,
+    personId,
+  }: Pick<DEntryAccountPublication, 'organizationId' | 'personId'>,
+) {
+  const [other] = await tx`select 1 from allrice_memberships m
+    join allrice_organizations o on o.id=m.organization_id and o.archived_at is null
+    where m.user_id=${personId} and m.active and m.organization_id<>${organizationId}
+      and (m.workspace_id is null or exists(select 1 from allrice_workspaces w
+        where w.id=m.workspace_id and w.organization_id=m.organization_id and w.archived_at is null))
+    limit 1`;
+  return other ? { organizationId } : ('account' as const);
 }
 
 export class DEntryAccountPublicationSourceDenied extends DataAccessError {
@@ -473,7 +497,9 @@ async function lockBrowserRelease(
       scope,
     )
   )
-    throw new DEntryAccountBrowserRevoked('account');
+    throw new DEntryAccountBrowserRevoked(
+      await revokedOrganizationScope(tx, scope),
+    );
 }
 
 /** Classify a refusal for an already-bound document or peer. This read
@@ -497,6 +523,12 @@ export async function explainDEntryAccountBrowserDenial(
     signal,
     async (tx, publication) => {
       const login = await lockBrowser(tx, identity, token);
+      if (
+        performance.now() >= login.confirmedExpiredAt ||
+        (identity.portalExpiresAt !== undefined &&
+          Date.now() >= identity.portalExpiresAt)
+      )
+        throw new DataAccessError('authentication_required');
       await lockBrowserRelease(tx, identity, publication.signal);
       return login;
     },
@@ -1800,9 +1832,16 @@ export async function publishDEntryAccountOutput(
   } catch (error) {
     // A disconnect can reject BEGIN before its callback returns. Use the
     // facts already established for this frame to decide its close reason.
-    if (confirmedDenial instanceof DEntryAccountBrowserRevoked)
+    if (
+      confirmedDenial instanceof DEntryAccountBrowserRevoked &&
+      confirmedDenial.draftScope === 'account'
+    )
       throw confirmedDenial;
-    if (error instanceof DEntryAccountBrowserRevoked) throw error;
+    if (
+      error instanceof DEntryAccountBrowserRevoked &&
+      error.draftScope === 'account'
+    )
+      throw error;
     if (
       portalExpired() ||
       performance.now() >=

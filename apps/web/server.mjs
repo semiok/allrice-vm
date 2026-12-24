@@ -265,14 +265,16 @@ export function handleDEntryBrowserHttp(
             accountSelection ||
             openingAccountApi
           )
-            selectionDraftScope = error.draftScope;
+            if (typeof error.draftScope === 'string')
+              selectionDraftScope = error.draftScope;
+            else entryDraftScope = error.draftScope;
           if (accountEntry) {
             status = 403;
             if (error.draftScope)
               entryDraftScope =
-                error.draftScope === 'account'
-                  ? 'account'
-                  : { workspaceId: scope.workspaceId };
+                error.draftScope === 'workspace'
+                  ? { workspaceId: scope.workspaceId }
+                  : error.draftScope;
           } else if (citationRecheck) {
             status = 403;
             panelAccessLoss = 'workspace';

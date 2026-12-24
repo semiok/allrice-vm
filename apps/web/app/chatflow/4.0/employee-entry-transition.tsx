@@ -24,6 +24,7 @@ import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-war
 import {
   clearAccountDraftHandoff,
   clearLoginDraftHandoffs,
+  clearOrganizationDraftHandoffs,
 } from '../../../lib/d-entry/account-draft-handoff';
 import {
   authEpochRetiresDocument,
@@ -74,11 +75,13 @@ function finishEntryDraftDenial(
     () =>
       scope === 'account'
         ? clearLoginDraftHandoffs(sessionId)
-        : clearAccountDraftHandoff(
-            { ...scope, loginSessionId: sessionId },
-            undefined,
-            true,
-          ),
+        : 'organizationId' in scope
+          ? clearOrganizationDraftHandoffs(sessionId, scope.organizationId)
+          : clearAccountDraftHandoff(
+              { ...scope, loginSessionId: sessionId },
+              undefined,
+              true,
+            ),
     { keepEntry },
   );
 }
@@ -363,7 +366,10 @@ export function EmployeeAccountEntry({
           await finishAccountDraftCleanup(() =>
             clearLoginDraftHandoffs(deniedLogin),
           );
-      } else if ([403, 404, 409].includes(response.status) && deniedLogin) {
+      } else if (
+        [200, 403, 404, 409].includes(response.status) &&
+        deniedLogin
+      ) {
         session.current = deniedLogin;
         await finishEntryDraftDenial(
           deniedLogin,

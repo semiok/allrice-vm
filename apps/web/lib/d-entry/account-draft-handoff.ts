@@ -20,6 +20,7 @@ export const accountDraftStorageLayout = JSON.stringify([
   accountNativeDraftPrefix,
   accountIntentDatabase,
   accountIntentStore,
+  /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.source,
 ]);
 const scopeSchema = z.object({
   workspaceId: UuidSchema,
@@ -349,8 +350,7 @@ function updateDraftPointer(
     if (visible && visible.getItem(key) !== after) write(visible, after);
     return true;
   } catch {
-    // The caller still has to clear the corresponding IndexedDB range when
-    // no pointer could be read from this tab.
+    // Confirmed withdrawals also cover attachments without readable pointers.
     return backing.accessDenied();
   }
 }
@@ -509,7 +509,10 @@ export async function saveAccountDraftHandoffs(
                 : pointer,
             );
           for (const { pointer, payload } of admitted)
-            store.put(payload, draftAttachmentKey(pointer));
+            store.put(
+              { ...payload, organizationId: pointer.organizationId },
+              draftAttachmentKey(pointer),
+            );
           // A pointer write failure aborts the new payloads and the deletion
           // of superseded payloads together.
           const value = JSON.stringify([
@@ -623,8 +626,11 @@ export async function consumeAccountDraftHandoff(
               ),
             );
           }) && !backing.accessDenied();
+        const organization = z
+          .object({ organizationId: UuidSchema })
+          .safeParse(payload).data;
         store.put(
-          { ...payloadSchema.parse(payload), deferred: true },
+          { ...payloadSchema.parse(payload), ...organization, deferred: true },
           attachmentKey,
         );
       },
@@ -755,16 +761,61 @@ export type AccountDraftCleanupScope = {
   threadId?: string;
 };
 
+export async function clearOrganizationDraftHandoffs(
+  loginSessionId: string,
+  organizationId: string,
+  storage = captureAccountDraftStorage(),
+) {
+  const login = loginSessionId.toLowerCase();
+  const organization = organizationId.toLowerCase();
+  const matches = (
+    pointer: Pick<
+      AccountDraftHandoffPointer,
+      'loginSessionId' | 'organizationId'
+    >,
+  ) =>
+    pointer.loginSessionId.toLowerCase() === login &&
+    pointer.organizationId.toLowerCase() === organization;
+  const prefix = loginDraftPrefix(login);
+  const results = await Promise.all([
+    clearDraftContinuation(storage, matches),
+    purgeAccountDraftHandoffs((pointer) => !matches(pointer), storage),
+    clearNativeDrafts(login, storage, { organizationId: organization }),
+    updateDraftStore((store) => {
+      const keys = store.openCursor(
+        IDBKeyRange.bound(prefix, prefix + '\uffff'),
+      );
+      keys.onsuccess = () => {
+        const cursor = keys.result;
+        if (!cursor) return;
+        const owner = cursor.value?.organizationId;
+        if (typeof owner === 'string' && owner.toLowerCase() === organization)
+          cursor.delete();
+        cursor.continue();
+      };
+    }).then(
+      () => true,
+      () => false,
+    ),
+  ]);
+  return results.every(Boolean);
+}
+
 function clearNativeDrafts(
   loginSessionId: string,
   storage: AccountDraftStorage,
-  scope?: AccountDraftCleanupScope,
+  scope?: AccountDraftCleanupScope | { organizationId: string },
 ) {
   const prefix = accountNativeDraftPrefix + loginSessionId.toLowerCase() + '/';
   return removeNativeDrafts(storage, (key) => {
     if (!key.startsWith(prefix)) return false;
     if (!scope) return true;
     const path = key.slice(prefix.length).split('/');
+    if ('organizationId' in scope)
+      return (
+        path.length >= 6 &&
+        path[0]?.toLowerCase() === scope.organizationId.toLowerCase()
+      );
     if (path.length === 2 && path[1]?.startsWith('dsh.'))
       return (
         !scope.employeeInstanceId &&
@@ -861,7 +912,6 @@ export async function clearAccountDraftHandoff(
         pointer.threadId.toLowerCase() !== scope.threadId.toLowerCase()),
     storage,
   );
-  const pointersInaccessible = storage.accessDenied();
   const cleaned = await Promise.all([
     clearDraftContinuation(
       storage,
@@ -876,7 +926,7 @@ export async function clearAccountDraftHandoff(
     handoffs,
     scope.threadId ? true : purgeLegacyAccountDraftHandoff(matches, storage),
   ]);
-  if ((confirmedWithdrawal || pointersInaccessible) && scope.loginSessionId) {
+  if (confirmedWithdrawal && scope.loginSessionId) {
     const prefix = scopeDraftPrefix({
       ...scope,
       loginSessionId: scope.loginSessionId,

@@ -121,6 +121,30 @@ beforeEach(() => {
               });
               return read;
             },
+            openCursor(range: { lower: string; upper: string }) {
+              const read = {
+                result: undefined as
+                  | { value: unknown; continue(): void; delete(): void }
+                  | undefined,
+                onsuccess: undefined as (() => void) | undefined,
+              };
+              reads.push(() => {
+                for (const [key, value] of records) {
+                  if (key < range.lower || key > range.upper) continue;
+                  read.result = {
+                    value,
+                    continue() {},
+                    delete: () => {
+                      writes.push(() => records.delete(key));
+                    },
+                  };
+                  read.onsuccess?.();
+                }
+                read.result = undefined;
+                read.onsuccess?.();
+              });
+              return read;
+            },
             put(value: unknown, key: string) {
               if (
                 blockDeferredWrites &&
@@ -2370,10 +2394,13 @@ const draftCleanupScopes = [
   'account',
   'status-employee',
   'status-account',
+  'status-organization',
   'status-unscoped',
   'ws-employee',
   'ws-account',
   'ws-unscoped',
+  'ws-unscoped-employee',
+  'ws-unscoped-account',
 ] as const;
 
 it.each(draftCleanupScopes)(
@@ -2401,6 +2428,11 @@ it.each(draftCleanupScopes)(
       { ...first, threadId: crypto.randomUUID() },
       { ...f.next, employeeInstanceId: crypto.randomUUID() },
       { ...f.next, workspaceId: crypto.randomUUID() },
+      {
+        ...f.next,
+        workspaceId: crypto.randomUUID(),
+        organizationId: crypto.randomUUID(),
+      },
       { ...first, loginSessionId: crypto.randomUUID() },
     ].map((target) => ({
       loginSessionId: login,
@@ -2420,9 +2452,13 @@ it.each(draftCleanupScopes)(
     const orphan = `${marker}:${login}:${first.workspaceId}:${first.employeeInstanceId}:${first.threadId}:orphan`;
     const db = await openAccountIntentDatabase();
     const transaction = db.transaction(accountIntentStore, 'readwrite');
-    transaction
-      .objectStore(accountIntentStore)
-      .put(new File(['orphan'], 'orphan.txt'), orphan);
+    transaction.objectStore(accountIntentStore).put(
+      {
+        organizationId: first.organizationId,
+        files: [new File(['orphan'], 'orphan.txt')],
+      },
+      orphan,
+    );
     await new Promise<void>((resolve) => {
       transaction.oncomplete = () => resolve();
     });
@@ -2451,7 +2487,9 @@ it.each(draftCleanupScopes)(
         }
       : scope.endsWith('-account')
         ? 'account'
-        : undefined;
+        : scope === 'status-organization'
+          ? { organizationId: first.organizationId }
+          : undefined;
     let finishStatus: ((reply: Response) => void) | undefined;
     const statusDenial = () =>
       new Response(null, {
@@ -2478,7 +2516,7 @@ it.each(draftCleanupScopes)(
               headers: { [accountSelectionDeniedHeader]: 'workspace' },
             }),
           );
-        if (scope.startsWith('ws-'))
+        if (scope.startsWith('ws-') && !finishStatus)
           return new Promise<Response>((resolve) => {
             finishStatus = resolve;
           });
@@ -2499,7 +2537,7 @@ it.each(draftCleanupScopes)(
       else f.socket().close(1012);
       if (scope.startsWith('ws-')) {
         await vi.waitFor(() => expect(finishStatus).toBeTypeOf('function'));
-        if (scope === 'ws-unscoped') f.socket().close(4403);
+        if (scope.startsWith('ws-unscoped')) f.socket().close(4403);
         else revokeSocket();
         expect(f.workbench.signal.reason).toBe('denied');
         finishStatus?.(statusDenial());
@@ -2511,13 +2549,16 @@ it.each(draftCleanupScopes)(
         thread: 1,
         employee: 2,
         workspace: 3,
-        account: 4,
+        account: 5,
         'status-employee': 2,
-        'status-account': 4,
+        'status-account': 5,
+        'status-organization': 4,
         'status-unscoped': 0,
         'ws-employee': 2,
-        'ws-account': 4,
+        'ws-account': 5,
         'ws-unscoped': 0,
+        'ws-unscoped-employee': 2,
+        'ws-unscoped-account': 5,
       }[scope];
       const stored = await new Promise<unknown>((resolve) => {
         const request = db
@@ -2526,8 +2567,10 @@ it.each(draftCleanupScopes)(
           .get(orphan);
         request.onsuccess = () => resolve(request.result);
       });
-      expect(stored instanceof File).toBe(removed === 0);
-      expect(tab.has(viewKey)).toBe(removed < 3);
+      expect(stored !== undefined).toBe(removed === 0);
+      expect(tab.has(viewKey)).toBe(
+        removed < 3 || scope === 'status-organization',
+      );
       expect(readAccountDraftHandoffs(backing).map(({ id }) => id)).toEqual(
         pointers.slice(removed).map(({ id }) => id),
       );
@@ -2547,7 +2590,9 @@ it.each(draftCleanupScopes)(
         );
       }
       expect(f.workbench.withdrawnDraftScope?.workspaceId).toBe(
-        removed === 4 || removed === 0 ? undefined : first.workspaceId,
+        removed === 5 || removed === 0 || scope === 'status-organization'
+          ? undefined
+          : first.workspaceId,
       );
     } finally {
       f.cancel();
@@ -2741,55 +2786,64 @@ it('leaves no new attachment bytes if reading their backing pointer fails', asyn
   }
 });
 
-it('clears the rejected workspace attachments when the tab cannot read its pointers', async () => {
-  const f = fixture();
-  const tab = new Map<string, string>();
-  const session = {
-    getItem: (key: string) => tab.get(key) ?? null,
-    setItem: (key: string, value: string) => tab.set(key, value),
-    removeItem: (key: string) => tab.delete(key),
-  };
-  vi.stubGlobal('sessionStorage', session);
-  const loginSessionId = f.workbench.loginSessionId!;
-  const target = { ...f.first, loginSessionId, unpublished: true };
-  const pointers = [
-    target,
-    { ...target, employeeInstanceId: crypto.randomUUID() },
-    { ...target, workspaceId: crypto.randomUUID() },
-    { ...target, loginSessionId: crypto.randomUUID() },
-  ].map((pointer) => ({ ...pointer, id: crypto.randomUUID() }));
-  try {
-    await saveAccountDraftHandoffs(
-      pointers.map((pointer) => ({
-        pointer,
-        payload: { files: [new File(['附件'], 'scope.txt')] },
-      })),
-      () => true,
-    );
-    Object.defineProperty(globalThis, 'sessionStorage', {
-      configurable: true,
-      get() {
-        throw new DOMException('Storage is disabled', 'SecurityError');
-      },
-    });
-    await expect(
-      clearAccountDraftHandoff({
-        loginSessionId,
-        workspaceId: target.workspaceId,
-      }),
-    ).resolves.toBe(true);
+it.each([true, false])(
+  'requires confirmed withdrawal (%s) to clear workspace attachments without readable pointers',
+  async (confirmed) => {
+    const f = fixture();
+    const tab = new Map<string, string>();
+    const session = {
+      getItem: (key: string) => tab.get(key) ?? null,
+      setItem: (key: string, value: string) => tab.set(key, value),
+      removeItem: (key: string) => tab.delete(key),
+    };
     vi.stubGlobal('sessionStorage', session);
-    for (const [index, pointer] of pointers.entries()) {
-      const draft = await consumeAccountDraftHandoff(
-        pointer,
-        new AbortController().signal,
+    const loginSessionId = f.workbench.loginSessionId!;
+    const target = { ...f.first, loginSessionId, unpublished: true };
+    const pointers = [
+      target,
+      { ...target, employeeInstanceId: crypto.randomUUID() },
+      { ...target, workspaceId: crypto.randomUUID() },
+      { ...target, loginSessionId: crypto.randomUUID() },
+    ].map((pointer) => ({ ...pointer, id: crypto.randomUUID() }));
+    try {
+      await saveAccountDraftHandoffs(
+        pointers.map((pointer) => ({
+          pointer,
+          payload: { files: [new File(['附件'], 'scope.txt')] },
+        })),
+        () => true,
       );
-      expect(draft?.files.length).toBe(index < 2 ? undefined : 1);
+      Object.defineProperty(globalThis, 'sessionStorage', {
+        configurable: true,
+        get() {
+          throw new DOMException('Storage is disabled', 'SecurityError');
+        },
+      });
+      await expect(
+        clearAccountDraftHandoff(
+          {
+            loginSessionId,
+            workspaceId: target.workspaceId,
+          },
+          undefined,
+          confirmed,
+        ),
+      ).resolves.toBe(true);
+      vi.stubGlobal('sessionStorage', session);
+      for (const [index, pointer] of pointers.entries()) {
+        const draft = await consumeAccountDraftHandoff(
+          pointer,
+          new AbortController().signal,
+        );
+        expect(draft?.files.length).toBe(
+          confirmed && index < 2 ? undefined : 1,
+        );
+      }
+    } finally {
+      f.cancel();
     }
-  } finally {
-    f.cancel();
-  }
-});
+  },
+);
 
 it('renews an authenticated carrier with its own directory revision and preserves the exact root', async () => {
   const f = fixture();

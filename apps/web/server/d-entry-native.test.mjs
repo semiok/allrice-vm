@@ -1641,6 +1641,47 @@ it('relays a scoped Worker withdrawal ahead of queued publication and closes the
   }
 });
 
+it('delivers a scoped Worker terminal received during the upgrade before closing the browser', async () => {
+  let terminal;
+  const f = await fixture((url, options) => {
+    const socket = new WebSocket(url, options);
+    socket.once('open', () =>
+      socket.emit('message', Buffer.from(terminal), false),
+    );
+    return socket;
+  });
+  const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(worker, 'listening');
+  cleanups.push(async () => {
+    for (const socket of worker.clients) socket.terminate();
+    await new Promise((resolve) => worker.close(resolve));
+  });
+  vi.stubEnv(
+    'ALLRICE_WORKER_INTERNAL_URL',
+    'http://127.0.0.1:' + worker.address().port,
+  );
+  const { workspaceId, organizationId, employeeInstanceId } = f.worker.identity;
+  terminal =
+    accountFramePrefix +
+    JSON.stringify({
+      type: 'revoked',
+      draftScope: { workspaceId, employeeInstanceId },
+    });
+  f.probe.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  const browser = connectAccountBrowser(
+    f,
+    new URLSearchParams({
+      workspaceId,
+      organizationId,
+      accountId: randomUUID(),
+    }),
+  );
+  const frames = [];
+  browser.on('message', (frame) => frames.push(frame.toString()));
+  expect((await once(browser, 'close'))[0]).toBe(4403);
+  expect(frames).toEqual([terminal]);
+});
+
 it('publishes an account-only terminal after a model disclosure source is denied', async () => {
   const f = await openAccountMuxFixture();
   const streamId = 'disclosure';

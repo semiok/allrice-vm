@@ -572,11 +572,13 @@ function draftDenialHeaders(scope: AccountEntryDraftScope) {
     [accountSelectionDeniedHeader]:
       scope === 'account'
         ? scope
-        : scope.threadId
-          ? 'thread'
-          : scope.employeeInstanceId
-            ? 'employee'
-            : 'workspace',
+        : 'organizationId' in scope
+          ? 'organization'
+          : scope.threadId
+            ? 'thread'
+            : scope.employeeInstanceId
+              ? 'employee'
+              : 'workspace',
   };
 }
 
@@ -585,7 +587,13 @@ async function accountWorkspaceDenial(context: RequestContext) {
     organizationId: context.organizationId,
     personId: context.actor.id,
   });
-  if (!release.released) return 'account' as const;
+  if (!release.released)
+    return context.memberships.some(
+      (member) =>
+        member.active && member.organizationId !== context.organizationId,
+    )
+      ? { organizationId: context.organizationId }
+      : ('account' as const);
   if (context.workspaceId && !(await readContentPrincipal(context))?.writable)
     return { workspaceId: context.workspaceId };
 }
@@ -769,12 +777,23 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
     data: AccountEntryView,
     workspace: string,
     sources: DEntryAccountPublicationSource[] = [],
+    denied?: AccountEntryDraftScope,
   ) {
     signal.throwIfAborted();
     // Protected entry props are published through the same final ServerResponse
     // gate as the workbench document. RSC never carries these values.
     bindUnownedBrowserScope(request, input, workspace, sources);
-    return reply(Response.json(data));
+    return reply(
+      Response.json(
+        data,
+        denied && {
+          headers: {
+            [accountEntrySessionHeader]: sessionId,
+            ...draftDenialHeaders(denied),
+          },
+        },
+      ),
+    );
   }
 
   if (workspaceId && context.workspaceId && context.workspaceId !== workspaceId)
@@ -912,6 +931,7 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
       },
       startup.workspaceId,
       [accountStartupTarget(startup)],
+      replace ? await entryDenial() : undefined,
     );
   } catch (error) {
     if (signal.aborted) return reply(new Response(null, { status: 499 }));

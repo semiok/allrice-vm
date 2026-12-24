@@ -567,9 +567,14 @@ async function resolveSessionContext(
       : [];
     throw new IdentityError(
       'tenant_context_invalid',
-      !memberships.length || previous
+      !memberships.length
         ? { loginSessionId: session.id, scope: 'account' }
-        : undefined,
+        : previous && selectedOrganization
+          ? {
+              loginSessionId: session.id,
+              scope: { organizationId: selectedOrganization },
+            }
+          : undefined,
     );
   }
   let selectedWorkspace: string | null = null;

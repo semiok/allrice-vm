@@ -62,6 +62,11 @@ export function LoginForm(props: {
     setError('');
     const data = new FormData(event.currentTarget);
     try {
+      const retry = formRef.current?.__allriceLoginFallback?.retry();
+      if (retry) {
+        await retry;
+        return;
+      }
       const account = String(data.get('username') ?? '').trim();
       const response = await fetch('/api/v1/auth/login', {
         method: 'POST',

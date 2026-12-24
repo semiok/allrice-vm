@@ -135,6 +135,7 @@ export const accountEntrySessionHeader = 'x-allrice-entry-session-id';
 export const accountEntryDraftScopeHeader = 'x-allrice-entry-draft-scope';
 export const accountEntryDraftScopeSchema = z.union([
   z.literal('account'),
+  z.strictObject({ organizationId: UuidSchema }),
   z
     .strictObject({
       workspaceId: UuidSchema,

@@ -443,7 +443,8 @@ function tenantDraftDenial(error: unknown) {
 
 function tenantDenialKind(error: IdentityError) {
   const scope = tenantDraftDenial(error);
-  return scope === 'account' ? scope : scope && ('workspace' as const);
+  if (!scope || scope === 'account' || 'organizationId' in scope) return scope;
+  return 'workspace' as const;
 }
 export function accountNeedsPreparation(error: unknown) {
   return (
@@ -2602,7 +2603,16 @@ export function createDEntryAccountWorkbenchHandlers(
           failure instanceof DEntryAccountBrowserRevoked &&
           failure.draftScope
         )
-          response.setHeader(accountSelectionDeniedHeader, failure.draftScope);
+          if (typeof failure.draftScope === 'string')
+            response.setHeader(
+              accountSelectionDeniedHeader,
+              failure.draftScope,
+            );
+          else
+            response.setHeader(
+              accountEntryDraftScopeHeader,
+              JSON.stringify(failure.draftScope),
+            );
       }
       if (attachmentRequestId) {
         if (!request.complete && !response.headersSent)
@@ -2648,16 +2658,15 @@ export function createDEntryAccountWorkbenchHandlers(
     const revokedStatus = revoked?.aborted
       ? muxFailureStatus(revoked.reason)
       : undefined;
-    if (status === 404 || revokedStatus === 404) {
+    if (status === 401 || revokedStatus === 401) peer.close(4401);
+    else if (status === 404 || revokedStatus === 404) {
       function scopeOf(cause: unknown) {
         if (cause instanceof DEntryAccountDirectoryDenied)
           return cause.draftScope;
         if (cause instanceof DEntryAccountBrowserRevoked && cause.draftScope)
-          return cause.draftScope === 'account'
-            ? ('account' as const)
-            : workspaceId
-              ? { workspaceId }
-              : undefined;
+          return cause.draftScope === 'workspace'
+            ? workspaceId && { workspaceId }
+            : cause.draftScope;
         return tenantDraftDenial(cause);
       }
       const draftScope = scopeOf(revoked?.reason) ?? scopeOf(failure);
@@ -2665,8 +2674,7 @@ export function createDEntryAccountWorkbenchHandlers(
         accountFramePrefix + JSON.stringify({ type: 'revoked', draftScope }),
       );
       peer.close(4403);
-    } else if (status === 401 || revokedStatus === 401) peer.close(4401);
-    else if (
+    } else if (
       revoked?.aborted &&
       revoked.reason instanceof DEntryNativeHostReplaced
     ) {
@@ -2949,14 +2957,28 @@ export function createDEntryAccountWorkbenchHandlers(
             )
               void repairDirectory().catch(directoryFailure);
           })
-          .catch((error: unknown) => {
+          .catch(async (error: unknown) => {
             if (checking.aborted) return;
             const { status } = dEntryHttpProblem(error);
             // An uncertain read cannot renew presence. Leave recovery of the
             // native connection to its existing owner.
             if (status === 401 || status === 404) {
-              closeMux('browser-presence', status, admitted.revoked);
-              stop.abort(error);
+              const failure =
+                status === 404 &&
+                !(error instanceof DEntryAccountBrowserRevoked) &&
+                !(error instanceof DEntryAccountDirectoryDenied)
+                  ? await admission!
+                      .explainAuthorityDenial(checking)
+                      .catch((cause: unknown) => cause)
+                  : error;
+              const confirmed = muxFailureStatus(failure);
+              closeMux(
+                'browser-presence',
+                confirmed === 401 ? confirmed : status,
+                admitted.revoked,
+                failure,
+              );
+              stop.abort(failure);
             }
           })
           .finally(() => {
