@@ -143,9 +143,9 @@ export function scanMcpHistory(events: readonly SessionEvent[], z: typeof Zod) {
     } else if (event.type === 'user/message') {
       messageId = event.data.id;
       if (event.data.source.kind === 'compact-checkpoint')
-        pin = merge(inherited, byAnchor.get(compaction) ?? previousMcp);
+        pin = byAnchor.get(compaction) ?? merge(inherited, previousMcp);
     } else if (event.type === 'compaction/summary') {
-      pin = merge(inherited, byAnchor.get(compaction) ?? previousMcp);
+      pin = byAnchor.get(compaction) ?? merge(inherited, previousMcp);
     }
     if (pin === 'unconfirmed' || pin.length) {
       bySequence.set(event.seq, pin);
@@ -157,10 +157,15 @@ export function scanMcpHistory(events: readonly SessionEvent[], z: typeof Zod) {
 
   return {
     relevant,
-    project(request: GenerateOptions, allowed: ReadonlySet<string>) {
+    sourcesForAssistant(messageId: string) {
+      return messages.get(messageId) ?? noPins;
+    },
+    project(
+      request: GenerateOptions,
+      allowed: (pin: AccountMcpPin) => boolean,
+    ) {
       const current = (pins: PinSet) =>
-        pins !== 'unconfirmed' &&
-        pins.every((pin) => allowed.has(accountMcpPinKey(pin)));
+        pins !== 'unconfirmed' && pins.every(allowed);
       const removed = new Set<string>();
       const dropCalls = new Set<string>();
       const announced = new Set<string>();

@@ -32,9 +32,9 @@ const fields = z.record(nonempty(128), z.json()).refine((value) => {
   const count = Object.keys(value).length;
   return count > 0 && count <= 40 && JSON.stringify(value).length <= 24_000;
 });
-const filename = nonempty(120).regex(
-  /^[\p{L}\p{N}][\p{L}\p{N} _.-]*\.(pdf|docx?|xlsx?|pptx?)$/iu,
-);
+const filename = nonempty(120)
+  .regex(/^[\p{L}\p{N}][\p{L}\p{N} _.-]*\.(pdf|docx?|xlsx?|pptx?)$/iu)
+  .refine((name) => Buffer.byteLength(name) <= 218);
 
 function feishu<Schema extends z.ZodType>(
   name: string,

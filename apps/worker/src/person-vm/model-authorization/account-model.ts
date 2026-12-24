@@ -1,3 +1,9 @@
+import {
+  lockMcpRuntimeConnections,
+  mcpDisclosureKey,
+  mcpServiceScope,
+  readMcpRuntimeDisclosure,
+} from '@allrice/database/mcp-services';
 import { deliverAccountModel } from './account-model-delivery.js';
 import { assertTeamModelGrant } from './account-model-team.js';
 import {
@@ -1157,6 +1163,7 @@ export function createProductionAccountModel(
       teamReturnTask !== null ||
       protectTeamHistory ||
       protectMaterialHistory ||
+      Boolean(wanted.mcpHistory?.length) ||
       capability !== undefined ||
       forwardedFiles ||
       Boolean(wanted.returnFileProofIds?.length);
@@ -1201,6 +1208,20 @@ export function createProductionAccountModel(
             tx !== undefined,
           );
         await assertTeamGrant(active, sql, tx);
+        if (wanted.mcpHistory?.length) {
+          const pins = wanted.mcpHistory;
+          const scope = mcpServiceScope(context);
+          if (tx)
+            await lockMcpRuntimeConnections(
+              tx,
+              scope,
+              [...new Set(pins.map((pin) => pin.employeeInstanceId))],
+              [...new Set(pins.map((pin) => pin.appKey))],
+            );
+          const allowed = await readMcpRuntimeDisclosure(sql, scope, pins);
+          if (!pins.every((pin) => allowed.has(mcpDisclosureKey(pin))))
+            return denied();
+        }
       };
       if (tx) await readGrants(tx, signal);
       else if (capability?.locksOnRead)
@@ -1209,7 +1230,8 @@ export function createProductionAccountModel(
         capability ||
         sources?.length ||
         wanted.subagentGrantEpoch ||
-        wanted.teamGrantEpoch
+        wanted.teamGrantEpoch ||
+        wanted.mcpHistory?.length
       )
         await withDatabaseShortRead(signal, readGrants, getDatabase());
       const assertHistoryCurrent =
@@ -1307,6 +1329,7 @@ export function createProductionAccountModel(
         capability ||
         materialHistory?.length ||
         currentMaterial?.length ||
+        wanted.mcpHistory?.length ||
         wanted.returnFileProofIds?.length,
       );
       const allowSucceeded = allowSucceededTerminal && kind === 'session-title';
@@ -1846,6 +1869,7 @@ export function createProductionAccountModel(
       !wanted.teamGrantEpoch &&
       !wanted.teamHistorySubjects &&
       !wanted.teamHistoryReturns &&
+      !wanted.mcpHistory?.length &&
       !capability;
     const admitted = new WeakSet<NativeModelBusinessAdmission>();
     const sessionGate = createDEntryEmployeeSessionGate(proofSessions);
@@ -2086,6 +2110,7 @@ export function createProductionAccountModel(
       requiresCompleteModelRequest: Boolean(
         draftSkills ||
         protectMaterialHistory ||
+        wanted.mcpHistory?.length ||
         capability?.requiresCompleteModelRequest ||
         forwardedFiles ||
         wanted.returnFileProofIds?.length,
@@ -2132,7 +2157,8 @@ export function createProductionAccountModel(
         materialHistory ||
         wanted.subagentGrantEpoch ||
         wanted.skillHistoryFence ||
-        wanted.returnFileProofIds?.length
+        wanted.returnFileProofIds?.length ||
+        wanted.mcpHistory?.length
           ? async (...args: Parameters<typeof lockPluginModelDispatch>) => {
               if (teamMemberTask) await lockTaskAdmission(args[0], args[1]);
               return lockPluginModelDispatch(...args);
@@ -2152,7 +2178,8 @@ export function createProductionAccountModel(
         (capability ||
           protectMaterialHistory ||
           wanted.skillHistoryFence ||
-          wanted.returnFileProofIds?.length) &&
+          wanted.returnFileProofIds?.length ||
+          wanted.mcpHistory?.length) &&
         !teamReturnTask
           ? withProtectedDelivery
           : undefined,

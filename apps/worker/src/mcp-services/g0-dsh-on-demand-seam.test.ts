@@ -18,10 +18,10 @@ import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import ToolRuntime, { projectToolSchema } from '@deepseek-ai/dsh-tools';
 import { expect, it } from 'vitest';
 import {
-  accountMcpCallHeader,
+  accountMcpCallKey,
   accountMcpScopeHeader,
-  installAccountMcpTransport,
-} from '../native-web/account-capabilities/mcp/call-transport.js';
+} from '../native-web/account-capabilities/mcp/wire.js';
+import { installAccountMcpTransport } from '../native-web/account-capabilities/mcp/call-transport.js';
 import { deferred } from '../d-entry/native-entry.fixture.js';
 import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 
@@ -111,7 +111,7 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
           break;
         case 'tools/call': {
           calls.push({ employee, id, params });
-          const proof = request.headers[accountMcpCallHeader];
+          const proof = params?._meta?.[accountMcpCallKey]?.callId;
           proofHeaders.push({
             employee,
             proof: typeof proof === 'string' ? proof : undefined,
@@ -292,8 +292,27 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
           {
             scope: a.agent.id,
             tool: 'search_messages',
-            proof: exec.callId,
+            proof: {
+              callId: exec.callId,
+              name: exec.name,
+              nativeSessionId: a.agent.id,
+              nativeAttemptId: 'fixture-attempt',
+              taskId: 'fixture-task',
+              claimId: 'fixture-claim',
+              assistantId: 'fixture-assistant',
+              assistantSequence: 2,
+              sequence: 3,
+              stepSequence: 1,
+              modelExecutionId: 'fixture-execution',
+              modelAttemptId: 'fixture-model-attempt',
+              modelCursor: 1,
+              turn: 1,
+              depth: 0,
+              sources: [],
+            },
             signal: exec.signal,
+            onSend() {},
+            receive: async (response) => response,
           },
           next,
         );
@@ -319,7 +338,10 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
         {
           employee: owner.agent.id,
           id: expect.any(Number),
-          params: { name: 'search_messages', arguments: args },
+          params: expect.objectContaining({
+            name: 'search_messages',
+            arguments: args,
+          }),
         },
       ]);
     }
@@ -345,11 +367,13 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
         method: 'POST',
         headers: {
           [accountMcpScopeHeader]: a.agent.id,
-          [accountMcpCallHeader]: 'forged',
         },
         body: JSON.stringify({
           method: 'tools/call',
-          params: { name: 'search_messages' },
+          params: {
+            name: 'search_messages',
+            _meta: { [accountMcpCallKey]: 'forged' },
+          },
         }),
       }),
     ).rejects.toThrow('MCP_CALL_UNAVAILABLE');

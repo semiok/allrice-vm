@@ -57,9 +57,11 @@ export {
   type McpServiceReadTransaction,
 } from './http-publication.ts';
 export {
+  acknowledgeDeliveredMcpOperation,
   acknowledgeMcpRuntimeReceipt,
   claimMcpRuntimeOperation,
   lockMcpRuntimeConnections,
+  pinMcpGoalModelAttempt,
   readMcpRuntimeConnections,
   readMcpRuntimeDisclosure,
   readMcpRuntimeReceipt,

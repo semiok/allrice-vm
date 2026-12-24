@@ -345,8 +345,9 @@ export async function publishMcpOAuthConnection(
     | {
         sealCredentials: (credentialRevision: number) => Envelope;
         accountId?: never;
+        feishuToolGrants?: string[];
       }
-    | { accountId: string; sealCredentials?: never }
+    | { accountId: string; sealCredentials?: never; feishuToolGrants?: never }
   ),
   sql = mcpDatabase(),
   portalPublishBefore = Infinity,
@@ -390,6 +391,7 @@ export async function publishMcpOAuthConnection(
       composio_connected_account_id=${publish.accountId ?? null},
       oauth_app_id=${binding.appId}, oauth_app_revision=${binding.revision},
       encrypted_credentials=${envelope ? tx.json(envelope) : null},
+      feishu_tool_grants=${publish.feishuToolGrants ?? []}::text[],
       refresh_lease_id=null, refresh_lease_until=null, refresh_unconfirmed=false,
       updated_at=clock_timestamp()
       where ${appFilter(tx, scope)} and exists (

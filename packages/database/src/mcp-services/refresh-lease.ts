@@ -85,7 +85,7 @@ export async function expireMcpFeishuCredentials(
 export async function settleMcpFeishuRefresh(
   context: RequestContext,
   lease: McpFeishuRefreshLease,
-  credentials: Envelope | null,
+  credentials: { envelope: Envelope; tools: string[] } | null,
   sql = mcpDatabase(),
 ) {
   return withMcpServiceWrite(
@@ -95,7 +95,8 @@ export async function settleMcpFeishuRefresh(
       const scope = { ...subject, appKey: 'feishu' as const };
       await lockFeishuApp(tx, scope.organizationId, lease.binding);
       const outcome = credentials
-        ? tx`encrypted_credentials=${tx.json(credentials)}, credential_revision=credential_revision+1,
+        ? tx`encrypted_credentials=${tx.json(credentials.envelope)}, credential_revision=credential_revision+1,
+        feishu_tool_grants=${credentials.tools}::text[],
         refresh_unconfirmed=false`
         : tx`status='expired', refresh_unconfirmed=true`;
       const updated = await tx`update allrice_user_mcp_connections set

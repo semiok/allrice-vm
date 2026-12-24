@@ -1,3 +1,5 @@
+import { feishuTools } from './feishu-tools.js';
+
 // The Worker calls a fixed action list within these provider grants. They
 // are requested when a person connects or reconnects their own Feishu account.
 export const feishuRuntimeScopes = [
@@ -51,4 +53,10 @@ export function feishuAllowsTool(name: string, scope: string) {
     default:
       return false;
   }
+}
+
+export function feishuToolGrants(scope: string) {
+  return feishuTools
+    .filter(({ name }) => feishuAllowsTool(name, scope))
+    .map(({ name }) => name);
 }

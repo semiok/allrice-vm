@@ -33,7 +33,9 @@ function action<Schema extends z.ZodType>(
 
 const repository = {
   owner: identifier,
-  repo: identifier,
+  repo: nonempty(100)
+    .regex(/^[A-Za-z0-9_.-]+$/u)
+    .refine((name) => name !== '.' && name !== '..'),
 };
 const page = z.int().positive().max(100);
 const email = z.email().max(254);

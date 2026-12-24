@@ -957,6 +957,11 @@ function historyIndex(
           if (kind === 'assistant' && step?.seq === anchor) {
             attemptProof = appendEvidence(attemptProof, evidence);
             rememberStepProof();
+            if (activeOpening)
+              byAttempt.set(activeOpening, {
+                evidence: currentAttemptProof() ?? emptyEvidence,
+                liveLoginIds: attemptLogins,
+              });
           } else if (kind === 'compaction' && compaction === anchor) {
             compactionProof = appendEvidence(compactionProof, evidence);
           }
@@ -1869,6 +1874,7 @@ export function installModelDisclosureHistory(
           selection.teamHistorySubjects,
           selection.teamHistoryReturns,
           selection.returnFileProofIds,
+          selection.mcpHistory,
           materialHistory,
         ].some((ids) => Array.isArray(ids) && ids.length > 0) ||
         Boolean(brandMedia || liveLoginIds?.length) ||
@@ -1904,6 +1910,7 @@ export function installModelDisclosureHistory(
         teamHistorySubjects,
         teamHistoryReturns,
         returnFileProofIds,
+        mcpHistory,
       } = selection;
       const proof = recordedProof.shape.proof.parse({
         ...(brandMedia && { brandMedia }),
@@ -1911,6 +1918,7 @@ export function installModelDisclosureHistory(
         ...(teamHistorySubjects !== undefined && { teamHistorySubjects }),
         ...(teamHistoryReturns !== undefined && { teamHistoryReturns }),
         ...(returnFileProofIds !== undefined && { returnFileProofIds }),
+        ...(Array.isArray(mcpHistory) && mcpHistory.length && { mcpHistory }),
         ...(Array.isArray(materialHistory) &&
           materialHistory.length && { materialHistory }),
       });

@@ -6,6 +6,7 @@ import type { McpServiceAppKey } from '@allrice/contracts/mcp-services';
 import {
   assertDEntryAccountHostReader,
   assertDEntryAccountHostWriter,
+  assertDEntryA2WriteOpen,
   type getDatabase,
   readContentPrincipal,
   readDEntryEmployeeSessionRoot,
@@ -14,6 +15,9 @@ import {
 import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
 import {
   lockMcpRuntimeConnections,
+  mcpDisclosureKey,
+  pinMcpGoalModelAttempt,
+  readMcpRuntimeDisclosure,
   McpServiceError,
   mcpServiceScope,
   readMcpRuntimeConnections,
@@ -41,6 +45,8 @@ type Task = {
   claim_id: string;
   login_session_id: string;
   source: 'prompt' | 'delegation' | 'goal';
+  goal: unknown;
+  native_attempt_id: string | null;
   native_message_id: string | null;
   native_cursor: number | string | null;
 };
@@ -146,7 +152,6 @@ export function createMcpRuntimeAdmission(
     request: AccountHostReverseCall,
     binding: Binding,
     proof?: AccountMcpCall,
-    fence = false,
   ): Promise<Task | undefined> {
     const { host } = request.entry;
     const root =
@@ -155,7 +160,8 @@ export function createMcpRuntimeAdmission(
         : (await readDEntryEmployeeSessionRoot(tx, binding))?.binding;
     if (!root) return;
     const [current] = await tx<Task[]>`
-      select q.id, q.claim_id, q.login_session_id, q.source, q.native_message_id, q.native_cursor
+      select q.id, q.claim_id, q.login_session_id, q.source, q.native_attempt_id,
+        q.native_message_id, q.native_cursor, q.input->'goal' as goal
       from allrice_d_entry_task_queue q
       where q.person_id=${root.personId} and q.organization_id=${root.organizationId}
         and q.workspace_id=${root.workspaceId} and q.employee_instance_id=${root.employeeInstanceId}
@@ -171,7 +177,14 @@ export function createMcpRuntimeAdmission(
     if (proof) {
       if (
         proof.nativeSessionId !== binding.nativeSessionId ||
+        !current.native_attempt_id ||
+        proof.nativeAttemptId !== current.native_attempt_id ||
+        current.native_attempt_id !== current.claim_id ||
+        (proof.parentNativeSessionId ?? null) !==
+          binding.parentNativeSessionId ||
         proof.depth !== (binding.parentNativeSessionId === null ? 0 : 1) ||
+        proof.stepSequence > proof.modelCursor ||
+        proof.modelCursor >= proof.assistantSequence ||
         proof.assistantSequence >= proof.sequence ||
         !current.native_message_id ||
         current.native_cursor === null ||
@@ -179,40 +192,78 @@ export function createMcpRuntimeAdmission(
           proof.assistantSequence <= Number(current.native_cursor))
       )
         return;
-      if (!fence) return current;
-      if (current.source === 'goal') {
-        const [fence] = await tx<{ execution_id: string }[]>`
-          select f.execution_id from allrice_d_entry_account_execution_fences f
-          join allrice_d_entry_task_queue q on q.id=f.execution_id
-            and q.claim_generation=f.generation and q.claim_id=${proof.claimId} and q.state='running'
-          where f.organization_id=${root.organizationId} and f.person_id=${root.personId}
-            and f.execution_id=${current.id} and f.generation=${host.generation}
-            and f.vm_id=${host.vmId} and f.native_session_id=${root.nativeSessionId}
-            and f.stage in ('accepted','streaming') and f.superseded_by is null for share of q,f`;
-        if (!fence) return;
-      } else {
-        const accepted = await readLockedDEntryTaskModelAdmission(
-          tx,
-          host,
-          root,
-          current.source,
-          current.native_message_id,
-          Number(current.native_cursor),
-        );
-        if (
-          !accepted ||
-          accepted.id !== current.id ||
-          accepted.claim_id !== current.claim_id
-        )
-          return;
-      }
-      if (
-        binding.parentNativeSessionId !== null &&
-        !(await readSubagentPluginGrant(tx, root, 'bounded'))
-      )
-        return;
     }
-    return current;
+    return { ...current, root };
+  }
+
+  async function pinAttempt(
+    tx: Tx,
+    request: AccountHostReverseCall,
+    current: Task & { root: Binding },
+    binding: Binding,
+    proof: AccountMcpCall,
+  ) {
+    const { host } = request.entry;
+    const { root } = current;
+    let exactRun: string | undefined;
+    if (current.source === 'goal') {
+      if (binding.parentNativeSessionId !== null) return false;
+      const goal = await pinMcpGoalModelAttempt(
+        tx,
+        host,
+        root,
+        current.goal,
+        proof,
+      );
+      if (goal?.taskId !== current.id) return false;
+      exactRun = goal.runId;
+    } else {
+      const accepted = await readLockedDEntryTaskModelAdmission(
+        tx,
+        host,
+        root,
+        current.source,
+        current.native_message_id!,
+        Number(current.native_cursor),
+      );
+      if (
+        accepted?.id !== current.id ||
+        accepted.claim_id !== current.claim_id ||
+        accepted.native_attempt_id !== proof.nativeAttemptId
+      )
+        return false;
+      if (binding.parentNativeSessionId === null) exactRun = current.id;
+    }
+    // A5 commits an exact model-attempt event before issuing the native
+    // reference. Pin the event by primary key, including the actual member
+    // or child session. The private guest binds it to the native call ID.
+    const [model] = await tx<{ run_id: string }[]>`
+      select e.run_id from allrice_run_events e join allrice_runs r on r.id=e.run_id
+      where e.id=${proof.modelExecutionId}
+        and e.organization_id=${binding.organizationId} and e.workspace_id=${binding.workspaceId}
+        and e.event_type='step.started' and r.state='running' and r.owner_id=${binding.personId}
+        and r.execution_spec->>'rootSessionId'=${root.nativeSessionId}
+        and r.execution_spec->>'employeeInstanceId'=${binding.employeeInstanceId}
+        and r.execution_spec->>'vmId'=${host.vmId}
+        and e.payload @> ${tx.json({
+          source: 'dsh-native-attempt',
+          kind: 'assistant',
+          sessionId: binding.nativeSessionId,
+          parentSessionId: binding.parentNativeSessionId,
+          vmInstanceId: host.instanceId,
+          nativeInstanceId: request.job.jobId,
+          leaseEpoch: host.leaseEpoch,
+          turn: proof.turn,
+          cursor: proof.modelCursor,
+          attemptId: proof.modelAttemptId,
+        })}`;
+    if (!model || (exactRun && model.run_id !== exactRun)) return false;
+    if (binding.parentNativeSessionId === null) return true;
+    return (
+      Boolean(proof.subagentEpoch) &&
+      proof.subagentEpoch ===
+        (await readSubagentPluginGrant(tx, root, 'bounded'))
+    );
   }
 
   function contextFor(
@@ -251,7 +302,11 @@ export function createMcpRuntimeAdmission(
         const services = await available(tx, scope, apps);
         signal.throwIfAborted();
         return {
-          task: { taskId: current.id, claimId: current.claim_id },
+          task: {
+            taskId: current.id,
+            claimId: current.claim_id,
+            nativeAttemptId: current.native_attempt_id,
+          },
           services: services.map((service) => ({
             ...service.pin,
             ...('tools' in service && { tools: service.tools }),
@@ -297,7 +352,14 @@ export function createMcpRuntimeAdmission(
             signal,
           );
         const current = await task(tx, request, binding, proof);
-        if (!current) throw denied();
+        if (
+          !current ||
+          proof.sources.some(
+            (source) =>
+              source.employeeInstanceId !== binding.employeeInstanceId,
+          )
+        )
+          throw denied();
         const context = contextFor(
           request.context,
           binding,
@@ -310,14 +372,38 @@ export function createMcpRuntimeAdmission(
         if (input.lock) {
           const person = await readContentPrincipal(context, tx, true);
           if (!person || (input.write && !person.writable)) throw denied();
-          if (!(await task(tx, request, binding, proof, true))) throw denied();
+          if (!(await pinAttempt(tx, request, current, binding, proof)))
+            throw denied();
+          await assertDEntryA2WriteOpen(tx, binding, {
+            pinRoot: true,
+            publication: input.write ? 'dispatch' : true,
+            signal,
+          });
           await lockMcpRuntimeConnections(
             tx,
             scope,
             [binding.employeeInstanceId],
-            [pin.appKey],
+            [
+              ...new Set([
+                pin.appKey,
+                ...proof.sources.map((source) => source.appKey),
+              ]),
+            ],
             input.write,
           );
+          if (proof.sources.length) {
+            const allowed = await readMcpRuntimeDisclosure(
+              tx,
+              scope,
+              proof.sources,
+            );
+            if (
+              !proof.sources.every((source) =>
+                allowed.has(mcpDisclosureKey(source)),
+              )
+            )
+              throw denied();
+          }
         }
         const [authority] = await available(tx, scope, [pin.appKey]);
         if (!authority || authority.pin.generation !== pin.generation)

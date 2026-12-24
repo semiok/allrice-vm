@@ -3237,7 +3237,17 @@ export function createProductionNativeModelExecution(
                       'content-type': 'application/json',
                       'cache-control': 'no-store',
                     });
-                    response.end(JSON.stringify({ reference }));
+                    response.end(
+                      JSON.stringify({
+                        reference,
+                        ...(kind === 'assistant' &&
+                          wanted.mcpTools &&
+                          accountAdmission && {
+                            mcpModelExecution:
+                              accountAdmission.execution.executionId,
+                          }),
+                      }),
+                    );
                   } catch (error) {
                     logModelReferenceFailure(dispatchStage, error, current);
                     issuanceStop.abort(error);

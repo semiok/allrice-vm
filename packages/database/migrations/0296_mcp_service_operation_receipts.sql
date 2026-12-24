@@ -1,3 +1,8 @@
+-- A non-secret projection lets model and Web publishers recheck provider
+-- scope after a token rotation without opening the credential envelope.
+alter table allrice_user_mcp_connections
+  add column feishu_tool_grants text[] not null default '{}';
+
 -- The native call owns the only admission to an irreversible provider write.
 -- Store unknown before dispatch so process death cannot authorize a replay.
 create table allrice_user_mcp_operation_receipts (
@@ -16,12 +21,14 @@ create table allrice_user_mcp_operation_receipts (
   provider_reference text check (length(provider_reference) between 1 and 256),
   created_at timestamptz not null default clock_timestamp(),
   settled_at timestamptz,
+  acknowledged_at timestamptz,
   foreign key (organization_id, workspace_id, person_id, app_key)
     references allrice_user_mcp_connections(organization_id, workspace_id, person_id, app_key)
     on delete cascade,
-  check ((outcome = 'unknown') = (settled_at is null))
+  check ((outcome = 'unknown') = (settled_at is null)),
+  check (acknowledged_at is null or outcome <> 'unknown')
 );
 
 create unique index allrice_user_mcp_receipts_unresolved
   on allrice_user_mcp_operation_receipts(organization_id, workspace_id, person_id, app_key)
-  where outcome = 'unknown';
+  where acknowledged_at is null;

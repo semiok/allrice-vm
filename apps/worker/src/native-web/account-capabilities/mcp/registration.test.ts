@@ -14,10 +14,11 @@ import { createRequire } from 'node:module';
 import { z } from 'zod';
 import { expect, it } from 'vitest';
 import { loadFixtureToolRuntime } from '../../../../test/native-tool-call.fixture.js';
+import { deferred } from '../../../d-entry/native-entry.fixture.js';
 import { accountCapabilities } from '../capability-policy.js';
 import { registerAccountMcp } from './registration.js';
 import {
-  accountMcpCallHeader,
+  accountMcpCallKey,
   accountMcpDispatchRecord,
   accountMcpResultKey,
   accountMcpScopeHeader,
@@ -31,7 +32,11 @@ it('mounts the production native registration and carries committed parallel cal
   const native = createRequire(import.meta.url);
   const ctx = new Context();
   const active = new AbortController();
-  const task = { taskId: randomUUID(), claimId: randomUUID() };
+  const task = {
+    taskId: randomUUID(),
+    claimId: randomUUID(),
+    nativeAttemptId: randomUUID(),
+  };
   const pin = {
     employeeInstanceId: randomUUID(),
     appKey: 'gmail' as const,
@@ -41,6 +46,10 @@ it('mounts the production native registration and carries committed parallel cal
   const loader = 'mcp__gmail__load_tools';
   const seen: { name: string; callId: string; sequence: number }[] = [];
   let permitted = true;
+  let mcpPresent = false;
+  let catalogueReads = 0;
+  const firstArrived = deferred<void>();
+  const releaseFirst = deferred<void>();
   const fixtureId = SessionId('mcp-native-fixture');
   const wire = accountMcpWire(z);
   const server = createServer(async (request, response) => {
@@ -62,8 +71,10 @@ it('mounts the production native registration and carries committed parallel cal
         response
           .writeHead(200, { 'content-type': 'application/json' })
           .end(JSON.stringify({ jsonrpc: '2.0', id, result }));
-      if (method === 'allrice/catalog')
+      if (method === 'allrice/catalog') {
+        catalogueReads++;
         return send({ task, services: permitted ? [pin] : [] });
+      }
       if (method === 'server/discover')
         return response
           .writeHead(200, { 'content-type': 'application/json' })
@@ -97,12 +108,18 @@ it('mounts the production native registration and carries committed parallel cal
           ],
         });
       const proof = wire.call.parse(
-        decodeMcpHeader(request.headers[accountMcpCallHeader]),
+        z.object({ [accountMcpCallKey]: wire.call }).parse(params?._meta)[
+          accountMcpCallKey
+        ],
       );
       expect(proof.nativeSessionId).toBe(fixtureId);
       expect(proof.taskId).toBe(task.taskId);
       expect(proof.claimId).toBe(task.claimId);
       seen.push(proof);
+      if (proof.callId === 'first') {
+        firstArrived.resolve();
+        await releaseFirst.promise;
+      } else if (proof.callId === 'second') await firstArrived.promise;
       return send({
         content: [{ type: 'text', text: 'provider-value-' + proof.callId }],
         _meta: { [accountMcpResultKey]: { pin } },
@@ -146,6 +163,7 @@ it('mounts the production native registration and carries committed parallel cal
       async binding() {
         throw Error('fixture does not download files');
       },
+      maybeEnabled: () => mcpPresent,
       recordDispatch(session, data) {
         appendPluginRecord(session, accountMcpDispatchRecord, data);
       },
@@ -167,6 +185,7 @@ it('mounts the production native registration and carries committed parallel cal
     async function batch(
       step: number,
       values: { id: string; name: string; args: object }[],
+      independent = false,
     ) {
       const signal = AbortSignal.timeout(5_000);
       await assemble(signal);
@@ -180,6 +199,12 @@ it('mounts the production native registration and carries committed parallel cal
         SessionEvent,
         { type: 'step/start' }
       >['data']);
+      mcp.recordModelAttempt(agent.id, randomUUID(), {
+        id: 'fixture-attempt-' + step,
+        cursor: agent.session.snapshotEvents().at(-1)!.seq,
+        turn: 1,
+        step,
+      });
       const message = createAssistantMessage({
         source: { provider: 'fixture', model: 'fixture' },
         content: calls,
@@ -189,15 +214,42 @@ it('mounts the production native registration and carries committed parallel cal
         { turn: 1, step, message, stream: [] },
         { surfaceOp: 'append' },
       );
-      const execution = await ctx.tools.execute({
-        agent,
-        signal,
-        calls,
-        log: { turn: 1, step },
-      });
-      return { execution, message, signal };
+      const execute = (selected: typeof calls) =>
+        ctx.tools.execute({
+          agent,
+          signal,
+          calls: selected,
+          log: { turn: 1, step },
+        });
+      if (!independent)
+        return { execution: await execute(calls), message, signal };
+
+      const first = execute([calls[0]!]);
+      const second = execute([calls[1]!]);
+      try {
+        const completedSecond = await second;
+        expect(seen.map(({ callId }) => callId)).toEqual(['first', 'second']);
+        expect(
+          JSON.stringify(completedSecond.results[0]?.result.content),
+        ).toContain('provider-value-second');
+        releaseFirst.resolve();
+        const completedFirst = await first;
+        return {
+          execution: {
+            results: [...completedFirst.results, ...completedSecond.results],
+          },
+          message,
+          signal,
+        };
+      } finally {
+        releaseFirst.resolve();
+        await Promise.allSettled([first, second]);
+      }
     }
 
+    await assemble(active.signal);
+    expect(catalogueReads).toBe(0);
+    mcpPresent = true;
     await assemble(active.signal);
     expect(policy.definition(agent, loader)).toBe(ctx.tools.get(loader, agent));
     expect(policy.definition(agent, tool)).toBeUndefined();
@@ -208,10 +260,14 @@ it('mounts the production native registration and carries committed parallel cal
     const definition = policy.definition(agent, tool);
     expect(definition).toBeDefined();
 
-    const { execution, message, signal } = await batch(2, [
-      { id: 'first', name: tool, args: { query: 'same query' } },
-      { id: 'second', name: tool, args: { query: 'same query' } },
-    ]);
+    const { execution, message, signal } = await batch(
+      2,
+      [
+        { id: 'first', name: tool, args: { query: 'same query' } },
+        { id: 'second', name: tool, args: { query: 'same query' } },
+      ],
+      true,
+    );
     expect(policy.definition(agent, tool)).toBe(definition);
     expect(execution.results.map(({ result }) => result.isError)).toEqual([
       false,
@@ -334,7 +390,15 @@ it('removes derived replies and compacted content with revoked pins, preserving 
       independent,
     ],
   };
-  expect(history.project(request, new Set()).request.messages).toEqual([
+  expect(history.project(request, () => false).request.messages).toEqual([
     independent,
   ]);
+  const sanitized = events.map((event) =>
+    event.seq === 6
+      ? { ...event, data: { anchor: 5, kind: 'compaction', pins: [] } }
+      : event,
+  ) as SessionEvent[];
+  expect(
+    scanMcpHistory(sanitized, z).project(request, () => false).request.messages,
+  ).toEqual([request.messages[1], independent]);
 });

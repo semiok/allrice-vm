@@ -44,6 +44,7 @@ export type Entry = {
   web: WebGuest;
   stop: AbortController;
   exactStop?: AbortController;
+  mcpServices?: true;
   profiles: Map<string, EmployeeProfile>;
   job?: PersonVmManagedJob;
   opening?: Promise<void>;

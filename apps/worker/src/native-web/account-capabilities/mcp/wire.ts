@@ -1,13 +1,18 @@
+import { createHash } from 'node:crypto';
 import type { z as Zod } from 'zod';
+import {
+  mcpModelHistoryLimit,
+  mcpModelHistoryPinSchema,
+} from '@allrice/contracts/d-entry-model-disclosure-wire';
 
 export const accountMcpPath = '/v1/account-mcp';
 export const accountMcpResultKey = 'allrice/mcp-result';
 export const accountMcpToolRecord = 'plugin:allrice/mcp-tool-result';
 export const accountMcpDispatchRecord = 'plugin:allrice/mcp-dispatch';
-export const accountMcpCallHeader = 'x-allrice-mcp-call';
+export const accountMcpCallKey = 'allrice/call';
 export const accountMcpScopeHeader = 'x-allrice-mcp-scope';
 export const accountMcpFileLimit = 8 * 1024 * 1024;
-export const accountMcpHistoryLimit = 128;
+export const accountMcpHistoryLimit = mcpModelHistoryLimit;
 
 export const accountMcpApps = [
   'feishu',
@@ -30,7 +35,12 @@ export function accountMcpWire(z: typeof Zod) {
     hostGeneration: z.uuid(),
     mount: z.object({ appKey, generation }).optional(),
   });
-  const task = z.strictObject({ taskId: z.uuid(), claimId: z.uuid() });
+  const task = z.strictObject({
+    taskId: z.uuid(),
+    claimId: z.uuid(),
+    nativeAttemptId: z.uuid().nullable(),
+  });
+  const pin = mcpModelHistoryPinSchema(z);
   const call = task.extend({
     nativeSessionId: id,
     assistantId: id,
@@ -38,19 +48,25 @@ export function accountMcpWire(z: typeof Zod) {
     sequence: z.int().nonnegative(),
     callId: id,
     name: id,
-    depth: z.int().nonnegative(),
-  });
-  const pin = z.strictObject({
-    employeeInstanceId: z.uuid(),
-    appKey,
-    generation,
-    feishuAppId: id.optional(),
-    feishuRevision: z.int().nonnegative().optional(),
+    depth: z.int().min(0).max(1),
+    parentNativeSessionId: id.optional(),
+    subagentEpoch: z.uuid().optional(),
+    turn: z.int().nonnegative(),
+    stepSequence: z.int().nonnegative(),
+    modelExecutionId: z.uuid(),
+    modelAttemptId: id,
+    modelCursor: z.int().nonnegative(),
+    sources: z.array(pin).max(accountMcpHistoryLimit),
   });
   const catalog = z.strictObject({
     task: task.nullable(),
     services: z
-      .array(pin.extend({ tools: z.array(id).max(64).optional() }))
+      .array(
+        pin.extend({
+          tools: z.array(id).max(64).optional(),
+          writes: z.array(id).max(64).optional(),
+        }),
+      )
       .max(accountMcpApps.length),
   });
   const rpc = z.strictObject({
@@ -62,6 +78,8 @@ export function accountMcpWire(z: typeof Zod) {
   const result = z.object({
     pin: pin.optional(),
     unknown: z.uuid().optional(),
+    acknowledgement: z.uuid().optional(),
+    notDispatched: z.literal(true).optional(),
     download: z
       .strictObject({
         filename: z.string().max(120),
@@ -80,6 +98,7 @@ export function accountMcpWire(z: typeof Zod) {
 
 export type McpWire = ReturnType<typeof accountMcpWire>;
 export type AccountMcpCall = Zod.infer<McpWire['call']>;
+export type AccountMcpTask = Zod.infer<McpWire['task']>;
 export type AccountMcpScope = Zod.infer<McpWire['scope']>;
 export type AccountMcpRpc = Zod.infer<McpWire['rpc']>;
 export type AccountMcpReverseCommand = {
@@ -102,7 +121,41 @@ export function accountMcpPinKey(pin: AccountMcpPin) {
     pin.generation,
     pin.feishuAppId ?? null,
     pin.feishuRevision ?? null,
+    pin.feishuTool ?? null,
   ]);
+}
+
+export function accountMcpGrantMatches(
+  grant: AccountMcpPin & { tools?: readonly string[] | undefined },
+  source: AccountMcpPin,
+) {
+  const { feishuTool, ...binding } = source;
+  return (
+    accountMcpPinKey(grant) === accountMcpPinKey(binding) &&
+    (!feishuTool || grant.tools?.includes(feishuTool))
+  );
+}
+
+/** A native journal occurrence is known before either side touches a provider. */
+export function accountMcpOperationId(call: AccountMcpCall) {
+  const hex = createHash('sha256')
+    .update(
+      JSON.stringify([
+        'allrice/mcp-write-v1',
+        call.nativeSessionId,
+        call.taskId,
+        call.assistantId,
+        call.callId,
+      ]),
+    )
+    .digest('hex');
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    '8' + hex.slice(13, 16),
+    'a' + hex.slice(17, 20),
+    hex.slice(20, 32),
+  ].join('-');
 }
 
 export function encodeMcpHeader(value: object) {

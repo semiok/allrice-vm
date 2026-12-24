@@ -1,3 +1,9 @@
+import { readLockedDEntryGoalModelAdmission } from '../d-entry-task-queue/goal-admission.ts';
+import { goalEvidence } from '../d-entry-goal-evidence.ts';
+import type {
+  DEntryAccountHostKey,
+  DEntryEmployeeSessionBinding,
+} from '@allrice/contracts';
 import type { RequestContext } from '@allrice/contracts';
 import type { McpServiceAppKey } from '@allrice/contracts/mcp-services';
 import type postgres from 'postgres';
@@ -115,6 +121,34 @@ export async function lockMcpRuntimeConnections(
     order by app_key ${write ? tx`for no key update` : tx`for share`}`;
 }
 
+export async function pinMcpGoalModelAttempt(
+  tx: postgres.TransactionSql,
+  host: DEntryAccountHostKey,
+  root: DEntryEmployeeSessionBinding,
+  retained: unknown,
+  native: { modelAttemptId: string; modelCursor: number; turn: number },
+) {
+  const evidence = goalEvidence.safeParse(retained).data;
+  const round = evidence?.rounds.at(-1);
+  const attempt = evidence?.modelAttempts.find(
+    (value) => value.nativeAttemptId === native.modelAttemptId,
+  );
+  if (
+    !round ||
+    !attempt ||
+    evidence?.pause ||
+    round.nativeTurn !== native.turn ||
+    attempt.round !== round.round ||
+    attempt.nativeAttemptCursor !== native.modelCursor
+  )
+    return null;
+  const claim = await readLockedDEntryGoalModelAdmission(tx, host, root, {
+    ...round,
+    ...attempt,
+  });
+  return claim && { taskId: claim.id, runId: round.runId };
+}
+
 export type McpReceiptIdentity = {
   id: string;
   employeeInstanceId: string;
@@ -174,7 +208,7 @@ export async function claimMcpRuntimeOperation(
   }
   const [pending] = await tx<McpOperationReceipt[]>`
     select id, tool, outcome, provider_reference from allrice_user_mcp_operation_receipts
-    where ${appFilter(tx, scope)} and outcome='unknown'`;
+    where ${appFilter(tx, scope)} and acknowledged_at is null`;
   if (!pending) throw new McpServiceError('MCP_CONNECTION_CHANGED');
   return { claimed: false as const, receipt: pending };
 }
@@ -190,7 +224,8 @@ export async function settleMcpRuntimeOperation(
   try {
     const [changed] = await sql<{ id: string }[]>`
       update allrice_user_mcp_operation_receipts set outcome=${outcome},
-        provider_reference=${reference}, settled_at=clock_timestamp()
+        provider_reference=${reference}, settled_at=clock_timestamp(),
+        acknowledged_at=case when ${outcome}='rejected' then clock_timestamp() end
       where ${appFilter(sql, scope)} and id=${id} and outcome='unknown'
       returning id`;
     if (changed) return;
@@ -207,6 +242,24 @@ export async function settleMcpRuntimeOperation(
     throw settlementError ?? new McpServiceError('MCP_TEMPORARILY_UNAVAILABLE');
 }
 
+/** An authenticated Guest already received and recorded this exact result.
+ * Only that receipt can release the provider account's pending slot. */
+export async function acknowledgeDeliveredMcpOperation(
+  tx: postgres.TransactionSql,
+  scope: McpServiceAppScope,
+  call: McpReceiptIdentity['id'],
+  employeeInstanceId: string,
+  nativeSessionId: string,
+  taskId: string,
+) {
+  await tx`update allrice_user_mcp_operation_receipts
+    set acknowledged_at=clock_timestamp()
+    where ${appFilter(tx, scope)} and id=${call}
+      and employee_instance_id=${employeeInstanceId}
+      and native_session_id=${nativeSessionId} and task_id=${taskId}
+      and outcome='succeeded' and acknowledged_at is null`;
+}
+
 export async function readMcpRuntimeReceipt(
   context: RequestContext,
   appKey: McpServiceAppKey,
@@ -217,7 +270,7 @@ export async function readMcpRuntimeReceipt(
   const [row] = await sql<McpOperationReceipt[]>`
     select id, tool, outcome, provider_reference from allrice_user_mcp_operation_receipts
     where ${appFilter(sql, scope)}
-      and ${id === null ? sql`outcome='unknown'` : sql`id=${id}`}
+      and ${id === null ? sql`acknowledged_at is null` : sql`id=${id}`}
       and ${liveMcpServiceSubject(sql, scope)}`;
   return row ?? null;
 }
@@ -235,9 +288,11 @@ export function acknowledgeMcpRuntimeReceipt(
     await tx`select app_key from allrice_user_mcp_connections
       where ${appFilter(tx, scope)} for no key update`;
     await tx`update allrice_user_mcp_operation_receipts set
-      outcome='user_checked', settled_at=clock_timestamp()
-      where ${appFilter(tx, scope)} and id=${id} and outcome='unknown'
-        and created_at < clock_timestamp() - interval '60 seconds'`;
+      outcome=case when outcome='unknown' then 'user_checked' else outcome end,
+      settled_at=coalesce(settled_at, clock_timestamp()),
+      acknowledged_at=clock_timestamp()
+      where ${appFilter(tx, scope)} and id=${id} and acknowledged_at is null
+        and (outcome='succeeded' or created_at < clock_timestamp() - interval '60 seconds')`;
     return readMcpRuntimeReceipt(context, appKey, id, tx);
   });
 }
@@ -248,6 +303,7 @@ export type McpDisclosurePin = {
   generation: number;
   feishuAppId?: string;
   feishuRevision?: number;
+  feishuTool?: string;
 };
 
 export function mcpDisclosureKey(pin: McpDisclosurePin) {
@@ -257,6 +313,7 @@ export function mcpDisclosureKey(pin: McpDisclosurePin) {
     pin.generation,
     pin.feishuAppId ?? null,
     pin.feishuRevision ?? null,
+    pin.feishuTool ?? null,
   ]);
 }
 
@@ -277,11 +334,12 @@ export async function readMcpRuntimeDisclosure(
     generation: pin.generation,
     app_id: pin.feishuAppId ?? null,
     revision: pin.feishuRevision ?? null,
+    feishu_tool: pin.feishuTool ?? null,
   }));
   const approved = await sql<{ ordinal: number }[]>`
     with sources as (
       select * from jsonb_to_recordset(${sql.json(sources)}) as
-        p(ordinal integer, employee uuid, app text, generation integer, app_id text, revision integer)
+        p(ordinal integer, employee uuid, app text, generation integer, app_id text, revision integer, feishu_tool text)
     )
     select p.ordinal from sources p
     join allrice_user_mcp_connections c on c.organization_id=${scope.organizationId}
@@ -294,6 +352,7 @@ export async function readMcpRuntimeDisclosure(
         and i.id=p.employee and ${excluded(sql, scope)})
       and (p.app<>'feishu' or (
         c.oauth_app_id=p.app_id and c.oauth_app_revision=p.revision
+        and p.feishu_tool=any(c.feishu_tool_grants)
         and (not c.refresh_unconfirmed or c.refresh_lease_until>clock_timestamp())
         and case when f.provider is null then p.revision=0
           and o.id=${bplabsFeishuOrganizationId} and o.slug='bplabs'

@@ -23,7 +23,8 @@ import { deferred } from '../../d-entry/native-entry.fixture.js';
 import { createAccountHostReverseService } from '../../native-web/account-host/reverse-envelope.js';
 import type { Entry } from '../../native-web/account-host/state.js';
 import {
-  accountMcpCallHeader,
+  accountMcpCallKey,
+  accountMcpOperationId,
   accountMcpPath,
   accountMcpResultKey,
   accountMcpScopeHeader,
@@ -92,6 +93,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     async function setup(
       fetchProvider: typeof fetch,
       source: 'prompt' | 'delegation' = 'prompt',
+      loseResultFor?: string,
     ) {
       const { db } = fixture;
       const f = await createRunAuthorityFixture(db, { configure: false });
@@ -116,6 +118,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const taskId = randomUUID();
       const claimId = randomUUID();
       const messageId = randomUUID();
+      const modelExecutionId = randomUUID();
+      const modelAttemptId = randomUUID();
       await db`delete from allrice_settings where scope_type='system' and key=${database.dEntryReleasePolicyKey}`;
       await db`insert into allrice_settings (scope_type,key,value)
         values ('system',${database.dEntryReleasePolicyKey},${db.json({
@@ -182,6 +186,29 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await db`insert into allrice_d_entry_account_execution_fences
         (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
         values (${f.user},${f.org},${taskId},${host.generation},${host.vmId},${nativeSessionId},'streaming',${messageId},5)`;
+      await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+        values (${taskId},${f.org},${f.workspace},${f.user},'running',${db.json(
+          {
+            rootSessionId: nativeSessionId,
+            employeeInstanceId: employee.id,
+            vmId: host.vmId,
+          },
+        )})`;
+      await db`insert into allrice_run_events (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        values (${modelExecutionId},${f.org},${f.workspace},${taskId},1,'step.started',${db.json(
+          {
+            source: 'dsh-native-attempt',
+            kind: 'assistant',
+            sessionId: nativeSessionId,
+            parentSessionId: null,
+            vmInstanceId: host.instanceId,
+            nativeInstanceId: jobId,
+            leaseEpoch: host.leaseEpoch,
+            turn: 1,
+            cursor: 7,
+            attemptId: modelAttemptId,
+          },
+        )})`;
       const stop = new AbortController();
       const entry = { host, secret: key, stop, job: { jobId } } as Entry;
       const gateway = createAccountMcpGateway({
@@ -190,6 +217,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         configuration,
         fetchProvider,
       });
+      const lost = new WeakSet<object>();
       const reverse = createAccountHostReverseService(
         new Map([[f.user, entry]]),
         {
@@ -203,13 +231,25 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         {
           path: accountMcpPath,
           timeoutMs: 45_000,
-          decode: decodeAccountMcpRequest,
+          decode(request, body) {
+            const decoded = decodeAccountMcpRequest(request, body);
+            if (
+              loseResultFor &&
+              decoded.args.rpc.method === 'tools/call' &&
+              decoded.args.call?.callId === loseResultFor
+            )
+              lost.add(request);
+            return decoded;
+          },
         },
       );
       const server = createServer(async (request, response) => {
         try {
           const admitted = await reverse.resolve(request, host, hold());
           await admitted.assertCurrent(hold());
+          if (lost.has(request)) {
+            response.end = (() => response.destroy()) as typeof response.end;
+          }
           await admitted.dispatch(response, hold());
         } catch {
           response.writeHead(403).end();
@@ -230,6 +270,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ): AccountMcpCall => ({
         taskId,
         claimId,
+        nativeAttemptId: claimId,
         nativeSessionId,
         assistantId: 'fixture-assistant',
         assistantSequence: 8,
@@ -237,6 +278,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         callId,
         name: `mcp__${app}__${name}`,
         depth: 0,
+        turn: 1,
+        stepSequence: 7,
+        modelExecutionId,
+        modelAttemptId,
+        modelCursor: 7,
+        sources: [],
       });
       async function rpc(
         method: string,
@@ -251,9 +298,16 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             'content-type': 'application/json',
             'x-allrice-account-control': key,
             [accountMcpScopeHeader]: encodeMcpHeader(origin),
-            ...(call && { [accountMcpCallHeader]: encodeMcpHeader(call) }),
           },
-          body: JSON.stringify({ jsonrpc: '2.0', id: 99, method, params }),
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 99,
+            method,
+            params: {
+              ...params,
+              ...(call && { _meta: { [accountMcpCallKey]: call } }),
+            },
+          }),
         });
         if (!response.ok) return { rejected: response.status };
         return response.json();
@@ -499,7 +553,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     }, 20_000);
 
-    it('applies company Feishu authority to catalogue, dispatch and disclosure', async () => {
+    it('applies Feishu scope rotation and the company gate to result, history and cross-app dispatch', async () => {
       const received = deferred<void>();
       const release = deferred<void>();
       const provider = vi.fn<typeof fetch>(async () => {
@@ -545,9 +599,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           values (${f.person.organizationId},'feishu',true,${app.appId},1,${f.db.json(company)})`;
         await f.db`insert into allrice_user_mcp_connections
           (organization_id,workspace_id,person_id,app_key,provider,status,connection_generation,credential_revision,
-            external_account_label,oauth_app_id,oauth_app_revision,encrypted_credentials)
+            external_account_label,oauth_app_id,oauth_app_revision,encrypted_credentials,feishu_tool_grants)
           values (${f.person.organizationId},${f.person.workspaceId},${f.person.personId},'feishu','feishu','active',
-            1,1,'fixture feishu user',${app.appId},1,${f.db.json(credentials)})`;
+            1,1,'fixture feishu user',${app.appId},1,${f.db.json(credentials)},array['read_document'])`;
         const pin = {
           employeeInstanceId: f.employee.id,
           appKey: 'feishu' as const,
@@ -555,13 +609,15 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           feishuAppId: app.appId,
           feishuRevision: 1,
         };
+        const documentSource = { ...pin, feishuTool: 'read_document' };
         const catalogue = await f.rpc('allrice/catalog');
         expect(catalogue.result.services).toEqual(
           expect.arrayContaining([expect.objectContaining(pin)]),
         );
         expect(JSON.stringify(catalogue)).not.toContain('fixture-feishu-token');
         expect(
-          (await readMcpRuntimeDisclosure(f.db, f.person, [pin])).size,
+          (await readMcpRuntimeDisclosure(f.db, f.person, [documentSource]))
+            .size,
         ).toBe(1);
         const mount = {
           ...f.mount,
@@ -586,23 +642,141 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             redirect: 'error',
           }),
         ]);
-        await f.db`update allrice_organization_oauth_apps set enabled=false
-          where organization_id=${f.person.organizationId} and provider='feishu'`;
+        const reduced = encryptFeishuCredentials(
+          {
+            accessToken: 'fixture-calendar-token',
+            refreshToken: 'fixture-calendar-refresh',
+            accessExpiresAt: Date.now() + 60_000,
+            refreshExpiresAt: Date.now() + 120_000,
+            scope: 'calendar:calendar',
+          },
+          encryption,
+          f.person,
+          { generation: 1, credentialRevision: 2, binding: app },
+        );
+        await f.db`update allrice_user_mcp_connections
+          set encrypted_credentials=${f.db.json(reduced)}, credential_revision=2,
+            feishu_tool_grants=array['get_primary_calendar']
+          where person_id=${f.person.personId} and app_key='feishu'`;
         release.resolve();
         await expect(running).resolves.toMatchObject({
           error: { code: -32001 },
         });
         expect(
-          (await readMcpRuntimeDisclosure(f.db, f.person, [pin])).size,
+          (await readMcpRuntimeDisclosure(f.db, f.person, [documentSource]))
+            .size,
         ).toBe(0);
+        expect(
+          (
+            await readMcpRuntimeDisclosure(f.db, f.person, [
+              { ...pin, feishuTool: 'get_primary_calendar' },
+            ])
+          ).size,
+        ).toBe(1);
+        await f.db`update allrice_organization_oauth_apps set enabled=false
+          where organization_id=${f.person.organizationId} and provider='feishu'`;
         expect(
           (await f.rpc('allrice/catalog')).result.services.map(
             (row: { appKey: string }) => row.appKey,
           ),
         ).toEqual(['gmail']);
+        await expect(
+          f.rpc(
+            'tools/call',
+            {
+              name: 'send_email',
+              arguments: {
+                to: 'foo@example.test',
+                subject: 'doc',
+                body: 'derived text',
+              },
+            },
+            {
+              ...f.proof('send_email', 'stale-source'),
+              sources: [documentSource],
+            },
+          ),
+        ).resolves.toMatchObject({ error: { code: -32001 } });
+        expect(provider).toHaveBeenCalledOnce();
       } finally {
         release.resolve();
         await Promise.allSettled([running]);
+        await f.close();
+      }
+    }, 20_000);
+
+    it('rejects an exact tool occurrence when an A2 freeze commits before dispatch', async () => {
+      const provider = vi.fn<typeof fetch>();
+      const f = await setup(provider);
+      try {
+        const proof = f.proof('send_email', 'frozen-call');
+        await f.db`insert into allrice_d_entry_a2_revocation_freezes
+          (organization_id, scope_kind, workspace_id, subject_id, cutoff, retry_until)
+          values (${f.person.organizationId},'instance',${f.person.workspaceId},
+            ${f.employee.id},1,clock_timestamp() + interval '1 minute')`;
+        await expect(
+          f.invoke('send_email', proof.callId, {
+            to: 'foo@example.test',
+            subject: 'status',
+            body: 'fixture',
+          }),
+        ).resolves.toHaveProperty('error');
+        expect(provider).not.toHaveBeenCalled();
+        await expect(
+          readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
+        ).resolves.toBeNull();
+      } finally {
+        await f.close();
+      }
+    }, 20_000);
+
+    it('blocks a new call after a committed provider success loses its Guest delivery', async () => {
+      const provider = vi.fn<typeof fetch>(async () =>
+        Response.json({
+          successful: true,
+          log_id: 'log_fixture',
+          data: { sent: true },
+        }),
+      );
+      const f = await setup(provider, 'prompt', 'lost-return');
+      try {
+        const args = {
+          to: 'foo@example.test',
+          subject: 'status',
+          body: 'fixture',
+        };
+        const exact = f.proof('send_email', 'lost-return');
+        const receipt = accountMcpOperationId(exact);
+        await expect(
+          f.invoke('send_email', 'lost-return', args),
+        ).rejects.toThrow();
+        await expect(
+          readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
+        ).resolves.toMatchObject({ id: receipt, outcome: 'succeeded' });
+        await expect(
+          f.invoke('send_email', 'new-call', args),
+        ).resolves.toMatchObject({
+          result: {
+            isError: true,
+            _meta: { [accountMcpResultKey]: { unknown: receipt } },
+          },
+        });
+        expect(provider).toHaveBeenCalledOnce();
+        await f.rpc(
+          'allrice/ack',
+          { name: 'send_email' },
+          f.proof('send_email', 'new-call'),
+        );
+        await expect(
+          readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
+        ).resolves.toMatchObject({ id: receipt });
+        await expect(
+          f.rpc('allrice/ack', { name: 'send_email' }, exact),
+        ).resolves.toMatchObject({ result: {} });
+        await expect(
+          readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
+        ).resolves.toBeNull();
+      } finally {
         await f.close();
       }
     }, 20_000);
@@ -621,7 +795,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const returned = await f.invoke('send_email', 'initial', args);
         const receiptId =
           returned.result?._meta?.[accountMcpResultKey]?.unknown;
-        expect(receiptId).toEqual(expect.any(String));
+        expect(receiptId).toBe(
+          accountMcpOperationId(f.proof('send_email', 'initial')),
+        );
         expect(
           (await readMcpRuntimeReceipt(f.context, 'gmail', null, f.db))?.id,
         ).toBe(receiptId);

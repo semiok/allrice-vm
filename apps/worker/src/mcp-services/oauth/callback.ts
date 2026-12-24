@@ -1,3 +1,4 @@
+import { feishuToolGrants } from '../providers/feishu-scopes.js';
 import { randomBytes } from 'node:crypto';
 import type { RequestContext } from '@allrice/contracts';
 import type {
@@ -427,6 +428,7 @@ export function createMcpServicesOAuth(
           );
           return {
             label,
+            feishuToolGrants: feishuToolGrants(credentials.scope),
             sealCredentials: (credentialRevision: number) =>
               encryptFeishuCredentials(credentials, app.key, scope, {
                 generation: attempt.target_connection_generation,

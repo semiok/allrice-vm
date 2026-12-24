@@ -1,3 +1,4 @@
+import type { McpModelHistoryPin } from '@allrice/contracts/d-entry-model-disclosure-wire';
 import { isDeepStrictEqual } from 'node:util';
 import {
   isEmployeeMaterialHistoryProof,
@@ -35,6 +36,7 @@ export type AccountModelSelection = {
   teamHistorySubjects?: string[];
   teamHistoryReturns?: TeamHistoryReturn[];
   subagentGrantEpoch?: string;
+  mcpHistory?: readonly McpModelHistoryPin[];
   brandMediaGrant?: string;
   brandMediaHistory?: BrandMediaHistoryProof[];
   skillHistoryFence?: string;

@@ -1,3 +1,4 @@
+import { feishuToolGrants } from '../providers/feishu-scopes.js';
 import { addAbortListener } from 'node:events';
 import type { RequestContext } from '@allrice/contracts';
 import {
@@ -80,7 +81,12 @@ export async function refreshFeishuCredentials(
       credentialRevision: nextRevision,
     });
     try {
-      await settleMcpFeishuRefresh(context, lease, envelope, sql);
+      await settleMcpFeishuRefresh(
+        context,
+        lease,
+        { envelope, tools: feishuToolGrants(next.scope) },
+        sql,
+      );
     } catch (error) {
       // The exact ciphertext witnesses a commit whose acknowledgement was lost.
       const current = await readMcpConnection(sql, scope);

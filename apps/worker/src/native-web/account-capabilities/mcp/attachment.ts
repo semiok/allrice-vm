@@ -15,6 +15,7 @@ export async function placeMcpAttachment(input: {
   if (
     process.platform !== 'linux' ||
     cwd !== '/work/employees/' + input.employeeInstanceId ||
+    Buffer.byteLength(file.filename) > 218 ||
     !/^[\p{L}\p{N}][\p{L}\p{N} _.-]*\.(pdf|docx?|xlsx?|pptx?)$/iu.test(
       file.filename,
     )

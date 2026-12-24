@@ -1,3 +1,7 @@
+import {
+  mcpModelHistoryLimit,
+  mcpModelHistoryPinSchema,
+} from '@allrice/contracts/d-entry-model-disclosure-wire';
 import { type AccountModelAdmissionStage } from '../production-account-model.js';
 import { accountControlDiagnostic } from '../../native-web/startup-diagnostic.js';
 import type { IncomingMessage } from 'node:http';
@@ -33,6 +37,12 @@ const wireSelection = z
       .min(1)
       .optional(),
     subagentGrantEpoch: z.uuid().optional(),
+    mcpTools: z.literal(true).optional(),
+    mcpHistory: z
+      .array(mcpModelHistoryPinSchema(z))
+      .min(1)
+      .max(mcpModelHistoryLimit)
+      .optional(),
     brandMediaGrant: z
       .string()
       .regex(/^sha256:[a-f0-9]{64}$/u)
@@ -102,7 +112,8 @@ export async function readSelection(
         size > 1024 &&
         !selection.teamHistorySubjects &&
         !selection.teamHistoryReturns &&
-        !selection.brandMediaHistory
+        !selection.brandMediaHistory &&
+        !selection.mcpHistory
       )
         throw new EgressError('DENIED');
       return selection;

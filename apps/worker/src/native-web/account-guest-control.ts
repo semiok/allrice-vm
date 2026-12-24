@@ -1,4 +1,5 @@
 import { registerAccountMcp } from './account-capabilities/mcp/registration.js';
+import { isAccountMcpTool } from './account-capabilities/mcp/wire.js';
 import {
   accountMcpDispatchRecord,
   accountMcpToolRecord,
@@ -1156,6 +1157,18 @@ export async function apply(ctx: Context, config: Configuration) {
     config,
     lifetime: closing.signal,
     z,
+    maybeEnabled(context) {
+      const prep = turnContext?.prepFor(context);
+      return prep && !('status' in prep) ? prep.mcpCandidate : undefined;
+    },
+    subagentEpoch: subagentAuthority.childEpoch,
+    finishAttachment(id, operationId) {
+      return submitAccountWriteReceipt(
+        (active) =>
+          observeWrite('discard-tool-a2-write', id, operationId, active),
+        closing.signal,
+      );
+    },
     async binding(agent, signal) {
       const session = await readSession(agent.id, signal);
       if (!session || session.revoked.aborted)
@@ -2568,6 +2581,7 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   ctx.provide('allriceAccountGuestReady', {
     recordModelDisclosure: modelDisclosure.record,
+    recordMcpModelAttempt: mcp.recordModelAttempt,
     readModelDisclosure: modelDisclosure.read,
     admitMemoryTools,
     admitScienceProxyTool,
@@ -2589,6 +2603,10 @@ export async function apply(ctx: Context, config: Configuration) {
           return {
             ...(final ?? prepared),
             request: projected,
+            mcpHistory: mcpProjection.sources(projected),
+            ...(projected.tools?.some(({ name }) => isAccountMcpTool(name)) && {
+              mcpTools: true as const,
+            }),
             async assertCurrent(signal: AbortSignal) {
               await final?.assertCurrent?.(signal);
               await mcpProjection.assertCurrent(signal);

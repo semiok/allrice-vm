@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { openReferenceArchive } from '@allrice/file-archives';
 import { accountMcpFileLimit } from '../../native-web/account-capabilities/mcp/wire.js';
 import { createPinnedMcpFetch } from '../../mcp/egress.js';
 import { serializeMcpModelResult } from '../../mcp/result.js';
@@ -124,11 +125,41 @@ type FeishuTool = Extract<
   { feishu: unknown }
 >;
 
-function matchesFile(filename: string, bytes: Buffer) {
-  if (/\.pdf$/i.test(filename))
-    return bytes.subarray(0, 5).toString() === '%PDF-';
-  if (/\.(docx|xlsx|pptx)$/i.test(filename))
-    return bytes.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+const officeParts = {
+  docx: 'word/document.xml',
+  xlsx: 'xl/workbook.xml',
+  pptx: 'ppt/presentation.xml',
+};
+
+async function matchesFile(
+  filename: string,
+  bytes: Buffer,
+  signal: AbortSignal,
+) {
+  const extension = filename.toLowerCase().split('.').at(-1);
+  if (extension === 'pdf') return bytes.subarray(0, 5).toString() === '%PDF-';
+  if (extension === 'docx' || extension === 'xlsx' || extension === 'pptx') {
+    try {
+      const archive = await openReferenceArchive(bytes, { signal });
+      try {
+        const paths = new Set(
+          archive.entries
+            .filter(({ kind }) => kind === 'file')
+            .map(({ path }) => path),
+        );
+        return (
+          paths.has('[Content_Types].xml') &&
+          paths.has('_rels/.rels') &&
+          paths.has(officeParts[extension])
+        );
+      } finally {
+        archive.close();
+      }
+    } catch {
+      signal.throwIfAborted();
+      return false;
+    }
+  }
   return bytes
     .subarray(0, 8)
     .equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]));
@@ -186,7 +217,8 @@ export async function executeFeishuTool(input: {
       throw new McpServiceError('MCP_PROVIDER_UNAVAILABLE');
     }
     const bytes = await boundedBytes(file, mcpAttachmentMaxBytes);
-    if (!matchesFile(tool.filename, bytes)) throw new McpProviderNotAccepted();
+    if (!(await matchesFile(tool.filename, bytes, signal)))
+      throw new McpProviderNotAccepted();
     return {
       kind: 'download',
       file: { filename: tool.filename, data: bytes.toString('base64') },

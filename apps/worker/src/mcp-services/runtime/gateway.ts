@@ -1,27 +1,29 @@
 import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
-import { getDatabase } from '@allrice/database';
 import {
+  getDatabase,
+  lockDEntryA2AttachmentOperation,
+  recordDEntryA2Write,
+} from '@allrice/database';
+import {
+  acknowledgeDeliveredMcpOperation,
   claimMcpRuntimeOperation,
   mcpServiceProblem,
   settleMcpRuntimeOperation,
 } from '@allrice/database/mcp-services';
 import type { McpServiceAppKey } from '@allrice/contracts/mcp-services';
 import { EgressError } from '@allrice/egress-gateway';
-import type {
-  AccountHostCapabilityHandler,
-  AccountHostReverseCall,
-} from '../../native-web/account-host/reverse-envelope.js';
+import type { AccountHostCapabilityHandler } from '../../native-web/account-host/reverse-envelope.js';
 import {
   accountMcpApps,
-  accountMcpCallHeader,
+  accountMcpCallKey,
+  accountMcpOperationId,
   accountMcpPinKey,
   accountMcpResultKey,
   accountMcpScopeHeader,
   accountMcpWire,
   decodeMcpHeader,
-  type AccountMcpCall,
   type AccountMcpRpc,
   type AccountMcpReverseCommand,
 } from '../../native-web/account-capabilities/mcp/wire.js';
@@ -82,12 +84,16 @@ export function decodeAccountMcpRequest(
       decodeMcpHeader(request.headers[accountMcpScopeHeader]),
     );
     const rpc = wire.rpc.parse(json);
-    const call =
-      rpc.method === 'tools/call'
-        ? wire.call.parse(
-            decodeMcpHeader(request.headers[accountMcpCallHeader]),
-          )
-        : undefined;
+    const sealed = rpc.params?._meta;
+    const call = [
+      'tools/call',
+      'allrice/ack',
+      'allrice/authorize-attachment',
+    ].includes(rpc.method)
+      ? z.object({ [accountMcpCallKey]: wire.call }).parse(sealed)[
+          accountMcpCallKey
+        ]
+      : undefined;
     return {
       command: 'mcp-runtime' as const,
       generation: hostGeneration,
@@ -100,28 +106,6 @@ export function decodeAccountMcpRequest(
 
 function digest(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
-}
-
-function operationId(request: AccountHostReverseCall, call: AccountMcpCall) {
-  const origin = request.origin!.binding;
-  const hex = digest([
-    'allrice/mcp-write-v1',
-    origin.organizationId,
-    origin.workspaceId,
-    origin.personId,
-    origin.employeeInstanceId,
-    origin.nativeSessionId,
-    call.taskId,
-    call.assistantId,
-    call.callId,
-  ]);
-  return [
-    hex.slice(0, 8),
-    hex.slice(8, 12),
-    '8' + hex.slice(13, 16),
-    'a' + hex.slice(17, 20),
-    hex.slice(20, 32),
-  ].join('-');
 }
 
 function responseResult(
@@ -226,7 +210,20 @@ export function createAccountMcpGateway(options: {
           return send({});
         case 'allrice/catalog':
           if (mount || call) throw new EgressError('DENIED');
-          return send(await admission.catalog(request, accountMcpApps, signal));
+          const grant = await admission.catalog(
+            request,
+            accountMcpApps,
+            signal,
+          );
+          return send({
+            ...grant,
+            services: grant.services.map((service) => ({
+              ...service,
+              writes: controlledTools[service.appKey]
+                .filter(({ access }) => access === 'write')
+                .map(({ name }) => name),
+            })),
+          });
         case 'tools/list': {
           if (!mount) throw new EgressError('DENIED');
           const { services } = await admission.catalog(
@@ -246,6 +243,8 @@ export function createAccountMcpGateway(options: {
           });
         }
         case 'tools/call':
+        case 'allrice/ack':
+        case 'allrice/authorize-attachment':
           break;
         default:
           return responseError(response, rpc, -32601, 'Method not found');
@@ -261,6 +260,43 @@ export function createAccountMcpGateway(options: {
         throw new EgressError('DENIED');
       const tool = controlledTools[appKey].find((tool) => tool.name === name);
       const authorizedCall = { request, pin: mount, proof: call, signal };
+      const id = accountMcpOperationId(call);
+      if (rpc.method === 'allrice/ack') {
+        if (tool?.access !== 'write') throw new EgressError('DENIED');
+        await admission.withCall(
+          { ...authorizedCall, lock: true },
+          (scope, _context, _current, tx) =>
+            acknowledgeDeliveredMcpOperation(
+              tx,
+              { ...scope, appKey },
+              id,
+              scope.employeeInstanceId,
+              request.id,
+              call.taskId,
+            ),
+        );
+        return send({});
+      }
+      if (rpc.method === 'allrice/authorize-attachment') {
+        if (appKey !== 'feishu' || name !== 'download_attachment')
+          throw new EgressError('DENIED');
+        await admission.withCall(
+          { ...authorizedCall, lock: true, write: true },
+          async (_scope, _context, current, tx) => {
+            if (!('tools' in current) || !current.tools.includes(name))
+              throw new EgressError('DENIED');
+            await lockDEntryA2AttachmentOperation(tx, id);
+            await recordDEntryA2Write(
+              tx,
+              request.entry.host,
+              request.job.jobId,
+              request.origin!.binding,
+              id,
+            );
+          },
+        );
+        return send({});
+      }
       const prepared = await admission.withCall(
         authorizedCall,
         (scope, context, authority) => ({
@@ -276,22 +312,26 @@ export function createAccountMcpGateway(options: {
       const { input } = prepared;
       if (!tool || !input)
         return responseError(response, rpc, -32602, 'Tool unavailable');
-      const publish = (result: object) => {
+      const publish = (result: object, providerResult = false) => {
         const payload = encode(result);
-        return admission.withCall({ ...authorizedCall, lock: true }, () =>
-          responseResult(response, signal, payload),
+        return admission.withCall(
+          { ...authorizedCall, lock: true },
+          (_scope, _context, live) => {
+            if (providerResult && 'tools' in live && !live.tools.includes(name))
+              throw new EgressError('DENIED');
+            return responseResult(response, signal, payload);
+          },
         );
       };
       if ('invalidFields' in input) {
         return await publish(
           textResult(
             `参数校验失败。请按工具参数定义修正 ${input.invalidFields.join('、')} 后重试。尚未调用应用。`,
-            { error: true },
+            { error: true, meta: { notDispatched: true } },
           ),
         );
       }
 
-      const id = operationId(request, call);
       const writing = tool.access === 'write';
       const providerSignal = AbortSignal.any([
         signal,
@@ -360,7 +400,14 @@ export function createAccountMcpGateway(options: {
           dispatch.receipt.outcome === 'unknown'
             ? pendingReceipt(dispatch.receipt.id, appKey)
             : textResult(
-                `原操作已处理，回执 ${dispatch.receipt.id}，状态 ${dispatch.receipt.outcome}。`,
+                `原操作已处理，回执 ${dispatch.receipt.id}，状态 ${dispatch.receipt.outcome}。如未收到结果，请核对原回执。`,
+                {
+                  ...(dispatch.receipt.outcome === 'succeeded'
+                    ? dispatch.receipt.id === id
+                      ? { meta: { acknowledgement: id } }
+                      : { error: true, meta: { unknown: dispatch.receipt.id } }
+                    : { meta: { notDispatched: true } }),
+                },
               ),
         );
       }
@@ -423,17 +470,24 @@ export function createAccountMcpGateway(options: {
                 refused
                   ? '应用拒绝了请求。请核对连接权限和目标资源。'
                   : '暂时无法读取应用结果。',
-                { error: true },
+                {
+                  error: true,
+                  ...(refused && { meta: { notDispatched: true } }),
+                },
               ),
         );
       }
 
       // Publication holds only current short PG locks, after supplier I/O and
       // receipt settlement. The response contains no provider credential.
+      const source = {
+        ...start.pin,
+        ...(appKey === 'feishu' && { feishuTool: name }),
+      };
       return await publish(
         upstream.kind === 'download'
           ? textResult('飞书附件已读取。', {
-              meta: { pin: start.pin, download: upstream.file },
+              meta: { pin: source, download: upstream.file },
             })
           : textResult(
               providerModelText(
@@ -442,8 +496,14 @@ export function createAccountMcpGateway(options: {
                   : upstream.value,
                 secrets,
               ),
-              { meta: { pin: start.pin } },
+              {
+                meta: {
+                  pin: source,
+                  ...(writing && { acknowledgement: id }),
+                },
+              },
             ),
+        true,
       );
     } catch (error) {
       if (signal.aborted || response.headersSent || response.destroyed)
