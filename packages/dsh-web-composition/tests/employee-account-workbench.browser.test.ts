@@ -3342,6 +3342,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             cursor: 1,
           });
           const pendingB = directory.roots[1]!;
+          let nativeAttachmentResponse:
+            { status: number; error?: unknown } | undefined;
           const queued = await taskQueue.enqueuePrompt(
             context,
             address(pendingB.nativeSessionId),
@@ -3875,6 +3877,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       },
                       data: Buffer.concat(chunks),
                     });
+                    nativeAttachmentResponse = {
+                      status: reply.status(),
+                      ...(reply.ok()
+                        ? {}
+                        : { error: await reply.json().catch(() => undefined) }),
+                    };
                     expect(reply.status()).toBe(200);
                     return reply.json();
                   },
@@ -5477,28 +5485,38 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           if (selectedScenario === 'automations-navigation') {
             phase = selectedScenario;
             const first = directory.roots[0]!;
-            // Restore an existing history. A stock blank Workspace startup
-            // starts a separate native navigation as soon as its catalog lands.
-            await writeFile(join(host.root, 'fixture-plugin', 'release-a'), '');
-            await expect(
-              guestRpc('session/prompt', {
-                request: {
-                  sessionId: first.nativeSessionId,
-                  requestId: randomUUID(),
-                  mode: 'queue',
-                  content: [{ type: 'text', text: '历史会话恢复验收' }],
-                },
-              }),
-            ).resolves.toEqual({ accepted: true });
-            await expect
-              .poll(
-                async () =>
-                  (await guestRpc('session/list', { _request: {} })).items.find(
-                    ({ sessionId }: { sessionId: string }) =>
-                      sessionId === first.nativeSessionId,
-                  )?.blank,
-              )
-              .toBe(false);
+            // Both sidebar targets are history. A native empty root can lose
+            // its provisional queue badge and disappear from the sidebar.
+            for (const [employee, root] of [
+              ['a', first],
+              ['b', pendingB],
+            ] as const) {
+              await writeFile(
+                join(host.root, 'fixture-plugin', `release-${employee}`),
+                '',
+              );
+              await expect(
+                guestRpc('session/prompt', {
+                  request: {
+                    sessionId: root.nativeSessionId,
+                    requestId: randomUUID(),
+                    mode: 'queue',
+                    content: [{ type: 'text', text: '历史会话恢复验收' }],
+                  },
+                }),
+              ).resolves.toEqual({ accepted: true });
+              await expect
+                .poll(
+                  async () =>
+                    (
+                      await guestRpc('session/list', { _request: {} })
+                    ).items.find(
+                      ({ sessionId }: { sessionId: string }) =>
+                        sessionId === root.nativeSessionId,
+                    )?.blank,
+                )
+                .toBe(false);
+            }
             const taskTitle = '重新核权前的自动化任务';
             scheduledTasks = [
               {
@@ -9697,6 +9715,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('button', { name: '关闭', exact: true })
             .click();
           await terminalTab.waitFor({ state: 'hidden' });
+          await waitForFocusedRoot(roots[0]!);
           const attachment = page.waitForResponse(
             (reply) =>
               new URL(reply.url()).pathname ===
@@ -9707,7 +9726,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             mimeType: 'text/plain',
             buffer: Buffer.from('Native Composer through the account Worker'),
           });
-          expect((await attachment).status()).toBe(200);
+          expect(
+            (await attachment).status(),
+            JSON.stringify(nativeAttachmentResponse),
+          ).toBe(200);
           await visibleText(page, 'account-transport.txt');
           const foreign = new URL(
             origin + '/api/v1/d-entry/account/attachment',

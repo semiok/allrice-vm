@@ -684,7 +684,13 @@ suite('A4 replay of rows persisted before the queue split', () => {
         'uncertain',
         'failed',
       ] as const) {
-        await db`update allrice_d_entry_task_queue set state=${state} where id=${unconfirmedTicket.id}`;
+        const liveClaim = state !== 'failed';
+        await db`update allrice_d_entry_task_queue set state=${state},
+          claim_id=${liveClaim ? unconfirmedDispatch!.claimId : null},
+          claim_instance_id=${liveClaim ? host.instanceId : null},
+          claim_epoch=${liveClaim ? host.leaseEpoch : null},
+          claim_generation=${liveClaim ? host.generation : null}
+          where id=${unconfirmedTicket.id}`;
         await expect(
           live.readPromptReceipt(freshContext, binding.threadId, unconfirmed),
         ).resolves.toEqual({ ...unknownFailure, state, purgedFailure: true });
