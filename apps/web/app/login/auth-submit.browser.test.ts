@@ -30,32 +30,35 @@ suite('auth submission before and after hydration', () => {
     const built = await build({
       absWorkingDir: process.cwd(),
       stdin: {
-        contents: `import {createElement} from 'react'; import {hydrateRoot} from 'react-dom/client'; import {LoginForm} from './app/login/login-form'; hydrateRoot(document.getElementById('root'),createElement(LoginForm));`,
+        contents: `
+          import './app/dsh-upstream/design-platform.css';
+          import './app/dsh-upstream/base.css';
+          import '@allrice/ui/tokens.css';
+          import './app/styles/base.css';
+          import './app/styles/auth.css';
+          import './app/login/login-v1.css';
+          import { createElement } from 'react';
+          import { hydrateRoot } from 'react-dom/client';
+          import { LoginForm } from './app/login/login-form';
+          hydrateRoot(document.getElementById('root'), createElement(LoginForm));
+        `,
         resolveDir: resolve('apps/web'),
         loader: 'tsx',
       },
       bundle: true,
       write: false,
+      outdir: '/auth-submit',
       format: 'iife',
       platform: 'browser',
       jsx: 'automatic',
+      loader: assetLoaders,
       define: { 'process.env.NODE_ENV': '"development"' },
     });
-    const cssBuilt = await build({
-      absWorkingDir: process.cwd(),
-      stdin: {
-        contents: `import './app/dsh-upstream/design-platform.css'; import './app/dsh-upstream/base.css'; import '@allrice/ui/tokens.css'; import './app/styles/base.css'; import './app/styles/auth.css'; import './app/login/login-v1.css';`,
-        resolveDir: resolve('apps/web'),
-        loader: 'ts',
-      },
-      bundle: true,
-      write: false,
-      outdir: '/auth-css',
-      loader: assetLoaders,
-    });
-    const cssFile = cssBuilt.outputFiles.find((file: { path: string }) =>
-      file.path.endsWith('.css'),
+    const script = built.outputFiles.find(({ path }) => path.endsWith('.js'));
+    const stylesheet = built.outputFiles.find(({ path }) =>
+      path.endsWith('.css'),
     );
+    if (!script || !stylesheet) throw Error('Missing login fixture assets');
     server = createServer(async (request, response) => {
       const parsed = new URL(request.url!, 'http://127.0.0.1');
       const path = parsed.pathname;
@@ -69,12 +72,12 @@ suite('auth submission before and after hydration', () => {
       }
       if (path === '/app.js') {
         response.writeHead(200, { 'content-type': 'application/javascript' });
-        response.end(built.outputFiles[0]!.contents);
+        response.end(script.contents);
         return;
       }
       if (path === '/app.css') {
         response.writeHead(200, { 'content-type': 'text/css' });
-        response.end(cssFile?.contents ?? '');
+        response.end(stylesheet.contents);
         return;
       }
       if (path === '/chatflow' || path === '/') {
