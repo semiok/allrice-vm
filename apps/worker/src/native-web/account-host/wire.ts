@@ -9,7 +9,7 @@ import {
   DEntryGoalScopeSchema,
 } from '@allrice/contracts';
 import { z } from 'zod';
-import type { AccountMcpReverseCommand } from '../../mcp-services/runtime/gateway.js';
+import type { AccountMcpReverseCommand } from '../account-capabilities/mcp/wire.js';
 import { accountTeamToolHistorySchema } from '../account-capabilities/team-lease-wire.js';
 import { accountTurnContextCommands } from '../account-capabilities/turn-context-wire.js';
 

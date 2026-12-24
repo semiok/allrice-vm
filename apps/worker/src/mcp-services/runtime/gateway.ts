@@ -23,6 +23,7 @@ import {
   decodeMcpHeader,
   type AccountMcpCall,
   type AccountMcpRpc,
+  type AccountMcpReverseCommand,
 } from '../../native-web/account-capabilities/mcp/wire.js';
 import { mcpServicesConfiguration } from '../oauth/callback.js';
 import { createFeishuOAuth } from '../oauth/feishu.js';
@@ -70,7 +71,7 @@ const headers = {
 export function decodeAccountMcpRequest(
   request: IncomingMessage,
   json: unknown,
-) {
+): AccountMcpReverseCommand {
   if (
     request.headers['mcp-session-id'] !== undefined ||
     request.headers.origin !== undefined
@@ -96,10 +97,6 @@ export function decodeAccountMcpRequest(
     throw new EgressError('DENIED');
   }
 }
-
-export type AccountMcpReverseCommand = ReturnType<
-  typeof decodeAccountMcpRequest
->;
 
 function digest(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');

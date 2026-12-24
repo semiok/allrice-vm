@@ -82,6 +82,16 @@ export type McpWire = ReturnType<typeof accountMcpWire>;
 export type AccountMcpCall = Zod.infer<McpWire['call']>;
 export type AccountMcpScope = Zod.infer<McpWire['scope']>;
 export type AccountMcpRpc = Zod.infer<McpWire['rpc']>;
+export type AccountMcpReverseCommand = {
+  command: 'mcp-runtime';
+  generation: string;
+  args: {
+    id: string;
+    mount: AccountMcpScope['mount'];
+    rpc: AccountMcpRpc;
+    call: AccountMcpCall | undefined;
+  };
+};
 export type AccountMcpPin = Zod.infer<McpWire['pin']>;
 export type AccountMcpResultRecord = Zod.infer<McpWire['record']>;
 
