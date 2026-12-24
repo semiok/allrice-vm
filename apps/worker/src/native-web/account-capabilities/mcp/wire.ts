@@ -139,7 +139,9 @@ export function accountMcpGrantMatches(
 }
 
 export function mcpArgumentsDigest(value: unknown) {
-  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  return createHash('sha256')
+    .update(JSON.stringify(value === undefined ? {} : value))
+    .digest('hex');
 }
 
 /** A native journal occurrence is known before either side touches a provider. */

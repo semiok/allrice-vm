@@ -558,6 +558,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           null,
           f.db,
         );
+        await Promise.race([
+          revoked.promise,
+          first.then(() => {
+            throw Error(
+              'Provider returned before the grant change reached its signal',
+            );
+          }),
+        ]);
         release.resolve();
         const returned = await first;
         expect(returned).toMatchObject({ error: { code: -32001 } });

@@ -1196,7 +1196,7 @@ export function createProductionAccountModel(
       readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
       pinnedLoginDeadline?: number,
       sources: readonly ModelSourceHistoryProof[] | undefined = materialHistory,
-      mcpPins = mcpAtFirstWrite,
+      mcpPins: readonly McpModelHistoryPin[] = mcpAtFirstWrite,
     ) {
       const checks: (() => void)[] = [];
       const readGrants = async (
