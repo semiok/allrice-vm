@@ -1,6 +1,7 @@
 import { StatusNotice } from '../../../apps/web/app/chatflow/workbench-panel-alert';
 import {
   createElement,
+  memo,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -123,7 +124,7 @@ declare module '@deepseek-ai/cordis' {
 }
 
 /** The owner must supply live commands. No product fixture/default port exists. */
-export function EmployeeSidebar({
+export const EmployeeSidebar = memo(function EmployeeSidebar({
   ctx,
   collapsed,
   renderSlot,
@@ -445,7 +446,7 @@ export function EmployeeSidebar({
       )}
     </>
   );
-}
+});
 
 /** Registers only after the real owner port and native layout are available. */
 export function apply(ctx: Context) {

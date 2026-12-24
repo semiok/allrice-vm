@@ -59,7 +59,10 @@ import {
   type EmployeeSidebarPort,
   type EmployeeSidebarSnapshot,
 } from './employee-sidebar';
-import { createEmployeeSidebarStatus } from './employee-sidebar-status';
+import {
+  createEmployeeSidebarStatus,
+  type SidebarNativeSessionId,
+} from './employee-sidebar-status';
 import { restoredEmployeeFileReference } from './employee-panel-references';
 import {
   accountDraftSubmission,
@@ -403,7 +406,7 @@ export function bindEmployeeAccountWorkbench(
       if (active.aborted) return;
       const listeners = new Set<() => void>();
       let sidebarSnapshot: EmployeeSidebarSnapshot | null = null;
-      let deferredSidebar: { order: number } | undefined;
+      let warmComposerReveal: { order: number } | undefined;
       let selected: EmployeeAccountActiveRoot | null = null;
       const reauthorize = new Set<string>();
       const revokedBindings = new WeakSet<
@@ -654,21 +657,45 @@ export function bindEmployeeAccountWorkbench(
           : request?.creating;
         const current = getSelected()?.root;
         const target = current?.target;
-        const activeId = creating
+        // While the current conversation stays visible, a new draft for the
+        // same employee need not repaint the sidebar before the intent is sent.
+        const pendingEmployeeAssignmentId =
+          creating &&
+          (creating.workspaceId !== target?.workspaceId ||
+            creating.employeeInstanceId !== target?.employeeInstanceId ||
+            native.layout.panelInfo.getSnapshot().activePanelId !== null)
+            ? creating.employeeInstanceId
+            : undefined;
+        const activeId = pendingEmployeeAssignmentId
           ? ''
           : expired?.threadId || target?.threadId || '';
         const activeEmployeeAssignmentId =
-          !creating && current && isUnpublished(current)
+          !pendingEmployeeAssignmentId && current && isUnpublished(current)
             ? current.target.employeeInstanceId
             : undefined;
-        const pendingEmployeeAssignmentId = creating?.employeeInstanceId;
         const activeNativeTarget =
           target?.threadId === activeId ? target : undefined;
         const previous = sidebarSnapshot;
+        const sessions =
+          publishedSidebar === sidebar && previous
+            ? previous.tree.sessions
+            : sidebar.sessions.filter((row) => !row.awaitingFirstPrompt);
+        // A new native binding can change an empty draft that has no sidebar row.
+        const sidebarRowsChanged =
+          previous &&
+          publishedSidebar !== sidebar &&
+          (previous.tree.sessions.length !== sessions.length ||
+            sessions.some(
+              (row, index) =>
+                previous.tree.sessions[index] !== row ||
+                previous.nativeSessionIds?.get(row.id) !==
+                  nativeSessionIds.get(row.id),
+            ));
+        publishedSidebar = sidebar;
         // Defer the warm selection highlight. Directory and authority changes
         // still publish any new sidebar data before the next paint.
         const deferHighlight =
-          deferredSidebar?.order === selectionOrder &&
+          warmComposerReveal?.order === selectionOrder &&
           current &&
           native.layout.panelInfo.getSnapshot().activePanelId === null;
         if (
@@ -681,7 +708,7 @@ export function bindEmployeeAccountWorkbench(
           publishedSidebar = undefined;
         } else if (
           !previous ||
-          publishedSidebar !== sidebar ||
+          sidebarRowsChanged ||
           previous.tree.workspace !== workspace ||
           previous.error !== error ||
           (!deferHighlight &&
@@ -695,14 +722,15 @@ export function bindEmployeeAccountWorkbench(
               previous.activeNativeEmployee?.employeeInstanceId !==
                 activeNativeTarget?.employeeInstanceId))
         ) {
-          publishedSidebar = sidebar;
-          const sessions = sidebar.sessions.filter(
-            (row) => !row.awaitingFirstPrompt,
-          );
+          const visibleNativeIds = new Map<string, SidebarNativeSessionId>();
+          for (const { id } of sessions) {
+            const nativeId = nativeSessionIds.get(id);
+            if (nativeId) visibleNativeIds.set(id, nativeId);
+          }
           sidebarSnapshot = {
             settingsOpen: false,
             error,
-            nativeSessionIds,
+            nativeSessionIds: visibleNativeIds,
             activeNativeEmployee: activeNativeTarget && {
               sessionId: activeNativeTarget.nativeSessionId,
               employeeInstanceId: activeNativeTarget.employeeInstanceId,
@@ -3050,8 +3078,8 @@ export function bindEmployeeAccountWorkbench(
             if (!preparation.opened) return 'opening';
           }
           committing = true;
-          const sidebarPause = confirmedWarmDraft ? { order } : undefined;
-          if (sidebarPause) deferredSidebar = sidebarPause;
+          const composerReveal = confirmedWarmDraft ? { order } : undefined;
+          if (composerReveal) warmComposerReveal = composerReveal;
           try {
             const draft: { ready?: Promise<void> } = {};
             const outcome = commit(
@@ -3169,11 +3197,11 @@ export function bindEmployeeAccountWorkbench(
           } finally {
             committing = false;
             if (signal.aborted) cancel();
-            if (sidebarPause)
+            if (composerReveal)
               queueMicrotask(() => {
                 requestAnimationFrame(() => {
-                  if (deferredSidebar !== sidebarPause) return;
-                  deferredSidebar = undefined;
+                  if (warmComposerReveal !== composerReveal) return;
+                  warmComposerReveal = undefined;
                   if (!active.aborted) publish();
                 });
               });
@@ -3839,8 +3867,8 @@ export function bindEmployeeAccountWorkbench(
       });
       const offPanel = native.layout.panelInfo.subscribe(() => {
         const panelId = native.layout.panelInfo.getSnapshot().activePanelId;
-        if (deferredSidebar && panelId !== null) {
-          deferredSidebar = undefined;
+        if (warmComposerReveal && panelId !== null) {
+          warmComposerReveal = undefined;
           publish();
         }
         if (
@@ -3963,6 +3991,8 @@ export function bindEmployeeAccountWorkbench(
               employeeName,
               {
                 loginSessionId,
+                isRevealingWarmComposer: () =>
+                  warmComposerReveal?.order === selectionOrder,
                 catalogScope({ workspaceId, employeeInstanceId }, signal) {
                   const { organizationId, personId } = port.principal;
                   const workspace = port.getDirectory()?.workspace;

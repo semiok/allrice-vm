@@ -122,6 +122,7 @@ type Example = {
   | { kind: 'science'; pack: IndustryPackGuide; entry: ScienceGuideEntry }
 );
 type GuideSources = Omit<NewSessionGuideSources, 'watchIndustry'> & {
+  isRevealingWarmComposer(): boolean;
   watchIndustry(
     scope: VocationalSkillScope,
     signal: AbortSignal,
@@ -220,9 +221,9 @@ export function bindEmployeeNewSessionGuide(
     ctx.slots.register(
       { name: 'conversation.input.dock', id: 'allrice-new-session-guide' },
       (props: InputDock) => {
-        const root = useSyncExternalStore(
-          selection.subscribe,
-          selection.getSnapshot,
+        // Mount the guide after the warm editor has committed and taken focus.
+        const root = useSyncExternalStore(selection.subscribe, () =>
+          sources.isRevealingWarmComposer() ? null : selection.getSnapshot(),
         );
         const hasTargets = props.useConversation(
           (value) => value.activeTargets.size > 0,

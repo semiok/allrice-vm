@@ -334,7 +334,11 @@ export function watchGuideIndustry(
     const attempt = AbortSignal.any([signal, controller.signal]);
     try {
       const { packs } = await readIndustryPackCatalog(scope, attempt);
-      if (attempt.aborted || !view.current()) return;
+      if (attempt.aborted) return;
+      if (!view.current()) {
+        stale = true;
+        return;
+      }
       publish(
         readEnabled(packs).map((pack) => ({
           id: pack.packId,
