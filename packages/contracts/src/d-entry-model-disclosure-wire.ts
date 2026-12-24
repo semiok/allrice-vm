@@ -79,6 +79,7 @@ export const mcpModelHistoryLimit = 128;
 
 export function mcpModelHistoryPinSchema(z: typeof Zod) {
   return z.strictObject({
+    workspaceId: z.uuid(),
     employeeInstanceId: z.uuid(),
     appKey: z.enum(['feishu', 'notion', 'github', 'linear', 'gmail']),
     generation: z.int().positive(),

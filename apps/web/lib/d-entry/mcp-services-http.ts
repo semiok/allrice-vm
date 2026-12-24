@@ -548,19 +548,11 @@ export async function getMcpOAuthCallback(request: Request, route: OAuthRoute) {
 
 type ReceiptRoute = { params: Promise<{ app: string; receiptId: string }> };
 
-export function getPendingMcpServiceReceipt(request: Request, route: AppRoute) {
-  return publishResource(request, async (publish) => {
-    const app = await parseApp(route);
-    const context = await authority(request);
-    await publish(context, (tx) => projectMcpReceipt(context, app, null, tx));
-  });
-}
-
 async function projectMcpReceipt(
   context: Awaited<ReturnType<typeof authority>>,
   app: McpServiceAppKey,
   id: string | null,
-  tx: McpServiceReadTransaction,
+  tx?: McpServiceReadTransaction,
 ) {
   const row = await readMcpRuntimeReceipt(context, app, id, tx);
   return {
@@ -573,34 +565,58 @@ async function projectMcpReceipt(
   };
 }
 
-function mcpServiceReceipt(
+export async function getPendingMcpServiceReceipt(
   request: Request,
-  route: ReceiptRoute,
-  acknowledge: boolean,
+  route: AppRoute,
 ) {
-  return publishResource(request, async (publish) => {
-    const { app: key, receiptId } = await route.params;
-    const app = McpServiceAppKeySchema.parse(key);
-    const id = z.uuid().parse(receiptId);
-    if (acknowledge) {
-      writeOrigin(request);
-      z.strictObject({ checkedProvider: z.literal(true) }).parse(
-        await bodyJson(request),
-      );
-    }
+  try {
+    const app = await parseApp(route);
     const context = await authority(request);
-    if (acknowledge) await acknowledgeMcpRuntimeReceipt(context, app, id);
-    await publish(context, (tx) => projectMcpReceipt(context, app, id, tx));
-  });
+    const value = await withQueuedDatabaseRead(request.signal, () =>
+      projectMcpReceipt(context, app, null),
+    );
+    return Response.json(value, { headers: privateHeaders });
+  } catch (error) {
+    return problem(error);
+  }
 }
 
-export function getMcpServiceReceipt(request: Request, route: ReceiptRoute) {
-  return mcpServiceReceipt(request, route, false);
+async function parseReceipt(route: ReceiptRoute) {
+  const { app, receiptId } = await route.params;
+  return {
+    app: McpServiceAppKeySchema.parse(app),
+    id: z.uuid().parse(receiptId),
+  };
+}
+
+export async function getMcpServiceReceipt(
+  request: Request,
+  route: ReceiptRoute,
+) {
+  try {
+    const { app, id } = await parseReceipt(route);
+    const context = await authority(request);
+    const value = await withQueuedDatabaseRead(request.signal, () =>
+      projectMcpReceipt(context, app, id),
+    );
+    return Response.json(value, { headers: privateHeaders });
+  } catch (error) {
+    return problem(error);
+  }
 }
 
 export function acknowledgeMcpServiceReceipt(
   request: Request,
   route: ReceiptRoute,
 ) {
-  return mcpServiceReceipt(request, route, true);
+  return publishResource(request, async (publish) => {
+    const { app, id } = await parseReceipt(route);
+    writeOrigin(request);
+    z.strictObject({ checkedProvider: z.literal(true) }).parse(
+      await bodyJson(request),
+    );
+    const context = await authority(request);
+    await acknowledgeMcpRuntimeReceipt(context, app, id);
+    await publish(context, (tx) => projectMcpReceipt(context, app, id, tx));
+  });
 }

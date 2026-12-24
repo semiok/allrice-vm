@@ -4,7 +4,7 @@ alter table allrice_user_mcp_connections
   add column feishu_tool_grants text[] not null default '{}';
 
 -- The native call owns the only admission to an irreversible provider write.
--- Store unknown before dispatch so process death cannot authorize a replay.
+-- Reserve before dispatch so process death cannot authorize a replay.
 create table allrice_user_mcp_operation_receipts (
   id uuid primary key,
   organization_id uuid not null,
@@ -17,7 +17,7 @@ create table allrice_user_mcp_operation_receipts (
   tool text not null,
   connection_generation integer not null check (connection_generation > 0),
   arguments_digest text not null check (arguments_digest ~ '^[0-9a-f]{64}$'),
-  outcome text not null check (outcome in ('unknown','succeeded','rejected','user_checked')),
+  outcome text not null check (outcome in ('dispatching','unknown','succeeded','rejected','user_checked')),
   provider_reference text check (length(provider_reference) between 1 and 256),
   created_at timestamptz not null default clock_timestamp(),
   settled_at timestamptz,
@@ -25,17 +25,17 @@ create table allrice_user_mcp_operation_receipts (
   foreign key (organization_id, workspace_id, person_id, app_key)
     references allrice_user_mcp_connections(organization_id, workspace_id, person_id, app_key)
     on delete cascade,
-  check ((outcome = 'unknown') = (settled_at is null)),
-  check (acknowledged_at is null or outcome <> 'unknown')
+  check ((outcome in ('dispatching','unknown')) = (settled_at is null)),
+  check (acknowledged_at is null or outcome in ('succeeded','rejected','user_checked'))
 );
 
-create unique index allrice_user_mcp_receipts_unresolved
-  on allrice_user_mcp_operation_receipts(organization_id, workspace_id, person_id, app_key)
-  where acknowledged_at is null;
+create index allrice_user_mcp_receipts_unresolved
+  on allrice_user_mcp_operation_receipts(organization_id, workspace_id, person_id, app_key, created_at)
+  where outcome in ('dispatching','unknown');
 
 create index allrice_user_mcp_receipts_task_pending
   on allrice_user_mcp_operation_receipts(organization_id, workspace_id, task_id)
-  where acknowledged_at is null;
+  where outcome in ('dispatching','unknown');
 
 -- After commit, stop requests whose connection, app or employee grant changed.
 -- The database check at each dispatch stage remains authoritative.

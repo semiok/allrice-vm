@@ -564,6 +564,8 @@ export async function lockDEntryModelDisclosure(
       mcpScope,
       [...new Set(mcpPins.map(({ employeeInstanceId }) => employeeInstanceId))],
       [...new Set(mcpPins.map(({ appKey }) => appKey))],
+      false,
+      [...new Set(mcpPins.map((pin) => pin.workspaceId))],
     );
   const mcpAllowed = await readMcpRuntimeDisclosure(tx, mcpScope, mcpPins);
 

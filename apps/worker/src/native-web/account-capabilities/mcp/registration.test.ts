@@ -38,6 +38,7 @@ it('mounts the production native registration and carries committed parallel cal
     nativeAttemptId: randomUUID(),
   };
   const pin = {
+    workspaceId: randomUUID(),
     employeeInstanceId: randomUUID(),
     appKey: 'gmail' as const,
     generation: 1,
@@ -331,6 +332,29 @@ it('mounts the production native registration and carries committed parallel cal
     };
     const trimmed = await mcp.prepareModel(withOldUpdate, signal);
     expect(trimmed?.project(withOldUpdate).toolHistory).toBeUndefined();
+    const loaderResult = agent.session
+      .snapshotEvents()
+      .find((event) => event.type === 'tool/result' && event.data.step === 1);
+    if (loaderResult?.type !== 'tool/result')
+      throw Error('Missing native loader result');
+    const withLoaderPair = {
+      ...withOldUpdate,
+      messages: [loaded.message, loaderResult.data.message],
+      toolHistory: {
+        ...withOldUpdate.toolHistory,
+        updates: [
+          {
+            ...withOldUpdate.toolHistory.updates[0]!,
+            messageId: loaded.message.id,
+          },
+        ],
+      },
+    };
+    const loaderFallback = await mcp.prepareModel(withLoaderPair, signal);
+    expect(loaderFallback?.project(withLoaderPair)).toEqual({
+      ...outbound,
+      messages: withLoaderPair.messages,
+    });
   } finally {
     active.abort();
     await ctx.fiber.dispose();
@@ -345,6 +369,7 @@ it('removes derived replies and compacted content with revoked pins, preserving 
     content: [{ type: 'text', text: 'private paraphrase' }],
   });
   const pin = {
+    workspaceId: randomUUID(),
     employeeInstanceId: randomUUID(),
     appKey: 'feishu',
     generation: 2,

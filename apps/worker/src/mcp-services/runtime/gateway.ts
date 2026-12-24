@@ -1,9 +1,13 @@
+import {
+  accountToolAdmissions,
+  accountWriteClockSkewMs,
+  accountWriteRegistrationMs,
+} from '../../native-web/account-host/state.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
 import {
   finishDEntryA2Write,
   getDatabase,
-  lockDEntryA2AttachmentOperation,
   recordDEntryA2Write,
 } from '@allrice/database';
 import {
@@ -44,6 +48,7 @@ import {
   managedFeishuDownload,
   McpProviderNotAccepted,
   providerModelText,
+  pinnedMcpProviderFetch,
   type McpProviderResult,
 } from '../providers/execute.js';
 import { createMcpRuntimeAdmission } from './admission.js';
@@ -261,7 +266,7 @@ export function createAccountMcpGateway(options: {
 }) {
   const db = () => options.db ?? getDatabase();
   const config = options.configuration ?? mcpServicesConfiguration();
-  const fetchProvider = options.fetchProvider ?? fetch;
+  const fetchProvider = options.fetchProvider ?? pinnedMcpProviderFetch;
   const feishuOAuth = createFeishuOAuth(fetchProvider);
   const watchGrant = observeGrantChanges(db, options.lifetime);
 
@@ -384,30 +389,61 @@ export function createAccountMcpGateway(options: {
         return send({ receipt: receipt && { outcome: receipt.outcome } });
       }
       if (rpc.method === 'allrice/ack') {
-        if (tool?.access !== 'write') throw new EgressError('DENIED');
-        await admission.withCall(
-          { ...authorizedCall, lock: true },
-          (scope, _context, _current, tx) =>
+        const binding = request.origin?.binding;
+        if (tool?.access !== 'write' || !binding)
+          throw new EgressError('DENIED');
+        await withMcpServiceTransaction(
+          db(),
+          (tx) =>
             acknowledgeDeliveredMcpOperation(
               tx,
-              { ...scope, appKey },
-              id,
-              scope.employeeInstanceId,
-              request.id,
-              call.taskId,
+              {
+                organizationId: binding.organizationId,
+                workspaceId: binding.workspaceId,
+                personId: binding.personId,
+                appKey,
+              },
+              {
+                id,
+                generation: mount.generation,
+                taskId: call.taskId,
+                employeeInstanceId: binding.employeeInstanceId,
+                nativeSessionId: request.id,
+                argumentsDigest: call.argumentsDigest,
+              },
             ),
+          'mcp-services.runtime-ack',
         );
         return send({});
       }
       if (rpc.method === 'allrice/authorize-attachment') {
         if (appKey !== 'feishu' || !name.startsWith('download_'))
           throw new EgressError('DENIED');
-        await admission.withCall(
-          { ...authorizedCall, lock: true, write: true },
+        const { issuedAt } = z.object({ issuedAt: z.int() }).parse(rpc.params);
+        const tools = accountToolAdmissions(request.entry);
+        const assertOpen = () => {
+          const age = Date.now() - issuedAt;
+          signal.throwIfAborted();
+          if (
+            age >= accountWriteRegistrationMs ||
+            age < -accountWriteClockSkewMs ||
+            tools.discarded.has(id)
+          )
+            throw new EgressError('DENIED');
+        };
+        assertOpen();
+        if (
+          tools.pending.has(id) ||
+          tools.pending.size >= 32 ||
+          tools.discarded.size >= 1024
+        )
+          throw new EgressError('DENIED');
+        const begin = admission.withCall(
+          { ...authorizedCall, lock: true, operationId: id },
           async (_scope, _context, current, tx) => {
+            assertOpen();
             if (!('tools' in current) || !current.tools.includes(name))
               throw new EgressError('DENIED');
-            await lockDEntryA2AttachmentOperation(tx, id);
             await recordDEntryA2Write(
               tx,
               request.entry.host,
@@ -417,10 +453,21 @@ export function createAccountMcpGateway(options: {
             );
           },
         );
-        return send({});
+        tools.pending.set(id, begin);
+        try {
+          await begin;
+          assertOpen();
+          return send({});
+        } finally {
+          tools.pending.delete(id);
+        }
       }
       const prepared = await admission.withCall(
-        authorizedCall,
+        {
+          ...authorizedCall,
+          lock: true,
+          requireWriteAuthority: tool?.access === 'write',
+        },
         (scope, context, authority) => ({
           scope,
           context,
@@ -434,17 +481,22 @@ export function createAccountMcpGateway(options: {
       const { input } = prepared;
       if (!tool || !input)
         return responseError(response, rpc, -32602, 'Tool unavailable', true);
-      const publish = (result: object, providerResult = false) => {
+      async function publish(
+        result: object,
+        providerResult = false,
+        attachment = false,
+      ) {
         const payload = encode(result);
-        return admission.withCall(
+        await admission.withCall(
           { ...authorizedCall, lock: true },
           (_scope, _context, live) => {
             if (providerResult && 'tools' in live && !live.tools.includes(name))
               throw new EgressError('DENIED');
-            return responseResult(response, signal, payload);
+            if (!attachment) responseResult(response, signal, payload);
           },
         );
-      };
+        if (attachment) responseResult(response, signal, payload);
+      }
       if ('invalidFields' in input) {
         return await publish(
           textResult(
@@ -503,6 +555,7 @@ export function createAccountMcpGateway(options: {
           signal: providerSignal,
           lock: true,
           write: writing,
+          ...(writing && { operationId: id }),
         },
         async (scope, _context, current, tx) => {
           assertUnchanged(current);
@@ -521,7 +574,6 @@ export function createAccountMcpGateway(options: {
             },
           );
           if (receipt.claimed) {
-            await lockDEntryA2AttachmentOperation(tx, id);
             await recordDEntryA2Write(
               tx,
               request.entry.host,
@@ -535,28 +587,39 @@ export function createAccountMcpGateway(options: {
         },
       );
       if (dispatch?.claimed === false) {
-        // A settled receipt is the answer to a duplicate, never another send.
+        const { receipt } = dispatch;
+        if (receipt.outcome === 'unknown')
+          return await publish(pendingReceipt(receipt.id, appKey));
+        if (receipt.outcome === 'dispatching')
+          return await publish(
+            textResult(
+              `同一次操作正在执行，回执 ${receipt.id}。请等待原调用结束。`,
+              { error: true, meta: { notDispatched: true } },
+            ),
+          );
         return await publish(
-          dispatch.receipt.outcome === 'unknown'
-            ? pendingReceipt(dispatch.receipt.id, appKey)
-            : textResult(
-                `原操作已处理，回执 ${dispatch.receipt.id}，状态 ${dispatch.receipt.outcome}。如未收到结果，请核对原回执。`,
-                {
-                  ...(dispatch.receipt.outcome === 'succeeded'
-                    ? dispatch.receipt.id === id
-                      ? { meta: { acknowledgement: id } }
-                      : { error: true, meta: { unknown: dispatch.receipt.id } }
-                    : { meta: { notDispatched: true } }),
-                },
-              ),
+          textResult(
+            `原操作已处理，回执 ${receipt.id}，状态 ${receipt.outcome}。`,
+            {
+              meta:
+                receipt.outcome === 'succeeded'
+                  ? { acknowledgement: id }
+                  : { notDispatched: true },
+            },
+          ),
         );
       }
 
       const ledger = { ...prepared.scope, appKey };
       const sendProvider: typeof fetch = (url, init) => {
         providerSignal.throwIfAborted();
-        mayHaveDispatched = true;
-        return fetchProvider(url, init);
+        const enter = () => {
+          mayHaveDispatched = true;
+        };
+        if (!options.fetchProvider)
+          return pinnedMcpProviderFetch(url, init, enter);
+        enter();
+        return options.fetchProvider(url, init);
       };
       let upstream: McpProviderResult;
       try {
@@ -608,14 +671,23 @@ export function createAccountMcpGateway(options: {
       } catch (error) {
         const refused =
           !mayHaveDispatched || error instanceof McpProviderNotAccepted;
-        if (writing && refused)
-          await settleMcpRuntimeOperation(db(), ledger, id, 'rejected', null);
+        if (writing)
+          await settleMcpRuntimeOperation(
+            db(),
+            ledger,
+            id,
+            refused ? 'rejected' : 'unknown',
+            null,
+          );
         return await publish(
           writing && !refused
             ? pendingReceipt(id, appKey)
             : textResult(
                 refused
-                  ? '应用拒绝了请求。请核对连接权限和目标资源。'
+                  ? error instanceof McpProviderNotAccepted &&
+                    error.reason === 'parameters'
+                    ? '应用未执行请求。请核对参数格式、必填字段和目标标识后重试。'
+                    : '应用未执行请求。请核对连接权限及目标资源是否存在。'
                   : '暂时无法读取应用结果。',
                 {
                   error: true,
@@ -651,6 +723,7 @@ export function createAccountMcpGateway(options: {
               },
             ),
         true,
+        upstream.kind === 'download',
       );
     } catch (error) {
       if (signal.aborted || response.headersSent || response.destroyed)
@@ -673,15 +746,18 @@ export function createAccountMcpGateway(options: {
     } finally {
       if (registration) {
         const id = registration;
-        await withMcpServiceTransaction(db(), (tx) =>
-          finishDEntryA2Write(
-            tx,
-            request.entry.host,
-            request.job.jobId,
-            request.id,
-            id,
-            'possibly-committed',
-          ),
+        await withMcpServiceTransaction(
+          db(),
+          (tx) =>
+            finishDEntryA2Write(
+              tx,
+              request.entry.host,
+              request.job.jobId,
+              request.id,
+              id,
+              'possibly-committed',
+            ),
+          'mcp-services.runtime-a2-join',
         );
       }
     }

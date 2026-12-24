@@ -25,7 +25,9 @@ export type McpProviderResult =
   | { kind: 'download'; file: McpDownload };
 
 export class McpProviderNotAccepted extends Error {
-  constructor() {
+  constructor(
+    readonly reason: 'parameters' | 'resource' | 'permission' = 'permission',
+  ) {
     super('MCP_PROVIDER_NOT_ACCEPTED');
   }
 }
@@ -53,15 +55,18 @@ export async function boundedBytes(response: Response, limit: number) {
   }
 }
 
+async function assertAcceptedHttp(response: Response) {
+  if (response.ok) return;
+  await response.body?.cancel().catch(() => {});
+  if ([400, 422].includes(response.status))
+    throw new McpProviderNotAccepted('parameters');
+  if ([401, 403].includes(response.status)) throw new McpProviderNotAccepted();
+  if (response.status === 404) throw new McpProviderNotAccepted('resource');
+  throw new McpServiceError('MCP_PROVIDER_UNAVAILABLE');
+}
+
 async function json(response: Response) {
-  // Auth and entitlement denials at the provider front door are definitive.
-  // Treat other failures conservatively. A proxy 5xx can follow a write.
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    if ([401, 403].includes(response.status))
-      throw new McpProviderNotAccepted();
-    throw new McpServiceError('MCP_PROVIDER_UNAVAILABLE');
-  }
+  await assertAcceptedHttp(response);
   return JSON.parse(
     (await boundedBytes(response, mcpJsonMaxBytes)).toString('utf8'),
   ) as unknown;
@@ -78,7 +83,7 @@ const wikiNode = z.object({
   }),
 });
 const hostedReply = z.object({
-  successful: z.literal(true),
+  successful: z.boolean(),
   data: z.unknown(),
   log_id: z.string().max(256).optional(),
 });
@@ -107,18 +112,35 @@ function providerReference(data: unknown): string | null {
   return null;
 }
 
-export const managedFeishuDownload: typeof fetch = (input, init) => {
-  if (typeof input !== 'string' || !init?.signal || init.method !== 'GET')
+export function pinnedMcpProviderFetch(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  beforeConnect?: () => void,
+  responseMaxBytes = mcpJsonMaxBytes,
+) {
+  if (typeof input !== 'string' || !init?.signal)
     throw new McpServiceError('MCP_PROVIDER_UNAVAILABLE');
+  const url = new URL(input);
+  if (
+    url.origin !== 'https://open.feishu.cn' &&
+    url.origin !== 'https://backend.composio.dev'
+  )
+    throw new McpServiceError('MCP_PROVIDER_UNAVAILABLE');
+  const signal = init.signal;
   return createPinnedMcpFetch({
-    endpoint: input,
-    bearerToken:
-      new Headers(init.headers).get('authorization')?.slice(7) ?? null,
-    assertAuthorized: async () => init.signal?.throwIfAborted(),
-    signal: init.signal,
-    responseMaxBytes: mcpAttachmentMaxBytes,
+    endpoint: url.href,
+    oauthNetwork: true,
+    providerApi: true,
+    bearerToken: null,
+    assertAuthorized: async () => signal.throwIfAborted(),
+    signal,
+    responseMaxBytes,
+    ...(beforeConnect && { beforeConnect }),
   })(input, init);
-};
+}
+
+export const managedFeishuDownload: typeof fetch = (input, init) =>
+  pinnedMcpProviderFetch(input, init, undefined, mcpAttachmentMaxBytes);
 
 type FeishuTool = Extract<
   ReturnType<ProviderTool['prepare']>,
@@ -210,7 +232,17 @@ export async function executeFeishuTool(input: {
   };
   const read = async (spec: FeishuRequest) => {
     const reply = feishuReply.parse(await json(await request(spec)));
-    if (reply.code === 99991679) throw new McpProviderNotAccepted();
+    // Feishu documents these as definite input, lookup, or authorization refusals.
+    if ([1770001, 99991674, 99991675].includes(reply.code))
+      throw new McpProviderNotAccepted('parameters');
+    if ([1770002, 99991201].includes(reply.code))
+      throw new McpProviderNotAccepted('resource');
+    if (
+      [
+        99991663, 99991668, 99991672, 99991673, 99991676, 99991677, 99991679,
+      ].includes(reply.code)
+    )
+      throw new McpProviderNotAccepted();
     if (reply.code !== 0) throw new McpServiceError('MCP_PROVIDER_UNAVAILABLE');
     return reply.data;
   };
@@ -227,10 +259,7 @@ export async function executeFeishuTool(input: {
   }
   if (tool.filename) {
     const file = await request(spec, true);
-    if (!file.ok) {
-      await file.body?.cancel().catch(() => {});
-      throw new McpServiceError('MCP_PROVIDER_UNAVAILABLE');
-    }
+    await assertAcceptedHttp(file);
     const bytes = await boundedBytes(file, mcpAttachmentMaxBytes);
     if (
       [token, ...(input.sensitive ?? [])].some(
@@ -282,6 +311,7 @@ export async function executeHostedTool(input: {
     },
   );
   const result = hostedReply.parse(await json(response));
+  if (!result.successful) throw new McpProviderNotAccepted('parameters');
   return {
     kind: 'data',
     value: result.data,

@@ -108,13 +108,17 @@ export function subjectFilter(sql: Sql, scope: McpServiceScope) {
 }
 
 // Keep current subject access and protected data in the same read snapshot.
-export function liveMcpServiceSubject(sql: Sql, scope: McpServiceScope) {
+export function liveMcpServiceSubject(
+  sql: Sql,
+  scope: McpServiceScope,
+  workspace = sql`${scope.workspaceId}`,
+) {
   return sql`exists (
     select 1 from allrice_sessions s
     join allrice_users u on u.id=s.user_id and u.status='active'
     join allrice_organizations org on org.id=${scope.organizationId} and org.archived_at is null
     join allrice_workspaces w on w.organization_id=${scope.organizationId}
-      and w.id=${scope.workspaceId} and w.archived_at is null
+      and w.id=${workspace} and w.archived_at is null
     where s.id=${scope.loginSessionId} and s.user_id=${scope.personId}
       and s.revoked_at is null and s.expires_at > clock_timestamp()
       and exists (

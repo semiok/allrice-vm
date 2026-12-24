@@ -60,6 +60,7 @@ export type Entry = {
   goalExpected?: boolean;
   modelSyncFence?: boolean;
   retiring?: Promise<void>;
+  toolAdmission?: AccountWriteAdmissions;
   terminalAdmission?: {
     pending: Map<string, Promise<void>>;
     discarded: Map<string, number>;
@@ -70,6 +71,25 @@ export type Entry = {
   >;
   openingDelegationRoots?: Set<string>;
 };
+
+type AccountWriteAdmissions = {
+  pending: Map<string, Promise<unknown>>;
+  discarded: Map<string, number>;
+};
+
+export const accountWriteRegistrationMs = 120_000;
+export const accountWriteClockSkewMs = 30_000;
+
+export function accountToolAdmissions(entry: Entry) {
+  const admissions = (entry.toolAdmission ??= {
+    pending: new Map(),
+    discarded: new Map(),
+  });
+  const now = Date.now();
+  for (const [operationId, until] of admissions.discarded)
+    if (until <= now) admissions.discarded.delete(operationId);
+  return admissions;
+}
 
 export type AccountHostInput = {
   native: Pick<MicrosandboxPersonVm, 'openAccountWebGuest'>;

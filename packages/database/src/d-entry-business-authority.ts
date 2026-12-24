@@ -445,7 +445,20 @@ export async function hasUnsettledDEntryRootEffects(
     for (const { id } of runs)
       continuing.push(...(await continuingProjectServiceIds(tx, id)));
   }
-  const [pending] = await tx`select r.id ${scopedRuns}
+  const [pending] = await tx`
+    with expired_mcp as (
+      update allrice_user_mcp_operation_receipts receipt set outcome='unknown'
+      from allrice_d_entry_task_queue q
+      where q.id=receipt.task_id
+        and q.organization_id=${root.organizationId} and q.workspace_id=${root.workspaceId}
+        and q.person_id=${root.personId} and q.vm_id=${root.vmId}
+        and q.thread_id=${root.threadId} and q.native_session_id=${root.nativeSessionId}
+        and receipt.organization_id=q.organization_id and receipt.workspace_id=q.workspace_id
+        and receipt.person_id=q.person_id and receipt.outcome='dispatching'
+        and receipt.created_at <= clock_timestamp() - interval '60 seconds'
+      returning receipt.id
+    )
+    select r.id ${scopedRuns}
       and (r.state in ('queued','running','waiting_approval','needs_attention')
         or ${unsettledDEntryToolOperations(tx, { ...root, runId: tx`r.id` }, continuing)}
         or exists (
@@ -461,10 +474,11 @@ export async function hasUnsettledDEntryRootEffects(
     select q.id from allrice_d_entry_task_queue q
     join allrice_user_mcp_operation_receipts receipt on receipt.task_id=q.id
       and receipt.organization_id=q.organization_id and receipt.workspace_id=q.workspace_id
-      and receipt.person_id=q.person_id and receipt.acknowledged_at is null
+      and receipt.person_id=q.person_id and receipt.outcome='unknown'
     where q.organization_id=${root.organizationId} and q.workspace_id=${root.workspaceId}
       and q.person_id=${root.personId} and q.vm_id=${root.vmId}
       and q.thread_id=${root.threadId} and q.native_session_id=${root.nativeSessionId}
+    union all select id from expired_mcp
     limit 1`;
   return Boolean(pending);
 }

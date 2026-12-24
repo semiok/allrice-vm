@@ -14,6 +14,7 @@ const presetHosts = new Set([
   'api.githubcopilot.com',
   'github.com',
   'open.feishu.cn',
+  'backend.composio.dev',
 ]);
 
 export function validateMcpEndpoint(input: string) {
@@ -38,6 +39,8 @@ export function createPinnedMcpFetch(input: {
   signal: AbortSignal;
   assertAuthorized: () => Promise<void>;
   oauthNetwork?: boolean;
+  providerApi?: boolean;
+  beforeConnect?: () => void;
   responseMaxBytes?: number;
 }): typeof fetch {
   const endpoint = new URL(input.endpoint);
@@ -54,7 +57,12 @@ export function createPinnedMcpFetch(input: {
     );
     if (
       url.href !== endpoint.href ||
-      !['GET', 'POST', 'DELETE'].includes(init?.method ?? 'GET')
+      ![
+        'GET',
+        'POST',
+        'DELETE',
+        ...(input.providerApi ? ['PUT'] : []),
+      ].includes(init?.method ?? 'GET')
     )
       throw new McpError('MCP_SOURCE_DENIED');
     await input.assertAuthorized();
@@ -108,6 +116,8 @@ export function createPinnedMcpFetch(input: {
       input.signal,
       ...(init?.signal ? [init.signal] : []),
     ]);
+    signal.throwIfAborted();
+    input.beforeConnect?.();
     return new Promise<Response>((resolve, reject) => {
       const request = httpsRequest(
         url,

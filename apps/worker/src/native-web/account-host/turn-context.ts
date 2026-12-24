@@ -1,3 +1,4 @@
+import { bplabsFeishuOrganizationId } from '@allrice/database/mcp-services';
 import {
   UuidSchema,
   brandMediaPluginPublished,
@@ -66,10 +67,17 @@ type TurnHost = Pick<Entry, 'adapter' | 'stop' | 'host' | 'mcpServices'>;
  * This carries no authorization or provider data. The gateway revalidates. */
 function mcpCandidate(tx: Transaction, entry: TurnHost) {
   return entry.mcpServices
-    ? tx`exists (
+    ? tx`q.input->>'teamReturnToLead' is distinct from 'true' and exists (
         select 1 from allrice_user_mcp_connections c
+        join allrice_organizations org on org.id=c.organization_id and org.archived_at is null
+        left join allrice_organization_oauth_apps f
+          on c.app_key='feishu' and f.organization_id=c.organization_id and f.provider='feishu'
         where c.organization_id=q.organization_id and c.workspace_id=q.workspace_id
           and c.person_id=q.person_id and c.status='active'
+          and (c.app_key<>'feishu' or case when f.provider is null then
+            org.id=${bplabsFeishuOrganizationId} and org.slug='bplabs' and c.oauth_app_revision=0
+            else f.enabled and f.encrypted_app_secret is not null
+              and f.app_id=c.oauth_app_id and f.revision=c.oauth_app_revision end)
           and not exists (
             select 1 from allrice_user_mcp_employee_exclusions x
             where x.organization_id=c.organization_id and x.workspace_id=c.workspace_id

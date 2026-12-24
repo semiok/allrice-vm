@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, mkdtemp, open, rename, rm } from 'node:fs/promises';
+import { chown, mkdir, mkdtemp, open, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { accountMcpFileLimit } from './wire.js';
 
@@ -27,56 +27,90 @@ export async function placeMcpAttachment(input: {
 
   const flags =
     constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
-  const root = await open(cwd, flags);
+  const work = await open('/work', flags);
   try {
-    const rootStat = await root.stat();
-    const parent = '/proc/self/fd/' + root.fd;
-    const name = 'feishu-imports';
-    const directory = join(parent, name);
-    const created = await mkdir(directory, { mode: 0o700 }).then(
-      () => true,
-      (error: NodeJS.ErrnoException) => {
-        if (error.code !== 'EEXIST') throw error;
-        return false;
-      },
+    const workStat = await work.stat();
+    if (workStat.uid !== 0 || workStat.mode & 0o7022)
+      throw Error('MCP_FILE_PUBLICATION_DENIED');
+    const parent = '/proc/self/fd/' + work.fd;
+    const privateRoot = await open(
+      join(parent, '.allrice-host-private'),
+      flags,
     );
-    const destination = await open(directory, flags);
     try {
-      const stat = await destination.stat();
-      if (stat.dev !== rootStat.dev || stat.mode & 0o7077)
+      const privateStat = await privateRoot.stat();
+      if (
+        privateStat.uid !== 0 ||
+        privateStat.dev !== workStat.dev ||
+        (privateStat.mode & 0o7777) !== 0o700
+      )
         throw Error('MCP_FILE_PUBLICATION_DENIED');
-      if (created && stat.uid === process.getuid?.())
-        await destination.chown(rootStat.uid, rootStat.gid);
-      const current = await destination.stat();
-      if (current.uid !== rootStat.uid || current.gid !== rootStat.gid)
-        throw Error('MCP_FILE_PUBLICATION_DENIED');
-      const privateStaging = await mkdtemp(
-        '/work/.allrice-host-private/mcp-import-',
-      );
+      const root = await open(cwd, flags);
       try {
-        const scratch = join(privateStaging, 'contents');
-        const output = await open(scratch, 'wx', 0o400);
-        try {
-          await output.writeFile(bytes, { signal });
-          await output.chown(rootStat.uid, rootStat.gid);
-        } finally {
-          await output.close();
-        }
-        await input.authorize();
-        signal.throwIfAborted();
-        const basename = randomUUID() + '-' + file.filename;
-        await rename(
-          scratch,
-          join('/proc/self/fd/' + destination.fd, basename),
+        const rootStat = await root.stat();
+        if (
+          rootStat.uid !== 199_999 ||
+          rootStat.gid !== 199_999 ||
+          rootStat.dev !== workStat.dev
+        )
+          throw Error('MCP_FILE_PUBLICATION_DENIED');
+        const staging = await mkdtemp(
+          join('/proc/self/fd/' + privateRoot.fd, 'mcp-import-'),
         );
-        return { path: name + '/' + basename, bytes: bytes.length };
+        try {
+          const directory = join(staging, 'feishu-imports');
+          await mkdir(directory, { mode: 0o700 });
+          const basename = randomUUID() + '-' + file.filename;
+          const staged = join(directory, basename);
+          const output = await open(staged, 'wx', 0o400);
+          try {
+            await output.writeFile(bytes, { signal });
+            await output.chown(rootStat.uid, rootStat.gid);
+            await output.sync();
+          } finally {
+            await output.close();
+          }
+          await chown(directory, rootStat.uid, rootStat.gid);
+          const target = join('/proc/self/fd/' + root.fd, 'feishu-imports');
+          await input.authorize();
+          signal.throwIfAborted();
+          try {
+            // A newly published directory is already nonempty and owned by
+            // the employee. Concurrent imports cannot replace it with theirs.
+            await rename(directory, target);
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code !== 'EEXIST' && code !== 'ENOTEMPTY') throw error;
+            const destination = await open(target, flags);
+            try {
+              const stat = await destination.stat();
+              if (
+                stat.dev !== rootStat.dev ||
+                stat.mode & 0o7077 ||
+                stat.uid !== rootStat.uid ||
+                stat.gid !== rootStat.gid
+              )
+                throw Error('MCP_FILE_PUBLICATION_DENIED');
+              signal.throwIfAborted();
+              await rename(
+                staged,
+                join('/proc/self/fd/' + destination.fd, basename),
+              );
+            } finally {
+              await destination.close();
+            }
+          }
+          return { path: 'feishu-imports/' + basename, bytes: bytes.length };
+        } finally {
+          await rm(staging, { force: true, recursive: true });
+        }
       } finally {
-        await rm(privateStaging, { force: true, recursive: true });
+        await root.close();
       }
     } finally {
-      await destination.close();
+      await privateRoot.close();
     }
   } finally {
-    await root.close();
+    await work.close();
   }
 }

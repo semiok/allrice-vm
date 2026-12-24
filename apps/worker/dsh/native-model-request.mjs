@@ -1286,7 +1286,10 @@ export function mountNativeModel({
             await response.body?.cancel();
             throw Error(nativeModelDenial(session, selection, response));
           }
-          const { reference, mcpModelExecution } = await response.json();
+          const { reference } = await response.json();
+          const mcpModelExecution = response.headers.get(
+            'x-allrice-mcp-model-execution',
+          );
           if (selection.mcpTools && opening && mcpModelExecution)
             account?.recordMcpModelAttempt?.(
               selection.sessionId,

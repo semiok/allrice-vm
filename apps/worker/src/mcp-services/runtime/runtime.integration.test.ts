@@ -363,6 +363,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const f = await setup(provider, source);
         try {
           const pins = {
+            workspaceId: f.person.workspaceId,
             employeeInstanceId: f.employee.id,
             appKey: 'gmail',
             generation: 1,
@@ -533,9 +534,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           'same-native-call',
           args,
         );
-        const receiptId =
-          duplicate.result?._meta?.[accountMcpResultKey]?.unknown;
-        expect(receiptId).toEqual(expect.any(String));
+        const receiptId = accountMcpOperationId(
+          f.proof('send_email', 'same-native-call'),
+        );
+        expect(duplicate.result?._meta?.[accountMcpResultKey]).toEqual({
+          notDispatched: true,
+        });
+        expect(JSON.stringify(duplicate)).toContain(receiptId);
         const [inFlight] =
           await f.db`select finished_at from allrice_d_entry_a2_write_operations
           where operation_id=${receiptId}`;
@@ -546,7 +551,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           receiptId,
           f.db,
         );
-        expect(early?.outcome).toBe('unknown');
+        expect(early?.outcome).toBe('dispatching');
         await setMcpServiceEmployees(
           f.context,
           'gmail',
@@ -640,6 +645,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           values (${f.person.organizationId},${f.person.workspaceId},${f.person.personId},'feishu','feishu','active',
             1,1,'fixture feishu user',${app.appId},1,${f.db.json(credentials)},array['read_document'])`;
         const pin = {
+          workspaceId: f.person.workspaceId,
           employeeInstanceId: f.employee.id,
           appKey: 'feishu' as const,
           generation: 1,
@@ -767,13 +773,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     }, 20_000);
 
-    it('blocks a new call after a committed provider success loses its Guest delivery', async () => {
+    it('admits another write after a lost success and confirms the original receipt after task terminal', async () => {
       const provider = vi.fn<typeof fetch>(async () =>
-        Response.json({
-          successful: true,
-          log_id: 'log_fixture',
-          data: { sent: true },
-        }),
+        Response.json({ successful: true, data: { sent: true } }),
       );
       const f = await setup(provider, 'prompt', 'lost-return');
       try {
@@ -782,38 +784,80 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           subject: 'status',
           body: 'fixture',
         };
-        const exact = f.proof('send_email', 'lost-return');
+        const exact = {
+          ...f.proof('send_email', 'lost-return'),
+          argumentsDigest: mcpArgumentsDigest(args),
+        };
         const receipt = accountMcpOperationId(exact);
         await expect(
           f.invoke('send_email', 'lost-return', args),
         ).rejects.toThrow();
         await expect(
           readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
+        ).resolves.toBeNull();
+        await expect(
+          readMcpRuntimeReceipt(f.context, 'gmail', receipt, f.db),
         ).resolves.toMatchObject({ id: receipt, outcome: 'succeeded' });
         await expect(
           f.invoke('send_email', 'new-call', args),
-        ).resolves.toMatchObject({
-          result: {
-            isError: true,
-            _meta: { [accountMcpResultKey]: { unknown: receipt } },
-          },
-        });
-        expect(provider).toHaveBeenCalledOnce();
-        await f.rpc(
-          'allrice/ack',
-          { name: 'send_email' },
-          f.proof('send_email', 'new-call'),
-        );
-        await expect(
-          readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
-        ).resolves.toMatchObject({ id: receipt });
-        await expect(
-          f.rpc('allrice/ack', { name: 'send_email' }, exact),
-        ).resolves.toMatchObject({ result: {} });
+        ).resolves.toMatchObject({ result: { content: expect.any(Array) } });
+        expect(provider).toHaveBeenCalledTimes(2);
+        await f.db`update allrice_d_entry_task_queue set state='succeeded',
+          completed_at=clock_timestamp() where id=${exact.taskId}`;
+        await f.db`update allrice_runs set state='succeeded',finished_at=clock_timestamp()
+          where id=${exact.taskId}`;
+        for (let repeat = 0; repeat < 2; repeat++)
+          await expect(
+            f.rpc('allrice/ack', { name: 'send_email' }, exact),
+          ).resolves.toMatchObject({ result: {} });
+        const [row] =
+          await f.db`select acknowledged_at from allrice_user_mcp_operation_receipts
+          where id=${receipt}`;
+        expect(row?.acknowledged_at).toBeInstanceOf(Date);
+      } finally {
+        await f.close();
+      }
+    }, 20_000);
+
+    it('admits two distinct native writes while both provider acknowledgements are outstanding', async () => {
+      const both = deferred<void>();
+      const release = deferred<void>();
+      let entered = 0;
+      const provider = vi.fn<typeof fetch>(async () => {
+        if (++entered === 2) both.resolve();
+        await release.promise;
+        return Response.json({ successful: true, data: { sent: true } });
+      });
+      const f = await setup(provider);
+      const args = {
+        to: 'foo@example.test',
+        subject: 'status',
+        body: 'fixture',
+      };
+      const first = f.invoke('send_email', 'concurrent-a', args);
+      const second = f.invoke('send_email', 'concurrent-b', args);
+      try {
+        await Promise.race([
+          both.promise,
+          first.then((reply) => {
+            throw Error(JSON.stringify(reply));
+          }),
+          second.then((reply) => {
+            throw Error(JSON.stringify(reply));
+          }),
+        ]);
+        release.resolve();
+        for (const call of [first, second])
+          await expect(call).resolves.toMatchObject({
+            result: { content: expect.any(Array) },
+          });
+        expect(provider).toHaveBeenCalledTimes(2);
         await expect(
           readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
         ).resolves.toBeNull();
       } finally {
+        release.resolve();
+        await Promise.allSettled([first, second]);
         await f.close();
       }
     }, 20_000);

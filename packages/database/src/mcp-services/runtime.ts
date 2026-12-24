@@ -15,7 +15,6 @@ import {
   mcpDatabase,
   McpServiceError,
   mcpServiceScope,
-  subjectFilter,
   withMcpServiceWrite,
   type McpServiceAppScope,
   type McpServiceScope,
@@ -39,19 +38,28 @@ type RuntimeRow = McpConnectionRow & {
   feishu_secret: Envelope | null;
 };
 
-function ownedEmployee(sql: Sql, scope: McpServiceScope, employees: string[]) {
+function ownedEmployee(
+  sql: Sql,
+  scope: McpServiceScope,
+  employees: string[],
+  workspace = sql`${scope.workspaceId}`,
+) {
   return sql`from allrice_employee_instances i
     join allrice_employee_assignments a on a.id=i.assignment_id
     join allrice_employees e on e.id=a.employee_id
     where i.id=any(${employees}::uuid[]) and i.organization_id=${scope.organizationId}
-      and i.workspace_id=${scope.workspaceId} and i.owner_id=${scope.personId}
+      and i.workspace_id=${workspace} and i.owner_id=${scope.personId}
       and i.archived_at is null and ${activeAssignmentPredicate(sql)}`;
 }
 
-function excluded(sql: Sql, company: McpServiceScope) {
+function excluded(
+  sql: Sql,
+  company: McpServiceScope,
+  workspace = sql`${company.workspaceId}`,
+) {
   return sql`not exists (
     select 1 from allrice_user_mcp_employee_exclusions x
-    where x.organization_id=${company.organizationId} and x.workspace_id=${company.workspaceId}
+    where x.organization_id=${company.organizationId} and x.workspace_id=${workspace}
       and x.person_id=${company.personId} and x.employee_instance_id=i.id and x.app_key=c.app_key)`;
 }
 
@@ -105,21 +113,25 @@ export async function lockMcpRuntimeConnections(
   employeeIds: string[],
   apps: readonly McpServiceAppKey[],
   write = false,
+  workspaces = [scope.workspaceId],
 ) {
+  const sameWorkspace = tx`any(${workspaces}::uuid[])`;
   await tx`select id from allrice_employee_assignments
-    where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+    where organization_id=${scope.organizationId} and workspace_id=${sameWorkspace}
       and user_id=${scope.personId} and id in (
         select assignment_id from allrice_employee_instances
         where id=any(${employeeIds}::uuid[]) and organization_id=${scope.organizationId}
-          and workspace_id=${scope.workspaceId} and owner_id=${scope.personId}
-      ) order by id for share`;
-  await tx`select i.id ${ownedEmployee(tx, scope, employeeIds)} order by i.id for share of i`;
+          and workspace_id=${sameWorkspace} and owner_id=${scope.personId}
+      ) order by id for share nowait`;
+  await tx`select i.id ${ownedEmployee(tx, scope, employeeIds, sameWorkspace)}
+    order by i.id for share of i nowait`;
   if (apps.includes('feishu'))
     await tx`select provider from allrice_organization_oauth_apps
       where organization_id=${scope.organizationId} and provider='feishu' for share`;
   await tx`select app_key from allrice_user_mcp_connections
-    where ${subjectFilter(tx, scope)} and app_key=any(${[...apps]}::text[])
-    order by app_key ${write ? tx`for no key update` : tx`for share`}`;
+    where organization_id=${scope.organizationId} and person_id=${scope.personId}
+      and workspace_id=${sameWorkspace} and app_key=any(${[...apps]}::text[])
+    order by workspace_id, app_key ${write ? tx`for no key update` : tx`for share`}`;
 }
 
 export async function pinMcpGoalModelAttempt(
@@ -160,7 +172,7 @@ export type McpReceiptIdentity = {
   argumentsDigest: string;
 };
 export type McpOperationOutcome =
-  'unknown' | 'succeeded' | 'rejected' | 'user_checked';
+  'dispatching' | 'unknown' | 'succeeded' | 'rejected' | 'user_checked';
 type McpOperationReceipt = {
   id: string;
   tool: string;
@@ -175,23 +187,17 @@ type OperationRow = McpOperationReceipt & {
   arguments_digest: string;
 };
 
-/** The connection row is already locked. The unique index also protects the
- * unresolved slot against different calls on the same provider account. */
+/** The connection row orders admission against opt-outs. Each native
+ * occurrence has its own slot; only an uncertain provider outcome stops
+ * admission of a new operation for the app. */
 export async function claimMcpRuntimeOperation(
   tx: postgres.TransactionSql,
   scope: McpServiceAppScope,
   call: McpReceiptIdentity,
 ) {
-  const [inserted] = await tx<{ id: string }[]>`
-    insert into allrice_user_mcp_operation_receipts
-      (id, organization_id, workspace_id, person_id, app_key, employee_instance_id,
-        native_session_id, task_id, tool, connection_generation, arguments_digest, outcome)
-    values (${call.id}, ${scope.organizationId}, ${scope.workspaceId}, ${scope.personId},
-      ${scope.appKey}, ${call.employeeInstanceId}, ${call.nativeSessionId}, ${call.taskId},
-      ${call.tool}, ${call.generation}, ${call.argumentsDigest}, 'unknown')
-    on conflict do nothing returning id`;
-  if (inserted) return { claimed: true as const, id: inserted.id };
-
+  await tx`update allrice_user_mcp_operation_receipts set outcome='unknown'
+    where ${appFilter(tx, scope)} and outcome='dispatching'
+      and created_at <= clock_timestamp() - interval '60 seconds'`;
   const [prior] = await tx<OperationRow[]>`
     select * from allrice_user_mcp_operation_receipts
     where ${appFilter(tx, scope)} and id=${call.id}`;
@@ -209,25 +215,36 @@ export async function claimMcpRuntimeOperation(
   }
   const [pending] = await tx<McpOperationReceipt[]>`
     select id, tool, outcome, provider_reference from allrice_user_mcp_operation_receipts
-    where ${appFilter(tx, scope)} and acknowledged_at is null`;
-  if (!pending) throw new McpServiceError('MCP_CONNECTION_CHANGED');
-  return { claimed: false as const, receipt: pending };
+    where ${appFilter(tx, scope)} and outcome='unknown'
+    order by created_at, id limit 1`;
+  if (pending) return { claimed: false as const, receipt: pending };
+  const [inserted] = await tx<{ id: string }[]>`
+    insert into allrice_user_mcp_operation_receipts
+      (id, organization_id, workspace_id, person_id, app_key, employee_instance_id,
+        native_session_id, task_id, tool, connection_generation, arguments_digest, outcome)
+    values (${call.id}, ${scope.organizationId}, ${scope.workspaceId}, ${scope.personId},
+      ${scope.appKey}, ${call.employeeInstanceId}, ${call.nativeSessionId}, ${call.taskId},
+      ${call.tool}, ${call.generation}, ${call.argumentsDigest}, 'dispatching')
+    on conflict do nothing returning id`;
+  if (!inserted) throw new McpServiceError('MCP_CONNECTION_CHANGED');
+  return { claimed: true as const, id: inserted.id };
 }
 
 export async function settleMcpRuntimeOperation(
   sql: postgres.Sql,
   scope: McpServiceAppScope,
   id: string,
-  outcome: 'succeeded' | 'rejected',
+  outcome: 'succeeded' | 'rejected' | 'unknown',
   reference: string | null,
 ) {
   let settlementError: unknown;
   try {
     const [changed] = await sql<{ id: string }[]>`
       update allrice_user_mcp_operation_receipts set outcome=${outcome},
-        provider_reference=${reference}, settled_at=clock_timestamp(),
+        provider_reference=${reference},
+        settled_at=case when ${outcome}<>'unknown' then clock_timestamp() end,
         acknowledged_at=case when ${outcome}='rejected' then clock_timestamp() end
-      where ${appFilter(sql, scope)} and id=${id} and outcome='unknown'
+      where ${appFilter(sql, scope)} and id=${id} and outcome in ('dispatching','unknown')
       returning id`;
     if (changed) return;
   } catch (error) {
@@ -243,28 +260,29 @@ export async function settleMcpRuntimeOperation(
     throw settlementError ?? new McpServiceError('MCP_TEMPORARILY_UNAVAILABLE');
 }
 
-/** An authenticated Guest already received and recorded this exact result.
- * Only that receipt can release the provider account's pending slot. */
+/** Delivery acknowledgement belongs to the original native occurrence,
+ * including after its task enters a terminal state. */
 export async function acknowledgeDeliveredMcpOperation(
   tx: postgres.TransactionSql,
-  scope: McpServiceAppScope,
-  call: McpReceiptIdentity['id'],
-  employeeInstanceId: string,
-  nativeSessionId: string,
-  taskId: string,
+  scope: Omit<McpServiceAppScope, 'loginSessionId'>,
+  call: Pick<
+    McpReceiptIdentity,
+    | 'id'
+    | 'taskId'
+    | 'employeeInstanceId'
+    | 'nativeSessionId'
+    | 'generation'
+    | 'argumentsDigest'
+  >,
 ) {
-  const [acknowledged] = await tx`update allrice_user_mcp_operation_receipts
+  await tx`update allrice_user_mcp_operation_receipts
     set acknowledged_at=clock_timestamp()
-    where ${appFilter(tx, scope)} and id=${call}
-      and employee_instance_id=${employeeInstanceId}
-      and native_session_id=${nativeSessionId} and task_id=${taskId}
-      and outcome='succeeded' and acknowledged_at is null returning id`;
-  if (acknowledged)
-    await stageDEntryTaskWake(tx, {
-      personId: scope.personId,
-      taskId,
-      kind: 'observe',
-    });
+    where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+      and person_id=${scope.personId} and app_key=${scope.appKey} and id=${call.id}
+      and employee_instance_id=${call.employeeInstanceId}
+      and native_session_id=${call.nativeSessionId} and task_id=${call.taskId}
+      and connection_generation=${call.generation} and arguments_digest=${call.argumentsDigest}
+      and outcome='succeeded' and acknowledged_at is null`;
 }
 
 export async function readMcpRuntimeReceipt(
@@ -277,8 +295,9 @@ export async function readMcpRuntimeReceipt(
   const [row] = await sql<McpOperationReceipt[]>`
     select id, tool, outcome, provider_reference from allrice_user_mcp_operation_receipts
     where ${appFilter(sql, scope)}
-      and ${id === null ? sql`acknowledged_at is null` : sql`id=${id}`}
-      and ${liveMcpServiceSubject(sql, scope)}`;
+      and ${id === null ? sql`outcome='unknown'` : sql`id=${id}`}
+      and ${liveMcpServiceSubject(sql, scope)}
+    order by created_at, id limit 1`;
   return row ?? null;
 }
 
@@ -301,7 +320,7 @@ export function acknowledgeMcpRuntimeReceipt(
       settled_at=coalesce(settled_at, clock_timestamp()),
       acknowledged_at=clock_timestamp()
       where ${appFilter(tx, scope)} and id=${id} and acknowledged_at is null
-        and (outcome='succeeded' or created_at < clock_timestamp() - interval '60 seconds')
+        and (outcome='succeeded' or (outcome='unknown' and created_at < clock_timestamp() - interval '60 seconds'))
       returning task_id`;
     if (checked)
       await stageDEntryTaskWake(tx, {
@@ -314,6 +333,7 @@ export function acknowledgeMcpRuntimeReceipt(
 }
 
 export type McpDisclosurePin = {
+  workspaceId: string;
   employeeInstanceId: string;
   appKey: McpServiceAppKey;
   generation: number;
@@ -324,6 +344,7 @@ export type McpDisclosurePin = {
 
 export function mcpDisclosureKey(pin: McpDisclosurePin) {
   return JSON.stringify([
+    pin.workspaceId,
     pin.employeeInstanceId,
     pin.appKey,
     pin.generation,
@@ -345,6 +366,7 @@ export async function readMcpRuntimeDisclosure(
   const employees = [...new Set(pins.map((pin) => pin.employeeInstanceId))];
   const sources = pins.map((pin, ordinal) => ({
     ordinal,
+    workspace: pin.workspaceId,
     employee: pin.employeeInstanceId,
     app: pin.appKey,
     generation: pin.generation,
@@ -355,17 +377,17 @@ export async function readMcpRuntimeDisclosure(
   const approved = await sql<{ ordinal: number }[]>`
     with sources as (
       select * from jsonb_to_recordset(${sql.json(sources)}) as
-        p(ordinal integer, employee uuid, app text, generation integer, app_id text, revision integer, feishu_tool text)
+        p(ordinal integer, workspace uuid, employee uuid, app text, generation integer, app_id text, revision integer, feishu_tool text)
     )
     select p.ordinal from sources p
     join allrice_user_mcp_connections c on c.organization_id=${scope.organizationId}
-      and c.workspace_id=${scope.workspaceId} and c.person_id=${scope.personId}
+      and c.workspace_id=p.workspace and c.person_id=${scope.personId}
       and c.app_key=p.app and c.connection_generation=p.generation and c.status='active'
     join allrice_organizations o on o.id=c.organization_id and o.archived_at is null
     left join allrice_organization_oauth_apps f on f.organization_id=o.id and f.provider='feishu'
-    where ${liveMcpServiceSubject(sql, scope)}
-      and exists (select 1 ${ownedEmployee(sql, scope, employees)}
-        and i.id=p.employee and ${excluded(sql, scope)})
+    where ${liveMcpServiceSubject(sql, scope, sql`p.workspace`)}
+      and exists (select 1 ${ownedEmployee(sql, scope, employees, sql`p.workspace`)}
+        and i.id=p.employee and ${excluded(sql, scope, sql`p.workspace`)})
       and (p.app<>'feishu' or (
         c.oauth_app_id=p.app_id and c.oauth_app_revision=p.revision
         and p.feishu_tool=any(c.feishu_tool_grants)

@@ -118,6 +118,7 @@ export type AccountMcpResultRecord = Zod.infer<McpWire['record']>;
 
 export function accountMcpPinKey(pin: AccountMcpPin) {
   return JSON.stringify([
+    pin.workspaceId,
     pin.employeeInstanceId,
     pin.appKey,
     pin.generation,

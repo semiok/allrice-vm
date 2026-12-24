@@ -94,7 +94,7 @@ export const feishuTools = [
     z.strictObject({
       query: nonempty(256),
       offset: z.int().min(0).max(179).optional(),
-      type: z.enum(['doc', 'file']).optional(),
+      type: z.enum(['doc', 'docx', 'file']).optional(),
     }),
     'read',
     ({ query, offset, type }) => ({

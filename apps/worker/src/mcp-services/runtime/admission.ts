@@ -7,6 +7,7 @@ import {
   assertDEntryAccountHostReader,
   assertDEntryAccountHostWriter,
   assertDEntryA2WriteOpen,
+  lockDEntryA2AttachmentOperation,
   type getDatabase,
   readContentPrincipal,
   readDEntryEmployeeSessionRoot,
@@ -30,8 +31,7 @@ import type {
   AccountMcpPin,
 } from '../../native-web/account-capabilities/mcp/wire.js';
 import { decryptFeishuCredentials } from '../credentials.js';
-import { feishuAllowsTool } from '../providers/feishu-scopes.js';
-import { feishuTools } from '../providers/feishu-tools.js';
+import { feishuToolGrants } from '../providers/feishu-scopes.js';
 import { hostedAccountId } from '../oauth/composio.js';
 import { resolveOrganizationFeishuApp } from '../organization-feishu.js';
 import type { mcpServicesConfiguration } from '../oauth/callback.js';
@@ -93,6 +93,7 @@ export function createMcpRuntimeAdmission(
     return rows.flatMap<Available>(({ connection, settings }) => {
       const appKey = connection.app_key;
       const pin: AccountMcpPin = {
+        workspaceId: scope.workspaceId,
         employeeInstanceId: scope.employeeInstanceId,
         appKey,
         generation: connection.connection_generation,
@@ -107,19 +108,22 @@ export function createMcpRuntimeAdmission(
           (connection.refresh_unconfirmed && !connection.refresh_lease_live)
         )
           return [];
-        const credential = decryptFeishuCredentials(
-          connection.encrypted_credentials,
-          app.key,
-          scope,
-          {
-            generation: connection.connection_generation,
-            credentialRevision: connection.credential_revision,
-            binding: app,
-          },
-        );
-        const tools = feishuTools
-          .filter(({ name }) => feishuAllowsTool(name, credential.scope))
-          .map(({ name }) => name);
+        let tools: string[];
+        try {
+          const credential = decryptFeishuCredentials(
+            connection.encrypted_credentials,
+            app.key,
+            scope,
+            {
+              generation: connection.connection_generation,
+              credentialRevision: connection.credential_revision,
+              binding: app,
+            },
+          );
+          tools = feishuToolGrants(credential.scope);
+        } catch {
+          return [];
+        }
         if (!tools.length) return [];
         return [
           {
@@ -354,6 +358,8 @@ export function createMcpRuntimeAdmission(
         proof: AccountMcpCall;
         signal: AbortSignal;
         write?: boolean;
+        requireWriteAuthority?: boolean;
+        operationId?: string;
         lock?: boolean;
       },
       use: (
@@ -369,7 +375,7 @@ export function createMcpRuntimeAdmission(
       return withMcpServiceTransaction(db, async (tx) => {
         signal.throwIfAborted();
         const host = request.entry.host;
-        if (input.write)
+        if (input.write || input.operationId)
           await assertDEntryAccountHostWriter(
             tx,
             host,
@@ -389,6 +395,7 @@ export function createMcpRuntimeAdmission(
           !current ||
           proof.sources.some(
             (source) =>
+              source.workspaceId !== binding.workspaceId ||
               source.employeeInstanceId !== binding.employeeInstanceId,
           )
         )
@@ -404,7 +411,14 @@ export function createMcpRuntimeAdmission(
         };
         if (input.lock) {
           const person = await readContentPrincipal(context, tx, true);
-          if (!person || (input.write && !person.writable)) throw denied();
+          if (
+            !person ||
+            ((input.write ||
+              input.requireWriteAuthority ||
+              input.operationId) &&
+              !person.writable)
+          )
+            throw denied();
           if (!(await pinAttempt(tx, request, current, binding, proof)))
             throw denied();
           await assertDEntryA2WriteOpen(tx, binding, {
@@ -412,6 +426,8 @@ export function createMcpRuntimeAdmission(
             publication: input.write ? 'dispatch' : true,
             signal,
           });
+          if (input.operationId)
+            await lockDEntryA2AttachmentOperation(tx, input.operationId);
           await lockMcpRuntimeConnections(
             tx,
             scope,

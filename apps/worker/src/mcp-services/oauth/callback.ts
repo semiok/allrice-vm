@@ -1,4 +1,5 @@
 import { feishuToolGrants } from '../providers/feishu-scopes.js';
+import { pinnedMcpProviderFetch } from '../providers/execute.js';
 import { randomBytes } from 'node:crypto';
 import type { RequestContext } from '@allrice/contracts';
 import type {
@@ -49,7 +50,7 @@ export function createMcpServicesOAuth(
     configuration?: ReturnType<typeof mcpServicesConfiguration>;
   } = {},
 ) {
-  const fetchProvider = options.fetchProvider ?? fetch;
+  const fetchProvider = options.fetchProvider ?? pinnedMcpProviderFetch;
   const config = options.configuration ?? mcpServicesConfiguration();
   const lifetime = options.lifetime ?? new AbortController().signal;
   const feishu = createFeishuOAuth(fetchProvider);

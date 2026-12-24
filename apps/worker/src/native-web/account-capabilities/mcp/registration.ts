@@ -323,7 +323,7 @@ export function registerAccountMcp(input: {
     } catch {
       state.allowed = false;
       signal.throwIfAborted();
-      if (!state.mounts.size && expected !== true) return false;
+      if (!state.mounts.size && expected === false) return false;
       throw unavailable();
     }
     state.task = grants.task;
@@ -511,6 +511,9 @@ export function registerAccountMcp(input: {
             {
               name: rawName,
               _meta: { [accountMcpCallKey]: proof },
+              ...(method === 'allrice/authorize-attachment' && {
+                issuedAt: Date.now(),
+              }),
             },
             mount,
           );
@@ -610,7 +613,12 @@ export function registerAccountMcp(input: {
             error: {
               ...result.error,
               message: text,
-              info: { name: 'Error', code: 'TOOL_OUTCOME_UNKNOWN' },
+              info: {
+                name: 'Error',
+                code: confirmed
+                  ? 'TOOL_ALREADY_EXECUTED'
+                  : 'TOOL_OUTCOME_UNKNOWN',
+              },
             },
           };
         }
@@ -761,15 +769,7 @@ export function registerAccountMcp(input: {
 
           // The provider can receive a complete current schema set when the
           // native incremental declaration log contains a revoked tool.
-          const updates = new Set(
-            request.toolHistory?.updates.map(({ messageId }) => messageId),
-          );
-          const fresh = {
-            ...request,
-            messages: request.messages.filter(
-              (message) => !message.id || !updates.has(message.id),
-            ),
-          };
+          const fresh = { ...request };
           delete fresh.toolHistory;
           return fresh;
         },

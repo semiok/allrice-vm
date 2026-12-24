@@ -10,6 +10,15 @@ import type { BaselineEntry } from './dsh-convergence-gate.ts';
 export const baseline: readonly BaselineEntry[] = [
   {
     kind: 'patch',
+    id: 'allrice-account-mcp-call-provenance-v1',
+    category: '门卫',
+    basis:
+      'DSH rc.4 原生 on-demand MCP 传输只接受连接级静态头，经公开执行事件与固定 reverseOrigin 绑定实际原生调用证明。工具加载、Schema、调度与取消仍由原生能力完成。',
+    approvedBy:
+      '2026-12-24 用户发布 PR #511 Neon R1 回执，确认 AsyncLocalStorage 与 call.sent 的原生接缝、R4/R5/R9 边界，并要求修复 static 后推送 R2。',
+  },
+  {
+    kind: 'patch',
     id: 'employee-preset-plugin-management-boundary',
     category: '门卫',
     basis:

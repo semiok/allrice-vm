@@ -1,3 +1,4 @@
+import { scanMcpHistory } from './account-capabilities/mcp/history.js';
 import { registerAccountMcp } from './account-capabilities/mcp/registration.js';
 import {
   accountMcpDispatchRecord,
@@ -1166,6 +1167,7 @@ export async function apply(ctx: Context, config: Configuration) {
         (active) =>
           observeWrite('discard-tool-a2-write', id, operationId, active),
         closing.signal,
+        true,
       );
     },
     async binding(agent, signal) {
@@ -1880,7 +1882,8 @@ export async function apply(ctx: Context, config: Configuration) {
       const origin = await readSession(id, signal);
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw Error('D_ENTRY_DELEGATION_DENIED');
-      return nativeDelegationResult(
+      return projectDelegationText(
+        z,
         await inspectNativeSession(ctx, id as SessionId, signal),
         messageId,
         requestId,
@@ -1930,7 +1933,8 @@ export async function apply(ctx: Context, config: Configuration) {
             if (!allowed.has(item.id))
               return { ok: false, error: 'D_ENTRY_DELEGATION_DENIED' };
             try {
-              const result = nativeDelegationResult(
+              const result = projectDelegationText(
+                z,
                 await inspectNativeSession(ctx, item.id as SessionId, signal),
                 item.messageId,
                 item.requestId,
@@ -3053,4 +3057,26 @@ export function createAccountSteerInboxCommands(
       };
     },
   };
+}
+
+function projectDelegationText(
+  z: typeof Zod,
+  inspection: Parameters<typeof nativeDelegationResult>[0],
+  messageId: string,
+  requestId: string,
+  returning: boolean,
+) {
+  const source = scanMcpHistory(inspection.events, z);
+  return nativeDelegationResult(
+    inspection,
+    messageId,
+    requestId,
+    returning,
+    (id) => {
+      // The existing return and status contracts carry plain text. Keep
+      // results with missing or protected provenance in the member thread.
+      const pins = source.sourcesForAssistant(id);
+      return pins !== 'unconfirmed' && pins.length === 0;
+    },
+  );
 }

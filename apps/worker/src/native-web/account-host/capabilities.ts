@@ -1,3 +1,8 @@
+import {
+  accountToolAdmissions,
+  accountWriteClockSkewMs,
+  accountWriteRegistrationMs,
+} from './state.js';
 import { TeamTaskPluginConflict } from '@allrice/database/team-task-plugin';
 import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
@@ -260,21 +265,8 @@ export function createAccountHostCapabilityHandler(
       logGuestReadFailure('delivery', error, active);
     }
   }
-  const terminalRegistrationMs = 120_000;
-  const terminalClockSkewMs = 30_000;
-  const toolWriteAdmissions = new WeakMap<
-    Entry,
-    NonNullable<Entry['terminalAdmission']>
-  >();
-  function toolAdmissions(entry: Entry) {
-    let current = toolWriteAdmissions.get(entry);
-    if (!current) {
-      current = { pending: new Map(), discarded: new Map() };
-      toolWriteAdmissions.set(entry, current);
-    }
-    expireDiscarded(current);
-    return current;
-  }
+  const terminalRegistrationMs = accountWriteRegistrationMs;
+  const terminalClockSkewMs = accountWriteClockSkewMs;
   function terminalAdmissions(entry: Entry) {
     const terminals = (entry.terminalAdmission ??= {
       pending: new Map(),
@@ -1140,7 +1132,7 @@ export function createAccountHostCapabilityHandler(
     }
     if (body.command === 'discard-tool-a2-write') {
       const { operationId } = body.args;
-      const tools = toolAdmissions(entry);
+      const tools = accountToolAdmissions(entry);
       const pending = tools.pending.get(operationId);
       if (
         !pending &&
@@ -1439,7 +1431,7 @@ export function createAccountHostCapabilityHandler(
       const registrationStarted = performance.now();
       const { operationId, issuedAt, schedule } = body.args;
       assertWriteRegistrationFresh(issuedAt);
-      const tools = toolAdmissions(entry);
+      const tools = accountToolAdmissions(entry);
       const isDiscarded = () => tools.discarded.has(operationId);
       if (
         uploads.has(operationId) ||

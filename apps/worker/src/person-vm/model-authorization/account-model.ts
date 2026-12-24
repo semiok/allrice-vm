@@ -1185,6 +1185,8 @@ export function createProductionAccountModel(
           scope,
           [...new Set(pins.map((pin) => pin.employeeInstanceId))],
           [...new Set(pins.map((pin) => pin.appKey))],
+          false,
+          [...new Set(pins.map((pin) => pin.workspaceId))],
         );
       const allowed = await readMcpRuntimeDisclosure(tx, scope, pins);
       if (!pins.every((pin) => allowed.has(mcpDisclosureKey(pin))))
