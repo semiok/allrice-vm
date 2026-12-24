@@ -2757,6 +2757,53 @@ it('requires successful backing-store deletion before acknowledging login cleanu
   expect(contents.has(native)).toBe(false);
 });
 
+it('keeps the same login’s other organization draft when opening this workbench', async () => {
+  const tab = new Map<string, string>();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => tab.get(key) ?? null,
+    setItem: (key: string, value: string) => tab.set(key, value),
+    removeItem: (key: string) => tab.delete(key),
+  });
+  const f = fixture();
+  const loginSessionId = f.workbench.loginSessionId!;
+  const pointer = {
+    ...f.first,
+    id: crypto.randomUUID(),
+    workspaceId: crypto.randomUUID(),
+    organizationId: crypto.randomUUID(),
+    employeeVersionId: crypto.randomUUID(),
+    loginSessionId,
+    unpublished: true,
+  };
+  await saveAccountDraftHandoffs(
+    [
+      {
+        pointer,
+        payload: { files: [new File(['other organization'], 'scope.txt')] },
+      },
+    ],
+    () => true,
+  );
+  const reopened = createAccountWorkbenchBrowser(f.bootstrap, loginSessionId, {
+    root: '',
+    bundles: [],
+  });
+  try {
+    const signal = new AbortController().signal;
+    expect(
+      reopened.workbench.consumeDraftHandoff?.(pointer, signal),
+    ).toBeUndefined();
+    expect(readAccountDraftHandoffs().map(({ id }) => id)).toEqual([
+      pointer.id,
+    ]);
+    const handoff = await consumeAccountDraftHandoff(pointer, signal);
+    expect(await handoff?.files[0]?.text()).toBe('other organization');
+  } finally {
+    reopened.profileTransport.cancel();
+    f.cancel();
+  }
+});
+
 it('leaves no new attachment bytes if reading their backing pointer fails', async () => {
   const f = fixture();
   const pointer = {

@@ -1403,8 +1403,10 @@ export function createAccountWorkbenchBrowser(
       : undefined;
   if (legacyPointer && !previousLegacy)
     void purgeLegacyAccountDraftHandoff(undefined, draftStorage);
-  if (handoffs.some((pointer) => !currentDraftPointer(pointer)))
-    void purgeAccountDraftHandoffs(currentDraftPointer, draftStorage);
+  const keepDraftPointer = (pointer: AccountDraftHandoffPointer) =>
+    !sameDraftLogin(pointer) || currentDraftPointer(pointer);
+  if (handoffs.some((pointer) => !keepDraftPointer(pointer)))
+    void purgeAccountDraftHandoffs(keepDraftPointer, draftStorage);
   const storedHistory = consumeAccountDraftHistory(
     bootstrap.initial,
     loginSessionId,
