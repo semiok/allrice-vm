@@ -302,6 +302,7 @@ export interface ProductionPersonVmHost {
   upgradeMaintenance?: ReturnType<typeof createAccountUpgradeMaintenance>;
   resolveLaunchProfile(organizationId: string): PersonVmLaunchProfile;
   recoveryState(): 'host-ready' | 'wake-ready' | 'drain-required';
+  wakeReadyForMs(): number;
   prepareStopWithWake(
     request: PersonVmWakePreparation,
     signal: AbortSignal,
