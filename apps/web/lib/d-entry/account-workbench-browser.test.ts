@@ -45,7 +45,9 @@ import {
 import {
   accountIntentStore,
   accountNativeDraftPrefix,
+  captureAccountDraftStorage,
   clearAccountDraftHandoff,
+  clearLoginDraftHandoffs,
   consumeAccountDraftHandoff,
   openAccountIntentDatabase,
   readAccountDraftContinuation,
@@ -2424,7 +2426,7 @@ it.each(['thread', 'employee', 'workspace', 'account'] as const)(
   },
 );
 
-it('clears a fallback login’s orphaned bytes when the new document starts', async () => {
+it('clears fallback login attachments and each tab’s old drafts when tabs reopen in reverse order', async () => {
   const f = fixture();
   const oldLogin = crypto.randomUUID();
   const prefix = 'allrice:account-draft-handoff:v2:';
@@ -2450,24 +2452,40 @@ it('clears a fallback login’s orphaned bytes when the new document starts', as
     getItem: (key: string) => storage.get(key) ?? null,
     removeItem: (key: string) => storage.delete(key),
   });
-  const oldCheckpoint =
-    accountNativeDraftPrefix + oldLogin + '/editor-checkpoint';
+  const {
+    organizationId,
+    personId,
+    workspaceId,
+    employeeInstanceId,
+    threadId,
+  } = f.first;
+  const suffix = [
+    organizationId,
+    personId,
+    workspaceId,
+    employeeInstanceId,
+    threadId,
+    f.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+    'editor-checkpoint',
+  ].join('/');
+  const oldCheckpoint = accountNativeDraftPrefix + oldLogin + '/' + suffix;
   const currentCheckpoint =
-    accountNativeDraftPrefix +
-    f.workbench.loginSessionId +
-    '/editor-checkpoint';
-  const nativeDrafts = new Map([
+    accountNativeDraftPrefix + f.workbench.loginSessionId + '/' + suffix;
+  const oldTab = new Map([
     [oldCheckpoint, '旧草稿'],
     [currentCheckpoint, '新草稿'],
   ]);
-  vi.stubGlobal('sessionStorage', {
-    get length() {
-      return nativeDrafts.size;
-    },
-    key: (index: number) => [...nativeDrafts.keys()][index] ?? null,
-    getItem: (key: string) => nativeDrafts.get(key) ?? null,
-    removeItem: (key: string) => nativeDrafts.delete(key),
-  });
+  const newTab = new Map([[currentCheckpoint, '另一标签页草稿']]);
+  const openTab = (drafts: Map<string, string>) =>
+    vi.stubGlobal('sessionStorage', {
+      get length() {
+        return drafts.size;
+      },
+      key: (index: number) => [...drafts.keys()][index] ?? null,
+      getItem: (key: string) => drafts.get(key) ?? null,
+      removeItem: (key: string) => drafts.delete(key),
+    });
+  openTab(newTab);
   const db = await openAccountIntentDatabase();
   try {
     await new Promise<void>((resolve, reject) => {
@@ -2497,14 +2515,62 @@ it('clears a fallback login’s orphaned bytes when the new document starts', as
         });
       await expect(read(oldKey)).resolves.toBeUndefined();
       await expect(read(currentKey)).resolves.toEqual({ files: [] });
-      expect([...nativeDrafts]).toEqual([[currentCheckpoint, '新草稿']]);
+      expect(newTab.get(currentCheckpoint)).toBe('另一标签页草稿');
+      expect(oldTab.get(oldCheckpoint)).toBe('旧草稿');
     } finally {
       next.retire();
+    }
+    openTab(oldTab);
+    const reopened = createAccountWorkbenchBrowser(
+      f.bootstrap,
+      f.workbench.loginSessionId!,
+      { root: '', bundles: [] },
+    );
+    try {
+      expect([...oldTab]).toEqual([[currentCheckpoint, '新草稿']]);
+    } finally {
+      reopened.retire();
     }
   } finally {
     db.close();
     f.cancel();
   }
+});
+
+it('requires successful backing-store deletion before acknowledging login cleanup', async () => {
+  const login = crypto.randomUUID();
+  const native = accountNativeDraftPrefix + login + '/editor-checkpoint';
+  const contents = new Map([[native, '待清理']]);
+  let protectedStorage = true;
+  class TabStorage {
+    get length() {
+      return contents.size;
+    }
+    key(index: number) {
+      return [...contents.keys()][index] ?? null;
+    }
+    getItem(key: string) {
+      return contents.get(key) ?? null;
+    }
+    removeItem(key: string) {
+      if (protectedStorage)
+        throw new DOMException('Storage cannot be written', 'SecurityError');
+      contents.delete(key);
+    }
+  }
+  vi.stubGlobal('Storage', TabStorage);
+  vi.stubGlobal('sessionStorage', new TabStorage());
+  const backing = captureAccountDraftStorage();
+  TabStorage.prototype.removeItem = vi.fn();
+  await expect(clearLoginDraftHandoffs(login, false, backing)).resolves.toBe(
+    false,
+  );
+  expect(contents.get(native)).toBe('待清理');
+  protectedStorage = false;
+  await expect(clearLoginDraftHandoffs(login, false, backing)).resolves.toBe(
+    true,
+  );
+  expect(contents.has(native)).toBe(false);
 });
 
 it('renews an authenticated carrier with its own directory revision and preserves the exact root', async () => {
@@ -8842,17 +8908,22 @@ it('carries unconsumed prefill from a committed native draft into its replacemen
   f.publishMux(current, f.connectionId, projection, crypto.randomUUID());
   const prompt = '目录等待期间尚未应用的推荐文本';
   const workspaceStartedAt = Date.now();
-  f.workbench.bindDraftHandoff!(() => [
-    {
-      scope: {
-        ...f.first,
-        unpublished: true,
-        employeeVersionId: projection.workspace.employees[0]!.currentVersion.id,
+  const readHandoff = vi.fn(() => {
+    expect(f.workbench.isHostSelectionCurrent!(f.first)).toBe(false);
+    return [
+      {
+        scope: {
+          ...f.first,
+          unpublished: true,
+          employeeVersionId:
+            projection.workspace.employees[0]!.currentVersion.id,
+        },
+        files: [],
+        pendingPrefill: { prompt, workspaceStartedAt },
       },
-      files: [],
-      pendingPrefill: { prompt, workspaceStartedAt },
-    },
-  ]);
+    ];
+  });
+  f.workbench.bindDraftHandoff!(readHandoff);
   try {
     await f.workbench.onSelectionCommitted!(f.first, true);
     expect(
@@ -8864,6 +8935,7 @@ it('carries unconsumed prefill from a committed native draft into its replacemen
     current.close(1000);
     f.publishMux(f.mux(), f.connectionId, projection, crypto.randomUUID());
     await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
+    expect(readHandoff).toHaveBeenCalledOnce();
     expect(readAccountDraftContinuation()).toMatchObject({
       exact: true,
       operationId: f.first.threadId,

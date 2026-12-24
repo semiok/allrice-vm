@@ -11121,14 +11121,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       retried.promise,
                     );
                     await expectQuietDetails();
-                    await expect
-                      .poll(() =>
-                        bTeam.evaluate((button) => {
-                          button.focus({ preventScroll: true });
-                          return button === document.activeElement;
-                        }),
-                      )
-                      .toBe(true);
+                    await detail
+                      .getByRole('button', { name: '关闭', exact: true })
+                      .focus();
+                    for (
+                      let step = 0;
+                      step < 6 && !(await teamFocused());
+                      step++
+                    ) {
+                      await page.keyboard.press('Tab');
+                    }
+                    expect(await teamFocused()).toBe(true);
                     releaseRetry.resolve();
                     const reply = await request.response();
                     expect(reply?.ok()).toBe(true);

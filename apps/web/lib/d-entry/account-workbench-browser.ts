@@ -51,6 +51,7 @@ import {
   clearLoginDraftHandoffs,
   consumeAccountDraftHandoff,
   openAccountIntentDatabase,
+  pruneOtherLoginNativeDrafts,
   purgeAccountDraftHandoffs,
   purgeLegacyAccountDraftHandoff,
   readAccountDraftContinuation,
@@ -1241,6 +1242,7 @@ export function createAccountWorkbenchBrowser(
   const owner = new AbortController();
   const { signal } = owner;
   const draftStorage = captureAccountDraftStorage();
+  pruneOtherLoginNativeDrafts(loginSessionId, draftStorage);
   const timing = createAccountWorkbenchTiming(signal);
   const directory = createAccountDirectory(bootstrap, signal);
   let { accountId } = bootstrap;
@@ -1337,8 +1339,8 @@ export function createAccountWorkbenchBrowser(
     denied?: AccountDraftCleanupScope,
     cleanup = () =>
       denied
-        ? clearAccountDraftHandoff({ ...denied, loginSessionId })
-        : clearLoginDraftHandoffs(loginSessionId),
+        ? clearAccountDraftHandoff({ ...denied, loginSessionId }, draftStorage)
+        : clearLoginDraftHandoffs(loginSessionId, false, draftStorage),
     saving?: Promise<boolean>,
   ) {
     if (denied?.employeeInstanceId) {
@@ -2110,6 +2112,7 @@ export function createAccountWorkbenchBrowser(
 
   function isHostSelectionCurrent(root: DEntryAccountWorkbenchRoot) {
     return (
+      !recoveringSelection &&
       !!hostRoot &&
       hostRoot === knownRoot(root) &&
       sameAccountWorkbenchRoot(hostRoot.target, root)
@@ -2379,8 +2382,17 @@ export function createAccountWorkbenchBrowser(
         withdrawnDraftWorkspace = denied && directory.getDirectory()?.workspace;
         const saving = handoffWrite;
         retryDraftCleanup = denied
-          ? () => clearAccountDraftHandoff({ ...denied, loginSessionId })
-          : () => clearLoginDraftHandoffs(loginSessionId, explicitLogout);
+          ? () =>
+              clearAccountDraftHandoff(
+                { ...denied, loginSessionId },
+                draftStorage,
+              )
+          : () =>
+              clearLoginDraftHandoffs(
+                loginSessionId,
+                explicitLogout,
+                draftStorage,
+              );
         retiringDrafts = Promise.resolve(
           forbidDraftHandoff(denied, retryDraftCleanup, saving),
         ).then((cleared) => cleared !== false);
@@ -2441,7 +2453,9 @@ export function createAccountWorkbenchBrowser(
   // Any login/logout broadcast from a sibling window immediately cancels this
   // document and clears all in-memory QueryClient caches in <50ms, even when
   // document.visibilityState stays 'visible'.
-  void finishFallbackLoginDraftCleanup(clearLoginDraftHandoffs);
+  void finishFallbackLoginDraftCleanup((id) =>
+    clearLoginDraftHandoffs(id, false, draftStorage),
+  );
   subscribeAuthEpoch({
     sourceId: authSourceId,
     signal,

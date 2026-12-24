@@ -233,10 +233,12 @@ function readPointer<T>(
   }
 }
 
-/** Capture the backing tab storage before the native draft adapter installs its
- * in-memory fallback. Only these writes can acknowledge a document handoff. */
+/** A handoff or cleanup must observe the backing store before the native
+ * adapter can substitute an in-memory value. */
 export function captureAccountDraftStorage() {
-  const { getItem, setItem } = globalThis.Storage?.prototype ?? {};
+  const prototype: Partial<Storage> = globalThis.Storage?.prototype ?? {};
+  const { getItem, setItem, removeItem, key } = prototype;
+  const length = Object.getOwnPropertyDescriptor(prototype, 'length')?.get;
   return {
     getItem: (key: string) =>
       getItem ? getItem.call(sessionStorage, key) : sessionStorage.getItem(key),
@@ -244,8 +246,20 @@ export function captureAccountDraftStorage() {
       setItem
         ? setItem.call(sessionStorage, key, value)
         : sessionStorage.setItem(key, value),
+    removeItem: (key: string) =>
+      removeItem
+        ? removeItem.call(sessionStorage, key)
+        : sessionStorage.removeItem(key),
+    key: (index: number) =>
+      key ? key.call(sessionStorage, index) : sessionStorage.key(index),
+    length: () =>
+      length
+        ? (length.call(sessionStorage) as number)
+        : (globalThis.sessionStorage?.length ?? 0),
   };
 }
+
+type AccountDraftStorage = ReturnType<typeof captureAccountDraftStorage>;
 
 export const readAccountDraftHandoffs = () =>
   readPointer(handoffKey, z.array(pointerSchema)) ?? [];
@@ -491,11 +505,12 @@ export async function purgeAccountDraftHandoffs(
 export async function clearLoginDraftHandoffs(
   loginSessionId: string,
   explicitLogout = false,
+  storage = captureAccountDraftStorage(),
 ) {
   if (readAccountDraftContinuation()?.loginSessionId === loginSessionId)
     removePointer(accountDraftContinuationKey);
   const results = await Promise.all([
-    clearNativeDrafts(loginSessionId),
+    clearNativeDrafts(loginSessionId, storage),
     purgeAccountDraftHandoffs(
       (pointer) => pointer.loginSessionId !== loginSessionId,
     ),
@@ -525,30 +540,34 @@ export type AccountDraftCleanupScope = {
 
 function clearNativeDrafts(
   loginSessionId: string,
+  storage: AccountDraftStorage,
   scope?: AccountDraftCleanupScope,
 ) {
   const prefix = accountNativeDraftPrefix + loginSessionId.toLowerCase() + '/';
+  return removeNativeDrafts(storage, (key) => {
+    if (!key.startsWith(prefix)) return false;
+    if (!scope) return true;
+    const [, , workspace, employee, thread] = key
+      .slice(prefix.length)
+      .split('/');
+    return (
+      workspace?.toLowerCase() === scope.workspaceId.toLowerCase() &&
+      (!scope.employeeInstanceId ||
+        employee?.toLowerCase() === scope.employeeInstanceId.toLowerCase()) &&
+      (!scope.threadId ||
+        thread?.toLowerCase() === scope.threadId.toLowerCase())
+    );
+  });
+}
+
+function removeNativeDrafts(
+  storage: AccountDraftStorage,
+  matches: (key: string) => boolean,
+) {
   try {
-    const storage = globalThis.sessionStorage;
-    if (!storage) return true;
-    for (let index = storage.length - 1; index >= 0; index--) {
+    for (let index = storage.length() - 1; index >= 0; index--) {
       const key = storage.key(index);
-      if (!key?.startsWith(prefix)) continue;
-      if (scope) {
-        const [, , workspace, employee, thread] = key
-          .slice(prefix.length)
-          .split('/');
-        if (
-          workspace?.toLowerCase() !== scope.workspaceId.toLowerCase() ||
-          (scope.employeeInstanceId &&
-            employee?.toLowerCase() !==
-              scope.employeeInstanceId.toLowerCase()) ||
-          (scope.threadId &&
-            thread?.toLowerCase() !== scope.threadId.toLowerCase())
-        )
-          continue;
-      }
-      storage.removeItem(key);
+      if (key && matches(key)) storage.removeItem(key);
     }
     return true;
   } catch {
@@ -556,8 +575,32 @@ function clearNativeDrafts(
   }
 }
 
+/** Each reopened tab checks its own account draft namespaces independently. */
+export function pruneOtherLoginNativeDrafts(
+  loginSessionId: string,
+  storage: AccountDraftStorage,
+) {
+  const login = loginSessionId.toLowerCase();
+  removeNativeDrafts(storage, (key) => {
+    if (!key.startsWith(accountNativeDraftPrefix)) return false;
+    const path = key.slice(accountNativeDraftPrefix.length).split('/');
+    // The legacy iframe starts with five UUIDs. Account drafts have a login
+    // before those fields, and newer ones also include the employee version.
+    const accountDraft =
+      (path.length === 7 || path.length === 8) &&
+      UuidSchema.safeParse(path[5]).success;
+    const tabView = path.length === 3 && path[2]?.startsWith('dsh.');
+    return (
+      (accountDraft || tabView) &&
+      path[0] !== login &&
+      UuidSchema.safeParse(path[0]).success
+    );
+  });
+}
+
 export async function clearAccountDraftHandoff(
   scope?: AccountDraftCleanupScope & { loginSessionId?: string },
+  storage = captureAccountDraftStorage(),
 ) {
   if (!scope) {
     removePointer(handoffKey);
@@ -597,7 +640,7 @@ export async function clearAccountDraftHandoff(
   return (
     await Promise.all([
       scope.loginSessionId
-        ? clearNativeDrafts(scope.loginSessionId, scope)
+        ? clearNativeDrafts(scope.loginSessionId, storage, scope)
         : true,
       purgeAccountDraftHandoffs(
         (pointer) =>

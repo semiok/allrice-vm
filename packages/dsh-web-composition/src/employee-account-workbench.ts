@@ -2025,6 +2025,7 @@ export function bindEmployeeAccountWorkbench(
         prefill?: string,
         focus = true,
       ) {
+        if (port.isHostSelectionCurrent?.(view.root.target) === false) return;
         const id = view.root.target
           .nativeSessionId as SessionReference['sessionId'];
         const binding = native.sessions.binding(id);
