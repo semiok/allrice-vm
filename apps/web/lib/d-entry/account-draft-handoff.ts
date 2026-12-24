@@ -577,7 +577,7 @@ export async function consumeAccountDraftHandoff(
   allow?: (payload: EmployeeDraftHandoff) => boolean,
   deferred?: true,
   backing = captureAccountDraftStorage(),
-) {
+): Promise<EmployeeDraftHandoff | undefined> {
   const { id } = pointer;
   const isDeferred = deferred || deferredDrafts.has(id);
   const permitted =
@@ -632,7 +632,7 @@ export async function consumeAccountDraftHandoff(
   if (retained) return;
   const payload = payloadSchema.safeParse(value);
   return payload.success
-    ? { ...payload.data, ...(isDeferred && { deferred: true }) }
+    ? { ...payload.data, ...(isDeferred && { deferred: true as const }) }
     : undefined;
 }
 
