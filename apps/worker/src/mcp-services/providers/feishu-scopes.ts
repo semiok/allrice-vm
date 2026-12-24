@@ -31,6 +31,11 @@ export function feishuAllowsTool(name: string, scope: string) {
       return has('drive:drive:readonly', 'drive:drive', 'search:docs:read');
     case 'download_attachment':
       return has('drive:drive:readonly', 'drive:drive');
+    case 'download_wiki_attachment':
+      return (
+        has('drive:drive:readonly', 'drive:drive') &&
+        has('wiki:wiki:readonly', 'wiki:wiki', 'wiki:node:read')
+      );
     case 'read_document':
     case 'list_document_blocks':
       return has('docx:document', 'docx:document:readonly');

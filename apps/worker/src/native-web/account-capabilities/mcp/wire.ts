@@ -56,10 +56,12 @@ export function accountMcpWire(z: typeof Zod) {
     modelExecutionId: z.uuid(),
     modelAttemptId: id,
     modelCursor: z.int().nonnegative(),
+    argumentsDigest: z.string().regex(/^[0-9a-f]{64}$/u),
     sources: z.array(pin).max(accountMcpHistoryLimit),
   });
   const catalog = z.strictObject({
     task: task.nullable(),
+    history: z.array(pin).max(accountMcpHistoryLimit).optional(),
     services: z
       .array(
         pin.extend({
@@ -134,6 +136,10 @@ export function accountMcpGrantMatches(
     accountMcpPinKey(grant) === accountMcpPinKey(binding) &&
     (!feishuTool || grant.tools?.includes(feishuTool))
   );
+}
+
+export function mcpArgumentsDigest(value: unknown) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
 /** A native journal occurrence is known before either side touches a provider. */

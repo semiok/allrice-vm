@@ -1,5 +1,4 @@
 import { registerAccountMcp } from './account-capabilities/mcp/registration.js';
-import { isAccountMcpTool } from './account-capabilities/mcp/wire.js';
 import {
   accountMcpDispatchRecord,
   accountMcpToolRecord,
@@ -2604,9 +2603,7 @@ export async function apply(ctx: Context, config: Configuration) {
             ...(final ?? prepared),
             request: projected,
             mcpHistory: mcpProjection.sources(projected),
-            ...(projected.tools?.some(({ name }) => isAccountMcpTool(name)) && {
-              mcpTools: true as const,
-            }),
+            mcpTools: mcpProjection.offered(projected),
             async assertCurrent(signal: AbortSignal) {
               await final?.assertCurrent?.(signal);
               await mcpProjection.assertCurrent(signal);

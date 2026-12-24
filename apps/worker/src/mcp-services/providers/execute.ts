@@ -172,6 +172,7 @@ export async function executeFeishuTool(input: {
   tool: FeishuTool;
   operationId: string;
   token: string;
+  sensitive?: readonly string[];
   signal: AbortSignal;
 }): Promise<McpProviderResult> {
   const { fetchProvider, fetchDownload, tool, token, signal } = input;
@@ -217,7 +218,12 @@ export async function executeFeishuTool(input: {
       throw new McpServiceError('MCP_PROVIDER_UNAVAILABLE');
     }
     const bytes = await boundedBytes(file, mcpAttachmentMaxBytes);
-    if (!(await matchesFile(tool.filename, bytes, signal)))
+    if (
+      [token, ...(input.sensitive ?? [])].some(
+        (secret) => secret && bytes.includes(secret),
+      ) ||
+      !(await matchesFile(tool.filename, bytes, signal))
+    )
       throw new McpProviderNotAccepted();
     return {
       kind: 'download',

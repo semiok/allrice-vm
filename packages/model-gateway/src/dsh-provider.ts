@@ -47,7 +47,7 @@ type TeamHistory = {
 
 type TeamModelProof = TeamHistory & {
   mcpHistory?: readonly McpModelHistoryPin[];
-  mcpTools?: true;
+  mcpTools?: readonly McpModelHistoryPin[];
   delegationOffered?: true;
   grantEpoch?: string;
   subagentGrantEpoch?: string;
@@ -127,7 +127,7 @@ type ManagedGuestModelCall = {
         teamDelegationOffered?: true;
         subagentGrantEpoch?: string;
         mcpHistory?: readonly McpModelHistoryPin[];
-        mcpTools?: true;
+        mcpTools?: readonly McpModelHistoryPin[];
         brandMediaGrant?: string;
         brandMediaHistory?: readonly BrandMediaHistoryProof[];
         skillHistoryFence?: string;
@@ -383,7 +383,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
             teamHistoryReturns: team.teamHistoryReturns,
           }),
           ...(team?.mcpHistory?.length && { mcpHistory: team.mcpHistory }),
-          ...(team?.mcpTools && { mcpTools: true as const }),
+          ...(team?.mcpTools?.length && { mcpTools: team.mcpTools }),
           ...(team?.subagentGrantEpoch && {
             subagentGrantEpoch: team.subagentGrantEpoch,
           }),

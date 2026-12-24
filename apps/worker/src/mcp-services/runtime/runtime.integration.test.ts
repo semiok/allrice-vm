@@ -25,6 +25,7 @@ import type { Entry } from '../../native-web/account-host/state.js';
 import {
   accountMcpCallKey,
   accountMcpOperationId,
+  mcpArgumentsDigest,
   accountMcpPath,
   accountMcpResultKey,
   accountMcpScopeHeader,
@@ -283,6 +284,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         modelExecutionId,
         modelAttemptId,
         modelCursor: 7,
+        argumentsDigest: mcpArgumentsDigest({}),
         sources: [],
       });
       async function rpc(
@@ -305,7 +307,18 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             method,
             params: {
               ...params,
-              ...(call && { _meta: { [accountMcpCallKey]: call } }),
+              ...(call && {
+                _meta: {
+                  [accountMcpCallKey]: {
+                    ...call,
+                    ...(method === 'tools/call' && {
+                      argumentsDigest: mcpArgumentsDigest(
+                        'arguments' in params ? params.arguments : {},
+                      ),
+                    }),
+                  },
+                },
+              }),
             },
           }),
         });
@@ -316,6 +329,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         db,
         context,
         person,
+        root: {
+          ...person,
+          vmId: host.vmId,
+          threadId: thread.id,
+          nativeSessionId,
+        },
         employee,
         other,
         rpc,
@@ -439,8 +458,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             await f.db`update allrice_d_entry_task_queue set input=jsonb_build_object('teamReturnToLead',true)
             where id=${f.proof('send_email', 'fixture-return').taskId}`;
-            await expect(f.rpc('allrice/catalog')).resolves.toMatchObject({
-              result: { services: [] },
+            await expect(
+              f.rpc('allrice/catalog', { history: [pins] }),
+            ).resolves.toMatchObject({
+              result: { services: [], history: [pins] },
             });
             await expect(
               f.invoke('send_email', 'return', {
@@ -463,8 +484,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
     it('commits a single receipt, blocks a concurrent duplicate and withholds a result after revocation', async () => {
       const entered = deferred<void>();
+      const revoked = deferred<void>();
       const release = deferred<void>();
-      const provider = vi.fn<typeof fetch>(async () => {
+      const provider = vi.fn<typeof fetch>(async (_url, init) => {
+        init?.signal?.addEventListener('abort', () => revoked.resolve(), {
+          once: true,
+        });
         entered.resolve();
         await release.promise;
         return Response.json({
@@ -511,6 +536,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const receiptId =
           duplicate.result?._meta?.[accountMcpResultKey]?.unknown;
         expect(receiptId).toEqual(expect.any(String));
+        const [inFlight] =
+          await f.db`select finished_at from allrice_d_entry_a2_write_operations
+          where operation_id=${receiptId}`;
+        expect(inFlight).toEqual({ finished_at: null });
         const early = await acknowledgeMcpRuntimeReceipt(
           f.context,
           'gmail',
@@ -810,6 +839,11 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           (await readMcpRuntimeReceipt(f.context, 'gmail', receiptId, f.db))
             ?.outcome,
         ).toBe('unknown');
+        await expect(
+          f.db.begin((tx) =>
+            database.hasUnsettledDEntryRootEffects(tx, f.root),
+          ),
+        ).resolves.toBe(true);
         const other = {
           ...f.context,
           actor: { type: 'user' as const, id: randomUUID() },
@@ -828,6 +862,11 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             )
           )?.outcome,
         ).toBe('user_checked');
+        await expect(
+          f.db.begin((tx) =>
+            database.hasUnsettledDEntryRootEffects(tx, f.root),
+          ),
+        ).resolves.toBe(false);
         await f.invoke('send_email', 'initial', args);
         expect(provider).toHaveBeenCalledOnce();
       } finally {

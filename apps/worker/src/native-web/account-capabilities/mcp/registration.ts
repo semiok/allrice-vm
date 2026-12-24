@@ -28,6 +28,7 @@ import {
   accountMcpWire,
   encodeMcpHeader,
   isAccountMcpTool,
+  mcpArgumentsDigest,
   type AccountMcpCall,
   type AccountMcpPin,
   type AccountMcpResultRecord,
@@ -139,6 +140,7 @@ function committedCall(
     modelExecutionId: model.executionId,
     modelAttemptId: model.attemptId,
     modelCursor: model.cursor,
+    argumentsDigest: mcpArgumentsDigest(exec.arguments),
     sources: [...sources],
   } satisfies AccountMcpCall;
 }
@@ -259,15 +261,24 @@ export function registerAccountMcp(input: {
       { global: true },
     );
 
-  async function catalog(id: string, signal: AbortSignal) {
+  async function catalog(
+    id: string,
+    signal: AbortSignal,
+    history?: readonly AccountMcpPin[],
+  ) {
+    const params = history?.length ? { history } : undefined;
     // A short read may lose a commit/transport reply. Retry the read once
     // without clearing mounts or treating missing evidence as revocation.
     try {
-      return wire.catalog.parse(await request(id, 'allrice/catalog', signal));
+      return wire.catalog.parse(
+        await request(id, 'allrice/catalog', signal, params),
+      );
     } catch {
       signal.throwIfAborted();
       lifetime.throwIfAborted();
-      return wire.catalog.parse(await request(id, 'allrice/catalog', signal));
+      return wire.catalog.parse(
+        await request(id, 'allrice/catalog', signal, params),
+      );
     }
   }
 
@@ -304,6 +315,7 @@ export function registerAccountMcp(input: {
     agent: Agent,
     state: AgentState,
     signal: AbortSignal,
+    expected?: boolean,
   ) {
     let grants: Awaited<ReturnType<typeof catalog>>;
     try {
@@ -311,7 +323,7 @@ export function registerAccountMcp(input: {
     } catch {
       state.allowed = false;
       signal.throwIfAborted();
-      if (!state.mounts.size) return false;
+      if (!state.mounts.size && expected !== true) return false;
       throw unavailable();
     }
     state.task = grants.task;
@@ -388,9 +400,9 @@ export function registerAccountMcp(input: {
         lifetime,
         readSignal ?? context.signal ?? lifetime,
       ]);
+      const expected = input.maybeEnabled?.(context);
       let state = states.get(agent);
-      if (!state?.mounts.size && input.maybeEnabled?.(context) === false)
-        return false;
+      if (!state?.mounts.size && expected === false) return false;
       if (!state) {
         state = { allowed: false, task: null, mounts: new Map() };
         states.set(agent, state);
@@ -399,7 +411,7 @@ export function registerAccountMcp(input: {
       const previous = current.pending;
       const work = (previous ?? Promise.resolve())
         .catch(() => {})
-        .then(() => reconcile(agent, current, active));
+        .then(() => reconcile(agent, current, active, expected));
       current.pending = work;
       try {
         const changed = await work;
@@ -490,7 +502,7 @@ export function registerAccountMcp(input: {
         const operation = accountMcpOperationId(proof);
         const writing = mount.writes.includes(rawName);
         function control(
-          method: 'allrice/ack' | 'allrice/authorize-attachment',
+          method: 'allrice/authorize-attachment' | 'allrice/recover',
         ) {
           return request(
             agent!.id,
@@ -520,8 +532,10 @@ export function registerAccountMcp(input: {
             async receive(response) {
               if (!response.ok) return response;
               const reply = (await response.json()) as {
+                error?: { data?: { notDispatched?: boolean } };
                 result?: { content?: unknown; _meta?: Record<string, unknown> };
               };
+              known ||= reply.error?.data?.notDispatched === true;
               const result = reply.result;
               const metadata = result?._meta?.[accountMcpResultKey];
               if (result && metadata !== undefined) {
@@ -572,21 +586,34 @@ export function registerAccountMcp(input: {
           },
           next,
         );
-        if (result.isError && (unknown || (writing && sent && !known)))
+        if (result.isError && (unknown || (writing && sent && !known))) {
+          let confirmed = false;
+          if (!unknown && !exec.signal.aborted) {
+            const reply = await control('allrice/recover').catch(
+              () => undefined,
+            );
+            const outcome = z
+              .object({
+                receipt: z.object({ outcome: z.string() }).nullable(),
+              })
+              .safeParse(reply).data?.receipt?.outcome;
+            if (outcome === 'rejected') return result;
+            confirmed = outcome === 'succeeded';
+          }
+          const status = confirmed
+            ? '应用已确认原操作成功，原结果交付待核对。'
+            : '应用写入或外发结果待核对。';
+          const text = `${status}请查看原回执 /api/v1/me/mcp-services/${mount.pin.appKey}/receipts/${unknown ?? operation}。`;
           return {
             ...result,
-            content: [
-              {
-                type: 'text',
-                text: `应用写入或外发结果待核对。请查看原回执 /api/v1/me/mcp-services/${mount.pin.appKey}/receipts/${unknown ?? operation}。`,
-              },
-            ],
+            content: [{ type: 'text', text }],
             error: {
               ...result.error,
-              message: `应用写入或外发结果待核对。请查看原回执 /api/v1/me/mcp-services/${mount.pin.appKey}/receipts/${unknown ?? operation}。`,
+              message: text,
               info: { name: 'Error', code: 'TOOL_OUTCOME_UNKNOWN' },
             },
           };
+        }
         if (pin && !result.isError) {
           exec.signal.throwIfAborted();
           // rc.4 re-normalizes authored successful results and strips wrapper
@@ -656,9 +683,13 @@ export function registerAccountMcp(input: {
       )
         return;
 
-      const current = await catalog(session.id, signal);
+      const candidates = history.project(requestOptions, () => true).pins;
+      const current = await catalog(session.id, signal, candidates);
+      const currentSources = new Set(
+        (current.history ?? []).map(accountMcpPinKey),
+      );
       const allowed = (pin: AccountMcpPin) =>
-        current.services.some((grant) => accountMcpGrantMatches(grant, pin));
+        currentSources.has(accountMcpPinKey(pin));
       const agent = ctx.agents.get(session.id);
       const projected = history.project(requestOptions, allowed);
       if (agent && requestOptions.signal && projected.pins.length)
@@ -688,6 +719,30 @@ export function registerAccountMcp(input: {
       return {
         sources: (outgoing: GenerateOptions) =>
           history.project(outgoing, allowed).pins,
+        offered(outgoing: GenerateOptions) {
+          const pins = new Map<string, AccountMcpPin>();
+          for (const { name } of [
+            ...(outgoing.tools ?? []),
+            ...historical(outgoing),
+          ]) {
+            if (!isAccountMcpTool(name) || !toolCurrent(name, current.services))
+              continue;
+            const mount = agent && mountedFor(agent, name)?.mount;
+            if (!mount) continue;
+            const rawName = name.slice(`mcp__${mount.pin.appKey}__`.length);
+            const scopes =
+              mount.pin.appKey === 'feishu'
+                ? rawName === 'load_tools'
+                  ? (mount.tools ?? [])
+                  : [rawName]
+                : [undefined];
+            for (const feishuTool of scopes) {
+              const pin = { ...mount.pin, ...(feishuTool && { feishuTool }) };
+              pins.set(accountMcpPinKey(pin), pin);
+            }
+          }
+          return [...pins.values()];
+        },
         project(outgoing: GenerateOptions) {
           const { request: projected } = history.project(outgoing, allowed);
           const tools = projected.tools?.filter(({ name }) =>
@@ -727,15 +782,13 @@ export function registerAccountMcp(input: {
             )
           )
             return;
-          const fresh = await catalog(session.id, active);
+          const fresh = await catalog(session.id, active, required);
+          const freshSources = new Set(
+            (fresh.history ?? []).map(accountMcpPinKey),
+          );
           if (
             !isDeepStrictEqual(fresh.task, current.task) ||
-            required.some(
-              (pin) =>
-                !fresh.services.some((grant) =>
-                  accountMcpGrantMatches(grant, pin),
-                ),
-            ) ||
+            required.some((pin) => !freshSources.has(accountMcpPinKey(pin))) ||
             visible.some(({ name }) => !toolCurrent(name, fresh.services)) ||
             survivingHistory.some(
               ({ name }) =>

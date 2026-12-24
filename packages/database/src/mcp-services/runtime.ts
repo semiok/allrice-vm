@@ -1,3 +1,4 @@
+import { stageDEntryTaskWake } from '../d-entry-task-queue/wakeups.ts';
 import { readLockedDEntryGoalModelAdmission } from '../d-entry-task-queue/goal-admission.ts';
 import { goalEvidence } from '../d-entry-goal-evidence.ts';
 import type {
@@ -252,12 +253,18 @@ export async function acknowledgeDeliveredMcpOperation(
   nativeSessionId: string,
   taskId: string,
 ) {
-  await tx`update allrice_user_mcp_operation_receipts
+  const [acknowledged] = await tx`update allrice_user_mcp_operation_receipts
     set acknowledged_at=clock_timestamp()
     where ${appFilter(tx, scope)} and id=${call}
       and employee_instance_id=${employeeInstanceId}
       and native_session_id=${nativeSessionId} and task_id=${taskId}
-      and outcome='succeeded' and acknowledged_at is null`;
+      and outcome='succeeded' and acknowledged_at is null returning id`;
+  if (acknowledged)
+    await stageDEntryTaskWake(tx, {
+      personId: scope.personId,
+      taskId,
+      kind: 'observe',
+    });
 }
 
 export async function readMcpRuntimeReceipt(
@@ -287,12 +294,21 @@ export function acknowledgeMcpRuntimeReceipt(
     const scope = { ...subject, appKey };
     await tx`select app_key from allrice_user_mcp_connections
       where ${appFilter(tx, scope)} for no key update`;
-    await tx`update allrice_user_mcp_operation_receipts set
+    const [checked] = await tx<
+      { task_id: string }[]
+    >`update allrice_user_mcp_operation_receipts set
       outcome=case when outcome='unknown' then 'user_checked' else outcome end,
       settled_at=coalesce(settled_at, clock_timestamp()),
       acknowledged_at=clock_timestamp()
       where ${appFilter(tx, scope)} and id=${id} and acknowledged_at is null
-        and (outcome='succeeded' or created_at < clock_timestamp() - interval '60 seconds')`;
+        and (outcome='succeeded' or created_at < clock_timestamp() - interval '60 seconds')
+      returning task_id`;
+    if (checked)
+      await stageDEntryTaskWake(tx, {
+        personId: scope.personId,
+        taskId: checked.task_id,
+        kind: 'observe',
+      });
     return readMcpRuntimeReceipt(context, appKey, id, tx);
   });
 }

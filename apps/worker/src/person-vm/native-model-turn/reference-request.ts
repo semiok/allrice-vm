@@ -37,7 +37,11 @@ const wireSelection = z
       .min(1)
       .optional(),
     subagentGrantEpoch: z.uuid().optional(),
-    mcpTools: z.literal(true).optional(),
+    mcpTools: z
+      .array(mcpModelHistoryPinSchema(z))
+      .min(1)
+      .max(mcpModelHistoryLimit)
+      .optional(),
     mcpHistory: z
       .array(mcpModelHistoryPinSchema(z))
       .min(1)
@@ -113,7 +117,8 @@ export async function readSelection(
         !selection.teamHistorySubjects &&
         !selection.teamHistoryReturns &&
         !selection.brandMediaHistory &&
-        !selection.mcpHistory
+        !selection.mcpHistory &&
+        !selection.mcpTools
       )
         throw new EgressError('DENIED');
       return selection;

@@ -20,6 +20,7 @@ import { expect, it } from 'vitest';
 import {
   accountMcpCallKey,
   accountMcpScopeHeader,
+  mcpArgumentsDigest,
 } from '../native-web/account-capabilities/mcp/wire.js';
 import { installAccountMcpTransport } from '../native-web/account-capabilities/mcp/call-transport.js';
 import { deferred } from '../d-entry/native-entry.fixture.js';
@@ -306,6 +307,7 @@ it('mounts, discovers, executes and disposes stateless MCP independently in two 
               modelExecutionId: 'fixture-execution',
               modelAttemptId: 'fixture-model-attempt',
               modelCursor: 1,
+              argumentsDigest: mcpArgumentsDigest(exec.arguments),
               turn: 1,
               depth: 0,
               sources: [],

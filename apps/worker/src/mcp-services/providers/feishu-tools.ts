@@ -314,21 +314,31 @@ export const feishuTools = [
   ),
   providerTool(
     'download_attachment',
-    '将飞书云空间、知识库或文档中的 PDF 或 Office 附件保存到本员工的受控目录。',
+    '将飞书云空间或文档中的 PDF 或 Office 附件保存到本员工的受控目录。',
     z.strictObject({
-      kind: z.enum(['file', 'wiki', 'media']),
+      kind: z.enum(['file', 'media']),
       token: identifier,
       filename,
     }),
     'read',
     ({ kind, token, filename }) => ({
-      feishu: () =>
-        kind === 'wiki'
-          ? { path: `${wikiPath}/get_node`, query: { token } }
-          : {
-              path: `/drive/v1/${kind === 'media' ? 'medias' : 'files'}/${token}/download`,
-            },
-      ...(kind === 'wiki' && { wiki: 'file' as const }),
+      feishu: () => ({
+        path: `/drive/v1/${kind === 'media' ? 'medias' : 'files'}/${token}/download`,
+      }),
+      filename,
+    }),
+  ),
+  providerTool(
+    'download_wiki_attachment',
+    '将飞书知识库中的 PDF 或 Office 附件保存到本员工的受控目录。',
+    z.strictObject({ node_token: identifier, filename }),
+    'read',
+    ({ node_token, filename }) => ({
+      feishu: () => ({
+        path: `${wikiPath}/get_node`,
+        query: { token: node_token },
+      }),
+      wiki: 'file',
       filename,
     }),
   ),

@@ -37,6 +37,7 @@ export type AccountModelSelection = {
   teamHistoryReturns?: TeamHistoryReturn[];
   subagentGrantEpoch?: string;
   mcpHistory?: readonly McpModelHistoryPin[];
+  mcpTools?: readonly McpModelHistoryPin[];
   brandMediaGrant?: string;
   brandMediaHistory?: BrandMediaHistoryProof[];
   skillHistoryFence?: string;

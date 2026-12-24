@@ -46,6 +46,8 @@ type Task = {
   login_session_id: string;
   source: 'prompt' | 'delegation' | 'goal';
   goal: unknown;
+  team_return: boolean;
+  request_id: string;
   native_attempt_id: string | null;
   native_message_id: string | null;
   native_cursor: number | string | null;
@@ -161,7 +163,8 @@ export function createMcpRuntimeAdmission(
     if (!root) return;
     const [current] = await tx<Task[]>`
       select q.id, q.claim_id, q.login_session_id, q.source, q.native_attempt_id,
-        q.native_message_id, q.native_cursor, q.input->'goal' as goal
+        q.native_message_id, q.native_cursor, q.input->'goal' as goal,
+        q.request_id, coalesce(q.input->>'teamReturnToLead'='true', false) as team_return
       from allrice_d_entry_task_queue q
       where q.person_id=${root.personId} and q.organization_id=${root.organizationId}
         and q.workspace_id=${root.workspaceId} and q.employee_instance_id=${root.employeeInstanceId}
@@ -170,12 +173,12 @@ export function createMcpRuntimeAdmission(
         and q.claim_generation=${host.generation} and q.claim_instance_id=${host.instanceId}
         and q.claim_epoch=${host.leaseEpoch} and q.claim_id is not null and q.login_session_id is not null
         and q.state in ('dispatching','running') and q.source in ('prompt','delegation','goal')
-        and q.input->>'teamReturnToLead' is distinct from 'true'
         and not (q.input ? 'brandMediaAi') and coalesce(q.input->>'kind','') <> 'brand-media'
         ${proof ? tx`and q.state='running' and q.id=${proof.taskId} and q.claim_id=${proof.claimId}` : tx``}`;
     if (!current) return;
     if (proof) {
       if (
+        current.team_return ||
         proof.nativeSessionId !== binding.nativeSessionId ||
         !current.native_attempt_id ||
         proof.nativeAttemptId !== current.native_attempt_id ||
@@ -259,6 +262,27 @@ export function createMcpRuntimeAdmission(
         })}`;
     if (!model || (exactRun && model.run_id !== exactRun)) return false;
     if (binding.parentNativeSessionId === null) return true;
+    // The child model witness must descend from the Run of this accepted
+    // task. Follow the same immutable parent origin that A5 pinned.
+    const [lineage] = await tx`
+      with recursive ancestry(run_id, origin, depth) as (
+        select o.run_id, o.origin, 0 from allrice_d_entry_business_run_origins o
+        where o.run_id=${model.run_id} and o.origin#>>'{source,kind}'='child'
+          and o.origin#>>'{source,parentSessionId}'=${binding.parentNativeSessionId}
+          and o.origin#>'{source,inheritedRequestIds}' ? ${current.request_id}
+        union all
+        select parent.run_id, parent.origin, child.depth+1
+        from ancestry child
+        join allrice_d_entry_business_run_origins parent
+          on parent.run_id=(child.origin#>>'{source,parentRunId}')::uuid
+        where child.depth < 16 and child.origin#>>'{source,kind}'='child'
+          and parent.origin#>>'{employee,rootNativeSessionId}'=${root.nativeSessionId}
+          and parent.origin#>>'{employee,session,personId}'=${binding.personId}
+          and parent.origin#>>'{employee,session,organizationId}'=${binding.organizationId}
+          and parent.origin#>>'{employee,session,workspaceId}'=${binding.workspaceId}
+      )
+      select run_id from ancestry where run_id=${current.id} limit 1`;
+    if (!lineage) return false;
     return (
       Boolean(proof.subagentEpoch) &&
       proof.subagentEpoch ===
@@ -286,6 +310,7 @@ export function createMcpRuntimeAdmission(
       request: AccountHostReverseCall,
       apps: readonly McpServiceAppKey[],
       signal: AbortSignal,
+      candidates: readonly AccountMcpPin[] = [],
     ) {
       const binding = request.origin?.binding;
       if (!binding) throw denied();
@@ -299,14 +324,22 @@ export function createMcpRuntimeAdmission(
           ),
           employeeInstanceId: binding.employeeInstanceId,
         };
-        const services = await available(tx, scope, apps);
+        const services = current.team_return
+          ? []
+          : await available(tx, scope, apps);
+        const allowed = await readMcpRuntimeDisclosure(tx, scope, candidates);
         signal.throwIfAborted();
         return {
-          task: {
-            taskId: current.id,
-            claimId: current.claim_id,
-            nativeAttemptId: current.native_attempt_id,
-          },
+          task: current.team_return
+            ? null
+            : {
+                taskId: current.id,
+                claimId: current.claim_id,
+                nativeAttemptId: current.native_attempt_id,
+              },
+          history: candidates.filter((pin) =>
+            allowed.has(mcpDisclosureKey(pin)),
+          ),
           services: services.map((service) => ({
             ...service.pin,
             ...('tools' in service && { tools: service.tools }),

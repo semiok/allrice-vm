@@ -73,7 +73,11 @@ it('mounts the production native registration and carries committed parallel cal
           .end(JSON.stringify({ jsonrpc: '2.0', id, result }));
       if (method === 'allrice/catalog') {
         catalogueReads++;
-        return send({ task, services: permitted ? [pin] : [] });
+        return send({
+          task,
+          services: permitted ? [pin] : [],
+          history: permitted ? (params?.history ?? []) : [],
+        });
       }
       if (method === 'server/discover')
         return response

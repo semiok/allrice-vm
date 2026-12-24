@@ -457,6 +457,14 @@ export async function hasUnsettledDEntryRootEffects(
             select 1 from allrice_model_gateway_slots slot where slot.attempt_id=a.id
           ) or (coalesce(a.receipt->>'outcome','unknown')='unknown'
             and a.recovery_evidence_ref is null))))
+    union all
+    select q.id from allrice_d_entry_task_queue q
+    join allrice_user_mcp_operation_receipts receipt on receipt.task_id=q.id
+      and receipt.organization_id=q.organization_id and receipt.workspace_id=q.workspace_id
+      and receipt.person_id=q.person_id and receipt.acknowledged_at is null
+    where q.organization_id=${root.organizationId} and q.workspace_id=${root.workspaceId}
+      and q.person_id=${root.personId} and q.vm_id=${root.vmId}
+      and q.thread_id=${root.threadId} and q.native_session_id=${root.nativeSessionId}
     limit 1`;
   return Boolean(pending);
 }
