@@ -3876,21 +3876,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     if (mediaType !== undefined)
                       url.searchParams.set('mediaType', mediaType);
                     attachmentStage = 'native-upload';
-                    const reply = await page.request.post(url.toString(), {
+                    const reply = await fetch(url, {
+                      method: 'POST',
                       headers: {
+                        connection: 'close',
+                        cookie: cookies,
                         'content-type': 'application/octet-stream',
                         origin: host.origin,
                       },
-                      data: Buffer.concat(chunks),
+                      body: Buffer.concat(chunks),
+                      signal,
                     });
                     attachmentStage = 'native-receipt';
                     nativeAttachmentResponse = {
-                      status: reply.status(),
-                      ...(reply.ok()
+                      status: reply.status,
+                      ...(reply.ok
                         ? {}
                         : { error: await reply.json().catch(() => undefined) }),
                     };
-                    expect(reply.status()).toBe(200);
+                    expect(reply.status).toBe(200);
                     return reply.json();
                   },
 
@@ -4007,9 +4011,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                                     if (
                                       native.readyState !== nativeConnect.CLOSED
                                     ) {
-                                      const closed = once(native, 'close');
+                                      const closed = new Promise<void>(
+                                        (resolve) =>
+                                          native.once('close', resolve),
+                                      );
                                       native.terminate();
-                                      await closed.catch(() => {});
+                                      await closed;
                                     }
                                     terminalClosed.resolve();
                                   }

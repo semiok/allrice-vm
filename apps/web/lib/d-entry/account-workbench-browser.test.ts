@@ -2363,6 +2363,7 @@ it.each(['thread', 'employee', 'workspace', 'account'] as const)(
       setItem: (key: string, value: string) => tab.set(key, value),
       removeItem: (key: string) => tab.delete(key),
     });
+    const backing = captureAccountDraftStorage();
     const f = fixture();
     Object.defineProperty(document, 'visibilityState', { value: 'visible' });
     const login = f.workbench.loginSessionId!;
@@ -2386,6 +2387,15 @@ it.each(['thread', 'employee', 'workspace', 'account'] as const)(
       })),
       () => true,
     );
+    if (scope === 'thread') {
+      // Renewal wrote its pointer to the backing store before this context switched to memory.
+      vi.stubGlobal('sessionStorage', {
+        length: 0,
+        getItem: () => null,
+        setItem() {},
+        removeItem() {},
+      });
+    }
     const original = fetch;
     vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
       if (scope === 'workspace' && path.endsWith('/status'))
@@ -2407,7 +2417,7 @@ it.each(['thread', 'employee', 'workspace', 'account'] as const)(
       const removed = { thread: 1, employee: 2, workspace: 3, account: 4 }[
         scope
       ];
-      expect(readAccountDraftHandoffs().map(({ id }) => id)).toEqual(
+      expect(readAccountDraftHandoffs(backing).map(({ id }) => id)).toEqual(
         pointers.slice(removed).map(({ id }) => id),
       );
       for (const [index, pointer] of pointers.entries()) {

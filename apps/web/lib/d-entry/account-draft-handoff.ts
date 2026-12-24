@@ -223,11 +223,17 @@ function readPointer<T>(
   schema: z.ZodType<T>,
   storage?: Pick<Storage, 'getItem'>,
 ) {
+  const read = (raw: string | null) => {
+    try {
+      const parsed = schema.safeParse(JSON.parse(raw ?? 'null'));
+      return parsed.success ? parsed.data : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  if (storage) return read(storage.getItem(key));
   try {
-    const parsed = schema.safeParse(
-      JSON.parse((storage ?? sessionStorage).getItem(key) ?? 'null'),
-    );
-    return parsed.success ? parsed.data : undefined;
+    return read(sessionStorage.getItem(key));
   } catch {
     return undefined;
   }
@@ -276,30 +282,66 @@ export function captureAccountDraftStorage() {
 }
 
 type AccountDraftStorage = ReturnType<typeof captureAccountDraftStorage>;
+type DraftTabStorage = Pick<
+  Storage,
+  'length' | 'key' | 'getItem' | 'setItem' | 'removeItem'
+>;
 
-export const readAccountDraftHandoffs = () =>
-  readPointer(handoffKey, z.array(pointerSchema)) ?? [];
+function updateDraftTabStorage(
+  backing: AccountDraftStorage,
+  update: (storage: DraftTabStorage) => void,
+) {
+  let cleared = true;
+  for (const read of [() => backing, () => globalThis.sessionStorage]) {
+    try {
+      const storage = read();
+      if (storage) update(storage);
+    } catch {
+      cleared = false;
+    }
+  }
+  return cleared;
+}
 
-export const readAccountDraftContinuation = () =>
-  readPointer(accountDraftContinuationKey, continuationSchema);
+export const readAccountDraftHandoffs = (storage?: Pick<Storage, 'getItem'>) =>
+  readPointer(handoffKey, z.array(pointerSchema), storage) ?? [];
 
-export const readLegacyAccountDraftHandoff = () =>
-  readPointer(legacyKey, legacyPointerSchema);
+export const readAccountDraftContinuation = (
+  storage?: Pick<Storage, 'getItem'>,
+) => readPointer(accountDraftContinuationKey, continuationSchema, storage);
+
+export const readLegacyAccountDraftHandoff = (
+  storage?: Pick<Storage, 'getItem'>,
+) => readPointer(legacyKey, legacyPointerSchema, storage);
+
+function clearDraftContinuation(
+  backing: AccountDraftStorage,
+  matches: (pointer: AccountDraftContinuation) => boolean,
+) {
+  return updateDraftTabStorage(backing, (storage) => {
+    const continuation = readAccountDraftContinuation(storage);
+    if (continuation && matches(continuation))
+      storage.removeItem(accountDraftContinuationKey);
+  });
+}
 
 export async function purgeLegacyAccountDraftHandoff(
   matches: (pointer: LegacyAccountDraftPointer) => boolean = () => true,
+  backing = captureAccountDraftStorage(),
 ) {
-  const pointer = readLegacyAccountDraftHandoff();
-  if (pointer && matches(pointer)) {
-    pendingLegacyDeletes.set(pointer.id, pointer);
-    removePointer(legacyKey);
-  }
+  const tabCleared = updateDraftTabStorage(backing, (storage) => {
+    const pointer = readLegacyAccountDraftHandoff(storage);
+    if (pointer && matches(pointer)) {
+      pendingLegacyDeletes.set(pointer.id, pointer);
+      storage.removeItem(legacyKey);
+    }
+  });
   const ids = [...pendingLegacyDeletes.values()]
     .filter(matches)
     .map(({ id }) => id);
   const cleared = await discardDrafts(ids.map((id) => legacyKey + ':' + id));
   if (cleared) for (const id of ids) pendingLegacyDeletes.delete(id);
-  return cleared;
+  return cleared && tabCleared;
 }
 
 function removePointer(key: string) {
@@ -488,20 +530,19 @@ export async function readLegacyAccountDraft(
 
 export async function purgeAccountDraftHandoffs(
   keep?: (pointer: AccountDraftHandoffPointer) => boolean,
+  backing = captureAccountDraftStorage(),
 ) {
-  if (!keep) removePointer(accountDraftContinuationKey);
-  const pointers = readAccountDraftHandoffs();
-  const retained = keep ? pointers.filter(keep) : [];
-  try {
-    if (retained.length)
-      sessionStorage.setItem(handoffKey, JSON.stringify(retained));
-    else removePointer(handoffKey);
-  } catch {
-    // Discard matching payloads even if session storage is read-only.
-  }
-  for (const pointer of pointers)
-    if (!retained.includes(pointer))
-      pendingDraftDeletes.set(pointer.id, pointer);
+  const tabCleared = updateDraftTabStorage(backing, (storage) => {
+    const pointers = readAccountDraftHandoffs(storage);
+    const retained = keep ? pointers.filter(keep) : [];
+    for (const pointer of pointers)
+      if (!retained.includes(pointer))
+        pendingDraftDeletes.set(pointer.id, pointer);
+    if (!keep) storage.removeItem(accountDraftContinuationKey);
+    if (keep && pointers.length === retained.length) return;
+    if (retained.length) storage.setItem(handoffKey, JSON.stringify(retained));
+    else storage.removeItem(handoffKey);
+  });
   const pending = [...pendingDraftDeletes.values()].filter(
     (pointer) => !keep?.(pointer),
   );
@@ -512,10 +553,10 @@ export async function purgeAccountDraftHandoffs(
         handoffPrefix + pointer.id,
       ]),
     ),
-    keep ? true : purgeLegacyAccountDraftHandoff(),
+    keep ? true : purgeLegacyAccountDraftHandoff(undefined, backing),
   ]);
   if (cleared) for (const { id } of pending) pendingDraftDeletes.delete(id);
-  return cleared && legacyCleared;
+  return cleared && legacyCleared && tabCleared;
 }
 
 export async function clearLoginDraftHandoffs(
@@ -523,15 +564,19 @@ export async function clearLoginDraftHandoffs(
   explicitLogout = false,
   storage = captureAccountDraftStorage(),
 ) {
-  if (readAccountDraftContinuation()?.loginSessionId === loginSessionId)
-    removePointer(accountDraftContinuationKey);
   const results = await Promise.all([
+    clearDraftContinuation(
+      storage,
+      (pointer) => pointer.loginSessionId === loginSessionId,
+    ),
     clearNativeDrafts(loginSessionId, storage),
     purgeAccountDraftHandoffs(
       (pointer) => pointer.loginSessionId !== loginSessionId,
+      storage,
     ),
     purgeLegacyAccountDraftHandoff(
       (pointer) => explicitLogout || pointer.loginSessionId === loginSessionId,
+      storage,
     ),
     updateDraftStore((store) => {
       const prefix = loginDraftPrefix(loginSessionId);
@@ -580,26 +625,12 @@ function removeNativeDrafts(
   storage: AccountDraftStorage,
   matches: (key: string) => boolean,
 ) {
-  const remove = (store?: Pick<Storage, 'length' | 'key' | 'removeItem'>) => {
-    if (!store) return;
+  return updateDraftTabStorage(storage, (store) => {
     for (let index = store.length - 1; index >= 0; index--) {
       const key = store.key(index);
       if (key && matches(key)) store.removeItem(key);
     }
-  };
-  let persisted = true;
-  try {
-    remove(storage);
-  } catch {
-    persisted = false;
-  }
-  try {
-    // Also remove the native adapter's overlay, which can hide a failed backing write.
-    remove(globalThis.sessionStorage);
-  } catch {
-    return false;
-  }
-  return persisted;
+  });
 }
 
 /** Each reopened tab checks its own account draft namespaces independently. */
@@ -630,9 +661,10 @@ export async function clearAccountDraftHandoff(
   storage = captureAccountDraftStorage(),
 ) {
   if (!scope) {
-    removePointer(handoffKey);
-    removePointer(legacyKey);
-    removePointer(accountDraftContinuationKey);
+    const tabCleared = updateDraftTabStorage(storage, (tab) => {
+      for (const key of [handoffKey, legacyKey, accountDraftContinuationKey])
+        tab.removeItem(key);
+    });
     return updateDraftStore((store) => {
       // Other tabs and closed documents can leave payloads without a local pointer.
       for (const prefix of [handoffPrefix, legacyKey + ':'])
@@ -641,7 +673,7 @@ export async function clearAccountDraftHandoff(
       () => {
         pendingDraftDeletes.clear();
         pendingLegacyDeletes.clear();
-        return true;
+        return tabCleared;
       },
       () => false,
     );
@@ -657,15 +689,14 @@ export async function clearAccountDraftHandoff(
       pointer.loginSessionId === scope.loginSessionId) &&
     (!scope.employeeInstanceId ||
       pointer.employeeInstanceId === scope.employeeInstanceId);
-  const continuation = readAccountDraftContinuation();
-  if (
-    continuation &&
-    matches(continuation) &&
-    (!scope.threadId || continuation.operationId === scope.threadId)
-  )
-    removePointer(accountDraftContinuationKey);
   return (
     await Promise.all([
+      clearDraftContinuation(
+        storage,
+        (pointer) =>
+          matches(pointer) &&
+          (!scope.threadId || pointer.operationId === scope.threadId),
+      ),
       scope.loginSessionId
         ? clearNativeDrafts(scope.loginSessionId, storage, scope)
         : true,
@@ -673,8 +704,9 @@ export async function clearAccountDraftHandoff(
         (pointer) =>
           !matches(pointer) ||
           (!!scope.threadId && pointer.threadId !== scope.threadId),
+        storage,
       ),
-      scope.threadId ? true : purgeLegacyAccountDraftHandoff(matches),
+      scope.threadId ? true : purgeLegacyAccountDraftHandoff(matches, storage),
     ])
   ).every(Boolean);
 }

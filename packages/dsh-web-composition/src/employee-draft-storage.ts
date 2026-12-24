@@ -331,13 +331,13 @@ function volatileStorage(
 
 function browserStorage(
   name: 'localStorage' | 'sessionStorage',
-  probe: string,
+  probe: string | undefined,
   mapKey?: (key: string) => string | undefined,
 ) {
   try {
     const storage = window[name];
     // A browser may expose the object but deny reads within this document.
-    storage.getItem(probe);
+    if (probe !== undefined) storage.getItem(probe);
     return storage;
   } catch {
     Object.defineProperty(window, name, {
@@ -359,7 +359,8 @@ function guardStorageMethods(
   type Changes = { changes: Map<string, string | null>; cleared: boolean };
   const active = new Map<Storage, Changes>();
   for (const area of [local, session])
-    if (area) active.set(area, { changes: new Map(), cleared: false });
+    if (area instanceof window.Storage)
+      active.set(area, { changes: new Map(), cleared: false });
   function changesAfterWrite(
     area: Changes,
     target: string,
@@ -406,7 +407,8 @@ function guardStorageMethods(
     if (target === undefined) return null;
     const area = this === local && tabStorage?.(name) ? session : this;
     const changes = area && active.get(area);
-    if (!area || !changes) return null;
+    if (!area) return null;
+    if (!changes) return area.getItem(target);
     if (changes.changes.has(target) || changes.cleared)
       return changes.changes.get(target) ?? null;
     return nativeRead(() => getItem.call(area, target), null);
@@ -420,7 +422,8 @@ function guardStorageMethods(
     if (target === undefined) return;
     const area = this === local && tabStorage?.(name) ? session : this;
     const changes = area && active.get(area);
-    if (!area || !changes) return;
+    if (!area) return;
+    if (!changes) return area.setItem(target, value);
     changesAfterWrite(changes, target, String(value), () =>
       setItem.call(area, target, value),
     );
@@ -440,6 +443,7 @@ function guardStorageMethods(
       changesAfterWrite(changes, target, null, () =>
         removeItem.call(area, target),
       );
+    else area?.removeItem(target);
   }
   Object.defineProperties(prototype, {
     getItem: { value: scopedGet },
@@ -609,7 +613,7 @@ export function installAccountWorkbenchDraftStorage(
     (port.loginSessionId ?? crypto.randomUUID()).toLowerCase() +
     '/';
   const session =
-    browserStorage('sessionStorage', managedPrefix) ?? window.sessionStorage;
+    browserStorage('sessionStorage', undefined) ?? window.sessionStorage;
   const migrated = new Set<string>();
   const mapKey = (key: string) => {
     if (!accountTabKey(key)) return key;
@@ -674,8 +678,8 @@ export function installAccountWorkbenchDraftStorage(
     }
     return scoped;
   };
-  const local = browserStorage('localStorage', managedPrefix, mapKey);
-  if (local) guardStorageMethods(local, session, mapKey, accountTabKey);
+  const local = browserStorage('localStorage', undefined, mapKey);
+  guardStorageMethods(local, session, mapKey, accountTabKey);
   const employeeVersions = () =>
     new Map(
       port
