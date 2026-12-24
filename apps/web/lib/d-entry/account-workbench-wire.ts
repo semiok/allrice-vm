@@ -1,4 +1,6 @@
 import {
+  accountEntryDraftScopeHeader,
+  accountEntryDraftScopeSchema,
   accountStartupTarget,
   type AccountStartupSelection,
   type DEntryAccountBootstrap,
@@ -26,6 +28,16 @@ export { accountFramePrefix } from '@allrice/contracts';
 
 export const accountSelectionDeniedHeader =
   'x-allrice-account-selection-denied';
+
+export function readAccountEntryDraftScope(response: Response) {
+  const value = response.headers.get(accountEntryDraftScopeHeader);
+  if (!value) return;
+  try {
+    return accountEntryDraftScopeSchema.safeParse(JSON.parse(value)).data;
+  } catch {
+    return;
+  }
+}
 
 export function accountDeniedDraftScope(
   response: Response,

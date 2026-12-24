@@ -23,7 +23,6 @@ import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-war
 import {
   clearAccountDraftHandoff,
   clearLoginDraftHandoffs,
-  purgeAccountDraftHandoffs,
 } from '../../../lib/d-entry/account-draft-handoff';
 import {
   authEpochRetiresDocument,
@@ -38,7 +37,10 @@ import {
   waitForPrewarmPoll,
 } from '../../../lib/d-entry/entry-client';
 import type { AccountEntryView } from '../../../lib/d-entry/account-workbench-http';
-import { accountDeniedDraftScope } from '../../../lib/d-entry/account-workbench-wire';
+import {
+  accountDeniedDraftScope,
+  readAccountEntryDraftScope,
+} from '../../../lib/d-entry/account-workbench-wire';
 import {
   accountLongPollObservedThresholdMs,
   accountPrepareRequestTimeoutMs,
@@ -247,11 +249,10 @@ function useEntryLogout(
           revoked = response.status === 204;
         }
         signal.throwIfAborted();
-        await finishAccountDraftCleanup(() =>
-          sessionId
-            ? clearLoginDraftHandoffs(sessionId, revoked)
-            : purgeAccountDraftHandoffs(),
-        );
+        if (sessionId)
+          await finishAccountDraftCleanup(() =>
+            clearLoginDraftHandoffs(sessionId, revoked),
+          );
         signal.throwIfAborted();
         if (revoked) broadcastAuthEpoch('logout', entryAuthSourceId, sessionId);
         window.location.replace(
@@ -347,20 +348,16 @@ export function EmployeeAccountEntry({
         deniedLogin
       ) {
         session.current = deniedLogin;
-        const workspaceId = UuidSchema.safeParse(query.get('workspaceId'));
-        const employeeId = UuidSchema.safeParse(
-          query.get('employeeInstanceId'),
-        );
-        const threadId = UuidSchema.safeParse(query.get('threadId'));
-        if (workspaceId.success)
+        const deniedScope = readAccountEntryDraftScope(response);
+        if (deniedScope)
           await finishAccountDraftCleanup(
             () =>
-              clearAccountDraftHandoff({
-                workspaceId: workspaceId.data,
-                employeeInstanceId: employeeId.data,
-                threadId: threadId.data,
-                loginSessionId: deniedLogin,
-              }),
+              deniedScope === 'account'
+                ? clearLoginDraftHandoffs(deniedLogin)
+                : clearAccountDraftHandoff({
+                    ...deniedScope,
+                    loginSessionId: deniedLogin,
+                  }),
             { keepEntry: true },
           );
       }

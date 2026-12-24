@@ -389,7 +389,7 @@ async function lockBrowser(
       ))=${workspaceIds.length} as all_workspaces
     from login where exists(select from member m where m.workspace_id is null or m.workspace_id=${workspaceId})`;
   const received = performance.now();
-  if (!authorized) throw new DEntryAccountBrowserRevoked();
+  if (!authorized) throw new DEntryAccountBrowserRevoked('workspace');
   const { remaining, all_workspaces } = authorized;
   if (remaining === null || remaining <= 0)
     return { publishBefore: -Infinity, confirmedExpiredAt: -Infinity };
@@ -406,7 +406,7 @@ async function lockBrowser(
 }
 
 export class DEntryAccountBrowserRevoked extends DataAccessError {
-  constructor() {
+  constructor(readonly draftScope?: 'account' | 'workspace') {
     super('authorization_denied');
   }
 }
@@ -414,6 +414,7 @@ export class DEntryAccountBrowserRevoked extends DataAccessError {
 export class DEntryAccountPublicationSourceDenied extends DataAccessError {
   constructor(
     code: 'authorization_denied' | 'not_found' = 'authorization_denied',
+    readonly draftScope?: { employeeInstanceId: string; threadId?: string },
   ) {
     super(code);
   }
@@ -433,7 +434,7 @@ async function lockBrowserRelease(
       tx,
     );
     if (admin !== (scope.accountKind === 'platform_admin'))
-      throw new DEntryAccountBrowserRevoked();
+      throw new DEntryAccountBrowserRevoked('account');
   }
   if (
     !hasDEntryPersonRelease(
@@ -441,7 +442,7 @@ async function lockBrowserRelease(
       scope,
     )
   )
-    throw new DEntryAccountBrowserRevoked();
+    throw new DEntryAccountBrowserRevoked('account');
 }
 
 /** Classify a refusal for an already-bound document or peer. This read
@@ -826,7 +827,9 @@ async function lockSources(
       (source.employeeRevision !== undefined &&
         source.employeeRevision !== employee.revision)
     )
-      return deny();
+      throw new DEntryAccountPublicationSourceDenied('authorization_denied', {
+        employeeInstanceId: source.employeeInstanceId,
+      });
   }
   const threads = sources.filter((source) => source.threadId !== undefined);
   if (
@@ -881,7 +884,11 @@ async function lockSources(
     )
     select admission.eligible,bindings.id,bindings.employee_instance_id,bindings.archived_at
     from admission left join bindings on true`;
-  if (!rows[0]?.eligible) return deny();
+  if (!rows[0]?.eligible)
+    throw new DEntryAccountPublicationSourceDenied(
+      'authorization_denied',
+      ids.length === 1 ? { employeeInstanceId: ids[0]! } : undefined,
+    );
   const bindings = new Map(rows.map((row) => [row.id, row]));
   for (const source of threads) {
     const binding = bindings.get(source.threadId!);
@@ -890,7 +897,10 @@ async function lockSources(
       (binding.archived_at?.toISOString() ?? null) !==
         (source.threadArchivedAt ?? null)
     )
-      return deny();
+      throw new DEntryAccountPublicationSourceDenied('authorization_denied', {
+        employeeInstanceId: source.employeeInstanceId,
+        threadId: source.threadId,
+      });
   }
   const a2Ids = [
     ...new Set(
@@ -1443,6 +1453,7 @@ export async function publishDEntryAccountOutput(
             )
           : lockSources(tx, scope, pageHistory !== undefined);
       const issue = await pins.catch((error: unknown) => {
+        if (error instanceof DEntryAccountPublicationSourceDenied) throw error;
         if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
         throw error;
       });

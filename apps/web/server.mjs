@@ -3,6 +3,7 @@ import { portalEntries } from './server/portal-hosts.mjs';
 import {
   accountAttachmentRequestIdHeader,
   accountDocumentRoutingHeader,
+  accountEntryDraftScopeHeader,
   accountEntrySessionHeader,
   accountPreviewMaxBytes,
   accountStartupSelectionSchema,
@@ -238,12 +239,21 @@ export function handleDEntryBrowserHttp(
           accountAttachmentRequestIdHeader,
           attachmentRequestId,
         );
-      let status = accountRenewal || citationRecheck ? 503 : 403;
+      let status =
+        accountRenewal || accountEntry || citationRecheck ? 503 : 403;
+      let entryDraftScope;
       let panelAccessLoss;
       let packDisabled = false;
       if (scope && token) {
         if (error instanceof DEntryAccountBrowserRevoked) {
-          if (citationRecheck) {
+          if (accountEntry) {
+            status = 403;
+            if (error.draftScope)
+              entryDraftScope =
+                error.draftScope === 'account'
+                  ? 'account'
+                  : { workspaceId: scope.workspaceId };
+          } else if (citationRecheck) {
             status = 403;
             panelAccessLoss = 'workspace';
           } else {
@@ -255,6 +265,16 @@ export function handleDEntryBrowserHttp(
                 ? 410
                 : 403;
           }
+        } else if (
+          accountEntry &&
+          error instanceof DEntryAccountPublicationSourceDenied &&
+          error.draftScope
+        ) {
+          status = 403;
+          entryDraftScope = {
+            workspaceId: scope.workspaceId,
+            ...error.draftScope,
+          };
         } else if (
           citationRecheck &&
           error instanceof ScienceReviewBoardError &&
@@ -293,9 +313,12 @@ export function handleDEntryBrowserHttp(
           ...(accountEntry &&
             token &&
             scope?.loginSessionId &&
-            (status === 401 || status === 403) && {
+            (status === 401 || entryDraftScope) && {
               [accountEntrySessionHeader]: scope.loginSessionId,
             }),
+          ...(entryDraftScope && {
+            [accountEntryDraftScopeHeader]: JSON.stringify(entryDraftScope),
+          }),
           ...(panelAccessLoss && {
             'x-allrice-panel-access-loss': panelAccessLoss,
           }),

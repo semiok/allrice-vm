@@ -595,7 +595,7 @@ export async function consumeAccountDraftHandoff(
   const attachmentKey = draftAttachmentKey(pointer);
   let value: unknown;
   let retained = false;
-  let deferRequested = false;
+  let tabDeferred = false;
   try {
     ({ value, retained } = await readDraft(
       attachmentKey,
@@ -603,17 +603,17 @@ export async function consumeAccountDraftHandoff(
       consume,
       permitted,
       (store, payload) => {
-        deferRequested = true;
         deferredDrafts.add(id);
-        updateDraftPointer(backing, handoffKey, (raw) => {
-          const pointers = parsePointer(raw, z.array(pointerSchema));
-          if (!pointers?.some((pointer) => pointer.id === id)) return raw;
-          return JSON.stringify(
-            pointers.map((pointer) =>
-              pointer.id === id ? { ...pointer, deferred: true } : pointer,
-            ),
-          );
-        });
+        tabDeferred =
+          updateDraftPointer(backing, handoffKey, (raw) => {
+            const pointers = parsePointer(raw, z.array(pointerSchema));
+            if (!pointers?.some((pointer) => pointer.id === id)) return raw;
+            return JSON.stringify(
+              pointers.map((pointer) =>
+                pointer.id === id ? { ...pointer, deferred: true } : pointer,
+              ),
+            );
+          }) && !backing.accessDenied();
         store.put(
           { ...payloadSchema.parse(payload), deferred: true },
           attachmentKey,
@@ -621,7 +621,7 @@ export async function consumeAccountDraftHandoff(
       },
     ));
   } catch (error) {
-    if (deferRequested && !signal.aborted) return;
+    if (tabDeferred && !signal.aborted) return;
     throw error;
   }
   if (consume && !retained) {

@@ -130,6 +130,19 @@ export type AccountStartupSelection = z.infer<
 // has normalized the incoming URL and stripped its Flight request metadata.
 export const accountDocumentRoutingHeader = 'x-allrice-account-document-route';
 export const accountEntrySessionHeader = 'x-allrice-entry-session-id';
+export const accountEntryDraftScopeHeader = 'x-allrice-entry-draft-scope';
+export const accountEntryDraftScopeSchema = z.union([
+  z.literal('account'),
+  z
+    .strictObject({
+      workspaceId: UuidSchema,
+      employeeInstanceId: UuidSchema.optional(),
+      threadId: UuidSchema.optional(),
+    })
+    .refine(
+      ({ employeeInstanceId, threadId }) => !threadId || !!employeeInstanceId,
+    ),
+]);
 
 export function accountStartupTarget(
   selection: AccountStartupSelection,

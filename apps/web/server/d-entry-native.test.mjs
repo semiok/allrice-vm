@@ -8,6 +8,7 @@ import { URLSearchParams } from 'node:url';
 import {
   accountBrowserPresencePing,
   accountDocumentRoutingHeader,
+  accountEntryDraftScopeHeader,
   accountEntrySessionHeader,
   accountFramePrefix,
   accountMuxSeatStream,
@@ -220,12 +221,43 @@ it('classifies root documents before Next and requires publication at the final 
   expect(await revoked.text()).toBe('');
 });
 
+const deniedEntryEmployee = randomUUID();
+const deniedEntryThread = randomUUID();
 it.each([
-  ['workspace withdrawal', new DEntryAccountBrowserRevoked(), 403],
-  ['expired login', new DataAccessError('authentication_required'), 401],
+  [
+    'workspace withdrawal',
+    new DEntryAccountBrowserRevoked('workspace'),
+    403,
+    'workspace',
+  ],
+  [
+    'account withdrawal',
+    new DEntryAccountBrowserRevoked('account'),
+    403,
+    'account',
+  ],
+  [
+    'withdrawn employee',
+    new DEntryAccountPublicationSourceDenied('authorization_denied', {
+      employeeInstanceId: deniedEntryEmployee,
+    }),
+    403,
+    { employeeInstanceId: deniedEntryEmployee },
+  ],
+  [
+    'archived thread',
+    new DEntryAccountPublicationSourceDenied('not_found', {
+      employeeInstanceId: deniedEntryEmployee,
+      threadId: deniedEntryThread,
+    }),
+    403,
+    { employeeInstanceId: deniedEntryEmployee, threadId: deniedEntryThread },
+  ],
+  ['expired login', new DataAccessError('authentication_required'), 401, null],
+  ['unconfirmed failure', new Error('database unavailable'), 503, null],
 ])(
-  'keeps only the authenticated login at an entry HTTP handoff with %s',
-  async (_reason, error, status) => {
+  'keeps only the confirmed draft scope at an entry HTTP handoff with %s',
+  async (_reason, error, status, expectedScope) => {
     const f = await fixture();
     const { organizationId, workspaceId, personId } = f.worker.identity;
     const loginSessionId = randomUUID();
@@ -261,12 +293,24 @@ it.each([
       });
     const denied = await entry();
     expect(denied.status).toBe(status);
-    expect(denied.headers.get(accountEntrySessionHeader)).toBe(loginSessionId);
+    expect(denied.headers.get(accountEntrySessionHeader)).toBe(
+      status === 503 ? null : loginSessionId,
+    );
+    expect(
+      JSON.parse(denied.headers.get(accountEntryDraftScopeHeader) ?? 'null'),
+    ).toEqual(
+      expectedScope === 'workspace'
+        ? { workspaceId }
+        : expectedScope && typeof expectedScope === 'object'
+          ? { workspaceId, ...expectedScope }
+          : expectedScope,
+    );
     expect(await denied.text()).toBe('');
     bind = false;
     const unbound = await entry();
-    expect(unbound.status).toBe(403);
+    expect(unbound.status).toBe(503);
     expect(unbound.headers.has(accountEntrySessionHeader)).toBe(false);
+    expect(unbound.headers.has(accountEntryDraftScopeHeader)).toBe(false);
     expect(await unbound.text()).toBe('');
   },
 );
