@@ -414,11 +414,19 @@ export function bindEmployeeAccountWorkbench(
             const nativeDraft =
               parked?.editor &&
               readNativeDraftValue(scope.nativeSessionId, parked.editor.text);
+            const pendingPrefill =
+              request?.prefillThreadId === scope.threadId && request.prefill;
             drafts.set(scope.threadId, {
               files: [],
               ...parked,
               scope,
               nativeDraft: nativeDraft ?? parked?.nativeDraft,
+              ...(pendingPrefill && {
+                pendingPrefill: {
+                  prompt: pendingPrefill,
+                  workspaceStartedAt: request?.workspaceStartedAt,
+                },
+              }),
             });
           }
         }
@@ -441,6 +449,7 @@ export function bindEmployeeAccountWorkbench(
             completion: Promise<EmployeeAccountActiveRoot | null>;
             cancelAndRestore?: () => void;
             prefill?: string;
+            prefillThreadId?: string;
             measure: ReturnType<typeof beginAccountViewTiming>;
           }
         | undefined;
@@ -2980,6 +2989,8 @@ export function bindEmployeeAccountWorkbench(
             }
             if (outcome === 'committed') {
               dispatched = false;
+              if (request?.controller === current && request.prefill)
+                request.prefillThreadId = root.target.threadId;
               // Opening the native session consumes the layout navigation.
               // A newer selection, closing the caller or revocation still wins.
               const finishOpening = () => {
@@ -2989,6 +3000,8 @@ export function bindEmployeeAccountWorkbench(
                     : null;
                 if (preparingNew && currentView) {
                   const prefill = request?.prefill;
+                  if (scheduleReady && request?.controller === current)
+                    request.prefill = undefined;
                   prepareComposer(
                     currentView,
                     scheduleReady ? prefill : undefined,
@@ -3005,8 +3018,11 @@ export function bindEmployeeAccountWorkbench(
                       if (
                         native.layout.panelInfo.getSnapshot().activePanelId !==
                         null
-                      )
+                      ) {
                         waiting.abort();
+                        if (request?.controller === current)
+                          request.prefill = undefined;
+                      }
                     };
                     const off = native.layout.panelInfo.subscribe(checkPanel);
                     checkPanel();
@@ -3017,8 +3033,12 @@ export function bindEmployeeAccountWorkbench(
                     void waitForBlankReuse(prefillSignal)
                       .catch(() => {})
                       .then(() => {
-                        if (prefillCurrent())
+                        const apply = prefillCurrent();
+                        if (request?.controller === current)
+                          request.prefill = undefined;
+                        if (apply) {
                           prepareComposer(currentView, prefill, false);
+                        }
                       })
                       .finally(off);
                   }

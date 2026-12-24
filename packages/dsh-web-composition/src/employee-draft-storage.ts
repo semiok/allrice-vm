@@ -5,6 +5,7 @@ import {
 } from '@allrice/contracts';
 import type { PageNativeThreadRegistration } from '../../../apps/web/lib/d-entry/page-messages';
 import {
+  accountNativeDraftPrefix as managedPrefix,
   draftMigrationSchema,
   type EmployeeDraftHandoff,
 } from '../../../apps/web/lib/d-entry/account-draft-handoff';
@@ -16,7 +17,6 @@ import type { DraftInput } from '@deepseek-ai/dsh-client-ui-conversation/client'
 
 const conversationPrefix = 'dsh.conversation.';
 const widthKey = conversationPrefix + 'contentWidth';
-const managedPrefix = 'allrice:d-entry:conversation:v1:';
 const sidebarPrefix = 'dsh.sidebar-right.v1.';
 const currentSessionKey = 'dsh.sessions.current';
 const tabViewKey = (key: string) =>
@@ -599,7 +599,6 @@ export function installAccountWorkbenchDraftStorage(
     | 'getDirectory'
     | 'subscribeDirectory'
     | 'loginSessionId'
-    | 'withdrawnDraftScope'
     | 'initial'
   >,
 ) {
@@ -726,34 +725,6 @@ export function installAccountWorkbenchDraftStorage(
     JSON.stringify(
       initial ? { sessionId: initial.target.nativeSessionId } : {},
     ),
-  );
-  port.signal.addEventListener(
-    'abort',
-    () => {
-      if (port.signal.reason !== 'sign-in' && port.signal.reason !== 'denied')
-        return;
-      const scope = port.withdrawnDraftScope;
-      for (let index = session.length - 1; index >= 0; index--) {
-        const key = session.key(index);
-        if (!key?.startsWith(loginPrefix)) continue;
-        if (scope) {
-          const [, , workspace, employee, thread] = key
-            .slice(loginPrefix.length)
-            .split('/');
-          if (
-            workspace?.toLowerCase() !== scope.workspaceId.toLowerCase() ||
-            (scope.employeeInstanceId &&
-              employee?.toLowerCase() !==
-                scope.employeeInstanceId.toLowerCase()) ||
-            (scope.threadId &&
-              thread?.toLowerCase() !== scope.threadId.toLowerCase())
-          )
-            continue;
-        }
-        session.removeItem(key);
-      }
-    },
-    { once: true },
   );
   window.addEventListener(
     'storage',

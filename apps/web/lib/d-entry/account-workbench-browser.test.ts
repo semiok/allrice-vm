@@ -44,9 +44,11 @@ import {
 } from './account-workbench';
 import {
   accountIntentStore,
+  accountNativeDraftPrefix,
   clearAccountDraftHandoff,
   consumeAccountDraftHandoff,
   openAccountIntentDatabase,
+  readAccountDraftContinuation,
   readAccountDraftHandoffs,
   saveAccountDraftHandoffs,
 } from './account-draft-handoff';
@@ -2448,6 +2450,24 @@ it('clears a fallback login’s orphaned bytes when the new document starts', as
     getItem: (key: string) => storage.get(key) ?? null,
     removeItem: (key: string) => storage.delete(key),
   });
+  const oldCheckpoint =
+    accountNativeDraftPrefix + oldLogin + '/editor-checkpoint';
+  const currentCheckpoint =
+    accountNativeDraftPrefix +
+    f.workbench.loginSessionId +
+    '/editor-checkpoint';
+  const nativeDrafts = new Map([
+    [oldCheckpoint, '旧草稿'],
+    [currentCheckpoint, '新草稿'],
+  ]);
+  vi.stubGlobal('sessionStorage', {
+    get length() {
+      return nativeDrafts.size;
+    },
+    key: (index: number) => [...nativeDrafts.keys()][index] ?? null,
+    getItem: (key: string) => nativeDrafts.get(key) ?? null,
+    removeItem: (key: string) => nativeDrafts.delete(key),
+  });
   const db = await openAccountIntentDatabase();
   try {
     await new Promise<void>((resolve, reject) => {
@@ -2477,6 +2497,7 @@ it('clears a fallback login’s orphaned bytes when the new document starts', as
         });
       await expect(read(oldKey)).resolves.toBeUndefined();
       await expect(read(currentKey)).resolves.toEqual({ files: [] });
+      expect([...nativeDrafts]).toEqual([[currentCheckpoint, '新草稿']]);
     } finally {
       next.retire();
     }
@@ -7181,6 +7202,10 @@ describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)',
   it('revokes only the named login on BroadcastChannel and still fences an unscoped epoch', async () => {
     const tab = new Map<string, string>();
     vi.stubGlobal('sessionStorage', {
+      get length() {
+        return tab.size;
+      },
+      key: (index: number) => [...tab.keys()][index] ?? null,
       getItem: (key: string) => tab.get(key) ?? null,
       setItem: (key: string, value: string) => tab.set(key, value),
       removeItem: (key: string) => tab.delete(key),
@@ -7245,6 +7270,24 @@ describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)',
       loginSessionId: newer.workbench.loginSessionId!,
       unpublished: true,
     };
+    const nativeScope =
+      accountNativeDraftPrefix +
+      newPointer.loginSessionId +
+      '/' +
+      [
+        newPointer.organizationId,
+        newPointer.personId,
+        newPointer.workspaceId,
+        newPointer.employeeInstanceId,
+        newPointer.threadId,
+        newer.bootstrap.directory.workspace.employees[0]!.currentVersion.id,
+      ].join('/') +
+      '/';
+    const nativeComposer =
+      nativeScope + 'dsh.conversation.' + newPointer.threadId;
+    const nativeCheckpoint = nativeScope + 'editor-checkpoint';
+    tab.set(nativeComposer, JSON.stringify({ draft: '现有输入' }));
+    tab.set(nativeCheckpoint, '现有检查点');
     await saveAccountDraftHandoffs(
       [
         {
@@ -7276,6 +7319,8 @@ describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)',
       new AbortController().signal,
     );
     expect(await incoming?.files[0]?.text()).toBe('新登录');
+    expect(tab.get(nativeComposer)).toBe(JSON.stringify({ draft: '现有输入' }));
+    expect(tab.get(nativeCheckpoint)).toBe('现有检查点');
     newer.cancel();
 
     // Fallback when BroadcastChannel is unavailable: localStorage `storage` event.
@@ -8768,5 +8813,79 @@ it('withdraws the native document when a replacement mux attests a different Hos
     expect(account.workbench.getDirectory()).toBeNull();
   } finally {
     account.cancel();
+  }
+});
+
+it('carries unconsumed prefill from a committed native draft into its replacement', async () => {
+  const f = fixture(true, true, false);
+  const tab = new Map<string, string>();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => tab.get(key) ?? null,
+    setItem: (key: string, value: string) => tab.set(key, value),
+    removeItem: (key: string) => tab.delete(key),
+  });
+  const replace = vi.fn();
+  Object.assign(location, { replace });
+  const projection = {
+    ...f.initialProjection,
+    revision: f.initialProjection.revision + 1,
+    workspace: {
+      ...f.initialProjection.workspace,
+      sessions: f.initialProjection.workspace.sessions.map((row) =>
+        row.id === f.first.threadId
+          ? { ...row, awaitingFirstPrompt: true as const }
+          : row,
+      ),
+    },
+  };
+  const current = f.mux();
+  f.publishMux(current, f.connectionId, projection, crypto.randomUUID());
+  const prompt = '目录等待期间尚未应用的推荐文本';
+  const workspaceStartedAt = Date.now();
+  f.workbench.bindDraftHandoff!(() => [
+    {
+      scope: {
+        ...f.first,
+        unpublished: true,
+        employeeVersionId: projection.workspace.employees[0]!.currentVersion.id,
+      },
+      files: [],
+      pendingPrefill: { prompt, workspaceStartedAt },
+    },
+  ]);
+  try {
+    await f.workbench.onSelectionCommitted!(f.first, true);
+    expect(
+      f.workbench
+        .getDirectory()
+        ?.workspace.sessions.find(({ id }) => id === f.first.threadId)
+        ?.awaitingFirstPrompt,
+    ).toBe(true);
+    current.close(1000);
+    f.publishMux(f.mux(), f.connectionId, projection, crypto.randomUUID());
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
+    expect(readAccountDraftContinuation()).toMatchObject({
+      exact: true,
+      operationId: f.first.threadId,
+      prompt,
+      workspaceStartedAt,
+    });
+    const { workspaceId, employeeInstanceId } = f.first;
+    const next = createAccountWorkbenchBrowser(
+      {
+        ...f.bootstrap,
+        initial: { workspaceId, employeeInstanceId, mode: 'draft' },
+      },
+      f.workbench.loginSessionId!,
+      { root: '', bundles: [] },
+    );
+    try {
+      expect(next.workbench.initialPrefill).toBe(prompt);
+      expect(readAccountDraftContinuation()).toBeUndefined();
+    } finally {
+      next.retire();
+    }
+  } finally {
+    f.cancel();
   }
 });

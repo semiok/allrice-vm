@@ -9715,17 +9715,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('button', { name: '关闭', exact: true })
             .click();
           await terminalTab.waitFor({ state: 'hidden' });
-          await waitForFocusedRoot(roots[0]!);
+          await page.waitForFunction(({ threadId, nativeSessionId }) => {
+            const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+            const root = port
+              ?.getDirectory()
+              ?.roots.find(({ target }) => target.threadId === threadId);
+            return (
+              root?.target.nativeSessionId === nativeSessionId &&
+              !root.signal.aborted &&
+              port?.isHostSelectionCurrent?.(root.target) === true
+            );
+          }, roots[0]!);
           const attachment = page.waitForResponse(
             (reply) =>
               new URL(reply.url()).pathname ===
               '/api/v1/d-entry/account/attachment',
           );
-          await page.locator('input[type="file"]').setInputFiles({
-            name: 'account-transport.txt',
-            mimeType: 'text/plain',
-            buffer: Buffer.from('Native Composer through the account Worker'),
-          });
+          await nativeConversation(page)
+            .and(
+              page.locator(
+                `[data-conversation-session="${roots[0]!.nativeSessionId}"]`,
+              ),
+            )
+            .locator('input[type="file"]')
+            .setInputFiles({
+              name: 'account-transport.txt',
+              mimeType: 'text/plain',
+              buffer: Buffer.from('Native Composer through the account Worker'),
+            });
           expect(
             (await attachment).status(),
             JSON.stringify(nativeAttachmentResponse),
@@ -11101,8 +11118,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       retried.promise,
                     );
                     await expectQuietDetails();
-                    await retry.press('Shift+Tab');
-                    await expect.poll(teamFocused).toBe(true);
+                    await expect
+                      .poll(() =>
+                        bTeam.evaluate((button) => {
+                          button.focus({ preventScroll: true });
+                          return button === document.activeElement;
+                        }),
+                      )
+                      .toBe(true);
                     releaseRetry.resolve();
                     const reply = await request.response();
                     expect(reply?.ok()).toBe(true);

@@ -11,6 +11,7 @@ export const accountDraftContinuationKey =
 const legacyKey = 'allrice:account-draft-handoff:v1';
 const handoffKey = 'allrice:account-draft-handoff:v2';
 const handoffPrefix = handoffKey + ':';
+export const accountNativeDraftPrefix = 'allrice:d-entry:conversation:v1:';
 const scopeSchema = z.object({
   workspaceId: UuidSchema,
   employeeInstanceId: UuidSchema,
@@ -147,6 +148,10 @@ export type EmployeeDraftHandoff = {
 };
 export type EmployeeDraftHandoffSnapshot = EmployeeDraftHandoff & {
   scope: EmployeeDraftHandoffScope;
+  pendingPrefill?: Pick<
+    AccountDraftContinuation,
+    'prompt' | 'workspaceStartedAt'
+  >;
 };
 export type AccountDraftHandoffPointer = z.infer<typeof pointerSchema>;
 type DraftAttachmentKey = Pick<
@@ -490,6 +495,7 @@ export async function clearLoginDraftHandoffs(
   if (readAccountDraftContinuation()?.loginSessionId === loginSessionId)
     removePointer(accountDraftContinuationKey);
   const results = await Promise.all([
+    clearNativeDrafts(loginSessionId),
     purgeAccountDraftHandoffs(
       (pointer) => pointer.loginSessionId !== loginSessionId,
     ),
@@ -516,6 +522,39 @@ export type AccountDraftCleanupScope = {
   employeeInstanceId?: string;
   threadId?: string;
 };
+
+function clearNativeDrafts(
+  loginSessionId: string,
+  scope?: AccountDraftCleanupScope,
+) {
+  const prefix = accountNativeDraftPrefix + loginSessionId.toLowerCase() + '/';
+  try {
+    const storage = globalThis.sessionStorage;
+    if (!storage) return true;
+    for (let index = storage.length - 1; index >= 0; index--) {
+      const key = storage.key(index);
+      if (!key?.startsWith(prefix)) continue;
+      if (scope) {
+        const [, , workspace, employee, thread] = key
+          .slice(prefix.length)
+          .split('/');
+        if (
+          workspace?.toLowerCase() !== scope.workspaceId.toLowerCase() ||
+          (scope.employeeInstanceId &&
+            employee?.toLowerCase() !==
+              scope.employeeInstanceId.toLowerCase()) ||
+          (scope.threadId &&
+            thread?.toLowerCase() !== scope.threadId.toLowerCase())
+        )
+          continue;
+      }
+      storage.removeItem(key);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export async function clearAccountDraftHandoff(
   scope?: AccountDraftCleanupScope & { loginSessionId?: string },
@@ -557,6 +596,9 @@ export async function clearAccountDraftHandoff(
     removePointer(accountDraftContinuationKey);
   return (
     await Promise.all([
+      scope.loginSessionId
+        ? clearNativeDrafts(scope.loginSessionId, scope)
+        : true,
       purgeAccountDraftHandoffs(
         (pointer) =>
           !matches(pointer) ||

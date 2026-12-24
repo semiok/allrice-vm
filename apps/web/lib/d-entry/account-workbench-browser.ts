@@ -1475,7 +1475,7 @@ export function createAccountWorkbenchBrowser(
     if (handoffWrite) return handoffWrite;
     const drafts = snapshots
       .filter(({ scope }) => directory.isWorkspace(scope))
-      .map(({ scope, ...payload }) => ({
+      .map(({ scope, pendingPrefill: _pendingPrefill, ...payload }) => ({
         pointer: {
           id: crypto.randomUUID(),
           loginSessionId,
@@ -2889,11 +2889,14 @@ export function createAccountWorkbenchBrowser(
     recoveringSelection = selection;
     hideRetiredDocument(!!draft?.workspaceStartedAt, draft?.workspaceStartedAt);
     const snapshots = readDraftHandoff?.();
+    const prefill = snapshots?.find(
+      ({ scope }) => scope.threadId === draft?.operationId,
+    )?.pendingPrefill;
     trackRenewalNavigation(selection, () => snapshots);
     return navigateAfterPreparation(
       selection,
       'changed',
-      draft,
+      draft && prefill && !draft.prompt ? { ...draft, ...prefill } : draft,
       navigation,
       snapshots,
     );
