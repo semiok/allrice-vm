@@ -10,7 +10,7 @@ import {
   rename,
   rm,
 } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { PersonVmError, type PersonVmBinding } from './contract.ts';
 import {
@@ -225,6 +225,36 @@ export function rebindRestoredRootDisk(
   );
 }
 
+function previousMicrosandboxConfiguration(
+  source: RetainedMicrosandboxConfiguration,
+  recordedBinary: unknown,
+) {
+  if (typeof recordedBinary !== 'string') return;
+  const sourceRoot = dirname(dirname(dirname(source.binary)));
+  const recordedRoot = dirname(dirname(dirname(recordedBinary)));
+  const releases = dirname(sourceRoot);
+  // A never-restarted VM can retain the native paths of a prior release.
+  // Authenticate their common namespace and basenames without opening them.
+  const library = basename(source.libkrunfw);
+  if (
+    basename(releases) !== 'releases' ||
+    dirname(recordedRoot) !== releases ||
+    !/^[a-f0-9]{64}$/.test(basename(recordedRoot)) ||
+    !/^[a-f0-9]{64}$/.test(basename(sourceRoot)) ||
+    source.binary !== join(sourceRoot, 'native/bin/msb') ||
+    source.libkrunfw !== join(sourceRoot, 'native/lib', library) ||
+    source.agentd !== join(sourceRoot, 'native/bin/agentd') ||
+    recordedBinary !== join(recordedRoot, 'native/bin/msb')
+  )
+    return;
+  return {
+    ...source,
+    binary: recordedBinary,
+    libkrunfw: join(recordedRoot, 'native/lib', library),
+    agentd: join(recordedRoot, 'native/bin/agentd'),
+  };
+}
+
 async function readMicrosandboxConfig(
   mount: string,
   vmId: string,
@@ -254,26 +284,33 @@ async function readMicrosandboxConfig(
       throw invalid();
     const bytes = await file.readFile({ signal });
     if (bytes.length !== stat.size) throw invalid();
+    const saved = JSON.parse(bytes.toString());
     const memory = PersonVmLaunchMemoryMiBSchema.parse(
-      JSON.parse(bytes.toString())?.sandbox_defaults?.memory_mib,
+      saved?.sandbox_defaults?.memory_mib,
     );
-    const original = retainedMicrosandboxConfigurationBytes(
-      layout.source,
-      join(layout.source.socketRoot, id),
-      join(layout.sourceMount, 'microsandbox'),
-      memory,
-    );
-    const replacement = retainedMicrosandboxConfigurationBytes(
-      layout.target,
-      join(layout.target.socketRoot, id),
-      join(layout.targetMount, 'microsandbox'),
-      memory,
-    );
+    const configuration = (
+      native: RetainedMicrosandboxConfiguration,
+      location: string,
+    ) =>
+      retainedMicrosandboxConfigurationBytes(
+        native,
+        join(native.socketRoot, id),
+        join(location, 'microsandbox'),
+        memory,
+      );
+    const matches = (expected: string) => bytes.equals(Buffer.from(expected));
+    const replacement = configuration(layout.target, layout.targetMount);
     if (
-      !bytes.equals(Buffer.from(original)) &&
-      !(allowRebound && bytes.equals(Buffer.from(replacement)))
-    )
-      throw invalid();
+      !matches(configuration(layout.source, layout.sourceMount)) &&
+      !(allowRebound && matches(replacement))
+    ) {
+      const previous = previousMicrosandboxConfiguration(
+        layout.source,
+        saved?.paths?.msb,
+      );
+      if (!previous || !matches(configuration(previous, layout.sourceMount)))
+        throw invalid();
+    }
     return { path, bytes, replacement };
   } finally {
     await file.close();

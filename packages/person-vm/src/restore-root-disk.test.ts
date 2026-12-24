@@ -34,13 +34,16 @@ it('resumes cross-host root and Microsandbox rebinding after an interrupted publ
       organizationId: randomUUID(),
       personId: randomUUID(),
     };
-    const native = (host: string) => ({
-      binary: '/' + host + '/native/msb',
-      libkrunfw: '/' + host + '/native/libkrunfw',
-      agentd: '/' + host + '/native/agentd',
-      socketRoot: '/tmp/' + host[0] + scope.vmId.slice(0, 3),
-      rootDiskGiB: 8,
-    });
+    const native = (host: string, release = 'a'.repeat(64)) => {
+      const root = join('/', host, 'releases', release, 'native');
+      return {
+        binary: join(root, 'bin/msb'),
+        libkrunfw: join(root, 'lib/libkrunfw.so'),
+        agentd: join(root, 'bin/agentd'),
+        socketRoot: '/tmp/' + host[0] + scope.vmId.slice(0, 3),
+        rootDiskGiB: 8,
+      };
+    };
     const layout = {
       sourceMount: '/source/disks/mounts/' + scope.vmId,
       targetMount: '/target/disks/mounts/' + scope.vmId,
@@ -60,9 +63,10 @@ it('resumes cross-host root and Microsandbox rebinding after an interrupted publ
     await mkdir(join(mount, 'host-home'), { mode: 0o700 });
     const configPath = join(mount, 'msb-config.json');
     const memoryMiB = 8192;
+    const previous = native('source', 'b'.repeat(64));
     const sourceConfig = retainedMicrosandboxConfigurationBytes(
-      layout.source,
-      join(layout.source.socketRoot, scope.vmId),
+      previous,
+      join(previous.socketRoot, scope.vmId),
       join(layout.sourceMount, 'microsandbox'),
       memoryMiB,
     );
@@ -103,6 +107,23 @@ it('resumes cross-host root and Microsandbox rebinding after an interrupted publ
     ).rejects.toMatchObject({ code: 'ENOENT' });
     await writeFile(path, JSON.stringify(original, null, 2), { mode: 0o600 });
     const proof = await observeRestoredRootDisk(mount, scope, layout, signal);
+    const foreign = {
+      ...native('foreign', 'b'.repeat(64)),
+      socketRoot: previous.socketRoot,
+    };
+    await writeFile(
+      configPath,
+      retainedMicrosandboxConfigurationBytes(
+        foreign,
+        join(foreign.socketRoot, scope.vmId),
+        join(layout.sourceMount, 'microsandbox'),
+        memoryMiB,
+      ),
+    );
+    await expect(
+      observeRestoredMicrosandboxConfig(mount, scope.vmId, layout, signal),
+    ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+    await writeFile(configPath, sourceConfig);
     const configProof = await observeRestoredMicrosandboxConfig(
       mount,
       scope.vmId,
