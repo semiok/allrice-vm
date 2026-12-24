@@ -18,6 +18,7 @@ export {
 } from './organization-apps.ts';
 export {
   readMcpServiceDirectory,
+  readMcpServiceDirectoryForPublication,
   projectMcpServiceDirectory,
   readMcpConnection,
   readMcpHostedCleanup,
@@ -26,6 +27,7 @@ export {
 } from './connections.ts';
 export {
   readMcpServiceEmployees,
+  readMcpServiceEmployeesForPublication,
   setMcpServiceEmployees,
 } from './employee-exclusions.ts';
 export {
@@ -47,6 +49,7 @@ export {
   type McpFeishuCredentialVersion,
 } from './refresh-lease.ts';
 export { encryptionKey, seal, unseal } from '../mcp-credentials.ts';
+export { monotonicPortalDeadline } from '../d-entry-account-publication.ts';
 export {
   deferMcpServicesHttpReply,
   publishMcpServicesReply,

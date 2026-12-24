@@ -113,15 +113,10 @@ export async function readMcpServiceEmployees(
   appKey: McpServiceAppKey,
   feishu: McpOAuthAppBinding | null,
   sql: Sql = mcpDatabase(),
-  lock = false,
 ) {
   if (appKey === 'feishu' && !feishu)
     throw new McpServiceError('MCP_PROVIDER_NOT_CONFIGURED');
   const scope = { ...mcpServiceScope(context), appKey };
-  if (lock) {
-    await lockEligibleEmployees(sql, scope, null);
-    await lockMcpServiceReadRows(sql, scope, appKey);
-  }
   const rows = await sql<
     (PublicConnection & EmployeeRow & { feishu_allowed: boolean })[]
   >`
@@ -148,6 +143,18 @@ export async function readMcpServiceEmployees(
     connectionStatus(rows[0]?.status ? rows[0] : null, appKey, feishu),
     rows,
   );
+}
+
+export async function readMcpServiceEmployeesForPublication(
+  context: RequestContext,
+  appKey: McpServiceAppKey,
+  feishu: McpOAuthAppBinding | null,
+  tx: postgres.TransactionSql,
+) {
+  const scope = { ...mcpServiceScope(context), appKey };
+  await lockEligibleEmployees(tx, scope, null);
+  await lockMcpServiceReadRows(tx, scope, appKey);
+  return readMcpServiceEmployees(context, appKey, feishu, tx);
 }
 
 export async function setMcpServiceEmployees(

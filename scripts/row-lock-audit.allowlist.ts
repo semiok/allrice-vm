@@ -12,6 +12,11 @@ export const writingGetRoutes: readonly { route: string; reason: string }[] = [
   },
 ];
 
+const MCP_DIRECTORY = 'apps/web/app/api/v1/me/mcp-services/route.ts';
+const MCP_EMPLOYEES =
+  'apps/web/app/api/v1/me/mcp-services/[app]/employees/route.ts';
+const MCP_OAUTH_CALLBACK =
+  'apps/web/app/api/v1/mcp/oauth/[provider]/callback/route.ts';
 const BRIDGE_FILE_TRANSFERS =
   'apps/web/app/api/v1/bridge/device/file-transfers/[kind]/[id]/route.ts';
 const LEASE_RENEWAL =
@@ -27,6 +32,27 @@ export const writingGetCalls: readonly {
   owner: string;
   reason: string;
 }[] = [
+  ...[MCP_DIRECTORY, MCP_EMPLOYEES, MCP_OAUTH_CALLBACK].map((route) => ({
+    route,
+    file: 'packages/database/src/mcp-services/http-publication.ts',
+    owner: 'publishMcpServicesReply',
+    reason:
+      'MCP-PR1 S1 final response publication holds the native login, scope and membership locks through the synchronous response write. Reads and provider calls before this transaction stay audited.',
+  })),
+  ...[MCP_DIRECTORY, MCP_EMPLOYEES].map((route) => ({
+    route,
+    file: 'packages/database/src/mcp-services/connections.ts',
+    owner: 'lockMcpServiceReadRows',
+    reason:
+      'The MCP directory and employee matrix hold the company configuration and the scoped connection stable for their final response only. The preliminary directory query and the response SQL stay audited.',
+  })),
+  {
+    route: MCP_EMPLOYEES,
+    file: 'packages/database/src/mcp-services/employee-exclusions.ts',
+    owner: 'lockEligibleEmployees',
+    reason:
+      'The final MCP employee matrix holds sorted assignments and instances stable before locking the company configuration and the scoped connection.',
+  },
   {
     route: 'apps/web/app/api/v1/references/publications/route.ts',
     file: 'packages/database/src/reference-search.ts',

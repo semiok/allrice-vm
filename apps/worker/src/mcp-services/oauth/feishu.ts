@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { McpServiceError } from '@allrice/database/mcp-services';
 import type { FeishuCredentials } from '../credentials.js';
 import type { OrganizationFeishuApp } from '../organization-feishu.js';
 import { jsonBody, providerJson, providerResponse } from './provider-http.js';
@@ -15,6 +16,10 @@ const tokenResponse = z.object({
   refresh_token_expires_in: seconds,
   scope: z.string(),
 });
+const tokenResult = z.union([
+  tokenResponse,
+  z.object({ code: z.literal([20003, 20004]) }),
+]);
 const identityResponse = z.object({
   code: z.literal(0),
   data: z.object({
@@ -47,7 +52,10 @@ export function feishuAuthorizationUrl(
 export function createFeishuOAuth(fetchProvider: typeof fetch) {
   async function token(
     app: OrganizationFeishuApp,
-    grant: object,
+    grant: { grant_type: 'authorization_code' | 'refresh_token' } & Record<
+      string,
+      string
+    >,
     signal: AbortSignal,
   ): Promise<FeishuCredentials> {
     const sentAt = Date.now();
@@ -66,7 +74,16 @@ export function createFeishuOAuth(fetchProvider: typeof fetch) {
         body: body.body,
       },
     );
-    const issued = await providerJson(response, tokenResponse);
+    const exchanging = grant.grant_type === 'authorization_code';
+    if (exchanging && [400, 401, 403].includes(response.status)) {
+      await response.body?.cancel().catch(() => {});
+      throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
+    }
+    const issued = await providerJson(response, tokenResult);
+    if (issued.code !== 0)
+      throw new McpServiceError(
+        exchanging ? 'MCP_OAUTH_ATTEMPT_INVALID' : 'MCP_PROVIDER_UNAVAILABLE',
+      );
     return {
       accessToken: issued.access_token,
       refreshToken: issued.refresh_token,

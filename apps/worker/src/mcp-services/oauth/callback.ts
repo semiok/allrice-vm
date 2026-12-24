@@ -18,6 +18,7 @@ import {
   mcpOAuthStateHash,
   McpServiceError,
   mcpServiceScope,
+  monotonicPortalDeadline,
   publishMcpOAuthConnection,
   readMcpHostedCleanup,
   retireUnattachedMcpHostedAccount,
@@ -36,6 +37,8 @@ import {
 } from './composio.js';
 import { createFeishuOAuth, feishuAuthorizationUrl } from './feishu.js';
 import { refreshFeishuCredentials } from './refresh.js';
+
+const oauthSettlementTimeoutMs = 25_000;
 
 export function createMcpServicesOAuth(
   options: {
@@ -80,6 +83,7 @@ export function createMcpServicesOAuth(
     appKey: McpServiceAppKey,
     pending: string[],
     signal: AbortSignal,
+    portalPublishBefore = Infinity,
   ): Promise<McpServiceDisconnectResponse['remoteCleanup']> {
     if (appKey === 'feishu' || !pending.length) return 'not_applicable';
     const removed: string[] = [];
@@ -89,10 +93,26 @@ export function createMcpServicesOAuth(
         mcpServiceScope(context),
         settings.entitySecret,
       );
+      const client =
+        portalPublishBefore === Infinity
+          ? hosted
+          : createComposioOAuth(async (url, init) => {
+              signal.throwIfAborted();
+              const remaining = Math.floor(
+                portalPublishBefore - performance.now(),
+              );
+              if (remaining <= 0)
+                throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
+              const requestSignal =
+                remaining < oauthSettlementTimeoutMs
+                  ? AbortSignal.any([signal, AbortSignal.timeout(remaining)])
+                  : signal;
+              return fetchProvider(url, { ...init, signal: requestSignal });
+            });
       for (const accountId of pending) {
-        if (signal.aborted) break;
+        if (signal.aborted || performance.now() >= portalPublishBefore) break;
         try {
-          await hosted.disconnect(settings, appKey, userId, accountId, signal);
+          await client.disconnect(settings, appKey, userId, accountId, signal);
           removed.push(accountId);
         } catch {
           // The exact ID remains in the durable cleanup list.
@@ -113,14 +133,21 @@ export function createMcpServicesOAuth(
     context: RequestContext,
     appKey: McpServiceAppKey,
     signal: AbortSignal,
+    portalPublishBefore = Infinity,
   ) {
-    if (appKey === 'feishu') return;
+    if (appKey === 'feishu' || performance.now() >= portalPublishBefore) return;
     try {
       const pending = await readMcpHostedCleanup(db(), {
         ...mcpServiceScope(context),
         appKey,
       });
-      await cleanupHostedAccounts(context, appKey, pending, signal);
+      await cleanupHostedAccounts(
+        context,
+        appKey,
+        pending,
+        signal,
+        portalPublishBefore,
+      );
     } catch {
       console.warn('[mcp-services] hosted account cleanup pending');
     }
@@ -281,7 +308,9 @@ export function createMcpServicesOAuth(
       const scope = mcpServiceScope(context);
       const stateHash = mcpOAuthStateHash(input.state);
       const { appKey, portalExpiresAt } = input;
-      if (portalExpiresAt !== undefined && Date.now() >= portalExpiresAt)
+      const portalPublishBefore =
+        monotonicPortalDeadline(portalExpiresAt).publishBefore;
+      if (performance.now() >= portalPublishBefore)
         throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
       const app = appKey === 'feishu' ? await requireFeishuApp(context) : null;
       const settings = appKey === 'feishu' ? null : hostedConfig(appKey);
@@ -299,17 +328,28 @@ export function createMcpServicesOAuth(
           origin: input.origin,
           cancelled: input.cancelled,
           accountId: input.accountId,
-          portalExpiresAt,
+          portalPublishBefore,
         },
         db(),
       );
       const settlementSignal = AbortSignal.any([
         lifetime,
-        AbortSignal.timeout(25_000),
+        AbortSignal.timeout(oauthSettlementTimeoutMs),
       ]);
       if (!claim.attempt) {
+        // A cancellation committed by this invocation owns service settlement.
+        const cleanupDeadline = claim.acceptedCancellation
+          ? Infinity
+          : portalPublishBefore;
+        if (performance.now() >= cleanupDeadline)
+          throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
         if (claim.result !== 'pending')
-          await reconcileHostedAccounts(context, appKey, settlementSignal);
+          await reconcileHostedAccounts(
+            context,
+            appKey,
+            settlementSignal,
+            cleanupDeadline,
+          );
         return claim.result;
       }
       const { attempt, dispatchBefore } = claim;
@@ -352,7 +392,11 @@ export function createMcpServicesOAuth(
           stateHash,
           attempt.claim_id!,
           db(),
-        );
+        ).catch(() => {
+          console.warn(
+            '[mcp-services] OAuth failure receipt remains unsettled',
+          );
+        });
         await reconcileHostedAccounts(context, appKey, settlementSignal);
       };
 
@@ -410,11 +454,16 @@ export function createMcpServicesOAuth(
       })().catch(async (error: unknown) => {
         // A lost token response cannot establish whether Feishu consumed the
         // code. Keep this claim pending, even after the dispatch window ends.
-        if (exchangeDispatched && !exchangeConfirmed) return null;
-        const deadlineReached =
-          Math.floor(dispatchBefore - performance.now()) <= 0;
+        const rejected =
+          error instanceof McpServiceError &&
+          error.code === 'MCP_OAUTH_ATTEMPT_INVALID';
+        if (exchangeDispatched && !exchangeConfirmed && !rejected) return null;
+        const expiredDuringFetch =
+          Math.floor(dispatchBefore - performance.now()) <= 0 &&
+          error instanceof McpServiceError &&
+          error.code === 'MCP_PROVIDER_UNAVAILABLE';
         await rememberFailure();
-        if (deadlineReached)
+        if (expiredDuringFetch)
           throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
         throw error;
       });
@@ -430,7 +479,7 @@ export function createMcpServicesOAuth(
           attempt.claim_id!,
           verified,
           db(),
-          portalExpiresAt,
+          portalPublishBefore,
         );
       } catch (error) {
         if (isConfirmedMcpPublicationRollback(error)) {

@@ -79,6 +79,11 @@ function terminalHostedCleanup(sql: Sql) {
     and a.composio_connected_account_id is not null`;
 }
 
+function expiredHostedAttempt(sql: Sql) {
+  return sql`a.expires_at <= clock_timestamp() and a.terminal_status is null
+    and not a.hosted_cleanup_confirmed and a.composio_connected_account_id is not null`;
+}
+
 export async function readMcpHostedCleanup(
   sql: Sql,
   scope: McpServiceAppScope,
@@ -97,10 +102,8 @@ export async function readMcpHostedCleanup(
 export async function readMcpServiceDirectory(
   context: RequestContext,
   sql: Sql = mcpDatabase(),
-  lock = false,
 ) {
   const scope = mcpServiceScope(context);
-  if (lock) await lockMcpServiceReadRows(sql, scope);
   const rows = await sql<
     (PublicConnection & {
       app_key: McpServiceAppKey | null;
@@ -124,7 +127,9 @@ export async function readMcpServiceDirectory(
         connection_generation, cardinality(c.composio_cleanup_account_ids) > 0 or exists (
           select 1 from allrice_user_mcp_oauth_attempts a
           where a.organization_id=c.organization_id and a.workspace_id=c.workspace_id
-            and a.person_id=c.person_id and a.app_key=c.app_key and ${terminalHostedCleanup(sql)}
+            and a.person_id=c.person_id and a.app_key=c.app_key
+            and (${terminalHostedCleanup(sql)} or (c.status='revoked'
+              and a.target_connection_generation > c.connection_generation and ${expiredHostedAttempt(sql)}))
         ) as remote_cleanup_pending
       from allrice_user_mcp_connections c where ${subjectFilter(sql, scope)}
     ) c on true
@@ -144,6 +149,14 @@ export async function readMcpServiceDirectory(
         : null,
     connections: rows,
   };
+}
+
+export async function readMcpServiceDirectoryForPublication(
+  context: RequestContext,
+  tx: postgres.TransactionSql,
+) {
+  await lockMcpServiceReadRows(tx, mcpServiceScope(context));
+  return readMcpServiceDirectory(context, tx);
 }
 
 export function projectMcpServiceDirectory(
@@ -213,10 +226,15 @@ export async function lockOrCreateMcpConnection(
 export async function retireMcpOAuthAttempt(
   tx: postgres.TransactionSql,
   scope: McpServiceAppScope,
+  expiredAfterGeneration?: number,
 ) {
+  const expiredOnly =
+    expiredAfterGeneration === undefined
+      ? tx``
+      : tx`and a.target_connection_generation > ${expiredAfterGeneration} and ${expiredHostedAttempt(tx)}`;
   const [updated] = await tx<{ composio_cleanup_account_ids: string[] }[]>`
     with retired as (
-      delete from allrice_user_mcp_oauth_attempts where ${appFilter(tx, scope)}
+      delete from allrice_user_mcp_oauth_attempts a where ${appFilter(tx, scope)} ${expiredOnly}
       returning case when not hosted_cleanup_confirmed then composio_connected_account_id end as account_id
     )
     update allrice_user_mcp_connections set
@@ -241,10 +259,14 @@ export async function revokeMcpConnection(
     const generation = connection?.connection_generation ?? 0;
     if (
       connection?.status === 'revoked' &&
-      generation === expectedGeneration + 1
+      (generation === expectedGeneration ||
+        generation === expectedGeneration + 1)
     ) {
-      // The original DELETE committed. Retrying only reconciles its cleanup.
-      return { generation, pending: connection.composio_cleanup_account_ids };
+      // A live attempt keeps its generation. An expired Hosted attempt may
+      // already have remote authorization, so retire it into the cleanup ledger.
+      if (appKey !== 'feishu')
+        await retireMcpOAuthAttempt(tx, scope, generation);
+      return { generation, pending: await readMcpHostedCleanup(tx, scope) };
     }
     if (generation !== expectedGeneration)
       throw new McpServiceError('MCP_CONNECTION_CHANGED');

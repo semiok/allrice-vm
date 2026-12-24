@@ -6307,7 +6307,17 @@ suite(
         return session.id;
       };
       const visible: string[] = [];
-      for (let i = 0; i < 52; i++) visible.push(await seed(owner, true));
+      // Fill both pages using real pinned threads and bounded fixture concurrency.
+      for (let remaining = 52; remaining > 0; remaining -= 4) {
+        const threads = await Promise.all(
+          Array.from({ length: Math.min(4, remaining) }, () =>
+            seed(owner, false),
+          ),
+        );
+        visible.push(...threads);
+      }
+      await f.db`update allrice_chat_sessions set archived_at=now()
+        where id=any(${visible}::uuid[])`;
       const legacy = await seedLegacyThread(owner);
       await f.db`update allrice_chat_sessions set archived_at=now() where id=${legacy}`;
       const retained = await seed(owner, false);

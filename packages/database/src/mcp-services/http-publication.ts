@@ -2,7 +2,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { RequestContext } from '@allrice/contracts';
 import type postgres from 'postgres';
 import { withDEntryAccountReadPublication } from '../d-entry-account-host.ts';
-import { lockDEntryAccountBrowser } from '../d-entry-account-publication.ts';
+import {
+  lockDEntryAccountBrowser,
+  monotonicPortalDeadline,
+} from '../d-entry-account-publication.ts';
 import { isPlatformAdmin } from '../platform-authority.ts';
 import { mcpDatabase, McpServiceError, mcpServiceScope } from './common.ts';
 
@@ -55,6 +58,7 @@ export async function publishMcpServicesReply(
 ) {
   const sql = options?.sql ?? mcpDatabase();
   const portalExpiresAt = options?.portalExpiresAt;
+  const portal = monotonicPortalDeadline(portalExpiresAt);
   const attemptExpiresAt = options?.attemptExpiresAt;
   await withDEntryAccountReadPublication(
     sql,
@@ -74,25 +78,26 @@ export async function publishMcpServicesReply(
         throw new McpServiceError('MCP_AUTHORIZATION_DENIED');
       const body = await read(tx);
       const checkedAt = performance.now();
-      const [deadlines] =
-        portalExpiresAt !== undefined || attemptExpiresAt !== undefined
-          ? await tx<{ portal_ms: number | null; attempt_ms: number | null }[]>`
-          select (1000 * extract(epoch from (to_timestamp(${portalExpiresAt ?? null}::float8 / 1000) - t.checked)))::float8 as portal_ms,
-            (1000 * extract(epoch from (to_timestamp(${attemptExpiresAt ?? null}::float8 / 1000) - t.checked)))::float8 as attempt_ms
-          from (select clock_timestamp() as checked) t`
-          : [];
-      const receivedAt = performance.now();
+      const [attempt] =
+        attemptExpiresAt === undefined
+          ? []
+          : await tx<{ remaining_ms: number }[]>`
+        select (1000 * extract(epoch from (to_timestamp(${attemptExpiresAt}::float8 / 1000)
+          - clock_timestamp())))::float8 as remaining_ms`;
       publication.publish(() => {
         const now = performance.now();
-        const portalMs = deadlines?.portal_ms ?? Infinity;
-        if (now >= Math.min(login.confirmedExpiredAt, receivedAt + portalMs))
+        if (
+          now >=
+            Math.min(login.confirmedExpiredAt, portal.confirmedExpiredAt) ||
+          (portalExpiresAt !== undefined && Date.now() >= portalExpiresAt)
+        )
           throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
         if (
           now >=
           Math.min(
             login.publishBefore,
-            checkedAt + portalMs,
-            checkedAt + (deadlines?.attempt_ms ?? Infinity),
+            portal.publishBefore,
+            checkedAt + (attempt?.remaining_ms ?? Infinity),
           )
         )
           throw new McpServiceError('MCP_TEMPORARILY_UNAVAILABLE');

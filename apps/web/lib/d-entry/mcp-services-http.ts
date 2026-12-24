@@ -19,7 +19,8 @@ import {
   mcpServiceScope,
   projectMcpServiceDirectory,
   readMcpServiceDirectory,
-  readMcpServiceEmployees,
+  readMcpServiceDirectoryForPublication,
+  readMcpServiceEmployeesForPublication,
   setMcpServiceEmployees,
   mcpOAuthCallbackPath,
   mcpOAuthStateHash,
@@ -222,7 +223,7 @@ export function getMcpServices(request: Request) {
       : null;
     await publish(context, async (tx) =>
       projectMcpServiceDirectory(
-        await readMcpServiceDirectory(context, tx, true),
+        await readMcpServiceDirectoryForPublication(context, tx),
         binding,
       ),
     );
@@ -248,7 +249,7 @@ async function employeeMatrix(
         throw new McpServiceError('MCP_PROVIDER_NOT_CONFIGURED');
       if (input) await setMcpServiceEmployees(context, app, input, binding);
       await publish(context, (tx) =>
-        readMcpServiceEmployees(context, app, binding, tx, true),
+        readMcpServiceEmployeesForPublication(context, app, binding, tx),
       );
     });
   } catch (error) {

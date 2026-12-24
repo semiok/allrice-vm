@@ -157,6 +157,11 @@ export async function retireUnattachedMcpHostedAccount(
   );
 }
 
+function retainedOAuthAttempt(sql: postgres.Sql) {
+  return sql`(a.expires_at > clock_timestamp() or (a.claim_id is not null and a.terminal_status is null
+    and a.target_connection_generation > c.connection_generation))`;
+}
+
 /** The opaque state selects saved origins and routing scope. Expiry closes
  * admission. An accepted claim can still be checked with the original live
  * login until it is superseded, without reissuing the authorization code. */
@@ -178,11 +183,12 @@ export async function readMcpOAuthReturn(
       expires_at: Date;
     }[]
   >`
-    select organization_id, workspace_id, person_id, login_session_id, app_key, callback_origin, redirect_origin, expires_at,
-      (1000 * extract(epoch from (expires_at - clock_timestamp())))::float8 as remaining_ms
-    from allrice_user_mcp_oauth_attempts
-    where state_hash=${stateHash} and (expires_at > clock_timestamp()
-      or (claim_id is not null and terminal_status is null))`;
+    select a.organization_id, a.workspace_id, a.person_id, a.login_session_id, a.app_key,
+      a.callback_origin, a.redirect_origin, a.expires_at,
+      (1000 * extract(epoch from (a.expires_at - clock_timestamp())))::float8 as remaining_ms
+    from allrice_user_mcp_oauth_attempts a
+    join allrice_user_mcp_connections c using (organization_id, workspace_id, person_id, app_key)
+    where a.state_hash=${stateHash} and ${retainedOAuthAttempt(sql)}`;
   if (!row || mcpOAuthProvider(row.app_key) !== provider)
     throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
   return row;
@@ -225,15 +231,6 @@ export async function requireMcpOAuthLinkForPublication(
   };
 }
 
-// The identity writer already locked the login row. Recheck its clock-based
-// validity at the write boundary, alongside the signed portal and OAuth state.
-function oauthDeadline(
-  sql: postgres.Sql | postgres.TransactionSql,
-  portalExpiresAt?: number,
-) {
-  return sql`least(s.expires_at, a.expires_at, to_timestamp(${portalExpiresAt ?? null}::float8 / 1000))`;
-}
-
 type TimedAttempt = OAuthAttempt & { remaining_ms: number };
 
 export async function claimMcpOAuthAttempt(
@@ -245,7 +242,7 @@ export async function claimMcpOAuthAttempt(
     origin: string;
     cancelled: boolean;
     accountId?: string | undefined;
-    portalExpiresAt?: number | undefined;
+    portalPublishBefore?: number | undefined;
   },
   sql = mcpDatabase(),
 ) {
@@ -256,7 +253,7 @@ export async function claimMcpOAuthAttempt(
     origin,
     cancelled,
     accountId,
-    portalExpiresAt,
+    portalPublishBefore = Infinity,
   } = input;
   const claimId = randomUUID();
   try {
@@ -269,8 +266,9 @@ export async function claimMcpOAuthAttempt(
           await lockFeishuApp(tx, scope.organizationId, binding);
         const connection = await readMcpConnection(tx, scope, true);
         if (!connection) throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
-        const until = oauthDeadline(tx, portalExpiresAt);
         const started = performance.now();
+        if (started >= portalPublishBefore)
+          throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
         const [claimed] = await tx<TimedAttempt[]>`
           update allrice_user_mcp_oauth_attempts a set claim_id=${claimId}, terminal_status=${cancelled ? 'cancelled' : null}
           from allrice_sessions s
@@ -279,19 +277,23 @@ export async function claimMcpOAuthAttempt(
             and s.id=a.login_session_id and s.user_id=${scope.personId} and s.revoked_at is null
             and a.oauth_app_id=${binding.appId} and a.oauth_app_revision=${binding.revision}
             and a.target_connection_generation=${connection.connection_generation + 1}
-            and a.claim_id is null and ${until} > clock_timestamp()
+            and a.claim_id is null and least(s.expires_at, a.expires_at) > clock_timestamp()
             and (a.app_key='feishu' or ${cancelled} or a.composio_connected_account_id=${accountId ?? null})
-          returning a.*, (1000 * extract(epoch from (${until} - clock_timestamp())))::float8 as remaining_ms`;
-        if (!claimed) throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
+          returning a.*, (1000 * extract(epoch from (least(s.expires_at, a.expires_at) - clock_timestamp())))::float8 as remaining_ms`;
+        if (!claimed || performance.now() >= portalPublishBefore)
+          throw new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID');
         return {
           attempt: claimed,
-          dispatchBefore: started + claimed.remaining_ms,
+          dispatchBefore: Math.min(
+            portalPublishBefore,
+            started + claimed.remaining_ms,
+          ),
         };
       },
       { retrySite: 'mcp-services.oauth-claim' },
     );
     if (attempt.terminal_status === 'cancelled')
-      return { result: 'cancelled' as const };
+      return { result: 'cancelled' as const, acceptedCancellation: true };
     return { attempt, dispatchBefore };
   } catch (error) {
     const started = performance.now();
@@ -301,7 +303,6 @@ export async function claimMcpOAuthAttempt(
       stateHash,
       origin,
       sql,
-      portalExpiresAt,
     );
     if (
       !receipt ||
@@ -311,19 +312,26 @@ export async function claimMcpOAuthAttempt(
     )
       throw error;
     const result = attemptOutcome(receipt);
+    const sameClaim = receipt.claim_id === claimId;
     // Only this invocation can prove it owned the committed claim and has
     // sent no provider request yet. A different invocation can only read it.
     if (
       result === 'pending' &&
-      receipt.claim_id === claimId &&
+      sameClaim &&
       receipt.oauth_app_id === binding.appId &&
       receipt.oauth_app_revision === binding.revision
     )
       return {
         attempt: receipt,
-        dispatchBefore: started + receipt.remaining_ms,
+        dispatchBefore: Math.min(
+          portalPublishBefore,
+          started + receipt.remaining_ms,
+        ),
       };
-    return { result };
+    return {
+      result,
+      acceptedCancellation: result === 'cancelled' && sameClaim,
+    };
   }
 }
 
@@ -341,7 +349,7 @@ export async function publishMcpOAuthConnection(
     | { accountId: string; sealCredentials?: never }
   ),
   sql = mcpDatabase(),
-  portalExpiresAt?: number,
+  portalPublishBefore = Infinity,
 ) {
   return withMcpServiceWrite(
     context,
@@ -368,6 +376,10 @@ export async function publishMcpOAuthConnection(
       const envelope = publish.sealCredentials?.(
         connection.credential_revision + 1,
       );
+      // The portal window belongs to the Worker clock. The database validates
+      // the login and persisted attempt on its own clock.
+      if (performance.now() >= portalPublishBefore)
+        throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
       const [published] = await tx<
         { composio_cleanup_account_ids: string[] }[]
       >`update allrice_user_mcp_connections set
@@ -385,9 +397,10 @@ export async function publishMcpOAuthConnection(
         join allrice_sessions s on s.id=a.login_session_id
         where a.state_hash=${stateHash} and a.claim_id=${claimId} and a.login_session_id=${scope.loginSessionId}
           and s.user_id=${scope.personId} and s.revoked_at is null
-          and ${oauthDeadline(tx, portalExpiresAt)} > clock_timestamp()
+          and least(s.expires_at, a.expires_at) > clock_timestamp()
       ) returning composio_cleanup_account_ids`;
-      if (!published) throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
+      if (!published || performance.now() >= portalPublishBefore)
+        throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
       return published.composio_cleanup_account_ids;
     },
     { retrySite: 'mcp-services.oauth-publish' },
@@ -402,12 +415,11 @@ async function readClaimedMcpOAuthAttempt(
   stateHash: string,
   origin: string,
   sql: ReturnType<typeof mcpDatabase>,
-  portalExpiresAt?: number,
 ) {
   const scope = { ...mcpServiceScope(context), appKey };
   const [receipt] = await sql<ClaimedAttempt[]>`
     select a.*,
-      (1000 * extract(epoch from (${oauthDeadline(sql, portalExpiresAt)} - clock_timestamp())))::float8 as remaining_ms,
+      (1000 * extract(epoch from (least(s.expires_at, a.expires_at) - clock_timestamp())))::float8 as remaining_ms,
       c.connection_generation=a.target_connection_generation
       and c.status in ('active', 'expired')
       and c.oauth_app_id=a.oauth_app_id and c.oauth_app_revision=a.oauth_app_revision
@@ -419,7 +431,7 @@ async function readClaimedMcpOAuthAttempt(
     where a.state_hash=${stateHash} and a.organization_id=${scope.organizationId}
       and a.workspace_id=${scope.workspaceId} and a.person_id=${scope.personId} and a.app_key=${appKey}
       and a.login_session_id=${scope.loginSessionId} and a.redirect_origin=${origin}
-      and a.claim_id is not null and (a.expires_at > clock_timestamp() or a.terminal_status is null)
+      and a.claim_id is not null and ${retainedOAuthAttempt(sql)}
       and ${liveMcpServiceSubject(sql, scope)}`;
   return receipt;
 }

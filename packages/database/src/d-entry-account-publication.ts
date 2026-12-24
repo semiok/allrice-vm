@@ -440,7 +440,7 @@ async function lockBrowser(
   };
 }
 
-export { lockBrowser as lockDEntryAccountBrowser };
+export { lockBrowser as lockDEntryAccountBrowser, monotonicPortalDeadline };
 
 export class DEntryAccountBrowserRevoked extends DataAccessError {
   constructor() {

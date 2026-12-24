@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   authority: vi.fn(),
   platformAdmin: vi.fn(),
   directory: vi.fn(),
+  directoryForPublication: vi.fn(),
   employees: vi.fn(),
   matrix: vi.fn(),
   oauthPublication: vi.fn(),
@@ -65,8 +66,9 @@ vi.mock('@allrice/database/mcp-services', async (importOriginal) => ({
     send({ status: 200, body: await read({}) });
   },
   readMcpServiceDirectory: mocks.directory,
+  readMcpServiceDirectoryForPublication: mocks.directoryForPublication,
   setMcpServiceEmployees: mocks.employees,
-  readMcpServiceEmployees: mocks.matrix,
+  readMcpServiceEmployeesForPublication: mocks.matrix,
   readMcpOAuthPublication: mocks.oauthPublication,
   readMcpOAuthReturn: mocks.oauthReturn,
 }));
@@ -97,7 +99,9 @@ describe('MCP service HTTP resources', () => {
 
   it('lists four services directly and asks Worker for only an eligible company binding', async () => {
     const request = new Request(origin + '/api/v1/me/mcp-services');
-    mocks.directory.mockResolvedValue({ probeFeishu: false, connections: [] });
+    const noFeishu = { probeFeishu: false, connections: [] };
+    mocks.directory.mockResolvedValue(noFeishu);
+    mocks.directoryForPublication.mockResolvedValue(noFeishu);
     const four = await getMcpServices(request);
     expect(four.status).toBe(200);
     expect(four.headers.get('cache-control')).toBe('private, no-store');
@@ -107,7 +111,9 @@ describe('MCP service HTTP resources', () => {
     ).toEqual(['notion', 'github', 'linear', 'gmail']);
     expect(JSON.stringify(body)).not.toMatch(/Composio|1\.0\.0/);
     expect(requestMcpServicesWorker).not.toHaveBeenCalled();
-    mocks.directory.mockResolvedValue({ probeFeishu: true, connections: [] });
+    const feishuAvailable = { probeFeishu: true, connections: [] };
+    mocks.directory.mockResolvedValue(feishuAvailable);
+    mocks.directoryForPublication.mockResolvedValue(feishuAvailable);
     vi.mocked(requestMcpServicesWorker).mockResolvedValue({
       binding: { appId: 'test-app', revision: 0 },
     });
@@ -272,20 +278,19 @@ describe('MCP service HTTP resources', () => {
     });
 
     mocks.authority.mockResolvedValue(context);
-    mocks.directory.mockReset();
-    mocks.directory
-      .mockResolvedValueOnce({ probeFeishu: true, connections: [oldLabel] })
-      .mockResolvedValueOnce({
-        probeFeishu: true,
-        connections: [
-          {
-            ...oldLabel,
-            connection_generation: 2,
-            status: 'revoked',
-            external_account_label: null,
-          },
-        ],
-      });
+    expect(mocks.directoryForPublication).not.toHaveBeenCalled();
+    mocks.directory.mockClear();
+    mocks.directoryForPublication.mockResolvedValue({
+      probeFeishu: true,
+      connections: [
+        {
+          ...oldLabel,
+          connection_generation: 2,
+          status: 'revoked',
+          external_account_label: null,
+        },
+      ],
+    });
     vi.mocked(requestMcpServicesWorker).mockResolvedValue({
       binding: { appId: 'test-app', revision: 0 },
     });
@@ -293,6 +298,11 @@ describe('MCP service HTTP resources', () => {
       new Request(origin + '/api/v1/me/mcp-services'),
     );
     const snapshot = await response.json();
+    expect(mocks.directory).toHaveBeenCalledExactlyOnceWith(context);
+    expect(mocks.directoryForPublication).toHaveBeenCalledExactlyOnceWith(
+      context,
+      {},
+    );
     expect(
       snapshot.services.find(
         ({ appKey }: { appKey: string }) => appKey === 'gmail',
