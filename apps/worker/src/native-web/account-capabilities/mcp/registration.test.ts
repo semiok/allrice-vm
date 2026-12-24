@@ -12,6 +12,7 @@ import SessionStore, {
 } from '@deepseek-ai/dsh-session-store';
 import { createRequire } from 'node:module';
 import { z } from 'zod';
+import { projectToolSchema } from '@deepseek-ai/dsh-tools';
 import { expect, it } from 'vitest';
 import { loadFixtureToolRuntime } from '../../../../test/native-tool-call.fixture.js';
 import { deferred } from '../../../d-entry/native-entry.fixture.js';
@@ -76,7 +77,7 @@ it('mounts the production native registration and carries committed parallel cal
         catalogueReads++;
         return send({
           task,
-          services: permitted ? [pin] : [],
+          services: permitted ? [{ ...pin, writes: [] }] : [],
           history: permitted ? (params?.history ?? []) : [],
         });
       }
@@ -305,6 +306,11 @@ it('mounts the production native registration and carries committed parallel cal
     };
     const current = await mcp.prepareModel(outbound, signal);
     expect(current?.project(outbound).messages).toEqual(outbound.messages);
+    const offered = current?.offered({
+      ...outbound,
+      tools: [projectToolSchema(definition!, true)],
+    });
+    expect(offered?.map((pin) => wire.pin.parse(pin))).toEqual([pin]);
     permitted = false;
     await expect(current?.assertCurrent(signal)).rejects.toThrow();
     await assemble(signal);

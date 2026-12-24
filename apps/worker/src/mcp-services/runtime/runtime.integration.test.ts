@@ -803,9 +803,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).resolves.toMatchObject({ result: { content: expect.any(Array) } });
         expect(provider).toHaveBeenCalledTimes(2);
         await f.db`update allrice_d_entry_task_queue set state='succeeded',
-          completed_at=clock_timestamp() where id=${exact.taskId}`;
-        await f.db`update allrice_runs set state='succeeded',finished_at=clock_timestamp()
+          claim_id=null, claim_instance_id=null, claim_epoch=null, claim_generation=null
           where id=${exact.taskId}`;
+        await f.db`update allrice_runs set state='succeeded' where id=${exact.taskId}`;
         for (let repeat = 0; repeat < 2; repeat++)
           await expect(
             f.rpc('allrice/ack', { name: 'send_email' }, exact),

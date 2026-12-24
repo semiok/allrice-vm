@@ -176,7 +176,11 @@ export function registerAccountMcp(input: {
   const completedAssemblies = new WeakSet<object>();
   const assemblyOwners = new WeakMap<
     AbortSignal,
-    { agent: Agent; task: NonNullable<AgentState['task']> }
+    {
+      agent: Agent;
+      task: NonNullable<AgentState['task']>;
+      mounts: readonly Mount[];
+    }
   >();
   const invocationOwners = new WeakMap<
     ToolDispatchExecution['token'],
@@ -346,8 +350,9 @@ export function registerAccountMcp(input: {
       state.mounts.delete(app);
       changed = true;
     }
-    for (const pin of desired.values()) {
+    for (const grant of desired.values()) {
       signal.throwIfAborted();
+      const { tools, writes, ...pin } = grant;
       const host = await hostFor(agent, state);
       const scope = scopeFor(agent.id, pin);
       const instance = host.mount(
@@ -371,8 +376,8 @@ export function registerAccountMcp(input: {
         if (status.current().state !== 'connected') throw unavailable();
         state.mounts.set(pin.appKey, {
           pin,
-          tools: pin.tools,
-          writes: pin.writes ?? [],
+          tools,
+          writes: writes ?? [],
           scope,
           instance,
           status,
@@ -416,7 +421,11 @@ export function registerAccountMcp(input: {
       try {
         const changed = await work;
         if (context.signal && current.allowed && current.task)
-          assemblyOwners.set(context.signal, { agent, task: current.task });
+          assemblyOwners.set(context.signal, {
+            agent,
+            task: current.task,
+            mounts: [...current.mounts.values()],
+          });
         if (changed) completedAssemblies.add(context);
         return changed;
       } finally {
@@ -678,6 +687,8 @@ export function registerAccountMcp(input: {
       const declared =
         requestOptions.tools?.filter(({ name }) => isAccountMcpTool(name)) ??
         [];
+      const assembled =
+        requestOptions.signal && assemblyOwners.get(requestOptions.signal);
       const historical = (request: GenerateOptions) => [
         ...(request.toolHistory?.tools ?? []),
         ...(request.toolHistory?.updates.flatMap(
@@ -686,6 +697,7 @@ export function registerAccountMcp(input: {
       ];
       if (
         !declared.length &&
+        !(assembled && assembled.mounts.length) &&
         !history.relevant &&
         !historical(requestOptions).some(({ name }) => isAccountMcpTool(name))
       )
@@ -699,6 +711,21 @@ export function registerAccountMcp(input: {
       const allowed = (pin: AccountMcpPin) =>
         currentSources.has(accountMcpPinKey(pin));
       const agent = ctx.agents.get(session.id);
+      const mounted =
+        assembled && assembled.agent === agent ? assembled.mounts : [];
+      const staleDirectory = (grants: typeof current.services) =>
+        mounted.some(
+          ({ pin, tools }) =>
+            !grants.some(
+              (grant) =>
+                accountMcpGrantMatches(grant, pin) &&
+                isDeepStrictEqual(grant.tools, tools),
+            ),
+        );
+      // The native loader already contributed its attributed catalogue to
+      // this assembly. An outdated assembly has to be generated again.
+      if (!requestOptions.purpose && staleDirectory(current.services))
+        throw unavailable();
       const projected = history.project(requestOptions, allowed);
       if (agent && requestOptions.signal && projected.pins.length)
         protectedSteps.set(requestOptions.signal, agent);
@@ -729,6 +756,16 @@ export function registerAccountMcp(input: {
           history.project(outgoing, allowed).pins,
         offered(outgoing: GenerateOptions) {
           const pins = new Map<string, AccountMcpPin>();
+          if (!outgoing.purpose)
+            for (const mount of mounted) {
+              if (mount.pin.appKey !== 'feishu')
+                pins.set(accountMcpPinKey(mount.pin), mount.pin);
+              else
+                for (const feishuTool of mount.tools ?? []) {
+                  const pin = { ...mount.pin, feishuTool };
+                  pins.set(accountMcpPinKey(pin), pin);
+                }
+            }
           for (const { name } of [
             ...(outgoing.tools ?? []),
             ...historical(outgoing),
@@ -777,6 +814,7 @@ export function registerAccountMcp(input: {
           if (
             !required.length &&
             !visible.length &&
+            !mounted.length &&
             !survivingHistory.some(({ name }) =>
               toolCurrent(name, current.services),
             )
@@ -788,6 +826,7 @@ export function registerAccountMcp(input: {
           );
           if (
             !isDeepStrictEqual(fresh.task, current.task) ||
+            (!requestOptions.purpose && staleDirectory(fresh.services)) ||
             required.some((pin) => !freshSources.has(accountMcpPinKey(pin))) ||
             visible.some(({ name }) => !toolCurrent(name, fresh.services)) ||
             survivingHistory.some(

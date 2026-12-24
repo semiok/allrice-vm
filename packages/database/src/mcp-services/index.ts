@@ -12,6 +12,7 @@ export {
   type McpOAuthProvider,
 } from './common.ts';
 export {
+  bplabsFeishuOrganizationId,
   readOrganizationFeishuSettings,
   isBplabsFeishuOrganization,
   type OrganizationFeishuSettings,
