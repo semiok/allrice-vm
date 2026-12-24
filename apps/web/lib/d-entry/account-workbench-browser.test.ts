@@ -3885,15 +3885,15 @@ it.each([
         nativeSelection,
         signal,
       );
-      expect(values.has(marker)).toBe(scenario === 'other-employee');
+      const differentScope =
+        scenario === 'other-login' ||
+        scenario === 'other-workspace' ||
+        scenario === 'other-employee';
+      expect(values.has(marker)).toBe(differentScope);
       expect(
         reopened.workbench.consumeDraftHandoff!(nativeScope, signal),
       ).toBeUndefined();
-      if (
-        scenario === 'other-login' ||
-        scenario === 'other-workspace' ||
-        scenario === 'other-employee'
-      ) {
+      if (differentScope) {
         expect(restored).toBeUndefined();
         expect(receipt).not.toHaveBeenCalled();
         return;
