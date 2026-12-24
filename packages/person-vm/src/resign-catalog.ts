@@ -86,7 +86,13 @@ export function replaceResignMounts(
     if (target.memoryMiB !== launch.memoryMiB) {
       if (transition !== 'industry-enable' && transition !== 'industry-disable')
         incompatible();
-      resourceFields = { resources: { ...resources, memory_mib: target.memoryMiB, max_memory_mib: target.memoryMiB } };
+      resourceFields = {
+        resources: {
+          ...resources,
+          memory_mib: target.memoryMiB,
+          max_memory_mib: target.memoryMiB,
+        },
+      };
     }
     if (
       target.imageRef !== launch.imageRef ||
@@ -129,9 +135,15 @@ export function replaceResignMounts(
     a.length === b.length &&
     b.every((entry) => a.some((mount) => isDeepStrictEqual(entry, mount)));
   if (!sameMounts(mounts, oldMounts)) incompatible();
-  const changed = Boolean(imageFields || resourceFields) || !sameMounts(mounts, newMounts);
+  const changed =
+    Boolean(imageFields || resourceFields) || !sameMounts(mounts, newMounts);
   const updated = changed
-    ? JSON.stringify({ ...config, ...imageFields, ...resourceFields, mounts: newMounts })
+    ? JSON.stringify({
+        ...config,
+        ...imageFields,
+        ...resourceFields,
+        mounts: newMounts,
+      })
     : record.config;
   if (record.overrides === null) return { config: updated, overrides: null };
   const envelope = object(JSON.parse(record.overrides));
@@ -158,8 +170,11 @@ export function replaceResignMounts(
     (!Array.isArray(spec.mounts) || !sameMounts(spec.mounts, oldMounts))
   )
     incompatible();
-  if (resourceFields && spec.resources !== undefined &&
-      !isDeepStrictEqual(spec.resources, config.resources))
+  if (
+    resourceFields &&
+    spec.resources !== undefined &&
+    !isDeepStrictEqual(spec.resources, config.resources)
+  )
     incompatible();
   if (!changed) return record;
   return {

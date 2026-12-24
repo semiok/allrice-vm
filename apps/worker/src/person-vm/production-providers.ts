@@ -63,7 +63,7 @@ export async function createProductionPersonVmProviders(
   account?: {
     lane: 'account';
     database: ReturnType<typeof getDatabase>;
-    finalizedJournalHighWater?: number;
+    finalizedJournalHighWater?: number | (() => number | undefined);
   },
 ) {
   const loaded = await readVerifiedProductionPersonVmInputs(signal);
@@ -92,36 +92,47 @@ export async function createProductionPersonVmProviders(
     platformLaunch,
     nativeConfiguration.publicImageCache && {
       ...platformLaunch,
-      cache: deploymentProfile() === 'dev'
-        ? nativeConfiguration.publicImageCache
-        : { ...nativeConfiguration.publicImageCache, sourceOwner: 'root' },
+      cache:
+        deploymentProfile() === 'dev'
+          ? nativeConfiguration.publicImageCache
+          : { ...nativeConfiguration.publicImageCache, sourceOwner: 'root' },
     },
   );
   const { preprovision } = configuration;
-  if (preprovision?.enabled &&
-      !supportsPersonVmStoragePlatform(preprovision.platform))
+  if (
+    preprovision?.enabled &&
+    !supportsPersonVmStoragePlatform(preprovision.platform)
+  )
     throw new ProductionHostConfigurationUnavailable();
   const storage = createPersonVmStorageProvider(
     configuration,
-    imageCache && supportsPersonVmStoragePlatform(configuration.platform ?? 'macos') ? {
-      image: platformLaunch.imageRef,
-      imageCache,
-      ...(account && { workTemplate: nativeConfiguration.accountLaunch?.workTemplate }),
-    } : undefined,
+    imageCache &&
+      supportsPersonVmStoragePlatform(configuration.platform ?? 'macos')
+      ? {
+          image: platformLaunch.imageRef,
+          imageCache,
+          ...(account && {
+            workTemplate: nativeConfiguration.accountLaunch?.workTemplate,
+          }),
+        }
+      : undefined,
   );
-  const industryLaunch = account && deploymentProfile() !== 'dev'
-    ? createProductionIndustryLaunch({
-        database: account.database,
-        platform: platformLaunch,
-        industry,
-        configuration: loaded.configuration,
-        maintenance: storage.maintenance,
-      })
-    : undefined;
+  const industryLaunch =
+    account && deploymentProfile() !== 'dev'
+      ? createProductionIndustryLaunch({
+          database: account.database,
+          platform: platformLaunch,
+          industry,
+          configuration: loaded.configuration,
+          maintenance: storage.maintenance,
+        })
+      : undefined;
   const resolveLaunchProfile: typeof resolveDevLaunchProfile =
     industryLaunch?.resolve ?? resolveDevLaunchProfile;
   assertProductionLaunchMemoryBudget(
-    industryLaunch?.maximumMemoryMiB ?? industry?.maximumMemoryMiB ?? platformLaunch.memoryMiB,
+    industryLaunch?.maximumMemoryMiB ??
+      industry?.maximumMemoryMiB ??
+      platformLaunch.memoryMiB,
     lifecycle.hostVmBudgetMiB,
   );
   const { runtime: disk, pool: poolPlatform } = storage;
@@ -129,8 +140,7 @@ export async function createProductionPersonVmProviders(
     throw new ProductionHostConfigurationUnavailable();
   let diskPool: PersonVmDiskPoolOptions | undefined;
   if (preprovision?.enabled) {
-    if (!poolPlatform)
-      throw new ProductionHostConfigurationUnavailable();
+    if (!poolPlatform) throw new ProductionHostConfigurationUnavailable();
     diskPool = Object.freeze({
       platform: poolPlatform,
       source: poolPlatform.source,
@@ -179,10 +189,13 @@ export async function createProductionPersonVmProviders(
     launch = {
       artifactRoot,
       probeSha256,
-      industryArtifactRoot: nativeConfiguration.accountLaunch?.industryArtifactRoot,
+      industryArtifactRoot:
+        nativeConfiguration.accountLaunch?.industryArtifactRoot,
       imageProof,
       profile: platformLaunch,
-      ...((industry || industryLaunch) && { resolveProfile: resolveLaunchProfile }),
+      ...((industry || industryLaunch) && {
+        resolveProfile: resolveLaunchProfile,
+      }),
       workDisk,
     };
   }

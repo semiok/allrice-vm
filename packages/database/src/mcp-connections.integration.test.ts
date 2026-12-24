@@ -2,11 +2,12 @@ import { authorizeFixturePlatformAdministrator } from './platform-authority.fixt
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import postgres from 'postgres';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { RequestContext, McpDiscoveredTool } from '@allrice/contracts';
 
 import { createMcpStore } from './mcp-connections.ts';
 import {
+  githubMcpOAuthReady,
   getGithubMcpSettings,
   updateGithubMcpSettings,
   McpSettingsConflict,
@@ -113,6 +114,61 @@ suite('P16 tenant MCP authority — actual isolated PostgreSQL', () => {
     if (admin && /^p16_mcp_[a-f0-9]{32}$/.test(schema))
       await admin.unsafe(`drop schema "${schema}" cascade`);
     await admin?.end({ timeout: 5 });
+  });
+  it('saves a split deployment employee callback and hides readiness after capability removal', async () => {
+    const f = await fixture();
+    const callbackUrl =
+      'https://app.example.test/api/v1/connections/github/callback';
+    vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'cloud');
+    vi.stubEnv('ALLRICE_PORTAL_MODE', 'split');
+    vi.stubEnv('ALLRICE_PUBLIC_URL', 'https://app.example.test');
+    vi.stubEnv('ALLRICE_ADMIN_PUBLIC_URL', 'https://admin.example.test');
+    vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'github');
+    vi.stubEnv('ALLRICE_MCP_CREDENTIAL_KEY', key);
+    try {
+      const previous = await getGithubMcpSettings(f.context, db);
+      expect(previous.callbackUrl).toBe(callbackUrl);
+      const input = {
+        expectedRevision: previous.revision,
+        clientId: 'split-oauth-fixture',
+        callbackUrl,
+        clientSecret: 'fixture-secret-for-split-oauth',
+      };
+      const options = { database: db, credentialKey: key };
+      await expect(
+        updateGithubMcpSettings(
+          f.context,
+          {
+            ...input,
+            callbackUrl: callbackUrl.replace('app.example', 'admin.example'),
+          },
+          options,
+        ),
+      ).rejects.toMatchObject({ code: 'MCP_DENIED' });
+      const saved = await updateGithubMcpSettings(f.context, input, options);
+      expect(saved).toMatchObject({ ready: true, callbackUrl });
+      expect(await githubMcpOAuthReady(db)).toBe(true);
+      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', '');
+      expect(await githubMcpOAuthReady(db)).toBe(false);
+      expect(await getGithubMcpSettings(f.context, db)).toMatchObject({
+        ready: false,
+      });
+      await expect(
+        updateGithubMcpSettings(
+          f.context,
+          {
+            ...input,
+            expectedRevision: saved.revision,
+          },
+          options,
+        ),
+      ).rejects.toMatchObject({ code: 'MCP_DENIED' });
+      expect((await getGithubMcpSettings(f.context, db)).revision).toBe(
+        saved.revision,
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
   it('encrypts platform OAuth secrets, isolates member callbacks, and relays only live GitHub state to its saved tenant', async () => {
     const f = await fixture();

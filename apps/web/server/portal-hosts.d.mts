@@ -27,7 +27,15 @@ export interface DeploymentPortal {
 }
 type Environment = Record<string, string | undefined>;
 export function deploymentPortal(env?: Environment): DeploymentPortal | null;
-export function productionPortalOrigin(host: string | null | undefined, env?: Environment): string | null;
-export function previewPortalOrigins(env?: Environment): Pick<DeploymentPortal, 'employeeOrigin' | 'adminOrigin'>;
+export function productionPortalOrigin(
+  host: string | null | undefined,
+  env?: Environment,
+): string | null;
+export function previewPortalOrigins(
+  env?: Environment,
+): Pick<DeploymentPortal, 'employeeOrigin' | 'adminOrigin'>;
 export function browserSessionCookieName(env?: Environment): string;
-export function readBrowserSessionCookie(raw: string | null | undefined, env?: Environment): string | undefined;
+export function readBrowserSessionCookie(
+  raw: string | null | undefined,
+  env?: Environment,
+): string | undefined;

@@ -94,12 +94,12 @@ def open_directory(root, path):
 
 
 @contextmanager
-def open_entry(root, path, uid, flags, directory=False):
+def open_entry(root, path, uid, flags, directory=False, gid=-1):
     with open_directory(root, path.parent) as fd:
         leaf = os.open(path.name, flags | os.O_NOFOLLOW, 0o600, dir_fd=fd)
         try:
             if flags & os.O_EXCL:
-                os.fchown(leaf, uid, -1)
+                os.fchown(leaf, uid, gid)
             st = os.fstat(leaf)
             require(st.st_uid == uid and stat.S_IMODE(st.st_mode) == (0o700 if directory else 0o600))
             require(stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and 1 <= st.st_nlink <= 2)
@@ -137,11 +137,15 @@ def mount_location(root, vm_id, raw):
 
 
 def loop_devices():
-    result = json.loads(run('losetup', '--list', '--json', '--output', 'NAME,BACK-FILE,BACK-INO,BACK-MAJ:MIN'))
-    rows = result['loopdevices']
+    output = run('losetup', '--list', '--json', '--output', 'NAME,BACK-FILE,BACK-INO,BACK-MAJ:MIN')
+    if not output:
+        return []
+    rows = json.loads(output)['loopdevices']
     require(isinstance(rows, list))
     for row in rows:
-        require(LOOP.fullmatch(row['name']) and Path(row['back-file']).is_absolute())
+        backing = row['back-file']
+        require(LOOP.fullmatch(row['name'])
+                and (backing is None or isinstance(backing, str) and Path(backing).is_absolute()))
     return rows
 
 
@@ -149,7 +153,7 @@ def image_loops(fd):
     info = os.fstat(fd)
     dev = f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}'
     return [row['name'] for row in loop_devices()
-            if int(row['back-ino']) == info.st_ino and row['back-maj:min'] == dev]
+            if str(row['back-ino']) == str(info.st_ino) and row['back-maj:min'] == dev]
 
 
 def mount_entries():
@@ -178,7 +182,7 @@ def loop_holders(loop):
     return list((sys_loop(loop) / 'holders').iterdir())
 
 
-def inventory():
+def inventory(root):
     mounts = list(mount_entries())
     images = []
     for row in loop_devices():
@@ -186,10 +190,13 @@ def inventory():
             (holder / 'dev').read_text().strip()
             for holder in loop_holders(row['name'])
         ]
+        targets = [item['target'] for item in mounts if item['dev'] in identities]
+        if row['back-file'] is None:
+            require(not any(Path(target).is_relative_to(root) for target in targets))
+            continue
         images.append({
             'image-path': row['back-file'],
-            'system-entities': [{'mount-point': item['target']}
-                                for item in mounts if item['dev'] in identities],
+            'system-entities': [{'mount-point': target} for target in targets],
         })
     return images
 
@@ -334,9 +341,70 @@ def unmount_image(root, target, fd, uid, residue_only=False):
     loop_close(fd, loop)
 
 
+def process_identity(pid):
+    process = Path('/proc') / str(pid)
+    raw = (process / 'stat').read_text()
+    fields = raw.rsplit(') ', 1)[1].split()
+    require(raw.startswith(f'{pid} (') and fields[0] not in ('Z', 'X')
+            and fields[1].isdecimal() and fields[19].isdecimal())
+    return int(fields[1]), fields[19], os.stat(process / 'exe'), os.readlink(process / 'exe')
+
+
+def local_postmaster(port, backend):
+    require(0 < port <= 65535 and 0 < backend <= 2**31 - 1)
+    witness = process_identity(backend)
+    parent = witness[0]
+    postmaster = process_identity(parent)
+    require(parent > 1 and Path(postmaster[3]).name == 'postgres'
+            and witness[3] == postmaster[3] and witness[2] == postmaster[2]
+            and postmaster[2].st_uid == 0 and not postmaster[2].st_mode & 0o022)
+    listeners = set()
+    for family in ('tcp', 'tcp6'):
+        header, *rows = (Path('/proc/net') / family).read_text().splitlines()
+        require('local_address' in header)
+        for row in rows:
+            fields = row.split()
+            if fields[3] == '0A' and int(fields[1].split(':')[1], 16) == port:
+                require(int(fields[9]) > 0)
+                listeners.add(f'socket:[{fields[9]}]')
+    descriptors = Path('/proc') / str(parent) / 'fd'
+    owned = set()
+    for fd in descriptors.iterdir():
+        try:
+            owned.add(os.readlink(fd))
+        except FileNotFoundError:
+            continue
+    require(listeners and listeners <= owned
+            and process_identity(backend) == witness and process_identity(parent) == postmaster)
+    return [parent, postmaster[1], witness[1]]
+
+
+def create_owned_image(root, path, uid, gid, capacity, key):
+    with open_entry(root, path, uid, os.O_RDWR | os.O_CREAT | os.O_EXCL, gid=gid) as fd:
+        try:
+            create_image(fd, uid, gid, capacity, key)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            with open_directory(root, path.parent) as parent:
+                observed = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                original = os.fstat(fd)
+                require((observed.st_dev, observed.st_ino, observed.st_nlink) ==
+                        (original.st_dev, original.st_ino, 1) and not image_loops(fd))
+                os.unlink(path.name, dir_fd=parent)
+                directory = os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=parent)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            raise
+
+
 def main():
     root, uid, gid, limit = private_policy()
     action, *args = sys.argv[1:]
+    if action == 'prove-local-postmaster':
+        require(len(args) == 2 and all(re.fullmatch(r'[1-9][0-9]{0,9}', arg) for arg in args))
+        print(json.dumps(local_postmaster(*map(int, args)), separators=(',', ':')))
+        return
     lock = os.open('/run/allrice-storage-linux.lock', os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600)
     try:
         info = os.fstat(lock)
@@ -344,7 +412,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         if action == 'inventory':
             require(not args)
-            print(json.dumps(inventory()))
+            print(json.dumps(inventory(root)))
             return
         require(action in ('create', 'verify-key', 'mount', 'mount-readonly', 'unmount', 'unmount-residue'))
         require(len(args) == (1 if action == 'verify-key' else 2))
@@ -352,8 +420,7 @@ def main():
         if action == 'create':
             capacity = int(args[1])
             require(0 < capacity <= limit)
-            with open_entry(root, path, uid, os.O_RDWR | os.O_CREAT | os.O_EXCL) as fd:
-                create_image(fd, uid, gid, capacity, read_key())
+            create_owned_image(root, path, uid, gid, capacity, read_key())
         elif action == 'verify-key':
             with open_entry(root, path, uid, os.O_RDONLY) as fd:
                 run('cryptsetup', 'open', '--type', 'luks2', '--test-passphrase',

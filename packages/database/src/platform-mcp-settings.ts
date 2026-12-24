@@ -1,4 +1,9 @@
-import { deploymentProfile, installationAllows, portalOrigins, productionPortalConfiguration } from '@allrice/contracts/deployment';
+import {
+  deploymentProfile,
+  installationAllows,
+  portalOrigins,
+  productionPortalConfiguration,
+} from '@allrice/contracts/deployment';
 import type postgres from 'postgres';
 import {
   GithubMcpSettingsSchema,
@@ -35,13 +40,22 @@ export async function githubMcpOAuthReady(sql: Sql = getDatabase()) {
   const installed = await read(sql);
   return !!installed?.secret && approvedGithubCallback(installed.callbackUrl);
 }
+function configuredGithubCallback() {
+  if (deploymentProfile() === 'dev') return undefined;
+  return (
+    portalOrigins(productionPortalConfiguration()).employeeOrigin +
+    GITHUB_MCP_CALLBACK_PATH
+  );
+}
 function approvedGithubCallback(value: string) {
-  if (deploymentProfile() === 'dev') return true;
+  const configured = configuredGithubCallback();
+  if (!configured) return true;
   const parsed = URL.parse(value);
-  return !!process.env.ALLRICE_MCP_CREDENTIAL_KEY &&
+  return (
+    !!process.env.ALLRICE_MCP_CREDENTIAL_KEY &&
     !!parsed &&
-    parsed.href === portalOrigins(productionPortalConfiguration()).employeeOrigin +
-      GITHUB_MCP_CALLBACK_PATH;
+    parsed.href === configured
+  );
 }
 export async function getGithubMcpSettings(
   context: RequestContext,
@@ -52,9 +66,12 @@ export async function getGithubMcpSettings(
   return GithubMcpSettingsSchema.parse({
     revision: data?.revision ?? 0,
     clientId: data?.clientId ?? '',
-    callbackUrl: data?.callbackUrl ?? '',
+    callbackUrl: configuredGithubCallback() ?? data?.callbackUrl ?? '',
     secretConfigured: !!data?.secret,
-    ready: !!data?.secret,
+    ready:
+      installationAllows('github') &&
+      !!data?.secret &&
+      approvedGithubCallback(data.callbackUrl),
   });
 }
 export class McpSettingsConflict extends Error {}
@@ -67,7 +84,11 @@ export async function updateGithubMcpSettings(
   } = {},
 ) {
   const value = UpdateGithubMcpSettingsSchema.parse(input);
-  if (!approvedGithubCallback(value.callbackUrl)) throw new McpError('MCP_DENIED');
+  if (
+    !installationAllows('github') ||
+    !approvedGithubCallback(value.callbackUrl)
+  )
+    throw new McpError('MCP_DENIED');
 
   const db = options.database ?? getDatabase();
   await db.begin(async (tx) => {
@@ -106,9 +127,11 @@ export async function readGithubMcpOAuthClient(
   sql: Sql,
   credentialKey: Buffer,
 ) {
-  if (!installationAllows('github')) throw new McpError('MCP_CREDENTIAL_UNAVAILABLE');
+  if (!installationAllows('github'))
+    throw new McpError('MCP_CREDENTIAL_UNAVAILABLE');
   const data = await read(sql);
-  if (!data || !approvedGithubCallback(data.callbackUrl)) throw new McpError('MCP_CREDENTIAL_UNAVAILABLE');
+  if (!data || !approvedGithubCallback(data.callbackUrl))
+    throw new McpError('MCP_CREDENTIAL_UNAVAILABLE');
   return {
     callbackUrl: data.callbackUrl,
     clientInformation: {

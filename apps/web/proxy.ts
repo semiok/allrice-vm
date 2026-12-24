@@ -166,7 +166,8 @@ export function portalGate(request: NextRequest) {
   // This is only a navigation gate. Every API verifies the database session and
   // current authority; possession of a cookie never grants platform admin access.
   if (unified) {
-    if (request.cookies.get(browserSessionCookieName())?.value) return undefined;
+    if (request.cookies.get(browserSessionCookieName())?.value)
+      return undefined;
     if (request.nextUrl.pathname.startsWith('/api/'))
       return authenticationRequiredProblem();
     const login = new URL('/login', base);

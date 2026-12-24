@@ -798,11 +798,13 @@ async function checkVmSnapshot(
 ) {
   const tier = session.diskTier;
   if (!tier) throw Error('vm_source_image_identity');
-  const sourceDisk = candidate?.disk ?? createPersonVmStorageProvider({
-    root: diskRoot,
-    keyRoot: diskRoot,
-    capacityGiB: 1,
-  }).maintenance;
+  const sourceDisk =
+    candidate?.disk ??
+    createPersonVmStorageProvider({
+      root: diskRoot,
+      keyRoot: diskRoot,
+      capacityGiB: 1,
+    }).maintenance;
   const { path: sourcePath } = sourceDisk.describe({ vmId: vm.vmId, tier });
   const assertSource = async () => {
     if (
@@ -951,7 +953,10 @@ async function readSnapshotSeal(vm: Pick<VmSnapshot, 'root'>) {
 }
 
 export async function verifyActualVmStorage(
-  disks: Pick<PersonVmDiskMaintenancePort, 'withReleaseReadOnlyMount' | 'withResignMount'>,
+  disks: Pick<
+    PersonVmDiskMaintenancePort,
+    'withReleaseReadOnlyMount' | 'withResignMount'
+  >,
   vm: Pick<
     VmSnapshot,
     | 'vmId'
@@ -1519,7 +1524,8 @@ function makeReleaseVmHost(
   const { disk, native, lifecycle, memory, egress } = configuration;
   if (
     !egress ||
-    (disk.preprovision?.enabled && !supportsPersonVmStoragePlatform(disk.preprovision.platform)) ||
+    (disk.preprovision?.enabled &&
+      !supportsPersonVmStoragePlatform(disk.preprovision.platform)) ||
     (lane === 'legacy' && native.accountLaunch?.industryVm)
   )
     throw Error('vm_candidate_host_configuration');
@@ -1583,7 +1589,7 @@ function retainedVmHost(host: CandidateVmHost, dshVersion?: string) {
   const launch = accountLaunch && {
     artifactRoot: accountLaunch.artifactRoot,
     probeSha256: accountLaunch.probeSha256,
-          industryArtifactRoot: accountLaunch.industryArtifactRoot,
+    industryArtifactRoot: accountLaunch.industryArtifactRoot,
     resolveProfile: profiles.resolve,
   };
   return {

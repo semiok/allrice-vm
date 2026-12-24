@@ -30,24 +30,40 @@ export function httpsPortalOrigin(value: string | undefined, name: string) {
 export function productionPortalConfiguration(
   env: Environment = process.env,
 ): PortalConfiguration {
-  const employee = httpsPortalOrigin(env.ALLRICE_PUBLIC_URL, 'ALLRICE_PUBLIC_URL');
+  const employee = httpsPortalOrigin(
+    env.ALLRICE_PUBLIC_URL,
+    'ALLRICE_PUBLIC_URL',
+  );
   if (env.ALLRICE_PORTAL_MODE === 'single') {
-    if (env.ALLRICE_ADMIN_PUBLIC_URL && env.ALLRICE_ADMIN_PUBLIC_URL !== employee.origin)
+    if (
+      env.ALLRICE_ADMIN_PUBLIC_URL &&
+      env.ALLRICE_ADMIN_PUBLIC_URL !== employee.origin
+    )
       throw Error('SINGLE_PORTAL_HAS_SEPARATE_ADMIN_ORIGIN');
     return { mode: 'single', origin: employee.origin };
   }
   if (env.ALLRICE_PORTAL_MODE === 'split') {
-    const admin = httpsPortalOrigin(env.ALLRICE_ADMIN_PUBLIC_URL, 'ALLRICE_ADMIN_PUBLIC_URL');
+    const admin = httpsPortalOrigin(
+      env.ALLRICE_ADMIN_PUBLIC_URL,
+      'ALLRICE_ADMIN_PUBLIC_URL',
+    );
     if (employee.hostname === admin.hostname)
       throw Error('SPLIT_PORTAL_REQUIRES_DISTINCT_HOSTS');
-    return { mode: 'split', employeeOrigin: employee.origin, adminOrigin: admin.origin };
+    return {
+      mode: 'split',
+      employeeOrigin: employee.origin,
+      adminOrigin: admin.origin,
+    };
   }
   throw Error('INVALID_PORTAL_MODE');
 }
 
 export function portalOrigins(configuration: PortalConfiguration) {
   return configuration.mode === 'single'
-    ? { employeeOrigin: configuration.origin, adminOrigin: configuration.origin }
+    ? {
+        employeeOrigin: configuration.origin,
+        adminOrigin: configuration.origin,
+      }
     : {
         employeeOrigin: configuration.employeeOrigin,
         adminOrigin: configuration.adminOrigin,
@@ -56,8 +72,10 @@ export function portalOrigins(configuration: PortalConfiguration) {
 
 export function platformAdminEmails(env: Environment = process.env) {
   return new Set(
-    (env.ALLRICE_PLATFORM_ADMIN_EMAILS ??
-      (deploymentProfile(env) === 'dev' ? 'semiokshen@gmail.com' : ''))
+    (
+      env.ALLRICE_PLATFORM_ADMIN_EMAILS ??
+      (deploymentProfile(env) === 'dev' ? 'semiokshen@gmail.com' : '')
+    )
       .split(',')
       .map((email) => email.trim().toLowerCase())
       .filter(Boolean),
@@ -68,6 +86,16 @@ export function installationAllows(
   capability: string,
   env: Environment = process.env,
 ) {
-  return deploymentProfile(env) === 'dev' ||
-    (env.ALLRICE_INSTALLATION_CAPABILITIES ?? '').split(',').includes(capability);
+  return (
+    deploymentProfile(env) === 'dev' ||
+    (env.ALLRICE_INSTALLATION_CAPABILITIES ?? '')
+      .split(',')
+      .includes(capability)
+  );
+}
+
+export function platformAdminLoginPath(next?: string) {
+  const query = new URLSearchParams({ view: 'admin' });
+  if (next) query.set('next', next);
+  return '/login?' + query;
 }

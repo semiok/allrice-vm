@@ -167,9 +167,7 @@ export interface StageAAccountControlPort {
     revision: number;
     quiet: boolean;
     busy?: boolean;
-    catalog?: Awaited<
-      ReturnType<NativeWebOwner['readScheduleCatalog']>
-    >;
+    catalog?: Awaited<ReturnType<NativeWebOwner['readScheduleCatalog']>>;
   }>;
   idleSampleCurrent?(host: DEntryAccountHostKey, revision: number): boolean;
   adopt?(

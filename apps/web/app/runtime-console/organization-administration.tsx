@@ -61,11 +61,16 @@ const companyTabs: { id: OrganizationView; label: string }[] = [
 
 export function OrganizationAdministration({
   employeeHost,
+  materialsScienceEnabled = true,
   onNavigationStateChange,
 }: {
   employeeHost?: string;
+  materialsScienceEnabled?: boolean;
   onNavigationStateChange?: (state: { busy: boolean; dirty: boolean }) => void;
 } = {}) {
+  const visibleTabs = companyTabs.filter(
+    ({ id }) => materialsScienceEnabled || id !== 'industry-packs',
+  );
   const [organizations, setOrganizations] = useState<ManagedOrganization[]>([]);
   const [selectedId, setSelectedId] = useState('');
   const [next, setNext] = useState<string | null>(null);
@@ -348,7 +353,7 @@ export function OrganizationAdministration({
       {selected && (
         <>
           <nav className={styles.tabs} aria-label="公司配置" role="tablist">
-            {companyTabs.map((tab, index) => (
+            {visibleTabs.map((tab, index) => (
               <button
                 type="button"
                 key={tab.id}
@@ -370,18 +375,18 @@ export function OrganizationAdministration({
                     event.key === 'Home'
                       ? 0
                       : event.key === 'End'
-                        ? companyTabs.length - 1
+                        ? visibleTabs.length - 1
                         : offset
-                          ? (index + offset + companyTabs.length) %
-                            companyTabs.length
+                          ? (index + offset + visibleTabs.length) %
+                            visibleTabs.length
                           : null;
                   if (nextIndex !== null && canNavigate()) {
                     event.preventDefault();
                     setConfigurationDirty(false);
-                    setView(companyTabs[nextIndex]!.id);
+                    setView(visibleTabs[nextIndex]!.id);
                     document
                       .getElementById(
-                        `company-tab-${companyTabs[nextIndex]!.id}`,
+                        `company-tab-${visibleTabs[nextIndex]!.id}`,
                       )
                       ?.focus();
                   }
@@ -391,7 +396,7 @@ export function OrganizationAdministration({
               </button>
             ))}
           </nav>
-          {companyTabs.map((tab) => (
+          {visibleTabs.map((tab) => (
             <section
               key={tab.id}
               id={`company-panel-${tab.id}`}
@@ -430,7 +435,8 @@ export function OrganizationAdministration({
       )}
       {!selected && !loading && !editor && (
         <p className={styles.empty}>
-          新建公司后，即可添加员工。{employeeHost && `员工从 ${employeeHost} 登录。`}
+          新建公司后，即可添加员工。
+          {employeeHost && `员工从 ${employeeHost} 登录。`}
         </p>
       )}
     </section>

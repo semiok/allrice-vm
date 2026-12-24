@@ -70,10 +70,12 @@ export async function readWorkerEmployeeWebSeal(
     artifact = installedServiceFile(identity, artifactPath);
   } else {
     const releaseManifest = ServiceBuildManifestSchema.parse(
-      JSON.parse(await readFile(join(root, '.local/dev-build-identity.json'), {
-        encoding: 'utf8',
-        signal,
-      })),
+      JSON.parse(
+        await readFile(join(root, '.local/dev-build-identity.json'), {
+          encoding: 'utf8',
+          signal,
+        }),
+      ),
     );
     const { manifestDigest, ...body } = releaseManifest;
     if (

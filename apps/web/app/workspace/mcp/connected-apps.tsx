@@ -199,7 +199,12 @@ function WorkspaceConnections({
           cursor = next;
         } while (cursor);
         if (!active() || !expected) return false;
-        setSnapshot({ connections, githubOAuthReady, availableApps, scope: expected });
+        setSnapshot({
+          connections,
+          githubOAuthReady,
+          availableApps,
+          scope: expected,
+        });
         return true;
       } catch (cause) {
         if (active())
@@ -410,98 +415,100 @@ function WorkspaceConnections({
               McpAppId,
               (typeof MCP_APPS)[McpAppId],
             ][]
-          ).filter(([appId]) => snapshot.availableApps[appId]).map(([appId, app]) => {
-            const added = connections.some(
-              (c) => !c.shared && !c.removed && c.endpoint === app.endpoint,
-            );
-            return (
-              <div className={styles.card} key={appId}>
-                <h2>{app.name}</h2>
-                <p>{app.description}</p>
-                {added ? (
-                  <p>已添加，可在下方管理连接。</p>
-                ) : (
-                  <>
-                    <div className={styles.actions}>
-                      {(appId === 'linear' || githubOAuthReady) && (
-                        <button
-                          disabled={!!busy}
-                          onClick={() => void connectApp(appId, 'oauth')}
-                        >
-                          连接 {app.name}
-                        </button>
-                      )}
-                      <button
-                        disabled={!!busy}
-                        onClick={() => {
-                          setPresetToken(appId);
-                          setCredential('');
-                          setCredentialId('');
-                        }}
-                      >
-                        {appId === 'github' && !githubOAuthReady
-                          ? '使用访问令牌连接'
-                          : '使用访问令牌'}
-                      </button>
-                    </div>
-                    {appId === 'github' && !githubOAuthReady && (
-                      <p>
-                        GitHub
-                        账号登录待平台配置。现在可使用自己的访问令牌连接。
-                      </p>
-                    )}
-                    {presetToken === appId && (
-                      <form
-                        className={styles.credential}
-                        onSubmit={(event) => {
-                          event.preventDefault();
-                          void connectApp(appId, 'token');
-                        }}
-                      >
-                        <label>
-                          {app.name} 访问令牌
-                          <input
-                            type="password"
-                            value={credential}
-                            onChange={(event) =>
-                              setCredential(event.target.value)
-                            }
-                            minLength={8}
-                            maxLength={4096}
-                            autoComplete="off"
-                            required
-                          />
-                        </label>
-                        <p>
-                          <a
-                            href={app.tokenUrl}
-                            target="_blank"
-                            rel="noreferrer"
+          )
+            .filter(([appId]) => snapshot.availableApps[appId])
+            .map(([appId, app]) => {
+              const added = connections.some(
+                (c) => !c.shared && !c.removed && c.endpoint === app.endpoint,
+              );
+              return (
+                <div className={styles.card} key={appId}>
+                  <h2>{app.name}</h2>
+                  <p>{app.description}</p>
+                  {added ? (
+                    <p>已添加，可在下方管理连接。</p>
+                  ) : (
+                    <>
+                      <div className={styles.actions}>
+                        {(appId === 'linear' || githubOAuthReady) && (
+                          <button
+                            disabled={!!busy}
+                            onClick={() => void connectApp(appId, 'oauth')}
                           >
-                            在 {app.name} 创建访问令牌
-                          </a>
-                          ，选择需要访问的仓库或工作区。令牌只保存在连接凭据中，不发送到聊天。
-                        </p>
-                        <button disabled={!!busy || !credential}>
-                          保存并连接
-                        </button>
+                            连接 {app.name}
+                          </button>
+                        )}
                         <button
-                          type="button"
                           disabled={!!busy}
                           onClick={() => {
-                            setPresetToken(null);
+                            setPresetToken(appId);
                             setCredential('');
+                            setCredentialId('');
                           }}
                         >
-                          取消
+                          {appId === 'github' && !githubOAuthReady
+                            ? '使用访问令牌连接'
+                            : '使用访问令牌'}
                         </button>
-                      </form>
-                    )}
-                  </>
-                )}
-              </div>
-            );
-          })}
+                      </div>
+                      {appId === 'github' && !githubOAuthReady && (
+                        <p>
+                          GitHub
+                          账号登录待平台配置。现在可使用自己的访问令牌连接。
+                        </p>
+                      )}
+                      {presetToken === appId && (
+                        <form
+                          className={styles.credential}
+                          onSubmit={(event) => {
+                            event.preventDefault();
+                            void connectApp(appId, 'token');
+                          }}
+                        >
+                          <label>
+                            {app.name} 访问令牌
+                            <input
+                              type="password"
+                              value={credential}
+                              onChange={(event) =>
+                                setCredential(event.target.value)
+                              }
+                              minLength={8}
+                              maxLength={4096}
+                              autoComplete="off"
+                              required
+                            />
+                          </label>
+                          <p>
+                            <a
+                              href={app.tokenUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                            >
+                              在 {app.name} 创建访问令牌
+                            </a>
+                            ，选择需要访问的仓库或工作区。令牌只保存在连接凭据中，不发送到聊天。
+                          </p>
+                          <button disabled={!!busy || !credential}>
+                            保存并连接
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!!busy}
+                            onClick={() => {
+                              setPresetToken(null);
+                              setCredential('');
+                            }}
+                          >
+                            取消
+                          </button>
+                        </form>
+                      )}
+                    </>
+                  )}
+                </div>
+              );
+            })}
         </div>
       )}
       <button

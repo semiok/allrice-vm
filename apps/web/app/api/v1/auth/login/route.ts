@@ -25,7 +25,10 @@ import {
   resolvePortal,
   portalAccountKind,
 } from '../../../../../lib/portal/config';
-import { deploymentPortal, productionPortalOrigin } from '../../../../../server/portal-hosts.mjs';
+import {
+  deploymentPortal,
+  productionPortalOrigin,
+} from '../../../../../server/portal-hosts.mjs';
 import {
   createPortalSession,
   portalSessionCookieName,

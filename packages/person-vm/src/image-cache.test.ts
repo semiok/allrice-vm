@@ -2245,7 +2245,9 @@ it.skipIf(
           restore,
         ),
       ).rejects.toThrow('between outer identity publications');
-      await expect(verify()).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+      await expect(verify()).rejects.toMatchObject({
+        code: 'CLEANUP_INCOMPLETE',
+      });
       expect(prepare).toHaveBeenCalledTimes(2);
       const resumed = await rebindRestoredDiskInventory(
         options,
@@ -2272,7 +2274,9 @@ it.skipIf(
       await rename(image, original);
       try {
         await copyFile(original, image);
-        await expect(verify()).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+        await expect(verify()).rejects.toMatchObject({
+          code: 'CLEANUP_INCOMPLETE',
+        });
       } finally {
         await rename(original, image);
       }

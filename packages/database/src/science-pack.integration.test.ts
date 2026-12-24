@@ -434,6 +434,82 @@ suite('4.2.5 science industry pack PostgreSQL integration (0281)', () => {
     ).rejects.toMatchObject({ code: '23503' });
   });
 
+  it('hides the retained industry policy and rejects both write surfaces after installation removal', async () => {
+    const tenant = await createPrincipal('Retained Industry Tenant', 'member');
+    const policy = {
+      packId: MATERIALS_SCIENCE_PACK_ID,
+      enabled: true,
+      memoryTierMiB: 4096,
+      expectedRevision: 0,
+      reason: 'Fixture industry installation',
+    };
+    const installed = await setOrganizationIndustryPack(
+      platformAdmin.context,
+      tenant.organizationId,
+      policy,
+      undefined,
+      fixture.db,
+    );
+    const originalProfile = process.env.ALLRICE_DEPLOYMENT_PROFILE;
+    const originalCapabilities = process.env.ALLRICE_INSTALLATION_CAPABILITIES;
+    vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+    vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', '');
+    try {
+      expect(
+        (
+          await listAdminOrganizationIndustryPacks(
+            platformAdmin.context,
+            tenant.organizationId,
+            undefined,
+            fixture.db,
+          )
+        ).packs,
+      ).toEqual([]);
+      expect(
+        (
+          await listMeIndustryPacks(
+            tenant.context,
+            tenant.workspaceId,
+            undefined,
+            fixture.db,
+          )
+        ).packs,
+      ).toEqual([]);
+      await expect(
+        setOrganizationIndustryPack(
+          platformAdmin.context,
+          tenant.organizationId,
+          {
+            ...policy,
+            expectedRevision: installed.pack.revision,
+            enabled: false,
+          },
+          undefined,
+          fixture.db,
+        ),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      await expect(
+        setMeIndustryPackEmployees(
+          tenant.context,
+          MATERIALS_SCIENCE_PACK_ID,
+          {
+            workspaceId: tenant.workspaceId,
+            employeeIds: [randomUUID()],
+            enabled: false,
+          },
+          fixture.db,
+        ),
+      ).rejects.toMatchObject({ code: 'pack_not_enabled' });
+      expect(
+        await fixture.db`select revision,enabled from allrice_organization_industry_packs
+        where organization_id=${tenant.organizationId}`,
+      ).toEqual([{ enabled: true, revision: installed.pack.revision }]);
+    } finally {
+      vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', originalProfile);
+      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', originalCapabilities);
+    }
+  });
+
   it('enforces admin lifecycle, audit log, platform-org isolation, opt-out inheritance, and newly created employee inheritance', async () => {
     const tenantA = await createPrincipal('Tenant Alpha Lab', 'member');
     const tenantB = await createPrincipal('Tenant Beta Lab', 'member');

@@ -1,5 +1,7 @@
 'use client';
 
+import { platformAdminLoginPath } from '@allrice/contracts/deployment';
+
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   OperationsInventory,
@@ -176,7 +178,10 @@ function tenantBridgeStatusLabel(tenant: TenantRuntimeItem) {
   return '未配置 AllRice 助手';
 }
 
-export function RuntimeConsole({ employeeHost }: { employeeHost?: string } = {}) {
+export function RuntimeConsole({
+  employeeHost,
+  materialsScienceEnabled = true,
+}: { employeeHost?: string; materialsScienceEnabled?: boolean } = {}) {
   const [organizationNavigation, setOrganizationNavigation] = useState({
     busy: false,
     dirty: false,
@@ -289,7 +294,7 @@ export function RuntimeConsole({ employeeHost }: { employeeHost?: string } = {})
         signal,
       });
       if (response.status === 401) {
-        window.location.assign('/login?next=/runtime-console');
+        window.location.assign(platformAdminLoginPath('/runtime-console'));
         return;
       }
       const body = (await response.json().catch(() => null)) as
@@ -596,6 +601,7 @@ export function RuntimeConsole({ employeeHost }: { employeeHost?: string } = {})
       ) : view === 'tenants' ? (
         <OrganizationAdministration
           employeeHost={employeeHost}
+          materialsScienceEnabled={materialsScienceEnabled}
           onNavigationStateChange={setOrganizationNavigation}
         />
       ) : view === 'employees' ? (
@@ -1323,7 +1329,7 @@ function CapabilitySourceView(props: { onOpenEmployees: () => void }) {
         );
         if (response.status === 401) {
           window.location.assign(
-            `/login?next=${encodeURIComponent('/runtime-console?view=capabilities')}`,
+            platformAdminLoginPath('/runtime-console?view=capabilities'),
           );
           return;
         }

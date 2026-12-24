@@ -8,7 +8,10 @@ import type {
   PersonVmBootstrapScope,
   PersonVmMemoryGuestPlan,
 } from './guest-bootstrap.ts';
-import type { PersonVmWebStartup, PersonVmWakeStartup } from './web-endpoints.ts';
+import type {
+  PersonVmWebStartup,
+  PersonVmWakeStartup,
+} from './web-endpoints.ts';
 
 export const PERSON_VM_CONTRACT_VERSION = 1 as const;
 // Compatibility aliases; defaults are defined only by platform configuration.

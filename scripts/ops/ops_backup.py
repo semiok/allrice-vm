@@ -289,6 +289,41 @@ def database_admin_environment(install, env):
     return target, {**admin, 'PGDATABASE': 'postgres'}
 
 
+def restore_archive(install, dump, scratch):
+    # Only the operator provisions extensions. The dump's SQL will run under
+    # the application role, including schemas, rows, and the commit marker.
+    allowed = {'vector', 'pg_trgm'}
+    extensions = {}
+    retained = []
+    comments = set()
+    archive_list = install.run(['pg_restore', '--list', dump]).decode()
+    for line in archive_list.splitlines():
+        extension = re.fullmatch(r'\d+; \d+ \d+ EXTENSION - (\S+)\s*', line)
+        comment = re.fullmatch(r'\d+; \d+ \d+ COMMENT - EXTENSION (\S+)\s*', line)
+        if extension:
+            name = extension[1]
+            require(name in allowed and name not in extensions, 'OPS_RESTORE_EXTENSION_UNSUPPORTED')
+            extensions[name] = line
+        elif comment:
+            comments.add(comment[1])
+        else:
+            retained.append(line)
+    require(comments <= extensions.keys(), 'OPS_RESTORE_EXTENSION_UNSUPPORTED')
+    selected = scratch / 'postgres-objects.list'
+    selected.write_text('\n'.join(retained) + '\n')
+    if extensions:
+        definitions = scratch / 'postgres-extensions.list'
+        definitions.write_text('\n'.join(extensions.values()) + '\n')
+        ddl = install.run(['pg_restore', '--no-owner', '--no-privileges',
+                           '--use-list', definitions, '--file', '-', dump]).decode()
+        emitted = re.findall(r'^CREATE EXTENSION[^\n]*$', ddl, re.MULTILINE)
+        require(sorted(emitted) == [
+            f'CREATE EXTENSION IF NOT EXISTS {name} WITH SCHEMA public;'
+            for name in sorted(extensions)
+        ], 'OPS_RESTORE_EXTENSION_SCHEMA_UNSUPPORTED')
+    return selected, sorted(extensions)
+
+
 def restore_database(install, env, dump, scratch, operation_id, digest):
     target, admin = database_admin_environment(install, env)
     name = target['PGDATABASE']
@@ -321,9 +356,21 @@ def restore_database(install, env, dump, scratch, operation_id, digest):
             'OPS_RESTORE_STAGING_DATABASE_CHANGED')
     if not marked(found):
         require(dump is not None, 'OPS_RESTORE_DATABASE_DUMP_REQUIRED')
+        selected, extensions = restore_archive(install, dump, scratch)
+        if extensions:
+            commands = '\n'.join(
+                f'CREATE EXTENSION IF NOT EXISTS "{name}" WITH SCHEMA public;'
+                for name in extensions
+            )
+            install.run([*psql, '--single-transaction', '-f', '-'],
+                        env={**admin, 'PGDATABASE': stage}, stdin=commands.encode())
+            observed = install.run([*psql, '-c',
+                "select extname from pg_extension where extnamespace='public'::regnamespace order by extname"
+            ], env={**admin, 'PGDATABASE': stage}).decode().splitlines()
+            require(observed == extensions, 'OPS_RESTORE_EXTENSION_SCHEMA_UNSUPPORTED')
         commands = scratch / 'postgres.sql'
         install.run(['pg_restore', '--exit-on-error', '--no-owner', '--no-privileges',
-                     '--file', commands, dump], limit=86400)
+                     '--use-list', selected, '--file', commands, dump], limit=86400)
         # The dump and this ownership marker commit in the same transaction.
         # The final database name is published only after that exact commit.
         install.run([*psql, '--single-transaction', '-f', commands,

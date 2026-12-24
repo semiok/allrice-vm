@@ -1,3 +1,4 @@
+import { deploymentProfile } from '@allrice/contracts/deployment';
 import {
   getGithubMcpSettings,
   updateGithubMcpSettings,
@@ -56,8 +57,12 @@ export async function PUT(request: Request) {
     const input = UpdateGithubMcpSettingsSchema.parse(
       JSON.parse(Buffer.concat(chunks).toString('utf8')),
     );
-    // Register this platform's own callback, never an arbitrary external host.
-    if (new URL(input.callbackUrl).origin !== request.headers.get('origin'))
+    // Production callbacks are validated against the signed employee origin
+    // by the settings store. Preserve the same-host rule for local installs.
+    if (
+      deploymentProfile() === 'dev' &&
+      new URL(input.callbackUrl).origin !== request.headers.get('origin')
+    )
       return Response.json(
         { error: { message: '回调地址必须使用当前管理后台的域名。' } },
         { status: 400, headers },

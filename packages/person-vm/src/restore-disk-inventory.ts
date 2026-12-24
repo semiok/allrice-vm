@@ -1,8 +1,9 @@
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { PersonVmError } from './contract.ts';
+import { PersonVmError, type PersonVmBinding } from './contract.ts';
 import {
   DiskPoolLedger,
   privatePersonVmDirectory,
@@ -17,6 +18,8 @@ import {
   createPersonVmStorageProvider,
   type PersonVmStoragePlatform,
 } from './storage-provider.ts';
+
+import { inspectRetainedRootDisk } from './retained-root-disk.ts';
 
 type Plan = Awaited<ReturnType<EncryptedPersonVmDisk['planRestoreIdentity']>>;
 type Identity = Pick<Plan, 'original' | 'imageReceipt' | 'keyReceipt'>;
@@ -95,6 +98,107 @@ async function publish(
 
 export function recordRestoredDiskJournal(path: string, value: unknown) {
   return publish(path, path + '.tmp', JSON.stringify(value));
+}
+
+type RootDiskBinding = Pick<
+  PersonVmBinding,
+  'vmId' | 'personId' | 'organizationId'
+>;
+type RootDiskLayout = { sourceMount: string; targetMount: string };
+export type RestoredRootDiskProof = Readonly<{
+  original: string;
+  rebound: string;
+}> | null;
+const rootDiskDigest = (value: Uint8Array | string) =>
+  createHash('sha256').update(value).digest('hex');
+
+function rootDiskReplacement(
+  state: NonNullable<Awaited<ReturnType<typeof inspectRetainedRootDisk>>>,
+  targetMount: string,
+) {
+  return JSON.stringify({
+    ...state.value,
+    layers: [
+      { ...state.layer, path: join(targetMount, state.relative, 'rootfs.raw') },
+    ],
+  });
+}
+
+export async function observeRestoredRootDisk(
+  mount: string,
+  scope: RootDiskBinding,
+  layout: RootDiskLayout,
+  signal: AbortSignal,
+): Promise<RestoredRootDiskProof> {
+  const state = await inspectRetainedRootDisk(
+    mount,
+    [layout.sourceMount],
+    scope,
+    signal,
+    true,
+  );
+  if (!state) return null;
+  const original = rootDiskDigest(state.bytes);
+  return {
+    original,
+    rebound:
+      layout.sourceMount === layout.targetMount
+        ? original
+        : rootDiskDigest(rootDiskReplacement(state, layout.targetMount)),
+  };
+}
+
+export async function rebindRestoredRootDisk(input: {
+  mount: string;
+  scope: RootDiskBinding;
+  layout: RootDiskLayout;
+  proof: RestoredRootDiskProof;
+  signal: AbortSignal;
+  verifyOnly: boolean;
+  assertStopped(): Promise<void>;
+}) {
+  const { mount, scope, layout, proof, signal } = input;
+  const read = () =>
+    inspectRetainedRootDisk(
+      mount,
+      [layout.sourceMount, layout.targetMount],
+      scope,
+      signal,
+      true,
+    );
+  const observed = await read();
+  if (!observed || !proof) {
+    if (observed || proof !== null) throw invalid();
+    return;
+  }
+  const current = rootDiskDigest(observed.bytes);
+  if (current === proof.rebound) {
+    if (!input.verifyOnly)
+      await syncDiskPoolDirectory(dirname(observed.statePath));
+    return;
+  }
+  if (input.verifyOnly || current !== proof.original) throw invalid();
+  const replacement = rootDiskReplacement(observed, layout.targetMount);
+  if (rootDiskDigest(replacement) !== proof.rebound) throw invalid();
+  await publish(
+    observed.statePath,
+    observed.statePath + '.allrice-restore.tmp',
+    replacement,
+    async () => {
+      await input.assertStopped();
+      const checked = await read();
+      if (!checked || rootDiskDigest(checked.bytes) !== proof.original)
+        throw invalid();
+    },
+  );
+  const rebound = await inspectRetainedRootDisk(
+    mount,
+    [layout.targetMount],
+    scope,
+    signal,
+  );
+  if (!rebound || rootDiskDigest(rebound.bytes) !== proof.rebound)
+    throw invalid();
 }
 
 function identity({ original, imageReceipt, keyReceipt }: Plan): Identity {
@@ -260,10 +364,14 @@ export async function rebindRestoredDiskInventory(
     if (current !== next && (verifyOnly || current !== before)) throw invalid();
   }
   if (verifyOnly) {
-    if ([...formal.values(), ...stockPlans.values()].some((plan) => !plan.rebound))
+    if (
+      [...formal.values(), ...stockPlans.values()].some((plan) => !plan.rebound)
+    )
       throw invalid();
     if (ledgerRoot) {
-      if ((await readdir(ledgerRoot)).some((name) => name.startsWith('.stage-')))
+      if (
+        (await readdir(ledgerRoot)).some((name) => name.startsWith('.stage-'))
+      )
         throw invalid();
       await new DiskPoolLedger(configuration.root).read(signal, true);
     }

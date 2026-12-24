@@ -1,10 +1,15 @@
 import { MCP_APPS, runtimeFeatureEnabled } from '@allrice/contracts';
-import { deploymentProfile, installationAllows } from '@allrice/contracts/deployment';
+import {
+  deploymentProfile,
+  installationAllows,
+} from '@allrice/contracts/deployment';
 
 export function mcpDeploymentConfigured() {
-  return deploymentProfile() === 'dev' ||
+  return (
+    deploymentProfile() === 'dev' ||
     (runtimeFeatureEnabled('ALLRICE_CLOUD_MCP_ENABLED') &&
-      /^[a-f0-9]{64}$/i.test(process.env.ALLRICE_MCP_CREDENTIAL_KEY ?? ''));
+      /^[a-f0-9]{64}$/i.test(process.env.ALLRICE_MCP_CREDENTIAL_KEY ?? ''))
+  );
 }
 
 export function disabledMcpAppEndpoints(): string[] {
@@ -14,5 +19,7 @@ export function disabledMcpAppEndpoints(): string[] {
 }
 
 export function mcpDeploymentAllows(endpoint: string) {
-  return mcpDeploymentConfigured() && !disabledMcpAppEndpoints().includes(endpoint);
+  return (
+    mcpDeploymentConfigured() && !disabledMcpAppEndpoints().includes(endpoint)
+  );
 }

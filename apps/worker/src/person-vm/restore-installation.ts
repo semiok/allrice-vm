@@ -19,6 +19,9 @@ import {
   createPersonVmResignSwitchover,
   createRetainedGuestArtifactVerifier,
   readPersonVmWorkDiskFile,
+  observeRestoredRootDisk,
+  rebindRestoredRootDisk,
+  type RestoredRootDiskProof,
   readRestoredDiskJournal,
   rebindRestoredDiskInventory,
   rebindRestoredReadonlyReference,
@@ -59,6 +62,7 @@ type Evidence = {
   originalDigest: string;
   workDigest: string;
   restored: SavedWorkDisk;
+  rootDisk: RestoredRootDiskProof;
 };
 
 async function restore(
@@ -117,6 +121,10 @@ async function restore(
       disk_tier tier,native_created "nativeCreated"
     from person_virtual_machines where disk_retained order by vm_id
   `;
+  const rootDiskLayout = (vmId: string) => ({
+    sourceMount: join(sourceLayout.diskRoot, 'mounts', vmId),
+    targetMount: join(targetLayout.diskRoot, 'mounts', vmId),
+  });
   const byId = new Map(disks.map((disk) => [disk.vmId, disk]));
   const { native } = configuration;
   const verifiers = new Map<
@@ -229,6 +237,12 @@ async function restore(
               accountImage: custody.imageReceipt,
             },
             workDigest: await hashStoppedWorkDisk(mount, signal),
+            rootDisk: await observeRestoredRootDisk(
+              mount,
+              disk,
+              rootDiskLayout(vmId),
+              signal,
+            ),
           };
           const candidate = replacement(evidence);
           await verifier(original)(candidate, disk, signal, {
@@ -262,6 +276,36 @@ async function restore(
     )
       throw uncertain();
     const scope = { vmId, personId, organizationId };
+    const layout = rootDiskLayout(vmId);
+    if (evidence.rootDisk === undefined) throw uncertain();
+    const changed =
+      evidence.rootDisk &&
+      evidence.rootDisk.original !== evidence.rootDisk.rebound;
+    if (changed && !verifyOnly) {
+      await assertPhysicalStopped(vmId);
+      await runtime.withResignMount(
+        { vmId, tier },
+        operationId,
+        true,
+        signal,
+        async (mount, _image, backing) => {
+          if (
+            backing.volumeUuid !== custody.imageReceipt.volumeUuid ||
+            backing.inode !== custody.imageReceipt.inode
+          )
+            throw uncertain();
+          await rebindRestoredRootDisk({
+            mount,
+            scope,
+            layout,
+            signal,
+            proof: evidence.rootDisk,
+            verifyOnly: false,
+            assertStopped: () => assertPhysicalStopped(vmId),
+          });
+        },
+      );
+    }
     const candidate = replacement(evidence);
     const verify = verifier(evidence.original);
     const request: PersonVmResignRequest = {
@@ -276,6 +320,15 @@ async function restore(
       assertStopped: () => assertPhysicalStopped(vmId),
       readNativeName: (mount) => readStoppedNativeName(mount, vmId),
       async readStorage(mount) {
+        await rebindRestoredRootDisk({
+          mount,
+          scope,
+          layout,
+          signal,
+          proof: evidence.rootDisk,
+          verifyOnly: true,
+          assertStopped: () => assertPhysicalStopped(vmId),
+        });
         const work = await readPersonVmWorkDiskFile(mount, signal);
         const workDigest = await hashStoppedWorkDisk(mount, signal);
         if (
@@ -322,10 +375,13 @@ async function restore(
 }
 
 if (process.argv[2] === '--protocol') {
-  console.info('allrice-restore-rebind-v2');
+  console.info('allrice-restore-rebind-v3');
 } else {
   try {
-    if (process.argv.length > 6 || (process.argv[5] && process.argv[5] !== '--verify-only'))
+    if (
+      process.argv.length > 6 ||
+      (process.argv[5] && process.argv[5] !== '--verify-only')
+    )
       throw Error('OPS_RESTORE_ARGUMENT_INVALID');
     console.info(
       JSON.stringify(

@@ -105,6 +105,7 @@ import {
 import { executeClaimedJob } from './runtime.js';
 import { createCoalescedTick, startQueueWakeups } from './queue-wakeup.js';
 import { createWorkerDatabaseReadiness } from './worker-database-readiness.js';
+import { createWorkerJournalAdmission } from './worker-journal-admission.js';
 import {
   installDshNativeArtifact,
   checkedDshNativeLaunch,
@@ -230,9 +231,10 @@ const serviceBuildIdentity = await startup.run('service_identity', (observe) =>
 const nativeArtifact = await startup.run('native_primary', (observe) =>
   installDshNativeArtifact({
     root: fileURLToPath(new URL('../../..', import.meta.url)),
-    expectedId: serviceBuildIdentity?.version === 2
-      ? serviceBuildIdentity.dshNativeArtifactId
-      : process.env.ALLRICE_DSH_NATIVE_ARTIFACT_ID ?? '',
+    expectedId:
+      serviceBuildIdentity?.version === 2
+        ? serviceBuildIdentity.dshNativeArtifactId
+        : (process.env.ALLRICE_DSH_NATIVE_ARTIFACT_ID ?? ''),
     observe,
     ...(serviceBuildIdentity
       ? {
@@ -275,11 +277,19 @@ if (process.argv[2] === '--verify-managed-resign-startup') {
   }
   process.exit(0);
 }
-// Before any producer: this build must read every journal already written,
-// and the database then records its contract as the high-water (MET-221).
-const nativeJournalContract = await startup.run('native_journal_contract', () =>
-  recordNativeJournalContract(NATIVE_JOURNAL_CONTRACT),
-);
+// Keep the predecessor rollback-compatible while the candidate is staged.
+const journalAdmission = createWorkerJournalAdmission({
+  contract: NATIVE_JOURNAL_CONTRACT,
+  installationOpen: productionAdmissionOpen,
+  read: readNativeJournalContractHighWater,
+  record: () => recordNativeJournalContract(NATIVE_JOURNAL_CONTRACT),
+});
+await startup.run('native_journal_contract', async () => {
+  await journalAdmission.verify();
+  await journalAdmission.activate();
+});
+const workerAdmissionOpen = journalAdmission.open;
+const workerJournalStatus = journalAdmission.status;
 const nativeCloseIdentity = await observeDshWorkerCloseIdentity({
   workerId,
   workerBootId: startup.bootId,
@@ -333,16 +343,27 @@ const readiness = createWorkerDatabaseReadiness(
         diagnostic.errorCode ?? 'ACCOUNT_PG_READER_READINESS_UNAVAILABLE',
       );
     }
-    for (const control of nativeScheduleControls)
-      if (control.enabled) await control.admissionOpen(signal);
     await queueSummary(signal);
+    signal.throwIfAborted();
+    const previouslyAdmitted = workerAdmissionOpen();
+    await journalAdmission.activate();
+    if (workerAdmissionOpen()) {
+      if (!previouslyAdmitted) refreshDshRuntimeInventory();
+      for (const control of nativeScheduleControls)
+        if (control.enabled) await control.admissionOpen(signal);
+    }
   },
   () => queueTicks.request(),
 );
 let stopping = false;
-const runProducer = workerProducerRunner(producerLifecycle, () => stopping || !productionAdmissionOpen());
+const runProducer = workerProducerRunner(
+  producerLifecycle,
+  () => stopping || !workerAdmissionOpen(),
+);
 // Idle DSH close writes durable close receipts; never start one unready.
-getHarnessRouter().setIdleCloseGate(() => readiness.ready && !stopping);
+getHarnessRouter().setIdleCloseGate(
+  () => readiness.ready && !stopping && workerAdmissionOpen(),
+);
 const maintenanceReportingAborter = new AbortController();
 let platformEmployeeTestTask: Promise<void> | null = null;
 const activeExecutions = new Set<Promise<void>>();
@@ -474,7 +495,9 @@ function codexAuthorizationTick() {
     return;
   codexAuthorizationTask = runProducer('provider_authorization', async () => {
     await recoverProviderAuthorization();
-    await codexAuthorizationBroker.tick(() => !stopping && productionAdmissionOpen());
+    await codexAuthorizationBroker.tick(
+      () => !stopping && workerAdmissionOpen(),
+    );
   })
     .catch(() => console.error('[MET-167] authorization lifecycle failed'))
     .finally(() => {
@@ -484,27 +507,30 @@ function codexAuthorizationTick() {
 
 let dshInventoryTask: Promise<void> | null = null;
 function refreshDshRuntimeInventory() {
-  if (stopping || dshInventoryTask) return;
-  dshInventoryTask = Promise.allSettled([
-    Promise.resolve().then(() =>
-      recordWorkerCapabilities(readWorkerCapabilities(workerId)),
-    ),
-    replaceWorkerDshRuntimeInventory({
-      workerId,
-      // This registry owns chat sessions. Private background adapters are
-      // scoped to their leased Job and closed with its isolated directory.
-      runtimes: getHarnessRouter()
-        .runtimeInventory()
-        .flatMap((runtime) =>
-          runtime.sessionId === null
-            ? []
-            : [{ ...runtime, sessionId: runtime.sessionId }],
-        ),
-    }),
-  ])
-    .then((results) => {
-      if (results.some((result) => result.status === 'rejected'))
-        console.error('[MET-90] DSH runtime inventory sync failed');
+  if (stopping || dshInventoryTask || !workerAdmissionOpen()) return;
+  dshInventoryTask = runProducer('runtime_inventory', async () => {
+    const results = await Promise.allSettled([
+      Promise.resolve().then(() =>
+        recordWorkerCapabilities(readWorkerCapabilities(workerId)),
+      ),
+      replaceWorkerDshRuntimeInventory({
+        workerId,
+        // This registry owns chat sessions. Private background adapters are
+        // scoped to their leased Job and closed with its isolated directory.
+        runtimes: getHarnessRouter()
+          .runtimeInventory()
+          .flatMap((runtime) =>
+            runtime.sessionId === null
+              ? []
+              : [{ ...runtime, sessionId: runtime.sessionId }],
+          ),
+      }),
+    ]);
+    if (results.some((result) => result.status === 'rejected'))
+      console.error('[MET-90] DSH runtime inventory sync failed');
+  })
+    .catch(() => {
+      console.error('[MET-90] DSH runtime inventory admission failed');
     })
     .finally(() => {
       dshInventoryTask = null;
@@ -528,11 +554,12 @@ const personVmHost = startCurrentDEntryPersonVmHost(
       lifetime: httpAborter.signal,
       sources: createProductionPersonVmSources(execution),
       workerUpgradeActive: () => activeExecutions.size > 0,
+      admissionOpen: workerAdmissionOpen,
       ...(lane === 'account' && {
         account: {
           prepareGuestModelAdapter: execution.prepareGuestModelAdapter,
           accountWebSearchEnabled: execution.accountWebSearchEnabled,
-          finalizedJournalHighWater: nativeJournalContract.highWater,
+          finalizedJournalHighWater: journalAdmission.highWater,
           waitForStartupMemory: (signal, alreadyReady) =>
             waitForVmStartupMemory(memoryGate, signal, alreadyReady),
         },
@@ -654,7 +681,7 @@ const personVmDeleteHttp = createProductionPersonVmDeleteHttp({
 });
 const server = createServer(async (request, response) => {
   if (
-    (stopping || upgradeQuiescing() || !productionAdmissionOpen()) &&
+    (stopping || upgradeQuiescing() || !workerAdmissionOpen()) &&
     !request.url?.startsWith('/health/')
   ) {
     response.writeHead(503, { connection: 'close' }).end();
@@ -692,7 +719,7 @@ const server = createServer(async (request, response) => {
         let maintenance;
         try {
           maintenance = await readDevMaintenance();
-          if (productionAdmissionOpen())
+          if (workerAdmissionOpen())
             for (const control of nativeScheduleControls)
               await control.observeMaintenance(maintenance);
         } catch {
@@ -731,7 +758,10 @@ const server = createServer(async (request, response) => {
             !stopping &&
             readiness.ready &&
             (serviceBuildIdentity?.version !== 2 ||
-              (localMaintenanceReady && ['host-ready', 'wake-ready', 'drain-required'].includes(personVmRecovery()))) &&
+              (localMaintenanceReady &&
+                ['host-ready', 'wake-ready', 'drain-required'].includes(
+                  personVmRecovery(),
+                ))) &&
             !nativeOnceBlocked &&
             !nativeOnceRestartRequired &&
             !nativeRecurringBlocked &&
@@ -765,7 +795,7 @@ const server = createServer(async (request, response) => {
             }),
             nativeCloseIdentity,
             nativeArtifact,
-            nativeJournalContract,
+            nativeJournalContract: workerJournalStatus(),
             queueWakeup: queueWakeup?.status() ?? { state: 'disabled' },
             ...(nativeOnceControl.enabled
               ? { nativeOnceControl: nativeOnceStatus }
@@ -816,7 +846,11 @@ const queueTicks = createCoalescedTick(
   async () => {
     await accountUpgradeAdmission.run(runQueueTick);
   },
-  () => !stopping && !accountUpgradeAdmission.frozen && readiness.ready && productionAdmissionOpen(),
+  () =>
+    !stopping &&
+    !accountUpgradeAdmission.frozen &&
+    readiness.ready &&
+    workerAdmissionOpen(),
 );
 function tick() {
   return queueTicks.tick();
@@ -832,7 +866,10 @@ async function runQueueTick() {
           gate: memoryGate,
           concurrency,
           active: () => activeExecutions.size,
-          stopping: () => stopping || accountUpgradeAdmission.frozen || !productionAdmissionOpen(),
+          stopping: () =>
+            stopping ||
+            accountUpgradeAdmission.frozen ||
+            !workerAdmissionOpen(),
           claim: () => claimNextJob(workerId, leaseMs),
           start(job, leaseToken) {
             const execution = scope
@@ -863,7 +900,11 @@ const automationTicks = createCoalescedTick(
   async () => {
     await accountUpgradeAdmission.run(runAutomationTick);
   },
-  () => !stopping && !accountUpgradeAdmission.frozen && readiness.ready && productionAdmissionOpen(),
+  () =>
+    !stopping &&
+    !accountUpgradeAdmission.frozen &&
+    readiness.ready &&
+    workerAdmissionOpen(),
 );
 function automationTick() {
   return automationTicks.tick();
@@ -1082,7 +1123,7 @@ server.on('upgrade', (request, socket, head) => {
       () => socket.destroy(),
     );
   };
-  if (stopping || upgradeQuiescing() || !productionAdmissionOpen())
+  if (stopping || upgradeQuiescing() || !workerAdmissionOpen())
     return reject('503 Service Unavailable');
   const endpoint = [
     dEntryAccount,

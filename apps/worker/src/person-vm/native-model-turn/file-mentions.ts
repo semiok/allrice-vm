@@ -48,7 +48,7 @@ import {
   deploymentPortal,
   legacyEmployeeHosts,
   loopbackHosts,
-} from '../../../../web/server/portal-hosts.mjs';
+} from '@allrice/contracts/portal-hosts';
 import { maximumDocumentBytes, parseDocument } from '../../document-reader.js';
 import { HandlerError } from '../../errors.js';
 import {

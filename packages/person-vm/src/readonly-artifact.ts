@@ -473,8 +473,10 @@ export function createReadonlyVolumeResolver(
     resolve(root) !== root ||
     root === '/' ||
     /[:,\0\s]/.test(root) ||
-    !isAbsolute(industryRoot) || resolve(industryRoot) !== industryRoot ||
-    industryRoot === '/' || /[:,\0\s]/.test(industryRoot)
+    !isAbsolute(industryRoot) ||
+    resolve(industryRoot) !== industryRoot ||
+    industryRoot === '/' ||
+    /[:,\0\s]/.test(industryRoot)
   )
     invalid();
   const verifyDisk = createReadonlyDiskHashCache();
@@ -521,7 +523,13 @@ export function createReadonlyVolumeResolver(
       const requested = [
         resolveDisk(root, '.mount-probe', probeSha256, signal, observe),
         ...profile.readOnlyVolumes.map((volume) =>
-          resolveDisk(industryRoot, volume.artifactId, volume.digest, signal, observe),
+          resolveDisk(
+            industryRoot,
+            volume.artifactId,
+            volume.digest,
+            signal,
+            observe,
+          ),
         ),
       ] as const;
       // Drain the actual reads before leaving this operation's timing scope.
@@ -1352,7 +1360,8 @@ export type SavedWorkDisk = Readonly<{
     PersonVmDiskIdentity | Pick<VerifiedDiskImage, 'volumeUuid' | 'inode'>;
 }>;
 
-export type ResignTransition = 'industry-enable' | 'industry-disable' | 'restore-rebind';
+export type ResignTransition =
+  'industry-enable' | 'industry-disable' | 'restore-rebind';
 
 type RestoreLayout = Readonly<{
   diskRoot: string;
@@ -1372,10 +1381,18 @@ type RestoreLayout = Readonly<{
 
 function readonlyContent(raw: unknown) {
   const { launch, ...reference } = object(raw);
-  for (const key of ['hostDirectory', 'descriptorPath', 'runtimeDiskPath', 'runtimeCandidatePath',
-    'sealedManifestSha256', 'descriptorSha256', 'runtimeCandidateSha256'])
+  for (const key of [
+    'hostDirectory',
+    'descriptorPath',
+    'runtimeDiskPath',
+    'runtimeCandidatePath',
+    'sealedManifestSha256',
+    'descriptorSha256',
+    'runtimeCandidateSha256',
+  ])
     delete reference[key];
-  const { workDisk, mountProbe, readOnlyVolumes, ...resources } = object(launch);
+  const { workDisk, mountProbe, readOnlyVolumes, ...resources } =
+    object(launch);
   if (!Array.isArray(readOnlyVolumes) || !workDisk) invalid();
   const probe = { ...object(mountProbe) };
   delete probe.hostPath;
@@ -1432,10 +1449,16 @@ export function assertResignTransition(
   )
     invalid();
   const {
-    memoryMiB: oldMemory, readOnlyVolumes: oldVolumes, workDisk: oldWork, ...oldRuntime
+    memoryMiB: oldMemory,
+    readOnlyVolumes: oldVolumes,
+    workDisk: oldWork,
+    ...oldRuntime
   } = object(oldLaunch);
   const {
-    memoryMiB: newMemory, readOnlyVolumes: newVolumes, workDisk: newWork, ...newRuntime
+    memoryMiB: newMemory,
+    readOnlyVolumes: newVolumes,
+    workDisk: newWork,
+    ...newRuntime
   } = object(newLaunch);
   if (
     !isDeepStrictEqual(oldRuntime, newRuntime) ||
@@ -1447,17 +1470,26 @@ export function assertResignTransition(
     volumes.filter((volume) => object(volume).role === undefined);
   const enabling = transition === 'industry-enable';
   if (enabling && oldVersion === 4 && newVersion === 4) {
-    if (oldMemory === newMemory || newVolumes.length === unchanged(newVolumes).length ||
-        !isDeepStrictEqual(oldVolumes, newVolumes) || !isDeepStrictEqual(oldWork, newWork))
+    if (
+      oldMemory === newMemory ||
+      newVolumes.length === unchanged(newVolumes).length ||
+      !isDeepStrictEqual(oldVolumes, newVolumes) ||
+      !isDeepStrictEqual(oldWork, newWork)
+    )
       invalid();
     return;
   }
-  if (oldVersion !== (enabling ? 3 : 4) || newVersion !== (enabling ? 4 : 3) ||
-      !isDeepStrictEqual(oldWork, newWork) ||
-      !isDeepStrictEqual(unchanged(oldVolumes), unchanged(newVolumes)) ||
-      (enabling
-        ? newVolumes.length <= oldVolumes.length || oldVolumes.length !== unchanged(oldVolumes).length
-        : oldVolumes.length <= newVolumes.length || newVolumes.length !== unchanged(newVolumes).length))
+  if (
+    oldVersion !== (enabling ? 3 : 4) ||
+    newVersion !== (enabling ? 4 : 3) ||
+    !isDeepStrictEqual(oldWork, newWork) ||
+    !isDeepStrictEqual(unchanged(oldVolumes), unchanged(newVolumes)) ||
+    (enabling
+      ? newVolumes.length <= oldVolumes.length ||
+        oldVolumes.length !== unchanged(oldVolumes).length
+      : oldVolumes.length <= newVolumes.length ||
+        newVolumes.length !== unchanged(newVolumes).length)
+  )
     invalid();
 }
 
@@ -1499,12 +1531,18 @@ export function rebindRestoredReadonlyReference(
     const after = restored.artifactProof;
     const disk = Object.hasOwn(saved, 'runtimeDiskSha256');
     if (before || after) {
-      if (!before || !after ||
-          before.descriptorContent !== after.descriptorContent ||
-          saved.sealedManifestSha256 !== before.descriptorSha256 ||
-          saved.descriptorSha256 !== before.descriptorSha256 ||
-          (disk && (!before.candidateContent || before.candidateContent !== after.candidateContent ||
-            !digest(after.candidateSha256) || saved.runtimeCandidateSha256 !== before.candidateSha256)))
+      if (
+        !before ||
+        !after ||
+        before.descriptorContent !== after.descriptorContent ||
+        saved.sealedManifestSha256 !== before.descriptorSha256 ||
+        saved.descriptorSha256 !== before.descriptorSha256 ||
+        (disk &&
+          (!before.candidateContent ||
+            before.candidateContent !== after.candidateContent ||
+            !digest(after.candidateSha256) ||
+            saved.runtimeCandidateSha256 !== before.candidateSha256))
+      )
         invalid();
       Object.assign(next, {
         sealedManifestSha256: after.descriptorSha256,
@@ -1684,7 +1722,7 @@ export function createRetainedGuestArtifactVerifier(config: {
       config.launch.industryArtifactRoot,
     );
   type Work = { reference: SavedWorkDisk; legacyDevice?: string };
-  async function resolve(
+  async function resolveReference(
     raw: unknown,
     binding: ReadonlyVmScope,
     signal: AbortSignal,
@@ -1734,7 +1772,7 @@ export function createRetainedGuestArtifactVerifier(config: {
     signal: AbortSignal,
     work?: Work,
   ) {
-    const { saved, expected, verified } = await resolve(
+    const { saved, expected, verified } = await resolveReference(
       raw,
       binding,
       signal,
@@ -1744,6 +1782,59 @@ export function createRetainedGuestArtifactVerifier(config: {
     return verified;
   }
   return Object.assign(verify, {
+    /** Only a stopped industry-disable transition may discard these retired
+     * attachments. Verify their exact published descriptors without opening
+     * an old media path, then verify the retained platform launch normally. */
+    async verifyRetiringIndustry(
+      raw: unknown,
+      binding: ReadonlyVmScope,
+      signal: AbortSignal,
+      work: Work,
+      retired: readonly ReadOnlyVolume[],
+    ) {
+      const saved = object(raw);
+      const launch = object(saved.launch);
+      if (
+        saved.version !== 4 ||
+        !Array.isArray(launch.readOnlyVolumes) ||
+        !retired.length
+      )
+        invalid();
+      const expected = new Map(
+        retired.map((volume) => [volume.artifactId, volume]),
+      );
+      const retained = launch.readOnlyVolumes.filter((value) => {
+        const volume = object(value);
+        if (volume.role === undefined) return true;
+        const { hostPath, ...content } = volume;
+        const published = expected.get(String(content.artifactId));
+        if (
+          !published ||
+          !isDeepStrictEqual(content, published) ||
+          typeof hostPath !== 'string' ||
+          !isAbsolute(hostPath) ||
+          resolve(hostPath) !== hostPath ||
+          /[:,\0\s]/.test(hostPath) ||
+          !hostPath.endsWith(
+            '/' + join(published.artifactId, published.digest, 'volume.ext4'),
+          )
+        )
+          invalid();
+        expected.delete(published.artifactId);
+        return false;
+      });
+      if (expected.size) invalid();
+      return verify(
+        {
+          ...saved,
+          version: 3,
+          launch: { ...launch, readOnlyVolumes: retained },
+        },
+        binding,
+        signal,
+        work,
+      );
+    },
     /** Derive a stopped replacement from sealed Host inputs and keep the exact
      * work disk. The approved base upgrade requires the sealed runtime disk. */
     async prepareReplacement(
@@ -1761,7 +1852,7 @@ export function createRetainedGuestArtifactVerifier(config: {
           config.image,
         );
       if (baseUpgrade && (transition || disk?.provision !== 'disk')) invalid();
-      const { saved, expected } = await resolve(
+      const { saved, expected } = await resolveReference(
         raw,
         binding,
         signal,
@@ -1806,7 +1897,10 @@ export function createRetainedGuestArtifactVerifier(config: {
       )
         invalid();
       if (transition) {
-        const replacement = { ...expected, launch: { ...next, workDisk: oldWork as SavedWorkDisk } };
+        const replacement = {
+          ...expected,
+          launch: { ...next, workDisk: oldWork as SavedWorkDisk },
+        };
         assertResignTransition(transition, saved, replacement);
         return replacement;
       }

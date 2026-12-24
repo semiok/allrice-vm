@@ -77,7 +77,7 @@ async function memberContext(request: Request) {
 async function availableApps() {
   const github = mcpDeploymentAllows(MCP_APPS.github.endpoint);
   return {
-    oauthReady: github && await githubMcpOAuthReady(),
+    oauthReady: github && (await githubMcpOAuthReady()),
     github,
     linear: mcpDeploymentAllows(MCP_APPS.linear.endpoint),
   };
@@ -142,8 +142,12 @@ export async function PATCH(request: Request) {
     const input = MemberConnectionMutationSchema.parse(
       await readInput(request),
     );
-    if (deploymentProfile() !== 'dev' && !runtimeFeatureEnabled('ALLRICE_CLOUD_MCP_ENABLED') &&
-        input.action !== 'disconnect' && input.action !== 'delete')
+    if (
+      deploymentProfile() !== 'dev' &&
+      !runtimeFeatureEnabled('ALLRICE_CLOUD_MCP_ENABLED') &&
+      input.action !== 'disconnect' &&
+      input.action !== 'delete'
+    )
       throw new McpError('MCP_UNAVAILABLE');
     const store = createMcpStore({
       memberManaged: true,

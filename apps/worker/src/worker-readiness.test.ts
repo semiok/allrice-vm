@@ -73,7 +73,7 @@ async function host(options: { detail?: string; arrivals?: number } = {}) {
     personVmRecovery: () => 'wake-ready',
     personVmWakeReadyForMs: () => 15_000,
     localMaintenanceReady: true,
-    productionAdmissionOpen: vi.fn(() => true),
+    workerAdmissionOpen: vi.fn(() => true),
     upgradeQuiescing: vi.fn(() => false),
     personVmDeleteHttp: { handle: async () => false },
     dEntryProfile: { handle: async () => false },
@@ -91,7 +91,7 @@ async function host(options: { detail?: string; arrivals?: number } = {}) {
     serviceBuildIdentity: { sourceSha: 'a'.repeat(40) },
     nativeCloseIdentity: { fixture: 'native-close' },
     nativeArtifact: { artifactId: `sha256:${'b'.repeat(64)}` },
-    nativeJournalContract: { highWater: 1 },
+    workerJournalStatus: () => ({ highWater: 1 }),
     queueWakeup: null,
     readDevProducerLifecycle: () => ({ fixture: true }),
     respondWorkerReadiness: createWorkerReadinessResponder(),
@@ -172,7 +172,7 @@ it('serves ready only after the actual configured platform images pass the shipp
 
 it('reports a live scheduler proof while the installation gate bars writer admission', async () => {
   const h = await host();
-  h.context.productionAdmissionOpen.mockReturnValue(false);
+  h.context.workerAdmissionOpen.mockReturnValue(false);
   expect((await h.request('/other')).status).toBe(503);
   const response = await h.request();
   expect(response.status).toBe(200);

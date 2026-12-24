@@ -169,8 +169,7 @@ async function setup(
         ? rebindRestoredReadonlyReference(
             { ...old, launch: { ...old.launch, workDisk: originalWork } },
             {
-              original:
-                originalWork as SavedWorkDisk,
+              original: originalWork as SavedWorkDisk,
               restored: {
                 hostPath: join(
                   restoredLayout.diskRoot,

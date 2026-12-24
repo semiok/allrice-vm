@@ -219,7 +219,7 @@ async function proveLocalRetirement(
   )
     throw custodyError(predecessorUnconfirmed);
   if (!final.retired) throw custodyError(predecessorActive);
-  if (!(await childrenExited(local.parent, final.unregistered, active)))
+  if (!(await childrenExited(local, final.unregistered, active)))
     throw custodyError(predecessorUnconfirmed);
 }
 
@@ -757,7 +757,9 @@ export function createAccountPgReaderCustody(
         stopped.signal.aborted ||
         signal?.aborted ||
         (!confirmed &&
-          (!fence.clientPort || !port || !['darwin', 'linux'].includes(process.platform)))
+          (!fence.clientPort ||
+            !port ||
+            !['darwin', 'linux'].includes(process.platform)))
       )
         return false;
       using link = createLinkedAbortSignal(

@@ -279,12 +279,12 @@ export function createAccountUpgradeActivity(input: {
         throw unknown();
       const { key: host } = record;
 
-        const owner = physical.leaseOwner;
-        assertQueueCanDrain(
-          await readAccountDrainBlockers(host, signal, {
-            owner,
-          }),
-        );
+      const owner = physical.leaseOwner;
+      assertQueueCanDrain(
+        await readAccountDrainBlockers(host, signal, {
+          owner,
+        }),
+      );
 
       // The native control reads the exact job's sessions, PTYs, team work and
       // schedule catalog using its read-only physical-lease authority.

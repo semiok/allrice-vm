@@ -1,3 +1,4 @@
+import { platformAdminLoginPath } from '@allrice/contracts/deployment';
 import { handleMcpServicesHttpPublication } from './server/mcp-services-publication.mjs';
 import { createCloudProjectPreviewTransport } from './server/cloud-project-preview.mjs';
 import {
@@ -204,10 +205,17 @@ export async function handleLoginLanding(
   response.setHeader('cache-control', 'private, no-store');
   response.setHeader('referrer-policy', 'no-referrer');
   if (!context?.sessionId || context.sessionId !== expected[0]?.toLowerCase()) {
-    const query = new URLSearchParams({
-      next: target.pathname + target.search,
-    });
-    response.writeHead(303, { location: '/login?' + query }).end();
+    const next = target.pathname + target.search;
+    const admin =
+      target.pathname === '/runtime-console' ||
+      target.pathname.startsWith('/runtime-console/');
+    response
+      .writeHead(303, {
+        location: admin
+          ? platformAdminLoginPath(next)
+          : '/login?' + new URLSearchParams({ next }),
+      })
+      .end();
     return;
   }
   request.url = target.pathname + target.search;
@@ -615,7 +623,10 @@ export class AllRiceHttpServer extends Server {
         const { host, origin } = args[0].headers;
         const expectedOrigin = productionPortalOrigin(host);
         const device = this.bridgeGateway && args[0].url === bridgeSocketPath;
-        if (!expectedOrigin || (device ? origin !== undefined : origin !== expectedOrigin)) {
+        if (
+          !expectedOrigin ||
+          (device ? origin !== undefined : origin !== expectedOrigin)
+        ) {
           rejectHttpOnlyUpgrade(...args);
           return true;
         }
@@ -644,7 +655,11 @@ export class AllRiceHttpServer extends Server {
       (event === 'request' || event === 'upgrade') &&
       this.previewGateway?.matches(args[0])
     ) {
-      if (event === 'request' && this.formalPortal && !productionAdmissionOpen()) {
+      if (
+        event === 'request' &&
+        this.formalPortal &&
+        !productionAdmissionOpen()
+      ) {
         args[1].writeHead(503, { 'cache-control': 'no-store' }).end();
         return true;
       }

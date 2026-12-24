@@ -98,7 +98,10 @@ const definitions: readonly PortalDefinition[] = [
 ] as const;
 
 export function portalAuthEnabled() {
-  return deploymentPortal() !== null || process.env.ALLRICE_PORTAL_AUTH_ENABLED === '1';
+  return (
+    deploymentPortal() !== null ||
+    process.env.ALLRICE_PORTAL_AUTH_ENABLED === '1'
+  );
 }
 
 /** A request's Host as the portal has always compared it: lowercase, without port
@@ -126,18 +129,20 @@ export const employeePortalAuthority = () => {
   const portal = deploymentPortal();
   return portal
     ? new URL(portal.employeeOrigin).host
-    : portalEntries().employee[0]?.authority ?? builtInEmployeeHosts[0]!;
+    : (portalEntries().employee[0]?.authority ?? builtInEmployeeHosts[0]!);
 };
 
 export const adminPortalAuthority = () => {
   const portal = deploymentPortal();
   return portal
     ? new URL(portal.adminOrigin).host
-    : portalEntries().admin[0]?.authority ?? builtInAdminHosts[0]!;
+    : (portalEntries().admin[0]?.authority ?? builtInAdminHosts[0]!);
 };
 
 export function isSinglePortalHost(host: string | null | undefined) {
-  return deploymentPortal()?.mode === 'single' && !!productionPortalOrigin(host);
+  return (
+    deploymentPortal()?.mode === 'single' && !!productionPortalOrigin(host)
+  );
 }
 
 export function isAdminConsolePath(path: string) {
@@ -145,9 +150,12 @@ export function isAdminConsolePath(path: string) {
 }
 
 export function isPlatformAdminPortalPath(path: string) {
-  return isAdminConsolePath(path) ||
+  return (
+    isAdminConsolePath(path) ||
     (/^\/api\/v1\/admin(\/|$)/.test(path) &&
-      path !== '/api/v1/admin/local-mcp' && path !== '/api/v1/admin/local-browser');
+      path !== '/api/v1/admin/local-mcp' &&
+      path !== '/api/v1/admin/local-browser')
+  );
 }
 
 // These take a normalized host; the exported checks below normalize once.
@@ -162,7 +170,11 @@ const isUnifiedHost = (host: string) =>
  * in ALLRICE_EMPLOYEE_PORTAL_HOSTS (its own domain; comma separated). */
 export function isEmployeePortalHost(host: string | null | undefined) {
   const portal = deploymentPortal();
-  if (portal) return portal.mode === 'split' && productionPortalOrigin(host) === portal.employeeOrigin;
+  if (portal)
+    return (
+      portal.mode === 'split' &&
+      productionPortalOrigin(host) === portal.employeeOrigin
+    );
   return isEmployeeHost(normalizeHost(host));
 }
 
@@ -172,11 +184,16 @@ export function isUnifiedPortalHost(host: string | null | undefined) {
   return isUnifiedHost(normalizeHost(host));
 }
 
-export function resolvePortal(host: string | null | undefined, adminView = false) {
+export function resolvePortal(
+  host: string | null | undefined,
+  adminView = false,
+) {
   const portal = deploymentPortal();
   if (!portal) return portalForHost(normalizeHost(host));
-  if (productionPortalOrigin(host) !== portal.adminOrigin ||
-      (portal.mode === 'single' && !adminView))
+  if (
+    productionPortalOrigin(host) !== portal.adminOrigin ||
+    (portal.mode === 'single' && !adminView)
+  )
     return null;
   return {
     ...definitions[0]!,
@@ -271,7 +288,8 @@ export function legacyPortalNavigation(request: {
   method: string;
   headers: Headers;
 }) {
-  if (deploymentPortal() || !['GET', 'HEAD'].includes(request.method)) return null;
+  if (deploymentPortal() || !['GET', 'HEAD'].includes(request.method))
+    return null;
   const host = normalizeHost(request.headers.get('host')),
     portal = portalForHost(host);
   if (!portal || !portal.hosts.includes(host)) return null;

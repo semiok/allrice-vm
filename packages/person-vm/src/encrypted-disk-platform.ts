@@ -13,44 +13,101 @@ export interface EncryptedDiskPlatform {
   readonly allocationBandBytes: bigint;
   readonly maintenanceMountInDiskRoot?: boolean;
   images(signal: AbortSignal): Promise<MountedEncryptedImage[]>;
-  create(path: string, vmId: string, capacityGiB: number, key: Buffer, signal: AbortSignal): Promise<void>;
+  create(
+    path: string,
+    vmId: string,
+    capacityGiB: number,
+    key: Buffer,
+    signal: AbortSignal,
+  ): Promise<void>;
   verifyKey(path: string, key: Buffer, signal: AbortSignal): Promise<void>;
-  attach(path: string, mount: string, writable: boolean, key: Buffer, signal: AbortSignal): Promise<void>;
+  attach(
+    path: string,
+    mount: string,
+    writable: boolean,
+    key: Buffer,
+    signal: AbortSignal,
+  ): Promise<void>;
   detach(path: string, mount: string, signal: AbortSignal): Promise<void>;
-  detachResidue?(path: string, mount: string, signal: AbortSignal): Promise<void>;
+  detachResidue?(
+    path: string,
+    mount: string,
+    signal: AbortSignal,
+  ): Promise<void>;
 }
 
-export function apfsDiskPlatform(root: string, run: CommandRunner = runCommand): EncryptedDiskPlatform {
+export function apfsDiskPlatform(
+  root: string,
+  run: CommandRunner = runCommand,
+): EncryptedDiskPlatform {
   const env = hostEnvironment(root);
   const image = (args: string[], signal: AbortSignal, input?: Buffer) =>
     run({ executable: '/usr/bin/hdiutil', args, env, signal, input });
   const parse = async (plist: string, signal: AbortSignal) =>
-    JSON.parse(await run({
-      executable: '/usr/bin/plutil',
-      args: ['-convert', 'json', '-o', '-', '-'],
-      env, signal, input: Buffer.from(plist),
-    }));
+    JSON.parse(
+      await run({
+        executable: '/usr/bin/plutil',
+        args: ['-convert', 'json', '-o', '-', '-'],
+        env,
+        signal,
+        input: Buffer.from(plist),
+      }),
+    );
   return {
     suffix: '.sparseimage',
     // Single-file UDSP allocation increments.
     allocationBandBytes: 1024n * 1024n,
     async images(signal) {
-      const result = await parse(await image(['info', '-plist'], signal), signal);
+      const result = await parse(
+        await image(['info', '-plist'], signal),
+        signal,
+      );
       return result?.images;
     },
     async create(path, vmId, capacityGiB, key, signal) {
-      await image(['create', '-size', `${capacityGiB}g`, '-fs', 'APFS',
-        '-volname', `AllRice-${vmId}`, '-type', 'SPARSE',
-        '-encryption', 'AES-256', '-stdinpass', path], signal, key);
+      await image(
+        [
+          'create',
+          '-size',
+          `${capacityGiB}g`,
+          '-fs',
+          'APFS',
+          '-volname',
+          `AllRice-${vmId}`,
+          '-type',
+          'SPARSE',
+          '-encryption',
+          'AES-256',
+          '-stdinpass',
+          path,
+        ],
+        signal,
+        key,
+      );
     },
     async verifyKey(path, key, signal) {
-      const result = await parse(await image(['imageinfo', path, '-stdinpass', '-plist'], signal, key), signal);
+      const result = await parse(
+        await image(['imageinfo', path, '-stdinpass', '-plist'], signal, key),
+        signal,
+      );
       // imageinfo exits successfully on a plain image, ignoring the key.
-      if (result?.Properties?.Encrypted !== true) throw new PersonVmError('PROVIDER_FAILED');
+      if (result?.Properties?.Encrypted !== true)
+        throw new PersonVmError('PROVIDER_FAILED');
     },
     async attach(path, mount, writable, key, signal) {
-      await image(['attach', path, ...(writable ? [] : ['-readonly']),
-        '-stdinpass', '-nobrowse', '-mountpoint', mount], signal, key);
+      await image(
+        [
+          'attach',
+          path,
+          ...(writable ? [] : ['-readonly']),
+          '-stdinpass',
+          '-nobrowse',
+          '-mountpoint',
+          mount,
+        ],
+        signal,
+        key,
+      );
     },
     async detach(_path, mount, signal) {
       await image(['detach', mount], signal);
@@ -95,7 +152,10 @@ export function apfsDiskPlatform(root: string, run: CommandRunner = runCommand):
 
 /** The Worker has no mount privileges. The installed helper accepts only
  * account images and mount points under its root-owned installation policy. */
-export function luksXfsDiskPlatform(root: string, run: CommandRunner = runCommand): EncryptedDiskPlatform {
+export function luksXfsDiskPlatform(
+  root: string,
+  run: CommandRunner = runCommand,
+): EncryptedDiskPlatform {
   const call = (args: string[], signal: AbortSignal, key?: Buffer) =>
     run({
       executable: '/usr/bin/sudo',
@@ -122,7 +182,11 @@ export function luksXfsDiskPlatform(root: string, run: CommandRunner = runComman
       await call(['verify-key', path], signal, key);
     },
     async attach(path, mount, writable, key, signal) {
-      await call([writable ? 'mount' : 'mount-readonly', path, mount], signal, key);
+      await call(
+        [writable ? 'mount' : 'mount-readonly', path, mount],
+        signal,
+        key,
+      );
     },
     async detach(path, mount, signal) {
       await call(['unmount', path, mount], signal);

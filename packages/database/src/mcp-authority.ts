@@ -195,7 +195,8 @@ export async function checkMcpBindingAuthority(
     outputSchema: tool.outputSchema,
   };
   if (
-    !connection || !mcpDeploymentAllows(connection.endpoint) ||
+    !connection ||
+    !mcpDeploymentAllows(connection.endpoint) ||
     connection.revision !== tool.connectionRevision ||
     connection.member_revision !== (tool.memberRevision ?? 0) ||
     connection.credential_reference !== tool.credentialReference ||

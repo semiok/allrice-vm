@@ -15,8 +15,12 @@
     "paths": {
       "@allrice/browser-control": ["packages/browser-control/src/index.ts"],
       "@allrice/contracts": ["packages/contracts/src/index.ts"],
+      "@allrice/contracts/deployment": ["packages/contracts/src/deployment.ts"],
       "@allrice/contracts/mcp-services": [
         "packages/contracts/src/mcp-services.ts"
+      ],
+      "@allrice/contracts/portal-hosts": [
+        "packages/contracts/src/portal-hosts.ts"
       ],
       "@allrice/d-entry-principal/types": [
         "packages/d-entry-principal/src/types.ts"

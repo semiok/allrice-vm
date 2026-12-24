@@ -87,10 +87,10 @@ export {
 } from './postgres-short-read.ts';
 export {
   MicrosandboxPersonVm,
-  readRetainedLegacyPersonVmRootDisk,
   readRetainedMicrosandboxConfiguration,
   type PersonVmNativePort,
 } from './microsandbox.ts';
+export { readRetainedLegacyPersonVmRootDisk } from './retained-root-disk.ts';
 export { isMicrosandboxGuestIpv4 } from './microsandbox-bootstrap.ts';
 export {
   ApfsPersonVmDisk,
@@ -193,6 +193,9 @@ export * from './storage-provider.ts';
 export * from './linux-process-proof.ts';
 export {
   rebindRestoredDiskInventory,
+  observeRestoredRootDisk,
+  rebindRestoredRootDisk,
+  type RestoredRootDiskProof,
   readRestoredDiskJournal,
   recordRestoredDiskJournal,
 } from './restore-disk-inventory.ts';

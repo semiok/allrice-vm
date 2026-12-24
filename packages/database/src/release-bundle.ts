@@ -8,8 +8,25 @@ import {
   verify,
 } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  lstat,
+  open,
+  readdir,
+  readlink,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import { createRequire } from 'node:module';
 import {
   MAX_PERSON_VM_EMPLOYEE_PORT_SLOTS,
@@ -30,10 +47,20 @@ export const releaseDigest = (bytes: string | Buffer) =>
 const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const sha = z.string().regex(/^[a-f0-9]{40}$/);
 const host = z.enum(['darwin-arm64', 'linux-arm64']);
-const pathRule = z.string().min(1).max(1024).refine(
-  (path) => !path.includes('\\') && ![...path].some((character) => character < ' ') &&
-    path.split('/').every((part) => part && part !== '.' && part !== '..' && part !== '.git'),
-);
+const pathRule = z
+  .string()
+  .min(1)
+  .max(1024)
+  .refine(
+    (path) =>
+      !path.includes('\\') &&
+      ![...path].some((character) => character < ' ') &&
+      path
+        .split('/')
+        .every(
+          (part) => part && part !== '.' && part !== '..' && part !== '.git',
+        ),
+  );
 const filesPath = 'checksums/files.json';
 const nativeManifestPath = '.local/dsh-native-artifact.json';
 const releaseFiles = new Set(['release.json', 'release.sig', filesPath]);
@@ -45,13 +72,20 @@ const file = z.strictObject({
   checksum: digest,
   executable: z.boolean(),
 });
-const entries = z.array(z.discriminatedUnion('kind', [
-  file,
-  z.strictObject({ path: pathRule, kind: z.literal('directory') }),
-  z.strictObject({
-    path: pathRule, kind: z.literal('link'), target: z.string().min(1).max(1024),
-  }),
-])).min(1).max(200_000);
+const entries = z
+  .array(
+    z.discriminatedUnion('kind', [
+      file,
+      z.strictObject({ path: pathRule, kind: z.literal('directory') }),
+      z.strictObject({
+        path: pathRule,
+        kind: z.literal('link'),
+        target: z.string().min(1).max(1024),
+      }),
+    ]),
+  )
+  .min(1)
+  .max(200_000);
 
 export const ReleaseBundleManifestSchema = z.strictObject({
   version: z.literal(2),
@@ -68,16 +102,32 @@ export const ReleaseBundleManifestSchema = z.strictObject({
   migrationManifestDigest: digest,
   browserManifestDigest: digest,
   materialsScienceMediaDigest: digest.optional(),
-  journalContract: z.strictObject({ current: z.number().int().positive(), readsFrom: z.number().int().positive() }),
+  journalContract: z.strictObject({
+    current: z.number().int().positive(),
+    readsFrom: z.number().int().positive(),
+  }),
   filesManifestDigest: digest,
 });
 export type ReleaseBundleManifest = z.infer<typeof ReleaseBundleManifestSchema>;
 
 const portal = z.discriminatedUnion('mode', [
   z.strictObject({ mode: z.literal('single'), origin: z.string() }),
-  z.strictObject({ mode: z.literal('split'), employeeOrigin: z.string(), adminOrigin: z.string() }),
+  z.strictObject({
+    mode: z.literal('split'),
+    employeeOrigin: z.string(),
+    adminOrigin: z.string(),
+  }),
 ]);
-const capability = z.enum(['materialsScience', 'sidebarBrowser', 'feishu', 'composio', 'github', 'linear', 'cloudRunner', 'cloudMcp']);
+const capability = z.enum([
+  'materialsScience',
+  'sidebarBrowser',
+  'feishu',
+  'composio',
+  'github',
+  'linear',
+  'cloudRunner',
+  'cloudMcp',
+]);
 export const InstallationConfigurationSchema = z.strictObject({
   version: z.literal(2),
   installationId: z.uuid(),
@@ -86,7 +136,11 @@ export const InstallationConfigurationSchema = z.strictObject({
   portal,
   hostVmBudgetMiB: z.number().int().positive(),
   capabilities: z.array(capability).max(capability.options.length),
-  administratorEmails: z.array(z.email()).min(1).max(50),
+  administratorEmails: z
+    .array(z.string().trim().toLowerCase().pipe(z.email()))
+    .min(1)
+    .max(50)
+    .transform((emails) => [...new Set(emails)]),
 });
 const installationSeal = InstallationConfigurationSchema.extend({
   environment: z.literal('prod'),
@@ -94,7 +148,9 @@ const installationSeal = InstallationConfigurationSchema.extend({
   hostConfigurationDigest: digest,
   materialsScienceMediaDigest: digest.optional(),
 });
-export type InstallationConfiguration = z.infer<typeof InstallationConfigurationSchema>;
+export type InstallationConfiguration = z.infer<
+  typeof InstallationConfigurationSchema
+>;
 
 function invalid(code: string): never {
   throw Error('RELEASE_BUNDLE_' + code);
@@ -111,7 +167,10 @@ function checkedLinkTarget(root: string, entry: string, target: string) {
 }
 
 async function boundedRead(path: string, limit: number) {
-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const handle = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > limit || (await realpath(path)) !== path)
@@ -125,11 +184,13 @@ async function boundedRead(path: string, limit: number) {
 }
 
 async function fingerprint(path: string, signal?: AbortSignal) {
-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const handle = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
   try {
     const before = await handle.stat({ bigint: true });
-    if (!before.isFile() || (await realpath(path)) !== path)
-      invalid('FILE');
+    if (!before.isFile() || (await realpath(path)) !== path) invalid('FILE');
     const hash = createHash('sha256');
     const buffer = Buffer.alloc(256 * 1024);
     let bytes = 0;
@@ -141,11 +202,19 @@ async function fingerprint(path: string, signal?: AbortSignal) {
       hash.update(buffer.subarray(0, bytesRead));
     }
     const after = await lstat(path, { bigint: true });
-    if (BigInt(bytes) !== before.size || after.dev !== before.dev ||
-        after.ino !== before.ino || after.mtimeNs !== before.mtimeNs ||
-        after.ctimeNs !== before.ctimeNs)
+    if (
+      BigInt(bytes) !== before.size ||
+      after.dev !== before.dev ||
+      after.ino !== before.ino ||
+      after.mtimeNs !== before.mtimeNs ||
+      after.ctimeNs !== before.ctimeNs
+    )
       invalid('CHANGED');
-    return { bytes, checksum: 'sha256:' + hash.digest('hex'), executable: (before.mode & 0o111n) !== 0n };
+    return {
+      bytes,
+      checksum: 'sha256:' + hash.digest('hex'),
+      executable: (before.mode & 0o111n) !== 0n,
+    };
   } finally {
     await handle.close();
   }
@@ -153,11 +222,15 @@ async function fingerprint(path: string, signal?: AbortSignal) {
 
 type Entries = z.infer<typeof entries>;
 
-async function inventory(root: string, exclude: ReadonlySet<string>, signal?: AbortSignal): Promise<Entries> {
+async function inventory(
+  root: string,
+  exclude: ReadonlySet<string>,
+  signal?: AbortSignal,
+): Promise<Entries> {
   const result: Entries = [];
   async function walk(directory: string) {
-    for (const item of (await readdir(directory, { withFileTypes: true })).sort((a, b) =>
-      a.name < b.name ? -1 : a.name === b.name ? 0 : 1,
+    for (const item of (await readdir(directory, { withFileTypes: true })).sort(
+      (a, b) => (a.name < b.name ? -1 : a.name === b.name ? 0 : 1),
     )) {
       signal?.throwIfAborted();
       const full = join(directory, item.name);
@@ -173,7 +246,11 @@ async function inventory(root: string, exclude: ReadonlySet<string>, signal?: Ab
         if (!isWithin(root, await realpath(full))) invalid('LINK');
         result.push({ path, kind: 'link', target });
       } else if (item.isFile()) {
-        result.push({ path, kind: 'file', ...await fingerprint(full, signal) });
+        result.push({
+          path,
+          kind: 'file',
+          ...(await fingerprint(full, signal)),
+        });
       } else {
         invalid('FILE_TYPE');
       }
@@ -185,22 +262,37 @@ async function inventory(root: string, exclude: ReadonlySet<string>, signal?: Ab
 
 function groups(measured: Entries) {
   const groups = {
-    runtimeGraphDigest: (path: string) => /^(?:apps|packages|node_modules)\//.test(path),
+    runtimeGraphDigest: (path: string) =>
+      /^(?:apps|packages|node_modules)\//.test(path),
     nativeArtifactDigest: (path: string) => path.startsWith('native/'),
     guestManifestDigest: (path: string) => path.startsWith('guest/'),
-    migrationManifestDigest: (path: string) => path.startsWith('packages/database/migrations/'),
+    migrationManifestDigest: (path: string) =>
+      path.startsWith('packages/database/migrations/'),
     browserManifestDigest: (path: string) => path.startsWith('browsers/'),
   };
-  return Object.fromEntries(Object.entries(groups).map(([key, include]) => [
-    key, releaseDigest(JSON.stringify(measured.filter(({ path }) => include(path)))),
-  ]));
+  return Object.fromEntries(
+    Object.entries(groups).map(([key, include]) => [
+      key,
+      releaseDigest(
+        JSON.stringify(measured.filter(({ path }) => include(path))),
+      ),
+    ]),
+  );
 }
 
-async function assertContents(root: string, measured: Entries, manifest: ReleaseBundleManifest) {
+async function assertContents(
+  root: string,
+  measured: Entries,
+  manifest: ReleaseBundleManifest,
+) {
   const byPath = new Map(measured.map((entry) => [entry.path, entry]));
   const required = (path: string, executable = false) => {
     const item = byPath.get(path);
-    if (item?.kind !== 'file' || !item.bytes || (executable && !item.executable))
+    if (
+      item?.kind !== 'file' ||
+      !item.bytes ||
+      (executable && !item.executable)
+    )
       invalid('REQUIRED_FILE: ' + path);
   };
   for (const path of [
@@ -219,27 +311,61 @@ async function assertContents(root: string, measured: Entries, manifest: Release
     'guest/oci/index.json',
     'guest/volumes/empty-work.ext4',
     'skills/catalog.json',
-  ]) required(path);
-  if (manifest.dshNativeArtifactId !== await dshNativeId(root, manifest.sourceSha, manifest.sourceTree))
+  ])
+    required(path);
+  if (
+    manifest.dshNativeArtifactId !==
+    (await dshNativeId(root, manifest.sourceSha, manifest.sourceTree))
+  )
     invalid('DSH_NATIVE_IDENTITY');
-  for (const path of ['native/node/bin/node', 'native/bin/msb', 'native/bin/agentd'])
+  for (const path of [
+    'native/node/bin/node',
+    'native/bin/msb',
+    'native/bin/agentd',
+  ])
     required(path, true);
-  required(manifest.target === 'linux-arm64'
-    ? 'native/lib/libkrunfw.so' : 'native/lib/libkrunfw.5.dylib');
-  if (!measured.some(({ kind, path }) =>
-    kind === 'file' && /^guest\/volumes\/\.mount-probe\/[a-f0-9]{64}\/volume\.ext4$/.test(path)))
+  required(
+    manifest.target === 'linux-arm64'
+      ? 'native/lib/libkrunfw.so'
+      : 'native/lib/libkrunfw.5.dylib',
+  );
+  if (
+    !measured.some(
+      ({ kind, path }) =>
+        kind === 'file' &&
+        /^guest\/volumes\/\.mount-probe\/[a-f0-9]{64}\/volume\.ext4$/.test(
+          path,
+        ),
+    )
+  )
     invalid('GUEST_MOUNT_PROBE_MISSING');
-  if (!measured.some(({ kind, path }) =>
-    kind === 'file' && /^guest\/runtime\/[a-f0-9]{64}\/runtime\.ext4$/.test(path)))
+  if (
+    !measured.some(
+      ({ kind, path }) =>
+        kind === 'file' &&
+        /^guest\/runtime\/[a-f0-9]{64}\/runtime\.ext4$/.test(path),
+    )
+  )
     invalid('GUEST_RUNTIME_MISSING');
-  if (!measured.some(({ kind, path }) =>
-    kind === 'file' && /^guest\/cache\/[a-f0-9]{64}\/manifest\.json$/.test(path)))
+  if (
+    !measured.some(
+      ({ kind, path }) =>
+        kind === 'file' &&
+        /^guest\/cache\/[a-f0-9]{64}\/manifest\.json$/.test(path),
+    )
+  )
     invalid('GUEST_CACHE_MISSING');
-  const migrations = measured.filter(({ path, kind }) =>
-    kind === 'file' && /^packages\/database\/migrations\/[^/]+\.sql$/.test(path),
+  const migrations = measured.filter(
+    ({ path, kind }) =>
+      kind === 'file' &&
+      /^packages\/database\/migrations\/[^/]+\.sql$/.test(path),
   );
   if (!migrations.length) invalid('MIGRATIONS_MISSING');
-  if ((await boundedRead(join(root, 'apps/web/.next/BUILD_ID'), 1024)).toString().trim() !== manifest.webBuildId)
+  if (
+    (await boundedRead(join(root, 'apps/web/.next/BUILD_ID'), 1024))
+      .toString()
+      .trim() !== manifest.webBuildId
+  )
     invalid('WEB_BUILD_ID');
 
   // Use the browser identities from the bundled Worker dependency, not the
@@ -247,51 +373,117 @@ async function assertContents(root: string, measured: Entries, manifest: Release
   const workerRequire = createRequire(join(root, 'apps/worker/package.json'));
   const playwright = workerRequire.resolve('playwright-core/package.json');
   if (!isWithin(root, await realpath(playwright))) invalid('PLAYWRIGHT');
-  const catalog = z.object({
-    browsers: z.array(z.object({ name: z.string(), revision: z.string().regex(/^\d+$/) })),
-  }).parse(JSON.parse(await boundedRead(join(await realpath(dirname(playwright)), 'browsers.json'), 64 * 1024).then((bytes) => bytes.toString())));
+  const catalog = z
+    .object({
+      browsers: z.array(
+        z.object({ name: z.string(), revision: z.string().regex(/^\d+$/) }),
+      ),
+    })
+    .parse(
+      JSON.parse(
+        await boundedRead(
+          join(await realpath(dirname(playwright)), 'browsers.json'),
+          64 * 1024,
+        ).then((bytes) => bytes.toString()),
+      ),
+    );
   for (const [name, binary] of [
-    ['chromium', manifest.target === 'linux-arm64' ? 'chrome' : 'Google Chrome for Testing'],
+    [
+      'chromium',
+      manifest.target === 'linux-arm64'
+        ? 'chrome'
+        : 'Google Chrome for Testing',
+    ],
     ['chromium-headless-shell', 'chrome-headless-shell'],
   ] as const) {
-    const revision = catalog.browsers.find((browser) => browser.name === name)?.revision;
-    if (!revision || !measured.some(({ path, kind, ...entry }) =>
-      kind === 'file' && 'executable' in entry && entry.executable &&
-      path.startsWith('browsers/' + name.replaceAll('-', '_') + '-' + revision + '/') &&
-      basename(path) === binary,
-    )) invalid('BROWSER_REVISION: ' + name);
+    const revision = catalog.browsers.find(
+      (browser) => browser.name === name,
+    )?.revision;
+    if (
+      !revision ||
+      !measured.some(
+        ({ path, kind, ...entry }) =>
+          kind === 'file' &&
+          'executable' in entry &&
+          entry.executable &&
+          path.startsWith(
+            'browsers/' + name.replaceAll('-', '_') + '-' + revision + '/',
+          ) &&
+          basename(path) === binary,
+      )
+    )
+      invalid('BROWSER_REVISION: ' + name);
   }
 }
 
-async function dshNativeId(root: string, sourceSha: string, sourceTree: string) {
-  const artifact = z.object({
-    artifactId: digest,
-    content: z.record(z.string(), z.unknown()),
-    source: z.object({ sha, tree: sha }),
-  }).parse(JSON.parse((await boundedRead(join(root, nativeManifestPath), 4 * 1024 ** 2)).toString()));
-  if (artifact.source.sha !== sourceSha || artifact.source.tree !== sourceTree ||
-      releaseDigest(JSON.stringify(artifact.content)) !== artifact.artifactId)
+async function dshNativeId(
+  root: string,
+  sourceSha: string,
+  sourceTree: string,
+) {
+  const artifact = z
+    .object({
+      artifactId: digest,
+      content: z.record(z.string(), z.unknown()),
+      source: z.object({ sha, tree: sha }),
+    })
+    .parse(
+      JSON.parse(
+        (
+          await boundedRead(join(root, nativeManifestPath), 4 * 1024 ** 2)
+        ).toString(),
+      ),
+    );
+  if (
+    artifact.source.sha !== sourceSha ||
+    artifact.source.tree !== sourceTree ||
+    releaseDigest(JSON.stringify(artifact.content)) !== artifact.artifactId
+  )
     invalid('DSH_NATIVE_IDENTITY');
   return artifact.artifactId;
 }
 
-async function signedBytes(path: string, signature: string, publicKeyFile: string, limit: number) {
-  const key = createPublicKey(await boundedRead(await realpath(publicKeyFile), 16 * 1024));
-  const [bytes, sig] = await Promise.all([boundedRead(path, limit), boundedRead(signature, 64)]);
-  if (key.asymmetricKeyType !== 'ed25519' || sig.length !== 64 || !verify(null, bytes, key, sig))
+async function signedBytes(
+  path: string,
+  signature: string,
+  publicKeyFile: string,
+  limit: number,
+) {
+  const key = createPublicKey(
+    await boundedRead(await realpath(publicKeyFile), 16 * 1024),
+  );
+  const [bytes, sig] = await Promise.all([
+    boundedRead(path, limit),
+    boundedRead(signature, 64),
+  ]);
+  if (
+    key.asymmetricKeyType !== 'ed25519' ||
+    sig.length !== 64 ||
+    !verify(null, bytes, key, sig)
+  )
     invalid('SIGNATURE');
   return bytes;
 }
 
-async function signBytes(body: unknown, output: string, signature: string, privateKeyFile: string, replace = false) {
+async function signBytes(
+  body: unknown,
+  output: string,
+  signature: string,
+  privateKeyFile: string,
+  replace = false,
+) {
   const path = await realpath(privateKeyFile);
   const info = await lstat(path);
-  if ((info.mode & 0o077) || info.uid !== process.getuid?.()) invalid('SIGNING_KEY_MODE');
+  if (info.mode & 0o077 || info.uid !== process.getuid?.())
+    invalid('SIGNING_KEY_MODE');
   const key = createPrivateKey(await boundedRead(path, 16 * 1024));
   if (key.asymmetricKeyType !== 'ed25519') invalid('SIGNING_KEY');
   const bytes = Buffer.from(JSON.stringify(body) + '\n');
   const signatureBytes = sign(null, bytes, key);
-  for (const [path, content] of [[output, bytes], [signature, signatureBytes]] as const) {
+  for (const [path, content] of [
+    [output, bytes],
+    [signature, signatureBytes],
+  ] as const) {
     if (!replace) {
       await writeFile(path, content, { flag: 'wx' });
       continue;
@@ -328,16 +520,27 @@ export async function sealReleaseBundle(input: {
     sourceSha: input.sourceSha,
     sourceTree: input.sourceTree,
     target: currentHost(),
-    webBuildId: (await boundedRead(join(root, 'apps/web/.next/BUILD_ID'), 1024)).toString().trim(),
+    webBuildId: (await boundedRead(join(root, 'apps/web/.next/BUILD_ID'), 1024))
+      .toString()
+      .trim(),
     filesManifestDigest: releaseDigest(encoded),
     journalContract: NATIVE_JOURNAL_CONTRACT,
-    dshNativeArtifactId: await dshNativeId(root, input.sourceSha, input.sourceTree),
+    dshNativeArtifactId: await dshNativeId(
+      root,
+      input.sourceSha,
+      input.sourceTree,
+    ),
     materialsScienceMediaDigest: input.materialsScienceMediaDigest,
     ...groups(measured),
   });
   await assertContents(root, measured, manifest);
   await writeFile(join(root, filesPath), encoded, { flag: 'wx' });
-  const manifestDigest = await signBytes(manifest, join(root, 'release.json'), join(root, 'release.sig'), input.privateKeyFile);
+  const manifestDigest = await signBytes(
+    manifest,
+    join(root, 'release.json'),
+    join(root, 'release.sig'),
+    input.privateKeyFile,
+  );
   return { manifest, manifestDigest };
 }
 
@@ -347,42 +550,72 @@ export async function verifyReleaseBundle(input: {
   signal?: AbortSignal;
 }) {
   const root = await realpath(input.root);
-  const bytes = await signedBytes(join(root, 'release.json'), join(root, 'release.sig'), input.publicKeyFile, 64 * 1024);
-  const manifest = ReleaseBundleManifestSchema.parse(JSON.parse(bytes.toString()));
+  const bytes = await signedBytes(
+    join(root, 'release.json'),
+    join(root, 'release.sig'),
+    input.publicKeyFile,
+    64 * 1024,
+  );
+  const manifest = ReleaseBundleManifestSchema.parse(
+    JSON.parse(bytes.toString()),
+  );
   if (manifest.target !== currentHost()) invalid('TARGET');
   const encoded = await boundedRead(join(root, filesPath), 64 * 1024 ** 2);
-  if (manifest.filesManifestDigest !== releaseDigest(encoded)) invalid('MANIFEST_DIGEST');
+  if (manifest.filesManifestDigest !== releaseDigest(encoded))
+    invalid('MANIFEST_DIGEST');
   const declared = entries.parse(JSON.parse(encoded.toString()));
   const measured = await inventory(root, releaseFiles, input.signal);
-  if (JSON.stringify(declared) !== JSON.stringify(measured)) invalid('INVENTORY');
+  if (JSON.stringify(declared) !== JSON.stringify(measured))
+    invalid('INVENTORY');
   for (const [key, value] of Object.entries(groups(measured)))
-    if (manifest[key as keyof typeof manifest] !== value) invalid('GROUP_DIGEST');
+    if (manifest[key as keyof typeof manifest] !== value)
+      invalid('GROUP_DIGEST');
   await assertContents(root, measured, manifest);
   return {
     root,
     manifest,
     manifestDigest: releaseDigest(bytes),
-    files: new Map(measured.flatMap((entry) => entry.kind === 'file' ? [[entry.path, entry] as const] : [])),
+    files: new Map(
+      measured.flatMap((entry) =>
+        entry.kind === 'file' ? [[entry.path, entry] as const] : [],
+      ),
+    ),
   };
 }
 
 type VerifiedRelease = Awaited<ReturnType<typeof verifyReleaseBundle>>;
 
 function retainedGuestDirectory(bundle: VerifiedRelease) {
-  return join(dirname(dirname(bundle.root)), 'guest-artifacts', bundle.manifest.guestManifestDigest.slice(7));
+  return join(
+    dirname(dirname(bundle.root)),
+    'guest-artifacts',
+    bundle.manifest.guestManifestDigest.slice(7),
+  );
 }
 
-async function verifyRetainedGuest(bundle: VerifiedRelease, signal?: AbortSignal) {
+async function verifyRetainedGuest(
+  bundle: VerifiedRelease,
+  signal?: AbortSignal,
+) {
   const directory = retainedGuestDirectory(bundle);
-  if (await realpath(directory) !== directory) invalid('GUEST_LOCATION');
+  if ((await realpath(directory)) !== directory) invalid('GUEST_LOCATION');
   const retained = await inventory(directory, new Set(), signal);
-  const placed = retained.map((entry) => ({ ...entry, path: 'guest/' + entry.path }));
-  if (releaseDigest(JSON.stringify(placed)) !== bundle.manifest.guestManifestDigest)
+  const placed = retained.map((entry) => ({
+    ...entry,
+    path: 'guest/' + entry.path,
+  }));
+  if (
+    releaseDigest(JSON.stringify(placed)) !==
+    bundle.manifest.guestManifestDigest
+  )
     invalid('GUEST_DIGEST');
 }
 
 async function hostConfiguration(directory: string) {
-  const bytes = await boundedRead(join(directory, 'person-vm-host.json'), 1024 * 1024);
+  const bytes = await boundedRead(
+    join(directory, 'person-vm-host.json'),
+    1024 * 1024,
+  );
   return {
     bytes,
     raw: z.record(z.string(), z.unknown()).parse(JSON.parse(bytes.toString())),
@@ -394,52 +627,86 @@ function assertHostConfiguration(
   raw: Record<string, unknown>,
   bundle: VerifiedRelease,
 ) {
-  const hostConfig = z.object({
-    disk: z.object({ platform: z.enum(['macos', 'linux-luks-xfs']).optional() }),
-    lifecycle: z.object({ hostVmBudgetMiB: z.number().int().positive() }),
-    web: z.object({ publicOrigin: z.string() }),
-    native: z.object({
-      binary: z.string(),
-      libkrunfw: z.string(),
-      agentd: z.string(),
-      artifactChecksums: z.object({ binary: digest, libkrunfw: digest, agentd: digest }),
-      publicImageCache: z.object({ directory: z.string(), manifestSha256: z.string().regex(/^[a-f0-9]{64}$/) }),
-      accountLaunch: z.object({
-        artifactRoot: z.string(),
-        industryArtifactRoot: z.string().optional(),
-        probeSha256: z.string().regex(/^[a-f0-9]{64}$/),
-        workTemplate: z.object({ path: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/) }),
+  const hostConfig = z
+    .object({
+      disk: z.object({
+        platform: z.enum(['macos', 'linux-luks-xfs']).optional(),
       }),
-    }),
-  }).parse(raw);
-  const employeeOrigin = installation.portal.mode === 'single'
-    ? installation.portal.origin : installation.portal.employeeOrigin;
-  if (hostConfig.lifecycle.hostVmBudgetMiB !== installation.hostVmBudgetMiB ||
-      hostConfig.web.publicOrigin !== employeeOrigin ||
-      (hostConfig.disk.platform ?? 'macos') !== (installation.hostPlatform === 'linux-arm64' ? 'linux-luks-xfs' : 'macos'))
+      lifecycle: z.object({ hostVmBudgetMiB: z.number().int().positive() }),
+      web: z.object({ publicOrigin: z.string() }),
+      native: z.object({
+        binary: z.string(),
+        libkrunfw: z.string(),
+        agentd: z.string(),
+        artifactChecksums: z.object({
+          binary: digest,
+          libkrunfw: digest,
+          agentd: digest,
+        }),
+        publicImageCache: z.object({
+          directory: z.string(),
+          manifestSha256: z.string().regex(/^[a-f0-9]{64}$/),
+        }),
+        accountLaunch: z.object({
+          artifactRoot: z.string(),
+          industryArtifactRoot: z.string().optional(),
+          probeSha256: z.string().regex(/^[a-f0-9]{64}$/),
+          workTemplate: z.object({
+            path: z.string(),
+            sha256: z.string().regex(/^[a-f0-9]{64}$/),
+          }),
+        }),
+      }),
+    })
+    .parse(raw);
+  const employeeOrigin =
+    installation.portal.mode === 'single'
+      ? installation.portal.origin
+      : installation.portal.employeeOrigin;
+  if (
+    hostConfig.lifecycle.hostVmBudgetMiB !== installation.hostVmBudgetMiB ||
+    hostConfig.web.publicOrigin !== employeeOrigin ||
+    (hostConfig.disk.platform ?? 'macos') !==
+      (installation.hostPlatform === 'linux-arm64' ? 'linux-luks-xfs' : 'macos')
+  )
     invalid('HOST_CONFIGURATION');
   for (const [key, path] of [
     ['binary', 'native/bin/msb'],
-    ['libkrunfw', installation.hostPlatform === 'linux-arm64' ? 'native/lib/libkrunfw.so' : 'native/lib/libkrunfw.5.dylib'],
+    [
+      'libkrunfw',
+      installation.hostPlatform === 'linux-arm64'
+        ? 'native/lib/libkrunfw.so'
+        : 'native/lib/libkrunfw.5.dylib',
+    ],
     ['agentd', 'native/bin/agentd'],
   ] as const) {
-    if (hostConfig.native[key] !== join(bundle.root, path) ||
-        hostConfig.native.artifactChecksums[key] !== bundle.files.get(path)?.checksum)
+    if (
+      hostConfig.native[key] !== join(bundle.root, path) ||
+      hostConfig.native.artifactChecksums[key] !==
+        bundle.files.get(path)?.checksum
+    )
       invalid('NATIVE_CONFIGURATION');
   }
   const { publicImageCache, accountLaunch } = hostConfig.native;
-  const probe = 'guest/volumes/.mount-probe/' + accountLaunch.probeSha256 + '/volume.ext4';
+  const probe =
+    'guest/volumes/.mount-probe/' + accountLaunch.probeSha256 + '/volume.ext4';
   const work = 'guest/volumes/empty-work.ext4';
   const imageCache = 'guest/cache/' + publicImageCache.manifestSha256;
   const retainedGuest = retainedGuestDirectory(bundle);
-  if (accountLaunch.artifactRoot !== join(retainedGuest, 'volumes') ||
-      accountLaunch.workTemplate.path !== join(retainedGuest, 'volumes/empty-work.ext4') ||
-      bundle.files.get(work)?.checksum !== 'sha256:' + accountLaunch.workTemplate.sha256 ||
-      bundle.files.get(probe)?.checksum !== 'sha256:' + accountLaunch.probeSha256 ||
-      publicImageCache.directory !== join(retainedGuest, 'cache', publicImageCache.manifestSha256) ||
-      bundle.files.get(imageCache + '/manifest.json')?.checksum !== 'sha256:' + publicImageCache.manifestSha256)
+  if (
+    accountLaunch.artifactRoot !== join(retainedGuest, 'volumes') ||
+    accountLaunch.workTemplate.path !==
+      join(retainedGuest, 'volumes/empty-work.ext4') ||
+    bundle.files.get(work)?.checksum !==
+      'sha256:' + accountLaunch.workTemplate.sha256 ||
+    bundle.files.get(probe)?.checksum !==
+      'sha256:' + accountLaunch.probeSha256 ||
+    publicImageCache.directory !==
+      join(retainedGuest, 'cache', publicImageCache.manifestSha256) ||
+    bundle.files.get(imageCache + '/manifest.json')?.checksum !==
+      'sha256:' + publicImageCache.manifestSha256
+  )
     invalid('GUEST_CONFIGURATION');
-
 }
 
 export async function sealReleaseInstallation(input: {
@@ -456,14 +723,23 @@ export async function sealReleaseInstallation(input: {
     releaseManifestDigest: input.bundle.manifestDigest,
     hostConfigurationDigest: releaseDigest(bytes),
     ...(input.configuration.capabilities.includes('materialsScience') && {
-      materialsScienceMediaDigest: input.bundle.manifest.materialsScienceMediaDigest,
+      materialsScienceMediaDigest:
+        input.bundle.manifest.materialsScienceMediaDigest,
     }),
   });
-  if (installation.hostPlatform !== input.bundle.manifest.target ||
-      (installation.capabilities.includes('materialsScience') && !installation.materialsScienceMediaDigest))
+  if (
+    installation.hostPlatform !== input.bundle.manifest.target ||
+    (installation.capabilities.includes('materialsScience') &&
+      !installation.materialsScienceMediaDigest)
+  )
     invalid('INSTALLATION_TARGET');
   assertHostConfiguration(installation, raw, input.bundle);
-  return signBytes(installation, join(directory, 'installation.json'), join(directory, 'installation.sig'), input.privateKeyFile);
+  return signBytes(
+    installation,
+    join(directory, 'installation.json'),
+    join(directory, 'installation.sig'),
+    input.privateKeyFile,
+  );
 }
 
 export async function readInstalledRelease(
@@ -476,36 +752,74 @@ export async function readInstalledRelease(
   const instance = env.ALLRICE_INSTALLATION_DIRECTORY;
   if (!key || !instanceKey || !instance) invalid('TRUST_ROOTS');
   const directory = await realpath(instance);
-  const installation = installationSeal.parse(JSON.parse((await signedBytes(
-    join(directory, 'installation.json'), join(directory, 'installation.sig'), instanceKey, 64 * 1024,
-  )).toString()));
-  const bundle = await verifyReleaseBundle({ root, publicKeyFile: key, signal });
-  const configuredCapabilities = (env.ALLRICE_INSTALLATION_CAPABILITIES ?? '').split(',').filter(Boolean).sort();
-  if (installation.releaseManifestDigest !== bundle.manifestDigest ||
-      installation.hostPlatform !== bundle.manifest.target ||
-      installation.profile !== deploymentProfile(env) ||
-      env.ALLRICE_MANAGED_BROWSER_DISABLE_CHROMIUM_SANDBOX === '1' ||
-      JSON.stringify(installation.portal) !== JSON.stringify(productionPortalConfiguration(env)) ||
-      JSON.stringify([...installation.capabilities].sort()) !== JSON.stringify(configuredCapabilities) ||
-      JSON.stringify([...platformAdminEmails(env)].sort()) !== JSON.stringify([...installation.administratorEmails].sort()) ||
-      (installation.capabilities.includes('sidebarBrowser') && env.PLAYWRIGHT_BROWSERS_PATH !== join(bundle.root, 'browsers')) ||
-      (installation.capabilities.includes('materialsScience') &&
-        (!installation.materialsScienceMediaDigest ||
-          installation.materialsScienceMediaDigest !== bundle.manifest.materialsScienceMediaDigest)))
+  const installation = installationSeal.parse(
+    JSON.parse(
+      (
+        await signedBytes(
+          join(directory, 'installation.json'),
+          join(directory, 'installation.sig'),
+          instanceKey,
+          64 * 1024,
+        )
+      ).toString(),
+    ),
+  );
+  const bundle = await verifyReleaseBundle({
+    root,
+    publicKeyFile: key,
+    signal,
+  });
+  const configuredCapabilities = (env.ALLRICE_INSTALLATION_CAPABILITIES ?? '')
+    .split(',')
+    .filter(Boolean)
+    .sort();
+  if (
+    installation.releaseManifestDigest !== bundle.manifestDigest ||
+    installation.hostPlatform !== bundle.manifest.target ||
+    installation.profile !== deploymentProfile(env) ||
+    env.ALLRICE_MANAGED_BROWSER_DISABLE_CHROMIUM_SANDBOX === '1' ||
+    JSON.stringify(installation.portal) !==
+      JSON.stringify(productionPortalConfiguration(env)) ||
+    JSON.stringify([...installation.capabilities].sort()) !==
+      JSON.stringify(configuredCapabilities) ||
+    JSON.stringify([...platformAdminEmails(env)].sort()) !==
+      JSON.stringify([...installation.administratorEmails].sort()) ||
+    (installation.capabilities.includes('sidebarBrowser') &&
+      env.PLAYWRIGHT_BROWSERS_PATH !== join(bundle.root, 'browsers')) ||
+    (installation.capabilities.includes('materialsScience') &&
+      (!installation.materialsScienceMediaDigest ||
+        installation.materialsScienceMediaDigest !==
+          bundle.manifest.materialsScienceMediaDigest))
+  )
     invalid('INSTALLATION_CONFIGURATION');
   const { bytes, raw } = await hostConfiguration(directory);
-  if (installation.hostConfigurationDigest !== releaseDigest(bytes)) invalid('HOST_DIGEST');
+  if (installation.hostConfigurationDigest !== releaseDigest(bytes))
+    invalid('HOST_DIGEST');
   assertHostConfiguration(installation, raw, bundle);
   await verifyRetainedGuest(bundle, signal);
   if (installation.materialsScienceMediaDigest) {
     const mediaRoot = env.ALLRICE_MATERIALS_MEDIA_ROOT;
-    if (!mediaRoot || basename(mediaRoot) !== installation.materialsScienceMediaDigest.slice(7) ||
-        (raw.native as { accountLaunch?: { industryArtifactRoot?: string } })?.accountLaunch?.industryArtifactRoot !== mediaRoot)
+    if (
+      !mediaRoot ||
+      basename(mediaRoot) !==
+        installation.materialsScienceMediaDigest.slice(7) ||
+      (raw.native as { accountLaunch?: { industryArtifactRoot?: string } })
+        ?.accountLaunch?.industryArtifactRoot !== mediaRoot
+    )
       invalid('MATERIALS_LOCATION');
-    await readMaterialsScienceSeal(mediaRoot, key, installation.materialsScienceMediaDigest);
+    await readMaterialsScienceSeal(
+      mediaRoot,
+      key,
+      installation.materialsScienceMediaDigest,
+    );
   }
   const { employeePortSlots: rawSlots, ...configuration } = raw;
-  const employeePortSlots = z.number().int().min(1).max(MAX_PERSON_VM_EMPLOYEE_PORT_SLOTS).parse(rawSlots);
+  const employeePortSlots = z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_PERSON_VM_EMPLOYEE_PORT_SLOTS)
+    .parse(rawSlots);
   return {
     ...bundle,
     installation,
@@ -524,18 +838,28 @@ const materialManifest = z.strictObject({
 
 async function measureMaterials(root: string, signal?: AbortSignal) {
   const measured = await inventory(root, mediaPaths, signal);
-  const expected = new Map(materialsSciencePackRelease.volumes.map((volume) => [
-    join(volume.artifactId, volume.digest, 'volume.ext4'),
-    { bytes: volume.bytes, checksum: 'sha256:' + volume.digest },
-  ]));
-  const directories = new Set([...expected.keys()].flatMap((name) => [
-    dirname(name), dirname(dirname(name)),
-  ]));
+  const expected = new Map(
+    materialsSciencePackRelease.volumes.map((volume) => [
+      join(volume.artifactId, volume.digest, 'volume.ext4'),
+      { bytes: volume.bytes, checksum: 'sha256:' + volume.digest },
+    ]),
+  );
+  const directories = new Set(
+    [...expected.keys()].flatMap((name) => [
+      dirname(name),
+      dirname(dirname(name)),
+    ]),
+  );
   for (const entry of measured) {
     if (entry.kind === 'directory' && directories.has(entry.path)) continue;
     const shape = expected.get(entry.path);
-    if (entry.kind !== 'file' || !shape || entry.executable ||
-        entry.bytes !== shape.bytes || entry.checksum !== shape.checksum)
+    if (
+      entry.kind !== 'file' ||
+      !shape ||
+      entry.executable ||
+      entry.bytes !== shape.bytes ||
+      entry.checksum !== shape.checksum
+    )
       invalid('MATERIALS_VOLUME: ' + entry.path);
   }
   return materialManifest.parse({
@@ -546,25 +870,52 @@ async function measureMaterials(root: string, signal?: AbortSignal) {
   });
 }
 
-export async function sealMaterialsScienceMedia(directory: string, privateKeyFile: string) {
+export async function sealMaterialsScienceMedia(
+  directory: string,
+  privateKeyFile: string,
+) {
   const root = await realpath(directory);
   const measured = await measureMaterials(root);
-  return signBytes(measured, join(root, 'media.json'), join(root, 'media.sig'), privateKeyFile);
+  return signBytes(
+    measured,
+    join(root, 'media.json'),
+    join(root, 'media.sig'),
+    privateKeyFile,
+  );
 }
 
-async function readMaterialsScienceSeal(directory: string, publicKeyFile: string, expectedDigest: string) {
+async function readMaterialsScienceSeal(
+  directory: string,
+  publicKeyFile: string,
+  expectedDigest: string,
+) {
   const root = await realpath(directory);
-  const bytes = await signedBytes(join(root, 'media.json'), join(root, 'media.sig'), publicKeyFile, 1024 * 1024);
+  const bytes = await signedBytes(
+    join(root, 'media.json'),
+    join(root, 'media.sig'),
+    publicKeyFile,
+    1024 * 1024,
+  );
   if (releaseDigest(bytes) !== expectedDigest) invalid('MATERIALS_DIGEST');
   return materialManifest.parse(JSON.parse(bytes.toString()));
 }
 
 export async function verifyMaterialsScienceMedia(
-  directory: string, publicKeyFile: string, expectedDigest: string, signal?: AbortSignal,
+  directory: string,
+  publicKeyFile: string,
+  expectedDigest: string,
+  signal?: AbortSignal,
 ) {
   const root = await realpath(directory);
-  const expected = await readMaterialsScienceSeal(root, publicKeyFile, expectedDigest);
-  if (JSON.stringify(expected) !== JSON.stringify(await measureMaterials(root, signal)))
+  const expected = await readMaterialsScienceSeal(
+    root,
+    publicKeyFile,
+    expectedDigest,
+  );
+  if (
+    JSON.stringify(expected) !==
+    JSON.stringify(await measureMaterials(root, signal))
+  )
     invalid('MATERIALS_INVENTORY');
   return expected;
 }
@@ -587,10 +938,20 @@ const artifactRelocationProof = z.strictObject({
 });
 
 function normalizedRestoreContent(value: unknown): string {
-  if (Array.isArray(value)) return '[' + value.map(normalizedRestoreContent).join(',') + ']';
+  if (Array.isArray(value))
+    return '[' + value.map(normalizedRestoreContent).join(',') + ']';
   if (value && typeof value === 'object')
-    return '{' + Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
-      .map(([key, item]) => JSON.stringify(key) + ':' + normalizedRestoreContent(item)).join(',') + '}';
+    return (
+      '{' +
+      Object.entries(value)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(
+          ([key, item]) =>
+            JSON.stringify(key) + ':' + normalizedRestoreContent(item),
+        )
+        .join(',') +
+      '}'
+    );
   return JSON.stringify(value);
 }
 
@@ -608,23 +969,36 @@ export async function readRestoreArtifactProof(
   const descriptorSha256 = releaseDigest(descriptor).slice(7);
   if (descriptorSha256 !== native.readonlyDshDirectory.sealedManifestSha256)
     invalid('RESTORE_DESCRIPTOR_CHECKSUM');
-  const { hostDirectory, descriptorPath, ...content } = JSON.parse(descriptor.toString());
-  if (hostDirectory !== layout.dshDirectory ||
-      (descriptorPath !== undefined && descriptorPath !== layout.descriptorPath)) invalid('RESTORE_DESCRIPTOR_LOCATION');
+  const { hostDirectory, descriptorPath, ...content } = JSON.parse(
+    descriptor.toString(),
+  );
+  if (
+    hostDirectory !== layout.dshDirectory ||
+    (descriptorPath !== undefined && descriptorPath !== layout.descriptorPath)
+  )
+    invalid('RESTORE_DESCRIPTOR_LOCATION');
   const proof = {
     descriptorSha256,
     descriptorContent: releaseDigest(normalizedRestoreContent(content)),
   };
   if (!layout.runtimeDisk) return artifactRelocationProof.parse(proof);
-  const candidate = await boundedRead(layout.runtimeDisk.candidatePath, 1024 * 1024);
+  const candidate = await boundedRead(
+    layout.runtimeDisk.candidatePath,
+    1024 * 1024,
+  );
   const candidateSha256 = releaseDigest(candidate).slice(7);
   if (candidateSha256 !== native.readonlyDshRuntimeDisk?.candidateSha256)
     invalid('RESTORE_RUNTIME_CANDIDATE_CHECKSUM');
   const { source, ...candidateFields } = JSON.parse(candidate.toString());
   const { descriptorSha256: sourceDigest, ...sourceFields } = source;
-  if (sourceDigest !== descriptorSha256) invalid('RESTORE_RUNTIME_SOURCE_CHECKSUM');
-  return artifactRelocationProof.parse({ ...proof, candidateSha256,
-    candidateContent: releaseDigest(normalizedRestoreContent({ ...candidateFields, source: sourceFields })),
+  if (sourceDigest !== descriptorSha256)
+    invalid('RESTORE_RUNTIME_SOURCE_CHECKSUM');
+  return artifactRelocationProof.parse({
+    ...proof,
+    candidateSha256,
+    candidateContent: releaseDigest(
+      normalizedRestoreContent({ ...candidateFields, source: sourceFields }),
+    ),
   });
 }
 
@@ -688,7 +1062,11 @@ const backupReceipt = z.strictObject({
   layout: RestoreHostLayoutSchema.optional(),
   wake: z.strictObject({ count: z.number().int().nonnegative(), digest }),
 });
-const restoreTarget = z.strictObject({ installationId: z.uuid(), hostIdentity: digest, instanceKey: digest });
+const restoreTarget = z.strictObject({
+  installationId: z.uuid(),
+  hostIdentity: digest,
+  instanceKey: digest,
+});
 const BackupReceiptSchema = z.discriminatedUnion('sourceRetired', [
   backupReceipt.extend({ sourceRetired: z.literal(false) }),
   backupReceipt.extend({
@@ -697,30 +1075,54 @@ const BackupReceiptSchema = z.discriminatedUnion('sourceRetired', [
   }),
 ]);
 
-export async function sealBackupReceipt(directory: string, privateKeyFile: string, retirementPath?: string) {
+export async function sealBackupReceipt(
+  directory: string,
+  privateKeyFile: string,
+  retirementPath?: string,
+) {
   const root = await realpath(directory);
   const snapshot = await boundedRead(join(root, 'snapshot.json'), 64 * 1024);
   const receipt = BackupReceiptSchema.parse(JSON.parse(snapshot.toString()));
   if (receipt.sourceRetired) {
-    if (!retirementPath || basename(retirementPath) !== 'retired.json') invalid('RETIREMENT_REQUIRED');
+    if (!retirementPath || basename(retirementPath) !== 'retired.json')
+      invalid('RETIREMENT_REQUIRED');
     const file = await lstat(retirementPath);
     if (!file.isFile() || file.uid !== process.getuid?.() || file.mode & 0o077)
       invalid('RETIREMENT_REQUIRED');
-    const retired = z.object({
-      operationId: z.uuid(),
-      manifestDigest: digest,
-      snapshotDigest: digest,
-      restoreTarget,
-      staging: z.string(),
-    }).parse(JSON.parse((await boundedRead(retirementPath, 64 * 1024)).toString()));
-    if (retired.operationId !== receipt.operationId || retired.manifestDigest !== receipt.releaseDigest ||
-        retired.snapshotDigest !== releaseDigest(snapshot) || retired.staging !== root ||
-        JSON.stringify(retired.restoreTarget) !== JSON.stringify(receipt.restoreTarget))
+    const retired = z
+      .object({
+        operationId: z.uuid(),
+        manifestDigest: digest,
+        snapshotDigest: digest,
+        restoreTarget,
+        staging: z.string(),
+      })
+      .parse(
+        JSON.parse((await boundedRead(retirementPath, 64 * 1024)).toString()),
+      );
+    if (
+      retired.operationId !== receipt.operationId ||
+      retired.manifestDigest !== receipt.releaseDigest ||
+      retired.snapshotDigest !== releaseDigest(snapshot) ||
+      retired.staging !== root ||
+      JSON.stringify(retired.restoreTarget) !==
+        JSON.stringify(receipt.restoreTarget)
+    )
       invalid('RETIREMENT_REQUIRED');
   }
-  for (const [path, checksum] of [['data.age', receipt.payload], ['keys.age', receipt.keys]] as const)
-    if ((await fingerprint(join(root, path))).checksum !== checksum) invalid('BACKUP_FILE');
-  await signBytes(receipt, join(root, 'backup.json'), join(root, 'backup.sig'), privateKeyFile, receipt.sourceRetired);
+  for (const [path, checksum] of [
+    ['data.age', receipt.payload],
+    ['keys.age', receipt.keys],
+  ] as const)
+    if ((await fingerprint(join(root, path))).checksum !== checksum)
+      invalid('BACKUP_FILE');
+  await signBytes(
+    receipt,
+    join(root, 'backup.json'),
+    join(root, 'backup.sig'),
+    privateKeyFile,
+    receipt.sourceRetired,
+  );
   return receipt;
 }
 

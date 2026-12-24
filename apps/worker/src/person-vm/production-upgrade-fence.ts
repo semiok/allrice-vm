@@ -50,34 +50,61 @@ async function listenerCount(port: number, signal: AbortSignal) {
 
 type OfflineVm = { vmId: string; nativeBinary: string };
 export interface UpgradeFence {
-  assertPreviousOwnerGone(diskRoot: string, signal: AbortSignal, offlineVm?: OfflineVm): Promise<void>;
+  assertPreviousOwnerGone(
+    diskRoot: string,
+    signal: AbortSignal,
+    offlineVm?: OfflineVm,
+  ): Promise<void>;
   listenerCount(port: number, signal: AbortSignal): Promise<number>;
 }
 
-async function assertNoLinuxWorker(diskRoot: string, signal: AbortSignal, offlineVm?: OfflineVm) {
+async function assertNoLinuxWorker(
+  diskRoot: string,
+  signal: AbortSignal,
+  offlineVm?: OfflineVm,
+) {
   const expectedRoot = await realpath(diskRoot);
   try {
     for (const row of await readLinuxProcesses(signal, { environment: true })) {
       if (!row.live || row.pid === process.pid) continue;
       const binary = basename(row.executable ?? '');
-      if (offlineVm && ['msb', basename(offlineVm.nativeBinary)].includes(binary)) {
+      if (
+        offlineVm &&
+        ['msb', basename(offlineVm.nativeBinary)].includes(binary)
+      ) {
         const index = row.argv.indexOf('--name');
         const name = index >= 0 ? row.argv[index + 1] : undefined;
-        if (!row.argv.includes('machine') || !name ||
-            !/^allrice-[a-f0-9-]{36}(-web)?$/.test(name) ||
-            [`allrice-${offlineVm.vmId}`, `allrice-${offlineVm.vmId}-web`].includes(name))
+        if (
+          !row.argv.includes('machine') ||
+          !name ||
+          !/^allrice-[a-f0-9-]{36}(-web)?$/.test(name) ||
+          [
+            `allrice-${offlineVm.vmId}`,
+            `allrice-${offlineVm.vmId}-web`,
+          ].includes(name)
+        )
           throw new PersonVmError('ACTIVITY_UNKNOWN');
       }
       if (!/^node(?:js)?$/.test(binary)) continue;
-      const worker = row.argv.find((arg) => arg.endsWith('/apps/worker/dist/index.js'));
+      const worker = row.argv.find((arg) =>
+        arg.endsWith('/apps/worker/dist/index.js'),
+      );
       if (!worker) continue;
       // The managed Linux service UID is dedicated. Its other Worker, if
       // present, cannot be treated as a disjoint release at the same root.
-      const config = row.environment?.find((arg) => arg.startsWith('ALLRICE_INSTALLATION_DIRECTORY='));
+      const config = row.environment?.find((arg) =>
+        arg.startsWith('ALLRICE_INSTALLATION_DIRECTORY='),
+      );
       if (!config) throw new PersonVmError('ACTIVITY_UNKNOWN');
-      const data = JSON.parse(await readFile(join(config.slice(config.indexOf('=') + 1), 'person-vm-host.json'), { signal, encoding: 'utf8' }));
-      if (typeof data?.disk?.root !== 'string') throw new PersonVmError('ACTIVITY_UNKNOWN');
-      if (await realpath(data.disk.root) === expectedRoot)
+      const data = JSON.parse(
+        await readFile(
+          join(config.slice(config.indexOf('=') + 1), 'person-vm-host.json'),
+          { signal, encoding: 'utf8' },
+        ),
+      );
+      if (typeof data?.disk?.root !== 'string')
+        throw new PersonVmError('ACTIVITY_UNKNOWN');
+      if ((await realpath(data.disk.root)) === expectedRoot)
         throw new PersonVmError('LEASE_CONFLICT');
     }
   } catch (cause) {
@@ -202,7 +229,8 @@ async function assertNoDarwinWorker(
 
 const upgradeFence: UpgradeFence = {
   assertPreviousOwnerGone: (diskRoot, signal, offlineVm) => {
-    if (process.platform === 'linux') return assertNoLinuxWorker(diskRoot, signal, offlineVm);
+    if (process.platform === 'linux')
+      return assertNoLinuxWorker(diskRoot, signal, offlineVm);
     return assertNoDarwinWorker(diskRoot, signal, offlineVm);
   },
   listenerCount,

@@ -32,7 +32,9 @@ export function LoginForm(props: {
     employeeHost: '',
     adminHost: '',
   };
-  const loginPath = entry.adminView ? authLoginPath + '?view=admin' : authLoginPath;
+  const loginPath = entry.adminView
+    ? authLoginPath + '?view=admin'
+    : authLoginPath;
   const formRef = useRef<LoginFormElementWithFallback | null>(null);
   const ownRevokedLogins = useRef(new Set<string>());
   const [showPassword, setShowPassword] = useState(false);

@@ -28,7 +28,9 @@ import {
 } from './native-schedule-observation-ledger.ts';
 
 type WakeLane = 'account' | 'legacy';
-type LeaseTransaction = <T>(work: (tx: TransactionSql) => Promise<T>) => Promise<T>;
+type LeaseTransaction = <T>(
+  work: (tx: TransactionSql) => Promise<T>,
+) => Promise<T>;
 
 /** Receipt provenance comes solely from the owning Worker. */
 export const accountScheduleWakeRef = 'account-schedule:';
@@ -1059,7 +1061,8 @@ export function createPostgresPersonVmScheduledWakeStore(
             // A concurrent authority update for one account leaves its plan
             // intact and may not prevent the normal due claim below.
             if (
-              !(error instanceof Error) || !('code' in error) ||
+              !(error instanceof Error) ||
+              !('code' in error) ||
               !['55P03', '57014', '40001', '40P01'].includes(String(error.code))
             )
               throw error;
@@ -1162,8 +1165,11 @@ export function createPostgresPersonVmScheduledWakeStore(
     },
 
     readClaimStartup(claim: ScheduledWakeClaim, transaction?: TransactionSql) {
-      const read = (tx: TransactionSql) => readClaimStartup(tx, claim, false, lane);
-      return transaction ? read(transaction) : sql.begin('isolation level repeatable read read only', read);
+      const read = (tx: TransactionSql) =>
+        readClaimStartup(tx, claim, false, lane);
+      return transaction
+        ? read(transaction)
+        : sql.begin('isolation level repeatable read read only', read);
     },
 
     async readClaimRoster(claim: ScheduledWakeClaim) {
@@ -1203,7 +1209,8 @@ export function createPostgresPersonVmScheduledWakeStore(
       withTransaction?: LeaseTransaction,
     ) {
       const claim = async (tx: TransactionSql, active: AbortSignal) => {
-        if (lane === 'account') await assertDEntryCutoverAdmission(tx, 'account', active);
+        if (lane === 'account')
+          await assertDEntryCutoverAdmission(tx, 'account', active);
         const startup = await readRetainedWake(tx, binding, true, lane);
         active.throwIfAborted();
         if (startup?.digest !== digest)
@@ -1237,7 +1244,12 @@ export function createPostgresPersonVmScheduledWakeStore(
         if (!withTransaction) throw new PersonVmError('LEASE_LOST');
         return withTransaction((tx) => claim(tx, signal));
       }
-      return withOwnedPersonVmAuthorityTransaction(sql, 'isolation level repeatable read', signal, claim);
+      return withOwnedPersonVmAuthorityTransaction(
+        sql,
+        'isolation level repeatable read',
+        signal,
+        claim,
+      );
     },
 
     /** Order native dispatch and running publication against commits that
@@ -1343,7 +1355,10 @@ export function createPostgresPersonVmScheduledWakeStore(
       );
     },
 
-    releaseUnusedClaim(claim: ScheduledWakeClaim, transaction?: TransactionSql): Promise<boolean> {
+    releaseUnusedClaim(
+      claim: ScheduledWakeClaim,
+      transaction?: TransactionSql,
+    ): Promise<boolean> {
       const release = async (tx: TransactionSql) => {
         const stopped = await stoppedWakeExists(tx, claim);
         const [row] = await tx<

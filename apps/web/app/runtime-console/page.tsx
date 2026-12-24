@@ -1,3 +1,7 @@
+import {
+  installationAllows,
+  platformAdminLoginPath,
+} from '@allrice/contracts/deployment';
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { authenticatePlatformSession } from '@allrice/database';
@@ -13,7 +17,12 @@ export default async function RuntimeConsolePage() {
   if (portal) {
     const token = (await cookies()).get(sessionCookieName)?.value;
     if (!token || !(await authenticatePlatformSession(token)))
-      redirect(portal.mode === 'single' ? '/login?view=admin' : '/login');
+      redirect(platformAdminLoginPath('/runtime-console'));
   }
-  return <RuntimeConsole employeeHost={employeePortalAuthority()} />;
+  return (
+    <RuntimeConsole
+      employeeHost={employeePortalAuthority()}
+      materialsScienceEnabled={installationAllows('materialsScience')}
+    />
+  );
 }

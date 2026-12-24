@@ -71,7 +71,7 @@ function claimAuthority(
     async readStartup(active, transaction) {
       active.throwIfAborted();
       const read = async () =>
-        (transaction || (await assertClaim()))
+        transaction || (await assertClaim())
           ? store.readClaimStartup(claim, transaction)
           : null;
       const startup = await read().catch((cause) => {
@@ -247,7 +247,10 @@ export function createProductionScheduledWake(input: {
 
   function recoveryReadyForMs() {
     if (lifetime.aborted || paused || lastCompletedTick === undefined) return 0;
-    return Math.max(0, Math.floor(15_000 - (performance.now() - lastCompletedTick)));
+    return Math.max(
+      0,
+      Math.floor(15_000 - (performance.now() - lastCompletedTick)),
+    );
   }
 
   const sourceLeadMs = input.source.leadMs ?? DEFAULT_SCHEDULE_WAKE_LEAD_MS;

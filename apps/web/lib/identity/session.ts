@@ -59,7 +59,13 @@ export function bindRequestContext(request: Request) {
   const token = cookieStore.get(sessionCookieName)?.value;
   const portalToken = cookieStore.get(portalSessionCookieName)?.value;
   return (target?: RequestTarget) =>
-    authenticateRequest(headers, new URL(request.url).pathname, token, portalToken, target);
+    authenticateRequest(
+      headers,
+      new URL(request.url).pathname,
+      token,
+      portalToken,
+      target,
+    );
 }
 
 /** target is an authoritative server-side resource scope, never request input. */
@@ -151,7 +157,10 @@ async function authenticateRequest(
     });
   }
   const single = isSinglePortalHost(host);
-  const kind = portalAccountKind(host, single && isPlatformAdminPortalPath(pathname));
+  const kind = portalAccountKind(
+    host,
+    single && isPlatformAdminPortalPath(pathname),
+  );
   return read(async () => {
     if (single && !target && sharedPortalPaths.has(pathname)) {
       const platform = await authenticatePlatformSession(token);

@@ -2,7 +2,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import { loadEnvFile } from 'node:process';
 
 import { EmailSchema, UsernameSchema } from '@allrice/contracts';
-import { deploymentProfile, platformAdminEmails } from '@allrice/contracts/deployment';
+import {
+  deploymentProfile,
+  platformAdminEmails,
+} from '@allrice/contracts/deployment';
 
 import { closeDatabase } from './core/client.ts';
 import { ensureBootstrapPortalPrincipal, IdentityError } from './identity.ts';
@@ -36,12 +39,22 @@ try {
   const email = EmailSchema.parse(required('ALLRICE_BOOTSTRAP_ADMIN_EMAIL'));
   const production = deploymentProfile() !== 'dev';
   if (production && (!platformAdminEmails().has(email) || !passwordFile))
-    throw Error('Explicit installed administrator and password file are required.');
+    throw Error(
+      'Explicit installed administrator and password file are required.',
+    );
   const principal = await ensureBootstrapPortalPrincipal({
-    organizationSlug: production ? 'allrice-platform' : required('ALLRICE_BOOTSTRAP_ORG_SLUG'),
-    organizationName: production ? 'AllRice Platform' : required('ALLRICE_BOOTSTRAP_ORG_NAME'),
-    workspaceSlug: production ? 'control-plane' : process.env.ALLRICE_BOOTSTRAP_WORKSPACE_SLUG || 'default',
-    workspaceName: production ? 'Platform Control Plane' : process.env.ALLRICE_BOOTSTRAP_WORKSPACE_NAME || 'Default',
+    organizationSlug: production
+      ? 'allrice-platform'
+      : required('ALLRICE_BOOTSTRAP_ORG_SLUG'),
+    organizationName: production
+      ? 'AllRice Platform'
+      : required('ALLRICE_BOOTSTRAP_ORG_NAME'),
+    workspaceSlug: production
+      ? 'control-plane'
+      : process.env.ALLRICE_BOOTSTRAP_WORKSPACE_SLUG || 'default',
+    workspaceName: production
+      ? 'Platform Control Plane'
+      : process.env.ALLRICE_BOOTSTRAP_WORKSPACE_NAME || 'Default',
     email,
     displayName: process.env.ALLRICE_BOOTSTRAP_ADMIN_NAME || 'Administrator',
     role: 'member',

@@ -340,7 +340,7 @@ def run_restore(install, host, options, active):
     bundle = install.release_dir(candidate['manifestDigest'])
     protocol = install.run([bundle / 'native/node/bin/node',
         bundle / 'apps/worker/dist/person-vm/restore-installation.js', '--protocol'])
-    require(protocol.strip() == b'allrice-restore-rebind-v2', 'OPS_RESTORE_EXECUTOR_INCOMPATIBLE')
+    require(protocol.strip() == b'allrice-restore-rebind-v3', 'OPS_RESTORE_EXECUTOR_INCOMPATIBLE')
     source = authority['receipt']
     result = {
         'operationId': pending['operationId'] if pending else str(uuid.uuid4()),

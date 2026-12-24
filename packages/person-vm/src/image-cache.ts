@@ -387,10 +387,18 @@ export function checkedPublicImageCache(
     !/^docker\.io\/library\/node@sha256:[a-f0-9]{64}$/.test(image)
   )
     invalid();
-  return Object.freeze({ directory, manifestSha256, ...(input.sourceOwner === 'root' && { sourceOwner: input.sourceOwner }) });
+  return Object.freeze({
+    directory,
+    manifestSha256,
+    ...(input.sourceOwner === 'root' && { sourceOwner: input.sourceOwner }),
+  });
 }
 
-async function verifyDirectory(path: string, mode: number, uid = process.getuid?.()) {
+async function verifyDirectory(
+  path: string,
+  mode: number,
+  uid = process.getuid?.(),
+) {
   const stat = await lstat(path);
   if (
     !stat.isDirectory() ||
@@ -401,7 +409,11 @@ async function verifyDirectory(path: string, mode: number, uid = process.getuid?
     invalid();
 }
 
-async function checkedFile(path: string, sealed: boolean, uid = process.getuid?.()) {
+async function checkedFile(
+  path: string,
+  sealed: boolean,
+  uid = process.getuid?.(),
+) {
   const file = await open(path, readOnly);
   try {
     const stat = await file.stat();
@@ -469,7 +481,10 @@ async function readSeed(
   image: string,
   signal: AbortSignal,
 ) {
-  const { directory, manifestSha256, sourceOwner } = checkedPublicImageCache(input, image);
+  const { directory, manifestSha256, sourceOwner } = checkedPublicImageCache(
+    input,
+    image,
+  );
   const uid = sourceOwner === 'root' ? 0 : undefined;
   await verifyDirectory(directory, 0o555, uid);
   const seal = await readMetadata(
@@ -656,7 +671,15 @@ export async function readPublicImageFlatRoot(
   return {
     ...proof,
     copyTo(destination: string, active: AbortSignal) {
-      return verifyFile(source, proof, active, true, destination, undefined, uid);
+      return verifyFile(
+        source,
+        proof,
+        active,
+        true,
+        destination,
+        undefined,
+        uid,
+      );
     },
   };
 }

@@ -216,7 +216,8 @@ async function runDeviceAuthorization(input: {
   signal: AbortSignal;
   admissionOpen: () => boolean;
 }) {
-  const release = () => releaseUnstartedCodexAuthorization(input.flow.id, input.workerId);
+  const release = () =>
+    releaseUnstartedCodexAuthorization(input.flow.id, input.workerId);
   if (input.signal.aborted || !input.admissionOpen()) return release();
   const slot = input.flow.subscriptionSlot ?? 1;
   const root = resolve(

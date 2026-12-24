@@ -124,6 +124,9 @@ export default defineConfig({
             import.meta.url,
           ),
         ),
+        '@allrice/contracts/portal-hosts': fileURLToPath(
+          new URL('./packages/contracts/src/portal-hosts.ts', import.meta.url),
+        ),
         '@allrice/contracts/deployment': fileURLToPath(
           new URL('./packages/contracts/src/deployment.ts', import.meta.url),
         ),

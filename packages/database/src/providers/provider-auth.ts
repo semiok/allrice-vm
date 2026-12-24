@@ -224,7 +224,10 @@ export async function claimCodexAuthorizationFlow(workerId: string) {
 }
 
 /** Return only a claim whose owner has not dispatched its device request. */
-export async function releaseUnstartedCodexAuthorization(flowId: string, workerId: string) {
+export async function releaseUnstartedCodexAuthorization(
+  flowId: string,
+  workerId: string,
+) {
   const sql = getDatabase();
   await sql`update allrice_provider_authorization_flows
     set state='pending', claimed_by=null, detail_code='worker_admission_paused', updated_at=now()

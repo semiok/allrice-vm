@@ -1645,14 +1645,21 @@ export class PostgresPersonVmStore implements PersonVmStore {
           return value;
         },
         saveRunningWithAuthority: (record, audit, authorize) =>
-          session.query(() => sql.begin('isolation level read committed', async (tx) => {
-            if (reviewOnly || erasing || !ownsDurable || record.phase !== 'running' ||
-                record.personId !== personId)
-              throw new PersonVmError('LEASE_LOST');
-            await tx`select set_config('lock_timeout', '400ms', true), set_config('statement_timeout', '1200ms', true)`;
-            await authorize(tx);
-            await saveRecord(record, tx, audit);
-          })),
+          session.query(() =>
+            sql.begin('isolation level read committed', async (tx) => {
+              if (
+                reviewOnly ||
+                erasing ||
+                !ownsDurable ||
+                record.phase !== 'running' ||
+                record.personId !== personId
+              )
+                throw new PersonVmError('LEASE_LOST');
+              await tx`select set_config('lock_timeout', '400ms', true), set_config('statement_timeout', '1200ms', true)`;
+              await authorize(tx);
+              await saveRecord(record, tx, audit);
+            }),
+          ),
         ...(this.capacity === undefined
           ? {}
           : {

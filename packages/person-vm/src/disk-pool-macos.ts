@@ -116,7 +116,10 @@ type StockStorageOptions = Readonly<{
   runner?: CommandRunner;
   createDisk?: (options: EncryptedPersonVmDiskOptions) => EncryptedPersonVmDisk;
 }>;
-function makeDisk(options: StockStorageOptions, input: EncryptedPersonVmDiskOptions) {
+function makeDisk(
+  options: StockStorageOptions,
+  input: EncryptedPersonVmDiskOptions,
+) {
   return options.createDisk?.(input) ?? new ApfsPersonVmDisk(input);
 }
 function stockStorage(options: StockStorageOptions) {
@@ -841,7 +844,8 @@ export class FilePersonVmDiskPool implements DiskPoolPlatform {
       // prior guest fsync in the backing allocation before the next 16 MiB
       // stride (or exact partial tail) is written (Opus P2-3).
       const growth =
-        roundBytes(chunk, this.stockDisk.allocationBandBytes) + this.stockDisk.allocationBandBytes;
+        roundBytes(chunk, this.stockDisk.allocationBandBytes) +
+        this.stockDisk.allocationBandBytes;
       const fixed =
         allocatedBytes + growth > reserveBytes ||
         guest.bavail * bsize < chunk + bsize;

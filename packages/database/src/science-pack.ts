@@ -258,6 +258,8 @@ export async function listAdminOrganizationIndustryPacks(
     async (tx) => {
       await requireTenantAdministrationAuthority(context, tx);
       await requireTenantAdministrationTarget(tx, organizationId, null);
+      if (!installationAllows('materialsScience'))
+        return { packRows: [], summaries: new Map() };
       const packRows = await tx<OrgPackRow[]>`
         select
           organization_id,
@@ -281,7 +283,10 @@ export async function listAdminOrganizationIndustryPacks(
   const byPack = new Map(packRows.map((row) => [row.pack_id, row]));
   return AdminOrganizationIndustryPacksResponseSchema.parse({
     organizationId,
-    packs: SUPPORTED_PACK_IDS.map((packId) => {
+    packs: (installationAllows('materialsScience')
+      ? SUPPORTED_PACK_IDS
+      : []
+    ).map((packId) => {
       const health = IndustryPackVolumeHealthSchema.parse(
         options?.volumeHealthByPack?.[packId] ?? 'pending_host_probe',
       );
@@ -309,9 +314,16 @@ export async function readOrganizationIndustryLaunch(
       where id=${UuidSchema.parse(organizationId)} and archived_at is null for share nowait`;
     if (!organization) throw new DataAccessError('not_found');
   }
-  const [row] = await database<Pick<OrgPackRow,
-    'enabled' | 'revision' | 'pack_version' | 'release_digest' | 'memory_tier_mib'
-  >[]>`
+  const [row] = await database<
+    Pick<
+      OrgPackRow,
+      | 'enabled'
+      | 'revision'
+      | 'pack_version'
+      | 'release_digest'
+      | 'memory_tier_mib'
+    >[]
+  >`
     select enabled,revision,pack_version,release_digest,memory_tier_mib
     from allrice_organization_industry_packs
     where organization_id=${UuidSchema.parse(organizationId)} and pack_id=${packId}
@@ -339,6 +351,8 @@ export async function setOrganizationIndustryPack(
     await tx`set local lock_timeout = '500ms'`;
     await tx`set local statement_timeout = '2000ms'`;
     await requireTenantAdministrationAuthority(context, tx);
+    if (!installationAllows('materialsScience'))
+      throw new DataAccessError('authorization_denied');
 
     // Lock 1: allrice_organizations (excludes allrice-platform control plane).
     const [organization] = await tx<{ id: string }[]>`
@@ -657,7 +671,8 @@ export async function listMeIndustryPacks(
         tx,
         false,
       );
-      const enabledPacks = installationAllows('materialsScience') ? await tx<OrgPackRow[]>`
+      const enabledPacks = installationAllows('materialsScience')
+        ? await tx<OrgPackRow[]>`
         select
           organization_id,
           pack_id,
@@ -673,7 +688,8 @@ export async function listMeIndustryPacks(
         from allrice_organization_industry_packs
         where organization_id = ${organizationId}
           and enabled = true
-        order by pack_id` : [];
+        order by pack_id`
+        : [];
 
       if (!enabledPacks.length) {
         return {
@@ -760,6 +776,8 @@ export async function setMeIndustryPackEmployees(
       true,
     );
     if (!principal.writable) throw new DataAccessError('authorization_denied');
+    if (!installationAllows('materialsScience'))
+      throw new SciencePackError('pack_not_enabled');
 
     // Lock 3: organization industry pack row (FOR SHARE).
     const [orgPack] = await tx<

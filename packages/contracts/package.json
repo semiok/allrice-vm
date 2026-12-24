@@ -36,6 +36,10 @@
       "types": "./dist/employee-application-plugin.d.ts",
       "default": "./dist/employee-application-plugin.js"
     },
+    "./portal-hosts": {
+      "types": "./dist/portal-hosts.d.ts",
+      "default": "./dist/portal-hosts.js"
+    },
     "./deployment": {
       "types": "./dist/deployment.d.ts",
       "default": "./dist/deployment.js"

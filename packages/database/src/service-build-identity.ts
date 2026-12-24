@@ -9,7 +9,10 @@ import {
 } from '@allrice/contracts';
 import { z } from 'zod';
 import { deploymentProfile } from '@allrice/contracts/deployment';
-import { readInstalledRelease, type InstallationConfiguration } from './release-bundle.ts';
+import {
+  readInstalledRelease,
+  type InstallationConfiguration,
+} from './release-bundle.ts';
 import { platformRepository } from './platform-repository-credential-contracts.ts';
 
 const checksum = z.string().regex(/^sha256:[a-f0-9]{64}$/);
@@ -108,10 +111,17 @@ interface ServiceIdentity {
   nodeVersion: string;
   protocols: ServiceBuildManifest['protocols'];
 }
-export type ServiceBuildIdentity = ServiceIdentity & (
-  | { version: 1; environment: 'dev' }
-  | { version: 2; environment: 'prod'; installationId: string; profile: InstallationConfiguration['profile']; dshNativeArtifactId: string }
-);
+export type ServiceBuildIdentity = ServiceIdentity &
+  (
+    | { version: 1; environment: 'dev' }
+    | {
+        version: 2;
+        environment: 'prod';
+        installationId: string;
+        profile: InstallationConfiguration['profile'];
+        dshNativeArtifactId: string;
+      }
+  );
 
 type InstalledRelease = Awaited<ReturnType<typeof readInstalledRelease>>;
 const installedServiceSeals = new Map<ServiceBuildRole, InstalledRelease>();
@@ -486,9 +496,12 @@ export async function verifyServiceBuildIdentity(input: {
     const sealed = await readInstalledRelease(root);
     const { manifest } = sealed;
     const artifact = sealed.files.get(relative(root, entrypoint));
-    if (!artifact || (input.claimedSha && input.claimedSha !== manifest.sourceSha))
+    if (
+      !artifact ||
+      (input.claimedSha && input.claimedSha !== manifest.sourceSha)
+    )
       throw Error('PRODUCTION_BUILD_IDENTITY_INVALID');
-    if (process.argv[1] && await realpath(process.argv[1]) === entrypoint)
+    if (process.argv[1] && (await realpath(process.argv[1])) === entrypoint)
       installedServiceSeals.set(input.service, sealed);
     return {
       version: 2,
@@ -506,7 +519,11 @@ export async function verifyServiceBuildIdentity(input: {
       artifactDigest: artifact.checksum,
       runtimeGraphDigest: manifest.runtimeGraphDigest,
       webBuildId: manifest.webBuildId,
-      protocols: { identity: 1, ordinaryConsumer: 1, releaseAdmission: 'disabled' },
+      protocols: {
+        identity: 1,
+        ordinaryConsumer: 1,
+        releaseAdmission: 'disabled',
+      },
       bootId: input.bootId ?? randomUUID(),
       pid: process.pid,
       startedAt: new Date().toISOString(),
@@ -638,9 +655,15 @@ async function readSealedPersonVmHostFile(
     if (!entrypoint.endsWith(ending)) throw Error('DEV_BUILD_IDENTITY_INVALID');
     const root = entrypoint.slice(0, -ending.length);
     if (build.version === 2) {
-      const seal = installedServiceSeals.get(service) ?? await readInstalledRelease(root, process.env, signal);
-      if (seal.root !== root || seal.manifestDigest !== expectedDigest ||
-          seal.manifest.sourceSha !== sourceSha || seal.manifest.sourceTree !== sourceTree)
+      const seal =
+        installedServiceSeals.get(service) ??
+        (await readInstalledRelease(root, process.env, signal));
+      if (
+        seal.root !== root ||
+        seal.manifestDigest !== expectedDigest ||
+        seal.manifest.sourceSha !== sourceSha ||
+        seal.manifest.sourceTree !== sourceTree
+      )
         throw Error('PRODUCTION_BUILD_IDENTITY_INVALID');
       return {
         configuration: seal.configuration,

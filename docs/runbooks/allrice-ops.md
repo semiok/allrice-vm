@@ -27,7 +27,7 @@ node scripts/ops/release.mjs verify /absolute/new-bundle /absolute/manufacturing
 
 `environmentFile` 是管理员私有 JSON 键值表。配置专属 PG 连接、Web 与 Worker 端口、对象存储、DSH 运行目录以及执行目录。首次安装每个发布时，运维工具把环境和配置保存在该发布的实例目录，回滚使用对应发布保存的值。发版前核对数据库和持久数据根属于同一安装。初始化使用 `ALLRICE_BOOTSTRAP_ADMIN_USERNAME`、`ALLRICE_BOOTSTRAP_ADMIN_EMAIL`、`ALLRICE_BOOTSTRAP_ADMIN_PASSWORD_FILE` 创建控制面账号。配置 TLS 反代，保留外部 Host 和 WebSocket 升级头，关闭 SSE 缓冲。Worker 和 Web 对反代仅监听 loopback。启用项目预览时需要独立预览域。
 
-Linux 需 ARM64 KVM、cryptsetup、XFS、e2fsprogs、sudo 和已安装的 PostgreSQL 17 + pgvector。安装管理员所有的 `/usr/local/libexec/allrice-storage-linux`，在管理员所有的 `/etc/allrice/storage.json` 配置 `diskRoot`、`workerUid`、`workerGid`、`capacityGiB`，只授权 Worker 用户以 sudo 调用该程序。服务用户需能打开 KVM。存储辅助进程与 VM 运行在同一 mount namespace。
+Linux 需 ARM64 KVM、cryptsetup、XFS、e2fsprogs、sudo 和已安装的 PostgreSQL 17 + pgvector。安装管理员所有的 `/usr/local/libexec/allrice-storage-linux`，在管理员所有的 `/etc/allrice/storage.json` 配置 `diskRoot`、`workerUid`、`workerGid`、`capacityGiB`，只授权 Worker 用户以 sudo 调用该程序。服务用户需能打开 KVM。存储辅助进程与 VM 运行在同一 mount namespace。Worker 的同一 sudo 辅助程序也用于只读核验本机 PostgreSQL 的监听与 postmaster 身份。该动作只返回与已认证 backend 匹配的进程身份，不读取或返回进程环境和数据库内容。
 
 ## 六个动作
 
@@ -50,7 +50,7 @@ allrice-ops --root /absolute/site doctor
 - `backupDigest` 为备份原始 `backup.json` 文件的 `sha256:` 摘要
 - `sourceInstallationId` 为备份中的安装 ID，`restoreTarget` 为目标机 `doctor` 输出的接管对象
 - `sourceFenceReference` 为源安装持久隔离凭据的编号
-- 如备份缺少源布局，可由接管签名方补充核实后的 `sourceLayout`。恢复包必须包含与备份匹配的发布版本，并通过 `allrice-restore-rebind-v2` 执行器协议核验。需要移动 DSH 描述符或运行盘候选文件时，源布局必须包含对应的签名制品证明
+- 如备份缺少源布局，可由接管签名方补充核实后的 `sourceLayout`。恢复包必须包含与备份匹配的发布版本，并通过 `allrice-restore-rebind-v3` 执行器协议核验。需要移动 DSH 描述符或运行盘候选文件时，源布局必须包含对应的签名制品证明
 
 使用已验证发布包的 `node scripts/ops/release.mjs seal-disaster-restore /absolute/authorization /absolute/recovery-private-key.pem` 生成授权，然后在 `restore` 命令追加 `--disaster-authorization /absolute/authorization`。同一备份只应签发给一个目标安装。若恢复中断，重试完全相同的 `restore` 命令。恢复使用原操作 UUID，核对 PG 导入标记、目录 inode 和每个 VM 的重签阶段后继续。若服务已启动但准入仍关闭，恢复会停止候选服务并逐盘只读复核，再重新尝试放行。PG 恢复账号需能创建暂存库并将其改名为目标库。全局 Native Once 和 Recurring 控制分区的绝对 `stateRoot` 属于既有回执身份，目标机需在其本地存储保留同一规范路径。恢复前会核对该路径下的副本和关闭状态。
 

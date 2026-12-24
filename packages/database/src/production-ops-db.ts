@@ -7,7 +7,10 @@ import { deploymentProfile } from '@allrice/contracts/deployment';
 import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
 import { closeDatabase, getDatabase } from './core/client.ts';
-import { createDEntryCutoverGateStore, type DEntryAccountCutoverScope } from './d-entry-account-cutover.ts';
+import {
+  createDEntryCutoverGateStore,
+  type DEntryAccountCutoverScope,
+} from './d-entry-account-cutover.ts';
 import {
   assertNativeJournalContractCovers,
   readNativeJournalContractHighWater,
@@ -31,8 +34,12 @@ async function quiet(sql: Sql) {
         where datname=current_database() and pid<>pg_backend_pid()
           and backend_type='client backend') clients
   `;
-  if (!database || database.clients !== 0 || !database.name.startsWith('allrice_') ||
-      ['allrice_dev', 'allrice_b2'].includes(database.name))
+  if (
+    !database ||
+    database.clients !== 0 ||
+    !database.name.startsWith('allrice_') ||
+    ['allrice_dev', 'allrice_b2'].includes(database.name)
+  )
     throw Error('OPS_DATABASE_WRITER_NOT_RETIRED');
   const [physical] = await sql<{ active: boolean }[]>`
     select exists (
@@ -50,9 +57,13 @@ async function quiet(sql: Sql) {
 }
 
 async function compatible(sql: DB, releasePath: string) {
-  const manifest = ReleaseBundleManifestSchema.parse(JSON.parse(await readFile(releasePath, 'utf8')));
+  const manifest = ReleaseBundleManifestSchema.parse(
+    JSON.parse(await readFile(releasePath, 'utf8')),
+  );
   const migrations = new Set(
-    (await readdir(new URL('../migrations/', import.meta.url))).filter((file) => file.endsWith('.sql')),
+    (await readdir(new URL('../migrations/', import.meta.url))).filter((file) =>
+      file.endsWith('.sql'),
+    ),
   );
   const applied = await sql<{ name: string }[]>`
     select name from allrice_schema_migrations order by name
@@ -68,50 +79,83 @@ async function compatible(sql: DB, releasePath: string) {
 }
 
 async function verifyRestoredScheduleStorage(sql: Sql, root: string) {
-  const controls = await sql<{ partition_id: string; reference: unknown; closed: boolean }[]>`
+  const controls = await sql<
+    { partition_id: string; reference: unknown; closed: boolean }[]
+  >`
     select partition_id,reference,closed from allrice_native_once_partitions order by partition_id
   `;
   for (const row of controls) {
-    const kind = row.partition_id === 'allrice-once-v1' ? 'ONCE'
-      : row.partition_id === 'allrice-recurring-v1' ? 'RECURRING' : undefined;
+    const configured =
+      row.partition_id === 'allrice-once-v1'
+        ? {
+            enabled: process.env.ALLRICE_NATIVE_ONCE_ENABLED,
+            receipt: process.env.ALLRICE_NATIVE_ONCE_REFERENCE,
+          }
+        : row.partition_id === 'allrice-recurring-v1'
+          ? {
+              enabled: process.env.ALLRICE_NATIVE_RECURRING_ENABLED,
+              receipt: process.env.ALLRICE_NATIVE_RECURRING_REFERENCE,
+            }
+          : undefined;
     const reference = z.object({ stateRoot: z.string() }).parse(row.reference);
     const path = reference.stateRoot;
     const child = relative(root, path);
-    if (!row.closed || !kind || !isAbsolute(path) || child === '..' ||
-        child.startsWith('../') || isAbsolute(child) || await realpath(path) !== path ||
-        !(await stat(path)).isDirectory())
+    if (
+      !row.closed ||
+      !configured ||
+      !isAbsolute(path) ||
+      child === '..' ||
+      child.startsWith('../') ||
+      isAbsolute(child) ||
+      (await realpath(path)) !== path ||
+      !(await stat(path)).isDirectory()
+    )
       throw Error('OPS_RESTORE_SCHEDULE_STORAGE_UNCONFIRMED');
-    if (process.env[`ALLRICE_NATIVE_${kind}_ENABLED`] === '1' &&
-        !isDeepStrictEqual(row.reference, JSON.parse(process.env[`ALLRICE_NATIVE_${kind}_REFERENCE`] ?? 'null')))
+    if (
+      configured.enabled === '1' &&
+      !isDeepStrictEqual(
+        row.reference,
+        JSON.parse(configured.receipt ?? 'null'),
+      )
+    )
       throw Error('OPS_RESTORE_SCHEDULE_REFERENCE_CHANGED');
   }
   return { partitions: controls.length };
 }
 
 async function run(command: string, args: string[]) {
-  if (deploymentProfile() === 'dev') throw Error('OPS_PRODUCTION_PROFILE_REQUIRED');
+  if (deploymentProfile() === 'dev')
+    throw Error('OPS_PRODUCTION_PROFILE_REQUIRED');
   const db = getDatabase();
   switch (command) {
     case 'compatible':
       return compatible(db, z.string().min(1).parse(args[0]));
     case 'freeze-initial':
     case 'open-initial': {
-      const scope: DEntryAccountCutoverScope = JSON.parse(await readFile(z.string().parse(args[0]), 'utf8'));
+      const scope: DEntryAccountCutoverScope = JSON.parse(
+        await readFile(z.string().parse(args[0]), 'utf8'),
+      );
       const gate = createDEntryCutoverGateStore(db);
       if (command === 'freeze-initial') return gate.freeze(scope);
       const database = await quiet(db);
       const activation = digest({ database, scope });
       return gate.openOnce(scope, activation, async (tx) => {
-        if (database !== await quiet(tx)) throw Error('OPS_DATABASE_TARGET_CHANGED');
+        if (database !== (await quiet(tx)))
+          throw Error('OPS_DATABASE_TARGET_CHANGED');
         return activation;
       });
     }
     case 'restored-schedules':
-      return verifyRestoredScheduleStorage(db, z.string().min(1).parse(args[0]));
+      return verifyRestoredScheduleStorage(
+        db,
+        z.string().min(1).parse(args[0]),
+      );
     case 'quiet':
       return {
         database: await quiet(db),
-        wake: await createPostgresPersonVmScheduledWakeStore(db).readUpgradeHandoff(AbortSignal.timeout(5_000)),
+        wake: await createPostgresPersonVmScheduledWakeStore(
+          db,
+        ).readUpgradeHandoff(AbortSignal.timeout(5_000)),
       };
     case 'wake':
     case 'wake-window':
@@ -119,7 +163,12 @@ async function run(command: string, args: string[]) {
         AbortSignal.timeout(5_000),
         command === 'wake-window'
           ? PERSON_VM_RELEASE_WAKE_RESERVE_MS +
-            z.coerce.number().int().min(0).max(15_000).parse(args[0] ?? '0')
+              z.coerce
+                .number()
+                .int()
+                .min(0)
+                .max(15_000)
+                .parse(args[0] ?? '0')
           : undefined,
       );
     default:
@@ -132,8 +181,11 @@ try {
   console.info(JSON.stringify(await run(command, args)));
 } catch (error) {
   // Connection strings are not operator receipts.
-  console.error(error instanceof Error && /^(OPS_|DSH_NATIVE_JOURNAL_)/.test(error.message)
-    ? error.message : 'OPS_DATABASE_PROOF_UNCONFIRMED');
+  console.error(
+    error instanceof Error && /^(OPS_|DSH_NATIVE_JOURNAL_)/.test(error.message)
+      ? error.message
+      : 'OPS_DATABASE_PROOF_UNCONFIRMED',
+  );
   process.exitCode = 1;
 } finally {
   await closeDatabase();

@@ -339,9 +339,10 @@ export function createProductionPersonVmHost(input: {
   sources?: ProductionPersonVmHostSources;
   nativeMemory?: ProductionNativeMemorySource;
   workerUpgradeActive?(): boolean;
+  admissionOpen?(): boolean;
   account?: {
     accountWebSearchEnabled?(): boolean;
-    finalizedJournalHighWater?: number;
+    finalizedJournalHighWater?: number | (() => number | undefined);
     waitForStartupMemory?: VmStartupMemoryWait;
     prepareGuestModelAdapter: Parameters<
       typeof createProductionStageAAccountControl
@@ -353,6 +354,7 @@ export function createProductionPersonVmHost(input: {
       new ProductionPersonVmHostUnavailable('HOST_SOURCES_UNAVAILABLE'),
     );
   const sources = input.sources;
+  const admissionOpen = input.admissionOpen ?? productionAdmissionOpen;
   const configuredMemory =
     input.nativeMemory &&
     Object.freeze({
@@ -920,9 +922,7 @@ export function createProductionPersonVmHost(input: {
         trustedDatabase,
         input.account ? 'account' : 'legacy',
       );
-      const readUpgradeWake = async (
-        signal: AbortSignal,
-      ) => {
+      const readUpgradeWake = async (signal: AbortSignal) => {
         if (!formal) return undefined;
         const proof = await wakeStore.readUpgradeHandoff(signal);
         // An installed successor must have the live wake runner for this lane.
@@ -1055,7 +1055,8 @@ export function createProductionPersonVmHost(input: {
         ...(providers.industryLaunch && {
           withLaunchProfile: providers.industryLaunch.withLaunchProfile,
           assertLaunchProfileCurrent: providers.industryLaunch.assertCurrent,
-          reconcileStoppedLaunch: providers.industryLaunch.reconcileStoppedLaunch,
+          reconcileStoppedLaunch:
+            providers.industryLaunch.reconcileStoppedLaunch,
         }),
         ...(budget !== undefined && { nativeCapacityAccounting: true }),
         disk: providers.disk,
@@ -1690,7 +1691,7 @@ export function createProductionPersonVmHost(input: {
           let cursor: Parameters<typeof readDEntryBacklogWakeBatch>[0] = null;
           while (!lifetime.aborted) {
             try {
-              if (!pauseIdle && !gracefulStop && productionAdmissionOpen()) {
+              if (!pauseIdle && !gracefulStop && admissionOpen()) {
                 const demand = await withAccountUpgradeDatabase(
                   trustedDatabase,
                   lifetime,
@@ -1753,7 +1754,7 @@ export function createProductionPersonVmHost(input: {
         const wake = createProductionScheduledWake({
           startup,
           database: trustedDatabase,
-          admissionOpen: productionAdmissionOpen,
+          admissionOpen,
           openedActivityOwnerForStop: startup.openedActivityOwnerForStop,
           source: wakeSource,
           ...(accountWorkbench && {
@@ -2101,16 +2102,16 @@ export function createProductionPersonVmHost(input: {
         });
         accountDiskPool = startProductionAccountDiskPoolRefill({
           lifetime,
-          refill: async (signal) => productionAdmissionOpen()
-            ? diskPool.refill(signal, { lane: 'account' })
-            : 'retry',
+          refill: async (signal) =>
+            admissionOpen()
+              ? diskPool.refill(signal, { lane: 'account' })
+              : 'retry',
           inForeground: (work, options) =>
             diskPool.inForeground(work, { ...options, skipCooldown: true }),
           checkRefillSettled: (signal) =>
             diskPool.checkRefillSettled(
               signal,
-              (slots, active) =>
-                inventory.verifyStockInventory(slots, active),
+              (slots, active) => inventory.verifyStockInventory(slots, active),
               refillProofLocks,
             ),
           observe: (event) =>
@@ -2391,7 +2392,10 @@ export function createProductionPersonVmHost(input: {
                 },
               );
             await assertNoCommittedWake(active);
-            if (receipt.wake && !isDeepStrictEqual(await readUpgradeWake(active), receipt.wake))
+            if (
+              receipt.wake &&
+              !isDeepStrictEqual(await readUpgradeWake(active), receipt.wake)
+            )
               throw new PersonVmError('ACTIVITY_UNKNOWN');
             if ((await store.listUpgradeCandidates(active)).length)
               throw new PersonVmError('CLEANUP_INCOMPLETE');
@@ -2770,10 +2774,7 @@ export function createProductionPersonVmHost(input: {
               await assertNoCommittedWake(signal);
               if (
                 receipt.wake &&
-                !isDeepStrictEqual(
-                  await readUpgradeWake(signal),
-                  receipt.wake,
-                )
+                !isDeepStrictEqual(await readUpgradeWake(signal), receipt.wake)
               )
                 throw new PersonVmError('ACTIVITY_UNKNOWN');
               if (

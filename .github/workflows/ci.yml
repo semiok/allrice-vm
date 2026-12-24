@@ -621,7 +621,7 @@ jobs:
         env:
           BASE: ${{ steps.audit-base.outputs.base }}
         run: node scripts/dsh-ui-style-gate.mjs --base "$BASE"
-      - name: Unit-test the M1 monitor (standard-library Python, no services)
+      - name: Unit-test monitor and operations (standard-library Python, no services)
         if: needs.pr-scope.outputs.mode == 'scripts'
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -629,6 +629,8 @@ jobs:
           printf '%s\n' 'Source status before monitor tests'
           git status --porcelain=v1 --untracked-files=all
           python3 -m unittest discover -s scripts/m1 -p 'test_*.py'
+          python3 -B scripts/ops/ops_backup.test.py
+          python3 -B scripts/ops/ops_linux.test.py
 
   validate-tests:
     needs: [pr-scope, ci-build-inputs, ci-test-plan]
@@ -823,7 +825,7 @@ jobs:
           git archive "$ALLRICE_RUN_RETIREMENT_BEFORE_SHA" .npmrc package.json pnpm-lock.yaml pnpm-workspace.yaml patches |
             tar -xf - -C "$seed"
           pnpm --dir "$seed" fetch --frozen-lockfile --ignore-scripts --store-dir "$store"
-      - name: Unit-test the M1 monitor (standard-library Python, no services)
+      - name: Unit-test monitor and operations (standard-library Python, no services)
         if: matrix.shard == 'setup'
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -831,6 +833,8 @@ jobs:
           printf '%s\n' 'Source status before monitor tests'
           git status --porcelain=v1 --untracked-files=all
           python3 -m unittest discover -s scripts/m1 -p 'test_*.py'
+          python3 -B scripts/ops/ops_backup.test.py
+          python3 -B scripts/ops/ops_linux.test.py
       # Native child processes and fsync journals need bounded contention.
       - run: pnpm doctor:ci
         if: matrix.shard == 'setup'

@@ -24,9 +24,15 @@ export function runtimeFeatureEnabled(
     | 'ALLRICE_SANDBOX_NETWORK_ENABLED',
   environment: Record<string, string | undefined> = process.env,
 ) {
-  if (name === 'ALLRICE_CLOUD_MCP_ENABLED' && !installationAllows('cloudMcp', environment))
+  if (
+    name === 'ALLRICE_CLOUD_MCP_ENABLED' &&
+    !installationAllows('cloudMcp', environment)
+  )
     return false;
-  if (name === 'ALLRICE_CLOUD_RUNNER_ENABLED' && !installationAllows('cloudRunner', environment))
+  if (
+    name === 'ALLRICE_CLOUD_RUNNER_ENABLED' &&
+    !installationAllows('cloudRunner', environment)
+  )
     return false;
   // Staged rollout: development mode never grants new outbound access by itself.
   if (name === 'ALLRICE_SANDBOX_NETWORK_ENABLED')

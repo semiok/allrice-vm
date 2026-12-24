@@ -7,7 +7,10 @@ import type { PersonVmBinding } from './contract.ts';
 import type { PersonDisk } from './encrypted-disk.ts';
 import type { PersonVmDiskMaintenancePort } from './storage-provider.ts';
 import { syncDiskPoolDirectory } from './disk-pool-ledger.ts';
-import { READONLY_ARTIFACT_REFERENCE, type ResignTransition } from './readonly-artifact.ts';
+import {
+  READONLY_ARTIFACT_REFERENCE,
+  type ResignTransition,
+} from './readonly-artifact.ts';
 import {
   replaceResignMounts,
   resumableMountRecord,

@@ -189,7 +189,10 @@ type PrepareUpgradeWake = (
 type ScheduledStart = Readonly<{
   purpose: 'scheduled-wake';
   requestId: string;
-  readStartup(signal: AbortSignal, transaction?: TransactionSql): Promise<PersonVmWakeStartup>;
+  readStartup(
+    signal: AbortSignal,
+    transaction?: TransactionSql,
+  ): Promise<PersonVmWakeStartup>;
   withCurrentAuthority<T>(
     rosterDigest: string,
     signal: AbortSignal,
@@ -201,7 +204,10 @@ type RetainedWakeClaim = Pick<
   ScheduledStart,
   'readStartup' | 'withCurrentAuthority'
 > & {
-  finish(result: 'ready' | 'not-started' | 'unknown', transaction?: TransactionSql): Promise<void>;
+  finish(
+    result: 'ready' | 'not-started' | 'unknown',
+    transaction?: TransactionSql,
+  ): Promise<void>;
 };
 
 function sameWebEmployee(
@@ -1358,13 +1364,21 @@ export class PersonVmService
         const startup = target?.orphanedStart;
         let started: PersonVmBinding | undefined;
         let createdNative = false;
-        let settleAccountWake: ((result: 'ready' | 'unknown', active: AbortSignal) => Promise<void>) | undefined;
+        let settleAccountWake:
+          | ((
+              result: 'ready' | 'unknown',
+              active: AbortSignal,
+            ) => Promise<void>)
+          | undefined;
         const failAccountWake = async (error: unknown): Promise<never> => {
           try {
             await settleAccountWake?.('unknown', signal);
           } catch (cause) {
             throw new PersonVmError('CLEANUP_INCOMPLETE', {
-              cause: new AggregateError([error, cause], 'Account scheduled wake settlement failed'),
+              cause: new AggregateError(
+                [error, cause],
+                'Account scheduled wake settlement failed',
+              ),
             });
           }
           throw error;
@@ -1391,7 +1405,9 @@ export class PersonVmService
                     () => {
                       createdNative = true;
                     },
-                    (settle) => { settleAccountWake = settle; },
+                    (settle) => {
+                      settleAccountWake = settle;
+                    },
                   );
                   if (this.options.runtime?.afterAccountPhysicalStart)
                     started = bindingOf(this.required(lease.row));
@@ -1492,9 +1508,8 @@ export class PersonVmService
       });
     // Keep foreground protection active across both Phase A (leased start)
     // and Phase B (ensurePostStartAccount) so pool refill never races boot.
-    const execute = () => this.options.diskPool
-      ? this.options.diskPool.inForeground(run)
-      : run();
+    const execute = () =>
+      this.options.diskPool ? this.options.diskPool.inForeground(run) : run();
     return this.options.withLaunchProfile
       ? this.options.withLaunchProfile(context.organizationId, signal, execute)
       : execute();
@@ -1751,12 +1766,17 @@ export class PersonVmService
       (!this.options.nativeWeb || !this.options.runtime.assertScheduledReady)
     )
       throw new PersonVmError('RUNTIME_NOT_READY');
-    const withAccountWakeTransaction = this.options.runtime.afterAccountPhysicalStart
+    const withAccountWakeTransaction = this.options.runtime
+      .afterAccountPhysicalStart
       ? lease.withTransaction
       : undefined;
-    const scheduledStartup = scheduled && (withAccountWakeTransaction
-      ? await withAccountWakeTransaction((tx) => scheduled.readStartup(signal, tx))
-      : await scheduled.readStartup(signal));
+    const scheduledStartup =
+      scheduled &&
+      (withAccountWakeTransaction
+        ? await withAccountWakeTransaction((tx) =>
+            scheduled.readStartup(signal, tx),
+          )
+        : await scheduled.readStartup(signal));
     const roster = scheduledStartup
       ? checkedWebRoster(scheduledStartup.roster)
       : await this.webRoster(context!, signal, lease, { target });
@@ -1883,7 +1903,10 @@ export class PersonVmService
     if (row.nativeCreated && this.options.reconcileStoppedLaunch)
       await this.options.reconcileStoppedLaunch(row, signal, async () => {
         await lease.guard();
-        if ((row.phase !== 'stopped' && row.phase !== 'cold') || row.egressReceipt)
+        if (
+          (row.phase !== 'stopped' && row.phase !== 'cold') ||
+          row.egressReceipt
+        )
           throw new PersonVmError('CLEANUP_INCOMPLETE');
         signal.throwIfAborted();
       });
@@ -1897,7 +1920,12 @@ export class PersonVmService
         : undefined;
     const retainedStartup =
       retained && previousBinding
-        ? await retained.read(previousBinding, signal, lease.ownerToken!, withAccountWakeTransaction)
+        ? await retained.read(
+            previousBinding,
+            signal,
+            lease.ownerToken!,
+            withAccountWakeTransaction,
+          )
         : undefined;
     const wake = scheduledStartup ?? retainedStartup ?? undefined;
     const accountWake = wake?.accountSchedules !== undefined;
@@ -2242,9 +2270,12 @@ export class PersonVmService
         await this.options.egress!.assertActive(receipt, active);
         if (wake) {
           const source = scheduled ?? retainedClaim!;
-          const current = accountWake && withAccountWakeTransaction
-            ? await withAccountWakeTransaction((tx) => source.readStartup(active, tx))
-            : await source.readStartup(active);
+          const current =
+            accountWake && withAccountWakeTransaction
+              ? await withAccountWakeTransaction((tx) =>
+                  source.readStartup(active, tx),
+                )
+              : await source.readStartup(active);
           if (current?.digest !== wake.digest)
             throw new PersonVmError('AUTHORIZATION_DENIED');
         }
@@ -2356,9 +2387,14 @@ export class PersonVmService
               const running = {
                 ...row,
                 phase: 'running' as const,
-                verifiedWebSlotCapacity: web?.receipt.slots?.length ?? row.verifiedWebSlotCapacity,
+                verifiedWebSlotCapacity:
+                  web?.receipt.slots?.length ?? row.verifiedWebSlotCapacity,
               };
-              const audit = { requestId: intent.requestId, action, result: 'succeeded' as const };
+              const audit = {
+                requestId: intent.requestId,
+                action,
+                result: 'succeeded' as const,
+              };
               current.throwIfAborted();
               if (this.options.assertLaunchProfileCurrent || accountWake) {
                 if (!lease.saveRunningWithAuthority)
@@ -2423,7 +2459,9 @@ export class PersonVmService
       ) => {
         try {
           if (retainedClaim && accountWake && withAccountWakeTransaction)
-            await withAccountWakeTransaction((tx) => retainedClaim.finish(result, tx));
+            await withAccountWakeTransaction((tx) =>
+              retainedClaim.finish(result, tx),
+            );
           else await retainedClaim?.finish(result);
         } catch (settlementError) {
           cleanupErrors.push(settlementError);

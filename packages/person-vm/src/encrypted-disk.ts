@@ -382,7 +382,9 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
     if (!Number.isSafeInteger(options.capacityGiB) || options.capacityGiB <= 0)
       throw new PersonVmError('PROVIDER_FAILED');
   }
-  get allocationBandBytes() { return this.platform.allocationBandBytes; }
+  get allocationBandBytes() {
+    return this.platform.allocationBandBytes;
+  }
   imagePath(disk: PersonDisk) {
     return this.image(disk);
   }
@@ -864,8 +866,14 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
   ) {
     const { journalPath, assertStopped, signal } = input;
     if (
-      !journalPath.length || journalPath.length > 8 ||
-      journalPath.some((name) => name === '.' || name === '..' || !/^[A-Za-z0-9_.%+@~-]{1,255}$/.test(name)) ||
+      !journalPath.length ||
+      journalPath.length > 8 ||
+      journalPath.some(
+        (name) =>
+          name === '.' ||
+          name === '..' ||
+          !/^[A-Za-z0-9_.%+@~-]{1,255}$/.test(name),
+      ) ||
       !journalPath.at(-1)!.endsWith('.jsonl')
     )
       throw new PersonVmError('PROVIDER_FAILED');
@@ -878,16 +886,29 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
       const executable = join(dirname(await findE2fsck()), 'debugfs');
       const exec = promisify(execFile);
       const read = async (command: string) => {
-        const { stdout, stderr } = await exec(executable, ['-R', command, work], {
-          signal, maxBuffer: 1024 * 1024,
-          env: { ...hostEnvironment(this.options.root), NODE_ENV: 'production' },
-          encoding: 'buffer',
-        });
+        const { stdout, stderr } = await exec(
+          executable,
+          ['-R', command, work],
+          {
+            signal,
+            maxBuffer: 1024 * 1024,
+            env: {
+              ...hostEnvironment(this.options.root),
+              NODE_ENV: 'production',
+            },
+            encoding: 'buffer',
+          },
+        );
         if (!/^debugfs [0-9.]+ \(.*\)\s*$/.test(stderr.toString()))
           throw new PersonVmError('CLEANUP_INCOMPLETE');
         return stdout;
       };
-      const names = ['.allrice-host-private', 'dsh', 'sessions', ...journalPath];
+      const names = [
+        '.allrice-host-private',
+        'dsh',
+        'sessions',
+        ...journalPath,
+      ];
       let path = '';
       for (const [index, name] of names.entries()) {
         path += '/' + name;
@@ -974,7 +995,14 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
     } else {
       await this.verifyOffline(disk, signal);
       mount = await realpath(
-        await mkdtemp(join(this.platform.maintenanceMountInDiskRoot ? this.options.root : tmpdir(), 'allrice-release-disk-')),
+        await mkdtemp(
+          join(
+            this.platform.maintenanceMountInDiskRoot
+              ? this.options.root
+              : tmpdir(),
+            'allrice-release-disk-',
+          ),
+        ),
       );
     }
     const detach = async () => {
@@ -1003,7 +1031,13 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
           )
         )
           throw new PersonVmError('CLEANUP_INCOMPLETE');
-        await this.platform.attach(this.image(disk), mount, managed?.writable === true, key, signal);
+        await this.platform.attach(
+          this.image(disk),
+          mount,
+          managed?.writable === true,
+          key,
+          signal,
+        );
       });
       if (
         (await this.mountState(disk, signal, undefined, mount)).state !==
@@ -1037,7 +1071,14 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
     await this.withKey(
       disk,
       true,
-      (key) => this.platform.create(this.image(disk), disk.vmId, this.options.capacityGiB, key, signal),
+      (key) =>
+        this.platform.create(
+          this.image(disk),
+          disk.vmId,
+          this.options.capacityGiB,
+          key,
+          signal,
+        ),
       async () => {
         await beforeKeyWrite?.();
         signal.throwIfAborted();
@@ -1089,9 +1130,13 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
     if (original?.vmId !== disk.vmId || original.erasingKey || !seen)
       throw new PersonVmError('CLEANUP_INCOMPLETE');
     const identity = await this.imageIdentity(disk, volume.device);
-    const other = await this.imageIdentity({
-      ...disk, tier: disk.tier === 'warm' ? 'cold' : 'warm',
-    }, volume.device);
+    const other = await this.imageIdentity(
+      {
+        ...disk,
+        tier: disk.tier === 'warm' ? 'cold' : 'warm',
+      },
+      volume.device,
+    );
     const key = await this.keyIdentity(disk.vmId, signal);
     if (!identity || other || !key)
       throw new PersonVmError('CLEANUP_INCOMPLETE');
@@ -1256,7 +1301,13 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
           throw new PersonVmError('CLEANUP_INCOMPLETE');
         signal.throwIfAborted();
         beforeDispatch?.();
-        await this.platform.attach(this.image(disk), this.mount(disk), true, key, signal);
+        await this.platform.attach(
+          this.image(disk),
+          this.mount(disk),
+          true,
+          key,
+          signal,
+        );
       });
     }
     if (!(await this.isAttached(disk, signal)))
@@ -1312,7 +1363,8 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
         await this.replayWorkDiskJournal(mount, signal);
       await this.platform.detach(this.image(disk), mount, signal);
     } else if (state.state === 'unknown') {
-      if (!this.platform.detachResidue) throw new PersonVmError('CLEANUP_INCOMPLETE');
+      if (!this.platform.detachResidue)
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
       await this.platform.detachResidue(this.image(disk), mount, signal);
     }
     if (await this.isAttached(disk, signal))
@@ -1479,7 +1531,6 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
     if (manifest) await rm(path, { force: true });
   }
 }
-
 
 export class ApfsPersonVmDisk extends EncryptedPersonVmDisk {
   constructor(options: EncryptedPersonVmDiskOptions) {

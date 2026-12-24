@@ -27,7 +27,7 @@ class RestoreCommands:
         if self.interrupt_rename and stdin and stdin.startswith(b'alter database'):
             self.interrupt_rename = False
             raise InterruptedError('after PostgreSQL commit, before database publication')
-        if arguments[0] == 'pg_restore':
+        if arguments[0] == 'pg_restore' and any(str(arg).endswith('/postgres.sql') for arg in arguments):
             self.imports += 1
         return subprocess.run(
             arguments, env={**os.environ, **(env or {})}, input=stdin, check=True,
@@ -149,7 +149,7 @@ class RestoreTest(unittest.TestCase):
 
         def invoke(arguments, **_kwargs):
             if arguments[-1] == '--protocol':
-                return b'allrice-restore-rebind-v2'
+                return b'allrice-restore-rebind-v3'
             self.assertEqual(arguments[-1], '--verify-only')
             self.assertEqual([call.args[0] for call in host.stop.call_args_list], ['web', 'worker'])
             raise OpsError('OPS_RESTORE_VM_IDENTITY_UNCONFIRMED')
@@ -179,6 +179,12 @@ class RestoreTest(unittest.TestCase):
         suffix = uuid4().hex
         source = 'allrice_test_ops_pr1_src_' + suffix[:12]
         target = 'allrice_test_ops_pr1_dst_' + suffix[:12]
+        role = 'allrice_test_ops_pr1_app_' + suffix[:12]
+        password = uuid4().hex
+        self.install.run(['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-v', 'app=' + role,
+                          '-v', 'password=' + password], env=admin,
+                         stdin=b"create role :\"app\" login nosuperuser nocreatedb nocreaterole password :'password';")
+        self.addCleanup(lambda: self.install.run(['dropuser', '--if-exists', role], env=admin))
         operation = str(uuid4())
         stage = 'allrice_restore_' + operation.replace('-', '')
         self.addCleanup(lambda: self.install.run(
@@ -189,19 +195,29 @@ class RestoreTest(unittest.TestCase):
             ['dropdb', '--if-exists', '--maintenance-db=postgres', source], env=admin))
         self.install.run(['createdb', '--maintenance-db=postgres', source], env=admin)
         source_env = {**admin, 'PGDATABASE': source}
-        self.install.run(['psql', '-X', '-c', "create table manifest (value int); insert into manifest values(27)"], env=source_env)
+        self.install.run(['psql', '-X', '-v', 'ON_ERROR_STOP=1',
+                          '-c', 'create extension vector; create extension pg_trgm',
+                          '-c', "create table manifest (value int, embedding vector(3)); insert into manifest values(27, '[1,2,3]')"],
+                         env=source_env)
         dump = self.root / 'postgres.dump'
         self.install.run(['pg_dump', '--format=custom', '--file', dump], env=source_env)
-        env = {'DATABASE_URL': urlunsplit(endpoint._replace(path='/' + target))}
+        authority = endpoint.netloc.rsplit('@', 1)[-1]
+        app_endpoint = endpoint._replace(netloc=f'{role}:{password}@{authority}', path='/' + target)
+        env = {'DATABASE_URL': urlunsplit(app_endpoint)}
         self.install.interrupt_rename = True
         with self.assertRaises(InterruptedError):
             restore_database(self.install, env, dump, self.root, operation, 'sha256:' + 'a' * 64)
         restore_database(self.install, env, dump, self.root, operation, 'sha256:' + 'a' * 64)
         restore_database(self.install, env, None, self.root, operation, 'sha256:' + 'a' * 64)
         self.assertEqual(self.install.imports, 1)
-        found = self.install.run(['psql', '-X', '-Atc', 'select value from manifest'],
-                                 env={**admin, 'PGDATABASE': target})
-        self.assertEqual(found.strip(), b'27')
+        found = self.install.run(['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-Atc',
+                                  "select value,embedding from manifest",
+                                  '-Atc', "select current_user=tableowner from pg_tables where tablename='manifest'",
+                                  '-Atc', "select not rolsuper from pg_roles where rolname=current_user",
+                                  '-Atc', "select extname from pg_extension where extname in ('vector', 'pg_trgm') order by extname",
+                                  '-Atc', "select bool_and(pg_get_userbyid(extowner)<>current_user) from pg_extension where extname<>'plpgsql'"],
+                                 env=pg_environment(env['DATABASE_URL']))
+        self.assertEqual(found.splitlines(), [b'27|[1,2,3]', b't', b't', b'pg_trgm', b'vector', b't'])
         with self.assertRaisesRegex(OpsError, 'OPS_RESTORE_DATABASE_EXISTS'):
             restore_database(self.install, env, dump, self.root, operation, 'sha256:' + 'b' * 64)
 
