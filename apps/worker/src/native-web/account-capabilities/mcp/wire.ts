@@ -3,7 +3,7 @@ import type { z as Zod } from 'zod';
 import {
   mcpModelHistoryLimit,
   mcpModelHistoryPinSchema,
-} from '@allrice/contracts/d-entry-model-disclosure-wire';
+} from '../model-disclosure-wire.js';
 
 export const accountMcpPath = '/v1/account-mcp';
 export const accountMcpResultKey = 'allrice/mcp-result';

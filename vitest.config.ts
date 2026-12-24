@@ -118,6 +118,12 @@ export default defineConfig({
             import.meta.url,
           ),
         ),
+        '@allrice/contracts/d-entry-model-disclosure-wire': fileURLToPath(
+          new URL(
+            './packages/contracts/src/d-entry-model-disclosure-wire.ts',
+            import.meta.url,
+          ),
+        ),
         '@allrice/contracts/mcp-services': fileURLToPath(
           new URL('./packages/contracts/src/mcp-services.ts', import.meta.url),
         ),
