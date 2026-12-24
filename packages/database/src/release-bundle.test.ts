@@ -186,8 +186,20 @@ describe.skipIf(!['darwin', 'linux'].includes(process.platform))('offline releas
         hostIdentity: releaseDigest('target host'),
         instanceKey: releaseDigest('target key'),
       };
-      await writeFile(path, JSON.stringify({ ...snapshot, restoreTarget }));
-      await sealBackupReceipt(root, privateKeyFile);
+      const unsigned = JSON.stringify({ ...snapshot, restoreTarget });
+      await writeFile(path, unsigned);
+      await expect(sealBackupReceipt(root, privateKeyFile)).rejects.toThrow('RELEASE_BUNDLE_RETIREMENT_REQUIRED');
+      const retired = join(dirname(root), 'retired.json');
+      await writeFile(retired, JSON.stringify({
+        operationId: snapshot.operationId,
+        manifestDigest: snapshot.releaseDigest,
+        snapshotDigest: releaseDigest(unsigned),
+        restoreTarget,
+        staging: root,
+      }), { mode: 0o600 });
+      await sealBackupReceipt(root, privateKeyFile, retired);
+      await writeFile(join(root, 'backup.sig'), 'partial signature');
+      await sealBackupReceipt(root, privateKeyFile, retired);
       expect(await verifyBackupReceipt(root, publicKeyFile)).toMatchObject({ restoreTarget });
       await writeFile(join(root, 'backup.json'), JSON.stringify({
         ...snapshot, restoreTarget: { ...restoreTarget, hostIdentity: releaseDigest('another host') },

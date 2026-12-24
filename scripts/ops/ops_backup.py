@@ -194,22 +194,32 @@ def backup(install, env, release, operation_id, destination, quiet, target_insta
         'payload': checksum(stage / 'data.age'), 'keys': checksum(stage / 'keys.age'),
         'wake': quiet['wake'],
     })
-    install.control(['seal-backup', stage, install.site['instancePrivateKey']])
+    sync_directory(stage)
+    sync_directory(stage.parent)
+    if target_installation:
+        # The snapshot remains unsigned until the source launch fence is
+        # durable. A crash can then resume signing and delivery from this record.
+        retired = {'operationId': operation_id, 'manifestDigest': release['manifestDigest'],
+                   'snapshotDigest': checksum(stage / 'snapshot.json'),
+                   'restoreTarget': target_installation, 'staging': str(stage), 'destination': str(target)}
+        atomic_json(install.retired, retired)
+        return publish_retired_backup(install, retired, destination)
+    verified = seal_backup(install, stage)
+    os.rename(stage, target)
+    sync_directory(target.parent)
+    return verified
+
+
+def seal_backup(install, stage, retirement=None):
+    args = ['seal-backup', stage, install.site['instancePrivateKey']]
+    if retirement is not None:
+        args.append(retirement)
+    install.control(args)
     verified = install.control(['verify-backup', stage, install.site['instancePublicKey']])
     for name in ('backup.json', 'backup.sig'):
         with (stage / name).open('rb') as stream:
             os.fsync(stream.fileno())
     sync_directory(stage)
-    sync_directory(stage.parent)
-    if target_installation:
-        # The signed transfer stays in private staging until retirement is
-        # durable. Record both locations so interrupted publication can resume.
-        atomic_json(install.retired, {'operationId': operation_id,
-                                     'manifestDigest': release['manifestDigest'],
-                                     'restoreTarget': target_installation,
-                                     'staging': str(stage), 'destination': str(target)})
-    os.rename(stage, target)
-    sync_directory(target.parent)
     return verified
 
 
@@ -224,7 +234,8 @@ def publish_retired_backup(install, retired, destination):
     info = directory.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
             'OPS_BACKUP_PUBLICATION_OWNER_CHANGED')
-    receipt = install.control(['verify-backup', directory, install.site['instancePublicKey']])
+    receipt = (install.control(['verify-backup', target, install.site['instancePublicKey']])
+               if published else seal_backup(install, stage, install.retired))
     require(receipt['sourceRetired'] and receipt['operationId'] == retired['operationId']
             and receipt['releaseDigest'] == retired['manifestDigest']
             and receipt['restoreTarget'] == retired['restoreTarget'],

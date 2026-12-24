@@ -2,11 +2,12 @@ import {
   createHash,
   createPrivateKey,
   createPublicKey,
+  randomUUID,
   sign,
   verify,
 } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, readdir, readlink, realpath, writeFile } from 'node:fs/promises';
+import { lstat, open, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createRequire } from 'node:module';
 import {
@@ -281,15 +282,27 @@ async function signedBytes(path: string, signature: string, publicKeyFile: strin
   return bytes;
 }
 
-async function signBytes(body: unknown, output: string, signature: string, privateKeyFile: string) {
+async function signBytes(body: unknown, output: string, signature: string, privateKeyFile: string, replace = false) {
   const path = await realpath(privateKeyFile);
   const info = await lstat(path);
   if ((info.mode & 0o077) || info.uid !== process.getuid?.()) invalid('SIGNING_KEY_MODE');
   const key = createPrivateKey(await boundedRead(path, 16 * 1024));
   if (key.asymmetricKeyType !== 'ed25519') invalid('SIGNING_KEY');
   const bytes = Buffer.from(JSON.stringify(body) + '\n');
-  await writeFile(output, bytes, { flag: 'wx' });
-  await writeFile(signature, sign(null, bytes, key), { flag: 'wx' });
+  const signatureBytes = sign(null, bytes, key);
+  for (const [path, content] of [[output, bytes], [signature, signatureBytes]] as const) {
+    if (!replace) {
+      await writeFile(path, content, { flag: 'wx' });
+      continue;
+    }
+    const staging = join(dirname(path), '.seal-' + randomUUID());
+    try {
+      await writeFile(staging, content, { flag: 'wx', mode: 0o600 });
+      await rename(staging, path);
+    } finally {
+      await rm(staging, { force: true });
+    }
+  }
   return releaseDigest(bytes);
 }
 
@@ -569,22 +582,39 @@ const backupReceipt = z.strictObject({
   keys: digest,
   wake: z.strictObject({ count: z.number().int().nonnegative(), digest }),
 });
+const restoreTarget = z.strictObject({ installationId: z.uuid(), hostIdentity: digest, instanceKey: digest });
 const BackupReceiptSchema = z.discriminatedUnion('sourceRetired', [
   backupReceipt.extend({ sourceRetired: z.literal(false) }),
   backupReceipt.extend({
     sourceRetired: z.literal(true),
-    restoreTarget: z.strictObject({ installationId: z.uuid(), hostIdentity: digest, instanceKey: digest }),
+    restoreTarget,
   }),
 ]);
 
-export async function sealBackupReceipt(directory: string, privateKeyFile: string) {
+export async function sealBackupReceipt(directory: string, privateKeyFile: string, retirementPath?: string) {
   const root = await realpath(directory);
-  const receipt = BackupReceiptSchema.parse(JSON.parse(
-    (await boundedRead(join(root, 'snapshot.json'), 64 * 1024)).toString(),
-  ));
+  const snapshot = await boundedRead(join(root, 'snapshot.json'), 64 * 1024);
+  const receipt = BackupReceiptSchema.parse(JSON.parse(snapshot.toString()));
+  if (receipt.sourceRetired) {
+    if (!retirementPath || basename(retirementPath) !== 'retired.json') invalid('RETIREMENT_REQUIRED');
+    const file = await lstat(retirementPath);
+    if (!file.isFile() || file.uid !== process.getuid?.() || file.mode & 0o077)
+      invalid('RETIREMENT_REQUIRED');
+    const retired = z.object({
+      operationId: z.uuid(),
+      manifestDigest: digest,
+      snapshotDigest: digest,
+      restoreTarget,
+      staging: z.string(),
+    }).parse(JSON.parse((await boundedRead(retirementPath, 64 * 1024)).toString()));
+    if (retired.operationId !== receipt.operationId || retired.manifestDigest !== receipt.releaseDigest ||
+        retired.snapshotDigest !== releaseDigest(snapshot) || retired.staging !== root ||
+        JSON.stringify(retired.restoreTarget) !== JSON.stringify(receipt.restoreTarget))
+      invalid('RETIREMENT_REQUIRED');
+  }
   for (const [path, checksum] of [['data.age', receipt.payload], ['keys.age', receipt.keys]] as const)
     if ((await fingerprint(join(root, path))).checksum !== checksum) invalid('BACKUP_FILE');
-  await signBytes(receipt, join(root, 'backup.json'), join(root, 'backup.sig'), privateKeyFile);
+  await signBytes(receipt, join(root, 'backup.json'), join(root, 'backup.sig'), privateKeyFile, receipt.sourceRetired);
   return receipt;
 }
 

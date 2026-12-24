@@ -474,7 +474,7 @@ function codexAuthorizationTick() {
     return;
   codexAuthorizationTask = runProducer('provider_authorization', async () => {
     await recoverProviderAuthorization();
-    await codexAuthorizationBroker.tick();
+    await codexAuthorizationBroker.tick(() => !stopping && productionAdmissionOpen());
   })
     .catch(() => console.error('[MET-167] authorization lifecycle failed'))
     .finally(() => {
