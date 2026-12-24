@@ -10706,10 +10706,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             const closeSubagentDialog = (dialog: Locator) =>
               dialog.getByRole('button', { name: '关闭', exact: true }).click();
-            const mcpDirectory = page.waitForResponse(
-              (reply) =>
-                new URL(reply.url()).pathname === '/api/v1/me/mcp-services',
-            );
+            let mcpDirectoryVerified = false;
+            async function openEmployeeSettings() {
+              if (mcpDirectoryVerified) {
+                await employeeTab.click();
+                return;
+              }
+              const [reply] = await Promise.all([
+                page.waitForResponse(
+                  (response) =>
+                    new URL(response.url()).pathname ===
+                    '/api/v1/me/mcp-services',
+                ),
+                employeeTab.click(),
+              ]);
+              expect(reply.status(), await reply.text()).toBe(200);
+              expect(
+                McpServiceDirectoryResponseSchema.parse(
+                  await reply.json(),
+                ).services.map(({ appKey }) => appKey),
+              ).toEqual(['notion', 'github', 'linear', 'gmail']);
+              mcpDirectoryVerified = true;
+            }
             for (const theme of ['light', 'dark'] as const) {
               if (!subagentArtifacts) break;
               await page.setViewportSize({ width: 1440, height: 900 });
@@ -10748,7 +10766,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 animations: 'disabled',
               });
               await closeSubagentDialog(manage);
-              await employeeTab.click();
+              await openEmployeeSettings();
               await subagentSwitch('产品策划').waitFor();
               await page.screenshot({
                 path: join(subagentArtifacts, `plugin-matrix-${theme}.png`),
@@ -10758,14 +10776,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await subagentEnabled.waitFor();
             }
             await page.emulateMedia({ colorScheme: null });
-            await employeeTab.click();
-            const mcpReply = await mcpDirectory;
-            expect(mcpReply.status(), await mcpReply.text()).toBe(200);
-            expect(
-              McpServiceDirectoryResponseSchema.parse(
-                await mcpReply.json(),
-              ).services.map(({ appKey }) => appKey),
-            ).toEqual(['notion', 'github', 'linear', 'gmail']);
+            await openEmployeeSettings();
             const currentSwitch = subagentSwitch('产品策划');
             await currentSwitch.waitFor();
             const [currentRow, peerRow] = await employeeChoiceTab('产品策划')
