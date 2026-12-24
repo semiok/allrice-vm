@@ -368,7 +368,8 @@ async function enableRecruitSkills(
   await writeSelections(tx, scope, states);
   await tx`select pg_notify(${dEntryAuthorityChannel}, jsonb_build_object(
     'schema',current_schema(),'table',${dEntryOfficialSkillChange}::text,'id',null,
-    'organizationId',${scope.organizationId}::text,'workspaceId',null,'personId',${scope.actor.id}::text
+    'organizationId',${scope.organizationId}::text,'workspaceId',null,'personId',${scope.actor.id}::text,
+    'officialSkillGrantOnly',true
   )::text)`;
 }
 

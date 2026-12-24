@@ -45,6 +45,7 @@ const changeSchema = z.object({
   personId: z.string().nullable(),
   scopeKind: z.enum(['instance', 'assignment', 'member']).nullish(),
   subjectId: z.string().nullish(),
+  officialSkillGrantOnly: z.boolean().optional(),
 });
 export type DEntryAuthorityChange = z.infer<typeof changeSchema>;
 type Change = DEntryAuthorityChange;
@@ -443,6 +444,7 @@ export async function subscribeDEntryScopedChanges(
     browserId?: string;
     grantId: string;
     targetId: string;
+    ignoreOfficialSkillGrants?: true;
     checkVm?: () => void;
   },
 ) {
@@ -525,6 +527,8 @@ export async function subscribeDEntryScopedChanges(
           if (
             change.table === dEntryOfficialSkillChange &&
             (!includeOfficialSkillChanges ||
+              (browser?.ignoreOfficialSkillGrants &&
+                change.officialSkillGrantOnly) ||
               (change.id && change.id !== identity.employeeInstanceId))
           )
             return;

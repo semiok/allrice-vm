@@ -90,8 +90,11 @@ import * as cloudGrants from './development-cloud-grants.ts';
 import * as serviceBuildIdentity from '../service-build-identity.ts';
 import {
   closeDEntryAuthorityFeeds,
+  createDEntryAuthorityFeed,
   subscribeDEntryEmployeeArchive,
+  type DEntryAuthorityChange,
 } from '../d-entry-authority.ts';
+import { dEntryOfficialSkillChange } from '../d-entry-authority-channel.ts';
 import { updateEmployeeRelease } from './employee-quality.ts';
 import * as folderTriggers from '../folder-triggers.ts';
 import { lockSchedulePrincipal } from '../native-schedule-authority.ts';
@@ -3299,12 +3302,43 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       skills: [{ id: source.id }],
     });
     expect((await f.order()).employeeInstanceIds).toEqual([starter.id]);
-    const result = await f.hire('market', requestId, 'team', [source.id]);
-    if (result.status !== 'hired') throw Error('missing recruitment receipt');
-    const selection = current(source, await readSelections(f.db, f.context));
-    expect(active(source, selection, result.employees[0]!.id)).toBe(true);
-    expect(active(source, selection, result.employees[1]!.id)).toBe(false);
-    expect(active(source, selection, starter.id)).toBe(false);
+    const feed = createDEntryAuthorityFeed(
+      process.env.ALLRICE_TEST_DATABASE_URL!,
+    );
+    const listener = new AbortController();
+    const skillChanges: DEntryAuthorityChange[] = [];
+    try {
+      await feed.subscribe(
+        {
+          changed(change) {
+            if (
+              change.table === dEntryOfficialSkillChange &&
+              change.organizationId === f.owner.organizationId &&
+              change.personId === f.owner.user.id
+            )
+              skillChanges.push(change);
+          },
+          lost: (error) => listener.abort(error),
+        },
+        listener.signal,
+      );
+      const result = await f.hire('market', requestId, 'team', [source.id]);
+      if (result.status !== 'hired') throw Error('missing recruitment receipt');
+      await feed.observeThroughCommit(listener.signal);
+      expect(skillChanges).toEqual([
+        expect.objectContaining({
+          id: null,
+          workspaceId: null,
+          officialSkillGrantOnly: true,
+        }),
+      ]);
+      const selection = current(source, await readSelections(f.db, f.context));
+      expect(active(source, selection, result.employees[0]!.id)).toBe(true);
+      expect(active(source, selection, result.employees[1]!.id)).toBe(false);
+      expect(active(source, selection, starter.id)).toBe(false);
+    } finally {
+      await feed.close();
+    }
   });
 
   it('employee market releases identity locks when attachment admission holds the skill lock', async () => {

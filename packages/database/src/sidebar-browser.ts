@@ -161,6 +161,8 @@ export async function readDEntrySidebarBrowser(
       browserId: row.id,
       grantId: row.grant_id,
       targetId: row.target_id,
+      // Recruitment can refresh account skill history without invalidating a viewer.
+      ignoreOfficialSkillGrants: true as const,
     },
   };
 }
