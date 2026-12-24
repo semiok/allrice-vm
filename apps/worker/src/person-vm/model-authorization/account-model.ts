@@ -1170,6 +1170,16 @@ export function createProductionAccountModel(
       Boolean(wanted.returnFileProofIds?.length);
     const assertSubagentGrant = createAccountSubagentModelCheck();
     const offeredMcp = wanted.mcpTools ?? [];
+    if (
+      offeredMcp.length &&
+      (teamReturnTask ||
+        offeredMcp.some(
+          (pin) =>
+            pin.workspaceId !== session.workspaceId ||
+            pin.employeeInstanceId !== session.employeeInstanceId,
+        ))
+    )
+      return denied();
     const mcpHistory = wanted.mcpHistory ?? [];
     const mcpAtFirstWrite = [...offeredMcp, ...mcpHistory];
     async function assertMcpAccess(

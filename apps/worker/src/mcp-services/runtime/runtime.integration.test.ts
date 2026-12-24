@@ -12,6 +12,8 @@ import * as database from '@allrice/database';
 import * as databaseClient from '../../../../../packages/database/src/core/client.ts';
 import {
   acknowledgeMcpRuntimeReceipt,
+  claimMcpRuntimeOperation,
+  lockMcpRuntimeConnections,
   mcpServiceScope,
   readMcpRuntimeDisclosure,
   readMcpRuntimeReceipt,
@@ -943,6 +945,176 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await expect(
           readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
         ).resolves.toBeNull();
+      } finally {
+        await f.close();
+      }
+    }, 20_000);
+
+    it('fails the MCP lock attempt with NOWAIT while employee archival holds its row', async () => {
+      const provider = vi.fn<typeof fetch>();
+      const f = await setup(provider);
+      const locked = deferred<void>();
+      const release = deferred<void>();
+      const archive = f.db.begin(async (tx) => {
+        await tx`update allrice_employee_instances set archived_at=clock_timestamp()
+          where id=${f.employee.id}`;
+        locked.resolve();
+        await release.promise;
+      });
+      try {
+        await Promise.race([
+          locked.promise,
+          archive.then(() => {
+            throw Error('Fixture archival finished before the write gate');
+          }),
+        ]);
+        // A blocking lock would hit statement_timeout (57014) before archival can release.
+        await expect(
+          f.db.begin(async (tx) => {
+            await tx`set local lock_timeout='0';`;
+            await tx`set local statement_timeout='1500ms';`;
+            await lockMcpRuntimeConnections(
+              tx,
+              f.person,
+              [f.employee.id],
+              ['gmail'],
+              true,
+            );
+          }),
+        ).rejects.toMatchObject({ code: '55P03' });
+        release.resolve();
+        await archive;
+        await expect(
+          f.invoke('send_email', 'archived', {
+            to: 'foo@example.test',
+            subject: 'status',
+            body: 'fixture',
+          }),
+        ).resolves.toEqual({ rejected: 403 });
+        expect(provider).not.toHaveBeenCalled();
+      } finally {
+        release.resolve();
+        await Promise.allSettled([archive]);
+        await f.close();
+      }
+    }, 20_000);
+
+    it('holds the original task for a dispatch in flight and lets the owner clear an expired dispatch', async () => {
+      const provider = vi.fn<typeof fetch>(async () =>
+        Response.json({ successful: true, data: { sent: true } }),
+      );
+      const f = await setup(provider);
+      try {
+        const args = {
+          to: 'foo@example.test',
+          subject: 'status',
+          body: 'fixture',
+        };
+        const proof = f.proof('send_email', 'lost-worker');
+        const id = accountMcpOperationId(proof);
+        await expect(
+          f.db.begin(async (tx) => {
+            await lockMcpRuntimeConnections(
+              tx,
+              f.person,
+              [f.employee.id],
+              ['gmail'],
+              true,
+            );
+            return claimMcpRuntimeOperation(
+              tx,
+              { ...f.person, appKey: 'gmail' },
+              {
+                id,
+                employeeInstanceId: f.employee.id,
+                nativeSessionId: proof.nativeSessionId,
+                taskId: proof.taskId,
+                tool: proof.name,
+                generation: 1,
+                argumentsDigest: mcpArgumentsDigest(args),
+              },
+            );
+          }),
+        ).resolves.toEqual({ claimed: true, id });
+        const unsettled = () =>
+          f.db.begin('read only', (tx) =>
+            database.hasUnsettledDEntryRootEffects(tx, f.root),
+          );
+        await expect(unsettled()).resolves.toBe(true);
+        await expect(
+          readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
+        ).resolves.toBeNull();
+        await expect(
+          acknowledgeMcpRuntimeReceipt(f.context, 'gmail', id, f.db),
+        ).resolves.toMatchObject({ outcome: 'dispatching' });
+
+        await f.db`update allrice_user_mcp_operation_receipts
+          set created_at=clock_timestamp()-interval '61 seconds' where id=${id}`;
+        await f.db.begin('read only', async (tx) => {
+          for (const lookup of [null, id])
+            await expect(
+              readMcpRuntimeReceipt(f.context, 'gmail', lookup, tx),
+            ).resolves.toMatchObject({ id, outcome: 'unknown' });
+        });
+        const blocked = await f.invoke('send_email', 'blocked', args);
+        expect(blocked.result?._meta?.[accountMcpResultKey]?.unknown).toBe(id);
+        expect(provider).not.toHaveBeenCalled();
+        const [original] =
+          await f.db`select outcome from allrice_user_mcp_operation_receipts where id=${id}`;
+        expect(original?.outcome).toBe('dispatching');
+        const locked = deferred<void>();
+        const release = deferred<void>();
+        const holdConnection = f.db.begin(async (tx) => {
+          await tx`select app_key from allrice_user_mcp_connections
+            where organization_id=${f.person.organizationId} and workspace_id=${f.person.workspaceId}
+              and person_id=${f.person.personId} and app_key='gmail' for no key update`;
+          locked.resolve();
+          await release.promise;
+        });
+        let expiredPortal: Promise<unknown> | undefined;
+        try {
+          await Promise.race([
+            locked.promise,
+            holdConnection.then(() => {
+              throw Error(
+                'Fixture released the connection before acknowledgement started',
+              );
+            }),
+          ]);
+          expiredPortal = expect(
+            acknowledgeMcpRuntimeReceipt(f.context, 'gmail', id, f.db, {
+              portalExpiresAt: Date.now() + 200,
+            }),
+          ).rejects.toMatchObject({ code: 'MCP_AUTHENTICATION_REQUIRED' });
+          await f.db`select pg_sleep(0.23)`;
+        } finally {
+          release.resolve();
+          await holdConnection;
+          await expiredPortal;
+        }
+        await expect(unsettled()).resolves.toBe(true);
+        await expect(
+          readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
+        ).resolves.toMatchObject({ id, outcome: 'unknown' });
+        await expect(
+          acknowledgeMcpRuntimeReceipt(f.context, 'gmail', id, f.db),
+        ).resolves.toMatchObject({ outcome: 'user_checked' });
+        await expect(unsettled()).resolves.toBe(false);
+        await expect(
+          readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
+        ).resolves.toBeNull();
+        const repeated = await f.invoke('send_email', 'lost-worker', args);
+        expect(repeated.result?._meta?.[accountMcpResultKey]).toEqual({
+          notDispatched: true,
+        });
+        expect(repeated.result?.content?.[0]?.text).toContain(
+          `${id}，状态 user_checked`,
+        );
+        expect(provider).not.toHaveBeenCalled();
+        await expect(
+          f.invoke('send_email', 'after-check', args),
+        ).resolves.toMatchObject({ result: { content: expect.any(Array) } });
+        expect(provider).toHaveBeenCalledOnce();
       } finally {
         await f.close();
       }

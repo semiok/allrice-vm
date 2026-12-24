@@ -5,6 +5,8 @@ import {
 } from '../../test/native-session.fixture.js';
 import { mountFixtureSessionController } from '../../test/native-session-controller.fixture.js';
 import { nativeDispatchInboxOutcome } from './account-capabilities/native-proof.js';
+import { accountMcpDispatchRecord } from './account-capabilities/mcp/wire.js';
+import type { McpModelDispatch } from './account-capabilities/mcp/history.js';
 import { getEventListeners, once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -66,6 +68,7 @@ import {
   nativeDelegationReceipt,
   nativeDelegationResult,
   nativeInboxFacts,
+  projectDelegationText,
   readAccountGuestSessionBinding,
   readAccountGuestSubagentGrant,
   readAccountGuestTeamGrant,
@@ -2670,6 +2673,56 @@ it('projects only completed text from the accepted delegation turn', () => {
   expect(
     nativeDelegationResult(log(events), prompt.id, 'other-request', true),
   ).toBeNull();
+  const protectedEvents: SessionEvent[] = [
+    insertion,
+    start,
+    used,
+    {
+      type: 'step/start',
+      seq: SessionSeq(3),
+      time: 3,
+      data: { turn: 1, step: 1 },
+    },
+    {
+      type: accountMcpDispatchRecord,
+      seq: SessionSeq(4),
+      time: 4,
+      data: {
+        anchor: 3,
+        kind: 'assistant',
+        pins: [
+          {
+            workspaceId: randomUUID(),
+            employeeInstanceId: randomUUID(),
+            appKey: 'gmail',
+            generation: 1,
+          },
+        ],
+      } satisfies McpModelDispatch,
+    } as unknown as SessionEvent,
+    { ...assistant, seq: SessionSeq(5) },
+    { ...completed, seq: SessionSeq(6) },
+  ];
+  for (const returning of [false, true]) {
+    expect(
+      projectDelegationText(
+        z,
+        log(events),
+        prompt.id,
+        original.requestId,
+        returning,
+      ),
+    ).toBe('I completed the delegated task.');
+    expect(
+      projectDelegationText(
+        z,
+        log(protectedEvents),
+        prompt.id,
+        original.requestId,
+        returning,
+      ),
+    ).toBeNull();
+  }
   const evolved = events.map((event) =>
     event.type === 'user/message'
       ? {

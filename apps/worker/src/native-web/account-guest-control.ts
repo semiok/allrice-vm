@@ -3059,7 +3059,7 @@ export function createAccountSteerInboxCommands(
   };
 }
 
-function projectDelegationText(
+export function projectDelegationText(
   z: typeof Zod,
   inspection: Parameters<typeof nativeDelegationResult>[0],
   messageId: string,

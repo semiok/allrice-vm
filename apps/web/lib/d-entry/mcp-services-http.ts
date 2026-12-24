@@ -565,20 +565,12 @@ async function projectMcpReceipt(
   };
 }
 
-export async function getPendingMcpServiceReceipt(
-  request: Request,
-  route: AppRoute,
-) {
-  try {
+export function getPendingMcpServiceReceipt(request: Request, route: AppRoute) {
+  return publishResource(request, async (publish) => {
     const app = await parseApp(route);
     const context = await authority(request);
-    const value = await withQueuedDatabaseRead(request.signal, () =>
-      projectMcpReceipt(context, app, null),
-    );
-    return Response.json(value, { headers: privateHeaders });
-  } catch (error) {
-    return problem(error);
-  }
+    await publish(context, (tx) => projectMcpReceipt(context, app, null, tx));
+  });
 }
 
 async function parseReceipt(route: ReceiptRoute) {
@@ -589,20 +581,12 @@ async function parseReceipt(route: ReceiptRoute) {
   };
 }
 
-export async function getMcpServiceReceipt(
-  request: Request,
-  route: ReceiptRoute,
-) {
-  try {
+export function getMcpServiceReceipt(request: Request, route: ReceiptRoute) {
+  return publishResource(request, async (publish) => {
     const { app, id } = await parseReceipt(route);
     const context = await authority(request);
-    const value = await withQueuedDatabaseRead(request.signal, () =>
-      projectMcpReceipt(context, app, id),
-    );
-    return Response.json(value, { headers: privateHeaders });
-  } catch (error) {
-    return problem(error);
-  }
+    await publish(context, (tx) => projectMcpReceipt(context, app, id, tx));
+  });
 }
 
 export function acknowledgeMcpServiceReceipt(
@@ -616,7 +600,14 @@ export function acknowledgeMcpServiceReceipt(
       await bodyJson(request),
     );
     const context = await authority(request);
-    await acknowledgeMcpRuntimeReceipt(context, app, id);
+    await acknowledgeMcpRuntimeReceipt(context, app, id, undefined, {
+      portalExpiresAt: brandMediaPortalDeadline(
+        request,
+        context,
+        context.workspaceId,
+      ),
+      signal: request.signal,
+    });
     await publish(context, (tx) => projectMcpReceipt(context, app, id, tx));
   });
 }

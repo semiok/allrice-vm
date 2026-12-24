@@ -1,4 +1,6 @@
 import { stageDEntryTaskWake } from '../d-entry-task-queue/wakeups.ts';
+import { readDEntryLoginDispatchDeadline } from '../d-entry-account-model-selection.ts';
+import { monotonicPortalDeadline } from '../d-entry-account-publication.ts';
 import { readLockedDEntryGoalModelAdmission } from '../d-entry-task-queue/goal-admission.ts';
 import { goalEvidence } from '../d-entry-goal-evidence.ts';
 import type {
@@ -187,6 +189,18 @@ type OperationRow = McpOperationReceipt & {
   arguments_digest: string;
 };
 
+function expiredMcpDispatch(sql: Sql) {
+  return sql`outcome='dispatching' and created_at <= clock_timestamp() - interval '60 seconds'`;
+}
+
+function pendingMcpOutcome(sql: Sql) {
+  return sql`outcome in ('dispatching','unknown') and (outcome='unknown' or (${expiredMcpDispatch(sql)}))`;
+}
+
+function visibleMcpOutcome(sql: Sql) {
+  return sql`case when ${expiredMcpDispatch(sql)} then 'unknown' else outcome end`;
+}
+
 /** The connection row orders admission against opt-outs. Each native
  * occurrence has its own slot; only an uncertain provider outcome stops
  * admission of a new operation for the app. */
@@ -195,11 +209,10 @@ export async function claimMcpRuntimeOperation(
   scope: McpServiceAppScope,
   call: McpReceiptIdentity,
 ) {
-  await tx`update allrice_user_mcp_operation_receipts set outcome='unknown'
-    where ${appFilter(tx, scope)} and outcome='dispatching'
-      and created_at <= clock_timestamp() - interval '60 seconds'`;
   const [prior] = await tx<OperationRow[]>`
-    select * from allrice_user_mcp_operation_receipts
+    select id, tool, ${visibleMcpOutcome(tx)} as outcome, provider_reference,
+      employee_instance_id, native_session_id, task_id, connection_generation, arguments_digest
+    from allrice_user_mcp_operation_receipts
     where ${appFilter(tx, scope)} and id=${call.id}`;
   if (prior) {
     if (
@@ -214,8 +227,9 @@ export async function claimMcpRuntimeOperation(
     return { claimed: false as const, receipt: prior };
   }
   const [pending] = await tx<McpOperationReceipt[]>`
-    select id, tool, outcome, provider_reference from allrice_user_mcp_operation_receipts
-    where ${appFilter(tx, scope)} and outcome='unknown'
+    select id, tool, 'unknown' as outcome, provider_reference
+    from allrice_user_mcp_operation_receipts
+    where ${appFilter(tx, scope)} and ${pendingMcpOutcome(tx)}
     order by created_at, id limit 1`;
   if (pending) return { claimed: false as const, receipt: pending };
   const [inserted] = await tx<{ id: string }[]>`
@@ -293,9 +307,10 @@ export async function readMcpRuntimeReceipt(
 ) {
   const scope = { ...mcpServiceScope(context), appKey };
   const [row] = await sql<McpOperationReceipt[]>`
-    select id, tool, outcome, provider_reference from allrice_user_mcp_operation_receipts
+    select id, tool, ${visibleMcpOutcome(sql)} as outcome, provider_reference
+    from allrice_user_mcp_operation_receipts
     where ${appFilter(sql, scope)}
-      and ${id === null ? sql`outcome='unknown'` : sql`id=${id}`}
+      and ${id === null ? pendingMcpOutcome(sql) : sql`id=${id}`}
       and ${liveMcpServiceSubject(sql, scope)}
     order by created_at, id limit 1`;
   return row ?? null;
@@ -308,19 +323,33 @@ export function acknowledgeMcpRuntimeReceipt(
   appKey: McpServiceAppKey,
   id: string,
   sql = mcpDatabase(),
+  options?: { portalExpiresAt?: number | undefined; signal?: AbortSignal },
 ) {
+  const portalExpiresAt = options?.portalExpiresAt;
+  const portal = monotonicPortalDeadline(portalExpiresAt);
   return withMcpServiceWrite(context, sql, async (tx, subject) => {
+    const loginDeadline = await readDEntryLoginDispatchDeadline(tx, context);
+    const assertCurrent = () => {
+      options?.signal?.throwIfAborted();
+      if (
+        performance.now() >= Math.min(loginDeadline, portal.publishBefore) ||
+        (portalExpiresAt !== undefined && Date.now() >= portalExpiresAt)
+      )
+        throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
+    };
     const scope = { ...subject, appKey };
     await tx`select app_key from allrice_user_mcp_connections
       where ${appFilter(tx, scope)} for no key update`;
+    assertCurrent();
     const [checked] = await tx<
       { task_id: string }[]
     >`update allrice_user_mcp_operation_receipts set
-      outcome=case when outcome='unknown' then 'user_checked' else outcome end,
+      outcome=case when outcome='succeeded' then outcome else 'user_checked' end,
       settled_at=coalesce(settled_at, clock_timestamp()),
       acknowledged_at=clock_timestamp()
       where ${appFilter(tx, scope)} and id=${id} and acknowledged_at is null
-        and (outcome='succeeded' or (outcome='unknown' and created_at < clock_timestamp() - interval '60 seconds'))
+        and (outcome='succeeded' or (${pendingMcpOutcome(tx)}
+          and created_at <= clock_timestamp() - interval '60 seconds'))
       returning task_id`;
     if (checked)
       await stageDEntryTaskWake(tx, {
@@ -328,7 +357,9 @@ export function acknowledgeMcpRuntimeReceipt(
         taskId: checked.task_id,
         kind: 'observe',
       });
-    return readMcpRuntimeReceipt(context, appKey, id, tx);
+    const receipt = await readMcpRuntimeReceipt(context, appKey, id, tx);
+    assertCurrent();
+    return receipt;
   });
 }
 

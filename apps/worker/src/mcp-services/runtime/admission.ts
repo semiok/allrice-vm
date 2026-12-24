@@ -423,7 +423,7 @@ export function createMcpRuntimeAdmission(
             throw denied();
           await assertDEntryA2WriteOpen(tx, binding, {
             pinRoot: true,
-            publication: input.write ? 'dispatch' : true,
+            publication: input.write || input.operationId ? 'dispatch' : true,
             signal,
           });
           if (input.operationId)
