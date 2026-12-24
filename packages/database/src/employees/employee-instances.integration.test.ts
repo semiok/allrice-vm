@@ -2797,7 +2797,12 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
                   select active.pid from pg_stat_activity active
                   join queue on queue.pid=any(pg_blocking_pids(active.pid))
                 )
-                select pid from queue where pid<>${pid}
+                select active.pid from queue
+                join pg_stat_activity active using (pid)
+                where active.pid<>${pid}
+                  and active.application_name=current_setting('application_name')
+                  and active.backend_type='client backend'
+                  and active.query like 'select id from allrice_users%for no key update'
               `;
             expect(blocked).toHaveLength(2);
           },

@@ -21,6 +21,7 @@ import {
 import { createBrowserArtifacts } from './browser-artifacts';
 import {
   nativeConversation,
+  clickSidebarNewSession,
   timeIdleNewSessionClick,
 } from './new-session-guide.browser-cases';
 import {
@@ -2329,7 +2330,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             name: '和 ' + name.b + ' 开新会话',
             exact: true,
           });
-          await plus.click();
+          await clickSidebarNewSession(plus);
           const retry = page.getByRole('button', { name: '重试', exact: true });
           await retry.waitFor({ timeout: 7_000 });
           await expect
@@ -2394,7 +2395,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             await page.waitForFunction(previousSelectionConfirmed, first.root, {
               timeout: 7_000,
             });
-            await plus.click();
+            await clickSidebarNewSession(plus);
             await expect.poll(() => replacement).toBeDefined();
             const newRoot = replacement!;
             await page
@@ -2529,7 +2530,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         name: '和 ' + name.b + ' 开新会话',
       });
       try {
-        await plus.click();
+        await clickSidebarNewSession(plus);
         await expect.poll(() => blankRoots.size).toBe(1);
         const first = [...blankRoots.values()][0]!;
         await page
@@ -2537,7 +2538,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           .getByRole('textbox')
           .waitFor();
         await pauseAutomation(first);
-        await plus.click();
+        await clickSidebarNewSession(plus);
         await expect.poll(() => blankRoots.size).toBe(2);
         const next = [...blankRoots.values()][1]!;
         await page
@@ -2587,10 +2588,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             },
           });
         });
-        await sidebar
-          .getByRole('treeitem', { name: name.b, exact: true })
-          .hover();
-        await plus.click();
+        await clickSidebarNewSession(plus);
         await entered.promise;
         const group = sidebar.getByRole('region', {
           name: name.c,
@@ -2611,10 +2609,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
           third.root.threadId,
         );
-        await sidebar
-          .getByRole('treeitem', { name: name.b, exact: true })
-          .hover();
-        await plus.click();
+        await clickSidebarNewSession(plus);
         await page.waitForFunction(
           (thread) => window.__f0.selection().thread === thread,
           operationId,
@@ -2671,7 +2666,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await sidebar.locator(`[data-row-key="session:${hidden}"]`).count(),
         ).toBe(0);
         await editor.fill('这段文字只存在于切走前的草稿。');
-        await plus.click();
+        await clickSidebarNewSession(plus);
         expect(await editor.innerText()).toBe('这段文字只存在于切走前的草稿。');
         expect(blankRoots.size).toBe(1);
         const group = sidebar.getByRole('region', {

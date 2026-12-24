@@ -190,6 +190,7 @@ import {
   verifyDraftComposerParity,
   recordComposerFrames,
   recordFirstPromptComposer,
+  clickSidebarNewSession,
   timeIdleNewSessionClick,
   recordGuidePaints,
   verifyComposerFrames,
@@ -4304,26 +4305,30 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
             async directory(login, signal, query) {
               const anchor = fixtureAnchor(this);
-              return query
-                ? {
-                    revision: directory.revision,
-                    ...(await readDEntryAccountDirectory(
-                      login,
-                      mentionScope,
-                      vmId,
-                      signal,
-                      {
-                        allowArchivedAnchor: true,
-                        activeDraftThreadId: directory.workspace.sessions.some(
-                          (row) => row.id === anchor && row.awaitingFirstPrompt,
-                        )
-                          ? anchor
-                          : undefined,
-                        ...query,
-                      },
-                    )),
-                  }
-                : browserDirectory(anchor);
+              const refreshMarket =
+                selectedScenario === 'market-native-session' && !query;
+              if (!query && !refreshMarket) return browserDirectory(anchor);
+              const revision = refreshMarket
+                ? ++directory.revision
+                : directory.revision;
+              const snapshot = await readDEntryAccountDirectory(
+                login,
+                mentionScope,
+                vmId,
+                signal,
+                {
+                  allowArchivedAnchor: true,
+                  activeDraftThreadId: directory.workspace.sessions.some(
+                    (row) => row.id === anchor && row.awaitingFirstPrompt,
+                  )
+                    ? anchor
+                    : undefined,
+                  ...query,
+                },
+              );
+              if (refreshMarket)
+                directory.workspace.employees = snapshot.workspace.employees;
+              return { revision, ...snapshot };
             },
             async select(next, request, signal, publish) {
               if (benchmarkDocument) {
@@ -5760,7 +5765,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
             await page.route(selectUrl, delayCreation);
             try {
-              await plus.click();
+              await clickSidebarNewSession(plus);
               const scene = page.getByRole('heading', {
                 name: '正在启动工作空间',
                 exact: true,
@@ -6085,9 +6090,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               // A newer automation click owns navigation even before the
               // native schedule slot registers or the create reply arrives.
               const previousDrafts = explicitCreates.length;
-              await sidebar
-                .getByRole('button', { name: '和 产品策划 开新会话' })
-                .click();
+              await clickSidebarNewSession(
+                sidebar.getByRole('button', { name: '和 产品策划 开新会话' }),
+              );
               await expect
                 .poll(() => explicitCreates.length)
                 .toBe(previousDrafts + 1);
@@ -6152,9 +6157,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   ]),
                 };
                 await expect.poll(readComposer).toMatchObject(ready);
-                await sidebar
-                  .getByRole('button', { name: '和 数据分析 开新会话' })
-                  .click();
+                await clickSidebarNewSession(
+                  sidebar.getByRole('button', { name: '和 数据分析 开新会话' }),
+                );
                 await waitForAccountFixture(
                   'Host received the pending native create',
                   createReceived.promise,
@@ -6221,9 +6226,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await waitForFocusedRoot(pendingB);
 
               const returnAddress = page.url();
-              await sidebar
-                .getByRole('button', { name: '和 产品策划 开新会话' })
-                .click();
+              await clickSidebarNewSession(
+                sidebar.getByRole('button', { name: '和 产品策划 开新会话' }),
+              );
               await waitForFocusedRoot(originalDraft);
               unlistedThread = first.threadId;
               directory.revision++;
@@ -6547,7 +6552,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             } finally {
               releaseCatalog.resolve();
             }
-            await plus.click();
+            await clickSidebarNewSession(plus);
             await waitForFocusedRoot(admitted);
             expect(explicitCreates).toHaveLength(1);
             expect(
@@ -6974,9 +6979,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   exact: true,
                 });
                 if (await expand.isVisible()) await expand.click();
-                await page
-                  .getByRole('button', { name: /和 产品策划 开新会话/ })
-                  .click();
+                await clickSidebarNewSession(
+                  page.getByRole('button', { name: /和 产品策划 开新会话/ }),
+                );
                 await expect.poll(() => explicitCreates.length).toBe(1);
                 const draft = explicitCreates[0]!;
                 await waitForFocusedRoot(draft);
@@ -7161,9 +7166,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   );
                 });
                 void creationRequest.catch(() => {});
-                await page
-                  .getByRole('button', { name: /和 产品策划 开新会话/ })
-                  .click();
+                await clickSidebarNewSession(
+                  page.getByRole('button', { name: /和 产品策划 开新会话/ }),
+                );
                 const reply = await (await creationRequest).response();
                 expect(reply?.status()).toBe(200);
                 const receipt = accountSelectReceiptSchema.parse(
@@ -7752,7 +7757,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const newVisible = async (employee: string) => {
               await openSidebar();
               const count = explicitCreates.length;
-              await plus(employee).click();
+              await clickSidebarNewSession(plus(employee));
               await expect.poll(() => explicitCreates.length).toBe(count + 1);
               const root = explicitCreates.at(-1)!;
               await waitForFocusedRoot(root);
@@ -8067,7 +8072,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   attempts.push(request.method());
               });
               await openSidebar();
-              await plus('产品策划').click();
+              await clickSidebarNewSession(plus('产品策划'));
               const withdraw = page.getByRole('button', {
                 name: '撤销尚未受理的提交',
                 exact: true,
@@ -8259,7 +8264,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 };
                 await page.route(rpcUrl, holdCatalog);
                 try {
-                  await plus('产品策划').click();
+                  await clickSidebarNewSession(plus('产品策划'));
                   await waitForAccountFixture(
                     'schedule read for the reselected draft',
                     enteredCatalog.promise,
@@ -8291,7 +8296,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   );
                 }, a);
                 await openSidebar();
-                await plus('数据分析').click();
+                await clickSidebarNewSession(plus('数据分析'));
                 await waitForFocusedRoot(focused);
                 await expect.poll(evidence).toEqual(expectedEvidence);
               }
@@ -8312,7 +8317,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ).toBe(scenario === 'renew-plus' ? 1 : 2);
               if (scenario === 'renew-other-employee') {
                 await openSidebar();
-                await plus('产品策划').click();
+                await clickSidebarNewSession(plus('产品策划'));
                 await waitForFocusedRoot(a);
                 await expect.poll(evidence).toEqual(originalEvidence);
                 await attachment().waitFor();
@@ -8562,7 +8567,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
                 if (await showSidebar.isVisible()) await showSidebar.click();
                 const createsBefore = explicitCreates.length;
-                await plus('产品策划', other).click();
+                await clickSidebarNewSession(plus('产品策划', other));
                 await expect
                   .poll(() => explicitCreates.length)
                   .toBe(createsBefore + 1);
@@ -8600,7 +8605,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }
                 if (scenario === 'tabs-rejected-retry') {
                   await openSidebar();
-                  await plus('产品策划').click();
+                  await clickSidebarNewSession(plus('产品策划'));
                   await waitForFocusedRoot(original);
                   allowRetry = true;
                   revealReceipt = true;
@@ -8742,7 +8747,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await clickSidebarSession(/^数据分析$/, pendingB.threadId);
                 await waitForFocusedRoot(pendingB);
                 await openSidebar();
-                await plus('产品策划').click();
+                await clickSidebarNewSession(plus('产品策划'));
                 await waitForFocusedRoot(original);
                 expect(explicitCreates).toHaveLength(1);
               }
@@ -14871,9 +14876,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             async openDraft() {
               await editor(created).fill(retainedParityDraft);
               await expandComposerSidebar();
-              await sidebar
-                .getByRole('button', { name: /和 产品策划 开新会话/ })
-                .click();
+              await clickSidebarNewSession(
+                sidebar.getByRole('button', { name: /和 产品策划 开新会话/ }),
+              );
               await page.waitForURL(
                 (url) =>
                   url.searchParams.get('mode') === 'draft' &&
@@ -14918,7 +14923,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await plus.waitFor();
           const openingDraft = '会话就绪后写下这条草稿';
           await editor(created).fill(openingDraft);
-          await plus.click();
+          await clickSidebarNewSession(plus);
           await page.waitForURL(
             (url) => url.searchParams.get('mode') === 'draft',
           );
@@ -17545,9 +17550,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(Math.max(...cleanRefocus)).toBeLessThan(200);
           phase = 'native-model-selection';
           await expandComposerSidebar();
-          await page
-            .getByRole('button', { name: '和 产品策划 开新会话', exact: true })
-            .click();
+          await clickSidebarNewSession(
+            page.getByRole('button', {
+              name: '和 产品策划 开新会话',
+              exact: true,
+            }),
+          );
           const offRoot = explicitCreates.at(-1)!;
           await waitForFocusedRoot(offRoot);
           const offEditor = editor(offRoot);
@@ -17695,7 +17703,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
           await page.route(packRoute, fillPack);
           try {
-            await zeroPlus.click();
+            await clickSidebarNewSession(zeroPlus);
             await expect
               .poll(() => explicitCreates.at(-1)?.employeeInstanceId)
               .toBe(zero.id);
