@@ -81,6 +81,7 @@ export function inspectLoginPage(
       ) &&
       !verification(field) &&
       (field.type === 'tel' ||
+        /* r1-exempt(external-text): 识别第三方网页账号字段标签，真人权限单独核验 */
         /手机号|手機號|手机号码|电话号码|账号|帐号|帳號|邮箱|\b(?:phone|mobile|username|account|email|tel)\b/i.test(
           fieldLabel(field),
         ))
@@ -89,6 +90,7 @@ export function inspectLoginPage(
   function verification(field: HTMLInputElement) {
     return (
       ['text', 'number', 'tel', 'password'].includes(field.type) &&
+      /* r1-exempt(external-text): 识别第三方网页验证码字段标签，作为登录界面证据 */
       /验证码|驗證碼|短信校验码|one-time-code|\botp\b|(?:sms|verification|login)[ _-]*(?:code|token)/i.test(
         fieldLabel(field),
       )
@@ -124,7 +126,11 @@ export function inspectLoginPage(
       : !field.form && scope.contains(field);
   }
   function explicitQr(el: Element) {
-    return visible(el) && scanHeading.test(el.getAttribute('alt') ?? label(el));
+    return (
+      visible(el) &&
+      /* r1-exempt(external-text): 识别第三方网页二维码的可访问名称 */
+      scanHeading.test(el.getAttribute('alt') || label(el))
+    );
   }
   const regions = new Map<Element, boolean>();
   function loginRegion(scope: Element) {
@@ -153,7 +159,10 @@ export function inspectLoginPage(
         return scope instanceof HTMLFormElement ? owner === scope : !owner;
       });
     const loginContext =
-      headings.some((heading) => loginHeading.test(heading)) ||
+      headings.some((heading) =>
+        /* r1-exempt(external-text): 识别第三方网页登录区的可见标题 */
+        loginHeading.test(heading),
+      ) ||
       /(?:^|[\s_-])(?:login|sign-?in)(?:[\s_-]|$)/i.test(
         [
           scope.id,
@@ -161,16 +170,26 @@ export function inspectLoginPage(
           scope.getAttribute('data-testid'),
         ].join(' '),
       ) ||
-      buttons.some((button) => loginAction.test(label(button)));
+      buttons.some((button) =>
+        /* r1-exempt(external-text): 识别第三方网页的登录按钮标签 */
+        loginAction.test(label(button)),
+      );
     const fields = inputs.filter((field) => ownedField(scope, field));
     const sms =
       loginContext &&
       fields.some(account) &&
       (fields.some(verification) ||
-        buttons.some((button) => smsAction.test(label(button))));
+        buttons.some((button) =>
+          /* r1-exempt(external-text): 识别第三方网页的短信验证码按钮标签 */
+          smsAction.test(label(button)),
+        ));
     const qr =
+      /* r1-exempt(external-text): 识别第三方网页局部区域的扫码登录说明 */
       (scanHeading.test(label(scope)) ||
-        headings.some((caption) => scanHeading.test(caption))) &&
+        headings.some((caption) =>
+          /* r1-exempt(external-text): 识别第三方网页的扫码登录标题 */
+          scanHeading.test(caption),
+        )) &&
       Array.from(
         scope.querySelectorAll(
           'img,canvas,svg,[role="img"],[class*="qrcode" i],[class*="qr-code" i]',
@@ -261,9 +280,12 @@ export function inspectLoginPage(
     : input && form
       ? Array.from(form.elements).find(submitControl)
       : undefined;
-  const explicitAction =
-    button &&
-    (loginAction.test(label(button)) || smsAction.test(label(button)));
+  const buttonLabel = button ? label(button) : '';
+  // r1-exempt(external-text): 识别真人已点击的第三方网页登录按钮类型
+  const loginControl = loginAction.test(buttonLabel);
+  // r1-exempt(external-text): 识别真人已点击的第三方网页验证码按钮类型
+  const smsControl = smsAction.test(buttonLabel);
+  const explicitAction = loginControl || smsControl;
   const implicitLogin =
     input &&
     (input.matches(privateField) || account(input) || verification(input));
@@ -272,6 +294,7 @@ export function inspectLoginPage(
     form && privateFields.some((field) => field.form === form);
   const legacySubmit =
     nativeCredential &&
+    /* r1-exempt(external-text): 识别第三方原生登录表单的提交按钮标签 */
     /^(?:continue|next|submit|ok|继续|下一步|提交|确认)?$/i.test(
       submitter ? label(submitter) : '',
     );
@@ -281,10 +304,16 @@ export function inspectLoginPage(
     (submitControl(button) || input) &&
     (!submitter || !submitter.matches(':disabled,[aria-disabled="true"]')) &&
     (explicitAction || implicitLogin || legacySubmit) &&
-    (submitter?.getAttribute('formmethod') ?? form.method).toLowerCase() ===
-      'post'
+    (
+      submitter?.getAttribute('formmethod') ??
+      Element.prototype.getAttribute.call(form, 'method') ??
+      'get'
+    ).toLowerCase() === 'post'
   ) {
-    const action = submitter?.getAttribute('formaction') ?? form.action;
+    const action =
+      submitter?.getAttribute('formaction') ??
+      Element.prototype.getAttribute.call(form, 'action') ??
+      location.href;
     if (URL.canParse(action, location.href)) {
       const address = new URL(action, location.href);
       address.hash = '';
@@ -363,15 +392,20 @@ function localLoginPath(pathname: string) {
   );
 }
 
+export function delegatedLoginOrigin(pageOrigin: string) {
+  return pageOrigin === 'https://www.xiaohongshu.com' ||
+    pageOrigin === 'https://www.rednote.com'
+    ? 'https://edith.xiaohongshu.com'
+    : null;
+}
+
 export function spaLoginEndpoint(pageOrigin: string, url: URL) {
   if (url.protocol !== 'https:' || url.username || url.password) return false;
   if (url.origin === pageOrigin && localLoginPath(url.pathname)) return true;
   // RedNote's public sign-in client delegates to this exact production host.
   // The send/verify/sign-in and QR endpoints do not cover its account writes.
   return (
-    (pageOrigin === 'https://www.xiaohongshu.com' ||
-      pageOrigin === 'https://www.rednote.com') &&
-    url.origin === 'https://edith.xiaohongshu.com' &&
+    url.origin === delegatedLoginOrigin(pageOrigin) &&
     /^\/api\/sns\/web\/(?:v1\/login\/(?:send_code|check_code|code|qrcode\/(?:create|status))|v2\/login\/(?:send_code|code|security_code))$/.test(
       url.pathname,
     )

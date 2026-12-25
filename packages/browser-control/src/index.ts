@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { snapshotControls } from './observation.ts';
 import {
+  delegatedLoginOrigin,
   inspectLoginPage,
   spaLoginEndpoint,
   type LoginGesture,
@@ -418,7 +419,13 @@ export async function createControlledBrowserRenderer(
           clearLoginSubmission();
           // Send the measured bytes even when Chromium has a separate body
           // source. Playwright owns the cached buffer, so leave it intact.
-          await route.fallback({ postData: loginPermit.body });
+          try {
+            await route.fallback({ postData: loginPermit.body });
+          } catch (error) {
+            if (submissionRequest === request && !loginRedirectNetworkId)
+              finishLoginRequest();
+            throw error;
+          }
           return;
         }
         const declared = request.headers()['content-length'];
@@ -634,6 +641,7 @@ export async function createControlledBrowserRenderer(
         const changed =
           error instanceof Error &&
           (error.message === 'BROWSER_OBSERVATION_CHANGED' ||
+            /* r1-exempt(external-text): 归类 Playwright 固定错误文案并仅重试只读观察 */
             /Execution context was destroyed|Cannot find (?:context with specified id|object with given id)|JSHandles can be evaluated only in the context they were created/.test(
               error.message,
             ));
@@ -838,95 +846,110 @@ export async function createControlledBrowserRenderer(
     privateDraftLongest = privateDraft = '';
   }
   function loginSession() {
-    return (loginCdp ??= context.newCDPSession(page).then(async (session) => {
-      session.on('Runtime.bindingCalled', (event) => {
-        const grant = loginSubmission;
-        if (
-          event.name === loginBinding &&
-          grant?.contextId === event.executionContextId &&
-          grant.gestureId === event.payload &&
-          !grant.triggered &&
-          currentLoginSubmission(grant)
-        ) {
-          clearTimeout(grant.expiry);
-          grant.triggered = true;
-          grant.expiresAt = performance.now() + loginSubmissionMs;
-          grant.expiry = setTimeout(
-            clearLoginSubmission,
-            loginSubmissionMs,
-          ).unref();
-        }
-      });
-      session.on(
-        'Runtime.executionContextDestroyed',
-        ({ executionContextId }) => {
-          if (loginSubmission?.contextId === executionContextId)
-            clearLoginSubmission();
-        },
-      );
-      session.on('Runtime.executionContextsCleared', clearLoginSubmission);
-      await session.send('Runtime.enable');
-      await session.send('Runtime.addBinding', {
-        name: loginBinding,
-        executionContextName: loginWorld,
-      });
-      function settleRedirectChain(event: { requestId: string }) {
-        if (event.requestId === loginRedirectNetworkId) finishLoginRequest();
-      }
-      session.on('Network.loadingFinished', settleRedirectChain);
-      session.on('Network.loadingFailed', settleRedirectChain);
-      session.on('Fetch.requestPaused', async (event) => {
-        const {
-          requestId,
-          networkId,
-          responseStatusCode: status,
-          request,
-        } = event;
-        try {
-          const sent = submissionRequest;
-          const original =
-            request.method === 'POST' && sent?.url() === request.url;
-          if (original || (networkId && networkId === loginRedirectNetworkId)) {
-            if (original && (status === 307 || status === 308))
-              throw Error('BROWSER_LOGIN_REDIRECT_DENIED');
-            const location = event.responseHeaders?.find(
-              ({ name }) => name.toLowerCase() === 'location',
-            )?.value;
-            if (
-              location &&
-              status !== undefined &&
-              status >= 300 &&
-              status < 400
-            ) {
-              const target = new URL(location, request.url);
-              reserveRequest();
-              if (
-                !networkId ||
-                ![301, 302, 303, 307, 308].includes(status) ||
-                target.origin !== new URL(request.url).origin ||
-                !(await options.authorizeUrl(target.href))
-              )
-                throw Error('BROWSER_LOGIN_REDIRECT_DENIED');
-              await options.assertCurrent();
-              if (closed || submissionRequest !== sent)
-                throw Error('BROWSER_LOGIN_REDIRECT_DENIED');
-              // Playwright finishes the original request before reporting the
-              // next hop. Chromium keeps the network ID until the whole chain ends.
-              loginRedirectNetworkId = networkId;
-            }
+    return (loginCdp ??= context
+      .newCDPSession(page)
+      .then(async (session) => {
+        session.on('Runtime.bindingCalled', (event) => {
+          const grant = loginSubmission;
+          if (
+            event.name === loginBinding &&
+            grant?.contextId === event.executionContextId &&
+            grant.gestureId === event.payload &&
+            !grant.triggered &&
+            currentLoginSubmission(grant)
+          ) {
+            clearTimeout(grant.expiry);
+            grant.triggered = true;
+            grant.expiresAt = performance.now() + loginSubmissionMs;
+            grant.expiry = setTimeout(
+              clearLoginSubmission,
+              loginSubmissionMs,
+            ).unref();
           }
-          await session.send('Fetch.continueResponse', { requestId });
-        } catch {
-          await session
-            .send('Fetch.failRequest', {
-              requestId,
-              errorReason: 'BlockedByClient',
-            })
-            .catch(() => undefined);
+        });
+        session.on(
+          'Runtime.executionContextDestroyed',
+          ({ executionContextId }) => {
+            if (loginSubmission?.contextId === executionContextId)
+              clearLoginSubmission();
+          },
+        );
+        session.on('Runtime.executionContextsCleared', clearLoginSubmission);
+        try {
+          await session.send('Runtime.enable');
+          await session.send('Runtime.addBinding', {
+            name: loginBinding,
+            executionContextName: loginWorld,
+          });
+        } catch (error) {
+          await session.detach().catch(() => undefined);
+          throw error;
         }
-      });
-      return session;
-    }));
+        function settleRedirectChain(event: { requestId: string }) {
+          if (event.requestId === loginRedirectNetworkId) finishLoginRequest();
+        }
+        session.on('Network.loadingFinished', settleRedirectChain);
+        session.on('Network.loadingFailed', settleRedirectChain);
+        session.on('Fetch.requestPaused', async (event) => {
+          const {
+            requestId,
+            networkId,
+            responseStatusCode: status,
+            request,
+          } = event;
+          try {
+            const sent = submissionRequest;
+            const original =
+              request.method === 'POST' && sent?.url() === request.url;
+            if (
+              original ||
+              (networkId && networkId === loginRedirectNetworkId)
+            ) {
+              if (original && (status === 307 || status === 308))
+                throw Error('BROWSER_LOGIN_REDIRECT_DENIED');
+              const location = event.responseHeaders?.find(
+                ({ name }) => name.toLowerCase() === 'location',
+              )?.value;
+              if (
+                location &&
+                status !== undefined &&
+                status >= 300 &&
+                status < 400
+              ) {
+                const target = new URL(location, request.url);
+                target.hash = '';
+                reserveRequest();
+                if (
+                  !networkId ||
+                  ![301, 302, 303, 307, 308].includes(status) ||
+                  target.origin !== new URL(request.url).origin ||
+                  !(await options.authorizeUrl(target.href))
+                )
+                  throw Error('BROWSER_LOGIN_REDIRECT_DENIED');
+                await options.assertCurrent();
+                if (closed || submissionRequest !== sent)
+                  throw Error('BROWSER_LOGIN_REDIRECT_DENIED');
+                // Playwright finishes the original request before reporting the
+                // next hop. Chromium keeps the network ID until the whole chain ends.
+                loginRedirectNetworkId = networkId;
+              }
+            }
+            await session.send('Fetch.continueResponse', { requestId });
+          } catch {
+            await session
+              .send('Fetch.failRequest', {
+                requestId,
+                errorReason: 'BlockedByClient',
+              })
+              .catch(() => undefined);
+          }
+        });
+        return session;
+      })
+      .catch((error) => {
+        loginCdp = undefined;
+        throw error;
+      }));
   }
   async function armLoginSubmission(gesture: LoginGesture) {
     clearLoginSubmission();
@@ -963,13 +986,14 @@ export async function createControlledBrowserRenderer(
     const origin = new URL(target.pageUrl).origin;
     await session.send('Network.enable', { maxPostDataSize: 0 });
     loginResponseGuard = session;
+    const patterns = [origin];
+    const delegated = delegatedLoginOrigin(origin);
+    if (delegated) patterns.push(delegated);
     await session.send('Fetch.enable', {
-      patterns: [origin + '/*', 'https://edith.xiaohongshu.com/*'].map(
-        (urlPattern) => ({
-          urlPattern,
-          requestStage: 'Response' as const,
-        }),
-      ),
+      patterns: patterns.map((targetOrigin) => ({
+        urlPattern: targetOrigin + '/*',
+        requestStage: 'Response' as const,
+      })),
     });
     privateInputOverflow ||= target.overflow;
     recordPrivateValues(target.values);

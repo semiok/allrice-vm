@@ -42,6 +42,7 @@ import css from './sidebar-browser-panel.module.css';
 export type SidebarBrowserStatus = ReturnType<typeof sidebarBrowserStatus>;
 type Logins = Array<{ origin: string; lastUsedAt: string }>;
 type LoginConsent = { id: string; fence: number; origin: string };
+const loginCanvasHint = '先点「接管操作」，登录完成后点「交还给 AI」。';
 function loginSiteOrigin(address: string | null) {
   if (!address) return null;
   try {
@@ -77,8 +78,11 @@ export function SidebarBrowserCard({
     source.snapshot,
   );
   const [expanded, setExpanded] = useState(false);
+  const [collapsedLogin, setCollapsedLogin] = useState<string | null>(null);
   if (!view || view.mode === 'closed') return null;
   const mode = view.mode;
+  const loginKey = mode === 'login' ? `${view.id}:${view.fence}` : null;
+  const detailOpen = loginKey ? collapsedLogin !== loginKey : expanded;
   const waitingForCapacity =
     mode === 'queued' && Boolean(view.occupyingEmployee);
   return (
@@ -87,13 +91,16 @@ export function SidebarBrowserCard({
         <DisclosureRow
           icon={<IconGlobeOutlineRegular size={15} />}
           title={`云端浏览器 · ${waitingForCapacity ? '等待接力' : statusLabels[mode]}`}
-          open={expanded}
+          open={detailOpen}
           expandable
           expandOnRowClick
-          onToggle={() => setExpanded((value) => !value)}
+          onToggle={() => {
+            if (loginKey) setCollapsedLogin(detailOpen ? loginKey : null);
+            else setExpanded((value) => !value);
+          }}
           className={css.disclosure}
         >
-          {expanded && (
+          {detailOpen && (
             <div className={css.threadDetail}>
               {mode === 'login'
                 ? '需要登录后继续 · 接管后可直接扫码或输入'
@@ -106,7 +113,7 @@ export function SidebarBrowserCard({
           )}
         </DisclosureRow>
         <Button variant="ghost" size="sm" onClick={open}>
-          查看右栏
+          {loginKey ? '前往右栏登录' : '查看右栏'}
         </Button>
       </div>
     </div>
@@ -148,6 +155,7 @@ export function SidebarBrowserPanel({
   const [clearing, setClearing] = useState(false);
   const [loginError, setLoginError] = useState('');
   const canvas = useRef<HTMLCanvasElement>(null);
+  const takeoverButton = useRef<HTMLButtonElement>(null);
   const focus = useRef<HTMLInputElement>(null);
   const pointer = useRef<HTMLSpanElement>(null);
   const transport = useRef<ReturnType<typeof connectSidebarBrowser> | null>(
@@ -402,15 +410,17 @@ export function SidebarBrowserPanel({
               )}
               {statusLabels[mode]}
             </span>
-            <Button
-              size="sm"
-              variant="primary"
-              className={css.takeover}
-              disabled={!ready || controlPending}
-              onClick={() => control(human ? 'return' : 'takeover')}
-            >
-              {human ? '交还给 AI' : '接管操作'}
-            </Button>
+            {mode !== 'login' && (
+              <Button
+                size="sm"
+                variant="primary"
+                className={css.takeover}
+                disabled={!ready || controlPending}
+                onClick={() => control(human ? 'return' : 'takeover')}
+              >
+                {human ? '交还给 AI' : '接管操作'}
+              </Button>
+            )}
           </div>
         )}
         <Popover>
@@ -475,22 +485,29 @@ export function SidebarBrowserPanel({
         </Popover>
       </div>
       {banner && (
-        <div className={css.banner} role="status">
+        <div
+          className={css.banner}
+          data-login={mode === 'login' || undefined}
+          role="status"
+        >
           <IconShieldOutlineRegular size={15} />
-          <strong>{banner}</strong>
-          <span>
-            {human
-              ? '画面与输入不进入 AI'
-              : mode === 'login'
-                ? '接管后可直接扫码或输入'
-                : '正在读取页面内容'}
-          </span>
+          <div className={css.bannerCopy}>
+            <strong>{banner}</strong>
+            <span>
+              {human
+                ? '画面与输入不进入 AI。登录或操作完成后，点「交还给 AI」。'
+                : mode === 'login'
+                  ? '接管后可扫码或输入验证码，登录完成后点「交还给 AI」。'
+                  : '正在读取页面内容'}
+            </span>
+          </div>
           {mode === 'login' && (
             <Button
-              size="sm"
+              size="md"
               variant="primary"
               className={css.takeover}
               disabled={!ready || controlPending}
+              ref={takeoverButton}
               onClick={() => control('takeover')}
             >
               接管操作
@@ -527,7 +544,16 @@ export function SidebarBrowserPanel({
               });
             }}
             onPointerDown={(event) => {
-              if (!human || !ready || event.button !== 0) return;
+              if (event.button !== 0) return;
+              if (!human) {
+                if (mode === 'login') {
+                  event.preventDefault();
+                  setNotice(loginCanvasHint);
+                  takeoverButton.current?.focus({ preventScroll: true });
+                }
+                return;
+              }
+              if (!ready) return;
               // Prevent the compatibility mouse event from blurring the IME sink.
               event.preventDefault();
               const rect = event.currentTarget.getBoundingClientRect();

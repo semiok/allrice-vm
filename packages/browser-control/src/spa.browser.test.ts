@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium, type Browser, type Page } from 'playwright-core';
+import { chromium, type Browser, type Page, type Route } from 'playwright-core';
 import {
   afterAll,
   afterEach,
@@ -117,7 +117,7 @@ suite('controlled real Chromium SPA observation and login', () => {
         }
         if (url === '/confirm' || url === '/foreign-facing-hop') {
           response.writeHead(302, {
-            Location: url === '/confirm' ? '/done' : foreign + '/leak',
+            Location: url === '/confirm' ? '/done#/home' : foreign + '/leak',
           });
           response.end();
         } else if (url === '/leak') {
@@ -174,6 +174,7 @@ suite('controlled real Chromium SPA observation and login', () => {
     document: string,
     overrides: Partial<BrowserDriverOptions> = {},
     landing = origin,
+    intercept?: (route: Route) => void,
   ) {
     html = document;
     const context = await browser.newContext({
@@ -181,6 +182,20 @@ suite('controlled real Chromium SPA observation and login', () => {
       serviceWorkers: 'block',
       viewport: { width: 1000, height: 700 },
     });
+    if (intercept) {
+      const register = context.route.bind(context);
+      vi.spyOn(context, 'route').mockImplementation(
+        (match, handler, settings) =>
+          register(
+            match,
+            (route, request) => {
+              intercept(route);
+              return handler(route, request);
+            },
+            settings,
+          ),
+      );
+    }
     const approve = vi.fn(async (): Promise<never> => {
       throw Error('BROWSER_READ_ONLY');
     });
@@ -210,7 +225,7 @@ suite('controlled real Chromium SPA observation and login', () => {
       driver = owned;
       await owned.perform({ type: 'navigate', url: landing + '/' }, null);
       const page = context.pages()[0]!;
-      return { owned, page, approve };
+      return { owned, page, approve, context };
     } catch (error) {
       await context.close();
       throw error;
@@ -294,6 +309,11 @@ suite('controlled real Chromium SPA observation and login', () => {
     [
       'a standalone accessible QR sign-in',
       '<img alt="微信扫码登录" width="128" height="128">',
+      true,
+    ],
+    [
+      'an accessible login QR with an empty alt',
+      '<img alt="" aria-label="微信扫码登录" width="128" height="128">',
       true,
     ],
     [
@@ -469,6 +489,61 @@ suite('controlled real Chromium SPA observation and login', () => {
       await outcome(page, 'blocked');
     }
     expect(writes).toEqual([]);
+  });
+
+  it('clears a failed login dispatch even without a browser failure event', async () => {
+    const attempted = signal();
+    let stalled: Route | undefined;
+    const { owned, page } = await open(
+      loginHtml +
+        `<script>
+        document.querySelector('#sign-in').onclick = () => {
+          document.querySelector('[role=dialog]').remove();
+          fetch('/api/auth/login', {method:'POST',body:'fixture'}).catch(() => {});
+        };
+      </script>`,
+      {},
+      origin,
+      (route) => {
+        if (route.request().method() !== 'POST') return;
+        stalled = route;
+        vi.spyOn(route, 'fallback').mockRejectedValueOnce(
+          Error('synthetic dispatch loss'),
+        );
+        vi.spyOn(route, 'abort').mockImplementationOnce(async () =>
+          attempted.resolve(),
+        );
+      },
+    );
+    await click(owned, page, '#sign-in');
+    await attempted.promise;
+    try {
+      await expect(owned.prepareForReturn()).resolves.toBeUndefined();
+      expect(writes).toEqual([]);
+    } finally {
+      await stalled?.abort();
+    }
+  });
+
+  it('retries creating the login CDP session after a transient failure', async () => {
+    const { owned, page, context } = await open(
+      loginHtml +
+        writeResult +
+        `<script>
+      send.onclick = () => fetch('/api/auth/send_code', {method:'POST',body:'fixture'})
+        .then(() => result.textContent = 'allowed', () => result.textContent = 'blocked');
+    </script>`,
+    );
+    vi.spyOn(context, 'newCDPSession').mockRejectedValueOnce(
+      Error('synthetic CDP failure'),
+    );
+    await expect(click(owned, page, '#send')).rejects.toThrow(
+      'synthetic CDP failure',
+    );
+    expect(writes).toEqual([]);
+    await click(owned, page, '#send');
+    await outcome(page, 'allowed');
+    expect(writes).toEqual([{ url: '/api/auth/send_code', bytes: 7 }]);
   });
 
   it('uses the exact RedNote-delegated HTTPS login API and denies a sibling account write', async () => {
@@ -667,14 +742,17 @@ suite('controlled real Chromium SPA observation and login', () => {
     'preserves a traditional login by %s, including private values and its authorized GET chain',
     async (gesture) => {
       const assertCurrent = vi.fn(async () => {});
-      const authorizeUrl = vi.fn(
-        (url: string) => new URL(url).origin === origin,
-      );
+      const authorizeUrl = vi.fn((url: string) => {
+        const candidate = new URL(url);
+        return candidate.origin === origin && !candidate.hash;
+      });
       const { owned, page } = await open(
         '<form method="post" action="/traditional">' +
           '<input id="first" name="first" value="fixture">' +
           '<input type="password" name="password" value="fixture">' +
           '<textarea name="previous" hidden>archived-first-step</textarea>' +
+          '<input type="hidden" name="method" value="sms">' +
+          '<input type="hidden" name="action" value="signin">' +
           '<button>Continue</button></form>',
         { assertCurrent, authorizeUrl },
       );
@@ -683,12 +761,13 @@ suite('controlled real Chromium SPA observation and login', () => {
         await click(owned, page, '#first');
         await owned.input({ type: 'key', key: 'Enter' });
       }
-      await page.waitForURL(origin + '/done');
+      await page.waitForURL(origin + '/done#/home');
       expect(writes).toEqual([
         {
           url: '/traditional',
-          bytes: 'first=fixture&password=fixture&previous=archived-first-step'
-            .length,
+          bytes:
+            'first=fixture&password=fixture&previous=archived-first-step&method=sms&action=signin'
+              .length,
         },
       ]);
       expect(authorizeUrl).toHaveBeenCalledWith(origin + '/confirm');
