@@ -4,6 +4,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./thread-diagnostics": {
+      "types": "./dist/thread-diagnostics/index.d.ts",
+      "default": "./dist/thread-diagnostics/index.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"

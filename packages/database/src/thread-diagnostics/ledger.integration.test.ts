@@ -1,0 +1,239 @@
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  authenticateSession,
+  createSession,
+  ensureBootstrapPortalPrincipal,
+} from '../identity.ts';
+import * as database from '../core/client.ts';
+import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
+import {
+  createThreadDiagnosticCollector,
+  insertThreadDiagnostics,
+} from './collector.ts';
+import { listThreadDiagnostics, readThreadDiagnosticTarget } from './index.ts';
+
+type Row = Parameters<typeof insertThreadDiagnostics>[0][number];
+const suite =
+  process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
+suite('thread diagnostics on isolated PostgreSQL', () => {
+  let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
+  let admin: NonNullable<Awaited<ReturnType<typeof authenticateSession>>>;
+  let member: typeof admin;
+  const sample: Row = {
+    id: 'a'.repeat(64),
+    organization_id: null,
+    workspace_id: null,
+    person_id: null,
+    thread_id: null,
+    vm_id: null,
+    source: 'entry',
+    occurred_at: '2026-12-24T16:00:00.000Z',
+    category: 'authorization',
+    status: 'failed',
+    code: 'AUTHENTICATION_REQUIRED',
+    stage: null,
+    duration_ms: null,
+    phases: {},
+  };
+  const date = { from: '2026-12-25', through: '2026-12-25' };
+  beforeAll(async () => {
+    fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
+    vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', 'thread-admin@example.test');
+    async function principal(email: string, name: string) {
+      const result = await ensureBootstrapPortalPrincipal({
+        organizationSlug: `diagnostic-${name}`,
+        organizationName: name,
+        workspaceSlug: 'default',
+        workspaceName: 'workspace',
+        email,
+        displayName: name,
+        role: 'member',
+      });
+      return (await authenticateSession(
+        (await createSession(result.user.id)).token,
+      ))!;
+    }
+    admin = await principal('thread-admin@example.test', 'admin');
+    member = await principal('thread-member@example.test', 'member');
+  }, 120_000);
+  afterAll(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    await fixture?.close();
+  });
+
+  it('defers one bounded PG write and joins deterministic competing duplicate inserts', async () => {
+    let firstWritten!: () => void;
+    let releaseFirst!: () => void;
+    const first = new Promise<void>((resolve) => {
+      firstWritten = resolve;
+    });
+    const barrier = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let batch!: readonly Row[];
+    let write: Promise<unknown> | undefined;
+    const record = createThreadDiagnosticCollector((rows) => {
+      batch = rows.map((row) => ({
+        ...row,
+        occurred_at: '2026-07-01T00:00:00.000Z',
+      }));
+      return (write = fixture.db.begin(async (tx) => {
+        await insertThreadDiagnostics(batch, tx);
+        firstWritten();
+        await barrier;
+      }));
+    }, 0);
+    const point = {
+      key: randomUUID(),
+      scope: { organizationId: null },
+      source: 'entry',
+      status: 'failed',
+      code: 'AUTHENTICATION_REQUIRED',
+    } as const;
+    record(point);
+    record(point);
+    expect(write).toBeUndefined();
+    await Promise.race([
+      first,
+      new Promise((_, reject) =>
+        setTimeout(
+          () => reject(Error('first insert did not settle')),
+          5_000,
+        ).unref(),
+      ),
+    ]);
+    expect(batch).toHaveLength(1);
+    let secondStarted!: () => void;
+    const secondStart = new Promise<void>((resolve) => {
+      secondStarted = resolve;
+    });
+    const competing = fixture.db.begin(async (tx) => {
+      const pending = insertThreadDiagnostics(batch, tx);
+      secondStarted();
+      await pending;
+    });
+    await secondStart;
+    releaseFirst();
+    await Promise.all([write, competing]);
+    const [stored] =
+      await fixture.db`select count(*)::int as n from allrice_thread_diagnostics where id=${batch[0]!.id}`;
+    expect(stored?.n).toBe(1);
+  });
+
+  it('uses Beijing day bounds, tenant and status constraints, and a deterministic keyset', async () => {
+    const thread = randomUUID();
+    const inScope = {
+      ...sample,
+      organization_id: admin.organizationId,
+      workspace_id: admin.workspaceId,
+      person_id: admin.actor.id,
+      thread_id: thread,
+      code: 'PROVIDER_FAILED',
+      category: 'external' as const,
+    };
+    await insertThreadDiagnostics(
+      [
+        sample,
+        {
+          ...inScope,
+          id: 'b'.repeat(64),
+          occurred_at: '2026-12-24T16:01:00.000Z',
+        },
+        {
+          ...inScope,
+          id: 'c'.repeat(64),
+          occurred_at: '2026-12-24T16:02:00.000Z',
+        },
+        {
+          ...sample,
+          id: 'd'.repeat(64),
+          occurred_at: '2026-12-25T16:00:00.000Z',
+        },
+        ...Array.from({ length: 44 }, (_, n) => ({
+          ...sample,
+          id: n.toString(16).padStart(64, '0'),
+          organization_id: member.organizationId,
+          code: 'WS_RECONNECTED',
+          source: 'ws' as const,
+          category: 'latency' as const,
+          status: 'recovered' as const,
+        })),
+      ],
+      fixture.db,
+    );
+    const overview = await listThreadDiagnostics(admin, {
+      ...date,
+      summary: true,
+    });
+    expect(overview.count).toBe(46);
+    expect(overview.rows[0]?.id).toBe('c'.repeat(64));
+    expect(overview.totals).toEqual(
+      expect.arrayContaining([
+        { category: 'authorization', count: 1 },
+        { category: 'external', count: 1 },
+        { category: 'latency', count: 44 },
+      ]),
+    );
+    const next = await listThreadDiagnostics(admin, {
+      ...date,
+      cursor: overview.next!,
+    });
+    expect(next.rows).toHaveLength(6);
+    expect(
+      new Set([...overview.rows, ...next.rows].map((row) => row.id)).size,
+    ).toBe(46);
+    expect(
+      (
+        await listThreadDiagnostics(admin, {
+          ...date,
+          organizationId: admin.organizationId,
+          status: 'recovered',
+        })
+      ).rows,
+    ).toEqual([]);
+    const detail = await readThreadDiagnosticTarget(admin, 'c'.repeat(64));
+    expect(detail.observations.map((row) => row.id)).toEqual([
+      'b'.repeat(64),
+      'c'.repeat(64),
+    ]);
+    await expect(listThreadDiagnostics(member, date)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await expect(
+      readThreadDiagnosticTarget(member, 'c'.repeat(64)),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+  });
+
+  it('uses the tenant/category/date index on a representative analyzed population', async () => {
+    await fixture.db`
+      insert into allrice_thread_diagnostics(
+        id, organization_id, source, occurred_at, category, status, code
+      )
+      select lpad(i::text, 64, 'f'),
+        case when i % 5 = 0 then ${admin.organizationId}::uuid else ${member.organizationId}::uuid end,
+        'model', '2026-06-01T00:00:00Z'::timestamptz + (i * interval '2 minutes'),
+        case when i % 2 = 0 then 'external' else 'platform' end, 'failed', 'PROVIDER_FAILED'
+      from generate_series(1, 30000) i
+    `;
+    await fixture.db`analyze allrice_thread_diagnostics`;
+    const [explain] = await fixture.db`
+      explain (analyze, buffers, format json)
+      select d.id from allrice_thread_diagnostics d
+      where d.category is not null and d.category='external' and d.organization_id=${admin.organizationId}
+      and d.occurred_at >= ('2026-06-02'::date::timestamp at time zone 'Asia/Shanghai')
+      and d.occurred_at < (('2026-06-02'::date + 1)::timestamp at time zone 'Asia/Shanghai')
+      order by d.occurred_at desc, d.id desc limit 41
+    `;
+    const plan = JSON.stringify(explain);
+    expect(plan).toContain(
+      'allrice_thread_diagnostics_problems_org_category_time',
+    );
+    console.info(
+      'Thread diagnostics EXPLAIN ANALYZE/BUFFERS, 30,000 generated rows',
+      plan,
+    );
+  });
+});

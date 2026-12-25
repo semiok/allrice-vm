@@ -75,6 +75,7 @@ import {
   DEntryNativeUnavailable,
 } from './native-owner.js';
 import { nativeSessionActiveFailure } from './session-change.js';
+import { observeThreadStartup } from '../thread-diagnostics/record.js';
 import { startAccountBrandMedia } from './account-brand-media-start.js';
 import {
   dEntryStartupTiming,
@@ -590,7 +591,13 @@ export function createStageAAccountWorkbenchOwner(input: {
         try {
           const timing = dEntryStartupTiming(
             'account-first-entry',
-            input.onStartupTiming,
+            observeThreadStartup(
+              context,
+              attempt.proofId,
+              null,
+              input.onStartupTiming,
+              accountPreparationLongPollMs,
+            ),
           );
           timingScope = createPersonVmStartupTimingScope(
             timing.observePersonVm,
@@ -650,9 +657,9 @@ export function createStageAAccountWorkbenchOwner(input: {
             attempt.ready = { host, jobId };
             attempt.state = 'ready';
             timing.ready();
-          } catch {
+          } catch (error) {
             attempt.state = 'failed';
-            timing.fail(failedPhase);
+            timing.fail(failedPhase, error);
           } finally {
             attempt.expires = Date.now() + 60_000;
             setTimeout(() => {
@@ -779,7 +786,13 @@ export function createStageAAccountWorkbenchOwner(input: {
         try {
           const timing = dEntryStartupTiming(
             'account-prepare',
-            input.onStartupTiming,
+            observeThreadStartup(
+              context,
+              context.requestId,
+              threadId,
+              input.onStartupTiming,
+              accountPreparationLongPollMs,
+            ),
           );
           timingScope = createPersonVmStartupTimingScope(
             timing.observePersonVm,
@@ -813,7 +826,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             if (preparations.get(key) === attempt) preparations.delete(key);
             timing.ready();
           } catch (error) {
-            timing.fail(failedPhase);
+            timing.fail(failedPhase, error);
             if (lifetime.aborted) {
               if (preparations.get(key) === attempt) preparations.delete(key);
               return;
@@ -1479,6 +1492,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           throw denied();
         const snapshot = await directory(context, caller);
         const document: DEntryAccountDocument = {
+          diagnosticThreadId: () => activeRoot?.threadId ?? null,
           scope,
           personId: identity.personId,
           loginSessionId: context.sessionId,

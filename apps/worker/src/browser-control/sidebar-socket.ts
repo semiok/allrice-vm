@@ -1,5 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
+import { randomUUID } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   parseSidebarBrowserTarget,
@@ -268,6 +270,7 @@ export function createSidebarBrowserWorkerSocket() {
             if (error) close();
           });
         }, sidebarBrowserHeartbeatMs).unref();
+        const streamKey = randomUUID();
         ws.on('message', (data, binary) => {
           if (binary || busy || !loginCurrent()) {
             close();
@@ -336,7 +339,17 @@ export function createSidebarBrowserWorkerSocket() {
               }
             } else close();
           })()
-            .catch(close)
+            .catch(() => {
+              if (!signal.aborted && ready)
+                recordThreadDiagnostic({
+                  key: streamKey,
+                  scope: identity,
+                  source: 'browser',
+                  status: 'failed',
+                  code: 'BROWSER_STREAM_FAILED',
+                });
+              close();
+            })
             .finally(() => {
               busy = false;
             });

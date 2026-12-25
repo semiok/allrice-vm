@@ -1,3 +1,4 @@
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -278,12 +279,31 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
       : undefined;
     try {
       let capacity;
+      let quotaObserved = false;
       do {
         lifetime.throwIfAborted();
         changed = new AbortController();
         await keepLease();
         try {
-          capacity = await reserveDEntryBrowserRun(op, lease.leaseToken, db);
+          let full = false;
+          capacity = await reserveDEntryBrowserRun(
+            op,
+            lease.leaseToken,
+            db,
+            () => {
+              full = true;
+            },
+          );
+          if (sidebar && full && !quotaObserved) {
+            quotaObserved = true;
+            recordThreadDiagnostic({
+              key: operationId,
+              scope: op.claim.session,
+              source: 'browser',
+              status: 'failed',
+              code: 'BROWSER_QUOTA_EXCEEDED',
+            });
+          }
         } catch (error) {
           if (
             !error ||
@@ -324,8 +344,20 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
       await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
       execution.throwIfAborted();
       outcome = 'succeeded';
-    } catch {
+    } catch (error) {
       outcome = closed ? (lifetime.aborted ? 'canceled' : 'failed') : 'unknown';
+      if (sidebar && outcome !== 'canceled') {
+        recordThreadDiagnostic({
+          key: operationId,
+          scope: op.claim.session,
+          source: 'browser',
+          status: outcome,
+          code:
+            error instanceof Error && error.message === 'BROWSER_LOGIN_REQUIRED'
+              ? 'BROWSER_LOGIN_REQUIRED'
+              : 'BROWSER_START_FAILED',
+        });
+      }
     } finally {
       clearInterval(monitor);
       subscription.close();

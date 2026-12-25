@@ -1,4 +1,6 @@
 import { closeUpgradeTransports } from '../worker-shutdown.js';
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
+import { recordThreadEntryFailure } from '../thread-diagnostics/record.js';
 import { AsyncResource } from 'node:async_hooks';
 import {
   createHash,
@@ -479,6 +481,7 @@ export interface DEntryAccountDocument {
   readonly personId: string;
   readonly loginSessionId: string;
   readonly vmId: string;
+  diagnosticThreadId?(): string | null;
   readonly revoked: AbortSignal;
   setConnected?(connected: boolean): void;
   registerBrowserCarrier?(close: () => void): {
@@ -769,6 +772,10 @@ export function createDEntryAccountWorkbenchHandlers(
     process.env.ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET?.trim();
   const closing = new AbortController();
   const service = AbortSignal.any([closing.signal, lifetime]);
+  const disconnected = new WeakMap<
+    DEntryAccountDocument,
+    { key: string; started: number; threadId: string | null }
+  >();
   const pending = new Set<Promise<unknown>>();
   const sockets = new Set<Duplex>();
   const wss = new WebSocketServer({
@@ -907,6 +914,7 @@ export function createDEntryAccountWorkbenchHandlers(
       delegationWorkspace?: string;
       workspaceId?: string | undefined;
       renew?: { signal: AbortSignal };
+      observeLogin?: (login: RequestContext) => void;
     },
   ) {
     const observation = options?.observe
@@ -948,6 +956,7 @@ export function createDEntryAccountWorkbenchHandlers(
       }
       throw error;
     });
+    options?.observeLogin?.(login);
     function matchesLogin(
       facts: DocumentAddress | undefined,
     ): facts is DocumentAddress {
@@ -1174,6 +1183,14 @@ export function createDEntryAccountWorkbenchHandlers(
       if (!request.complete) request.destroy();
     };
     signal.addEventListener('abort', cancelBody, { once: true });
+    let diagnosticContext: RequestContext | undefined;
+    const isDiagnosticEntry = [
+      'select',
+      'session-change',
+      'prepare',
+      'bootstrap',
+      'first-entry',
+    ].includes(operation);
     try {
       if (request.method !== 'POST' || request.headers.origin) throw denied();
       signal.throwIfAborted();
@@ -1568,6 +1585,7 @@ export function createDEntryAccountWorkbenchHandlers(
           signal,
         );
         await dependencies.assertOpen();
+        diagnosticContext = login;
         if (!owner.firstEntry) throw unavailable();
         const value = accountFirstEntryResult.parse(
           await owner.firstEntry(login, fields, signal),
@@ -1595,6 +1613,7 @@ export function createDEntryAccountWorkbenchHandlers(
           signal,
         );
         await dependencies.assertOpen();
+        diagnosticContext = login;
         if (!owner.prepare) throw unavailable();
         const value = accountPreparationResult.parse(
           await owner.prepare(login, fields, signal),
@@ -1785,6 +1804,11 @@ export function createDEntryAccountWorkbenchHandlers(
         observationSignal,
         {
           workspaceId: requestedWorkspace,
+          ...(isDiagnosticEntry && {
+            observeLogin: (login: RequestContext) => {
+              diagnosticContext = login;
+            },
+          }),
           ...(renewable
             ? {
                 ...(observedNavigation && {
@@ -1831,6 +1855,7 @@ export function createDEntryAccountWorkbenchHandlers(
             true,
           )
         : await authorize(active);
+      diagnosticContext = login;
       measure('authorized');
       statusAdmitted = statusBound;
       const directory = (value: unknown) => {
@@ -2614,6 +2639,20 @@ export function createDEntryAccountWorkbenchHandlers(
           attachmentErrorType(failure),
         );
       }
+      if (
+        !signal.aborted &&
+        isDiagnosticEntry &&
+        request.method === 'POST' &&
+        !request.headers.origin
+      ) {
+        recordThreadEntryFailure({
+          key: diagnosticContext?.requestId ?? randomUUID(),
+          context: diagnosticContext,
+          status: documentDenied ?? dEntryHttpProblem(failure).status,
+          error: failure,
+          durationMs: performance.now() - receivedAt,
+        });
+      }
       sendDEntryHttpProblem(
         response,
         failure,
@@ -2803,7 +2842,44 @@ export function createDEntryAccountWorkbenchHandlers(
         .update(publicationPeer ?? randomUUID())
         .digest('hex')
         .slice(0, 16);
+      const address = {
+        organizationId: initial.organizationId,
+        workspaceId: initial.workspaceId,
+        personId: initial.actor.id,
+        vmId: admitted.vmId,
+      };
+      const prior = disconnected.get(admitted);
+      if (prior) {
+        recordThreadDiagnostic({
+          key: prior.key,
+          scope: { ...address, threadId: prior.threadId },
+          source: 'ws',
+          status: 'recovered',
+          code: 'WS_RECONNECTED',
+          durationMs: performance.now() - prior.started,
+        });
+        disconnected.delete(admitted);
+      }
       ws.once('close', (code) => {
+        if (
+          !service.aborted &&
+          !admitted.revoked.aborted &&
+          (code === 1006 || code === 1011)
+        ) {
+          const drop = {
+            key: connectionRef,
+            started: performance.now(),
+            threadId: admitted.diagnosticThreadId?.() ?? null,
+          };
+          disconnected.set(admitted, drop);
+          recordThreadDiagnostic({
+            key: drop.key,
+            scope: { ...address, threadId: drop.threadId },
+            source: 'ws',
+            status: 'failed',
+            code: 'WS_DISCONNECTED',
+          });
+        }
         if (code === 1000 && !firstCloseCause) return;
         console.info('[d-entry] account mux closed', {
           hop: 'worker',

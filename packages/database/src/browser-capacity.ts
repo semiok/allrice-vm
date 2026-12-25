@@ -33,6 +33,7 @@ export async function hasBrowserAccountSlot(
   personId: string,
   taskId: string,
   employee: string | null,
+  observedFull?: () => void,
 ) {
   const capacity = browserAccountCapacity();
   if (!(await tryBrowserAccountLock(tx, personId))) return false;
@@ -73,5 +74,7 @@ export async function hasBrowserAccountSlot(
         ))
       limit ${capacity.limit}
     ) occupied`;
-  return (row?.used ?? 0) < capacity.limit;
+  const available = (row?.used ?? 0) < capacity.limit;
+  if (!available) observedFull?.();
+  return available;
 }

@@ -1,3 +1,4 @@
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
 import { closeUpgradeTransports } from '../worker-shutdown.js';
 import { randomUUID } from 'node:crypto';
 import { on } from 'node:events';
@@ -455,12 +456,24 @@ async function runOwner(
     const previousPage = previous?.page;
     if (!previousPage || staged || requestedClose) throw denied();
     previousPage.signal.throwIfAborted();
-    const decline = () =>
-      send({
+    const decline = () => {
+      recordThreadDiagnostic({
+        key: command.requestId,
+        scope: {
+          ...previousPage.identity,
+          threadId: null,
+          vmId: previousPage.vmBinding.vmId,
+        },
+        source: 'entry',
+        status: 'failed',
+        code: 'NATIVE_SESSION_CHANGE_FAILED',
+      });
+      return send({
         type: 'item',
         streamId: id,
         value: { type: 'switch-unavailable', requestId: command.requestId },
       });
+    };
     if (command.threadId === previousPage.identity.threadId) return decline();
     const reserved = previousPage.reserveThreadSwitch(
       command.requestId,
@@ -648,6 +661,14 @@ async function runOwner(
           });
           publishedScopeId = page.scope.opened.scopeId;
           await opened;
+          if (reconnect && reconnectKey)
+            recordThreadDiagnostic({
+              key: reconnect.scopeId,
+              scope: { ...page.identity, vmId: page.vmBinding.vmId },
+              source: 'ws',
+              status: 'recovered',
+              code: 'WS_RECONNECTED',
+            });
         });
         void current.operation.catch((error) => {
           if (!requestedClose) fail(error);
@@ -820,6 +841,22 @@ async function runOwner(
       await notify(error);
     }
   } finally {
+    const page = current?.page;
+    if (
+      page &&
+      publishedScopeId &&
+      connected.aborted &&
+      !requestedClose &&
+      !revokedScopeId
+    ) {
+      recordThreadDiagnostic({
+        key: publishedScopeId,
+        scope: { ...page.identity, vmId: page.vmBinding.vmId },
+        source: 'ws',
+        status: 'failed',
+        code: 'WS_DISCONNECTED',
+      });
+    }
     stopPages(connected.reason);
     const [retired] = await Promise.allSettled([
       joinPages(true),

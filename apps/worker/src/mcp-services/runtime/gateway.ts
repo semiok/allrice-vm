@@ -1,3 +1,4 @@
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
 import {
   accountToolAdmissions,
   accountWriteClockSkewMs,
@@ -299,6 +300,19 @@ export function createAccountMcpGateway(options: {
     const admission = createMcpRuntimeAdmission(db(), config);
     let registration: { id: string; scope: McpServiceAppScope } | undefined;
     let mayHaveDispatched = false;
+    let diagnosticKey: string | undefined;
+    const diagnose = (code: string, unknown = false) => {
+      const origin = request.origin?.binding;
+      if (!origin || !diagnosticKey || rpc.method !== 'tools/call') return;
+      recordThreadDiagnostic({
+        key: diagnosticKey,
+        scope: origin,
+        source: 'mcp',
+        status: unknown ? 'unknown' : 'failed',
+        code,
+        durationMs: performance.now() - request.receivedAt,
+      });
+    };
     try {
       switch (rpc.method) {
         case 'server/discover':
@@ -380,6 +394,7 @@ export function createAccountMcpGateway(options: {
       const tool = controlledTools[appKey].find((tool) => tool.name === name);
       const authorizedCall = { request, pin: mount, proof: call, signal };
       const id = accountMcpOperationId(call);
+      diagnosticKey = id;
       if (rpc.method === 'allrice/recover') {
         if (tool?.access !== 'write') throw new EgressError('DENIED');
         const receipt = await admission.withCall(
@@ -680,6 +695,12 @@ export function createAccountMcpGateway(options: {
             refused ? 'rejected' : 'unknown',
             null,
           );
+        diagnose(
+          writing && !refused
+            ? 'TOOL_OUTCOME_UNKNOWN'
+            : 'MCP_PROVIDER_REJECTED',
+          writing && !refused,
+        );
         return await publish(
           writing && !refused
             ? pendingReceipt(id, appKey)
@@ -738,6 +759,16 @@ export function createAccountMcpGateway(options: {
       if (signal.aborted || response.headersSent || response.destroyed)
         throw error;
       const { code, status } = mcpServiceProblem(error);
+      diagnose(
+        registration && mayHaveDispatched
+          ? 'TOOL_OUTCOME_UNKNOWN'
+          : error instanceof EgressError || status === 401 || status === 403
+            ? 'MCP_GRANT_REQUIRED'
+            : code === 'MCP_PROVIDER_UNAVAILABLE'
+              ? 'MCP_PROVIDER_REJECTED'
+              : 'MCP_CALL_FAILED',
+        Boolean(registration && mayHaveDispatched),
+      );
       // Do not reflect RPC input, provider responses, token or PG diagnostics.
       if (status >= 500 && code !== 'MCP_PROVIDER_UNAVAILABLE')
         console.warn('[mcp-services] runtime request failed', { code });

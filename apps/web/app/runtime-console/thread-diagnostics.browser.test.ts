@@ -1,0 +1,220 @@
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  authenticateSession,
+  createSession,
+  ensureBootstrapPortalPrincipal,
+} from '@allrice/database';
+import { GET as statistics } from '../api/v1/admin/thread-diagnostics/route';
+import { GET as trajectory } from '../api/v1/admin/thread-diagnostics/[id]/route';
+import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import * as client from '../../../../packages/database/src/core/client.ts';
+import { createThreadTrajectoryHttp } from '../../../worker/src/thread-diagnostics/http.ts';
+
+const store = vi.hoisted(() => ({ token: '' }));
+vi.mock('next/headers', () => ({
+  cookies: async () => ({ get: () => ({ value: store.token }) }),
+}));
+vi.mock('../../lib/identity/session', () => ({
+  getRequestContext: (request: Request) =>
+    authenticateSession(
+      request.headers.get('cookie')?.slice('fixture_session='.length) ?? '',
+    ),
+  sessionCookieName: 'fixture_session',
+}));
+const suite =
+  process.env.ALLRICE_RUN_DB_INTEGRATION === '1' &&
+  process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
+    ? describe
+    : describe.skip;
+suite(
+  'running thread diagnostics browser -> administration API -> isolated PostgreSQL and Worker',
+  () => {
+    it('waits for statistics, filters, reads an unbound issue, and denies ordinary sessions', async () => {
+      const fixture = await createRuntimeFixtureDatabase({
+        ownSchemaOnly: true,
+      });
+      vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
+      const service = new AbortController();
+      const serveTrajectory = createThreadTrajectoryHttp(async () => {
+        throw Error('A pre-session issue cannot open a journal');
+      }, service.signal);
+      const worker = createServer(async (req, res) => {
+        if (!(await serveTrajectory(req, res, false))) res.writeHead(404).end();
+      });
+      const { build } =
+        await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
+      const built = await build({
+        entryPoints: ['apps/web/test/thread-diagnostics-page.tsx'],
+        bundle: true,
+        write: false,
+        outdir: '/unused-thread-diagnostics',
+        platform: 'browser',
+        format: 'iife',
+        jsx: 'automatic',
+        define: { 'process.env.NODE_ENV': '"development"' },
+      });
+      const { chromium } = createRequire(resolve('apps/worker/package.json'))(
+        'playwright-core',
+      ) as typeof import('../../../worker/node_modules/playwright-core/index.js');
+      let origin: string;
+      const requested: string[] = [];
+      let org: { id: string; name: string } | undefined;
+      const server = createServer(async (req, res) => {
+        try {
+          const url = new URL(req.url!, origin);
+          if (url.pathname.startsWith('/api/')) {
+            requested.push(url.pathname);
+            const request = new Request(url, {
+              headers: req.headers as Record<string, string>,
+            });
+            const detail = url.pathname.split('/')[5];
+            const reply =
+              url.pathname === '/api/v1/admin/organizations'
+                ? Response.json({
+                    organizations: org ? [org] : [],
+                    nextCursor: null,
+                  })
+                : detail
+                  ? await trajectory(request, {
+                      params: Promise.resolve({ id: detail }),
+                    })
+                  : await statistics(request);
+            res.writeHead(reply.status, Object.fromEntries(reply.headers));
+            res.end(await reply.text());
+          } else if (
+            url.pathname === '/app.css' ||
+            url.pathname === '/app.js'
+          ) {
+            const css = url.pathname.endsWith('.css');
+            res.setHeader('content-type', css ? 'text/css' : 'text/javascript');
+            res.end(
+              built.outputFiles?.find((f: { path: string }) =>
+                f.path.endsWith(css ? '.css' : '.js'),
+              )?.text,
+            );
+          } else {
+            res.setHeader('content-type', 'text/html; charset=utf-8');
+            res.end(
+              '<!doctype html><html lang="zh-CN"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0}</style><link rel="stylesheet" href="/app.css"><div id="root"></div><script src="/app.js"></script></html>',
+            );
+          }
+        } catch {
+          res.writeHead(500).end();
+        }
+      });
+      let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+      try {
+        async function principal(email: string, name: string) {
+          return ensureBootstrapPortalPrincipal({
+            organizationSlug: 'diagnostic-browser',
+            organizationName: '诊断测试组织',
+            workspaceSlug: 'default',
+            workspaceName: '工作区',
+            email,
+            displayName: name,
+            role: 'member',
+          });
+        }
+        const admin = await principal(
+          'diagnostic-browser@example.test',
+          'Admin',
+        );
+        const member = await principal(
+          'diagnostic-member@example.test',
+          'Member',
+        );
+        vi.stubEnv(
+          'ALLRICE_PLATFORM_ADMIN_EMAILS',
+          'diagnostic-browser@example.test',
+        );
+        const login = await createSession(admin.user.id);
+        const context = await authenticateSession(login.token);
+        org = { id: context!.organizationId, name: '诊断测试组织' };
+        const id = 'b'.repeat(64);
+        await fixture.db`
+        insert into allrice_thread_diagnostics(id,organization_id,source,occurred_at,category,status,code)
+        values (${id},${org.id},'entry','2026-12-25T01:00:00Z','authorization','failed','SESSION_PROOF_EXPIRED')`;
+        await new Promise<void>((done) => worker.listen(0, '127.0.0.1', done));
+        vi.stubEnv(
+          'ALLRICE_WORKER_INTERNAL_URL',
+          'http://127.0.0.1:' + (worker.address() as { port: number }).port,
+        );
+        await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+        origin =
+          'http://127.0.0.1:' + (server.address() as { port: number }).port;
+        browser = await chromium.launch({
+          headless: true,
+          executablePath:
+            process.env.ALLRICE_TEST_CHROME_EXECUTABLE ??
+            (process.platform === 'darwin'
+              ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+              : chromium.executablePath()),
+        });
+        for (const width of [1440, 390]) {
+          requested.length = 0;
+          store.token = login.token;
+          const page = await browser.newPage({
+            viewport: { width, height: 900 },
+          });
+          await page
+            .context()
+            .addCookies([
+              { name: 'fixture_session', value: login.token, url: origin },
+            ]);
+          await page.goto(origin);
+          await page.getByText('选择日期区间后点击「统计」。').waitFor();
+          await page.getByLabel('开始日期').fill('2026-12-25');
+          await page.getByLabel('结束日期').fill('2026-12-25');
+          expect(requested).toEqual([]);
+          await page.getByRole('button', { name: '统计', exact: true }).click();
+          await page.getByRole('table', { name: '问题线程' }).waitFor();
+          expect(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= innerWidth,
+            ),
+          ).toBe(true);
+          await page.getByLabel('状态').selectOption('recovered');
+          await page
+            .getByText('这个日期区间和筛选条件下没有问题线程。')
+            .waitFor();
+          await page.getByLabel('状态').selectOption('failed');
+          await page.getByRole('button', { name: '查看轨迹' }).click();
+          await page
+            .getByText('会话尚未建立。已记录入口失败，当前没有原生轨迹。')
+            .waitFor();
+          await page.getByRole('button', { name: '返回统计' }).click();
+          await expect
+            .poll(() =>
+              page
+                .getByRole('button', { name: '查看轨迹' })
+                .evaluate((el) => document.activeElement === el),
+            )
+            .toBe(true);
+          const ordinary = await createSession(member.user.id);
+          store.token = ordinary.token;
+          const denied = await fetch(
+            origin + '/api/v1/admin/thread-diagnostics/' + id,
+            {
+              headers: { cookie: 'fixture_session=' + ordinary.token },
+            },
+          );
+          expect(denied.status).toBe(403);
+          expect(await denied.text()).not.toContain('SESSION_PROOF_EXPIRED');
+          await page.close();
+        }
+      } finally {
+        service.abort();
+        await browser?.close();
+        for (const listener of [server, worker])
+          if (listener.listening)
+            await new Promise<void>((done) => listener.close(() => done()));
+        vi.restoreAllMocks();
+        vi.unstubAllEnvs();
+        await fixture.close();
+      }
+    }, 180_000);
+  },
+);

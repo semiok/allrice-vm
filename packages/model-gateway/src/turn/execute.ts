@@ -380,6 +380,7 @@ export function createModelTurnHandler(
       response.end();
       return;
     }
+    const beganAt = performance.now();
     let callId: string | undefined;
     let diagnosed = false;
     let visualPredispatchFailure: string | undefined;
@@ -440,6 +441,16 @@ export function createModelTurnHandler(
       diagnosed = true;
       try {
         const code = diagnosticCode(error);
+        if (
+          !(error instanceof DOMException && error.name === 'AbortError') &&
+          code !== 'CANCELED'
+        ) {
+          options.observeFailure?.(binding, {
+            stage,
+            code,
+            durationMs: performance.now() - beganAt,
+          });
+        }
         const sqlState = diagnosticSqlState(error);
         const causeCode =
           stage === 'dispatch-authorization' &&
@@ -1082,6 +1093,12 @@ export function createModelTurnHandler(
                   }).failure,
                 },
               };
+              if (terminal.reason.kind === 'error') {
+                reportFailure(
+                  'provider-after-attempt',
+                  LlmError.fromFailure(failedTerminal.reason.failure),
+                );
+              }
               terminalReply = failedTerminal;
             } else {
               if (

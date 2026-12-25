@@ -1331,6 +1331,7 @@ export function reserveDEntryBrowserRun(
   op: Created,
   leaseToken: string,
   db: Database = getDatabase(),
+  observedFull?: () => void,
 ) {
   const { binding } = op.snapshot;
   const { scope } = binding.task;
@@ -1355,7 +1356,10 @@ export function reserveDEntryBrowserRun(
       select count(*)::int as active from allrice_managed_browser_tasks
       where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
         and target_id=${binding.execution.targetId} and status='running'`;
-    if ((load?.active ?? 0) >= target.concurrency_limit) return null;
+    if ((load?.active ?? 0) >= target.concurrency_limit) {
+      observedFull?.();
+      return null;
+    }
     if (
       sidebarBrowserEnabled() &&
       !(await hasBrowserAccountSlot(
@@ -1363,6 +1367,7 @@ export function reserveDEntryBrowserRun(
         op.claim.session.personId,
         op.taskId,
         op.claim.session.employeeInstanceId,
+        observedFull,
       ))
     )
       return null;

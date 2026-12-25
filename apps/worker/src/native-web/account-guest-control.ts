@@ -1,3 +1,4 @@
+import { readThreadJournal } from '../thread-diagnostics/journal.js';
 import { scanMcpHistory } from './account-capabilities/mcp/history.js';
 import { registerAccountMcp } from './account-capabilities/mcp/registration.js';
 import {
@@ -2057,6 +2058,21 @@ export async function apply(ctx: Context, config: Configuration) {
       )
         return { kind: 'unknown' };
       return outcome;
+    },
+    'read-thread-trajectory': async (input: unknown, signal: AbortSignal) => {
+      const address = z
+        .strictObject({
+          nativeSessionId: z.string().min(1).max(256),
+          cwd: z.string().regex(/^\/work\/employees\/[a-f0-9-]{36}$/i),
+          at: z.number().int().nonnegative(),
+        })
+        .parse(input);
+      return readThreadJournal(
+        ctx.sessionPersistence,
+        address,
+        address.at,
+        signal,
+      );
     },
     'read-inbox': async (
       args: NativeInboxLookup & { id: string },

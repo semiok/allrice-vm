@@ -5,6 +5,7 @@ import type {
   OperationsInventory,
   OrganizationPerson,
 } from '@allrice/contracts';
+import { ThreadDiagnosticsPanel } from './thread-diagnostics/panel';
 import { AdminShell } from '../../components/admin/admin-shell';
 import {
   AdminButton,
@@ -195,6 +196,7 @@ export function RuntimeConsole() {
     | 'tenants'
     | 'feedback'
     | 'technical'
+    | 'diagnostics'
   >('tenants');
   const [data, setData] = useState<RuntimeConsoleResponse | null>(null);
   const [selectedOrganizationId, setSelectedOrganizationId] = useState<
@@ -225,7 +227,8 @@ export function RuntimeConsole() {
       requested === 'apps' ||
       requested === 'tenants' ||
       requested === 'feedback' ||
-      requested === 'technical'
+      requested === 'technical' ||
+      requested === 'diagnostics'
     ) {
       setView(requested);
     }
@@ -242,7 +245,8 @@ export function RuntimeConsole() {
         | 'apps'
         | 'tenants'
         | 'feedback'
-        | 'technical',
+        | 'technical'
+        | 'diagnostics',
     ) => {
       if (next === view) return;
       const navigation =
@@ -535,6 +539,12 @@ export function RuntimeConsole() {
           ].includes(view),
           onSelect: () => selectView('capabilities'),
         },
+        {
+          label: '运行诊断',
+          icon: 'gauge',
+          active: view === 'diagnostics',
+          onSelect: () => selectView('diagnostics'),
+        },
       ]}
     >
       {[
@@ -585,7 +595,9 @@ export function RuntimeConsole() {
         </nav>
       )}
 
-      {view === 'activity' ? (
+      {view === 'diagnostics' ? (
+        <ThreadDiagnosticsPanel />
+      ) : view === 'activity' ? (
         <OrganizationActivity />
       ) : view === 'feedback' ? (
         <TenantFeedback

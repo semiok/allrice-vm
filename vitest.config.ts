@@ -127,6 +127,12 @@ export default defineConfig({
         '@allrice/contracts/mcp-services': fileURLToPath(
           new URL('./packages/contracts/src/mcp-services.ts', import.meta.url),
         ),
+        '@allrice/contracts/thread-diagnostics': fileURLToPath(
+          new URL(
+            './packages/contracts/src/thread-diagnostics.ts',
+            import.meta.url,
+          ),
+        ),
         '@allrice/contracts': fileURLToPath(
           new URL('./packages/contracts/src/index.ts', import.meta.url),
         ),
@@ -154,6 +160,12 @@ export default defineConfig({
         '@allrice/database/mcp-services': fileURLToPath(
           new URL(
             './packages/database/src/mcp-services/index.ts',
+            import.meta.url,
+          ),
+        ),
+        '@allrice/database/thread-diagnostics': fileURLToPath(
+          new URL(
+            './packages/database/src/thread-diagnostics/index.ts',
             import.meta.url,
           ),
         ),

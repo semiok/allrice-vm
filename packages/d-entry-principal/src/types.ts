@@ -164,6 +164,7 @@ export type DEntryPageNativeResult = Readonly<{
   value?: JsonValue;
   modelDisclosure?: JsonValue;
   skillObservation?: PrincipalSkillObservation;
+  accountStopBeforeFirstText?: true;
   attachments: readonly Readonly<{
     path: readonly (string | number)[];
     bytes: Uint8Array;

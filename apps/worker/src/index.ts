@@ -31,6 +31,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { closeOfficePreviewRuntime } from '@allrice/office-runtime/preview';
+import { createThreadTrajectoryHttp } from './thread-diagnostics/http.js';
 import { createNativeRunDiagnosticsHttpHandler } from './native-run-diagnostics-http.js';
 import { createDEntryHttpHandler, dEntryHttpDefaults } from './d-entry/http.js';
 import { createDEntryAccountWorkbenchHandlers } from './d-entry/account-workbench-http.js';
@@ -588,6 +589,10 @@ export async function recoverProductionPersonVmModelOwner(
   }
   return released;
 }
+const threadTrajectoryHttp = createThreadTrajectoryHttp(async () => {
+  const vm = await personVmHost;
+  return vm.state === 'installed' ? vm.host.threadTrajectory : undefined;
+}, httpAborter.signal);
 const nativeRunDiagnosticsHttp = createNativeRunDiagnosticsHttpHandler(
   undefined,
   undefined,
@@ -658,6 +663,7 @@ const server = createServer(async (request, response) => {
   if (await dEntryAccount.handle(request, response, stopping)) return;
   if (await scienceCitationRecheck(request, response, stopping)) return;
   if (await dEntryHttp(request, response, stopping)) return;
+  if (await threadTrajectoryHttp(request, response, stopping)) return;
   if (await nativeRunDiagnosticsHttp(request, response, stopping)) return;
   response.setHeader('content-type', 'application/json; charset=utf-8');
   if (/^[a-f0-9]{40}$/.test(process.env.ALLRICE_RELEASE_SHA ?? ''))

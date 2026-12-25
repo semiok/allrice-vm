@@ -148,6 +148,7 @@ files:
     - apps/web/app/chatflow/science-review-board.browser.test.ts
     - apps/web/app/chatflow/work-automation.browser.test.ts
     - apps/web/app/runtime-console/organization-administration.browser.test.ts
+    - apps/web/app/runtime-console/thread-diagnostics.browser.test.ts
     - apps/web/app/runtime-console/science-pack-e2e.browser.test.ts
     - apps/web/app/runtime-console/tenant-administration.browser.test.ts
     - packages/database/src/runtime-governed-bridge.integration.test.ts

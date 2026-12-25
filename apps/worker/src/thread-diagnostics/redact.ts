@@ -1,0 +1,93 @@
+const hidden = '[已脱敏]';
+const secretField =
+  /(?:authorization|authheader|cookie|credential|apikey|token|secret|password|passphrase|privatekey|clientkey|ciphertext|encrypted|sessionkey|systemprompt|systeminstruction|instructions|headers|env)/i;
+const labels =
+  'authorization|proxy[-_ ]?authorization|set[-_ ]?cookie|cookie|(?:x[-_ ]?)?api[-_ ]?key|(?:access|refresh|oauth|id|session)[-_ ]?token|token|client[-_ ]?secret|password|passphrase|private[-_ ]?key|encrypted[-_ ]?credentials?|system[-_ ]?(?:prompt|instructions?)';
+const labeledValue = new RegExp(
+  `["']?(?:${labels})["']?[ \\t]*[:=][ \\t]*(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\r\\n,}]+)`,
+  'giu',
+);
+
+export function redactTrajectoryText(
+  text: string,
+  privateText: readonly string[],
+) {
+  // Scan before truncation, including multivalue HTTP headers and quoted values.
+  // An oversized field is represented without exposing a potentially cut secret.
+  if (text.length > 64_000) return hidden;
+  for (const exact of privateText)
+    if (exact && text.includes(exact)) text = text.replaceAll(exact, hidden);
+  return text
+    .replace(
+      /-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g,
+      hidden,
+    )
+    .replace(
+      /(?:^|[\r\n])(?:[ \t]*)(?:authorization|proxy-authorization|cookie|set-cookie)[ \t]*:[^\r\n]*(?:\r?\n[ \t]+[^\r\n]+)*/gi,
+      '\n' + hidden,
+    )
+    .replace(labeledValue, hidden)
+    .replace(/\b(?:Bearer|Basic)\s+[^\s,;"'<>]+/gi, hidden)
+    .replace(/https?:\/\/[^\s<>"']+/gi, (value) => {
+      try {
+        const url = new URL(value);
+        if (!(url.username || url.password || url.search || url.hash))
+          return value;
+        return url.origin + '/' + hidden;
+      } catch {
+        return hidden;
+      }
+    })
+    .replace(
+      /\b(?:sk[-_]|rk[-_]|pk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA)[A-Za-z0-9_-]+\b/g,
+      hidden,
+    )
+    .replace(
+      /\b(?:eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]{28,}={0,2})\b/g,
+      hidden,
+    )
+    .replace(/\bdata:[^\s]+/gi, hidden)
+    .slice(0, 2_000);
+}
+
+export function redactTrajectoryValue(
+  value: unknown,
+  privateText: readonly string[],
+): string {
+  if (typeof value === 'string' && value.length <= 64_000) {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return redactTrajectoryText(value as string, privateText);
+    }
+  }
+  let remaining = 60;
+  function project(item: unknown, depth = 0): unknown {
+    if (--remaining < 0 || depth > 5) return '…';
+    if (typeof item === 'string')
+      return redactTrajectoryText(item, privateText);
+    if (item === null || typeof item === 'boolean' || typeof item === 'number')
+      return item;
+    if (Array.isArray(item)) {
+      if (typeof item[0] === 'string' && secretField.test(item[0]))
+        return hidden;
+      return item.slice(0, 12).map((part) => project(part, depth + 1));
+    }
+    if (item && typeof item === 'object')
+      return Object.fromEntries(
+        Object.entries(item)
+          .slice(0, 16)
+          .map(([key, nested]) => {
+            const name = redactTrajectoryText(key, privateText).slice(0, 64);
+            return [
+              name,
+              secretField.test(key.replace(/[^a-z0-9]/gi, ''))
+                ? hidden
+                : project(nested, depth + 1),
+            ];
+          }),
+      );
+    return null;
+  }
+  return JSON.stringify(project(value)).slice(0, 2_000);
+}

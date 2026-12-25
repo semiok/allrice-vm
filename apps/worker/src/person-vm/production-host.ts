@@ -1,4 +1,13 @@
 import {
+  createThreadTrajectorySource,
+  type ThreadTrajectoryDiskReader,
+  type ThreadTrajectorySourcePort,
+} from '../thread-diagnostics/source.js';
+import {
+  recordThreadDiagnostic,
+  threadDiagnosticScope,
+} from '@allrice/database/thread-diagnostics';
+import {
   createAccountUpgradeMaintenance,
   reclaimStoppedAccountPermits,
   type UpgradeMaintenanceRequest,
@@ -289,6 +298,7 @@ const ACTIVE_TASK_WAIT_MS = 30_000;
 type UpgradeDrainReceipt = Readonly<{ stopped: number; expiresAt: string }>;
 
 export interface ProductionPersonVmHost {
+  readonly threadTrajectory?: ThreadTrajectorySourcePort;
   readonly upgradeDrainTimeoutMs?: number;
   isUpgradeQuiescing?(): boolean;
   upgradeMaintenance?: ReturnType<typeof createAccountUpgradeMaintenance>;
@@ -1595,6 +1605,26 @@ export function createProductionPersonVmHost(input: {
         withTrustedContext: memory && modelSource.withMemoryIndex,
         prepareReferences: modelSource.prepareReferences,
         store: storeModel,
+        observeFailure(binding, failure) {
+          recordThreadDiagnostic({
+            key: binding.native.callId,
+            scope: threadDiagnosticScope(
+              binding.context,
+              binding.allriceThreadRef,
+              binding.vm.vmId,
+            ),
+            source: 'model',
+            status: 'failed',
+            code:
+              failure.code === 'UNKNOWN'
+                ? failure.stage.startsWith('provider-')
+                  ? 'PROVIDER_FAILED'
+                  : 'MODEL_GATEWAY_FAILED'
+                : failure.code,
+            stage: failure.stage,
+            durationMs: failure.durationMs,
+          });
+        },
         confirmTransportStopped:
           modelSource.confirmTransportStopped ??
           modelSource.transport?.stoppedEvidence,
@@ -2209,7 +2239,20 @@ export function createProductionPersonVmHost(input: {
           assertNoCommittedWake,
         });
       }
+      const diagnosticDisk = providers.disk as typeof providers.disk &
+        Partial<ThreadTrajectoryDiskReader>;
       return Object.freeze({
+        ...(accountControl && {
+          threadTrajectory: createThreadTrajectorySource(
+            accountControl.readThreadTrajectory,
+            typeof diagnosticDisk.inspectWorkDiskObject === 'function'
+              ? {
+                  inspectWorkDiskObject:
+                    diagnosticDisk.inspectWorkDiskObject.bind(diagnosticDisk),
+                }
+              : undefined,
+          ),
+        }),
         ...(accountWorkbench && {
           upgradeDrainTimeoutMs: UPGRADE_WAIT_MS,
           upgradeMaintenance(
