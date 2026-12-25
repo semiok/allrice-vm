@@ -150,6 +150,7 @@ export interface EmployeeAccountActiveRoot {
   captureFreshDraftHistory?():
     | {
         readonly binding: SessionBinding;
+        readonly publication: Promise<boolean>;
         current(): boolean;
       }
     | undefined;
@@ -201,7 +202,10 @@ export type AccountNativeDraftView = {
   readonly hasSession: boolean;
 };
 
-type AdoptFreshDraft = (view: AbortSignal, canSend: () => boolean) => boolean;
+type AdoptFreshDraft = (
+  view: AbortSignal,
+  canSend: () => boolean,
+) => Promise<boolean> | undefined;
 
 export interface EmployeeAccountWorkbenchPort {
   readonly principal: AccountWorkbenchPrincipal;
@@ -2436,16 +2440,18 @@ export function bindEmployeeAccountWorkbench(
           controller.abort();
         };
         let freshBinding: SessionBinding | undefined;
+        let publication: Promise<boolean> | undefined;
         const view: EmployeeAccountActiveRoot = {
           root,
           signal,
           ...(adoptFreshDraft && {
             captureFreshDraftHistory() {
               const binding = freshBinding;
-              if (!binding) return;
+              if (!binding || !publication) return;
               const order = selectionOrder;
               return {
                 binding,
+                publication,
                 current: () =>
                   order === selectionOrder &&
                   request?.signal.aborted !== false &&
@@ -2461,19 +2467,19 @@ export function bindEmployeeAccountWorkbench(
             },
           }),
         };
-        if (
-          adoptFreshDraft &&
-          !adoptFreshDraft(signal, () => {
+        if (adoptFreshDraft) {
+          publication = adoptFreshDraft(signal, () => {
             const history = view.captureFreshDraftHistory?.();
             return (
               !!history?.current() &&
               history.binding.session.getSnapshot().openState === 'open' &&
               taskQueue?.isReady(view) === true
             );
-          })
-        ) {
-          clearNext();
-          return 'unavailable';
+          });
+          if (!publication) {
+            clearNext();
+            return 'unavailable';
+          }
         }
         clearSelected = clearNext;
         selected = view;

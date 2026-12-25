@@ -593,7 +593,9 @@ export function createAccountBlankIntents(
             intent === current
               ? {
                   ...current,
-                  ...(viewing && { published: true }),
+                  // A confirmed receipt remains published if the view was
+                  // released while this transaction waited to commit.
+                  ...(hold && { published: true }),
                   viewOwners: owners,
                 }
               : intent,
@@ -3618,7 +3620,8 @@ export function createAccountWorkbenchBrowser(
           root: AccountWorkbenchRoot,
           view: AbortSignal,
           ready: () => boolean,
-        ) => boolean)
+          publication: Promise<boolean>,
+        ) => Promise<boolean> | undefined)
       | undefined;
     if (scope && operationId && lease) {
       let lifetime = active;
@@ -3643,7 +3646,7 @@ export function createAccountWorkbenchBrowser(
           window.addEventListener('pagehide', release, { once: true });
       }
       if (newDraftId === operationId) {
-        transferBlankLease = (root, view, ready) => {
+        transferBlankLease = (root, view, ready, publication) => {
           if (
             released ||
             lifetime !== active ||
@@ -3655,14 +3658,21 @@ export function createAccountWorkbenchBrowser(
             root.target.threadId !== operationId ||
             !awaitingFirstPrompt(operationId)
           )
-            return false;
+            return;
           // Keep the same persisted owner while changing which lifetime
           // releases it. Ending the create must not relinquish this view.
           lifetime.removeEventListener('abort', release);
           lifetime = view;
           lifetime.addEventListener('abort', release, { once: true });
-          freshDraftPrompts.set(root, { view, ready });
-          return true;
+          let published = false;
+          void publication.then((ready) => {
+            published = ready;
+          });
+          freshDraftPrompts.set(root, {
+            view,
+            ready: () => published && ready(),
+          });
+          return publication;
         };
       }
     }
@@ -3689,6 +3699,19 @@ export function createAccountWorkbenchBrowser(
           unavailable ? 'retire-unavailable' : 'retire-empty',
           active,
         );
+    }
+    async function recordBlankLease(lifetime: AbortSignal) {
+      if (!scope || !operationId || !lease) return false;
+      selectTiming.mark('blankLeaseStart');
+      const held = await blankIntents.occupy(
+        scope,
+        operationId,
+        lease,
+        true,
+        lifetime,
+      );
+      selectTiming.mark('blankLeaseEnd');
+      return held === true;
     }
     let committed = false;
     let selectDraftNavigation: typeof pendingDraftNavigation;
@@ -3864,19 +3887,22 @@ export function createAccountWorkbenchBrowser(
       }
       if (receipt.directory.revision < directoryRevision)
         await confirmCurrentReceipt();
-      // The claim already holds a lease for a previously published draft.
-      let emptyLease = false;
-      if (scope && operationId && lease && !reusedDraft) {
-        selectTiming.mark('blankLeaseStart');
-        emptyLease =
-          (await blankIntents.occupy(
-            scope,
-            operationId,
-            lease,
-            true,
-            active,
-          )) === true;
-        selectTiming.mark('blankLeaseEnd');
+      const freshNative = receipt.nativeDraft ?? createdNativeDraft;
+      const freshCatalog =
+        transferBlankLease &&
+        freshNative &&
+        createId &&
+        publishNativeDraft &&
+        receipt.directory.workspace.sessions.some(
+          (row) => row.id === receipt.threadId && row.awaitingFirstPrompt,
+        )
+          ? options.readNativeDraftCatalog?.(freshNative)
+          : undefined;
+      // The new UUID already has an exclusive, durable view owner from
+      // claim(). Its publication write can overlap the native editor mount.
+      // Recovery and other selections still confirm the existing lease here.
+      if (!freshCatalog && scope && operationId && lease && !reusedDraft) {
+        await recordBlankLease(active);
         active.throwIfAborted();
         // A projection can arrive while IndexedDB records the new lease.
         if (receipt.directory.revision < directoryRevision)
@@ -3914,19 +3940,28 @@ export function createAccountWorkbenchBrowser(
         }
       }
       hostRoot = current;
+      const publication =
+        freshCatalog &&
+        recordBlankLease(AbortSignal.any([signal, current.signal])).then(
+          (held) =>
+            held &&
+            knownRoot(current.target) === current &&
+            blankScope(current.target) === scope,
+        );
       const nativeDraft = receipt.nativeDraft ?? createdNativeDraft;
       if (
         nativeDraft &&
         createId &&
         awaitingFirstPrompt(current.target.threadId)
       ) {
-        const liveCatalog = options.readNativeDraftCatalog?.(nativeDraft);
+        const liveCatalog =
+          freshCatalog ?? options.readNativeDraftCatalog?.(nativeDraft);
         if (liveCatalog && publishNativeDraft) {
           publishNativeDraft(current, nativeDraft, liveCatalog);
-          if (emptyLease && transferBlankLease) {
+          if (publication && transferBlankLease) {
             const transfer = transferBlankLease;
             options.onFreshNativeDraft?.(current, (view, ready) =>
-              transfer(current, view, ready),
+              transfer(current, view, ready, publication),
             );
           }
         }

@@ -155,19 +155,33 @@ function waitForFreshDraftHistory(
 ) {
   const { session } = history.binding;
   return new Promise<boolean>((resolve) => {
+    let published: boolean | undefined;
+    let settled = false;
     const check = () => {
+      if (settled) return;
       const state = session.getSnapshot();
       const current = !signal.aborted && history.current() && !state.removed;
-      if (current && state.openState !== 'open' && state.openState !== 'error')
+      const ready = published === true && state.openState === 'open';
+      if (
+        current &&
+        !ready &&
+        published !== false &&
+        state.openState !== 'error'
+      )
         return;
+      settled = true;
       offHistory();
       offSelection();
       signal.removeEventListener('abort', check);
-      resolve(current && state.openState === 'open');
+      resolve(current && ready);
     };
     const offHistory = session.subscribe(check);
     const offSelection = selection.subscribe(check);
     signal.addEventListener('abort', check, { once: true });
+    void history.publication.then((ready) => {
+      published = ready;
+      check();
+    });
     check();
   });
 }

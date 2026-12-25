@@ -278,6 +278,7 @@ declare global {
     __a6Runtime: ReturnType<typeof startEmployeeAccountWebEntry>;
     __a6Applied: boolean;
     __a6DelayClose?: Promise<void>;
+    __a6ReleaseBlankPublication?: () => void;
     __a6PeakSockets: number;
     __a6Creation?: {
       count: number;
@@ -8038,6 +8039,38 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 },
               );
             }
+            if (scenario === 'early-native-history') {
+              await page.addInitScript(() => {
+                const put = IDBObjectStore.prototype.put;
+                IDBObjectStore.prototype.put = function (
+                  this: IDBObjectStore,
+                  value,
+                  key,
+                ) {
+                  const write = put.call(this, value, key);
+                  const first = Array.isArray(value) ? value[0] : undefined;
+                  const transaction = this.transaction;
+                  const complete = transaction.oncomplete;
+                  if (
+                    transaction.db.name === 'allrice-account-new' &&
+                    this.name === 'intents' &&
+                    first?.phase === 'empty' &&
+                    first.published === true &&
+                    first.viewOwners?.length === 1 &&
+                    complete &&
+                    !window.__a6ReleaseBlankPublication
+                  ) {
+                    transaction.oncomplete = (event) => {
+                      window.__a6ReleaseBlankPublication = () => {
+                        window.__a6ReleaseBlankPublication = () => {};
+                        complete.call(transaction, event);
+                      };
+                    };
+                  }
+                  return write;
+                };
+              });
+            }
             await page.goto(origin + '/');
             await waitForFocusedRoot(initial);
             await runtime.close();
@@ -8472,6 +8505,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   expect(explicitCreates).toHaveLength(1);
                   root = explicitCreates[0]!;
                   await waitForFocusedRoot(root);
+                  await page.waitForFunction(
+                    () => !!window.__a6ReleaseBlankPublication,
+                  );
+                  directory.revision++;
+                  await publishFixtureDirectory!(
+                    browserDirectory(root.threadId),
+                  );
+                  await page.waitForFunction(
+                    (revision) =>
+                      window.__ALLRICE_ACCOUNT_WORKBENCH__?.selectionDiagnostics?.()
+                        .directoryRevision === revision,
+                    directory.revision,
+                  );
                   await waitForAccountFixture(
                     'first native history frame',
                     history.arrived.promise,
@@ -8625,6 +8671,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(dispatched).toBe(false);
                 history?.resume.resolve();
                 ready.resolve();
+                if (history) {
+                  await page.waitForFunction(
+                    ({ threadId, nativeSessionId }) =>
+                      window.__a6Observed?.inspectSidebar(
+                        threadId,
+                        nativeSessionId,
+                      ).openState === 'open',
+                    root,
+                  );
+                  expect(executions).toBe(0);
+                  expect(dispatched).toBe(false);
+                  await page.evaluate(() =>
+                    window.__a6ReleaseBlankPublication?.(),
+                  );
+                }
                 const [sent, task] = await Promise.all([
                   prompt,
                   waitForAccountFixture(
@@ -8675,6 +8736,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               } finally {
                 heldDraftHistory = undefined;
                 history?.resume.resolve();
+                if (history) {
+                  await page
+                    .evaluate(() => window.__a6ReleaseBlankPublication?.())
+                    .catch(() => {});
+                }
                 ready.resolve();
                 await page.unroute(queueUrl, hold);
                 await worker.close();
