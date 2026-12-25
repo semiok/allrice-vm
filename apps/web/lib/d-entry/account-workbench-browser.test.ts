@@ -1924,6 +1924,12 @@ describe('account workbench browser focus', () => {
       duringLease: true,
     },
     {
+      outcome: 'lease-time readback reports the new draft unavailable',
+      readback: true,
+      awaitingFirstPrompt: true,
+      duringLease: true,
+    },
+    {
       outcome: 'a task update confirms the prompt before creation finishes',
       readback: false,
       awaitingFirstPrompt: false,
@@ -1931,7 +1937,9 @@ describe('account workbench browser focus', () => {
     },
   ])(
     'reconciles the native draft when $outcome',
-    async ({ readback, awaitingFirstPrompt, duringLease }) => {
+    async ({ outcome, readback, awaitingFirstPrompt, duringLease }) => {
+      const unavailable =
+        outcome === 'lease-time readback reports the new draft unavailable';
       const f = fixture();
       const socket = f.socket();
       const original = fetch;
@@ -1965,6 +1973,13 @@ describe('account workbench browser focus', () => {
         select(request);
         if (!request.operationId) {
           assert(confirmed);
+          if (unavailable)
+            return Promise.resolve(
+              Response.json(
+                { error: { code: dEntrySavedThreadUnavailable } },
+                { status: 404 },
+              ),
+            );
           return Promise.resolve(
             Response.json({
               threadId: request.selection.threadId,
@@ -2031,7 +2046,7 @@ describe('account workbench browser focus', () => {
       }));
       const navigation = new AbortController();
       try {
-        const threadId = await f.workbench.openThread(
+        const opening = f.workbench.openThread(
           { workspaceId, employeeInstanceId },
           {
             create: true,
@@ -2040,6 +2055,49 @@ describe('account workbench browser focus', () => {
             readNativeDraftCatalog,
           },
         );
+        if (unavailable) {
+          await expect(opening).rejects.toBeInstanceOf(
+            AccountThreadDataUnavailable,
+          );
+          navigation.abort();
+          const created = select.mock.calls[0]![0].operationId;
+          expect(select).toHaveBeenCalledTimes(2);
+          expect(select.mock.calls[1]?.[0]).toEqual(
+            expect.objectContaining({
+              selection: { workspaceId, employeeInstanceId, threadId: created },
+            }),
+          );
+          expect(select.mock.calls[1]?.[0]).not.toHaveProperty('operationId');
+          expect(readNativeDraftCatalog).not.toHaveBeenCalled();
+          expect(
+            f.workbench.isHostSelectionCurrent?.({
+              ...f.next,
+              threadId: created,
+            }),
+          ).toBe(false);
+          const scope = JSON.stringify([
+            f.workbench.loginSessionId,
+            f.next.personId,
+            f.next.organizationId,
+            workspaceId,
+            employeeInstanceId,
+            'draft-first-prompt',
+          ]);
+          const storage = await openAccountIntentDatabase();
+          const saved = storage
+            .transaction(accountIntentStore)
+            .objectStore(accountIntentStore)
+            .get('allrice:account-new:' + scope);
+          const intents = await new Promise<unknown>((resolve) => {
+            saved.onsuccess = () => resolve(saved.result);
+          });
+          expect(intents).toEqual([
+            expect.objectContaining({ id: created, unavailable: true }),
+          ]);
+          storage.close();
+          return;
+        }
+        const threadId = await opening;
         expect(select).toHaveBeenCalledTimes(readback ? 2 : 1);
         expect(select.mock.calls[0]?.[0]).toMatchObject({
           operationId: threadId,
