@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage } from 'node:http';
 import {
   mkdir,
   mkdtemp,
@@ -54,6 +54,7 @@ import {
   dEntryReleasePolicyKey,
   executeDEntryProjectWorkspace,
   finishDEntryBrowserRun,
+  getEmployeeInstance,
   getWorkbenchArtifact,
   hasUnfinishedDEntryHostToolOperations,
   listDEntryNativeRunCandidates,
@@ -78,6 +79,7 @@ import {
   readOfficialSkillSources,
   requireEmployeePanelsAccess,
   recordDEntryBusinessRunOrigin,
+  readDEntryEmployeeSessionOrigin,
   readArtifactBrowserVerification,
   readDEntrySidebarBrowserStatus,
   readDEntrySidebarBrowser,
@@ -85,6 +87,7 @@ import {
   recordRecoveredDEntryBrowserStops,
   readMissingSidebarBrowserStopWorkspaces,
   reserveDEntryBrowserRun,
+  requireDEntryNativeIdentity,
   readDEntryRunInputFile,
   readDEntryVocationalDocumentFile,
   readDEntryDelegatedArtifacts,
@@ -118,6 +121,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import * as dEntryAuthority from '../../../../packages/database/src/d-entry-authority.ts';
 import * as dEntryBrowserRuns from '../../../../packages/database/src/d-entry-browser-run.ts';
+import * as employeeInstances from '../../../../packages/database/src/employees/employee-instances.ts';
 import { createSidebarBrowserGateway } from '../../../web/server/sidebar-browser.mjs';
 import { withDedicatedCallerTransaction } from '../../../../packages/database/src/business-runtime/caller-transaction.ts';
 import { transactionRetryCounts } from '../../../../packages/database/src/core/transaction-retries.ts';
@@ -141,7 +145,10 @@ import {
   type BrowserDriverFactory,
 } from '../browser-control/driver.js';
 import * as browserDrivers from '../browser-control/driver.js';
-import { stopDEntryBrowserWorkspaces } from '../browser-control/d-entry-workspace.js';
+import {
+  currentSidebarBrowserOwner,
+  stopDEntryBrowserWorkspaces,
+} from '../browser-control/d-entry-workspace.js';
 import { CloudRunnerBackend } from '../cloud-runner/backend.js';
 import {
   recoverCloudCommandOperations,
@@ -179,6 +186,16 @@ import {
   readAccountDelegationStatuses,
   resolveAccountTeamReturn,
 } from './account-host/delegation.js';
+
+const webLogin = vi.hoisted(() => ({ token: undefined as string | undefined }));
+vi.mock('../../../web/node_modules/next/headers.js', () => ({
+  cookies: async () => ({
+    get: (name: string) =>
+      name === 'allrice_session' && webLogin.token
+        ? { value: webLogin.token }
+        : undefined,
+  }),
+}));
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
@@ -361,6 +378,56 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     const hostStore = createDEntryAccountHostStore(db);
     return { a, b, login, context, initial, hostStore, jobId };
   }
+
+  const renamedEmployee = 'Queue A renamed';
+  async function renameSidebarEmployee(f: Awaited<ReturnType<typeof setup>>) {
+    const { a, context, login } = f;
+    const before = await getEmployeeInstance(context, a.employeeInstanceId);
+    expect(before.revision).toBe(1);
+    const route = '../../../web/app/api/v1/employee-instances/[id]/route.ts';
+    const { PATCH } = (await import(route)) as {
+      PATCH(
+        request: Request,
+        context: { params: Promise<{ id: string }> },
+      ): Promise<Response>;
+    };
+    webLogin.token = login.token;
+    try {
+      const response = await PATCH(
+        new Request(
+          `http://127.0.0.1/api/v1/employee-instances/${a.employeeInstanceId}`,
+          {
+            method: 'PATCH',
+            headers: {
+              origin: 'http://127.0.0.1',
+              'content-type': 'application/json',
+              'x-allrice-expected-session-id': context.sessionId!,
+            },
+            body: JSON.stringify({
+              workspaceId: a.workspaceId,
+              expectedRevision: before.revision,
+              expectedSource: before.source,
+              requestId: randomUUID(),
+              profile: { ...before.profile, name: renamedEmployee },
+            }),
+          },
+        ),
+        { params: Promise.resolve({ id: a.employeeInstanceId }) },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        instance: {
+          id: a.employeeInstanceId,
+          revision: 2,
+          source: before.source,
+          profile: { name: renamedEmployee },
+        },
+      });
+    } finally {
+      webLogin.token = undefined;
+    }
+  }
+
   async function openModelGate() {
     const gate = createDEntryCutoverGateStore(isolated.db);
     if (!(await gate.read()).gate) {
@@ -572,6 +639,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
       try {
         const f = await setup();
         await openModelGate();
+        // This root is already bound before first send, as in draft prebuild.
+        if (revokeHandoff) await renameSidebarEmployee(f);
         const db = isolated.db;
         const nativeQueue = createDEntryTaskQueue(db, f.hostStore);
         const reconciliationInputs =
@@ -2867,15 +2936,15 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           return;
         }
         if (sidebarLogin) {
-          const firstIdentity = {
-            organizationId,
+          const selection = {
             workspaceId,
-            personId,
             threadId,
             employeeInstanceId: f.a.employeeInstanceId,
-            employeeRevision: f.a.preset.employeeRevision,
-            employeeVersionId: f.a.preset.employeeVersionId,
           };
+          const firstIdentity = await requireDEntryNativeIdentity(
+            f.context,
+            selection,
+          );
           expect(
             await readDEntrySidebarBrowserStatus(
               firstIdentity,
@@ -2958,12 +3027,33 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           const password = 'synthetic-private-319';
           let authorizedPosts = 0;
           const gateway = createSidebarBrowserWorkerSocket();
-          const server = createServer();
-          server.on(
-            'upgrade',
-            (request, socket, head) =>
-              void gateway.upgrade(request, socket, head),
-          );
+          const sidebarRoute =
+            '../../../web/app/api/v1/d-entry/sidebar-browser/route.ts';
+          const { GET: readDirect, HEAD: authorizePortal } = (await import(
+            sidebarRoute
+          )) as {
+            GET(request: Request): Promise<Response>;
+            HEAD(request: Request): Response;
+          };
+          const server = createServer((request, response) => {
+            const host = request.headers.host!;
+            const result = authorizePortal(
+              new Request(`http://${host}${request.url}`, {
+                method: 'HEAD',
+                headers: { host, cookie: request.headers.cookie ?? '' },
+              }),
+            );
+            response
+              .writeHead(result.status, Object.fromEntries(result.headers))
+              .end();
+          });
+          let web: ReturnType<typeof createSidebarBrowserGateway> | undefined;
+          server.on('upgrade', (request, socket, head) => {
+            const transport = gateway.matches(request) ? gateway : web;
+            if (transport) void transport.upgrade(request, socket, head);
+            else socket.destroy();
+          });
+          const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
           const html =
             '<title>Research archive</title><form method="post" action="/sign-in">' +
             '<input name="user"><input name="password" type="password"><button>Sign in</button></form>';
@@ -3196,6 +3286,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           const cleanUpSidebarScenario = async (scenarioFailure: unknown) => {
             releaseQueuedStart.resolve();
             const cleanup = await Promise.allSettled([
+              web?.close(),
               gateway.close(),
               server.listening
                 ? new Promise<void>((resolve, reject) =>
@@ -3213,6 +3304,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 browser.close(),
               ])),
             );
+            if (previousWorkerUrl === undefined)
+              delete process.env.ALLRICE_WORKER_INTERNAL_URL;
+            else process.env.ALLRICE_WORKER_INTERNAL_URL = previousWorkerUrl;
             const cleanupErrors = cleanup.flatMap((result) =>
               result.status === 'rejected' ? [result.reason] : [],
             );
@@ -3266,15 +3360,64 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               .poll(async () => (await workspace())?.state, { timeout: 8000 })
               .toBe('paused');
             const paused = (await workspace())!;
-            const pausedIdentity = {
-              organizationId,
-              workspaceId,
-              personId,
-              threadId,
-              employeeInstanceId: f.a.employeeInstanceId,
-              employeeRevision: f.a.preset.employeeRevision,
-              employeeVersionId: f.a.preset.employeeVersionId,
-            };
+            if (!revokeHandoff) {
+              const releaseEmployeeRead = deferred();
+              const readEmployee = employeeInstances.getEmployeeInstance;
+              let heartbeatPid: number | undefined;
+              const holdHeartbeat = vi
+                .spyOn(employeeInstances, 'getEmployeeInstance')
+                .mockImplementation(async (context, id, sql) => {
+                  const employee = await readEmployee(context, id, sql);
+                  if (
+                    sql &&
+                    id === f.a.employeeInstanceId &&
+                    heartbeatPid === undefined
+                  ) {
+                    const [row] = await sql<
+                      { pid: number }[]
+                    >`select pg_backend_pid() as pid`;
+                    heartbeatPid = row!.pid;
+                    await releaseEmployeeRead.promise;
+                  }
+                  return employee;
+                });
+              let rename: Promise<void> | undefined;
+              try {
+                // The browser is waiting for login, so its heartbeat is the
+                // only caller reading this employee in a transaction.
+                await expect
+                  .poll(() => heartbeatPid, { timeout: 8000, interval: 10 })
+                  .toBeTypeOf('number');
+                rename = renameSidebarEmployee(f);
+                void rename.catch(() => {});
+                await expect
+                  .poll(
+                    async () =>
+                      db`select 1 as blocked from pg_stat_activity
+                        where ${heartbeatPid!}=any(pg_blocking_pids(pid))
+                          and query like '%select revision,profile,archived_at from allrice_employee_instances%'`,
+                    { timeout: 1500, interval: 10 },
+                  )
+                  .toEqual([{ blocked: 1 }]);
+              } finally {
+                releaseEmployeeRead.resolve();
+                holdHeartbeat.mockRestore();
+                await Promise.allSettled([rename]);
+              }
+              await rename;
+            }
+            const pausedIdentity = await requireDEntryNativeIdentity(
+              f.context,
+              selection,
+            );
+            expect(pausedIdentity.employeeRevision).toBe(2);
+            expect(pausedIdentity.employeeVersionId).toBe(
+              f.a.preset.employeeVersionId,
+            );
+            expect(
+              await readDEntryEmployeeSessionOrigin(f.a, db),
+            ).toMatchObject({ binding: { preset: f.a.preset } });
+            expect(f.a.preset.employeeRevision).toBe(1);
             const noWorkspace = randomUUID();
             await expect(
               readMissingSidebarBrowserStopWorkspaces(
@@ -3283,15 +3426,81 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               ),
             ).resolves.toEqual([noWorkspace]);
             const pausedTarget = { id: paused.id, fence: paused.control_fence };
-            await expect(
-              readDEntrySidebarBrowser(
+            const authorized = await readDEntrySidebarBrowser(
+              pausedIdentity,
+              f.context.sessionId!,
+              pausedTarget,
+              db,
+            );
+            expect(authorized).toMatchObject({
+              view: { mode: 'login' },
+              opening: {
+                vmId: f.a.vmId,
+                nativeSessionId: f.a.nativeSessionId,
+                presetId: f.a.preset.agentPreset,
+              },
+            });
+            expect(
+              currentSidebarBrowserOwner(
                 pausedIdentity,
                 f.context.sessionId!,
-                pausedTarget,
-                db,
-              ),
-            ).resolves.toMatchObject({ view: { mode: 'login' } });
+                authorized!,
+              ).canView(pausedTarget.fence),
+            ).toBe(true);
+            for (const key of [
+              'claimId',
+              'vmId',
+              'nativeSessionId',
+              'presetId',
+            ] as const) {
+              expect(() =>
+                currentSidebarBrowserOwner(
+                  pausedIdentity,
+                  f.context.sessionId!,
+                  {
+                    ...authorized!,
+                    opening: { ...authorized!.opening, [key]: randomUUID() },
+                  },
+                ),
+              ).toThrow('BROWSER_CONTROLLER_UNAVAILABLE');
+            }
             const rollback = Error('read-only authority fixture rollback');
+            await expect(
+              db.begin(async (tx) => {
+                const nextVersion = randomUUID();
+                await tx`insert into allrice_employee_versions
+                  (id,organization_id,workspace_id,employee_id,version,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot)
+                  select ${nextVersion},organization_id,workspace_id,employee_id,version+1,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot
+                  from allrice_employee_versions where id=${pausedIdentity.employeeVersionId}`;
+                await tx`update allrice_employee_assignments a set employee_version_id=${nextVersion}
+                  from allrice_employee_instances i
+                  where i.id=${f.a.employeeInstanceId} and a.id=i.assignment_id`;
+                const updatedIdentity = await requireDEntryNativeIdentity(
+                  f.context,
+                  selection,
+                  { tx, deferDenialAudit: () => {} },
+                );
+                expect(updatedIdentity.employeeVersionId).toBe(nextVersion);
+                for (const identity of [pausedIdentity, updatedIdentity]) {
+                  await expect(
+                    readDEntrySidebarBrowser(
+                      identity,
+                      f.context.sessionId!,
+                      pausedTarget,
+                      tx,
+                    ),
+                  ).resolves.toBeNull();
+                  await expect(
+                    readDEntrySidebarBrowserStatus(
+                      identity,
+                      f.context.sessionId!,
+                      tx,
+                    ),
+                  ).resolves.toEqual({ availability: 'available', view: null });
+                }
+                throw rollback;
+              }),
+            ).rejects.toBe(rollback);
             await expect(
               db.begin(async (tx) => {
                 // The caller already resolved its identity before the login changed.
@@ -3404,25 +3613,79 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             const socketAddress = server.address();
             if (!socketAddress || typeof socketAddress === 'string')
               throw Error('Missing fixture WebSocket port');
-            const connect = (token: string, fence: number) => {
-              const target = new URLSearchParams({
-                organizationId,
-                workspaceId,
-                employeeInstanceId: f.a.employeeInstanceId,
-                threadId,
+            const host = `127.0.0.1:${socketAddress.port}`;
+            const origin = `http://${host}`;
+            process.env.ALLRICE_WORKER_INTERNAL_URL = origin;
+            web = createSidebarBrowserGateway({
+              port: socketAddress.port,
+              browserSession: (request: IncomingMessage) =>
+                request.headers.cookie?.slice('allrice_session='.length),
+            });
+            const statusQuery = new URLSearchParams({
+              organizationId,
+              ...selection,
+            });
+            const targetQuery = (fence: number) =>
+              new URLSearchParams({
+                ...Object.fromEntries(statusQuery),
                 id: paused.id,
                 fence: String(fence),
               });
-              return new WebSocket(
-                `ws://127.0.0.1:${socketAddress.port}/internal/d-entry/sidebar-browser?${target}`,
+            const direct = (query: URLSearchParams, token = f.login.token) =>
+              readDirect(
+                new Request(
+                  `${origin}/api/v1/d-entry/sidebar-browser?${query}`,
+                  {
+                    headers: { host, cookie: `allrice_session=${token}` },
+                  },
+                ),
+              );
+            const connect = (query: URLSearchParams, token = f.login.token) =>
+              new WebSocket(
+                `ws://${host}/api/v1/d-entry/sidebar-browser?${query}`,
                 {
-                  headers: { authorization: `Bearer ${token}` },
-                  handshakeTimeout: 5000,
+                  origin,
+                  headers: { cookie: `allrice_session=${token}` },
+                  handshakeTimeout: 6000,
                 },
               );
+            async function expectNoSidebarUpgrade(
+              query: URLSearchParams,
+              token?: string,
+            ) {
+              const socket = connect(query, token);
+              try {
+                await expect(once(socket, 'open')).rejects.toThrow(
+                  'Unexpected server response: 403',
+                );
+              } finally {
+                socket.terminate();
+              }
+            }
+            const status = await direct(statusQuery);
+            expect(status.status).toBe(200);
+            const loginView = {
+              id: paused.id,
+              fence: paused.control_fence,
+              mode: 'login',
             };
+            expect(await status.json()).toEqual({
+              view: { ...loginView, address: null, occupyingEmployee: null },
+            });
+            const loginQuery = targetQuery(paused.control_fence);
+            expect((await direct(loginQuery)).status).toBe(200);
             const otherLogin = await createSession(personId);
-            const foreign = connect(otherLogin.token, paused.control_fence);
+            expect((await direct(loginQuery, otherLogin.token)).status).toBe(
+              404,
+            );
+            await expectNoSidebarUpgrade(loginQuery, otherLogin.token);
+            const foreign = new WebSocket(
+              `ws://${host}/internal/d-entry/sidebar-browser?${loginQuery}`,
+              {
+                headers: { authorization: `Bearer ${otherLogin.token}` },
+                handshakeTimeout: 5000,
+              },
+            );
             await new Promise<void>((resolve, reject) => {
               foreign.once('error', () => resolve());
               foreign.once('open', () =>
@@ -3430,7 +3693,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               );
             });
             async function attach(fence: number, mode: string) {
-              const socket = connect(f.login.token, fence);
+              const socket = connect(targetQuery(fence));
               let frame: Buffer | undefined;
               let currentMode: string | undefined;
               let notice: string | undefined;
@@ -3498,6 +3761,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               .toBe('human');
             const human = (await workspace())!;
             expect(human).toMatchObject({ state: 'human', observation: null });
+            expect((await direct(loginQuery)).status).toBe(404);
+            await expectNoSidebarUpgrade(loginQuery);
             const deniedAction = await witness({
               command: 'act',
               workspaceId: human.id,
@@ -3555,7 +3820,14 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             expect(
               await db`select origin from allrice_sidebar_browser_logins where owner_id=${personId}`,
             ).toEqual([{ origin: 'https://example.com' }]);
-            expect(humanViewer.socket.readyState).toBe(WebSocket.CLOSED);
+            await expect
+              .poll(() => humanViewer.socket.readyState)
+              .toBe(WebSocket.CLOSED);
+            const afterLogin = await direct(statusQuery);
+            expect(afterLogin.status).toBe(200);
+            expect(await afterLogin.json()).toMatchObject({
+              view: { id: safe.id, mode: 'agent', fence: safe.control_fence },
+            });
             const { runId: secondRunId, start: startQueued } =
               await prepareOtherEmployee();
             const secondIdentity = {
@@ -3609,7 +3881,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 ),
               )
               .toMatchObject({
-                view: { mode: 'queued', occupyingEmployee: 'Queue A' },
+                view: { mode: 'queued', occupyingEmployee: renamedEmployee },
               });
             expect(queuedBrowser).toBeUndefined();
 
@@ -3785,6 +4057,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               await expect(readHandoff).rejects.toThrow(
                 'BROWSER_CONTROL_CHANGED',
               );
+              const revokedQuery = targetQuery(returned.control_fence);
+              expect((await direct(revokedQuery)).status).toBe(404);
+              await expectNoSidebarUpgrade(revokedQuery);
               // Join shutdown while the second employee's lease has no start
               // acknowledgment. Revocation must settle it without launching.
               const stopping = stopDEntryBrowserWorkspaces();
@@ -3864,23 +4139,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               select id,control_fence from allrice_browser_workspaces where run_id=${secondRunId}`;
             if (!secondWorkspace)
               throw Error('Missing queued browser workspace');
-            const portal = createServer((_request, response) =>
-              response.writeHead(204).end(),
-            );
-            portal.listen(0, '127.0.0.1');
-            await once(portal, 'listening');
-            const address = portal.address();
-            if (!address || typeof address === 'string')
-              throw Error('Missing portal fixture port');
-            const web = createSidebarBrowserGateway({
-              port: address.port,
-              browserSession: () => f.login.token,
-            });
-            portal.on('upgrade', (request, socket, head) => {
-              void web.upgrade(request, socket, head);
-            });
-            const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
-            process.env.ALLRICE_WORKER_INTERNAL_URL = `http://127.0.0.1:${socketAddress.port}`;
             const allowWitness = deferred();
             let witnessedEgress = false;
             const subscribe = dEntryAuthority.subscribeDEntryScopedChanges;
@@ -3912,28 +4170,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               id: secondWorkspace.id,
               fence: String(secondWorkspace.control_fence),
             });
-            const sidebarRoute =
-              '../../../web/app/api/v1/d-entry/sidebar-browser/route.ts';
-            const { GET: readDirect } = (await import(sidebarRoute)) as {
-              GET: (request: Request) => Promise<Response>;
-            };
-            const direct = () =>
-              readDirect(
-                new Request(
-                  `http://127.0.0.1:${address.port}/api/v1/d-entry/sidebar-browser?${query}`,
-                  {
-                    headers: {
-                      host: `127.0.0.1:${address.port}`,
-                      cookie: `allrice_session=${f.login.token}`,
-                    },
-                  },
-                ),
-              );
             const offered = vi.spyOn(WebSocket.prototype, 'send');
-            const wire = new WebSocket(
-              `ws://127.0.0.1:${address.port}/api/v1/d-entry/sidebar-browser?${query}`,
-              { origin: `http://127.0.0.1:${address.port}` },
-            );
+            const wire = connect(query);
             try {
               const messages: number[] = [];
               wire.on('message', (data) => {
@@ -3970,10 +4208,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 )
                 .toEqual({ state: true, jpeg: true });
               expect(messages).toEqual([]);
-              expect((await direct()).status).toBe(200);
+              expect((await direct(query)).status).toBe(200);
               const disconnected = once(wire, 'close');
               await db`update allrice_execution_targets set state='offline' where id=${targetId}`;
-              expect((await direct()).status).toBe(404);
+              expect((await direct(query)).status).toBe(404);
               allowWitness.resolve();
               await disconnected;
               expect(messages).toEqual([]);
@@ -3982,13 +4220,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               observation.mockRestore();
               offered.mockRestore();
               wire.terminate();
-              if (previousWorkerUrl === undefined)
-                delete process.env.ALLRICE_WORKER_INTERNAL_URL;
-              else process.env.ALLRICE_WORKER_INTERNAL_URL = previousWorkerUrl;
-              await web.close();
-              await new Promise<void>((resolve, reject) =>
-                portal.close((error) => (error ? reject(error) : resolve())),
-              );
             }
             await expect.poll(() => queuedBrowser?.isConnected()).toBe(false);
             expect(

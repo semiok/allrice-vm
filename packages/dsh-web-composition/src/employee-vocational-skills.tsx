@@ -219,9 +219,12 @@ export function bindEmployeeVocationalSkills(
       workspace &&
         employeeChoices(workspace).map((employee) => [
           employeeChoiceId(employee),
-          employee.currentVersion.id,
+          employee.currentVersion,
         ]),
     );
+    const previousEmployees = priorWorkspace
+      ? employeeChoices(priorWorkspace)
+      : [];
     if (
       priorWorkspace &&
       (!workspace ||
@@ -231,9 +234,9 @@ export function bindEmployeeVocationalSkills(
         priorWorkspace.workspaceId !== workspace.workspaceId ||
         (priorWorkspace.writable === false) !==
           (workspace.writable === false) ||
-        employeeChoices(priorWorkspace).some(
+        previousEmployees.some(
           (employee) =>
-            liveVersions.get(employeeChoiceId(employee)) !==
+            liveVersions.get(employeeChoiceId(employee))?.id !==
             employee.currentVersion.id,
         ) ||
         priorWorkspace.sessions.some(
@@ -248,6 +251,14 @@ export function bindEmployeeVocationalSkills(
       priorWorkspace.employees.length !== workspace.employees.length
     ) {
       cache.invalidate('skills', 'industry-packs', 'mcp-employees');
+    } else if (
+      previousEmployees.some(
+        (employee) =>
+          liveVersions.get(employeeChoiceId(employee))?.manifest.name !==
+          employee.currentVersion.manifest.name,
+      )
+    ) {
+      cache.invalidate('mcp-employees');
     }
     priorWorkspace = workspace;
     if (workspace?.workspaceId !== watchedWorkspace) {

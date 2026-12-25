@@ -21,7 +21,10 @@ import {
 } from '@allrice/contracts';
 import type { PersonVmBinding } from '@allrice/person-vm';
 import { assertWorkbenchSession, readArtifact } from './artifact-review.ts';
-import { readPersonVmWakeRoster } from './capabilities/person-vm-scheduled-wake.ts';
+import {
+  readCurrentPersonVmWakeEmployee,
+  readPersonVmWakeRoster,
+} from './capabilities/person-vm-scheduled-wake.ts';
 import {
   readContentPrincipal,
   type ContentIdentity,
@@ -590,25 +593,23 @@ export async function withDEntryBusinessAuthority<T>(
     };
     const authorized = await readContentPrincipal(principal, tx, true);
     if (!authorized?.writable) return deny();
+    // Pin the current roster before reading the profile so an edit cannot
+    // split the two reads and turn a valid lease renewal into a denial.
+    const roster = await readCurrentPersonVmWakeEmployee(
+      tx,
+      host,
+      session.employeeInstanceId,
+      'dispatch',
+    );
+    if (!roster || roster.workspaceId !== session.workspaceId) return deny();
     const employee = await getEmployeeInstance(
       principal,
       session.employeeInstanceId,
       tx,
     );
     if (
-      !(await readPersonVmWakeRoster(
-        tx,
-        host,
-        [
-          {
-            workspaceId: session.workspaceId,
-            employeeInstanceId: session.employeeInstanceId,
-            employeeRevision: employee.revision,
-            employeeVersionId: employee.source.employeeVersionId,
-          },
-        ],
-        'dispatch',
-      ))
+      roster.employeeRevision !== employee.revision ||
+      roster.employeeVersionId !== employee.source.employeeVersionId
     )
       return deny();
     const [assignment] = await tx<{ employee_id: string }[]>`

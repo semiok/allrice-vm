@@ -20,6 +20,7 @@ import {
   type createDEntryBrowserRun,
   type DEntryDataAction,
   type getDatabase,
+  type readDEntrySidebarBrowser,
 } from '@allrice/database';
 import {
   startBrowserControlDriver,
@@ -500,21 +501,25 @@ export async function actDEntryBrowserWorkspace(
 export function currentSidebarBrowserOwner(
   identity: DEntryIdentity,
   loginSessionId: string,
-  id: string,
+  authorized: NonNullable<Awaited<ReturnType<typeof readDEntrySidebarBrowser>>>,
 ) {
-  const owner = owned.get(id)?.live;
+  const owner = owned.get(authorized.view.id)?.live;
   const claim = owner?.opening.claim;
   if (
     !owner ||
     owner.signal.aborted ||
     !claim ||
+    owner.opening.snapshot.binding.policy?.snapshotId !==
+      authorized.opening.claimId ||
+    claim.session.vmId !== authorized.opening.vmId ||
+    claim.session.nativeSessionId !== authorized.opening.nativeSessionId ||
+    claim.session.preset.agentPreset !== authorized.opening.presetId ||
     claim.loginSessionId !== loginSessionId ||
     identity.personId !== claim.session.personId ||
     identity.organizationId !== claim.session.organizationId ||
     identity.workspaceId !== claim.session.workspaceId ||
     identity.threadId !== claim.session.threadId ||
     identity.employeeInstanceId !== claim.session.employeeInstanceId ||
-    identity.employeeRevision !== claim.session.preset.employeeRevision ||
     identity.employeeVersionId !== claim.session.preset.employeeVersionId ||
     claim.session.parentNativeSessionId !== null
   )
