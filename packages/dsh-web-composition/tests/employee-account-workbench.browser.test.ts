@@ -4681,6 +4681,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const directoryWatchStreams = new Set<string>();
               const accessFollows = new Set<string>();
               let heldHistoryStream: string | undefined;
+              let historyDownlink = Promise.resolve();
               let workspaceFollow: string | undefined;
               function holdDraftAccess(frame: {
                 streamId: string;
@@ -4845,12 +4846,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     const text = bytes.toString('utf8');
                     if (heldDraftHistory && heldHistoryStream) {
                       const frame = JSON.parse(text);
-                      if (
-                        frame.streamId === heldHistoryStream &&
-                        frame.type === 'item'
-                      ) {
-                        heldDraftHistory.arrived.resolve();
-                        void whileFixtureOpen(heldDraftHistory.resume.promise)
+                      if (frame.streamId === heldHistoryStream) {
+                        const history = heldDraftHistory;
+                        if (frame.type === 'item') history.arrived.resolve();
+                        historyDownlink = historyDownlink
+                          .then(() => whileFixtureOpen(history.resume.promise))
                           .then(() => send(text))
                           .catch(() => {});
                         continue;
@@ -8541,6 +8541,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   : '队列首次读取期间的原生首发';
                 const input = editor(root);
                 await input.fill(message);
+                const submission = await page.evaluateHandle(
+                  (id) => window.__a6Observed?.observeDraftSubmission(id),
+                  root.nativeSessionId,
+                );
                 let dispatched = false;
                 const prompt = page.waitForRequest(
                   (request) =>
@@ -8565,7 +8569,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       ).draft?.phase === 'sending',
                     root,
                   );
-                  expect(await input.textContent()).toContain(message);
+                  // DSH freezes the editor while the original send waits.
+                  expect(await composer(root).textContent()).toContain(message);
                   const rawSend = await page.evaluate(async (sessionId) => {
                     const transport = (
                       window as Window & {
@@ -8618,7 +8623,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(await sessionRow(root.threadId).count()).toBe(0);
                 expect(executions).toBe(0);
                 expect(dispatched).toBe(false);
-                heldDraftHistory = undefined;
                 history?.resume.resolve();
                 ready.resolve();
                 const [sent, task] = await Promise.all([
@@ -8628,7 +8632,37 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     accepted.promise,
                     10_000,
                   ),
-                ]);
+                ])
+                  .catch(async (cause) => {
+                    const [events, view] = await Promise.all([
+                      submission.evaluate((value) => value?.read()),
+                      page.evaluate(
+                        ({ threadId, nativeSessionId }) => ({
+                          sidebar: window.__a6Observed?.inspectSidebar(
+                            threadId,
+                            nativeSessionId,
+                          ),
+                          selection:
+                            window.__ALLRICE_ACCOUNT_WORKBENCH__?.selectionDiagnostics?.(),
+                        }),
+                        root,
+                      ),
+                    ]);
+                    throw Error(
+                      'First prompt did not dispatch after readiness ' +
+                        JSON.stringify({
+                          events,
+                          view,
+                          failedResponses,
+                          warmBrowserTiming: warmBrowserTiming.slice(-20),
+                        }),
+                      { cause },
+                    );
+                  })
+                  .finally(async () => {
+                    await submission.evaluate((value) => value?.stop());
+                    await submission.dispose();
+                  });
                 const { request } = JSON.parse(sent.postDataJSON().envelope)
                   .payload.args;
                 expect(request.content).toContainEqual({
