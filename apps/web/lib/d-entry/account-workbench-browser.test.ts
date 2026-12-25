@@ -1909,20 +1909,29 @@ describe('account workbench browser focus', () => {
       outcome: 'exact readback still awaits the first prompt',
       readback: true,
       awaitingFirstPrompt: true,
+      duringLease: false,
     },
     {
       outcome: 'exact readback confirms the first prompt',
       readback: true,
       awaitingFirstPrompt: false,
+      duringLease: false,
+    },
+    {
+      outcome: 'the directory advances while recording the new draft lease',
+      readback: true,
+      awaitingFirstPrompt: true,
+      duringLease: true,
     },
     {
       outcome: 'a task update confirms the prompt before creation finishes',
       readback: false,
       awaitingFirstPrompt: false,
+      duringLease: false,
     },
   ])(
     'reconciles the native draft when $outcome',
-    async ({ readback, awaitingFirstPrompt }) => {
+    async ({ readback, awaitingFirstPrompt, duringLease }) => {
       const f = fixture();
       const socket = f.socket();
       const original = fetch;
@@ -1992,7 +2001,14 @@ describe('account workbench browser focus', () => {
           ),
         };
         if (readback) {
-          f.publishMux(socket, f.connectionId, { ...directory, revision: 3 });
+          const advance = () =>
+            f.publishMux(socket, f.connectionId, { ...directory, revision: 3 });
+          if (duringLease)
+            heldDraftCommit = async () => {
+              heldDraftCommit = undefined;
+              advance();
+            };
+          else advance();
           confirmed = {
             ...directory,
             revision: 4,

@@ -3786,12 +3786,22 @@ export function createAccountWorkbenchBrowser(
       // Exact-root readback confirms authority but does not recreate the Guest
       // session or repeat the native catalog from its creation receipt.
       const createdNativeDraft = receipt.nativeDraft;
+      // The claim already holds a lease for a previously published draft.
+      if (scope && operationId && lease && !reusedDraft) {
+        if (
+          receipt.directory.revision < directoryRevision &&
+          !observed.confirms(confirmed)
+        )
+          throw Error('Session unavailable');
+        await blankIntents.occupy(scope, operationId, lease, true, active);
+      }
+      active.throwIfAborted();
+      // A projection can arrive while IndexedDB records the new lease.
       if (receipt.directory.revision < directoryRevision) {
         // A newer catalog might omit an intervening withdrawal. Ask the Host
         // to confirm this exact root again without repeating session creation.
-        const current = knownRoot(confirmed);
-        if (!current || !sameAccountWorkbenchRoot(current.target, confirmed))
-          throw Error('Session unavailable');
+        const current = observed.confirms(confirmed);
+        if (!current) throw Error('Session unavailable');
         const exact = { ...selection, threadId: receipt.threadId };
         ({ receipt, confirmed } = await readSelection(exact));
         active.throwIfAborted();
@@ -3801,10 +3811,6 @@ export function createAccountWorkbenchBrowser(
         )
           throw Error('Session unavailable');
       }
-      // The claim already holds a lease for a previously published draft.
-      if (scope && operationId && lease && !reusedDraft)
-        await blankIntents.occupy(scope, operationId, lease, true, active);
-      active.throwIfAborted();
       if (receipt.directory.revision < directoryRevision)
         throw Error('Session unavailable');
       publishDirectory(receipt.directory);
