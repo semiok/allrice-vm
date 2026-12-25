@@ -124,14 +124,13 @@ function readNativeFirstPrompt(
       if (event.type === 'turn/end') {
         if (turn !== undefined && event.data.turn !== turn) return 'received';
         const { reason } = event.data;
-        if (reason.kind === 'error') return 'failed';
         if (
           turn === 1 &&
           reason.kind === 'aborted' &&
           reason.reason?.kind === 'user'
         )
           return 'stopped';
-        return 'received';
+        return 'settled';
       }
     } else if (event.type === 'turn/start' || event.type === 'step/start') {
       turn = event.data.turn;
@@ -800,9 +799,13 @@ export function bindEmployeeAccountTaskQueue(
       binding && binding.sessionId === sessionId
         ? binding.eventSource
         : undefined;
-    const nativePrompt = useSyncExternalStore(
-      eventSource ? (listener) => eventSource.subscribe(listener) : noSubscribe,
-      () => readNativeFirstPrompt(eventSource, requestId),
+    const subscribeNativeHistory = useCallback(
+      (listener: () => void) =>
+        eventSource?.subscribe(listener) ?? noSubscribe(),
+      [eventSource],
+    );
+    const nativePrompt = useSyncExternalStore(subscribeNativeHistory, () =>
+      readNativeFirstPrompt(eventSource, requestId),
     );
     const received = nativePrompt !== undefined;
     const stopped = nativePrompt === 'stopped';
@@ -818,6 +821,26 @@ export function bindEmployeeAccountTaskQueue(
       localPrompt ?? undefined,
       receipt,
     );
+    const processingFailed =
+      phase === 'failed' ||
+      (phase === 'checking' && receipt?.state === 'failed');
+    // An accepted failure can outlive the first request in a paged history.
+    // Intake that's still unconfirmed needs evidence tied to the exact request.
+    const acceptedFailureHasNativeHistory = useSyncExternalStore(
+      subscribeNativeHistory,
+      () =>
+        phase === 'failed' &&
+        eventSource
+          ?.getSnapshot()
+          .entries.findLast(
+            ({ event }) =>
+              event.type === 'turn/end' ||
+              ((event.type === 'turn/start' || event.type === 'step/start') &&
+                event.data.turn > 1),
+          ) !== undefined,
+    );
+    const nativeHistoryOwnsOutcome =
+      stopped || nativePrompt === 'settled' || acceptedFailureHasNativeHistory;
     const promptScope = active?.signal;
     const checkingNoticeAt = localPrompt?.checkingNoticeAt;
     const [visibleCheck, setVisibleCheck] = useState<{
@@ -982,14 +1005,11 @@ export function bindEmployeeAccountTaskQueue(
       !visibleCheck.scope.aborted;
     const showFailure =
       (phase === 'rejected' && !received) ||
-      (!stopped &&
-        !awaitingNativeEnd &&
-        nativePrompt !== 'failed' &&
-        (phase === 'failed' ||
-          (phase === 'checking' && receipt?.state === 'failed')));
+      (processingFailed && !nativeHistoryOwnsOutcome && !awaitingNativeEnd);
     const showOptimisticPrompt =
       (phase === 'checking' || phase === 'accepted' || phase === 'failed') &&
       !received &&
+      !nativeHistoryOwnsOutcome &&
       !pendingSubmissions.some((row) => row.requestId === requestId);
 
     return target ? (

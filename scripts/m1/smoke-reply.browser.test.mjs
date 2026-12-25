@@ -74,8 +74,8 @@ const tail = (turn, name) =>
     turn,
     `<div data-turn-tail="${turn}">${card(name)}</div>`,
   );
-const conversation = (rows) =>
-  `<div data-conversation-content data-conversation-variant="main" data-conversation-session="${nativeSessionId}">${rows}</div>`;
+const conversation = (rows, phase = 'timeline') =>
+  `<div data-conversation-content data-conversation-variant="main" data-conversation-session="${nativeSessionId}" data-content-phase="${phase}">${rows}</div>`;
 
 async function docxFixture(defect) {
   const root = await mkdtemp(join(tmpdir(), 'allrice-docx-fixture-'));
@@ -140,19 +140,29 @@ suite(
       await browser?.close();
     });
 
-    it('starts a native conversation and reopens a thread with its exact employee and workspace', async () => {
-      const queries = [];
-      let hasHistory = false;
-      const nativeEditor =
-        '<div role="textbox" data-composer-input contenteditable="true"></div><input type="file" hidden>';
-      const server = createServer((request, response) => {
-        const url = new URL(request.url, 'http://localhost');
-        if (request.method !== 'GET') return response.writeHead(405).end();
-        if (url.pathname !== '/') return response.writeHead(404).end();
-        queries.push(Object.fromEntries(url.searchParams));
-        const history = hasHistory && url.searchParams.size === 0;
-        const previous = conversation('<p>历史会话</p>');
-        const employeePicker = `
+    it.each(['timeline', 'hero'])(
+      'starts a native draft from %s and reopens the exact thread',
+      async (previousPhase) => {
+        const queries = [];
+        let hasHistory = false;
+        const nativeEditor =
+          '<div role="textbox" data-composer-input contenteditable="true"></div><input type="file" hidden>';
+        const warmEditor = nativeEditor.replace(
+          'type="file"',
+          'type="file" disabled',
+        );
+        const reuse = previousPhase === 'hero';
+        const server = createServer((request, response) => {
+          const url = new URL(request.url, 'http://localhost');
+          if (request.method !== 'GET') return response.writeHead(405).end();
+          if (url.pathname !== '/') return response.writeHead(404).end();
+          queries.push(Object.fromEntries(url.searchParams));
+          const history = hasHistory && url.searchParams.size === 0;
+          const previous = conversation(
+            reuse ? nativeEditor : '<p>历史会话</p>',
+            previousPhase,
+          );
+          const employeePicker = `
           <style>
             #chat-sidebar section button { pointer-events: none; }
             #chat-sidebar section:hover button { pointer-events: auto; }
@@ -175,54 +185,87 @@ suite(
             document.querySelector('#plus').onclick = () => {
               const composer = document.querySelector('[data-conversation-content]');
               history.pushState(null, '', '/?${new URLSearchParams({ workspaceId: selection.workspaceId, employeeInstanceId: selection.employeeInstanceId, mode: 'draft' })}');
-              composer.dataset.conversationSession = 'dsh-smoke-new-session';
-              composer.dataset.contentPhase = 'timeline';
-              composer.innerHTML = ${JSON.stringify(nativeEditor)};
+              composer.dataset.contentPhase = 'hero';
+              composer.innerHTML = ${JSON.stringify(warmEditor)};
               composer.querySelector('[data-composer-input]').focus();
-              setTimeout(() => { composer.dataset.contentPhase = 'hero'; }, 50);
+              if (!${reuse}) {
+                setTimeout(() => {
+                  composer.dataset.conversationSession = 'dsh-smoke-new-session';
+                }, 250);
+              }
             };
           </script>`;
-        response
-          .writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-          .end(
-            history
-              ? '<div id="conversation-seat"></div>' + employeePicker
-              : conversation(nativeEditor),
+          response
+            .writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+            .end(
+              history
+                ? '<div id="conversation-seat"></div>' + employeePicker
+                : conversation(nativeEditor),
+            );
+        }).listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        const origin = 'http://127.0.0.1:' + server.address().port;
+        try {
+          await startSmokeWork(page, origin);
+          expect(smokeThread(page)).toBeNull();
+          const native = page.locator(smokeConversation);
+          expect(await native.locator(smokeEditor).innerText()).toBe('');
+          await native.locator(smokeAttachmentInput).setInputFiles({
+            name: 'smoke.csv',
+            mimeType: 'text/csv',
+            buffer: Buffer.from('name,value\nsample,1'),
+          });
+          expect(
+            await native
+              .locator(smokeAttachmentInput)
+              .evaluate((input) => input.files?.[0]?.name),
+          ).toBe('smoke.csv');
+          await openSmokeThread(page, origin, selection, nativeSessionId);
+          expect(smokeThread(page)).toEqual(selection);
+          expect(queries).toEqual([{}, selection]);
+          hasHistory = true;
+          await startSmokeWork(page, origin);
+          expect(await native.getAttribute('data-conversation-session')).toBe(
+            reuse ? nativeSessionId : 'dsh-smoke-new-session',
           );
-      }).listen(0, '127.0.0.1');
-      await once(server, 'listening');
-      const origin = 'http://127.0.0.1:' + server.address().port;
-      try {
-        await startSmokeWork(page, origin);
-        expect(smokeThread(page)).toBeNull();
-        const native = page.locator(smokeConversation);
-        expect(await native.locator(smokeEditor).innerText()).toBe('');
-        await native.locator(smokeAttachmentInput).setInputFiles({
-          name: 'smoke.csv',
-          mimeType: 'text/csv',
-          buffer: Buffer.from('name,value\nsample,1'),
-        });
-        expect(
+          expect(await native.getAttribute('data-content-phase')).toBe('hero');
+          expect(smokeThread(page)).toBeNull();
+          expect(queries).toEqual([{}, selection, {}]);
+
+          const input = native.locator('input[type="file"]');
+          expect(await input.isDisabled()).toBe(true);
+          expect(await native.locator(smokeAttachmentInput).count()).toBe(0);
+          await input.evaluate((element) => {
+            element.addEventListener('change', () => {
+              if (element.disabled || !element.files?.[0]) return;
+              const remove = element.ownerDocument.createElement('button');
+              remove.textContent = '移除文件 ' + element.files[0].name;
+              element.after(remove);
+            });
+          });
+          await Promise.all([
+            native.locator(smokeAttachmentInput).setInputFiles({
+              name: 'warm.csv',
+              mimeType: 'text/csv',
+              buffer: Buffer.from('name,value\nsample,1'),
+            }),
+            input.evaluate((element) => {
+              element.disabled = false;
+            }),
+          ]);
           await native
-            .locator(smokeAttachmentInput)
-            .evaluate((input) => input.files?.[0]?.name),
-        ).toBe('smoke.csv');
-        await openSmokeThread(page, origin, selection, nativeSessionId);
-        expect(smokeThread(page)).toEqual(selection);
-        expect(queries).toEqual([{}, selection]);
-        hasHistory = true;
-        await startSmokeWork(page, origin);
-        expect(await native.getAttribute('data-conversation-session')).toBe(
-          'dsh-smoke-new-session',
-        );
-        expect(await native.getAttribute('data-content-phase')).toBe('hero');
-        expect(smokeThread(page)).toBeNull();
-        expect(queries).toEqual([{}, selection, {}]);
-      } finally {
-        server.closeAllConnections();
-        await new Promise((resolve) => server.close(resolve));
-      }
-    }, 30_000);
+            .getByRole('button', {
+              name: '移除文件 warm.csv',
+              exact: true,
+            })
+            .waitFor();
+        } finally {
+          server.closeAllConnections();
+          await new Promise((resolve) => server.close(resolve));
+        }
+      },
+      30_000,
+    );
 
     it('pairs only the exact native turn and ignores earlier process text and sidebar cards', async () => {
       await page.setContent(

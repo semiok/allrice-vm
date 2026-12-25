@@ -242,9 +242,26 @@ export function apply(
               (part) => part.type === 'text' && part.text === text,
             ),
         );
-      if (
+      const failAfterQueue =
         firstPromptLifecycle &&
-        hasFixturePrompt('首条处理失败且原生终态延迟')
+        hasFixturePrompt('等待排队追问的首问') &&
+        !hasFixturePrompt('首轮失败后继续处理这条追问');
+      if (failAfterQueue) {
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text: '首问已开始流式输出' };
+        for (;;) {
+          try {
+            await access(join(fixture, 'release-first-prompt-failure'));
+            break;
+          } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+          }
+          await setTimeout(25, undefined, { signal });
+        }
+      }
+      if (
+        failAfterQueue ||
+        (firstPromptLifecycle && hasFixturePrompt('首条处理失败且原生终态延迟'))
       ) {
         yield {
           type: 'finish',
@@ -403,6 +420,7 @@ export function apply(
     void (async () => {
       const roots = [];
       const schedules = {};
+      let followupSessionId;
       for (const employee of thirdEmployee ? ['a', 'b', 'c'] : ['a', 'b']) {
         const cwd = join(fixture, 'employee-' + employee);
         await mkdir(cwd);
@@ -490,6 +508,14 @@ export function apply(
         });
         if (firstPromptLifecycle)
           employeeBySession.set(reference.sessionId, employee);
+        if (firstPromptLifecycle && employee === 'a') {
+          const followup = await ctx.sessionController.create({
+            workspaceId: workspace.id,
+            agentPreset: 'standard',
+          });
+          followupSessionId = followup.sessionId;
+          employeeBySession.set(followupSessionId, employee);
+        }
         const referenceTitle = 'A6 reference ' + employee.toUpperCase();
         await ctx.sessionController.rename({
           sessionId: reference.sessionId,
@@ -553,7 +579,12 @@ export function apply(
           if (!result.accepted) throw Error('Native colleague prompt denied');
         }
       }
-      await publish('account-workbench.json', { roots, schedules, teamLead });
+      await publish('account-workbench.json', {
+        roots,
+        schedules,
+        teamLead,
+        followupSessionId,
+      });
     })().catch((error) =>
       publish('account-workbench.json', { error: String(error) }),
     );
