@@ -17,7 +17,7 @@ import { GET as trajectory } from '../api/v1/admin/thread-diagnostics/[id]/route
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createThreadTrajectoryHttp } from '../../../worker/src/thread-diagnostics/http.ts';
-import { handleMcpServicesHttpPublication } from '../../../server/mcp-services-publication.mjs';
+import { handleMcpServicesHttpPublication } from '../../server/mcp-services-publication.mjs';
 
 const store = vi.hoisted(() => ({ token: '' }));
 vi.mock('next/headers', () => ({
