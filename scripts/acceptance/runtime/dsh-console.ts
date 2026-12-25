@@ -31,7 +31,11 @@ async function readJson<T>(response: Response): Promise<T> {
 
 const loginResponse = await fetch(new URL('/api/v1/auth/login', baseUrl), {
   method: 'POST',
-  headers: { 'content-type': 'application/json', host: portalHost },
+  headers: {
+    'content-type': 'application/json',
+    host: portalHost,
+    origin: 'https://' + portalHost,
+  },
   body: JSON.stringify({
     username: portalUsername,
     password: portalPassword,

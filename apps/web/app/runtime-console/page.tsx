@@ -15,7 +15,7 @@ export const dynamic = 'force-dynamic';
 export default async function RuntimeConsolePage() {
   const portal = deploymentPortal();
   if (portal) {
-    const token = (await cookies()).get(sessionCookieName)?.value;
+    const token = (await cookies()).get(sessionCookieName())?.value;
     if (!token || !(await authenticatePlatformSession(token)))
       redirect(platformAdminLoginPath('/runtime-console'));
   }

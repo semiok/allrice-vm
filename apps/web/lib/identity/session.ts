@@ -30,9 +30,9 @@ import {
   productionPortalOrigin,
 } from '../../server/portal-hosts.mjs';
 
-export const sessionCookieName = browserSessionCookieName();
+export { browserSessionCookieName as sessionCookieName };
 
-export const sessionCookieOptions = {
+export const sessionCookieOptions = () => ({
   httpOnly: true,
   // OAuth uses a top-level GET callback with single-use state bound to this user.
   sameSite: 'lax' as const,
@@ -41,12 +41,15 @@ export const sessionCookieOptions = {
     (process.env.NODE_ENV === 'production' &&
       process.env.ALLRICE_PORTAL_SECURE_COOKIE !== '0'),
   path: '/',
-};
+});
 
 type RequestTarget = Pick<RequestContext, 'organizationId' | 'workspaceId'>;
 const sharedPortalPaths = new Set([
   '/api/v1/auth/session',
   '/api/v1/auth/password',
+  '/api/v1/auth/logout',
+  '/api/v1/references',
+  '/api/v1/bridge/client/macos-arm64',
   '/api/v1/model-pool',
   '/api/v1/saas/capabilities',
 ]);
@@ -56,7 +59,7 @@ const sharedPortalPaths = new Set([
 export function bindRequestContext(request: Request) {
   const headers = new Headers(request.headers);
   const cookieStore = new NextRequest(request.url, { headers }).cookies;
-  const token = cookieStore.get(sessionCookieName)?.value;
+  const token = cookieStore.get(browserSessionCookieName())?.value;
   const portalToken = cookieStore.get(portalSessionCookieName)?.value;
   return (target?: RequestTarget) =>
     authenticateRequest(
@@ -81,7 +84,7 @@ export async function getRequestContext(
     const context = await authenticateRequest(
       request.headers,
       new URL(request.url).pathname,
-      cookieStore.get(sessionCookieName)?.value,
+      cookieStore.get(browserSessionCookieName())?.value,
       cookieStore.get(portalSessionCookieName)?.value,
       target,
       signal,
@@ -162,7 +165,12 @@ async function authenticateRequest(
     single && isPlatformAdminPortalPath(pathname),
   );
   return read(async () => {
-    if (single && !target && sharedPortalPaths.has(pathname)) {
+    if (
+      single &&
+      !target &&
+      (sharedPortalPaths.has(pathname) ||
+        pathname.startsWith('/api/v1/references/'))
+    ) {
       const platform = await authenticatePlatformSession(token);
       if (platform) return platform;
     }

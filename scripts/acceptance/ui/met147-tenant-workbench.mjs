@@ -101,6 +101,7 @@ try {
   const login = await context.request.post(
     new URL('/api/v1/auth/login', base).href,
     {
+      headers: { origin: new URL(base).origin },
       data: {
         username: required('ALLRICE_ACCEPTANCE_USER'),
         password: required('ALLRICE_ACCEPTANCE_PASSWORD'),

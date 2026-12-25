@@ -14,7 +14,7 @@ vi.mock('@allrice/database', async (original) => ({
 }));
 vi.mock('../../../../../../lib/identity/session', () => ({
   requireRequestContext: mocks.context,
-  sessionCookieName: 'allrice_session',
+  sessionCookieName: () => 'allrice_session',
 }));
 vi.mock(
   '../../../../../../lib/execution/native-run-diagnostics',

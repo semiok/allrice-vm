@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
 import { connect as connectTcp } from 'node:net';
 import {
@@ -19,6 +19,31 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.restoreAllMocks();
 });
+it('dispatches an upgrade to its preview gateway before evaluating other gateways', () => {
+  const available = () => ({ matches: vi.fn(() => true), upgrade: vi.fn() });
+  const server = new AllRiceHttpServer();
+  server.previewGateway = available();
+  server.dEntryNativeGateway = available();
+  server.sidebarBrowserGateway = available();
+  server.terminalGateway = available();
+  const req = { url: '/preview', headers: {} };
+  const socket = new EventEmitter();
+  const head = Buffer.alloc(0);
+  expect(server.emit('upgrade', req, socket, head)).toBe(true);
+  expect(server.previewGateway.upgrade).toHaveBeenCalledExactlyOnceWith(
+    req,
+    socket,
+    head,
+  );
+  for (const gateway of [
+    server.dEntryNativeGateway,
+    server.sidebarBrowserGateway,
+    server.terminalGateway,
+  ])
+    expect(gateway.matches).not.toHaveBeenCalled();
+  socket.emit('close');
+});
+
 const waitUntil = async (check) => {
   const start = Date.now();
   while (!check()) {

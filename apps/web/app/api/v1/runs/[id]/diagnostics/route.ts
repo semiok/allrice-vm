@@ -25,7 +25,7 @@ export async function GET(
     const run = await getRun(context, workspaceId, id);
     if (context.actor.type !== 'user' || context.actor.id !== run.ownerId)
       throw new DataAccessError('not_found');
-    const token = (await cookies()).get(sessionCookieName)?.value;
+    const token = (await cookies()).get(sessionCookieName())?.value;
     if (!token) throw new DataAccessError('authentication_required');
     const diagnostics = await requestNativeRunDiagnostics({
       token,

@@ -1,4 +1,4 @@
-import { readBrowserSessionCookie } from './portal-hosts.mjs';
+import { deploymentPortal, readBrowserSessionCookie } from './portal-hosts.mjs';
 /* global AbortController, clearInterval, fetch, setInterval */
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
@@ -680,6 +680,10 @@ export function createDEntryNativeGateway({
                 response.headers.get(accountPublicationKindHeader) ?? undefined,
               )
             : undefined;
+          if (account && deploymentPortal() && !accountKind) {
+            await rejectHttp(403);
+            return;
+          }
           // Sign only the internal account relay that installs the final PG
           // publication gate. The browser's upgrade headers never supply this.
           const webPublicationSignature =

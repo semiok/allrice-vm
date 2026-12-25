@@ -39,7 +39,7 @@ export const feishuBindingResponse = z.strictObject({
 export function mcpBrowserSessionToken(request: Request) {
   const token = new NextRequest(request.url, {
     headers: request.headers,
-  }).cookies.get(sessionCookieName)?.value;
+  }).cookies.get(sessionCookieName())?.value;
   if (!token) throw new McpServiceError('MCP_AUTHENTICATION_REQUIRED');
   return token;
 }

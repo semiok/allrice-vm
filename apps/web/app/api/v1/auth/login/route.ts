@@ -19,6 +19,7 @@ import {
   authenticationRequiredProblem,
 } from '../../../../../lib/api-error-response';
 import { identityErrorResponse } from '../../../../../lib/identity/responses';
+import { sameOriginBrowserWrite } from '../../../../../lib/identity/request-origin';
 import {
   portalAuthEnabled,
   isUnifiedPortalHost,
@@ -40,7 +41,7 @@ export const runtime = 'nodejs';
 
 async function replaceBrowserSession() {
   const store = await cookies();
-  const previous = store.get(sessionCookieName)?.value;
+  const previous = store.get(sessionCookieName())?.value;
   // Replacing a browser login must also fence live pages in its other tabs.
   const revokedLoginSessionId = previous
     ? await revokeSession(previous)
@@ -56,6 +57,26 @@ export async function POST(request: Request) {
         status: 421,
         code: 'AUTHORIZATION_DENIED',
         message: 'Unknown AllRice portal host',
+        retryable: false,
+      });
+    if (!sameOriginBrowserWrite(request))
+      return apiProblem({
+        status: 403,
+        code: 'AUTHORIZATION_DENIED',
+        message: '请求来源无效',
+        retryable: false,
+      });
+    if (
+      request.headers
+        .get('content-type')
+        ?.split(';')[0]
+        ?.trim()
+        .toLowerCase() !== 'application/json'
+    )
+      return apiProblem({
+        status: 415,
+        code: 'VALIDATION_FAILED',
+        message: '登录请求必须使用 application/json',
         retryable: false,
       });
     const adminView = new URL(request.url).searchParams.get('view') === 'admin';
@@ -106,8 +127,8 @@ export async function POST(request: Request) {
       });
       const { store: cookieStore, revokedLoginSessionId } =
         await replaceBrowserSession();
-      cookieStore.set(sessionCookieName, databaseSession.token, {
-        ...sessionCookieOptions,
+      cookieStore.set(sessionCookieName(), databaseSession.token, {
+        ...sessionCookieOptions(),
         sameSite: 'lax',
         expires: new Date(databaseSession.expiresAt),
       });
@@ -128,8 +149,8 @@ export async function POST(request: Request) {
       ? accountKind === 'platform_admin'
       : await isPlatformAdmin({ actor: { type: 'user', id: result.user.id } });
     const { store, revokedLoginSessionId } = await replaceBrowserSession();
-    store.set(sessionCookieName, result.session.token, {
-      ...sessionCookieOptions,
+    store.set(sessionCookieName(), result.session.token, {
+      ...sessionCookieOptions(),
       expires: new Date(result.session.expiresAt),
     });
     return Response.json({

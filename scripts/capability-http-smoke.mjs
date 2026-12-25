@@ -35,7 +35,10 @@ function tenantHeaders(cookie, selectedWorkspaceId = workspaceId) {
 async function login(email, password) {
   const response = await jsonRequest('/api/v1/auth/login', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      origin: new URL(baseUrl).origin,
+    },
     body: JSON.stringify({ email, password }),
   });
   const cookie = response.headers.get('set-cookie')?.split(';')[0];

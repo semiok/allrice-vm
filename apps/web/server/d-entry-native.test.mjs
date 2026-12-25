@@ -46,6 +46,36 @@ import {
 } from '../../worker/src/d-entry/account-workbench-http.ts';
 import { dEntryClientMount } from '../lib/d-entry/admission.ts';
 
+it('requires the account kind in a production Portal admission response', async () => {
+  const connect = vi.fn();
+  const f = await fixture(connect);
+  vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+  vi.stubEnv('ALLRICE_PORTAL_MODE', 'single');
+  vi.stubEnv('ALLRICE_PUBLIC_URL', 'https://app.example.test');
+  f.probe.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  const { organizationId, workspaceId } = f.worker.identity;
+  const query = new URLSearchParams({
+    accountId: randomUUID(),
+    organizationId,
+    workspaceId,
+  });
+  const browser = new WebSocket(
+    f.origin.replace('http:', 'ws:') + '/api/v1/d-entry/account-mux?' + query,
+    {
+      headers: {
+        origin: f.origin,
+        cookie: '__Host-allrice_session=local_fixture_session_token',
+      },
+    },
+  );
+  cleanups.push(() => browser.terminate());
+  const [, response] = await once(browser, 'unexpected-response');
+  response.resume();
+  expect(response.statusCode).toBe(403);
+  expect(f.probe).toHaveBeenCalledOnce();
+  expect(connect).not.toHaveBeenCalled();
+});
+
 const cleanups = [];
 afterEach(async () => {
   for (const close of cleanups.splice(0).reverse()) await close();

@@ -19,7 +19,7 @@ vi.mock('next/headers', () => ({
 
 vi.mock('../identity/session', () => ({
   requireRequestContext: mocks.requireRequestContext,
-  sessionCookieName: 'allrice_session',
+  sessionCookieName: () => 'allrice_session',
 }));
 
 vi.mock('./brand-media-portal', () => ({

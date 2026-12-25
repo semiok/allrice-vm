@@ -4,13 +4,31 @@ import {
   updateGithubMcpSettings,
   McpSettingsConflict,
 } from '@allrice/database';
-import { UpdateGithubMcpSettingsSchema } from '@allrice/contracts';
+import { McpError, UpdateGithubMcpSettingsSchema } from '@allrice/contracts';
 import { sameOriginBrowserWrite } from '../../../../../lib/identity/request-origin';
 import { requirePlatformAdminContext } from '../../../../../lib/identity/platform-admin';
 import { executionErrorResponse } from '../../../../../lib/execution/responses';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 const headers = { 'Cache-Control': 'private, no-store' };
+function settingsError(error: unknown) {
+  if (error instanceof McpError) {
+    const denied = error.code === 'MCP_DENIED';
+    return Response.json(
+      {
+        error: {
+          code: error.code,
+          message: denied ? '当前部署未启用此配置。' : 'MCP 凭据配置不可用。',
+          retryable: false,
+        },
+      },
+      { status: denied ? 403 : 503, headers },
+    );
+  }
+  const response = executionErrorResponse(error);
+  response.headers.set('Cache-Control', headers['Cache-Control']);
+  return response;
+}
 export async function GET(request: Request) {
   try {
     return Response.json(
@@ -22,7 +40,7 @@ export async function GET(request: Request) {
       { headers },
     );
   } catch (error) {
-    return executionErrorResponse(error);
+    return settingsError(error);
   }
 }
 export async function PUT(request: Request) {
@@ -77,6 +95,6 @@ export async function PUT(request: Request) {
         { error: { message: '配置已更新，请刷新后重试。' } },
         { status: 409, headers },
       );
-    return executionErrorResponse(error);
+    return settingsError(error);
   }
 }

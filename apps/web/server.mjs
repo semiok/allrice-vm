@@ -186,7 +186,13 @@ export async function handleLoginLanding(
   )
     return handle();
   const origin = 'http://allrice.invalid';
-  const target = new URL(request.url, origin);
+  let target;
+  try {
+    target = new URL(request.url, origin);
+  } catch {
+    response.writeHead(400, { 'cache-control': 'no-store' }).end();
+    return;
+  }
   const expected = target.searchParams.getAll(loginLandingSessionParam);
   if (!expected.length || target.origin !== origin) return handle();
   target.searchParams.delete(loginLandingSessionParam);
@@ -639,18 +645,6 @@ export class AllRiceHttpServer extends Server {
       rejectHttpOnlyUpgrade(...args);
       return true;
     }
-    if (event === 'upgrade' && this.dEntryNativeGateway?.matches(args[0])) {
-      void this.dEntryNativeGateway.upgrade(...args);
-      return true;
-    }
-    if (event === 'upgrade' && this.sidebarBrowserGateway?.matches(args[0])) {
-      void this.sidebarBrowserGateway.upgrade(...args);
-      return true;
-    }
-    if (event === 'upgrade' && this.terminalGateway?.matches(args[0])) {
-      void this.terminalGateway.upgrade(...args);
-      return true;
-    }
     if (
       (event === 'request' || event === 'upgrade') &&
       this.previewGateway?.matches(args[0])
@@ -666,6 +660,18 @@ export class AllRiceHttpServer extends Server {
       void this.previewGateway[event === 'request' ? 'request' : 'upgrade'](
         ...args,
       );
+      return true;
+    }
+    if (event === 'upgrade' && this.dEntryNativeGateway?.matches(args[0])) {
+      void this.dEntryNativeGateway.upgrade(...args);
+      return true;
+    }
+    if (event === 'upgrade' && this.sidebarBrowserGateway?.matches(args[0])) {
+      void this.sidebarBrowserGateway.upgrade(...args);
+      return true;
+    }
+    if (event === 'upgrade' && this.terminalGateway?.matches(args[0])) {
+      void this.terminalGateway.upgrade(...args);
       return true;
     }
     if (event === 'upgrade' && this.nativeFollowGateway?.matches(args[0])) {

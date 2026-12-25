@@ -91,7 +91,7 @@ export async function GET(request: Request, route: Route) {
       saved.ticket.kind === 'prompt' &&
       saved.ticket.result.status === 'unknown'
     ) {
-      const token = (await cookies()).get(sessionCookieName)?.value;
+      const token = (await cookies()).get(sessionCookieName())?.value;
       if (token)
         await recoverNativeSubagentControlReceipt({
           token,

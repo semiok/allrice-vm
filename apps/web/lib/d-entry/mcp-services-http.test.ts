@@ -28,7 +28,7 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock('../identity/session', () => ({
   bindRequestContext: () => mocks.authority,
-  sessionCookieName: 'allrice_session',
+  sessionCookieName: () => 'allrice_session',
 }));
 vi.mock('./brand-media-portal', () => ({
   brandMediaPortalDeadline: mocks.portalDeadline,
