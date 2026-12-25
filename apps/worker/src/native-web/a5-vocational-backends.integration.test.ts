@@ -221,7 +221,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
 
   beforeAll(async () => {
     vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
-    isolated = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    // Cutover advisory locks are shared across schemas in a database.
+    isolated = await createRuntimeFixtureDatabase({
+      ownSchemaOnly: true,
+      ownDatabase: true,
+    });
     vi.spyOn(database, 'getDatabase').mockReturnValue(isolated.db);
   }, 120_000);
 
