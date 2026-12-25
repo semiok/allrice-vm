@@ -609,6 +609,16 @@ suite('R3 preintegration through the installed workbench', () => {
           const timing = settings.getByText('工作步骤收起时机', {
             exact: true,
           });
+          const preference = timing.locator('../..').getByRole('button');
+          const initial = (await preference.innerText()).trim();
+          await preference.click();
+          await page
+            .getByRole('menu')
+            .getByText('下次有新消息时', { exact: true })
+            .click();
+          await settings
+            .getByRole('button', { name: '下次有新消息时', exact: true })
+            .waitFor();
           expect(
             await timing.evaluate((title) => {
               const copy = title.parentElement!;
@@ -620,13 +630,27 @@ suite('R3 preintegration through the installed workbench', () => {
               const text = document.createRange();
               text.selectNodeContents(copy.lastElementChild!);
               return {
-                copyVisible: text.getBoundingClientRect().right <= box.left - 8,
+                copyVisible:
+                  text.getBoundingClientRect().right <= box.left - 12,
+                gap: getComputedStyle(row).columnGap,
                 controlInsideRow:
                   box.right <= row.getBoundingClientRect().right + 0.5,
                 overflow: row.scrollWidth - row.clientWidth,
               };
             }),
-          ).toEqual({ copyVisible: true, controlInsideRow: true, overflow: 0 });
+          ).toEqual({
+            copyVisible: true,
+            gap: '12px',
+            controlInsideRow: true,
+            overflow: 0,
+          });
+          if (initial !== '下次有新消息时') {
+            await preference.click();
+            await page
+              .getByRole('menu')
+              .getByText(initial, { exact: true })
+              .click();
+          }
         }
         expect(
           await settings.locator('nav').getByRole('button').allTextContents(),

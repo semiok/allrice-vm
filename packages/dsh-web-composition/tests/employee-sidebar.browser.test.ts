@@ -493,11 +493,23 @@ suite('real AllRice sidebar in installed native profiles', () => {
   let personalCreationPage: Page | undefined;
   let createdEmployeeDetailsUrl: string | undefined;
 
-  const open = async (view: Page, host: (typeof hosts)[number]) => {
+  const open = async (
+    view: Page,
+    host: (typeof hosts)[number],
+    marketReads?: string[],
+  ) => {
     view.setDefaultTimeout(15_000);
     view.on('pageerror', (error) => errors.push(error.message));
     view.on('request', (request) => {
-      const path = new URL(request.url()).pathname;
+      const { pathname: path, search } = new URL(request.url());
+      if (
+        marketReads &&
+        path === '/api/v1/employee-market' &&
+        request.method() === 'GET'
+      ) {
+        marketReads.push(path + search);
+        return;
+      }
       if (
         view === personalCreationPage &&
         ((path === '/api/v1/employee-instances' &&
@@ -1175,7 +1187,13 @@ suite('real AllRice sidebar in installed native profiles', () => {
       await view.addInitScript(() => {
         Object.assign(window, { __allriceSidebarChromeFixture: true });
       });
-      await open(view, hosts[0]!);
+      const marketReads: string[] = [];
+      await view.route('**/api/v1/employee-market?*', (route) =>
+        route.fulfill({
+          json: { materialsScienceEnabled: false, canHire: false, teams: [] },
+        }),
+      );
+      await open(view, hosts[0]!, marketReads);
       await view
         .locator('[data-sidebar-drawer][data-sidebar-collapsed]')
         .waitFor();
@@ -1272,6 +1290,12 @@ suite('real AllRice sidebar in installed native profiles', () => {
         exact: true,
       });
       await back.waitFor();
+      await market
+        .getByRole('tab', { name: '团队招聘 0', exact: true })
+        .waitFor();
+      expect(marketReads).toEqual([
+        '/api/v1/employee-market?workspaceId=workspace',
+      ]);
       expect(
         await back.evaluate((node) => {
           const panel = node.closest('[data-global-panel]')!;

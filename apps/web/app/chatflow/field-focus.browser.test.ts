@@ -329,7 +329,10 @@ suite('fields retain one native focus owner without a fill jump', () => {
             });
             expect(geometry.outerLabel).toBe(false);
             expect(geometry.appearance).not.toBe('none');
-            if (width === 390) {
+            if (
+              width === 390 &&
+              (name === 'deliverables' || name === 'employee-edit')
+            ) {
               expect(geometry.lineHeight).toBe('normal');
               expect(geometry.verticalPadding).toEqual(['0px', '0px']);
               expect(

@@ -230,7 +230,7 @@
     :global(
       [data-shortcut-modal='settings']
         div:has(> div:first-child > div + div):has(
-          > button[aria-haspopup='menu']
+          > span > button[aria-haspopup='menu']
         )
     ) {
     gap: var(--ar-space-3);
@@ -241,7 +241,7 @@
     :global(
       [data-shortcut-modal='settings']
         div:has(> div:first-child > div + div):has(
-          > button[aria-haspopup='menu']
+          > span > button[aria-haspopup='menu']
         )
         > div:first-child
     ) {
@@ -254,10 +254,21 @@
     :global(
       [data-shortcut-modal='settings']
         div:has(> div:first-child > div + div)
-        > button[aria-haspopup='menu']
+        > span:has(> button[aria-haspopup='menu'])
     ) {
     flex: none;
     max-inline-size: 60%;
+  }
+
+  :global(html:not([data-platform], [data-windows-titlebar]))
+    .workbenchAppearance
+    :global(
+      [data-shortcut-modal='settings']
+        div:has(> div:first-child > div + div)
+        > span
+        > button[aria-haspopup='menu']
+    ) {
+    max-inline-size: 100%;
     white-space: normal;
   }
 }

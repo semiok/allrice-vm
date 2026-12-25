@@ -557,7 +557,10 @@ function wrapSchedule(
                 className={catalogCss.backButton}
                 startIcon={<IconChevronLeftOutlineRegular size={16} />}
                 aria-label="展开侧边栏"
-                onClick={toggleSidebar}
+                onClick={(event) => {
+                  event.currentTarget.focus({ preventScroll: true });
+                  toggleSidebar();
+                }}
               >
                 展开侧边栏
               </Button>

@@ -4419,11 +4419,12 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             await context.route(browserArgs.url, (route) =>
               route.fulfill({
                 contentType: 'text/html',
-                body: `<button id="details">Details</button><output>0</output>
+                body: `<button id="details">Details</button><output>Clicks: 0</output>
                   <script>
                     const output = document.querySelector('output');
+                    let clicks = 0;
                     document.getElementById('details').onclick = () => {
-                      output.textContent = String(Number(output.textContent) + 1);
+                      output.textContent = 'Clicks: ' + ++clicks;
                     };
                   </script>`,
               }),
@@ -4478,19 +4479,23 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             } finally {
               storageWrite.mockRestore();
             }
-            expect(await output.textContent()).toBe('1');
+            expect(await output.textContent()).toBe('Clicks: 1');
             await expect(act(opened, click(opened))).rejects.toThrow(
               'BROWSER_CONTROLLER_UNAVAILABLE',
             );
-            expect(await output.textContent()).toBe('1');
+            expect(await output.textContent()).toBe('Clicks: 1');
             const fresh = await act(opened, { type: 'observe' });
             expect(fresh.observation.id).not.toBe(opened.observation.id);
             expect(fresh.observation.screenshotObjectId).toBeTruthy();
+            expect(fresh.observation.screenshotObjectId).not.toBe(
+              opened.observation.screenshotObjectId,
+            );
+            expect(fresh.observation.text).toContain('Clicks: 1');
             const updated = await act(fresh, click(fresh));
             expect(updated.observation.revision).toBe(
               fresh.observation.revision + 1,
             );
-            expect(await output.textContent()).toBe('2');
+            expect(await output.textContent()).toBe('Clicks: 2');
           } finally {
             await stopDEntryBrowserWorkspaces();
             await browser.close();

@@ -2719,7 +2719,25 @@ export function registerVocationalCatalogTests() {
             filters,
             filters.getByRole('tab', { name: /^文档办公 / }),
           );
-          await expectReachableTab(filters, filters.getByRole('tab').last());
+          // Keep both destination panes scrollable so clamping cannot hide a vertical reset.
+          const scrollRange = await page.addStyleTag({
+            content:
+              '[data-allrice-vocational-catalog] [role="tabpanel"] { min-block-size: 1200px; }',
+          });
+          try {
+            expect(
+              await shelf.evaluate((element) => {
+                element.scrollTop = 300;
+                return element.scrollTop;
+              }),
+            ).toBe(300);
+            await expectReachableTab(filters, filters.getByRole('tab').last());
+          } finally {
+            await scrollRange.evaluate((element) => element.remove());
+            await shelf.evaluate((element) => {
+              element.scrollTop = 0;
+            });
+          }
           const extras = [
             {
               employeeInstanceId: uuid(90),
@@ -2756,12 +2774,14 @@ export function registerVocationalCatalogTests() {
                 }),
               );
             }
+            await peerTab.click();
           } finally {
             for (const { employeeInstanceId } of extras) {
               mcpFixture.removeEmployeeFromDirectory(employeeInstanceId);
               await updateDirectory({ removedEmployeeId: employeeInstanceId });
             }
           }
+          await select(/^员工启停 /);
           await peerTab.click();
           expect(
             await page.evaluate(() => document.documentElement.scrollWidth),

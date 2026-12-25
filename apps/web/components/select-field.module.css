@@ -65,7 +65,7 @@
 }
 
 @media (width < 768px) {
-  .field > select.control {
+  .field > select.control[data-center-option] {
     /* Let the native picker center the selected text in its control box. */
     line-height: normal;
     align-content: center;

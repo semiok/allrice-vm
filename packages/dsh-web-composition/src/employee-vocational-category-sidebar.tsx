@@ -35,22 +35,26 @@ export function useRevealVocationalTab(value: string | undefined) {
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const list = ref.current;
-    if (
-      !list ||
-      !narrowLayout().matches ||
-      list.scrollWidth <= list.clientWidth
-    )
-      return;
+    if (!list) return;
     const tab = list.querySelector('[role="tab"][aria-selected="true"]');
     if (!tab) return;
-    const left = list.getBoundingClientRect().left + list.clientLeft;
-    const right = left + list.clientWidth;
-    const bounds = tab.getBoundingClientRect();
-    const offset =
-      bounds.left < left
-        ? bounds.left - left
-        : Math.max(0, bounds.right - right);
-    if (offset) list.scrollBy({ left: offset, behavior: 'instant' });
+    const reveal = () => {
+      if (!narrowLayout().matches || list.scrollWidth <= list.clientWidth)
+        return;
+      const left = list.getBoundingClientRect().left + list.clientLeft;
+      const right = left + list.clientWidth;
+      const bounds = tab.getBoundingClientRect();
+      const offset =
+        bounds.left < left
+          ? bounds.left - left
+          : Math.max(0, bounds.right - right);
+      if (offset) list.scrollBy({ left: offset, behavior: 'instant' });
+    };
+    reveal();
+    const resize = new ResizeObserver(reveal);
+    resize.observe(list);
+    resize.observe(tab);
+    return () => resize.disconnect();
   }, [value]);
   return ref;
 }

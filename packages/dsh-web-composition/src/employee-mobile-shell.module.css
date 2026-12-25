@@ -241,6 +241,15 @@
     flex: none;
   }
 
+  .workbenchShell:global(
+      html:not([data-platform], [data-windows-titlebar]):has(
+          [data-sidebar-drawer] [data-allrice-automation-manager]
+        )
+    )
+    .panelMenuBar {
+    display: none;
+  }
+
   /* Lock the native host only while the mobile sidebar covers the page. */
   .workbenchShell:global(
     body:has(div:not([data-sidebar-collapsed]) > [data-shell-bottom])
@@ -266,7 +275,7 @@
     display: none;
   }
 
-  .workbenchShell
+  .workbenchShell:global(html:not([data-platform], [data-windows-titlebar]))
     :global(
       [data-sidebar-right-panel]
         [data-dockkit-tab][aria-selected='true']:has([data-dockkit-tab-close])
@@ -276,7 +285,7 @@
     padding-inline-end: var(--ar-space-1);
   }
 
-  .workbenchShell
+  .workbenchShell:global(html:not([data-platform], [data-windows-titlebar]))
     :global(
       [data-sidebar-right-panel]
         [data-dockkit-tab][aria-selected='true']
@@ -285,12 +294,12 @@
     mask-image: linear-gradient(to right, black calc(100% - 8px), transparent);
   }
 
-  /* The native occurrence wrapper uses display: contents for plain titles. */
-  .workbenchShell
+  .workbenchShell:global(html:not([data-platform], [data-windows-titlebar]))
     :global(
       [data-sidebar-right-panel]
         [data-dockkit-tab][aria-selected='true']
         > [data-dockkit-tab-title]:has(
+          [data-allrice-browser-tab-title],
           > [data-sidebar-right-tab]:not(:has(> *))
         )
     ) {
@@ -299,7 +308,7 @@
     text-overflow: ellipsis;
   }
 
-  .workbenchShell
+  .workbenchShell:global(html:not([data-platform], [data-windows-titlebar]))
     :global(
       [data-sidebar-right-panel]
         [data-dockkit-tab][aria-selected='true']
