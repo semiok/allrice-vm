@@ -90,6 +90,34 @@ export async function readThreadJournal(
   }
 }
 
+export function readThreadTrajectoryCommand(
+  persistence: SessionPersistence,
+  input: unknown,
+  signal: AbortSignal,
+  stream: ThreadStreamReader,
+) {
+  const { nativeSessionId, cwd, at, ...extra } = fields(input);
+  if (
+    typeof nativeSessionId !== 'string' ||
+    nativeSessionId.length < 1 ||
+    nativeSessionId.length > 256 ||
+    typeof cwd !== 'string' ||
+    !/^\/work\/employees\/[a-f0-9-]{36}$/i.test(cwd) ||
+    typeof at !== 'number' ||
+    !Number.isSafeInteger(at) ||
+    at < 0 ||
+    Object.keys(extra).length
+  )
+    return null;
+  return readThreadJournal(
+    persistence,
+    { nativeSessionId, cwd },
+    at,
+    signal,
+    stream,
+  );
+}
+
 export function projectThreadJournal(
   events: readonly SessionEvent[],
   focusAt: number,
@@ -99,8 +127,9 @@ export function projectThreadJournal(
   let promptBytes = 0;
   for (const event of events) {
     if (event.type !== 'system/message') continue;
-    for (const text of textBlocks(fields(event.data).message)) {
-      if (prompts.has(text)) continue;
+    const blocks = textBlocks(fields(event.data).message);
+    for (const text of [...blocks, blocks.join('\n')]) {
+      if (!text || prompts.has(text)) continue;
       prompts.add(text);
       promptBytes += Buffer.byteLength(text);
     }
@@ -113,7 +142,7 @@ export function projectThreadJournal(
           [...prompts].flatMap((text) => [
             text,
             JSON.stringify(text).slice(1, -1),
-            text.replace(/\s+/g, ' ').trim(),
+            text.normalize('NFKC').replace(/\s+/g, ' ').trim(),
           ]),
         ),
       ].sort((a, b) => b.length - a.length);
@@ -131,6 +160,7 @@ export function projectThreadJournal(
   const result: Event[] = [];
   const toolCalls = new Map<string, number>();
   let turnStart: number | undefined;
+  let stepStart: number | undefined;
   let requestedAt: number | undefined;
   for (const event of events.slice(start, end)) {
     const data = fields(event.data);
@@ -152,6 +182,7 @@ export function projectThreadJournal(
     switch (event.type) {
       case 'turn/start':
         turnStart = event.time;
+        stepStart = undefined;
         requestedAt = undefined;
         push('model', 'turn/start');
         break;
@@ -160,6 +191,14 @@ export function projectThreadJournal(
           durationMs: milliseconds(turnStart, event.time),
         });
         turnStart = undefined;
+        break;
+      case 'step/start':
+        stepStart = event.time;
+        requestedAt = undefined;
+        break;
+      case 'step/end':
+        stepStart = undefined;
+        requestedAt = undefined;
         break;
       case 'system/message': {
         const text = textBlocks(data.message).join('\n');
@@ -188,7 +227,6 @@ export function projectThreadJournal(
       case 'assistant/message':
       case 'assistant/attempt': {
         const records = data.stream;
-        let began: number | undefined;
         let firstText: number | undefined;
         let finish: number | undefined;
         let code: string | null = null;
@@ -201,7 +239,6 @@ export function projectThreadJournal(
           if (estimated <= 20_000) {
             try {
               for (const { time, chunk } of stream.expand(records)) {
-                began ??= time;
                 if (stream.visible(chunk)) firstText ??= time;
                 if (chunk.type === 'finish') {
                   finish = time;
@@ -217,17 +254,20 @@ export function projectThreadJournal(
             }
           } else partial = true;
         }
+        const attemptStart = requestedAt ?? stepStart;
         if (firstText !== undefined)
           push('model', 'assistant/first-text', {
             at: timestamp(firstText),
-            durationMs: milliseconds(requestedAt ?? began, firstText),
+            durationMs: milliseconds(attemptStart, firstText),
           });
         const text = textBlocks(data.message).join('\n');
         push('model', event.type, {
           text: text ? redact(text) : failure,
-          durationMs: milliseconds(requestedAt ?? began, finish ?? event.time),
+          durationMs: milliseconds(attemptStart, finish ?? event.time),
           code,
         });
+        requestedAt = undefined;
+        stepStart = undefined;
         break;
       }
       case 'tool/call':

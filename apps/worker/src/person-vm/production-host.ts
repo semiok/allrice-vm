@@ -1,4 +1,5 @@
 import {
+  createStoppedThreadJournalReader,
   createThreadTrajectorySource,
   type ThreadTrajectoryDiskReader,
 } from '../thread-diagnostics/source.js';
@@ -2242,11 +2243,12 @@ export function createProductionPersonVmHost(input: {
       const diagnosticStorage = providers as typeof providers & {
         storage?: { maintenance: ThreadTrajectoryDiskReader };
       };
+      const maintenance = diagnosticStorage.storage?.maintenance;
       return Object.freeze({
         ...(accountControl && {
           threadTrajectory: createThreadTrajectorySource(
             accountControl.readThreadTrajectory,
-            diagnosticStorage.storage?.maintenance,
+            maintenance && createStoppedThreadJournalReader(store, maintenance),
           ),
         }),
         ...(accountWorkbench && {

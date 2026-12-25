@@ -7,7 +7,11 @@ import {
   SESSION_FORMAT_VERSION,
   type SessionEvent,
 } from '@deepseek-ai/dsh-session';
-import type { PersonDisk } from '@allrice/person-vm';
+import {
+  PersonVmError,
+  type PersonDisk,
+  type PostgresPersonVmStore,
+} from '@allrice/person-vm';
 import {
   readThreadJournalPin,
   threadJournalPublicationKey,
@@ -20,6 +24,7 @@ import {
   type ThreadJournalProjection,
   type ThreadStreamReader,
 } from '../native-web/account-capabilities/thread-diagnostics/journal.js';
+import type { ThreadTrajectorySourcePort } from './http.js';
 
 /** The Ops-PR1 maintenance port supplies this exact signature on disk owners. */
 export interface ThreadTrajectoryDiskReader {
@@ -33,17 +38,83 @@ export interface ThreadTrajectoryDiskReader {
   ): Promise<Buffer>;
 }
 
-import type { ThreadTrajectorySourcePort } from './http.js';
-
 type ReadHot = (
   pin: ThreadJournalPin,
   focusAt: number,
   signal: AbortSignal,
 ) => Promise<ThreadJournalProjection | null>;
 
+export function createStoppedThreadJournalReader(
+  store: Pick<PostgresPersonVmStore, 'withLease'>,
+  maintenance: ThreadTrajectoryDiskReader,
+  readPin = readThreadJournalPin,
+) {
+  return async (
+    id: string,
+    expected: ThreadJournalPin,
+    journalPath: readonly string[],
+    signal: AbortSignal,
+  ) => {
+    let bytes: Buffer | undefined;
+    try {
+      return await store.withLease(
+        expected.personId,
+        {
+          now: () => new Date(),
+          ttlMs: 30_000,
+          beforeClaim(row) {
+            signal.throwIfAborted();
+            if (
+              !row ||
+              row.personId !== expected.personId ||
+              row.organizationId !== expected.organizationId ||
+              row.vmId !== expected.vmId ||
+              row.instanceId !== expected.instanceId ||
+              String(row.leaseEpoch) !== expected.leaseEpoch ||
+              row.phase !== expected.phase ||
+              !['stopped', 'cold'].includes(row.phase) ||
+              row.diskTier !== expected.diskTier ||
+              !row.diskRetained ||
+              row.leaseOwner ||
+              row.egressReceipt
+            )
+              throw new PersonVmError('LEASE_LOST');
+          },
+        },
+        async ({ signal: lost, ownerToken, withTransaction }) => {
+          const active = AbortSignal.any([signal, lost]);
+          const assertStopped = async () => {
+            active.throwIfAborted();
+            if (!ownerToken || !withTransaction)
+              throw new PersonVmError('LEASE_LOST');
+            const current = await withTransaction((tx) =>
+              readPin(id, tx, ownerToken),
+            );
+            if (!isDeepStrictEqual(current, expected))
+              throw new PersonVmError('LEASE_LOST');
+            active.throwIfAborted();
+          };
+          // The existing physical lease orders mount custody against starts,
+          // restore and deletion. Every PG proof ends before the disk I/O.
+          await assertStopped();
+          bytes = await maintenance.inspectWorkDiskObject(
+            { vmId: expected.vmId, tier: expected.diskTier },
+            { journalPath, assertStopped, signal: active },
+          );
+          await assertStopped();
+          return bytes;
+        },
+      );
+    } catch (error) {
+      bytes?.fill(0);
+      throw error;
+    }
+  };
+}
+
 export function createThreadTrajectorySource(
   readHot: ReadHot,
-  maintenance: ThreadTrajectoryDiskReader | undefined,
+  readStopped: ReturnType<typeof createStoppedThreadJournalReader> | undefined,
   readPin = readThreadJournalPin,
 ): ThreadTrajectorySourcePort {
   return {
@@ -68,7 +139,7 @@ export function createThreadTrajectorySource(
       }
 
       if (
-        !maintenance ||
+        !readStopped ||
         !['stopped', 'cold'].includes(pin.phase) ||
         pin.leased ||
         pin.egress
@@ -90,11 +161,7 @@ export function createThreadTrajectorySource(
         pin.nativeSessionId,
         `session.v${SESSION_FORMAT_VERSION}.jsonl`,
       ];
-      await assertSamePin();
-      const bytes = await maintenance.inspectWorkDiskObject(
-        { vmId: pin.vmId, tier: pin.diskTier },
-        { journalPath, assertStopped: assertSamePin, signal },
-      );
+      const bytes = await readStopped(id, pin, journalPath, signal);
       try {
         if (bytes.length === 0 || bytes.length > 1024 * 1024) return null;
         const projected = await readOfflineJournal(

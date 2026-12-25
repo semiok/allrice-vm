@@ -613,7 +613,8 @@ export function createAccountMcpGateway(options: {
       if (dispatch?.claimed === false) {
         const { receipt } = dispatch;
         if (receipt.outcome === 'unknown') {
-          diagnose('TOOL_OUTCOME_UNKNOWN', true);
+          if (receipt.id === id) diagnose('TOOL_OUTCOME_UNKNOWN', true);
+          else diagnose('MCP_PENDING_OUTCOME_BLOCKED');
           return await publish(pendingReceipt(receipt.id, appKey));
         }
         if (receipt.outcome === 'dispatching')

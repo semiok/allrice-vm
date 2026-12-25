@@ -1,4 +1,5 @@
 import { inFlightHeartbeat } from '../cloud-runner/service-diagnostics.js';
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   sidebarBrowserEnabled,
@@ -263,6 +264,13 @@ export function openDEntryBrowserWorkspace(
               error.message !== 'BROWSER_LOGIN_REQUIRED'
             )
               throw error;
+            recordThreadDiagnostic({
+              key: op.snapshot.binding.attempt.operationId,
+              scope: op.claim.session,
+              source: 'browser',
+              status: 'failed',
+              code: 'BROWSER_LOGIN_REQUIRED',
+            });
             await live.pauseForLogin();
             observation = await live.waitForReturn();
           }
@@ -456,6 +464,13 @@ export async function actDEntryBrowserWorkspace(
         error instanceof Error &&
         error.message === 'BROWSER_LOGIN_REQUIRED'
       ) {
+        recordThreadDiagnostic({
+          key: operationId,
+          scope: op.claim.session,
+          source: 'browser',
+          status: 'failed',
+          code: 'BROWSER_LOGIN_REQUIRED',
+        });
         await live.pauseForLogin();
         loginWait = true;
       } else if (!live || live.canView(op.command.fence)) {

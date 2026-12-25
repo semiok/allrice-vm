@@ -16,6 +16,47 @@ import {
   type ThreadDiagnosticTarget,
 } from '@allrice/database/thread-diagnostics';
 
+const nativeEvents = {
+  'system/message': 'prepare',
+  'user/message': 'input',
+  'turn/start': 'model',
+  'turn/end': 'model',
+  'request/header': 'model',
+  'assistant/first-text': 'model',
+  'assistant/message': 'model',
+  'assistant/attempt': 'model',
+  'tool/call': 'tool',
+  'tool/result': 'tool',
+} as const;
+
+function projectNativeEvents(events: ThreadTrajectory['events']) {
+  return events.flatMap((event) => {
+    const kind = event.kind as keyof typeof nativeEvents;
+    if (!Object.hasOwn(nativeEvents, kind) || nativeEvents[kind] !== event.lane)
+      return [];
+    const hasBody =
+      kind === 'user/message' ||
+      kind === 'assistant/message' ||
+      kind === 'assistant/attempt' ||
+      kind === 'tool/call' ||
+      kind === 'tool/result';
+    const code = event.code && redactTrajectoryText(event.code, []);
+    return [
+      {
+        kind,
+        lane: nativeEvents[kind],
+        at: event.at,
+        durationMs: event.durationMs,
+        code: code && /^[A-Z][A-Z0-9_]{0,47}$/.test(code) ? code : null,
+        text:
+          hasBody && event.text ? redactTrajectoryText(event.text, []) : null,
+        ...(kind === 'system/message' &&
+          event.prompt && { prompt: event.prompt }),
+      },
+    ];
+  });
+}
+
 export interface ThreadTrajectorySourcePort {
   read(
     target: ThreadDiagnosticTarget,
@@ -100,13 +141,7 @@ export function createThreadTrajectoryHttp(
             text: row.stage,
             ...(Object.keys(row.phases).length > 0 && { phases: row.phases }),
           })),
-          ...(journal?.events.map((event) => ({
-            ...event,
-            text:
-              event.lane === 'prepare'
-                ? null
-                : event.text && redactTrajectoryText(event.text, []),
-          })) ?? []),
+          ...projectNativeEvents(journal?.events ?? []),
         ].sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')),
       });
       await requireCurrentPlatformAdmin(login, undefined, false);

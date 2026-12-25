@@ -2093,6 +2093,10 @@ export function createDEntryAccountWorkbenchHandlers(
             )
               throw denied();
             const selected = directory(result.directory);
+            verifiedDiagnosticRoot = {
+              threadId: result.threadId,
+              vmId: document.vmId,
+            };
             await awaitAccountAuthorityRead(focus.signal, authorize);
             await publishJson(
               login,
@@ -2142,6 +2146,11 @@ export function createDEntryAccountWorkbenchHandlers(
             ),
           );
         const original = await snapshot();
+        if (original?.nativeSessionId)
+          verifiedDiagnosticRoot = {
+            threadId: input.selection.threadId,
+            vmId: document.vmId,
+          };
         const result = DEntrySessionChangeResultSchema.parse(
           await document.changeSession(login, input, active),
         );
@@ -2869,6 +2878,7 @@ export function createDEntryAccountWorkbenchHandlers(
         if (
           !service.aborted &&
           !admitted.revoked.aborted &&
+          !firstCloseCause &&
           (code === 1006 || code === 1011)
         ) {
           const drop = {
@@ -3383,6 +3393,26 @@ export function createDEntryAccountWorkbenchHandlers(
             );
           }
           await sent;
+          const prior = disconnected.get(admitted);
+          if (
+            prior?.threadId &&
+            pin &&
+            options?.rootFollow &&
+            sources.some(({ threadId }) => threadId === prior.threadId) &&
+            performance.now() - prior.started <= 120_000 &&
+            !delivery.aborted &&
+            !admitted.revoked.aborted
+          ) {
+            disconnected.delete(admitted);
+            recordThreadDiagnostic({
+              key: prior.key,
+              scope: { ...address, threadId: prior.threadId },
+              source: 'ws',
+              status: 'recovered',
+              code: 'WS_RECONNECTED',
+              durationMs: performance.now() - prior.started,
+            });
+          }
         } catch (cause) {
           if (pin && sent === undefined) releaseFrameClaim(pin.id);
           const error =
@@ -3594,18 +3624,6 @@ export function createDEntryAccountWorkbenchHandlers(
             { directory: true },
           );
         else await send(frame);
-        const prior = disconnected.get(admitted);
-        if (prior && !delivery.aborted && !admitted.revoked.aborted) {
-          disconnected.delete(admitted);
-          recordThreadDiagnostic({
-            key: prior.key,
-            scope: { ...address, threadId: prior.threadId },
-            source: 'ws',
-            status: 'recovered',
-            code: 'WS_RECONNECTED',
-            durationMs: performance.now() - prior.started,
-          });
-        }
         if (!directory.taskStatusFor) admitted.didPublishDirectory?.(directory);
         return directory;
       }

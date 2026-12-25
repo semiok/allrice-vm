@@ -1,8 +1,8 @@
 const hidden = '[已脱敏]';
 const secretField =
-  /(?:authorization|authheader|cookie|credential|apikey|token|secret|password|passphrase|privatekey|clientkey|ciphertext|encrypted|sessionkey|databaseurl|connectionstring|dsn|systemprompt|systeminstruction|instructions|headers|env)/i;
+  /(?:authorization|authheader|cookie|credential|apikey|token|secret|password|passphrase|privatekey|clientkey|ciphertext|encrypted|sessionkey|databaseurl|connectionstring|dsn|systemprompt|systeminstruction|instructions|headers|env|setenv)/i;
 const labels =
-  'authorization|proxy[-_ ]?authorization|set[-_ ]?cookie|cookie|(?:[a-z0-9]+[-_ ])?api[-_ ]?key|(?:access|refresh|oauth|id|session|bearer)[-_ ]?token|token|(?:[a-z0-9]+[-_ ])?secret(?:[-_ ]?key)?|database[-_ ]?url|connection[-_ ]?string|dsn|password|passphrase|private[-_ ]?key|encrypted[-_ ]?credentials?|system[-_ ]?(?:prompt|instructions?)';
+  'authorization|proxy[-_ ]?authorization|set[-_ ]?cookie|cookie|(?:[a-z0-9]+[-_ ])?api[-_ ]?key|(?:access|refresh|oauth|id|session|bearer)[-_ ]?token|token|(?:[a-z0-9]+[-_ ])?secret(?:[-_ ]?key)?|database[-_ ]?url|connection[-_ ]?string|dsn|password|passphrase|private[-_ ]?key|ciphertext|encrypted[-_ ]?credentials?|system[-_ ]?(?:prompt|instructions?)';
 const labeledValue = new RegExp(
   `["']?(?:${labels})["']?[ \\t]*[:=][ \\t]*(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\r\\n,}]+)`,
   'giu',
@@ -15,8 +15,22 @@ export function redactTrajectoryText(
   // Scan before truncation, including multivalue HTTP headers and quoted values.
   // An oversized field is represented without exposing a potentially cut secret.
   if (text.length > 64_000) return hidden;
+  text = text
+    .normalize('NFKC')
+    .replace(/[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/gu, '')
+    .replace(/\\[uU]([0-9a-fA-F]{4})/g, (_, hex: string) =>
+      String.fromCharCode(parseInt(hex, 16)),
+    )
+    .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex: string) =>
+      String.fromCharCode(parseInt(hex, 16)),
+    );
   for (const exact of privateText)
     if (exact && text.includes(exact)) text = text.replaceAll(exact, hidden);
+  if (privateText.length) {
+    const normalized = text.replace(/\s+/gu, ' ').trim();
+    if (privateText.some((part) => part && normalized.includes(part)))
+      return hidden;
+  }
   return text
     .replace(
       /-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g,
@@ -39,7 +53,7 @@ export function redactTrajectoryText(
       }
     })
     .replace(
-      /\b(?:sk[-_]|rk[-_]|pk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA)[A-Za-z0-9_-]+\b/g,
+      /\b(?:sk[-_]|rk[-_]|pk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA|ya29\.|1\/\/)[A-Za-z0-9_-]+\b/g,
       hidden,
     )
     .replace(

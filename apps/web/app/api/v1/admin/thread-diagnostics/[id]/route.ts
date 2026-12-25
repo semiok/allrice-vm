@@ -6,6 +6,7 @@ import {
 import { cookies } from 'next/headers';
 import {
   DataAccessError,
+  getDatabase,
   requireCurrentPlatformAdmin,
 } from '@allrice/database';
 import {
@@ -18,6 +19,7 @@ import {
   requireAdministrationLogin,
 } from '../../../../../../lib/identity/administration';
 import { sessionCookieName } from '../../../../../../lib/identity/session';
+import { brandMediaPortalDeadline } from '../../../../../../lib/d-entry/brand-media-portal';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -74,20 +76,24 @@ export async function GET(
       })
       .parse(await response.json());
     if (report.diagnostic.id !== id) throw Error('Diagnostic identity changed');
-    if (report.journal === 'available' || report.journal === 'partial') {
-      const currentPin = await readThreadJournalPin(id);
-      if (!currentPin || threadJournalPublicationKey(currentPin) !== pin)
-        throw new DataAccessError('not_found');
-    }
-    const fresh = await requireAdministrationLogin(request);
-    if (
-      fresh.sessionId !== context.sessionId ||
-      fresh.actor.id !== context.actor.id
-    )
-      throw new DataAccessError('authentication_required');
-    await requireCurrentPlatformAdmin(fresh, undefined, false);
+    const reply = Response.json(report, { headers: administrationHeaders });
+    // Resolve the original login and storage pin against one PG snapshot.
+    // Only the short proofs run inside this transaction.
+    await getDatabase().begin(
+      'isolation level repeatable read read only',
+      async (tx) => {
+        signal.throwIfAborted();
+        await requireCurrentPlatformAdmin(context, tx, false);
+        if (report.journal === 'available' || report.journal === 'partial') {
+          const currentPin = await readThreadJournalPin(id, tx);
+          if (!currentPin || threadJournalPublicationKey(currentPin) !== pin)
+            throw new DataAccessError('not_found');
+        }
+      },
+    );
+    brandMediaPortalDeadline(request, context, context.workspaceId);
     signal.throwIfAborted();
-    return Response.json(report, { headers: administrationHeaders });
+    return reply;
   } catch (error) {
     return administrationError(error);
   }

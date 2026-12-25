@@ -6,6 +6,7 @@ import { Context } from '@deepseek-ai/cordis';
 import * as Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
+import type { PostgresPersonVmStore } from '@allrice/person-vm';
 import { fileURLToPath } from 'node:url';
 import { expect, it, vi } from 'vitest';
 import type {
@@ -20,7 +21,10 @@ import {
   redactTrajectoryText,
   redactTrajectoryValue,
 } from '../native-web/account-capabilities/thread-diagnostics/redact.js';
-import { createThreadTrajectorySource } from './source.js';
+import {
+  createStoppedThreadJournalReader,
+  createThreadTrajectorySource,
+} from './source.js';
 const stream = { expand: expandAssistantStream, visible: chunkHasVisibleText };
 
 it('reads a persisted DSH turn by its exact root and projects all four lanes', async () => {
@@ -71,6 +75,12 @@ it('reads a persisted DSH turn by its exact root and projects all four lanes', a
           durationMs: 8,
         }),
       ]),
+    );
+    const firstText = report?.events.find(
+      (event) => event.kind === 'assistant/first-text',
+    );
+    expect(firstText?.durationMs).toBe(
+      Date.parse(firstText!.at!) - 1797649858929,
     );
     await expect(
       readThreadJournal(
@@ -174,7 +184,7 @@ it('uses the cold maintenance signature only for the same stopped retained VM', 
   };
   const target = {
     scope: {},
-    diagnostic: { at: '2026-12-25T00:00:00.000Z' },
+    diagnostic: { id: 'd'.repeat(64), at: '2026-12-25T00:00:00.000Z' },
   } as ThreadDiagnosticTarget;
   const readHot = vi.fn(async () => null);
   const inspect = vi.fn(
@@ -187,12 +197,43 @@ it('uses the cold maintenance signature only for the same stopped retained VM', 
     },
   );
   const lookup = vi.fn(async () => pin);
+  const signal = AbortSignal.timeout(2_000);
+  type Lease = PostgresPersonVmStore['withLease'];
+  type VmLease = Parameters<Parameters<Lease>[2]>[0];
+  const leaseRow = {
+    ...pin,
+    leaseEpoch: Number(pin.leaseEpoch),
+    diskRetained: true,
+    leaseOwner: null,
+    egressReceipt: null,
+  } as VmLease['row'];
+  const lease = {
+    signal,
+    ownerToken: '2079ce4f-25ff-4088-871e-5f08c34db50b',
+    withTransaction: (load: (tx: undefined) => Promise<unknown>) =>
+      load(undefined),
+  } as unknown as VmLease;
+  const store = {
+    withLease: vi.fn(
+      async (
+        _: string,
+        options: Parameters<Lease>[1],
+        run: Parameters<Lease>[2],
+      ) => {
+        options.beforeClaim?.(leaseRow, lease.ownerToken!, lease.signal);
+        return run(lease);
+      },
+    ) as Lease,
+  };
   const source = createThreadTrajectorySource(
     readHot,
-    { inspectWorkDiskObject: inspect },
+    createStoppedThreadJournalReader(
+      store,
+      { inspectWorkDiskObject: inspect },
+      lookup,
+    ),
     lookup,
   );
-  const signal = AbortSignal.timeout(2_000);
   await expect(source.read(target, signal)).resolves.toBeNull();
   expect(inspect).toHaveBeenCalledOnce();
   expect(inspect).toHaveBeenCalledWith(
@@ -204,15 +245,18 @@ it('uses the cold maintenance signature only for the same stopped retained VM', 
         'session.v4.jsonl',
       ],
       assertStopped: expect.any(Function),
-      signal,
+      signal: expect.any(AbortSignal),
     },
   );
   expect(readHot).not.toHaveBeenCalled();
+  expect(lookup).toHaveBeenCalledWith(
+    target.diagnostic.id,
+    undefined,
+    lease.ownerToken,
+  );
   lookup
     .mockResolvedValueOnce(pin)
     .mockResolvedValueOnce({ ...pin, phase: 'starting', leased: true });
-  await expect(source.read(target, signal)).rejects.toThrow(
-    'THREAD_TRAJECTORY_PIN_CHANGED',
-  );
+  await expect(source.read(target, signal)).rejects.toThrow('LEASE_LOST');
   expect(inspect).toHaveBeenCalledOnce();
 });

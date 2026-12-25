@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type postgres from 'postgres';
 import type { RequestContext } from '@allrice/contracts';
 import {
   ThreadDiagnosticRow,
@@ -151,7 +152,8 @@ export type ThreadDiagnosticTarget = Awaited<
  * The immutable root and retained VM must still have the same full scope. */
 export async function readThreadJournalPin(
   diagnosticId: string,
-  db = getDatabase(),
+  db: postgres.ISql = getDatabase(),
+  leaseOwner?: string,
 ) {
   const pins = await db<
     {
@@ -171,7 +173,8 @@ export async function readThreadJournalPin(
     select s.vm_id as "vmId", s.organization_id as "organizationId",
       s.person_id as "personId", s.native_session_id as "nativeSessionId", s.cwd,
       v.phase, v.disk_tier as "diskTier", v.lease_epoch::text as "leaseEpoch",
-      v.instance_id as "instanceId", (v.lease_owner is not null) as leased,
+      v.instance_id as "instanceId",
+      (v.lease_owner is not null and v.lease_owner is distinct from ${leaseOwner ?? null}::uuid) as leased,
       (v.egress_receipt is not null) as egress
     from allrice_thread_diagnostics d
     join allrice_d_entry_employee_sessions s on s.thread_id=d.thread_id
@@ -188,6 +191,7 @@ export async function readThreadJournalPin(
       and c.visibility='private' and c.execution_generation='4.0'
     join allrice_organizations o on o.id=s.organization_id and o.archived_at is null
     where d.id=${diagnosticId} and d.category is not null
+      and (${leaseOwner ?? null}::uuid is null or v.lease_owner=${leaseOwner ?? null}::uuid)
     limit 2
   `;
   return pins.length === 1 ? pins[0]! : null;

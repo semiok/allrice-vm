@@ -56,6 +56,7 @@ it(
       undefined,
       {
         accountHost: true,
+        accountVocationalControl: true,
         accountGoalEnabled: true,
         startupTimeoutMs: 20_000,
       },
