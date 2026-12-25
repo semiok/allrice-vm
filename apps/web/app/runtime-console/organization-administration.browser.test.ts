@@ -47,6 +47,15 @@ import { changeReference } from '../../../../packages/database/src/reference-lib
 import { createEmployeeAdministrationFixture } from '../../../../packages/database/src/employee-administration.fixture.ts';
 
 const ports = vi.hoisted(() => ({ context: vi.fn(), storage: vi.fn() }));
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 vi.mock('../../lib/identity/session', () => ({
   getRequestContext: ports.context,
 }));
@@ -424,9 +433,9 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
       { name: 'fixture_session', value: adminToken, url: origin },
     ]);
     const page = await context.newPage();
-    const readStaged = Promise.withResolvers<void>();
-    const finishRead = Promise.withResolvers<void>();
-    const readFinished = Promise.withResolvers<void>();
+    const readStaged = deferred();
+    const finishRead = deferred();
+    const readFinished = deferred();
     const section = page.getByRole('region', { name: '公司员工' });
     const row = section.getByRole('row').filter({ hasText: username });
     const refresh = section.getByRole('button', { name: '刷新员工' });
@@ -517,10 +526,10 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
         { name: 'fixture_session', value: adminToken, url: origin },
       ]);
       const page = await context.newPage();
-      const peopleRead = Promise.withResolvers<void>();
-      const denyPeople = Promise.withResolvers<void>();
-      const resetCommitted = Promise.withResolvers<void>();
-      const deliverReceipt = Promise.withResolvers<void>();
+      const peopleRead = deferred();
+      const denyPeople = deferred();
+      const resetCommitted = deferred();
+      const deliverReceipt = deferred();
       const panel = page.getByRole('region', { name: '公司员工' });
       const row = panel.getByRole('row').filter({ hasText: username });
       try {
