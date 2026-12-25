@@ -64,6 +64,9 @@ describe('same-listener original-session native HTTP adapters', () => {
     // Only the listener's original-token check may run before the gate.
     expect(fixture.deps.authenticate).toHaveBeenCalledExactlyOnceWith(
       'original_session_opaque_token',
+      undefined,
+      undefined,
+      { reportAccountDisabled: true },
     );
     expect(fixture.deps.watch).not.toHaveBeenCalled();
     expect(fixture.deps.owners.resolve).not.toHaveBeenCalled();
@@ -383,6 +386,8 @@ describe('same-listener original-session native HTTP adapters', () => {
         organizationId: f.identity.organizationId,
         workspaceId: f.identity.workspaceId,
       },
+      undefined,
+      { reportAccountDisabled: true },
     );
     expect(f.owner.readSessions).not.toHaveBeenCalled();
     expect(response.headers.get('set-cookie')).toBeNull();

@@ -1130,6 +1130,8 @@ it('uses the same Web listener and original Bearer to Worker, whose Mux gate blo
       organizationId: f.worker.identity.organizationId,
       workspaceId: f.worker.identity.workspaceId,
     },
+    undefined,
+    { reportAccountDisabled: true },
   );
   const [url, options] = f.probe.mock.calls[0];
   expect(url).toBe(`${f.origin}/api/v1/d-entry/native-owner`);
