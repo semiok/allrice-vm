@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { RequestContext } from '@allrice/contracts';
 import {
   ThreadDiagnosticRow,
@@ -37,30 +38,25 @@ const formatRow = (row: Row): ThreadDiagnosticRow =>
     source: row.source,
   });
 
-export async function listThreadDiagnostics(
-  context: RequestContext,
-  input: ThreadDiagnosticsQuery,
-  db: Db = getDatabase(),
-) {
-  await requireCurrentPlatformAdmin(context, db, false);
-  const period = db`d.occurred_at >= (${input.from}::date::timestamp at time zone 'Asia/Shanghai')
+function diagnosticPeriod(db: Db, input: ThreadDiagnosticsQuery) {
+  return db`d.occurred_at >= (${input.from}::date::timestamp at time zone 'Asia/Shanghai')
     and d.occurred_at < ((${input.through}::date + 1)::timestamp at time zone 'Asia/Shanghai')
     and d.category is not null`;
-  const totals = input.summary
-    ? await db<{ category: ThreadDiagnosticRow['category']; count: number }[]>`
-    select d.category, count(distinct (d.organization_id, d.workspace_id, d.person_id,
-      d.thread_id, case when d.thread_id is null then d.id end))::int as count
-    from allrice_thread_diagnostics d where ${period}
-    group by d.category`
-    : null;
-  const rows = await db<(Row & { count: number })[]>`
+}
+
+/** Shared by the administration query and its isolated EXPLAIN evidence. */
+export function threadDiagnosticsPageQuery(
+  db: Db,
+  input: ThreadDiagnosticsQuery,
+) {
+  return db<(Row & { count: number })[]>`
     with latest as (
       select distinct on (d.organization_id, d.workspace_id, d.person_id,
         d.thread_id, case when d.thread_id is null then d.id end)
         d.id, d.occurred_at, d.organization_id, d.thread_id, d.category,
         d.status, d.code, d.source
       from allrice_thread_diagnostics d
-      where ${period}
+      where ${diagnosticPeriod(db, input)}
         ${input.organizationId ? db`and d.organization_id = ${input.organizationId}` : db``}
         ${input.category ? db`and d.category = ${input.category}` : db``}
       order by d.organization_id, d.workspace_id, d.person_id,
@@ -78,6 +74,22 @@ export async function listThreadDiagnostics(
     ${input.cursor ? db`where (d.occurred_at, d.id) < (${input.cursor.at}::timestamptz, ${input.cursor.id})` : db``}
     order by d.occurred_at desc, d.id desc limit ${pageSize + 1}
   `;
+}
+
+export async function listThreadDiagnostics(
+  context: RequestContext,
+  input: ThreadDiagnosticsQuery,
+  db: Db = getDatabase(),
+) {
+  await requireCurrentPlatformAdmin(context, db, false);
+  const totals = input.summary
+    ? await db<{ category: ThreadDiagnosticRow['category']; count: number }[]>`
+    select d.category, count(distinct (d.organization_id, d.workspace_id, d.person_id,
+      d.thread_id, case when d.thread_id is null then d.id end))::int as count
+    from allrice_thread_diagnostics d where ${diagnosticPeriod(db, input)}
+    group by d.category`
+    : null;
+  const rows = await threadDiagnosticsPageQuery(db, input);
   await requireCurrentPlatformAdmin(context, db, false);
   const visible = rows.slice(0, pageSize);
   const last = visible.at(-1);
@@ -138,11 +150,9 @@ export type ThreadDiagnosticTarget = Awaited<
 /** A diagnostics row never confers authority over its native name or any disk.
  * The immutable root and retained VM must still have the same full scope. */
 export async function readThreadJournalPin(
-  scope: ThreadDiagnosticTarget['scope'],
+  diagnosticId: string,
   db = getDatabase(),
 ) {
-  const { threadId, organizationId, workspaceId, personId, vmId } = scope;
-  if (!threadId || !organizationId || !workspaceId || !personId) return null;
   const pins = await db<
     {
       vmId: string;
@@ -163,7 +173,13 @@ export async function readThreadJournalPin(
       v.phase, v.disk_tier as "diskTier", v.lease_epoch::text as "leaseEpoch",
       v.instance_id as "instanceId", (v.lease_owner is not null) as leased,
       (v.egress_receipt is not null) as egress
-    from allrice_d_entry_employee_sessions s
+    from allrice_thread_diagnostics d
+    join allrice_d_entry_employee_sessions s on s.thread_id=d.thread_id
+      and s.organization_id=d.organization_id and s.workspace_id=d.workspace_id
+      and s.person_id=d.person_id and (d.vm_id is null or d.vm_id=s.vm_id)
+      and s.parent_native_session_id is null
+    join allrice_workspaces w on w.id=s.workspace_id and w.organization_id=s.organization_id
+      and w.archived_at is null
     join person_virtual_machines v on v.vm_id=s.vm_id and v.person_id=s.person_id
       and v.organization_id=s.organization_id and v.disk_retained
     join allrice_chat_sessions c on c.id=s.thread_id and c.organization_id=s.organization_id
@@ -171,10 +187,7 @@ export async function readThreadJournalPin(
       and c.employee_instance_id=s.employee_instance_id and c.archived_at is null
       and c.visibility='private' and c.execution_generation='4.0'
     join allrice_organizations o on o.id=s.organization_id and o.archived_at is null
-    where s.thread_id=${threadId} and s.organization_id=${organizationId}
-      and s.workspace_id=${workspaceId} and s.person_id=${personId}
-      and s.parent_native_session_id is null
-      ${vmId ? db`and s.vm_id=${vmId}` : db``}
+    where d.id=${diagnosticId} and d.category is not null
     limit 2
   `;
   return pins.length === 1 ? pins[0]! : null;
@@ -182,3 +195,8 @@ export async function readThreadJournalPin(
 export type ThreadJournalPin = NonNullable<
   Awaited<ReturnType<typeof readThreadJournalPin>>
 >;
+
+/** Internal publication proof. No address fields travel to the browser. */
+export function threadJournalPublicationKey(pin: ThreadJournalPin) {
+  return createHash('sha256').update(JSON.stringify(pin)).digest('hex');
+}

@@ -279,7 +279,7 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
       : undefined;
     try {
       let capacity;
-      let quotaObserved = false;
+      let quotaWaitSince: number | undefined;
       do {
         lifetime.throwIfAborted();
         changed = new AbortController();
@@ -294,14 +294,14 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
               full = true;
             },
           );
-          if (sidebar && full && !quotaObserved) {
-            quotaObserved = true;
+          if (sidebar && full && quotaWaitSince === undefined) {
+            quotaWaitSince = performance.now();
             recordThreadDiagnostic({
               key: operationId,
               scope: op.claim.session,
               source: 'browser',
-              status: 'failed',
-              code: 'BROWSER_QUOTA_EXCEEDED',
+              status: 'observed',
+              code: 'BROWSER_QUOTA_WAIT',
             });
           }
         } catch (error) {
@@ -321,6 +321,16 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
           });
         }
       } while (!capacity);
+      if (quotaWaitSince !== undefined) {
+        recordThreadDiagnostic({
+          key: operationId,
+          scope: op.claim.session,
+          source: 'browser',
+          status: 'recovered',
+          code: 'BROWSER_QUOTA_WAIT',
+          durationMs: performance.now() - quotaWaitSince,
+        });
+      }
       const deadline = Date.parse(capacity.deadlineAt) - Date.now();
       const execution = AbortSignal.any([
         lifetime,

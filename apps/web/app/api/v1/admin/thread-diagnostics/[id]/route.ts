@@ -1,3 +1,8 @@
+import { z } from 'zod';
+import {
+  readThreadJournalPin,
+  threadJournalPublicationKey,
+} from '@allrice/database/thread-diagnostics';
 import { cookies } from 'next/headers';
 import {
   DataAccessError,
@@ -62,9 +67,25 @@ export async function GET(
         { status, headers: administrationHeaders },
       );
     }
-    const report = ThreadTrajectory.parse(await response.json());
+    const { report, pin } = z
+      .strictObject({
+        report: ThreadTrajectory,
+        pin: ThreadDiagnosticId.nullable(),
+      })
+      .parse(await response.json());
     if (report.diagnostic.id !== id) throw Error('Diagnostic identity changed');
-    await requireCurrentPlatformAdmin(context, undefined, false);
+    if (report.journal === 'available' || report.journal === 'partial') {
+      const currentPin = await readThreadJournalPin(id);
+      if (!currentPin || threadJournalPublicationKey(currentPin) !== pin)
+        throw new DataAccessError('not_found');
+    }
+    const fresh = await requireAdministrationLogin(request);
+    if (
+      fresh.sessionId !== context.sessionId ||
+      fresh.actor.id !== context.actor.id
+    )
+      throw new DataAccessError('authentication_required');
+    await requireCurrentPlatformAdmin(fresh, undefined, false);
     signal.throwIfAborted();
     return Response.json(report, { headers: administrationHeaders });
   } catch (error) {

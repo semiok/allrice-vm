@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
+import { redactTrajectoryText } from '../native-web/account-capabilities/thread-diagnostics/redact.js';
 import {
   ThreadDiagnosticId,
   ThreadTrajectory,
@@ -22,6 +23,7 @@ export interface ThreadTrajectorySourcePort {
   ): Promise<{
     events: ThreadTrajectory['events'];
     journal: 'available' | 'partial';
+    pin: string;
   } | null>;
 }
 
@@ -98,12 +100,18 @@ export function createThreadTrajectoryHttp(
             text: row.stage,
             ...(Object.keys(row.phases).length > 0 && { phases: row.phases }),
           })),
-          ...(journal?.events ?? []),
+          ...(journal?.events.map((event) => ({
+            ...event,
+            text:
+              event.lane === 'prepare'
+                ? null
+                : event.text && redactTrajectoryText(event.text, []),
+          })) ?? []),
         ].sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')),
       });
       await requireCurrentPlatformAdmin(login, undefined, false);
       signal.throwIfAborted();
-      send(200, result);
+      send(200, { report: result, pin: journal?.pin ?? null });
     } catch (error) {
       const status =
         error instanceof DataAccessError

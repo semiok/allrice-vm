@@ -37,6 +37,8 @@ export function observeThreadStartup(
 export function recordThreadEntryFailure(input: {
   key: string;
   context?: RequestContext;
+  threadId?: string | null;
+  vmId?: string;
   status: number;
   error: unknown;
   durationMs?: number;
@@ -54,7 +56,9 @@ export function recordThreadEntryFailure(input: {
           : 'ENTRY_FAILED';
   recordThreadDiagnostic({
     key,
-    scope: context ? threadDiagnosticScope(context) : { organizationId: null },
+    scope: context
+      ? threadDiagnosticScope(context, input.threadId, input.vmId)
+      : { organizationId: null },
     source: 'entry',
     status: 'failed',
     code,

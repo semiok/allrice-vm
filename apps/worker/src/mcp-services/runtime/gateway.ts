@@ -304,7 +304,12 @@ export function createAccountMcpGateway(options: {
     let diagnosticKey: string | undefined;
     const diagnose = (code: string, unknown = false) => {
       const origin = request.origin?.binding;
-      if (!origin || !diagnosticKey || rpc.method !== 'tools/call') return;
+      if (
+        !origin ||
+        !diagnosticKey ||
+        !['tools/call', 'allrice/recover'].includes(rpc.method)
+      )
+        return;
       recordThreadDiagnostic({
         key: diagnosticKey,
         scope: origin,
@@ -403,6 +408,8 @@ export function createAccountMcpGateway(options: {
           (_scope, context, _current, tx) =>
             readMcpRuntimeReceipt(context, appKey, id, tx),
         );
+        if (receipt?.outcome === 'unknown')
+          diagnose('TOOL_OUTCOME_UNKNOWN', true);
         return send({ receipt: receipt && { outcome: receipt.outcome } });
       }
       if (rpc.method === 'allrice/ack') {

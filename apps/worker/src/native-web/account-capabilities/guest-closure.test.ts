@@ -1,4 +1,4 @@
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -64,6 +64,60 @@ it(
     expect(first.owner.controlReady()).toBe(true);
 
     const home = first.launch.auth.dshHome;
+    const employee = '84ac6304-46d7-45f1-ad72-10846db1e745';
+    const nativeSessionId = 'session-d210f445-8284-43fb-96c4-597113b8dfea';
+    const cwd = '/work/employees/' + employee;
+    const retainedJournal = join(
+      home,
+      'sessions',
+      '--work-employees-' + employee + '--',
+      nativeSessionId,
+    );
+    const original = await readFile(
+      new URL(
+        '../../harness/fixtures/dsh-journal-v4/contract-2/ordinary-tool/--allrice-journal-fixture--/dsh-00000000-0000-4000-8000-000000000001/session.v4.jsonl',
+        import.meta.url,
+      ),
+      'utf8',
+    );
+    const [header, ...events] = original.split('\n');
+    await mkdir(retainedJournal, { recursive: true, mode: 0o700 });
+    await writeFile(
+      join(retainedJournal, 'session.v4.jsonl'),
+      [
+        JSON.stringify({ ...JSON.parse(header!), cwd, id: nativeSessionId }),
+        ...events,
+      ].join('\n'),
+      { mode: 0o600 },
+    );
+    const trajectory = await first.owner.readAccountControl(
+      '3'.repeat(64),
+      JSON.stringify({
+        generation: first.accountHost!.generation,
+        command: 'read-thread-trajectory',
+        args: { nativeSessionId, cwd, at: 0 },
+      }),
+      async () => {},
+      AbortSignal.timeout(5_000),
+    );
+    expect(trajectory).toMatchObject({
+      journal: 'available',
+      events: expect.arrayContaining([
+        expect.objectContaining({
+          lane: 'input',
+          text: 'Find the journal corpus once.',
+        }),
+        expect.objectContaining({
+          lane: 'prepare',
+          kind: 'system/message',
+          text: null,
+        }),
+        expect.objectContaining({
+          lane: 'tool',
+          text: 'journal-corpus-result',
+        }),
+      ]),
+    });
     const retainedMarker = join(home, 'retained-guest-fixture');
     const moduleDirectory = join(
       home,
@@ -89,6 +143,8 @@ it(
       'team-history',
       'team-lease',
       'team-lease-wire',
+      'thread-diagnostics/journal',
+      'thread-diagnostics/redact',
     ].map((module) => join(moduleDirectory, module + '.js'));
     paths.push(join(home, 'native-web', 'model-gateway', 'memory-frames.js'));
     const staged = await Promise.all(

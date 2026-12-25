@@ -209,13 +209,29 @@ async function runOwner(
   ownerScopes: Set<string>,
   reconnectingOwners: Set<string>,
 ) {
-  const send = sendTo(peer);
+  const sendFrame = sendTo(peer);
   let streamId: string | undefined;
   let publishedScopeId: string | undefined;
   let firstScopeId: string | undefined;
   let reconnect: DEntryPageReconnect | undefined;
   let reconnectKey: string | undefined;
   let current: OwnedPage | undefined;
+  let recovery: { key: string; page: DEntryPageHandle } | undefined;
+  const send: Send = async (frame) => {
+    await sendFrame(frame);
+    if (!recovery || frame.type !== 'item' || frame.streamId === streamId)
+      return;
+    const { key, page } = recovery;
+    recovery = undefined;
+    if (!connected.aborted && current?.page === page && !page.signal.aborted)
+      recordThreadDiagnostic({
+        key,
+        scope: { ...page.identity, vmId: page.vmBinding.vmId },
+        source: 'ws',
+        status: 'recovered',
+        code: 'WS_RECONNECTED',
+      });
+  };
   let staged: OwnedPage | undefined;
   let transport: OwnedPage | undefined;
   let shared: ReturnType<typeof pageStreams> | undefined;
@@ -662,13 +678,7 @@ async function runOwner(
           publishedScopeId = page.scope.opened.scopeId;
           await opened;
           if (reconnect && reconnectKey)
-            recordThreadDiagnostic({
-              key: reconnect.scopeId,
-              scope: { ...page.identity, vmId: page.vmBinding.vmId },
-              source: 'ws',
-              status: 'recovered',
-              code: 'WS_RECONNECTED',
-            });
+            recovery = { key: reconnect.scopeId, page };
         });
         void current.operation.catch((error) => {
           if (!requestedClose) fail(error);
@@ -853,8 +863,8 @@ async function runOwner(
         key: publishedScopeId,
         scope: { ...page.identity, vmId: page.vmBinding.vmId },
         source: 'ws',
-        status: 'failed',
-        code: 'WS_DISCONNECTED',
+        status: 'observed',
+        code: 'WS_TRANSPORT_CLOSED',
       });
     }
     stopPages(connected.reason);

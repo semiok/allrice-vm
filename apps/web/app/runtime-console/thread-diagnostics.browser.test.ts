@@ -58,6 +58,7 @@ suite(
             await gate;
             return {
               journal: 'available',
+              pin: '9'.repeat(64),
               events: [
                 {
                   lane: 'input',

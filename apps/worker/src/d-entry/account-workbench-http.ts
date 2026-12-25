@@ -1184,6 +1184,7 @@ export function createDEntryAccountWorkbenchHandlers(
     };
     signal.addEventListener('abort', cancelBody, { once: true });
     let diagnosticContext: RequestContext | undefined;
+    let verifiedDiagnosticRoot: { threadId: string; vmId: string } | undefined;
     const isDiagnosticEntry = [
       'select',
       'session-change',
@@ -1584,8 +1585,8 @@ export function createDEntryAccountWorkbenchHandlers(
           fields.workspaceId,
           signal,
         );
-        await dependencies.assertOpen();
         diagnosticContext = login;
+        await dependencies.assertOpen();
         if (!owner.firstEntry) throw unavailable();
         const value = accountFirstEntryResult.parse(
           await owner.firstEntry(login, fields, signal),
@@ -1612,8 +1613,8 @@ export function createDEntryAccountWorkbenchHandlers(
           fields.selection.workspaceId,
           signal,
         );
-        await dependencies.assertOpen();
         diagnosticContext = login;
+        await dependencies.assertOpen();
         if (!owner.prepare) throw unavailable();
         const value = accountPreparationResult.parse(
           await owner.prepare(login, fields, signal),
@@ -1638,6 +1639,7 @@ export function createDEntryAccountWorkbenchHandlers(
           selection.workspaceId,
           signal,
         );
+        diagnosticContext = login;
         await dependencies.assertOpen();
         if (owner.prepare) {
           const fields = accountPreparationRequest.parse({ selection });
@@ -1693,6 +1695,11 @@ export function createDEntryAccountWorkbenchHandlers(
             current.actor.id,
             value.vmId,
           );
+          if (target.threadId)
+            verifiedDiagnosticRoot = {
+              threadId: target.threadId,
+              vmId: value.vmId,
+            };
           await publishJson(current, value.accountId, signal, value, {
             sources: [],
             bodySources: accountDirectoryPublicationSources(value.directory),
@@ -1856,6 +1863,14 @@ export function createDEntryAccountWorkbenchHandlers(
           )
         : await authorize(active);
       diagnosticContext = login;
+      if (isDiagnosticEntry) {
+        const threadId = document.diagnosticThreadId?.();
+        if (
+          threadId &&
+          threadId === (selectionRequest ?? sessionChange)?.selection.threadId
+        )
+          verifiedDiagnosticRoot = { threadId, vmId: document.vmId };
+      }
       measure('authorized');
       statusAdmitted = statusBound;
       const directory = (value: unknown) => {
@@ -2648,6 +2663,7 @@ export function createDEntryAccountWorkbenchHandlers(
         recordThreadEntryFailure({
           key: diagnosticContext?.requestId ?? randomUUID(),
           context: diagnosticContext,
+          ...verifiedDiagnosticRoot,
           status: documentDenied ?? dEntryHttpProblem(failure).status,
           error: failure,
           durationMs: performance.now() - receivedAt,
@@ -2848,18 +2864,7 @@ export function createDEntryAccountWorkbenchHandlers(
         personId: initial.actor.id,
         vmId: admitted.vmId,
       };
-      const prior = disconnected.get(admitted);
-      if (prior) {
-        recordThreadDiagnostic({
-          key: prior.key,
-          scope: { ...address, threadId: prior.threadId },
-          source: 'ws',
-          status: 'recovered',
-          code: 'WS_RECONNECTED',
-          durationMs: performance.now() - prior.started,
-        });
-        disconnected.delete(admitted);
-      }
+
       ws.once('close', (code) => {
         if (
           !service.aborted &&
@@ -2876,8 +2881,8 @@ export function createDEntryAccountWorkbenchHandlers(
             key: drop.key,
             scope: { ...address, threadId: drop.threadId },
             source: 'ws',
-            status: 'failed',
-            code: 'WS_DISCONNECTED',
+            status: 'observed',
+            code: 'WS_TRANSPORT_CLOSED',
           });
         }
         if (code === 1000 && !firstCloseCause) return;
@@ -3589,6 +3594,18 @@ export function createDEntryAccountWorkbenchHandlers(
             { directory: true },
           );
         else await send(frame);
+        const prior = disconnected.get(admitted);
+        if (prior && !delivery.aborted && !admitted.revoked.aborted) {
+          disconnected.delete(admitted);
+          recordThreadDiagnostic({
+            key: prior.key,
+            scope: { ...address, threadId: prior.threadId },
+            source: 'ws',
+            status: 'recovered',
+            code: 'WS_RECONNECTED',
+            durationMs: performance.now() - prior.started,
+          });
+        }
         if (!directory.taskStatusFor) admitted.didPublishDirectory?.(directory);
         return directory;
       }

@@ -58,11 +58,11 @@ export const ThreadTrajectory = z.strictObject({
     .array(
       z.strictObject({
         lane: z.enum(['prepare', 'input', 'model', 'tool']),
-        kind: z.string(),
+        kind: z.string().max(64),
         at: z.iso.datetime({ offset: true }).nullable(),
         durationMs: z.number().int().nonnegative().nullable(),
-        code: z.string().nullable(),
-        text: z.string().nullable(),
+        code: z.string().max(64).nullable(),
+        text: z.string().max(2_000).nullable(),
         phases: PhaseDurations.optional(),
         prompt: z
           .strictObject({

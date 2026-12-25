@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { chunkHasVisibleText } from '@deepseek-ai/dsh-llm';
 import { isDeepStrictEqual } from 'node:util';
 import {
   SESSION_FORMAT_VERSION,
@@ -9,6 +10,7 @@ import {
 import type { PersonDisk } from '@allrice/person-vm';
 import {
   readThreadJournalPin,
+  threadJournalPublicationKey,
   type ThreadJournalPin,
 } from '@allrice/database/thread-diagnostics';
 import { currentDshNativeLaunch } from '../harness/dsh-native-artifact.js';
@@ -16,7 +18,8 @@ import { readNativeDiagnosticJournalAt } from '../harness/native-run-diagnostics
 import {
   projectThreadJournal,
   type ThreadJournalProjection,
-} from './journal.js';
+  type ThreadStreamReader,
+} from '../native-web/account-capabilities/thread-diagnostics/journal.js';
 
 /** The Ops-PR1 maintenance port supplies this exact signature on disk owners. */
 export interface ThreadTrajectoryDiskReader {
@@ -45,12 +48,13 @@ export function createThreadTrajectorySource(
 ): ThreadTrajectorySourcePort {
   return {
     async read(target, signal) {
-      const pin = await readPin(target.scope);
+      const id = target.diagnostic.id;
+      const pin = await readPin(id);
       signal.throwIfAborted();
       if (!pin) return null;
       const assertSamePin = async () => {
         signal.throwIfAborted();
-        if (!isDeepStrictEqual(pin, await readPin(target.scope)))
+        if (!isDeepStrictEqual(pin, await readPin(id)))
           throw Error('THREAD_TRAJECTORY_PIN_CHANGED');
         signal.throwIfAborted();
       };
@@ -58,7 +62,9 @@ export function createThreadTrajectorySource(
       if (pin.phase === 'running') {
         const projected = await readHot(pin, at, signal);
         if (projected) await assertSamePin();
-        return projected;
+        return (
+          projected && { ...projected, pin: threadJournalPublicationKey(pin) }
+        );
       }
 
       if (
@@ -72,7 +78,12 @@ export function createThreadTrajectorySource(
       // discovery to that root and current journal generation; old layouts and
       // unfamiliar IDs have no fallback that walks other sessions' files.
       const cwd = /^\/work\/employees\/([a-f0-9-]{36})$/i.exec(pin.cwd);
-      if (!cwd || !/^(?:dsh-)?[a-f0-9-]{36}$/i.test(pin.nativeSessionId))
+      if (
+        !cwd ||
+        !/^(?:(?:session|dsh)-)?[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(
+          pin.nativeSessionId,
+        )
+      )
         return null;
       const journalPath = [
         `--work-employees-${cwd[1]}--`,
@@ -94,7 +105,7 @@ export function createThreadTrajectorySource(
           signal,
         );
         await assertSamePin();
-        return projected;
+        return { ...projected, pin: threadJournalPublicationKey(pin) };
       } finally {
         bytes.fill(0);
       }
@@ -123,7 +134,10 @@ async function readOfflineJournal(
       signal,
       pin.cwd,
     );
-    return projectThreadJournal(journal.events as readonly SessionEvent[], at);
+    return projectThreadJournal(journal.events as readonly SessionEvent[], at, {
+      expand: journal.expand as ThreadStreamReader['expand'],
+      visible: chunkHasVisibleText,
+    });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

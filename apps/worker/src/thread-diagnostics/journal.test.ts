@@ -1,3 +1,7 @@
+import {
+  expandAssistantStream,
+  chunkHasVisibleText,
+} from '@deepseek-ai/dsh-llm';
 import { Context } from '@deepseek-ai/cordis';
 import * as Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
@@ -8,9 +12,16 @@ import type {
   ThreadDiagnosticTarget,
   ThreadJournalPin,
 } from '@allrice/database/thread-diagnostics';
-import { projectThreadJournal, readThreadJournal } from './journal.js';
-import { redactTrajectoryText, redactTrajectoryValue } from './redact.js';
+import {
+  projectThreadJournal,
+  readThreadJournal,
+} from '../native-web/account-capabilities/thread-diagnostics/journal.js';
+import {
+  redactTrajectoryText,
+  redactTrajectoryValue,
+} from '../native-web/account-capabilities/thread-diagnostics/redact.js';
 import { createThreadTrajectorySource } from './source.js';
+const stream = { expand: expandAssistantStream, visible: chunkHasVisibleText };
 
 it('reads a persisted DSH turn by its exact root and projects all four lanes', async () => {
   const root = fileURLToPath(
@@ -29,7 +40,13 @@ it('reads a persisted DSH turn by its exact root and projects all four lanes', a
       cwd: '/allrice/journal-fixture',
     };
     const signal = AbortSignal.timeout(4_000);
-    const report = await readThreadJournal(persistence, address, 0, signal);
+    const report = await readThreadJournal(
+      persistence,
+      address,
+      0,
+      signal,
+      stream,
+    );
     expect(report?.journal).toBe('available');
     expect(report?.events.map((event) => event.lane)).toEqual(
       expect.arrayContaining(['prepare', 'input', 'model', 'tool']),
@@ -61,6 +78,7 @@ it('reads a persisted DSH turn by its exact root and projects all four lanes', a
         { ...address, cwd: '/another-root' },
         0,
         signal,
+        stream,
       ),
     ).resolves.toBeNull();
   } finally {
@@ -114,7 +132,7 @@ it('redacts credentials and system text across user, assistant and tool content'
       },
     },
   ] as unknown as SessionEvent[];
-  const transcript = JSON.stringify(projectThreadJournal(events, 3));
+  const transcript = JSON.stringify(projectThreadJournal(events, 3, stream));
   expect(transcript).toContain('请核对结果');
   expect(transcript).toContain('结果已经核对');
   expect(transcript).toContain('fact');
@@ -145,7 +163,7 @@ it('uses the cold maintenance signature only for the same stopped retained VM', 
     vmId: '5c7c6e34-1b92-4137-973e-b7d7bb776a61',
     organizationId: 'bbc4786c-332e-4608-b4dd-d644308ca18b',
     personId: '7fcb09eb-377a-4f2e-9a58-7250dae929fb',
-    nativeSessionId: 'dsh-d210f445-8284-43fb-96c4-597113b8dfea',
+    nativeSessionId: 'session-d210f445-8284-43fb-96c4-597113b8dfea',
     cwd: '/work/employees/84ac6304-46d7-45f1-ad72-10846db1e745',
     phase: 'cold',
     diskTier: 'cold',

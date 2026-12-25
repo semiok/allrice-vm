@@ -26,6 +26,7 @@ import type {} from '@deepseek-ai/dsh-client-connection';
 import type {} from '@deepseek-ai/dsh-api-gateway';
 import type {} from '@deepseek-ai/dsh-api-session-controller';
 import type {} from '@deepseek-ai/dsh-agent';
+import { chunkHasVisibleText } from '@deepseek-ai/dsh-llm';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { API_REMOTE_FORWARDED_EVENTS } from '@deepseek-ai/dsh-api-remotes';
 import type {
@@ -1564,7 +1565,7 @@ class PrincipalService extends TypertRemoteService {
       hostContext.on(
         'agent/assistant-stream',
         ({ agent, frame }) => {
-          if (frame.type !== 'chunk' || frame.chunk.type !== 'text-delta')
+          if (frame.type !== 'chunk' || !chunkHasVisibleText(frame.chunk))
             return;
           const turn = this.turnText.get(agent.session);
           if (turn) turn.seen = true;
@@ -2734,7 +2735,6 @@ class PrincipalService extends TypertRemoteService {
         kind: 'page',
         endpoint: 'session/cancel',
         value: { accepted: true },
-        accountStopBeforeFirstText: true,
         attachments: [],
       };
     }

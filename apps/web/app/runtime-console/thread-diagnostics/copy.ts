@@ -29,6 +29,8 @@ const codeLabels: Record<string, string> = {
   SESSION_PROOF_EXPIRED: '会话入口凭证已过期',
   WS_RECONNECTED: '原生连接中断后恢复',
   BROWSER_QUOTA_EXCEEDED: '云端浏览器容量已满',
+  BROWSER_QUOTA_WAIT: '云端浏览器等待配额',
+  WS_TRANSPORT_CLOSED: '原生传输连接关闭',
 };
 
 export const labelDiagnostic = (

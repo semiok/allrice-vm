@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
-import { expandAssistantStream } from '@deepseek-ai/dsh-llm';
-import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
+import type {
+  expandAssistantStream,
+  chunkHasVisibleText,
+} from '@deepseek-ai/dsh-llm';
+import type { SessionId, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import type { ThreadTrajectory } from '@allrice/contracts/thread-diagnostics';
 import { redactTrajectoryText, redactTrajectoryValue } from './redact.js';
@@ -9,6 +12,10 @@ type Event = ThreadTrajectory['events'][number];
 export type ThreadJournalProjection = {
   events: Event[];
   journal: 'available' | 'partial';
+};
+export type ThreadStreamReader = {
+  expand: typeof expandAssistantStream;
+  visible: typeof chunkHasVisibleText;
 };
 export const threadJournalMaxBytes = 8 * 1024 * 1024;
 const maxEvents = 12_000;
@@ -52,8 +59,9 @@ export async function readThreadJournal(
   address: { nativeSessionId: string; cwd: string },
   focusAt: number,
   signal: AbortSignal,
+  stream: ThreadStreamReader,
 ) {
-  const id = SessionId(address.nativeSessionId);
+  const id = address.nativeSessionId as SessionId;
   const stat = await persistence.stat(id, { signal });
   if (
     !stat ||
@@ -76,7 +84,7 @@ export async function readThreadJournal(
     const { events } = await handle.read(0, maxEvents + 1, { signal });
     if (events.length > maxEvents) return null;
     signal.throwIfAborted();
-    return projectThreadJournal(events, focusAt);
+    return projectThreadJournal(events, focusAt, stream);
   } finally {
     await handle.close();
   }
@@ -85,6 +93,7 @@ export async function readThreadJournal(
 export function projectThreadJournal(
   events: readonly SessionEvent[],
   focusAt: number,
+  stream: ThreadStreamReader,
 ): ThreadJournalProjection {
   const prompts = new Set<string>();
   let promptBytes = 0;
@@ -136,9 +145,9 @@ export function projectThreadJournal(
         kind,
         at,
         durationMs: null,
-        text: null,
         code: null,
         ...rest,
+        text: rest.text?.slice(0, 2_000) ?? null,
       });
     switch (event.type) {
       case 'turn/start':
@@ -191,9 +200,9 @@ export function projectThreadJournal(
           }, 0);
           if (estimated <= 20_000) {
             try {
-              for (const { time, chunk } of expandAssistantStream(records)) {
+              for (const { time, chunk } of stream.expand(records)) {
                 began ??= time;
-                if (chunk.type === 'text-delta') firstText ??= time;
+                if (stream.visible(chunk)) firstText ??= time;
                 if (chunk.type === 'finish') {
                   finish = time;
                   const reason = fields(chunk.reason);
@@ -255,8 +264,15 @@ export function projectThreadJournal(
       }
     }
   }
+  const kept: Event[] = [];
+  let bytes = 0;
+  for (const event of result.slice(-512).reverse()) {
+    bytes += Buffer.byteLength(JSON.stringify(event));
+    if (bytes > 512 * 1024) break;
+    kept.push(event);
+  }
   return {
-    events: result.slice(-512),
-    journal: partial || result.length > 512 ? 'partial' : 'available',
+    events: kept.reverse(),
+    journal: partial || result.length > kept.length ? 'partial' : 'available',
   };
 }

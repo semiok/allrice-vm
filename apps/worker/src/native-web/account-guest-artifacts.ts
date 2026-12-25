@@ -95,6 +95,8 @@ export async function readStageAAccountGuestFiles(
     'account-capabilities/managed-carrier-wire.js',
     'account-capabilities/schedule-wire.js',
     'account-capabilities/turn-context.js',
+    'account-capabilities/thread-diagnostics/journal.js',
+    'account-capabilities/thread-diagnostics/redact.js',
     'account-employee-tool-guard.js',
     'account-system-prompt.js',
     'account-tool-failure-budget.js',

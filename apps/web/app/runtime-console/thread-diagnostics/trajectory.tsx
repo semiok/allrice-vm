@@ -64,7 +64,9 @@ export function ThreadTrajectoryLanes({
     <>
       {report.journal === 'unbound' && (
         <p className={styles.notice}>
-          会话尚未建立。已记录入口失败，当前没有原生轨迹。
+          {report.diagnostic.source === 'entry'
+            ? '会话尚未建立。已记录入口失败，当前没有原生轨迹。'
+            : '这条诊断没有会话绑定。下方显示已采到的诊断记录。'}
         </p>
       )}
       {report.journal === 'unavailable' && (

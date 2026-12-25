@@ -11,7 +11,11 @@ import {
   createThreadDiagnosticCollector,
   insertThreadDiagnostics,
 } from './collector.ts';
-import { listThreadDiagnostics, readThreadDiagnosticTarget } from './index.ts';
+import {
+  listThreadDiagnostics,
+  readThreadDiagnosticTarget,
+  threadDiagnosticsPageQuery,
+} from './index.ts';
 
 type Row = Parameters<typeof insertThreadDiagnostics>[0][number];
 const suite =
@@ -108,17 +112,28 @@ suite('thread diagnostics on isolated PostgreSQL', () => {
       ),
     ]);
     expect(batch).toHaveLength(1);
-    let secondStarted!: () => void;
-    const secondStart = new Promise<void>((resolve) => {
+    let secondStarted!: (pid: number) => void;
+    const secondStart = new Promise<number>((resolve) => {
       secondStarted = resolve;
     });
     const competing = fixture.db.begin(async (tx) => {
-      const pending = insertThreadDiagnostics(batch, tx);
-      secondStarted();
-      await pending;
+      const [backend] = await tx<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid`;
+      secondStarted(backend!.pid);
+      await insertThreadDiagnostics(batch, tx);
     });
-    await secondStart;
-    releaseFirst();
+    const pid = await secondStart;
+    try {
+      await vi.waitFor(async () => {
+        const [blocked] = await fixture.db<{ waiting: boolean }[]>`
+          select cardinality(pg_blocking_pids(${pid})) > 0 as waiting
+        `;
+        expect(blocked?.waiting).toBe(true);
+      });
+    } finally {
+      releaseFirst();
+    }
     await Promise.all([write, competing]);
     const [stored] =
       await fixture.db`select count(*)::int as n from allrice_thread_diagnostics where id=${batch[0]!.id}`;
@@ -223,11 +238,14 @@ suite('thread diagnostics on isolated PostgreSQL', () => {
     await fixture.db`analyze allrice_thread_diagnostics`;
     const [explain] = await fixture.db`
       explain (analyze, buffers, format json)
-      select d.id from allrice_thread_diagnostics d
-      where d.category is not null and d.category='external' and d.organization_id=${admin.organizationId}
-      and d.occurred_at >= ('2026-06-02'::date::timestamp at time zone 'Asia/Shanghai')
-      and d.occurred_at < (('2026-06-02'::date + 1)::timestamp at time zone 'Asia/Shanghai')
-      order by d.occurred_at desc, d.id desc limit 41
+      ${threadDiagnosticsPageQuery(fixture.db, {
+        from: '2026-06-02',
+        through: '2026-06-02',
+        organizationId: admin.organizationId,
+        category: 'external',
+        status: 'failed',
+        cursor: { at: '2026-06-02T03:00:00.000Z', id: 'f'.repeat(64) },
+      })}
     `;
     const plan = JSON.stringify(explain);
     expect(plan).toContain(
