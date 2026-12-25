@@ -32,3 +32,6 @@ create index allrice_thread_diagnostics_problems_org_category_time
 create index allrice_thread_diagnostics_thread_time
   on allrice_thread_diagnostics (organization_id, workspace_id, person_id, thread_id, occurred_at desc, id desc)
   where thread_id is not null;
+-- Pruning by the operator's retention cutoff must also find observed events.
+create index allrice_thread_diagnostics_retention_time
+  on allrice_thread_diagnostics using brin (occurred_at);

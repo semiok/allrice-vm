@@ -399,7 +399,10 @@ function shortReadBinding(databaseUrl: string, database: Database) {
 }
 
 export function getDatabase(): Database {
-  const database = getProcessDatabase();
+  return withCurrentQueuedReads(getProcessDatabase());
+}
+
+function withCurrentQueuedReads(database: Database): Database {
   const signals = ordinaryReadSignals.getStore();
   if (!signals) return database;
   if (closingDatabase) throw Error('DATABASE_ORDINARY_READS_CLOSED');
@@ -711,8 +714,7 @@ export async function pingDatabase() {
   await getDatabase()`select 1 as ready`;
 }
 
-/** One bounded connection keeps lock diagnostics available when the business
- * pool is occupied. It never executes tenant queries or long transactions. */
+/** Bounded diagnostic statements stay off the ordinary business pool. */
 export function getDiagnosticsDatabase() {
   if (closingDatabase) throw Error('DATABASE_DIAGNOSTICS_CLOSED');
   if (!process.env.DATABASE_URL) throw Error('DATABASE_URL is required');
@@ -726,7 +728,7 @@ export function getDiagnosticsDatabase() {
       lock_timeout: 500,
     },
   });
-  return diagnostics;
+  return withCurrentQueuedReads(diagnostics);
 }
 
 let observingVmLock = false;

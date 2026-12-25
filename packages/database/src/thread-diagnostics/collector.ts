@@ -6,7 +6,7 @@ import type {
   ThreadDiagnosticRow,
   ThreadDiagnosisStatus,
 } from '@allrice/contracts/thread-diagnostics';
-import { getDatabase } from '../core/client.ts';
+import { getDiagnosticsDatabase } from '../core/client.ts';
 
 const authorizationCodes = new Set([
   'AUTHENTICATION_REQUIRED',
@@ -238,7 +238,7 @@ function diagnosis(
   return 'platform';
 }
 
-function toRow(input: Observation): Row | undefined {
+function toRow(input: Observation, now: Date): Row | undefined {
   const scope = input.scope;
   const organization = uuid(scope.organizationId);
   if (
@@ -253,6 +253,12 @@ function toRow(input: Observation): Row | undefined {
   const vm = organization && uuid(scope.vmId);
   const suppliedCode = input.code.toUpperCase();
   const code = codes.has(suppliedCode) ? suppliedCode : 'RUNTIME_FAILED';
+  const key =
+    !organization &&
+    input.source === 'entry' &&
+    code === 'AUTHENTICATION_REQUIRED'
+      ? 'unattributed-minute-' + Math.floor(now.getTime() / 60_000)
+      : input.key;
   return {
     id: createHash('sha256')
       .update(
@@ -263,7 +269,7 @@ function toRow(input: Observation): Row | undefined {
           thread,
           vm,
           input.source,
-          input.key,
+          key,
           input.status,
           code,
         ]),
@@ -275,7 +281,7 @@ function toRow(input: Observation): Row | undefined {
     thread_id: thread,
     vm_id: vm,
     source: input.source,
-    occurred_at: new Date().toISOString(),
+    occurred_at: now.toISOString(),
     category: diagnosis(input.source, input.status, code),
     status: input.status,
     code,
@@ -292,7 +298,9 @@ function toRow(input: Observation): Row | undefined {
 
 export async function insertThreadDiagnostics(
   rows: readonly Row[],
-  db: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+  db:
+    | ReturnType<typeof getDiagnosticsDatabase>
+    | TransactionSql = getDiagnosticsDatabase(),
 ) {
   if (!rows.length) return;
   await db`
@@ -324,15 +332,24 @@ export function createThreadDiagnosticCollector(
   const maxPending = 1024;
   const batchSize = 64;
   let timer: NodeJS.Timeout | undefined;
+  let writing: Promise<void> | undefined;
+  let closed = false;
+  let lastAnonymousMinute: number | undefined;
   let inFlight = 0;
   let failures = 0;
+  let backingOff = false;
   let dropped = 0;
   let lastReport = 0;
 
   function schedule() {
-    if (timer || inFlight || pending.size === 0) return;
+    if (closed || timer || inFlight || pending.size === 0) return;
     background.runInAsyncScope(() => {
-      timer = setTimeout(() => void flush(), failures ? 1_000 : delayMs);
+      timer = setTimeout(
+        () => {
+          writing = flush();
+        },
+        backingOff ? 1_000 : delayMs,
+      );
       timer.unref();
     });
   }
@@ -349,7 +366,10 @@ export function createThreadDiagnosticCollector(
     try {
       await write(batch);
       failures = 0;
+      backingOff = false;
     } catch {
+      if (closed) return;
+      backingOff = true;
       if (++failures < 3) {
         for (const row of batch)
           pending.set(row.id, pending.get(row.id) ?? row);
@@ -359,10 +379,10 @@ export function createThreadDiagnosticCollector(
       }
     } finally {
       inFlight = 0;
-      if ((failures || dropped) && Date.now() - lastReport > 60_000) {
+      if ((backingOff || dropped) && Date.now() - lastReport > 60_000) {
         lastReport = Date.now();
         console.warn('[thread-diagnostics] bounded writer lag', {
-          failed: failures > 0,
+          failed: backingOff,
           dropped,
         });
         dropped = 0;
@@ -371,22 +391,45 @@ export function createThreadDiagnosticCollector(
     }
   }
 
-  return (input: Observation) => {
+  const record = (input: Observation) => {
     try {
+      if (closed) return;
       if (pending.size + inFlight >= maxPending) {
         dropped++;
         return;
       }
-      const row = toRow(input);
+      const now = new Date();
+      const row = toRow(input, now);
       if (!row || pending.has(row.id)) return;
+      if (
+        row.organization_id === null &&
+        row.code === 'AUTHENTICATION_REQUIRED'
+      ) {
+        const minute = Math.floor(now.getTime() / 60_000);
+        if (minute === lastAnonymousMinute) return;
+        lastAnonymousMinute = minute;
+      }
       pending.set(row.id, row);
       schedule();
     } catch {
       // The originating operation owns its response and error.
     }
   };
+  return Object.assign(record, {
+    async close() {
+      closed = true;
+      clearTimeout(timer);
+      timer = undefined;
+      pending.clear();
+      await writing;
+    },
+  });
 }
 
-export const recordThreadDiagnostic = createThreadDiagnosticCollector(
-  insertThreadDiagnostics,
-);
+const collectorKey = Symbol.for('allrice.thread-diagnostics.collector');
+const host = globalThis as typeof globalThis & {
+  [collectorKey]?: ReturnType<typeof createThreadDiagnosticCollector>;
+};
+// The Web listener closes the same producer used by bundled Next routes.
+export const recordThreadDiagnostic = (host[collectorKey] ??=
+  createThreadDiagnosticCollector(insertThreadDiagnostics));

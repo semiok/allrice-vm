@@ -10,6 +10,7 @@ import {
   authenticateSession,
   createSession,
   ensureBootstrapPortalPrincipal,
+  readAuthenticatedSession,
   revokeSession,
 } from '@allrice/database';
 import { GET as statistics } from '../api/v1/admin/thread-diagnostics/route';
@@ -24,9 +25,17 @@ vi.mock('next/headers', () => ({
   cookies: async () => ({ get: () => ({ value: store.token }) }),
 }));
 vi.mock('../../lib/identity/session', () => ({
-  getRequestContext: (request: Request) =>
-    authenticateSession(
+  getRequestContext: (
+    request: Request,
+    _target: unknown,
+    _signal: unknown,
+    db: ReturnType<typeof client.getDatabase>,
+  ) =>
+    readAuthenticatedSession(
       request.headers.get('cookie')?.slice('fixture_session='.length) ?? '',
+      undefined,
+      undefined,
+      db,
     ),
   sessionCookieName: 'fixture_session',
 }));
@@ -35,6 +44,15 @@ const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
     : describe.skip;
+
+function latch() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 suite(
   'running thread diagnostics browser -> administration API -> isolated PostgreSQL and Worker',
   () => {
@@ -43,6 +61,12 @@ suite(
         ownSchemaOnly: true,
       });
       vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
+      const diagnostics = client.createDedicatedDatabase(fixture.db, {
+        max: 1,
+        lockTimeoutMs: 500,
+        statementTimeoutMs: 1_500,
+      });
+      vi.spyOn(client, 'getDiagnosticsDatabase').mockReturnValue(diagnostics);
       const service = new AbortController();
       let entered!: () => void;
       let release!: () => void;
@@ -53,15 +77,23 @@ suite(
         release = resolve;
       });
       let holdWorkerReply = false;
+      let workerOffline = false;
       let workerStatus: number | undefined;
+      const listPrepared = latch();
+      const publishList = latch();
+      const sourceStarted = latch();
+      const releaseSource = latch();
+      let holdSource = false;
+      let sourceSignal: AbortSignal | undefined;
       const fetch = globalThis.fetch.bind(globalThis);
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-        const response = await fetch(input, init);
-        if (
-          holdWorkerReply &&
+        const workerRequest =
           input instanceof URL &&
-          input.pathname === '/internal/thread-trajectory'
-        ) {
+          input.pathname === '/internal/thread-trajectory';
+        if (workerRequest && workerOffline)
+          throw new TypeError('fixture worker unavailable');
+        const response = await fetch(input, init);
+        if (holdWorkerReply && workerRequest) {
           workerStatus = response.status;
           entered();
           await gate;
@@ -70,7 +102,12 @@ suite(
       });
       const serveTrajectory = createThreadTrajectoryHttp(
         async () => ({
-          async read() {
+          async read(_target, signal) {
+            if (holdSource) {
+              sourceSignal = signal;
+              sourceStarted.resolve();
+              await releaseSource.promise;
+            }
             return {
               journal: 'available',
               pin: '9'.repeat(64),
@@ -81,7 +118,7 @@ suite(
                   at: null,
                   durationMs: null,
                   code: null,
-                  text: 'retained diagnostic user input',
+                  text: 'retained diagnostic user input\nsecret key: fixture-short',
                 },
               ],
             };
@@ -131,6 +168,10 @@ suite(
                         params: Promise.resolve({ id: detail }),
                       })
                     : await statistics(request);
+              if (req.headers['x-fixture-defer-publication'] === '1') {
+                listPrepared.resolve();
+                await publishList.promise;
+              }
               res.writeHead(reply.status, Object.fromEntries(reply.headers));
               res.end(await reply.text());
             } else if (
@@ -219,9 +260,38 @@ suite(
             ]);
           await page.goto(origin);
           await page.getByText('选择日期区间后点击「统计」。').waitFor();
+          await page.getByLabel('开始日期').fill('2026-01-01');
+          await page.getByLabel('结束日期').fill('2026-04-01');
+          await page.getByRole('button', { name: '统计', exact: true }).click();
+          await page.getByText('日期区间最多 90 天。').waitFor();
           await page.getByLabel('开始日期').fill('2026-12-25');
           await page.getByLabel('结束日期').fill('2026-12-25');
           expect(requested).toEqual([]);
+          await page.getByRole('button', { name: '统计', exact: true }).click();
+          await page.getByRole('table', { name: '问题线程' }).waitFor();
+          const oldRange = page.getByText(
+            '2026-12-25 至 2026-12-25 · 北京时间',
+          );
+          await oldRange.waitFor();
+          await page.getByLabel('结束日期').fill('2026-12-26');
+          await fixture.db.begin(async (tx) => {
+            await tx`lock table allrice_thread_diagnostics in access exclusive mode`;
+            const failed = page.waitForResponse(
+              (response) =>
+                response.url().includes('/thread-diagnostics?') &&
+                response.url().includes('through=2026-12-26'),
+              { timeout: 8_000 },
+            );
+            await page
+              .getByRole('button', { name: '统计', exact: true })
+              .click();
+            expect((await failed).status()).toBe(503);
+          });
+          await page
+            .getByText('统计暂时无法完成。请点击「统计」重试。')
+            .waitFor();
+          expect(await oldRange.count()).toBe(0);
+          expect(await page.getByLabel('状态').count()).toBe(0);
           await page.getByRole('button', { name: '统计', exact: true }).click();
           await page.getByRole('table', { name: '问题线程' }).waitFor();
           expect(
@@ -259,6 +329,40 @@ suite(
           await page.close();
         }
         const bound = 'c'.repeat(64);
+        const period = (through: string) =>
+          fetch(
+            origin +
+              '/api/v1/admin/thread-diagnostics?from=2026-01-01&through=' +
+              through,
+            {
+              headers: { cookie: 'fixture_session=' + login.token },
+            },
+          );
+        expect((await period('2026-03-31')).status).toBe(200);
+        expect((await period('2026-04-01')).status).toBe(400);
+        const listLogin = await createSession(admin.user.id);
+        const deferredList = fetch(
+          origin +
+            '/api/v1/admin/thread-diagnostics?from=2026-12-25&through=2026-12-25',
+          {
+            headers: {
+              cookie: 'fixture_session=' + listLogin.token,
+              'x-fixture-defer-publication': '1',
+            },
+            signal: AbortSignal.timeout(8_000),
+          },
+        );
+        await Promise.race([
+          listPrepared.promise,
+          deferredList.then(() => {
+            throw Error('Statistics must wait for HTTP publication');
+          }),
+        ]);
+        await revokeSession(listLogin.token);
+        publishList.resolve();
+        const revokedList = await deferredList;
+        expect(revokedList.status).toBe(403);
+        expect(await revokedList.text()).not.toContain('SESSION_PROOF_EXPIRED');
         await fixture.db`
           insert into allrice_thread_diagnostics(
             id, organization_id, workspace_id, person_id, thread_id,
@@ -268,6 +372,14 @@ suite(
             'model','2026-12-25T01:00:00Z','external','failed','PROVIDER_FAILED'
           )`;
         store.token = login.token;
+        workerOffline = true;
+        const offline = await fetch(
+          origin + '/api/v1/admin/thread-diagnostics/' + bound,
+          { headers: { cookie: 'fixture_session=' + login.token } },
+        );
+        expect(offline.status).toBe(503);
+        expect(offline.headers.get('cache-control')).toBe('private, no-store');
+        workerOffline = false;
         holdWorkerReply = true;
         const response = globalThis.fetch(
           origin + '/api/v1/admin/thread-diagnostics/' + bound,
@@ -292,15 +404,61 @@ suite(
         expect(await revoked.text()).not.toContain(
           'retained diagnostic user input',
         );
+        const workerLogin = await createSession(admin.user.id);
+        const workerReport = () =>
+          fetch(
+            'http://127.0.0.1:' +
+              (worker.address() as { port: number }).port +
+              '/internal/thread-trajectory',
+            {
+              headers: {
+                authorization: 'Bearer ' + workerLogin.token,
+                'x-allrice-thread-diagnostic': bound,
+              },
+              signal: AbortSignal.timeout(8_000),
+            },
+          );
+        await fixture.db.begin(async (tx) => {
+          await tx`lock table allrice_sessions in access exclusive mode`;
+          expect((await workerReport()).status).toBe(503);
+        });
+        const available = await workerReport();
+        expect(available.status).toBe(200);
+        const body = await available.text();
+        expect(body).toContain('retained diagnostic user input');
+        expect(body).not.toContain('fixture-short');
+
+        holdSource = true;
+        const draining = workerReport();
+        await Promise.race([
+          sourceStarted.promise,
+          draining.then(() => {
+            throw Error('Worker returned before the source was released');
+          }),
+        ]);
+        let joined = false;
+        const closed = serveTrajectory.close().then(() => {
+          joined = true;
+        });
+        await Promise.resolve();
+        expect(sourceSignal?.aborted).toBe(true);
+        expect(joined).toBe(false);
+        releaseSource.resolve();
+        await closed;
+        expect((await draining).status).toBe(503);
       } finally {
         release();
+        publishList.resolve();
+        releaseSource.resolve();
         service.abort();
+        await serveTrajectory.close();
         await browser?.close();
         for (const listener of [server, worker])
           if (listener.listening)
             await new Promise<void>((done) => listener.close(() => done()));
         vi.restoreAllMocks();
         vi.unstubAllEnvs();
+        await diagnostics.end({ timeout: 0 });
         await fixture.close();
       }
     }, 180_000);

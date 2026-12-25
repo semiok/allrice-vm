@@ -5,7 +5,7 @@ import {
   ThreadDiagnosticRow,
   type ThreadDiagnosticsQuery,
 } from '@allrice/contracts/thread-diagnostics';
-import { getDatabase } from '../core/client.ts';
+import { getDiagnosticsDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
 import {
   lockCurrentPlatformAdminSession,
@@ -16,7 +16,7 @@ import { withDEntryAccountReadPublication } from '../d-entry-account-host.ts';
 export { recordThreadDiagnostic, threadDiagnosticScope } from './collector.ts';
 
 const pageSize = 40;
-type Db = ReturnType<typeof getDatabase>;
+type Db = ReturnType<typeof getDiagnosticsDatabase>;
 type Row = Omit<ThreadDiagnosticRow, 'at'> & { at: Date };
 type Metadata = Row & {
   source: ThreadDiagnosticRow['source'];
@@ -84,7 +84,7 @@ export function threadDiagnosticsPageQuery(
 export async function listThreadDiagnostics(
   context: RequestContext,
   input: ThreadDiagnosticsQuery,
-  db: Db = getDatabase(),
+  db: Db = getDiagnosticsDatabase(),
 ) {
   await requireCurrentPlatformAdmin(context, db, false);
   const totals = input.summary
@@ -112,7 +112,7 @@ export async function listThreadDiagnostics(
 export async function readThreadDiagnosticTarget(
   context: RequestContext,
   id: string,
-  db: Db = getDatabase(),
+  db: Db = getDiagnosticsDatabase(),
 ) {
   await requireCurrentPlatformAdmin(context, db, false);
   const [row] = await db<DetailRow[]>`
@@ -156,8 +156,7 @@ export type ThreadDiagnosticTarget = Awaited<
  * The immutable root and retained VM must still have the same full scope. */
 export async function readThreadJournalPin(
   diagnosticId: string,
-  db: postgres.ISql = getDatabase(),
-  leaseOwner?: string,
+  db: postgres.ISql = getDiagnosticsDatabase(),
   forPublication = false,
 ) {
   const pins = await db<
@@ -179,7 +178,7 @@ export async function readThreadJournalPin(
       s.person_id as "personId", s.native_session_id as "nativeSessionId", s.cwd,
       v.phase, v.disk_tier as "diskTier", v.lease_epoch::text as "leaseEpoch",
       v.instance_id as "instanceId",
-      (v.lease_owner is not null and v.lease_owner is distinct from ${leaseOwner ?? null}::uuid) as leased,
+      (v.lease_owner is not null) as leased,
       (v.egress_receipt is not null) as egress
     from allrice_thread_diagnostics d
     join allrice_d_entry_employee_sessions s on s.thread_id=d.thread_id
@@ -196,7 +195,6 @@ export async function readThreadJournalPin(
       and c.visibility='private' and c.execution_generation='4.0'
     join allrice_organizations o on o.id=s.organization_id and o.archived_at is null
     where d.id=${diagnosticId} and d.category is not null
-      and (${leaseOwner ?? null}::uuid is null or v.lease_owner=${leaseOwner ?? null}::uuid)
     limit 2
     ${forPublication ? db`for share of o,w,v,c,s nowait` : db``}
   `;
@@ -219,21 +217,36 @@ export async function publishThreadTrajectory(
   signal: AbortSignal,
   enqueue: () => void,
 ) {
+  return publishThreadDiagnostics(
+    context,
+    portalExpiresAt,
+    signal,
+    enqueue,
+    pin ? { diagnosticId, pin } : undefined,
+  );
+}
+
+export async function publishThreadDiagnostics(
+  context: RequestContext,
+  portalExpiresAt: number | undefined,
+  signal: AbortSignal,
+  enqueue: () => void,
+  target?: { diagnosticId: string; pin: string },
+) {
   await withDEntryAccountReadPublication(
-    getDatabase(),
+    getDiagnosticsDatabase(),
     signal,
     async (tx, publication) => {
       const expiresAt = await lockCurrentPlatformAdminSession(context, tx);
-      if (pin) {
+      if (target) {
         // Platform operator first. Target locks fail immediately if a tenant or
         // VM writer holds conflicting locks. No socket wait occurs in this scope.
         const current = await readThreadJournalPin(
-          diagnosticId,
+          target.diagnosticId,
           tx,
-          undefined,
           true,
         );
-        if (!current || threadJournalPublicationKey(current) !== pin)
+        if (!current || threadJournalPublicationKey(current) !== target.pin)
           throw new DataAccessError('not_found');
       }
       publication.publish(() => {

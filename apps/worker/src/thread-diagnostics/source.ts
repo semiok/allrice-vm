@@ -1,9 +1,18 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  opendir,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { addAbortSignal } from 'node:stream';
 import { chunkHasVisibleText } from '@deepseek-ai/dsh-llm';
-import { isDeepStrictEqual, promisify } from 'node:util';
-import { zstdDecompress } from 'node:zlib';
+import { isDeepStrictEqual } from 'node:util';
+import { constants, createZstdDecompress } from 'node:zlib';
 import {
   SESSION_FORMAT_VERSION,
   type SessionEvent,
@@ -45,8 +54,43 @@ type ReadHot = (
   focusAt: number,
   signal: AbortSignal,
 ) => Promise<ThreadJournalProjection | null>;
-const decompress = promisify(zstdDecompress);
 const journalName = `session.v${SESSION_FORMAT_VERSION}.jsonl`;
+const scratchPrefix = 'allrice-thread-read-';
+
+export async function cleanStoppedThreadJournalScratch(directory = tmpdir()) {
+  const owner = process.getuid?.();
+  if (owner === undefined) return;
+  const root = await realpath(directory);
+  for await (const entry of await opendir(root)) {
+    const match = /^allrice-thread-read-([1-9][0-9]{0,9})-[a-z0-9]{6}$/i.exec(
+      entry.name,
+    );
+    if (!entry.isDirectory() || !match) continue;
+    try {
+      process.kill(Number(match[1]), 0);
+      continue;
+    } catch (error) {
+      if (!(
+        error &&
+        typeof error === 'object' &&
+        'code' in error &&
+        error.code === 'ESRCH'
+      ))
+        continue;
+    }
+    const path = join(root, entry.name);
+    const detail = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (
+      detail?.isDirectory() &&
+      detail.uid === owner &&
+      (detail.mode & 0o777) === 0o700
+    )
+      await rm(path, { recursive: true, force: true });
+  }
+}
 
 export function createStoppedThreadJournalReader(
   store: Pick<PostgresPersonVmStore, 'withLease'>,
@@ -61,40 +105,41 @@ export function createStoppedThreadJournalReader(
   ) => {
     let bytes: Buffer | undefined;
     try {
+      signal.throwIfAborted();
       return await store.withLease(
         expected.personId,
         {
           now: () => new Date(),
-          ttlMs: 30_000,
-          beforeClaim(row) {
-            signal.throwIfAborted();
-            if (
-              !row ||
-              row.personId !== expected.personId ||
-              row.organizationId !== expected.organizationId ||
-              row.vmId !== expected.vmId ||
-              row.instanceId !== expected.instanceId ||
-              String(row.leaseEpoch) !== expected.leaseEpoch ||
-              row.phase !== expected.phase ||
-              !['stopped', 'cold'].includes(row.phase) ||
-              row.diskTier !== expected.diskTier ||
-              !row.diskRetained ||
-              row.leaseOwner ||
-              row.egressReceipt
-            )
-              throw new PersonVmError('LEASE_LOST');
-          },
+          ttlMs: 0,
+          readOnlyInspection: true,
         },
-        async ({ signal: lost, ownerToken, withTransaction }) => {
+        async ({ row, signal: lost, withTransaction }) => {
           const active = AbortSignal.any([signal, lost]);
+          active.throwIfAborted();
+          if (
+            !withTransaction ||
+            !row ||
+            row.personId !== expected.personId ||
+            row.organizationId !== expected.organizationId ||
+            row.vmId !== expected.vmId ||
+            row.instanceId !== expected.instanceId ||
+            String(row.leaseEpoch) !== expected.leaseEpoch ||
+            row.phase !== expected.phase ||
+            !['stopped', 'cold'].includes(row.phase) ||
+            row.diskTier !== expected.diskTier ||
+            !row.diskRetained ||
+            row.leaseOwner ||
+            row.egressReceipt
+          )
+            throw new PersonVmError('LEASE_LOST');
           const assertStopped = async () => {
             active.throwIfAborted();
-            if (!ownerToken || !withTransaction)
-              throw new PersonVmError('LEASE_LOST');
-            const current = await withTransaction((tx) =>
-              readPin(id, tx, ownerToken),
-            );
-            if (!isDeepStrictEqual(current, expected))
+            const current = await withTransaction((tx) => readPin(id, tx));
+            if (
+              !current ||
+              current.leased ||
+              !isDeepStrictEqual(current, expected)
+            )
               throw new PersonVmError('LEASE_LOST');
             active.throwIfAborted();
           };
@@ -183,18 +228,16 @@ export function createThreadTrajectorySource(
         journalDirectory,
         signal,
       );
-      let decoded = bytes;
       try {
         if (bytes.length === 0 || bytes.length > 1024 * 1024) return null;
-        if (compressed)
-          decoded = await decompress(bytes, {
-            maxOutputLength: threadJournalMaxBytes,
-          });
         signal.throwIfAborted();
         const projected = await readOfflineJournal(
           pin,
-          [...journalDirectory, journalName],
-          decoded,
+          [
+            ...journalDirectory,
+            compressed ? journalName + '.zstd' : journalName,
+          ],
+          bytes,
           at,
           signal,
         );
@@ -202,7 +245,6 @@ export function createThreadTrajectorySource(
         return { ...projected, pin: threadJournalPublicationKey(pin) };
       } finally {
         bytes.fill(0);
-        if (decoded !== bytes) decoded.fill(0);
       }
     },
   };
@@ -215,9 +257,28 @@ async function readOfflineJournal(
   at: number,
   signal: AbortSignal,
 ) {
+  const compression = journalPath.at(-1)?.endsWith('.zstd') ? 'zstd' : 'none';
+  if (compression === 'zstd') {
+    // Bound expansion before handing the unchanged frames to the native reader.
+    const decoder = addAbortSignal(
+      signal,
+      createZstdDecompress({
+        finishFlush: constants.ZSTD_e_flush,
+        params: { [constants.ZSTD_d_windowLogMax]: 23 },
+      }),
+    );
+    decoder.end(bytes);
+    let expandedBytes = 0;
+    for await (const chunk of decoder) {
+      expandedBytes += chunk.length;
+      if (expandedBytes > threadJournalMaxBytes)
+        throw Error('THREAD_JOURNAL_TOO_LARGE');
+    }
+  }
+  signal.throwIfAborted();
   const launch = currentDshNativeLaunch('restricted');
   const root = await mkdtemp(
-    join(await realpath(tmpdir()), 'allrice-thread-read-'),
+    join(await realpath(tmpdir()), `${scratchPrefix}${process.pid}-`),
   );
   try {
     const file = join(root, ...journalPath);
@@ -227,7 +288,10 @@ async function readOfflineJournal(
       launch.args[0]!,
       { nativeSessionId: pin.nativeSessionId, storageNamespace: root },
       signal,
-      pin.cwd,
+      {
+        expectedCwd: pin.cwd,
+        compression,
+      },
     );
     return projectThreadJournal(journal.events as readonly SessionEvent[], at, {
       expand: journal.expand as ThreadStreamReader['expand'],

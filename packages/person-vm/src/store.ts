@@ -121,6 +121,8 @@ export interface VmLease {
 type VmLeaseOptions = {
   now: () => Date;
   ttlMs: number;
+  /** Hold physical custody without claiming or recovering a durable VM owner. */
+  readOnlyInspection?: true;
   deletionAction?: PlatformVmDeletionRequest['action'];
   /** Exact local joined handle or exact roster row under the predecessor
    * ingress fence. The recovery must confirm native stop under this lease. */
@@ -1267,6 +1269,8 @@ export class PostgresPersonVmStore implements PersonVmStore {
     work: (lease: VmLease) => Promise<T>,
   ) {
     const personId = requestedPersonId.toLowerCase();
+    if (options.readOnlyInspection)
+      return this.withInspectionLease(personId, work);
     const preparation = options.offlinePreparation;
     preparation?.signal.throwIfAborted();
     const session = new VmSqlSession(this.openSql());
@@ -1949,6 +1953,68 @@ export class PostgresPersonVmStore implements PersonVmStore {
     if (unlocked && !session.signal.aborted) observeRelease('joined');
     if (bodyError) throw bodyError;
     return result;
+  }
+
+  private async withInspectionLease<T>(
+    personId: string,
+    inspect: (lease: VmLease) => Promise<T>,
+  ): Promise<T> {
+    const session = new VmSqlSession(this.openSql());
+    const sql = session.client;
+    const lockName = 'person-vm:' + personId;
+    let locked = false;
+    const withTransaction: NonNullable<VmLease['withTransaction']> = async (
+      read,
+    ) => {
+      const { value } = await session.query(() =>
+        sql.begin('read only', async (tx) => {
+          await tx`select set_config('statement_timeout', '1200ms', true)`;
+          return { value: await read(tx) };
+        }),
+      );
+      return value;
+    };
+    // The backend owns this lock through disk cleanup. A lost backend releases
+    // it automatically without leaving a stored owner for recovery.
+    try {
+      const [lock] = await session.query(
+        () =>
+          sql`select pg_try_advisory_lock(hashtextextended(${lockName},0)) as locked`,
+      );
+      locked = lock?.locked === true;
+      if (!locked) throw new PersonVmError('LEASE_CONFLICT');
+      const [stored] = await withTransaction(
+        (tx) =>
+          tx`select * from person_virtual_machines where person_id=${personId}`,
+      );
+      const row = stored ? fromRow(stored) : null;
+      if (row?.leaseOwner != null) throw new PersonVmError('LEASE_CONFLICT');
+
+      const deny = async () => {
+        throw new PersonVmError('AUTHORIZATION_DENIED');
+      };
+      const result = await inspect({
+        row,
+        signal: session.signal,
+        save: deny,
+        audit: deny,
+        guard: deny,
+        assertAdmissionOpen: deny,
+        withTransaction,
+      });
+      session.signal.throwIfAborted();
+      return result;
+    } finally {
+      try {
+        if (locked && !session.connectionFailure)
+          await session.query(
+            () =>
+              sql`select pg_advisory_unlock(hashtextextended(${lockName},0))`,
+          );
+      } finally {
+        await session.end();
+      }
+    }
   }
 
   /** Clear only a lease carried by the atomically published terminal row.

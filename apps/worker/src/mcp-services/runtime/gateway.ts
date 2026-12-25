@@ -610,21 +610,22 @@ export function createAccountMcpGateway(options: {
           return receipt;
         },
       );
+      if (
+        dispatch?.claimed === false &&
+        dispatch.receipt.outcome === 'unknown'
+      ) {
+        const sameOperation = dispatch.receipt.id === id;
+        diagnose(
+          sameOperation
+            ? 'TOOL_OUTCOME_UNKNOWN'
+            : 'MCP_PENDING_OUTCOME_BLOCKED',
+          sameOperation,
+        );
+      }
       if (dispatch?.claimed === false) {
         const { receipt } = dispatch;
-        if (receipt.outcome === 'unknown') {
-          if (receipt.id === id) {
-            diagnose('TOOL_OUTCOME_UNKNOWN', true);
-            return await publish(pendingReceipt(id, appKey));
-          }
-          diagnose('MCP_PENDING_OUTCOME_BLOCKED');
-          return await publish(
-            textResult(
-              `本次操作未派发。请先核对同一应用的原回执 /api/v1/me/mcp-services/${appKey}/receipts/${receipt.id}。`,
-              { error: true, meta: { notDispatched: true } },
-            ),
-          );
-        }
+        if (receipt.outcome === 'unknown')
+          return await publish(pendingReceipt(receipt.id, appKey));
         if (receipt.outcome === 'dispatching')
           return await publish(
             textResult(

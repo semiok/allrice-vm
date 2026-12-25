@@ -7,9 +7,11 @@ import {
 } from '@allrice/contracts/thread-diagnostics';
 import {
   authenticatePlatformSession,
-  authenticateSession,
   DataAccessError,
+  getDiagnosticsDatabase,
+  readAuthenticatedSession,
   requireCurrentPlatformAdmin,
+  withQueuedDatabaseRead,
 } from '@allrice/database';
 import {
   readThreadDiagnosticTarget,
@@ -72,8 +74,9 @@ export function createThreadTrajectoryHttp(
   source: () => Promise<ThreadTrajectorySourcePort | undefined>,
   service: AbortSignal,
 ) {
-  let active = 0;
-  return async (
+  const inFlight = new Set<Promise<void>>();
+  const closing = new AbortController();
+  const handle = async (
     req: IncomingMessage,
     res: ServerResponse,
     stopping: boolean,
@@ -91,7 +94,12 @@ export function createThreadTrajectoryHttp(
       send(404, { error: 'not_found' });
       return true;
     }
-    if (stopping || service.aborted || active >= 2) {
+    if (
+      stopping ||
+      service.aborted ||
+      closing.signal.aborted ||
+      inFlight.size >= 2
+    ) {
       send(503, { error: 'unavailable' });
       return true;
     }
@@ -101,9 +109,14 @@ export function createThreadTrajectoryHttp(
     const signal = AbortSignal.any([
       gone.signal,
       service,
+      closing.signal,
       AbortSignal.timeout(12_000),
     ]);
-    active++;
+    let finish!: () => void;
+    const joined = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    inFlight.add(joined);
     try {
       const id = ThreadDiagnosticId.parse(
         req.headers['x-allrice-thread-diagnostic'],
@@ -112,41 +125,45 @@ export function createThreadTrajectoryHttp(
       if (!bearer || !/^Bearer [A-Za-z0-9_-]{16,4096}$/.test(bearer))
         throw new DataAccessError('authentication_required');
       const token = bearer.slice(7);
-      const login =
-        (await authenticatePlatformSession(token, signal)) ??
-        (await authenticateSession(token));
-      if (!login) throw new DataAccessError('authentication_required');
-      const target = await readThreadDiagnosticTarget(login, id);
-      signal.throwIfAborted();
-      const journal = target.scope.threadId
-        ? await (await source())?.read(target, signal).catch(() => null)
-        : null;
-      const result = ThreadTrajectory.parse({
-        diagnostic: target.diagnostic,
-        journal:
-          journal?.journal ??
-          (target.scope.threadId ? 'unavailable' : 'unbound'),
-        events: [
-          ...target.observations.map((row) => ({
-            lane:
-              row.source === 'model'
-                ? 'model'
-                : row.source === 'mcp' || row.source === 'browser'
-                  ? 'tool'
-                  : 'prepare',
-            kind: row.source,
-            at: row.at.toISOString(),
-            durationMs: row.durationMs,
-            code: row.code,
-            text: row.stage,
-            ...(Object.keys(row.phases).length > 0 && { phases: row.phases }),
-          })),
-          ...projectNativeEvents(journal?.events ?? []),
-        ].sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')),
+      const response = await withQueuedDatabaseRead(signal, async () => {
+        const db = getDiagnosticsDatabase();
+        const login =
+          (await authenticatePlatformSession(token, undefined, db)) ??
+          (await readAuthenticatedSession(token, undefined, undefined, db));
+        if (!login) throw new DataAccessError('authentication_required');
+        const target = await readThreadDiagnosticTarget(login, id, db);
+        signal.throwIfAborted();
+        const journal = target.scope.threadId
+          ? await (await source())?.read(target, signal).catch(() => null)
+          : null;
+        const report = ThreadTrajectory.parse({
+          diagnostic: target.diagnostic,
+          journal:
+            journal?.journal ??
+            (target.scope.threadId ? 'unavailable' : 'unbound'),
+          events: [
+            ...target.observations.map((row) => ({
+              lane:
+                row.source === 'model'
+                  ? 'model'
+                  : row.source === 'mcp' || row.source === 'browser'
+                    ? 'tool'
+                    : 'prepare',
+              kind: row.source,
+              at: row.at.toISOString(),
+              durationMs: row.durationMs,
+              code: row.code,
+              text: row.stage,
+              ...(Object.keys(row.phases).length > 0 && { phases: row.phases }),
+            })),
+            ...projectNativeEvents(journal?.events ?? []),
+          ].sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')),
+        });
+        await requireCurrentPlatformAdmin(login, db, false);
+        return { report, pin: journal?.pin ?? null };
       });
-      await requireCurrentPlatformAdmin(login, undefined, false);
       signal.throwIfAborted();
-      send(200, { report: result, pin: journal?.pin ?? null });
+      send(200, response);
     } catch (error) {
       const status =
         error instanceof DataAccessError
@@ -163,8 +180,15 @@ export function createThreadTrajectoryHttp(
       });
     } finally {
       res.off('close', close);
-      active--;
+      inFlight.delete(joined);
+      finish();
     }
     return true;
   };
+  return Object.assign(handle, {
+    async close() {
+      closing.abort();
+      await Promise.all(inFlight);
+    },
+  });
 }

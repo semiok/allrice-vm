@@ -1,13 +1,21 @@
 const hidden = '[已脱敏]';
 const secretField =
-  /(?:authorization|authheader|cookie|credential|apikey|token|secret|password|passphrase|privatekey|clientkey|ciphertext|encrypted|sessionkey|databaseurl|connectionstring|dsn|systemprompt|systeminstruction|instructions|headers|env|setenv)/i;
+  /(?:authorization|authheader|cookie|credential|token|secret|password|passphrase|smtppass|(?:api|private|client|session|signing|encryption|access|auth|master)key|ciphertext|encrypted|databaseurl|connectionstring|dsn|systemprompt|systeminstruction|instructions|headers|env)/i;
 const secretNameKey = /^(?:name|key|label|header|field|parameter|type)$/i;
 const embeddedName =
   /(?:^|[{\s,;])['"]?(?:name|key|label|header|field|parameter|type)['"]?\s*[:=]\s*['"]?([a-z0-9 _.-]{1,64})/giu;
-const isSecretName = (name: string) =>
-  secretField.test(name.replace(/[^a-z0-9]/gi, ''));
+const isSecretName = (name: string) => {
+  const normalized = name.replace(/[^a-z0-9]/gi, '').toLowerCase();
+  return normalized === 'pass' || secretField.test(normalized);
+};
 const labels =
-  'authorization|proxy[-_ ]?authorization|set[-_ ]?cookie|cookie|(?:[a-z0-9]+[-_ ])?api[-_ ]?key|(?:access|refresh|oauth|id|session|bearer)[-_ ]?token|token|(?:[a-z0-9]+[-_ ])?secret(?:[-_ ]?key)?|database[-_ ]?url|connection[-_ ]?string|dsn|password|passphrase|private[-_ ]?key|ciphertext|encrypted[-_ ]?credentials?|system[-_ ]?(?:prompt|instructions?)';
+  'authorization|proxy[-_ ]?authorization|auth[-_ ]?header|set[-_ ]?cookie|cookie|(?:access|refresh|oauth|id|session|bearer)[-_ ]?token|secret[-_ ]?key|(?:secret|token|password)(?:[-_][a-z0-9]+)*|database[-_ ]?url|connection[-_ ]?string|dsn|pass|passphrase|smtp[-_ ]?pass|(?:api|private|client|session|signing|encryption|access|auth|master)[-_ ]?key|ciphertext|encrypted[-_ ]?credentials?|(?<![a-z0-9_])(?:[a-z0-9_]+[-_ ])?credentials?|system[-_ ]?(?:prompt|instructions?)';
+const opaqueLabel =
+  /(?:^|[^\p{L}\p{N}_-])["']?(?:(?:[a-z0-9_-]+[-_ ])?credentials?|headers|env|environment)["']?[ \t]*[:=]\s*/giu;
+const maskedJsonValue = JSON.stringify(hidden);
+const credentialOption = /^(?:-[ub]|--(?:user|cookie))$/u;
+const environmentAssignment =
+  /(?<![A-Za-z0-9_-])(?:export[ \t]+)?[A-Z0-9_]*(?:SECRET|TOKEN|KEY|PASSWORD|PASS|CREDENTIAL|AUTH|COOKIE|DSN|DATABASE_URL|CONNECTION_STRING|PRIVATE|CERT)[A-Z0-9_]*[ \t]*=[ \t]*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\r\n]*)/g;
 const labeledValue = new RegExp(
   `["']?(?:${labels})["']?[ \\t]*[:=][ \\t]*(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\r\\n,}]+)`,
   'giu',
@@ -31,6 +39,15 @@ export function redactTrajectoryText(
     );
   for (const match of text.replace(/\\+(?=["'])/g, '').matchAll(embeddedName))
     if (isSecretName(match[1]!)) return hidden;
+  for (const match of text.matchAll(opaqueLabel)) {
+    const start = match.index + match[0].length;
+    // Preserve adjacent safe fields when rechecking an already projected JSON summary.
+    if (
+      !text.startsWith(maskedJsonValue, start) ||
+      !/^\s*[,}]/u.test(text.slice(start + maskedJsonValue.length))
+    )
+      return hidden;
+  }
   for (const exact of privateText)
     if (exact && text.includes(exact)) text = text.replaceAll(exact, hidden);
   if (privateText.length) {
@@ -47,7 +64,16 @@ export function redactTrajectoryText(
       /(?:^|[\r\n])(?:[ \t]*)(?:authorization|proxy-authorization|cookie|set-cookie)[ \t]*:[^\r\n]*(?:\r?\n[ \t]+[^\r\n]+)*/gi,
       '\n' + hidden,
     )
+    .replace(environmentAssignment, hidden)
     .replace(labeledValue, hidden)
+    .replace(
+      /(?:^|(?<=[\s;]))(?:-[ub][ \t]*|--(?:user|cookie)(?:[ \t]+|=))(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s;|&]+)/g,
+      hidden,
+    )
+    .replace(
+      /("(?:-[ub]|--(?:user|cookie))"\s*,\s*)"(?:[^"\\]|\\.)*"/g,
+      '$1' + maskedJsonValue,
+    )
     .replace(/\b(?:Bearer|Basic)\s+[^\s,;"'<>]+/gi, hidden)
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']+/gi, (value) => {
       try {
@@ -64,7 +90,7 @@ export function redactTrajectoryText(
       hidden,
     )
     .replace(
-      /\b(?:eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]{28,}={0,2})\b/g,
+      /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?\b|(?<![A-Za-z0-9_+/-])[A-Za-z0-9_+/-]{28,}={0,2}(?![A-Za-z0-9_+/-])/g,
       hidden,
     )
     .replace(/\bdata:[^\s]+/gi, hidden)
@@ -98,9 +124,13 @@ export function redactTrajectoryValue(
     if (item === null || typeof item === 'boolean' || typeof item === 'number')
       return item;
     if (Array.isArray(item)) {
-      if (typeof item[0] === 'string' && secretField.test(item[0]))
-        return hidden;
-      return item.slice(0, 12).map((part) => project(part, depth + 1));
+      if (typeof item[0] === 'string' && isSecretName(item[0])) return hidden;
+      return item.slice(0, 12).map((part, index) => {
+        const previous = item[index - 1];
+        return typeof previous === 'string' && credentialOption.test(previous)
+          ? hidden
+          : project(part, depth + 1);
+      });
     }
     if (item && typeof item === 'object') {
       const entries = Object.entries(item);

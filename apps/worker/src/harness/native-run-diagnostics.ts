@@ -101,7 +101,13 @@ export async function readNativeDiagnosticJournalAt(
   entrypoint: string,
   pin: Pick<NativeSessionDescriptor, 'nativeSessionId' | 'storageNamespace'>,
   signal: AbortSignal,
-  expectedCwd?: string,
+  {
+    expectedCwd,
+    compression = 'none',
+  }: {
+    expectedCwd?: string;
+    compression?: 'none' | 'zstd';
+  } = {},
 ): Promise<NativeDiagnosticJournal> {
   signal.throwIfAborted();
   const require = createRequire(entrypoint);
@@ -142,7 +148,7 @@ export async function readNativeDiagnosticJournalAt(
       backend,
     {
       root: pin.storageNamespace,
-      compression: 'none',
+      compression,
     },
   );
   let handle: Awaited<ReturnType<SessionPersistence['open']>> | undefined;

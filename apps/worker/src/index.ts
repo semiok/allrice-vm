@@ -32,6 +32,8 @@ import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { closeOfficePreviewRuntime } from '@allrice/office-runtime/preview';
 import { createThreadTrajectoryHttp } from './thread-diagnostics/http.js';
+import { cleanStoppedThreadJournalScratch } from './thread-diagnostics/source.js';
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
 import { createNativeRunDiagnosticsHttpHandler } from './native-run-diagnostics-http.js';
 import { createDEntryHttpHandler, dEntryHttpDefaults } from './d-entry/http.js';
 import { createDEntryAccountWorkbenchHandlers } from './d-entry/account-workbench-http.js';
@@ -577,6 +579,7 @@ export async function recoverProductionPersonVmModelOwner(
       try {
         if (endpoint) await (await endpoint).close();
         if (recoveryEndpoint === endpoint) recoveryEndpoint = undefined;
+        await recordThreadDiagnostic.close();
         await closeDatabase();
         process.exitCode = 0;
       } catch {
@@ -593,6 +596,9 @@ const threadTrajectoryHttp = createThreadTrajectoryHttp(async () => {
   const vm = await personVmHost;
   return vm.state === 'installed' ? vm.host.threadTrajectory : undefined;
 }, httpAborter.signal);
+const threadScratchCleanup = cleanStoppedThreadJournalScratch().catch(() => {
+  console.warn('[thread-diagnostics] abandoned scratch cleanup failed');
+});
 const nativeRunDiagnosticsHttp = createNativeRunDiagnosticsHttpHandler(
   undefined,
   undefined,
@@ -1134,6 +1140,8 @@ function shutdown(signal: string) {
       { name: 'd_entry_page_rpc', run: () => dEntryPageRpc.close() },
       { name: 'd_entry_profile', run: () => dEntryProfile.close() },
       { name: 'd_entry_http', run: () => dEntryHttp.close() },
+      { name: 'thread_trajectory', run: threadTrajectoryHttp.close },
+      { name: 'thread_scratch_cleanup', run: () => threadScratchCleanup },
       {
         name: 'sidebar_browser_socket',
         run: () => sidebarBrowserSocket.close(),
@@ -1301,6 +1309,7 @@ function shutdown(signal: string) {
           await (await endpoint).close();
           if (recoveryEndpoint === endpoint) recoveryEndpoint = undefined;
         }
+        await recordThreadDiagnostic.close();
         await closeDatabase();
       },
     });

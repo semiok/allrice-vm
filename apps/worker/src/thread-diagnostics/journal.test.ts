@@ -7,6 +7,9 @@ import * as Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import type { PostgresPersonVmStore } from '@allrice/person-vm';
+import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it, vi } from 'vitest';
 import type {
@@ -22,6 +25,7 @@ import {
   redactTrajectoryValue,
 } from '../native-web/account-capabilities/thread-diagnostics/redact.js';
 import {
+  cleanStoppedThreadJournalScratch,
   createStoppedThreadJournalReader,
   createThreadTrajectorySource,
 } from './source.js';
@@ -193,6 +197,100 @@ it('redacts credentials and system text across user, assistant and tool content'
   ).not.toContain(secret);
 });
 
+it('redacts tuple fields, shell credentials, Base64 keys and opaque configuration blocks', () => {
+  for (const label of [
+    'x-a-p-i-k-e-y',
+    'private_key',
+    'client_key',
+    'database_url',
+    'session_key',
+    'auth_header',
+    'AWS_SECRET_ACCESS_KEY',
+    'GOOGLE_APPLICATION_CREDENTIALS',
+    'ENCRYPTION_KEY',
+    'SIGNING_KEY',
+    'SMTP_PASS',
+    'credentials',
+    'headers',
+    'env',
+  ]) {
+    expect(
+      redactTrajectoryValue(
+        { pair: [label, 'fixture-only'], query: 'fact' },
+        [],
+      ),
+    ).toEqual('{"pair":"[已脱敏]","query":"fact"}');
+  }
+
+  for (const [text, secret] of [
+    ['export AWS_SECRET_ACCESS_KEY=example-key', 'example-key'],
+    ["GOOGLE_APPLICATION_CREDENTIALS='/fixture/key.json'", '/fixture/key.json'],
+    ['ENCRYPTION_KEY=example-encryption', 'example-encryption'],
+    ['SIGNING_KEY=example-signing', 'example-signing'],
+    ['SMTP_PASS=example-password', 'example-password'],
+    ['secret key: fixture-short', 'fixture-short'],
+    [
+      'google_application_credentials=/var/secrets/gcp.json',
+      '/var/secrets/gcp.json',
+    ],
+    ['feishu_credentials=cli_a1b2c3d4.e5f6g7h8', 'cli_a1b2c3d4.e5f6g7h8'],
+    ['aws_credentials={"id":"fixture-a","value":"fixture-b"}', 'fixture-b'],
+    ['curl -b "session=a1b2c3d4.e5f6" https://example.test', 'a1b2c3d4.e5f6'],
+    ['curl --cookie "sid=short123" https://example.test', 'short123'],
+    ['client_secret_value=example-client-secret', 'example-client-secret'],
+    ["export TOKEN_JSON='first\nsecond'", 'second'],
+    [
+      "curl -u 'fixture:example password' https://example.test",
+      'example password',
+    ],
+    [
+      'curl --user=fixture:example-password https://example.test',
+      'example-password',
+    ],
+    [
+      'key follows +QkFTRTY0L0ZpeHR1cmUvK01PREFYWQ/==',
+      '+QkFTRTY0L0ZpeHR1cmUvK01PREFYWQ/==',
+    ],
+    ['credentials: { region: test, custom: example-secret }', 'example-secret'],
+    ['headers={"X-A":"first","X-B":"second"}', 'second'],
+    ['env: \n  X=first\n  Y=second', 'second'],
+  ] as const) {
+    expect(redactTrajectoryText(text, [])).toContain('[已脱敏]');
+    expect(redactTrajectoryText(text, [])).not.toContain(secret);
+  }
+  for (const flag of ['-b', '--cookie']) {
+    const args = ['curl', flag, 'sid=fixture', 'https://example.test'];
+    const redacted = JSON.stringify([
+      'curl',
+      flag,
+      '[已脱敏]',
+      'https://example.test',
+    ]);
+    expect(redactTrajectoryValue(args, [])).toBe(redacted);
+    expect(redactTrajectoryText(JSON.stringify(args), [])).toBe(redacted);
+  }
+  expect(redactTrajectoryText('已返回模型排查结果。', [])).toBe(
+    '已返回模型排查结果。',
+  );
+});
+
+it('reaps only dead Worker scratch directories owned by this service user', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'fixture-journal-cleanup-'));
+  const active = `allrice-thread-read-${process.pid}-active`;
+  const dead = 'allrice-thread-read-2147483647-orphan';
+  const foreign = 'other-diagnostic-2147483647-orphan';
+  const directories = [active, dead, foreign];
+  try {
+    await Promise.all(
+      directories.map((name) => mkdir(join(root, name), { mode: 0o700 })),
+    );
+    await cleanStoppedThreadJournalScratch(root);
+    expect((await readdir(root)).sort()).toEqual([active, foreign].sort());
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('uses the cold maintenance signature only for the same stopped retained VM', async () => {
   const pin: ThreadJournalPin = {
     vmId: '5c7c6e34-1b92-4137-973e-b7d7bb776a61',
@@ -243,8 +341,8 @@ it('uses the cold maintenance signature only for the same stopped retained VM', 
     activityObservedAt: null,
   } satisfies NonNullable<VmLease['row']>;
   const lease = {
+    row: leaseRow,
     signal,
-    ownerToken: '2079ce4f-25ff-4088-871e-5f08c34db50b',
     withTransaction: (load: (tx: undefined) => Promise<unknown>) =>
       load(undefined),
   } as unknown as VmLease;
@@ -255,7 +353,7 @@ it('uses the cold maintenance signature only for the same stopped retained VM', 
         options: Parameters<Lease>[1],
         run: Parameters<Lease>[2],
       ) => {
-        options.beforeClaim?.(leaseRow, lease.ownerToken!, lease.signal);
+        expect(options.readOnlyInspection).toBe(true);
         return run(lease);
       },
     ) as Lease,
@@ -284,11 +382,7 @@ it('uses the cold maintenance signature only for the same stopped retained VM', 
     },
   );
   expect(readHot).not.toHaveBeenCalled();
-  expect(lookup).toHaveBeenCalledWith(
-    target.diagnostic.id,
-    undefined,
-    lease.ownerToken,
-  );
+  expect(lookup).toHaveBeenCalledWith(target.diagnostic.id, undefined);
   lookup
     .mockResolvedValueOnce(pin)
     .mockResolvedValueOnce({ ...pin, phase: 'starting', leased: true });

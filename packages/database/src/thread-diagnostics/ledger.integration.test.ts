@@ -23,6 +23,7 @@ const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 suite('thread diagnostics on isolated PostgreSQL', () => {
   let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
+  let diagnostics: ReturnType<typeof database.createDedicatedDatabase>;
   let admin: NonNullable<Awaited<ReturnType<typeof authenticateSession>>>;
   let member: typeof admin;
   let workspaceId: string;
@@ -46,6 +47,12 @@ suite('thread diagnostics on isolated PostgreSQL', () => {
   beforeAll(async () => {
     fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
+    diagnostics = database.createDedicatedDatabase(fixture.db, {
+      max: 1,
+      lockTimeoutMs: 500,
+      statementTimeoutMs: 1_500,
+    });
+    vi.spyOn(database, 'getDiagnosticsDatabase').mockReturnValue(diagnostics);
     vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', 'thread-admin@example.test');
     async function principal(email: string, name: string) {
       const result = await ensureBootstrapPortalPrincipal({
@@ -68,6 +75,7 @@ suite('thread diagnostics on isolated PostgreSQL', () => {
   afterAll(async () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    await diagnostics?.end({ timeout: 0 });
     await fixture?.close();
   });
 

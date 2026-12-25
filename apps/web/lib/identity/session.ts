@@ -6,6 +6,7 @@ import {
   readAuthenticatedSession,
   authenticatePlatformSession,
   DataAccessError,
+  type getDatabase,
   IdentityError,
   isPlatformAdmin,
   withQueuedDatabaseRead,
@@ -52,6 +53,7 @@ export async function getRequestContext(
   request: Request,
   target?: RequestTarget,
   signal?: AbortSignal,
+  db?: ReturnType<typeof getDatabase>,
 ) {
   const cookieStore = await cookies();
   const scopedSettings =
@@ -63,6 +65,7 @@ export async function getRequestContext(
       cookieStore.get(portalSessionCookieName)?.value,
       target,
       signal,
+      db,
     );
     if (!scopedSettings || !context) return context;
     const workspace = request.headers.get('x-allrice-workspace-id');
@@ -94,6 +97,7 @@ async function authenticateRequest(
   portalToken: string | undefined,
   target?: RequestTarget,
   signal?: AbortSignal,
+  db?: ReturnType<typeof getDatabase>,
 ) {
   signal?.throwIfAborted();
   if (!token) return null;
@@ -114,7 +118,7 @@ async function authenticateRequest(
     return read(async () => {
       const context =
         portal.kind === 'platform_admin'
-          ? await authenticatePlatformSession(token)
+          ? await authenticatePlatformSession(token, undefined, db)
           : await readAuthenticatedSession(
               token,
               {
@@ -122,13 +126,14 @@ async function authenticateRequest(
                 workspaceId: portalSession.workspaceId,
               },
               'employee',
+              db,
             );
       if (
         context?.actor.type !== 'user' ||
         context.actor.id !== portalSession.subject
       )
         return null;
-      const admin = await isPlatformAdmin(context);
+      const admin = await isPlatformAdmin(context, db);
       return admin === (portal.kind === 'platform_admin') ? context : null;
     });
   }
@@ -136,7 +141,7 @@ async function authenticateRequest(
   return read(async () => {
     const context =
       kind === 'platform_admin'
-        ? await authenticatePlatformSession(token)
+        ? await authenticatePlatformSession(token, undefined, db)
         : await readAuthenticatedSession(
             token,
             {
@@ -149,9 +154,10 @@ async function authenticateRequest(
                 undefined,
             },
             kind === 'employee' ? 'employee' : undefined,
+            db,
           );
     if (context && kind) {
-      const admin = await isPlatformAdmin(context);
+      const admin = await isPlatformAdmin(context, db);
       if (admin !== (kind === 'platform_admin')) return null;
     }
     if (

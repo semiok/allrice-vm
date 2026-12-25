@@ -4,6 +4,8 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   ThreadDiagnosticsResult,
   ThreadTrajectory,
+  threadDiagnosticsMaxDays,
+  threadDiagnosticsPeriodFits,
   type ThreadDiagnosticRow,
   type ThreadDiagnosticsQuery,
 } from '@allrice/contracts/thread-diagnostics';
@@ -63,7 +65,7 @@ export function ThreadDiagnosticsPanel() {
   const [selected, setSelected] = useState<Selected>();
   const [organizations, setOrganizations] = useState<Organizations>();
   const [pending, setPending] = useState(false);
-  const [periodError, setPeriodError] = useState(false);
+  const [periodError, setPeriodError] = useState<'order' | 'span'>();
   const [error, setError] = useState<'load' | 'denied'>();
   const query = useRef<AbortController>(null);
   const detail = useRef<AbortController>(null);
@@ -84,6 +86,7 @@ export function ThreadDiagnosticsPanel() {
     setError('denied');
     setResult(undefined);
     setTotals(null);
+    setSubmitted(undefined);
     setSelected(undefined);
     setOrganizations(undefined);
     query.current?.abort();
@@ -158,6 +161,10 @@ export function ThreadDiagnosticsPanel() {
         deny();
       else {
         setResult(undefined);
+        if (includeTotals) {
+          setTotals(null);
+          setSubmitted(undefined);
+        }
         setError('load');
       }
     } finally {
@@ -167,8 +174,11 @@ export function ThreadDiagnosticsPanel() {
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    setPeriodError(range.through < range.from);
-    if (range.through < range.from) return;
+    if (!threadDiagnosticsPeriodFits(range.from, range.through)) {
+      setPeriodError(range.through < range.from ? 'order' : 'span');
+      return;
+    }
+    setPeriodError(undefined);
     void statistics(range, filters, [null], true);
     if (!organizations) void loadOrganizations();
   }
@@ -270,7 +280,10 @@ export function ThreadDiagnosticsPanel() {
                     key={days}
                     variant={active ? 'secondary' : 'quiet'}
                     aria-pressed={active}
-                    onClick={() => setRange(preset)}
+                    onClick={() => {
+                      setRange(preset);
+                      setPeriodError(undefined);
+                    }}
                   >
                     {days === 1 ? '今天' : '近 7 天'}
                   </AdminButton>
@@ -286,7 +299,7 @@ export function ThreadDiagnosticsPanel() {
                 value={range.from}
                 onChange={(event) => {
                   setRange({ ...range, from: event.target.value });
-                  setPeriodError(false);
+                  setPeriodError(undefined);
                 }}
               />
             </label>
@@ -299,7 +312,7 @@ export function ThreadDiagnosticsPanel() {
                 value={range.through}
                 onChange={(event) => {
                   setRange({ ...range, through: event.target.value });
-                  setPeriodError(false);
+                  setPeriodError(undefined);
                 }}
               />
             </label>
@@ -309,7 +322,9 @@ export function ThreadDiagnosticsPanel() {
           </form>
           {periodError && (
             <p className={styles.notice} role="alert">
-              结束日期不能早于开始日期。
+              {periodError === 'order'
+                ? '结束日期不能早于开始日期。'
+                : `日期区间最多 ${threadDiagnosticsMaxDays} 天。`}
             </p>
           )}
           {pending && (

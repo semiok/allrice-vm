@@ -4,47 +4,34 @@ import { deferMcpServicesHttpReply } from '@allrice/database/mcp-services';
 import { cookies } from 'next/headers';
 import {
   DataAccessError,
+  getDiagnosticsDatabase,
   requireCurrentPlatformAdmin,
+  withQueuedDatabaseRead,
 } from '@allrice/database';
 import {
   ThreadDiagnosticId,
   ThreadTrajectory,
 } from '@allrice/contracts/thread-diagnostics';
 import {
-  administrationError,
   administrationHeaders,
   requireAdministrationLogin,
 } from '../../../../../../lib/identity/administration';
 import { sessionCookieName } from '../../../../../../lib/identity/session';
 import { brandMediaPortalDeadline } from '../../../../../../lib/d-entry/brand-media-portal';
-import { pgConcurrencyErrorResponse } from '../../../../../../lib/execution/responses';
+import {
+  threadDiagnosticsError,
+  unavailableThreadDiagnostics,
+} from '../../../../../../lib/thread-diagnostics-response';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-function trajectoryError(error: unknown) {
-  if (error instanceof DataAccessError || error instanceof z.ZodError)
-    return administrationError(error);
-  return (
-    pgConcurrencyErrorResponse(error, { log: false, lockUnavailable: true }) ??
-    administrationError(error)
-  );
-}
-
-export async function GET(
-  request: Request,
-  route: { params: Promise<{ id: string }> },
+async function requestWorkerTrajectory(
+  id: string,
+  token: string,
+  signal: AbortSignal,
 ) {
   try {
-    const context = await requireAdministrationLogin(request);
-    await requireCurrentPlatformAdmin(context, undefined, false);
-    const id = ThreadDiagnosticId.parse((await route.params).id);
-    const token = (await cookies()).get(sessionCookieName)?.value;
-    if (!token) throw new DataAccessError('authentication_required');
-    const signal = AbortSignal.any([
-      request.signal,
-      AbortSignal.timeout(15_000),
-    ]);
     const base = new URL(
       process.env.ALLRICE_WORKER_INTERNAL_URL?.trim() ||
         `http://127.0.0.1:${process.env.ALLRICE_WORKER_PORT ?? '3101'}`,
@@ -56,8 +43,8 @@ export async function GET(
       base.hash ||
       base.search
     )
-      throw Error('Invalid worker address');
-    const response = await fetch(new URL('/internal/thread-trajectory', base), {
+      return null;
+    return await fetch(new URL('/internal/thread-trajectory', base), {
       cache: 'no-store',
       redirect: 'error',
       signal,
@@ -66,6 +53,31 @@ export async function GET(
         'x-allrice-thread-diagnostic': id,
       },
     });
+  } catch {
+    return null;
+  }
+}
+
+export async function GET(
+  request: Request,
+  route: { params: Promise<{ id: string }> },
+) {
+  try {
+    const signal = AbortSignal.any([
+      request.signal,
+      AbortSignal.timeout(15_000),
+    ]);
+    const context = await withQueuedDatabaseRead(signal, async () => {
+      const db = getDiagnosticsDatabase();
+      const login = await requireAdministrationLogin(request, db);
+      await requireCurrentPlatformAdmin(login, db, false);
+      return login;
+    });
+    const id = ThreadDiagnosticId.parse((await route.params).id);
+    const token = (await cookies()).get(sessionCookieName)?.value;
+    if (!token) throw new DataAccessError('authentication_required');
+    const response = await requestWorkerTrajectory(id, token, signal);
+    if (!response) return unavailableThreadDiagnostics();
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       const status = [401, 403, 404].includes(response.status)
@@ -76,13 +88,15 @@ export async function GET(
         { status, headers: administrationHeaders },
       );
     }
-    const { report, pin } = z
+    const payload = z
       .strictObject({
         report: ThreadTrajectory,
         pin: ThreadDiagnosticId.nullable(),
       })
-      .parse(await response.json());
-    if (report.diagnostic.id !== id) throw Error('Diagnostic identity changed');
+      .safeParse(await response.json().catch(() => undefined));
+    if (!payload.success || payload.data.report.diagnostic.id !== id)
+      return unavailableThreadDiagnostics();
+    const { report, pin } = payload.data;
     const available =
       report.journal === 'available' || report.journal === 'partial';
     if (available !== Boolean(pin)) throw new DataAccessError('not_found');
@@ -104,16 +118,12 @@ export async function GET(
           () => send(reply),
         );
       } catch (error) {
-        const failure = trajectoryError(error);
+        const failure = threadDiagnosticsError(error);
         send({ status: failure.status, body: await failure.text() });
       }
     });
     if (deferred) return new Response(null, { headers: administrationHeaders });
-    if (available)
-      return Response.json(
-        { error: 'TRAJECTORY_UNAVAILABLE' },
-        { status: 503, headers: administrationHeaders },
-      );
+    if (available) return unavailableThreadDiagnostics();
     let publishedResponse: Response | undefined;
     await publishThreadTrajectory(
       context,
@@ -133,6 +143,6 @@ export async function GET(
     if (!publishedResponse) throw Error('Diagnostic publication declined');
     return publishedResponse;
   } catch (error) {
-    return trajectoryError(error);
+    return threadDiagnosticsError(error);
   }
 }

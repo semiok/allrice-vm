@@ -18,6 +18,11 @@ export const ThreadDiagnosticsCursor = z.strictObject({
   at: z.iso.datetime({ offset: true }),
   id: ThreadDiagnosticId,
 });
+export const threadDiagnosticsMaxDays = 90;
+export const threadDiagnosticsPeriodFits = (from: string, through: string) =>
+  from <= through &&
+  Date.parse(through) - Date.parse(from) <
+    threadDiagnosticsMaxDays * 86_400_000;
 export const ThreadDiagnosticsQuery = z
   .strictObject({
     from: z.iso.date(),
@@ -28,7 +33,7 @@ export const ThreadDiagnosticsQuery = z
     cursor: ThreadDiagnosticsCursor.optional(),
     summary: z.boolean().optional(),
   })
-  .refine((value) => value.from <= value.through);
+  .refine(({ from, through }) => threadDiagnosticsPeriodFits(from, through));
 
 export const ThreadDiagnosticRow = z.strictObject({
   id: ThreadDiagnosticId,

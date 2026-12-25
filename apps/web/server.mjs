@@ -54,6 +54,7 @@ import {
 } from './server/workbench-terminal.mjs';
 import { createDevRequestHandler } from './server/dev-maintenance.mjs';
 import { createWebRuntimeClose } from './server/close-runtime.mjs';
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
 import { createNativeSubagentFollowGateway } from './server/native-subagent-follow.mjs';
 import {
   claimDEntryBrowserNavigation,
@@ -781,7 +782,10 @@ export async function startAllRiceWeb({
       cloudPreview,
       lifecycle,
       app,
-      closeDatabase,
+      closeDatabase: async () => {
+        await recordThreadDiagnostic.close();
+        await closeDatabase();
+      },
     }),
   };
 }
